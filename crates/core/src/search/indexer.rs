@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::extract::{extract_within, Extracted};
-use super::store::{erase_marker, is_search_suspended, remove_index_files, resume_search, stamp_of_file, suspend_search, Binding, Hit, NoteDoc, NoteHit, SearchIndex};
+use super::store::{erase_marker, index_files, is_search_suspended, remove_index_files, resume_search, stamp_of_file, suspend_search, Binding, Hit, NoteDoc, NoteHit, SearchIndex};
 use super::walk::{is_online_only, is_outside, FileEntry, FileId, Limits, Place, Root};
 use crate::time::now_ms;
 
@@ -1207,6 +1207,14 @@ impl Worker {
             Some(index) => index.clear().is_ok() && index.close().is_ok(),
             None => false,
         };
+        // 空にできなかった中身が残っていれば、ファイルを消す前に検索を止める
+        // （消せなかったときに、止めるまでのあいだに開いた接続から、残った中身を検索させない）
+        let left = index_files(&self.index_path)
+            .iter()
+            .any(|file| !matches!(std::fs::symlink_metadata(file), Err(err) if err.kind() == std::io::ErrorKind::NotFound));
+        if !cleared && left {
+            self.suspend();
+        }
         let removed = remove_index_files(&self.index_path);
         if let Err(err) = &removed {
             if !cleared && self.index_path.exists() {
@@ -1241,6 +1249,7 @@ impl Worker {
 
     /// 「索引を作り直す」: 索引を空にする。空にできなければ、ファイルを消して作り直す。
     /// 空にできた・消せたら true（どちらもできなければ、それまでの行が残っている）。
+    /// 空にできたら、消去待ちを解いて検索を再開する（作り直しの命令からも、消し直しからも）。
     fn reset_index(&mut self) -> bool {
         self.block_reader();
         let reset = self.reset_index_files();
@@ -1248,6 +1257,9 @@ impl Worker {
         if reset {
             self.notes_erased();
             self.shared.lock().unwrap().hidden_folders.clear();
+            if self.suspended {
+                self.resume();
+            }
         }
         reset
     }
@@ -1271,14 +1283,13 @@ impl Worker {
     }
 
     /// 索引の行を検索から外せないとき: 索引ごと消去待ちにして検索を止め（起動し直しても続く）、索引を空にする。
-    /// 空にできたら消去待ちを解き、すべてのフォルダを読み直す。空にできなければ、消し直す間隔で消し直す。
+    /// 空にできたら消去待ちを解き（[`Worker::reset_index`]）、すべてのフォルダを読み直す。空にできなければ、消し直す間隔で消し直す。
     fn invalidate_all(&mut self) {
         self.suspend();
         if self.reset_index() {
             self.changes += 1;
             self.unverified.clear();
             self.rescan = true;
-            self.resume();
             // 過去のノートの索引も空になったので、入れ直してもらう
             self.notes_lost();
         }
@@ -1972,6 +1983,58 @@ mod tests {
         worker.apply_changes(all);
         let hits = SearchIndex::open(&index_path).unwrap().search(&["経費".to_string()], 8).unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    /// 消去待ちのままオンに戻したあと、消せるようになってから「索引を作り直す」を押したときも、空にし終えたら
+    /// 消去待ちを解いて検索を再開する（作り直し終えたあとに、検索が止まったまま残らない）。
+    // [IDX-011][IDX-028]
+    #[test]
+    fn rebuilding_an_index_waiting_to_be_erased_resumes_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "経費").unwrap();
+        let folders = vec![SearchFolder::register(&root).unwrap()];
+        // 索引のファイルの場所に、中身のあるフォルダがある（消すことも、空にすることもできない）
+        let index_path = dir.path().join("data").join(INDEX_FILE_FOR_TEST);
+        std::fs::create_dir_all(index_path.join("中")).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = shared(false, 1);
+        state.lock().unwrap().folders = folders.clone();
+        let mut worker = worker(index_path.clone(), state.clone(), seen.clone());
+        worker.handle(1, Command::Disable);
+        set(&state, true, 2);
+        worker.handle(2, Command::Enable(folders.clone()));
+        assert!(worker.suspended, "消し終えるまで、消去待ちのまま");
+
+        std::fs::remove_dir_all(&index_path).unwrap();
+        set(&state, true, 3);
+        worker.handle(3, Command::Rebuild);
+        assert!(!worker.suspended && !is_search_suspended(&index_path), "空にし終えたら、消去待ちを解く");
+        assert!(!erase_marker(&index_path).exists(), "消去待ちの記録も消す");
+        let hits = SearchIndex::open(&index_path).unwrap().search(&["経費".to_string()], 8).unwrap();
+        assert_eq!(hits.len(), 1, "作り直した索引を検索する");
+    }
+
+    /// オフにしたときに中身を空にできず、ファイルも消せないときは、ファイルを消す前に検索を止める
+    /// （消せなかった直後に開いた接続からも、残った中身を検索させない）。
+    // [IDX-028]
+    #[test]
+    fn search_is_suspended_before_the_index_files_fail_to_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        // 索引のファイルの場所に、中身のあるフォルダがある（消すことも、空にすることもできない）
+        let index_path = dir.path().join("data").join(INDEX_FILE_FOR_TEST);
+        std::fs::create_dir_all(index_path.join("中")).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = worker(index_path.clone(), shared(false, 1), seen);
+        super::super::store::test_hooks::SUSPENDED_WHEN_REMOVAL_FAILED.set(None);
+        worker.handle(1, Command::Disable);
+        assert_eq!(worker.erasure, Erasure::Pending);
+        assert_eq!(
+            super::super::store::test_hooks::SUSPENDED_WHEN_REMOVAL_FAILED.get(),
+            Some(true),
+            "消せなかった時点で、検索を止めている"
+        );
     }
 
     /// オフのまま起動したときも、前回の起動から消去待ちの索引は、命令を待たずに消し、消去待ちを解く。

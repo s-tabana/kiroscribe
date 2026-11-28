@@ -13,6 +13,9 @@ use crate::error::Result;
 
 /// 索引のファイルの名前。
 pub const INDEX_FILE: &str = "search-index.db";
+/// 書き込みのロック（ほかの接続の書き込み・チェックポイント・`VACUUM`）が外れるのを待つ時間。過ぎたら SQLITE_BUSY のエラーにする
+/// （壊れているとはみなさず、ファイルを残す。[`SearchIndex::open`]）。
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// 抜粋の長さの上限（文字）。
 pub const EXCERPT_CHARS: usize = 600;
 
@@ -193,7 +196,19 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
             _ => {}
         }
     }
+    #[cfg(test)]
+    if result.is_err() {
+        test_hooks::SUSPENDED_WHEN_REMOVAL_FAILED.set(Some(is_search_suspended(path)));
+    }
     result
+}
+
+/// テスト用: 索引のファイルを消せなかった時点で、検索を止めていたか（[`remove_index_files`] が、消せなかったときに記録する）。
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    thread_local! {
+        pub(crate) static SUSPENDED_WHEN_REMOVAL_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
 }
 
 /// 索引が壊れていることを表すエラーの文。
@@ -234,7 +249,7 @@ impl SearchIndex {
         let epochs = EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         let epoch = epoch_in(&epochs, &epoch_key(path));
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             return Err(crate::CoreError::Other("索引の形が違います".into()));
@@ -257,6 +272,8 @@ impl SearchIndex {
         let epochs = EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         let epoch = epoch_in(&epochs, &epoch_key(path));
         let conn = Connection::open(path)?;
+        // 検索用の接続と重なっても、ロックが外れるのを待つ（待っても外れなければ、壊れていないエラーとして返す）
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let ok: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         if ok != "ok" {
             return Err(crate::CoreError::Other(CORRUPT.into()));
@@ -1228,6 +1245,27 @@ mod tests {
         let index = SearchIndex::open(&path).unwrap();
         assert_eq!(index.count().unwrap(), 1, "資料の行を残して移す");
         assert_eq!(index.count_notes().unwrap(), 0);
+    }
+
+    /// ほかの接続が書き込みのロックを持ち続けて開けない索引は、壊れているとみなさず、ファイルを残してエラーにする。
+    /// ロックが外れたら、中身を残したまま開ける。
+    // [IDX-012]
+    #[test]
+    fn a_locked_index_is_kept_and_opened_after_the_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        {
+            let index = SearchIndex::open(&path).unwrap();
+            index.upsert(Path::new("/a"), &entry("/a/1.txt", 1), &content(None, "x")).unwrap();
+        }
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+        let err = SearchIndex::open(&path).err().expect("ロックが外れるまでは開けない");
+        assert!(!is_corrupt(&err), "ロックで開けないことを、壊れているとみなさない: {err}");
+        assert!(path.exists(), "ロックで開けない索引のファイルは消さない");
+        holder.execute_batch("COMMIT;").unwrap();
+        drop(holder);
+        assert_eq!(SearchIndex::open(&path).unwrap().count().unwrap(), 1, "ロックが外れたら、中身を残したまま開ける");
     }
 
     /// SQLite のファイルでない（壊れた）索引は、消して作り直す。
