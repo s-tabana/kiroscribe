@@ -203,7 +203,7 @@ fn other_apps_microphones_and_sounds_are_not_meeting_signals() {
 }
 
 /// 印は同じ窓の中だけで組み合わせる。Zen の別の窓の「退出」ボタンで、待機画面の Meet を始めない。
-/// Edge の待機画面の参加ボタン（打ち消し）で、Zen で続いている Meet を終えない。
+/// Edge の待機画面の参加ボタン（開始の打ち消し）で、Zen で続いている Meet を終えない。
 // [MTG-004]
 #[test]
 fn signals_and_vetoes_combine_only_within_one_window() {
@@ -259,7 +259,7 @@ fn only_buttons_count_and_excluded_names_do_not() {
 fn a_combination_waits_for_two_scans_and_a_strong_signal_starts_at_once() {
     const TEAMS: MeetingApp = MeetingApp::Teams;
     let teams = |controls: Vec<ControlFact>| Pc::new().window(window(90, "ms-teams.exe", CHROME, "会議 | Microsoft Teams"), controls).mic("ms-teams.exe");
-    // 参加前の画面を開いた直後: 1 回目の走査では部品が読めず、2 回目で参加ボタン（打ち消し）が見える
+    // 参加前の画面を開いた直後: 1 回目の走査では部品が読めず、2 回目で参加ボタン（開始の打ち消し）が見える
     let opening = teams(vec![]);
     let waiting = teams(vec![button("今すぐ参加")]);
     let mut run = Run::new();
@@ -489,7 +489,7 @@ fn zoom_meeting_windows_count_only_while_visible() {
     assert!(run.hold(&Pc::new().window(window(80, "zoom.exe", "ZPContentViewWndClass", "Zoom ミーティング"), vec![]), 60).is_empty());
 }
 
-/// Teams（実機で測っていない）: 参加前の画面の参加ボタン（打ち消し）の間は始めず、参加して退出ボタンが出たら始める。
+/// Teams（実機で測っていない）: 参加前の画面の参加ボタン（開始の打ち消し）の間は始めず、参加して退出ボタンが出たら始める。
 // [MTG-004][MTG-007]
 #[test]
 fn teams_starts_after_the_pre_join_screen() {

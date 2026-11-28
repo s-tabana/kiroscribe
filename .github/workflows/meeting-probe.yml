@@ -172,13 +172,13 @@ jobs:
               "確認: $name → $ok"
               if (-not $ok) { $failures += $name }
             }
-            # 参加前の待機画面（題もマイクも参加中と同じ）では、参加ボタンが打ち消しの印になり、Meet を始めない
+            # 参加前の待機画面（題もマイクも参加中と同じ）では、参加ボタンが開始の打ち消しの印になり、Meet を始めない
             Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 2
             Start-Edge 'meet-wait.html'
             $output = Invoke-Probe 'Meet の待機画面' 20
-            $ok = ($output -match '(?m)^\s*Google Meet: 待機（msedge\.exe の窓） .*待機画面の参加ボタン（打ち消し）') -and ($output -notmatch '会議の開始を確定: Google Meet')
+            $ok = ($output -match '(?m)^\s*Google Meet: 待機（msedge\.exe の窓） .*待機画面の参加ボタン（開始の打ち消し）') -and ($output -notmatch '会議の開始を確定: Google Meet')
             "確認: 待機画面は参加中にしない → $ok"
             if (-not $ok) { $failures += '待機画面' }
             # 会議のサイトでないページ（同じ題と退出のボタンを、別のホスト名で開く）では、マイクを使っていても Meet にしない
