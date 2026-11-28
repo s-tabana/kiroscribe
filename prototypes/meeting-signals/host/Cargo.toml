@@ -1,0 +1,17 @@
+[package]
+name = "kiroscribe-meeting-signals-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+description = "会議のページから届いた出来事を、1行1件で追記する"
+
+# 製品のワークスペースには入れない。
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

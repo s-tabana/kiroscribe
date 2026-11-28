@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Kiroscribe 会議信号（試作）",
+  "version": "0.1.0",
+  "description": "会議のページのマイクと接続の変化を、端末の中だけに記録する試作です。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0DmZ0NrkoJTLpL9kK+DDEU7UmzXffHgKu8X4Grx2VsHLYJ+W4l08613b5lSie5W6wRH0wcvhP/ZgxBRGHkfA1strU06Mcct0kYutQ46KFtCywYWatFM87Gu+V6zr0u/9Z1cxQf97xHb9zkrXzUDpMdFaKP6FAus3SlZ1+XSqhW/e2A/veoJ5MoT+IGlS0Jmyh3uLfI/PV/GKWYURDNQzYZn8fhbERoFZZ/k64eD3lyq0EVxcbre5GqSWeEPb0IjnI2kGEwXYp0NzXQ7Rsqwjid9B4asOOoP/tsnYNEV8NPJ0yBR6xGSS2z/WX6aJgCzQG6TPauv3dFHfxiDxw0xYOwIDAQAB",
+  "permissions": ["nativeMessaging", "tabs", "storage"],
+  "host_permissions": [
+    "https://meet.google.com/*",
+    "https://teams.microsoft.com/*",
+    "https://teams.live.com/*",
+    "https://teams.cloud.microsoft/*",
+    "https://app.slack.com/*",
+    "https://discord.com/*",
+    "https://*.zoom.us/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://teams.cloud.microsoft/*",
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://*.zoom.us/*"
+      ],
+      "js": ["content-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://teams.cloud.microsoft/*",
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://*.zoom.us/*"
+      ],
+      "js": ["content-isolated.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}
