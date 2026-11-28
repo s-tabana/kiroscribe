@@ -3,7 +3,7 @@
 画面の文字を読まずに、ブラウザの会議を検出できるかを確かめる試作です。
 製品のコードには入れません。
 
-Chrome または Edge の拡張機能が、対象のページで次を捉えます。
+Chrome、Edge、Brave、Zen の拡張機能が、対象のページで次を捉えます。
 
 - `getUserMedia` が返した音声トラックの開始、終了、`enabled` の変化
 - `RTCPeerConnection` の `connectionState` の変化
@@ -22,16 +22,18 @@ Native Messaging のホストが、記録ファイルへ 1 行 1 件で追記し
 
 | 場所 | 内容 |
 | --- | --- |
-| `extension/` | Chrome と Edge に読み込む Manifest V3 の拡張機能 |
+| `extension/` | Chrome、Edge、Brave、Zen に読み込む Manifest V3 の拡張機能 |
 | `bin/kiroscribe-meeting-signals-host.exe` | Windows 用の Native Messaging のホスト |
 | `host/` | ホストのソース |
-| `scripts/install.ps1` | 現在のユーザーへホストを登録する |
+| `scripts/install.ps1` | 現在のユーザーの 4 つのブラウザへホストを登録する |
 | `scripts/uninstall.ps1` | 登録とホストのファイルを外す |
 | `scripts/show-signals.ps1` | `signals.jsonl` を時刻順に表示する |
 | `slack-huddle-state.md` | Slack の `huddle_state` の確かめ方 |
 
-拡張機能の ID は `cpmmoclnjpoikamdegnghkpjaoodjofd` です。
+Chrome、Edge、Brave の拡張機能の ID は `cpmmoclnjpoikamdegnghkpjaoodjofd` です。
 `manifest.json` の `key` により、読み込む場所が違っても ID は同じです。
+Zen の ID は `kiroscribe-proto-meeting-signals@kiroscribe.invalid` です。
+`browser_specific_settings.gecko.id` で固定します。
 秘密鍵は、リポジトリにありません。
 
 ## 記録の形
@@ -82,6 +84,8 @@ Native Messaging のホストが、記録ファイルへ 1 行 1 件で追記し
 
 ## 限界
 
+Firefox 128 以降は、content script の `world` に `MAIN` を指定できます。
+この試作は、その指定を Chrome、Edge、Brave、Zen で共通に使います。
 ページの JavaScript は、MAIN の world と同じ場所で動きます。
 ページは、同じ印の `postMessage` を送れます。
 送った種類は、偽の出来事として記録されます。
@@ -104,58 +108,128 @@ Native Messaging のホストが、記録ファイルへ 1 行 1 件で追記し
 ## Windows に入れる
 
 管理者の権限は要りません。
-通常のユーザーの PowerShell で実行します。
+64 ビットの PowerShell で実行します。
+Firefox は、HKCU の 64 ビット側を読みます。
 管理者としては実行しません。
-対象は、64 ビットの Chrome と Edge です。
+対象は、64 ビットの Chrome、Edge、Brave、Zen です。
 
-1. Chrome と Edge を閉じます。
+1. Chrome、Edge、Brave、Zen を閉じます。
 2. このフォルダで `scripts\install.ps1` を実行します。
-3. Chrome で `chrome://extensions` を開きます。
-4. デベロッパー モードをオンにします。
-5. 「パッケージ化されていない拡張機能を読み込む」を選びます。
-6. `extension` フォルダを指定します。
-7. ID が次であることを確かめます。
-   `cpmmoclnjpoikamdegnghkpjaoodjofd`
-8. Edge で `edge://extensions` を開きます。
-9. 同じフォルダを読み込みます。
-10. ID が Chrome と同じであることを確かめます。
-11. 会議のページを開き直します。
+3. 使うブラウザに、下の手順で拡張機能を読み込みます。
+4. 会議のページを開き直します。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-スクリプトは、実行ファイルとマニフェストを次のフォルダに置きます。
+スクリプトは、実行ファイルと 2 つのマニフェストを次のフォルダに置きます。
 
 `%LOCALAPPDATA%\kiroscribe-proto\`
 
-レジストリの既定の値は、そのマニフェストのパスです。
-登録先は、Chrome と Edge の次のキーです。
+Chromium 系のマニフェストは `com.kiroscribe.proto.meeting_signals.json` です。
+`allowed_origins` に、Chrome の拡張機能の ID を書きます。
+Firefox 系のマニフェストは `com.kiroscribe.proto.meeting_signals.firefox.json` です。
+`allowed_extensions` に、Zen の ID を書きます。
+レジストリの既定の値は、指すマニフェストのパスです。
+どれも `HKCU` です。
 
-`NativeMessagingHosts\com.kiroscribe.proto.meeting_signals`
-どちらも `HKCU` です。
+| ブラウザ | キー | マニフェスト |
+| --- | --- | --- |
+| Chrome | `Software\Google\Chrome\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Chromium 系 |
+| Edge | `Software\Microsoft\Edge\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Chromium 系 |
+| Brave | `Software\Chromium\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Chromium 系 |
+| Brave | `Software\Google\Chrome\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Chromium 系 |
+| Zen | `Software\Mozilla\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Firefox 系 |
+| Zen | `Software\Zen Team\NativeMessagingHosts\com.kiroscribe.proto.meeting_signals` | Firefox 系 |
+
+Brave が先に読むキーは `Software\Chromium\NativeMessagingHosts` です。
+次に読むキーは `Software\Google\Chrome\NativeMessagingHosts` です。
+Zen が `Software\Mozilla\NativeMessagingHosts` を読むかは、確認不可です。
+Zen の公式の文書とソースには、レジストリの場所の記載がありません。
+`Software\Zen Team\NativeMessagingHosts` は、Zen のベンダー名から採った候補です。
+この候補を Zen が読むかも、確認不可です。
+スクリプトは、両方に登録します。
+
 もう一度実行しても、同じファイルと同じ登録になります。
+入れる処理と外す処理が重なったときは、あとから実行した方が最大 60 秒待ちます。
+待てなければ失敗します。
+失敗したときは、同じスクリプトをもう一度実行します。
 失敗したときに残る `.new` は、スクリプトが消します。
 
 実行ファイルが使用中のときは、失敗します。
-Chrome と Edge を閉じて、同じスクリプトをもう一度実行します。
+4 つのブラウザを閉じて、同じスクリプトをもう一度実行します。
+
+### Chrome と Edge
+
+1. Chrome で `chrome://extensions` を開きます。
+2. デベロッパー モードをオンにします。
+3. 「パッケージ化されていない拡張機能を読み込む」を選びます。
+4. `extension` フォルダを指定します。
+5. ID が `cpmmoclnjpoikamdegnghkpjaoodjofd` であることを確かめます。
+6. Edge で `edge://extensions` を開き、同じフォルダを読み込みます。
+7. ID が Chrome と同じであることを確かめます。
+
+Chrome と Edge は、`browser_specific_settings` を使いません。
+警告が出ても、読み込みは続きます。
+
+### Brave
+
+Chrome 用の同じ `extension` フォルダを読み込みます。
+
+1. `brave://extensions` を開きます。
+2. デベロッパー モードをオンにします。
+3. 「パッケージ化されていない拡張機能を読み込む」を選びます。
+4. `extension` フォルダを指定します。
+5. ID が `cpmmoclnjpoikamdegnghkpjaoodjofd` であることを確かめます。
+
+### Zen
+
+署名の無い拡張機能は、一時的なアドオンとして読み込みます。
+ブラウザを終了すると外れます。
+会議の前に、もう一度読み込みます。
+ホストの登録は、読み込み直してもそのままでよいです。
+
+1. `about:debugging#/runtime/this-firefox` を開きます。
+2. 「一時的なアドオンを読み込む」を選びます。
+3. `extension\manifest.json` を指定します。
+4. ID が `kiroscribe-proto-meeting-signals@kiroscribe.invalid` であることを確かめます。
+
+Zen は `key` を使いません。
+警告が出ても、読み込みは続きます。
+ID は `browser_specific_settings.gecko.id` です。
+
+終了後も残すときは、次の手順です。
+
+1. `about:config` を開きます。
+2. `xpinstall.signatures.required` を false にします。
+3. `extension` フォルダの中身を zip にします。
+4. zip の直下に `manifest.json` が来るようにします。
+5. 拡張子を `xpi` にします。
+6. `about:addons` を開きます。
+7. 歯車から「ファイルからアドオンをインストール」を選びます。
+8. その xpi を指定します。
+9. ID が Zen の ID であることを確かめます。
+
+Zen の初期値では、`xpinstall.signatures.required` は true です。
+false にすると、署名の無い xpi を常設で入れられます。
 
 ## 外す
 
-Chrome と Edge を閉じます。
-両方から拡張機能を削除します。
+Chrome、Edge、Brave、Zen を閉じます。
+読み込んだ拡張機能を削除します。
+Zen の一時的なアドオンは、ブラウザを終了すると外れます。
 次を実行します。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 ```
 
-レジストリの登録と、コピーした実行ファイルとマニフェストを消します。
+レジストリの登録と、コピーした実行ファイルと 2 つのマニフェストを消します。
 `signals.jsonl` は残します。
 記録も消すときは、上の記録ファイルを削除します。
 
 実行ファイルが使用中のときは、登録を外したあとで失敗します。
-ブラウザを閉じて、同じスクリプトをもう一度実行します。
+4 つのブラウザを閉じて、同じスクリプトをもう一度実行します。
 
 ## 記録を見る
 
@@ -182,6 +256,11 @@ JSON として読めない行は、件数だけを表示します。
 表の行が無いときは、その API を使っていません。
 ホストは、そのページの対象ホストです。
 Teams では、対象に挙げた 3 つのホストのいずれかです。
+表は、Chrome、Edge、Brave、Zen で同じです。
+拡張機能が読み込まれている間だけ、行が出ます。
+Zen を一時的なアドオンで使っているときは、ブラウザを終了すると拡張機能が外れます。
+外れたあとは、行が出ません。
+もう一度読み込むと、同じ表の行が出ます。
 
 | 場面 | 出る種類 | ホスト |
 | --- | --- | --- |
@@ -222,6 +301,8 @@ Slack の API での見方は、別の文書にあります。
 
 ## ホストを作り直す
 
+実行ファイルは、4 つのブラウザで同じものを使います。
+届くメッセージの長さと JSON の形は同じです。
 `host/` でリリースビルドを作ります。
 ターゲットは `x86_64-pc-windows-gnu` です。
 リンカは `x86_64-w64-mingw32-gcc` です。

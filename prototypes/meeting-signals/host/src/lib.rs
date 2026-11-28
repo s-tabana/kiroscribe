@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-/// Chrome と Edge が接続する Native Messaging のホスト名。
+/// Chrome、Edge、Brave、Zen が接続する Native Messaging のホスト名。
 pub const HOST_NAME: &str = "com.kiroscribe.proto.meeting_signals";
 
-/// 拡張機能の ID。`manifest.json` の公開鍵から決まる。
+/// Chromium 系の拡張機能の ID。`manifest.json` の公開鍵から決まる。
 pub const EXTENSION_ID: &str = "cpmmoclnjpoikamdegnghkpjaoodjofd";
 
 /// 書き込みと表示が共有する Windows のミューテックス名。
 pub const LOCK_NAME: &str = "Local\\KiroscribeProtoMeetingSignals";
 
-/// Chrome の Native Messaging が許す、1 件の最大バイト数。
+/// Native Messaging が許す、1 件の最大バイト数。
 pub const MAX_FRAME_LEN: u32 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,9 +511,37 @@ mod tests {
         for text in [&install, &uninstall, &worker, &readme] {
             assert!(text.contains(HOST_NAME), "{HOST_NAME}");
         }
+        let gecko_id = "kiroscribe-proto-meeting-signals@kiroscribe.invalid";
+        let firefox_manifest = format!("{HOST_NAME}.firefox.json");
+        let setup_lock = "Local\\KiroscribeProtoMeetingSignalsSetup";
+        let registry_parents = [
+            "Software\\Google\\Chrome\\NativeMessagingHosts",
+            "Software\\Microsoft\\Edge\\NativeMessagingHosts",
+            "Software\\Chromium\\NativeMessagingHosts",
+            "Software\\Mozilla\\NativeMessagingHosts",
+            "Software\\Zen Team\\NativeMessagingHosts",
+        ];
         for text in [&install, &readme] {
             assert!(text.contains(EXTENSION_ID));
         }
+        for text in [&install, &readme, &manifest] {
+            assert!(text.contains(gecko_id), "{gecko_id}");
+        }
+        for parent in registry_parents {
+            assert!(install.contains(parent), "{parent}");
+            assert!(uninstall.contains(parent), "{parent}");
+            assert!(readme.contains(parent), "{parent}");
+        }
+        assert!(install.contains("allowed_origins"));
+        assert!(install.contains("allowed_extensions"));
+        assert!(install.contains(".firefox.json"));
+        assert!(uninstall.contains(".firefox.json"));
+        assert!(readme.contains(&firefox_manifest));
+        assert!(install.contains(setup_lock));
+        assert!(uninstall.contains(setup_lock));
+        assert!(install.contains("WaitOne(60000)"));
+        assert!(uninstall.contains("WaitOne(60000)"));
+        assert!(manifest.contains("\"world\": \"MAIN\""));
         assert!(manifest.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA"));
         assert!(show.contains(LOCK_NAME));
         assert!(!install.contains("BEGIN PRIVATE"));
