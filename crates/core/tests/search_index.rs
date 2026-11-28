@@ -953,7 +953,7 @@ fn when_rows_cannot_even_be_hidden_the_index_is_recreated() {
 }
 
 /// 消去待ちでない索引に、検索に出す行として `term` を含む資料が入ったか（索引を作り直している途中でも、読み取りだけで確かめる。
-/// [`SearchIndex::open`] は、開けないと索引のファイルを作り直すので、作業用のスレッドが作っている途中には使わない）。
+/// [`SearchIndex::open`] は、索引のファイルがなければ作り、壊れていれば作り直すので、作業用のスレッドが作っている途中には使わない）。
 #[cfg(unix)]
 fn readable_hit(index_path: &Path, term: &str) -> bool {
     if kiroscribe_core::search::store::erase_marker(index_path).exists() {

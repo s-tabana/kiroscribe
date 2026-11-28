@@ -745,7 +745,7 @@ mod sys {
             dir
         };
         let id = file_id(&dir)?;
-        // ネットワークのフォルダなどで実際の場所を取れないときは、識別子だけで確かめる
+        // ネットワークのフォルダなどで実際の場所を取れないときは None にする（足したときの実体とは認めず、中身を読まない）
         let real = real_or_none(path, final_path(&dir));
         Ok((dir, id, real))
     }
