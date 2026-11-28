@@ -28,6 +28,9 @@ pub enum Strength {
     Weak,
     /// 打ち消し: その文脈では始めない。会議の文脈に出たら、すぐに終える
     Veto,
+    /// 開始の打ち消し: その文脈では始めない。会議の文脈に出ても終えない（参加前の画面は、参加中の会議のページではなく、
+    /// 同じ窓の別のタブか、同じアプリの別の窓の会議のもの）
+    Block,
 }
 
 impl Strength {
@@ -37,6 +40,7 @@ impl Strength {
             Strength::Medium => "中",
             Strength::Weak => "弱",
             Strength::Veto => "打ち消し",
+            Strength::Block => "開始の打ち消し",
         }
     }
 }
@@ -572,14 +576,18 @@ fn window_holds(service: &Service, signal: &Signal, window: &WindowFact, facts: 
     if !window.visible || !(signal.title.is_empty() || signal.title.matches(&window.title)) {
         return false;
     }
-    if browsers.contains(&window.exe) && !signal.after_start && !window.site.as_deref().is_some_and(|site| service.is_site(site)) {
+    let showing_site = browsers.contains(&window.exe) && window.site.as_deref().is_some_and(|site| service.is_site(site));
+    if browsers.contains(&window.exe) && !signal.after_start && !showing_site {
         return false;
     }
+    // 表示中のページがサービスのサイトなら、そのページ自身のタブも背面のタブの印に当たる。背面に同じサービスのタブがあるのは、
+    // 2 つ以上当たるときだけ
+    let needed = if signal.after_start && showing_site { 2 } else { 1 };
     match signal.kind {
         Kind::Window => signal.class.is_empty() || signal.class.iter().any(|class| *class == window.class),
         Kind::Control => facts
             .scanned_window(window.hwnd)
-            .is_some_and(|scanned| scanned.controls.iter().any(|control| control_matches(signal, control))),
+            .is_some_and(|scanned| scanned.controls.iter().filter(|control| control_matches(signal, control)).count() >= needed),
         Kind::Session => false,
     }
 }
@@ -628,8 +636,10 @@ fn held(signal: &Signal) -> Held {
 /// - 窓の文脈: 対象のアプリの窓ごとに、その窓の窓の印・部品の印と、その窓のアプリの録音・再生の印。
 ///   窓の印か部品の印が 1 つも立っていない窓は、文脈にしない（ブラウザのマイクの使用だけでは、会議の印にしない）。
 ///   ブラウザの窓で、表示中のページがそのサービスのサイトのときは、ブラウザの録音・再生の印を数えない（どのタブのものか
-///   分からない。そのページの通話の操作の部品で判定する。会議のタブが背面にあるときだけ、タブの一覧の印と組み合わせる）
+///   分からない。そのページの通話の操作の部品で判定する。会議のタブが背面にあるときだけ、タブの一覧の印と組み合わせる）。
+///   表示中のページが参加前の画面（開始の打ち消しの印）のときだけ、背面のタブの会議のために数える
 /// - デスクトップの会議アプリの文脈: サービスごとに、ブラウザでないアプリの録音・再生の印と、そのアプリの窓の打ち消しの印
+///   （開始の打ち消しを含む）
 pub fn evaluate(rules: &Rules, facts: &Facts, browsers: &Browsers) -> Evaluation {
     let mut services = Vec::new();
     for service in &rules.services {
@@ -637,16 +647,11 @@ pub fn evaluate(rules: &Rules, facts: &Facts, browsers: &Browsers) -> Evaluation
         let mut desktop_vetoes: Vec<Held> = Vec::new();
         for window in &facts.windows {
             let showing_site = browsers.contains(&window.exe) && window.site.as_deref().is_some_and(|site| service.is_site(site));
-            let signals: Vec<&Signal> = service
-                .signals
-                .iter()
-                .filter(|signal| signal.apps.matches(&window.exe, browsers))
-                .filter(|signal| !(showing_site && signal.kind == Kind::Session))
-                .collect();
+            let signals: Vec<&Signal> = service.signals.iter().filter(|signal| signal.apps.matches(&window.exe, browsers)).collect();
             if signals.is_empty() {
                 continue;
             }
-            let held_here: Vec<Held> = signals
+            let mut held_here: Vec<Held> = signals
                 .iter()
                 .filter(|signal| match signal.kind {
                     Kind::Session => session_holds(signal, &window.exe, facts, rules.audible_peak),
@@ -654,11 +659,16 @@ pub fn evaluate(rules: &Rules, facts: &Facts, browsers: &Browsers) -> Evaluation
                 })
                 .map(|signal| held(signal))
                 .collect();
+            // 表示中のページが参加前の画面（開始の打ち消し）のときは、参加中の会議は背面のタブにあるので、録音・再生の印も残す
+            // （判定は、その会議の文脈でだけ、背面のタブの印と組み合わせる）
+            if showing_site && !held_here.iter().any(|held| held.strength == Strength::Block) {
+                held_here.retain(|held| held.kind != Kind::Session);
+            }
             if !held_here.iter().any(|held| held.kind != Kind::Session) {
                 continue;
             }
             if !browsers.contains(&window.exe) {
-                for veto in held_here.iter().filter(|held| held.strength == Strength::Veto) {
+                for veto in held_here.iter().filter(|held| matches!(held.strength, Strength::Veto | Strength::Block)) {
                     if !desktop_vetoes.contains(veto) {
                         desktop_vetoes.push(veto.clone());
                     }

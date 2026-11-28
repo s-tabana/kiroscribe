@@ -6,7 +6,9 @@
 //!   その組み合わせが [`JudgeConfig::combination_ms`] 続き、その間に窓の中の部品を [`JudgeConfig::combination_scans`] 回以上
 //!   調べたとき。打ち消しの印のある文脈では始めない
 //! - 継続: 強い印か組み合わせ（開始のあとは、参加を確かめた文脈でだけ「開始のあとだけ」の印も数える）がある間
-//! - 終了: 強い印も組み合わせもない状態が [`JudgeConfig::end_after_ms`] 続いたとき。会議の文脈に打ち消しの印が出たら、すぐ
+//! - 終了: 強い印も組み合わせもない状態が [`JudgeConfig::end_after_ms`] 続いたとき。会議の文脈に打ち消しの印が出たら、すぐ。
+//!   開始の打ち消しの印（参加前の画面）は、参加中の会議のものではないので、終了に使わない。会議の文脈がその画面を表示している
+//!   間は、背面の会議の印（「開始のあとだけ」の印と、録音・再生の印）の組み合わせで続ける
 //!
 //! 録音するのは 1 つの会議だけなので、参加中のサービスのうち 1 つを「いまの会議」として開始・終了を知らせる。
 //! いまの会議が終わるか、終了の猶予に入ったときに、ほかに参加中のサービスがあれば、そちらに切り替える。
@@ -201,6 +203,7 @@ struct Candidate<'a> {
     context: &'a Context,
     counted: Vec<&'a Held>,
     veto: Option<&'a Held>,
+    block: Option<&'a Held>,
     titles_once: bool,
 }
 
@@ -209,8 +212,13 @@ impl Candidate<'_> {
         ContextKey::of(self.context)
     }
 
+    /// 打ち消しの印も開始の打ち消しの印もない（この文脈で、開始か継続を決めてよい）。
+    fn clear(&self) -> bool {
+        self.veto.is_none() && self.block.is_none()
+    }
+
     fn strong(&self) -> bool {
-        self.veto.is_none() && self.counted.iter().any(|held| held.strength == Strength::Strong)
+        self.clear() && self.counted.iter().any(|held| held.strength == Strength::Strong)
     }
 
     /// 中・弱い印の組み合わせ。窓の印と部品の印（タブの題とタブの名前）は同じ題から立つので、合わせて 1 つと数える
@@ -221,7 +229,20 @@ impl Candidate<'_> {
         let sessions = weak.iter().filter(|held| held.kind == Kind::Session).count();
         let titles = weak.iter().filter(|held| held.kind != Kind::Session).count();
         let titles = if self.titles_once { titles.min(1) } else { titles };
-        self.veto.is_none() && sessions + titles >= 2
+        self.clear() && sessions + titles >= 2
+    }
+
+    /// 表示中のページが参加前の画面（開始の打ち消しの印）の会議の文脈で、背面の会議が続いているか。表示中のページの印は
+    /// その参加前の画面のものなので数えず、背面のタブの印（「開始のあとだけ」の印。窓の印と同じく 1 つと数える）と、
+    /// 録音・再生の印だけを組み合わせる（MTG-009）。
+    fn behind(&self) -> bool {
+        let tabs = self.counted.iter().filter(|held| held.after_start && held.kind != Kind::Session).count().min(1);
+        let sessions = self
+            .counted
+            .iter()
+            .filter(|held| held.kind == Kind::Session && matches!(held.strength, Strength::Medium | Strength::Weak))
+            .count();
+        self.veto.is_none() && self.block.is_some() && tabs + sessions >= 2
     }
 
     fn names(&self, pick: &dyn Fn(Strength) -> bool) -> Vec<String> {
@@ -249,7 +270,8 @@ fn candidates<'a>(service: Option<&'a ServiceEvaluation>, meeting: Option<&Conte
                 return None;
             }
             let veto = counted.iter().copied().find(|held| held.strength == Strength::Veto);
-            Some(Candidate { context, counted, veto, titles_once: config.titles_once })
+            let block = counted.iter().copied().find(|held| held.strength == Strength::Block);
+            Some(Candidate { context, counted, veto, block, titles_once: config.titles_once })
         })
         .collect()
 }
@@ -301,13 +323,17 @@ impl Judge {
             let shown = best.or_else(|| list.first());
             let mut status = ServiceState::None;
             if let Some(meeting) = &mut state.joined {
-                let veto = list.iter().find(|c| c.key() == meeting.context).and_then(|c| c.veto);
-                if let Some(veto) = veto {
+                let current = list.iter().find(|c| c.key() == meeting.context);
+                if let Some(veto) = current.and_then(|c| c.veto) {
                     ended.push((state.app, Reason::Veto { signal: veto.name.clone(), context: meeting.context.clone() }));
                     state.joined = None;
                 } else if let Some(best) = best {
                     meeting.lost_at = None;
                     meeting.context = best.key();
+                    status = ServiceState::Joined;
+                } else if current.is_some_and(|c| c.behind()) {
+                    // 会議の文脈は、同じ窓の別のタブ（か同じアプリの別の窓）の参加前の画面を表示しているが、背面の会議は続いている
+                    meeting.lost_at = None;
                     status = ServiceState::Joined;
                 } else {
                     let lost = *meeting.lost_at.get_or_insert(now);

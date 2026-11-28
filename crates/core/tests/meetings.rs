@@ -389,6 +389,36 @@ fn a_browser_meeting_continues_in_a_background_tab() {
     assert_eq!(run.hold(&docs(false), 22), ended(MEET), "マイクも再生の音もなくなったら、猶予のあとで終わる");
 }
 
+/// 同じ窓の別のタブで次の会議の待機画面（「Join now」）を表示しても、背面のタブの会議は、マイクを使っている間は続く。
+/// 会議のタブに戻って退出後の画面が出たら、すぐに終わる。会議のタブを閉じて待機画面のタブだけが残ったら、20 秒で終わる。
+/// どちらのあとも、待機画面では始めない。
+// [MTG-008][MTG-009]
+#[test]
+fn a_pre_join_screen_in_another_tab_does_not_end_the_meeting() {
+    let tabs = |names: &[&str]| names.iter().map(|name| control(ControlType::TabItem, name)).collect::<Vec<_>>();
+    let both = tabs(&["Meet - abc-defg-hij", "Meet - xyz-wxyz-uvw"]);
+    let page = |title: &str, controls: Vec<ControlFact>| {
+        Pc::new().window(window(10, "chrome.exe", CHROME, &format!("{title} - Google Chrome")).at_site(MEET_SITE), controls).mic("chrome.exe")
+    };
+    let joined = page("Meet - abc-defg-hij", [vec![button("Leave call")], both.clone()].concat());
+    let next = |tabs: Vec<ControlFact>| page("Meet - xyz-wxyz-uvw", [vec![button("Join now")], tabs].concat());
+
+    let mut run = Run::new();
+    assert_eq!(run.tick(&joined), started(MEET));
+    assert!(run.hold(&next(both.clone()), 120).is_empty(), "別のタブの待機画面で、背面の会議を終えない");
+    assert_eq!(run.judge.phase(), Phase::Active(MEET));
+    let left = page("Meet - abc-defg-hij", [vec![button("Rejoin")], both.clone()].concat());
+    assert_eq!(run.tick(&left), ended(MEET), "会議のタブの退出後の画面");
+    assert!(run.hold(&next(both.clone()), 30).is_empty(), "待機画面では始めない");
+
+    let mut run = Run::new();
+    assert_eq!(run.tick(&joined), started(MEET));
+    let closed = next(tabs(&["Meet - xyz-wxyz-uvw"]));
+    assert!(run.hold(&closed, 20).is_empty());
+    assert_eq!(run.tick(&closed), ended(MEET), "会議のタブを閉じてから 20 秒");
+    assert!(run.hold(&closed, 30).is_empty(), "待機画面では始めない");
+}
+
 /// 2 つの会議が重なったとき: あとの会議の開始は知らせないが、判定は続ける。先の会議が終わると、あとの会議に切り替わり、
 /// 段階が先の会議のまま残らない。
 // [MTG-010]
@@ -468,6 +498,26 @@ fn teams_starts_after_the_pre_join_screen() {
     assert!(run.hold(&pre_join, 20).is_empty());
     let joined = Pc::new().window(window(90, "ms-teams.exe", CHROME, "会議 | Microsoft Teams"), vec![button("退出")]).mic("ms-teams.exe");
     assert_eq!(run.tick(&joined), started(MeetingApp::Teams));
+}
+
+/// Teams（実機で測っていない）: 退出ボタンは、会議の窓（デスクトップ版）と会議のタブ（ブラウザ版）の中だけで数える。
+/// 設定の「Accounts and orgs」の組織の「Leave」では、マイクを使っていても始めない。会議の「Leave」では始める。
+// [MTG-006]
+#[test]
+fn teams_leave_counts_only_in_a_meeting() {
+    const TEAMS: MeetingApp = MeetingApp::Teams;
+    const SITE: &str = "teams.microsoft.com";
+    let desktop = |title: &str| Pc::new().window(window(90, "ms-teams.exe", CHROME, title), vec![button("Leave")]).mic("ms-teams.exe");
+    let browser = |title: &str| {
+        Pc::new().window(window(10, "chrome.exe", CHROME, &format!("{title} - Google Chrome")).at_site(SITE), vec![button("Leave")])
+    };
+    for settings in [desktop("Settings | Microsoft Teams"), browser("Settings | Microsoft Teams")] {
+        let mut run = Run::new();
+        assert!(run.hold(&settings, 30).is_empty(), "設定の画面の Leave");
+    }
+    for meeting in [desktop("Meeting with Alice | Microsoft Teams"), browser("Meeting with Alice | Microsoft Teams")] {
+        assert_eq!(Run::new().tick(&meeting), started(TEAMS), "会議の Leave");
+    }
 }
 
 /// 開始の理由には、立っていた印の名前と文脈を書く（ログと記録に残す）。

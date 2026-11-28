@@ -53,9 +53,10 @@ apps = ["browser"]
 title = ["@meet"]
 names = ["@leave"]
 
+# 参加前の画面は、同じ窓の別のタブで次の会議を開いたときにも出るので、開始だけを打ち消し、参加中の会議を終えない
 [[service.signal]]
 name = "待機画面の参加ボタン"
-strength = "veto"
+strength = "block"
 kind = "control"
 apps = ["browser"]
 title = ["@meet"]
@@ -220,16 +221,18 @@ skip_list_items = true
 app = "teams"
 sites = ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"]
 
+# 会議の窓の中だけ（設定の「Accounts and orgs」の組織から抜ける「Leave」など、通話の操作でないボタンでは立たない）
 [[service.signal]]
 name = "退出ボタン"
 strength = "strong"
 kind = "control"
 apps = ["ms-teams.exe", "teams.exe"]
+title = ["@teams_window"]
 names = ["@leave"]
 
 [[service.signal]]
 name = "参加前の画面の参加ボタン"
-strength = "veto"
+strength = "block"
 kind = "control"
 apps = ["ms-teams.exe", "teams.exe"]
 names = ["@join"]
@@ -256,17 +259,18 @@ apps = ["ms-teams.exe", "ms-teams_modulehost.exe", "teams.exe"]
 flow = "render"
 audible = true
 
+# 会議のタブの中だけ（設定のページの「Leave」など、通話の操作でないボタンでは立たない）
 [[service.signal]]
 name = "ブラウザ版の退出ボタン"
 strength = "strong"
 kind = "control"
 apps = ["browser"]
-title = ["microsoft teams"]
+title = ["@teams_meeting"]
 names = ["@leave"]
 
 [[service.signal]]
 name = "ブラウザ版の参加ボタン"
-strength = "veto"
+strength = "block"
 kind = "control"
 apps = ["browser"]
 title = ["microsoft teams"]
