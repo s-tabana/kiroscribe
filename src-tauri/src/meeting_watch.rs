@@ -421,6 +421,7 @@ mod tests {
 
     fn observation() -> Observation {
         Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\Users\山田 太郎\AppData\Local\Google\Chrome\Application\chrome.exe".into(),
                 in_use: true,
@@ -490,6 +491,7 @@ mod tests {
     #[test]
     fn confirming_time_is_logged() {
         let meeting = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser { id: r"C:\x\slack.exe".into(), in_use: true }],
             windows: vec![],
         };
@@ -548,6 +550,7 @@ mod tests {
         entries.push(MicEntry { id: r"C:\Program Files\Recorder\rec.exe".into(), last_start: 1, last_stop: Some(2) });
         let store = MicStore { opened: true, entries };
         let observation = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser { id: r"C:\x\chrome.exe".into(), in_use: true }],
             windows: (0..12)
                 .map(|i| WindowInfo { exe: "chrome.exe".into(), title: format!("タブ {i} - Google Chrome") })

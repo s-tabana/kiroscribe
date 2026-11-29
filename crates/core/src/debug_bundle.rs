@@ -267,6 +267,7 @@ mod tests {
         };
         let mut recorder = MeetingRecorder::default();
         let meeting = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser { id: "chrome.exe".into(), in_use: true }],
             windows: vec![WindowInfo {
                 exe: "chrome.exe".into(),

@@ -21,7 +21,7 @@ fn window(exe: &str, title: &str) -> WindowInfo {
 }
 
 fn observation(mic_users: Vec<MicUser>, windows: Vec<WindowInfo>) -> Observation {
-    Observation { mic_users, windows }
+    Observation { zoom_meeting_window: false, mic_users, windows }
 }
 
 fn desktop(app: MeetingApp) -> Option<Detection> {
