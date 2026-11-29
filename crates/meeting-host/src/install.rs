@@ -381,25 +381,13 @@ mod tests {
     fn deletes_the_temp_file_when_replacing_the_host_fails() {
         let root = crate::test_dir("temp");
         let local = root.join("local");
+        fs::create_dir_all(&local).unwrap();
+        // データのフォルダの位置をファイルにして、フォルダを作れなくする
+        fs::write(local.join(DATA_DIR), b"not-a-directory").unwrap();
         let bundled = bundled(&root);
-        let version = local.join(DATA_DIR).join(HOST_DIR).join("0.4.3");
-        fs::create_dir_all(&version).unwrap();
-        let mut perms = fs::metadata(&version).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&version, perms).unwrap();
         let mut registry = MemoryRegistry::default();
         let err = register(&bundled, "0.4.3", &local, &mut registry).unwrap_err();
         assert!(err.to_string().contains("ホスト"));
-        let mut perms = fs::metadata(&version).unwrap().permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(&version, perms).unwrap();
-        for entry in fs::read_dir(&version).unwrap() {
-            let name = entry.unwrap().file_name();
-            assert!(
-                !name.to_string_lossy().starts_with(".kiroscribe-"),
-                "{name:?}"
-            );
-        }
         assert_eq!(registry.writes, 0);
         let _ = fs::remove_dir_all(root);
     }

@@ -1,6 +1,8 @@
 //! 信号のファイルへの追記と、1MB を超えたときの回転。
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -120,7 +122,11 @@ fn rotate_and_write(path: &Path, line: &str) -> Result<(), HostError> {
     let rotated = path.with_file_name(ROTATED_FILE);
     let result = (|| -> std::io::Result<()> {
         fs::write(&tmp, &bytes)?;
-        File::open(&tmp)?.sync_all()?;
+        {
+            // 読み取りだけで開くと、Windows では sync_all が権限のエラーになる
+            let file = OpenOptions::new().write(true).open(&tmp)?;
+            file.sync_all()?;
+        }
         replace_file(path, &rotated)?;
         replace_file(&tmp, path)?;
         Ok(())
