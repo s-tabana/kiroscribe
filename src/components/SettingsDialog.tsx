@@ -4,6 +4,7 @@ import { useUpdater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
 import type { ApiKeyStatus, AudioDevice, HelpTab, Provider, Settings } from "../lib/types";
 import { CompanionSection } from "./CompanionSection";
+import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
 import { Markdown } from "./Markdown";
 import { UpdateProgress } from "./UpdateBanner";
@@ -238,34 +239,12 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                   </label>
                 </section>
 
-                <section className="settings-section">
-                  <h3>会議の自動検出</h3>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={settings.autoRecordMeetings}
-                      onChange={(e) => update("autoRecordMeetings", e.target.checked)}
-                    />
-                    <span>
-                      会議を検出したら自動で録音・文字起こしする
-                      <small>
-                        {"Google Meet・Slack ハドル・Zoom・Teams・Discord がマイクを使い始めたら新しいノートを作って録音し、" +
-                          "マイクを使わなくなって 20 秒たったら停止します。"}
-                      </small>
-                    </span>
-                  </label>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={settings.launchAtLogin}
-                      onChange={(e) => update("launchAtLogin", e.target.checked)}
-                    />
-                    <span>
-                      Windows の起動時に Kiroscribe を起動する
-                      <small>タスクトレイに常駐し、ウィンドウを閉じても会議の検出と録音を続けます。</small>
-                    </span>
-                  </label>
-                </section>
+                <MeetingDetectionSection
+                  settings={settings}
+                  onAutoRecordChange={(value) => update("autoRecordMeetings", value)}
+                  onLaunchChange={(value) => update("launchAtLogin", value)}
+                  onError={(text) => setMessage({ kind: "error", text })}
+                />
 
                 <section className="settings-section">
                   <h3>AI 議事録・チャット</h3>

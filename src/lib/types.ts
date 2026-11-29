@@ -223,6 +223,34 @@ export interface OpenNoteRequest {
   enhance: boolean;
 }
 
+/** ブラウザの拡張機能の接続。connected = 接続済み、missing = 未接続、outdated = 同梱より古い */
+export type BrowserExtensionState = "connected" | "missing" | "outdated";
+
+/** Slack の検出。log = ログ、logMissing = ログが見つからない、logShapeChanged = ログの形が変わった */
+export type SlackSignalMode = "log" | "logMissing" | "logShapeChanged";
+
+/** マイクの使用の欄に出す、デスクトップの会議アプリ */
+export type MeetingSignalApp = "slackHuddle" | "zoom" | "teams" | "discord";
+
+/** ブラウザ 1 つ分の、拡張機能の状態 */
+export interface BrowserExtensionStatus {
+  id: string;
+  label: string;
+  state: BrowserExtensionState;
+  /** hello の版。接続済みのときだけ入る */
+  version: string | null;
+}
+
+/** 設定の「会議の自動検出」に出す、信号の源ごとの状態 */
+export interface MeetingSignalStatus {
+  /** 画面が、これより小さい番号の知らせを捨てる */
+  revision: number;
+  browsers: BrowserExtensionStatus[];
+  slack: SlackSignalMode;
+  zoomWindow: boolean;
+  microphone: MeetingSignalApp[];
+}
+
 // ---- ヘルプ（使い方・リリースノート） ----
 
 /** 表示している内容の出どころ。network = いま取得、cache = 前回取得して保存した内容、bundled = アプリ同梱 */

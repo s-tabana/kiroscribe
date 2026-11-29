@@ -5,6 +5,7 @@ mod companion;
 mod debug;
 #[cfg(feature = "e2e")]
 mod e2e;
+mod meeting_signals;
 mod meeting_watch;
 mod error;
 mod help;
@@ -196,6 +197,8 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             background::close_popup,
             background::open_note_from_popup,
             background::open_settings_from_popup,
+            meeting_signals::get_meeting_signal_status,
+            meeting_signals::open_meeting_extension,
             debug::get_debug_log_status,
             debug::set_debug_verbose,
             debug::write_debug_log,

@@ -65,6 +65,9 @@ export const called = {
   getGuide: [
     [],
   ] satisfies Called<"getGuide">[],
+  getMeetingSignalStatus: [
+    [],
+  ] satisfies Called<"getMeetingSignalStatus">[],
   getNote: [
     ["…"],
   ] satisfies Called<"getNote">[],
@@ -107,6 +110,9 @@ export const called = {
   openExternal: [
     ["…"],
   ] satisfies Called<"openExternal">[],
+  openMeetingExtension: [
+    [],
+  ] satisfies Called<"openMeetingExtension">[],
   openNoteFromPopup: [
     ["…",true],
   ] satisfies Called<"openNoteFromPopup">[],
@@ -212,6 +218,9 @@ export const returned = {
   getGuide: [
     {"fetchedAt":0,"markdown":"…","source":"network"},
   ] satisfies Returned<"getGuide">[],
+  getMeetingSignalStatus: [
+    {"browsers":[{"id":"arc","label":"…","state":"missing","version":null},{"id":"brave","label":"…","state":"missing","version":null},{"id":"chrome","label":"…","state":"missing","version":null},{"id":"edge","label":"…","state":"missing","version":null},{"id":"firefox","label":"…","state":"missing","version":null},{"id":"opera","label":"…","state":"missing","version":null},{"id":"vivaldi","label":"…","state":"missing","version":null},{"id":"zen","label":"…","state":"missing","version":null}],"microphone":[],"revision":0,"slack":"log","zoomWindow":false},
+  ] satisfies Returned<"getMeetingSignalStatus">[],
   getNote: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"getNote">[],
@@ -260,6 +269,9 @@ export const returned = {
   openExternal: [
     null,
   ] satisfies Returned<"openExternal">[],
+  openMeetingExtension: [
+    null,
+  ] satisfies Returned<"openMeetingExtension">[],
   openNoteFromPopup: [
     null,
   ] satisfies Returned<"openNoteFromPopup">[],
@@ -333,6 +345,9 @@ export const emitted = {
   onLogSubmitProgress: [
     {"requestId":"contract","sent":0,"total":0},
   ] satisfies Emitted<"onLogSubmitProgress">[],
+  onMeetingSignalStatus: [
+    {"browsers":[{"id":"arc","label":"…","state":"missing","version":null},{"id":"brave","label":"…","state":"missing","version":null},{"id":"chrome","label":"…","state":"missing","version":null},{"id":"edge","label":"…","state":"missing","version":null},{"id":"firefox","label":"…","state":"missing","version":null},{"id":"opera","label":"…","state":"missing","version":null},{"id":"vivaldi","label":"…","state":"missing","version":null},{"id":"zen","label":"…","state":"missing","version":null}],"microphone":[],"revision":0,"slack":"log","zoomWindow":false},
+  ] satisfies Emitted<"onMeetingSignalStatus">[],
   onNoteCreated: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Emitted<"onNoteCreated">[],

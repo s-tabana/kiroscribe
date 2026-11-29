@@ -14,6 +14,7 @@ import {
   type LevelEvent,
   type LogSubmission,
   type LogSubmitProgress,
+  type MeetingSignalStatus,
   type Note,
   type OpenNoteRequest,
   type PopupPayload,
@@ -29,6 +30,7 @@ import {
   type Speaker,
   type UpdateStatus,
 } from "./types";
+import { emptyMeetingSignals } from "./meetingSignals";
 import { version as packageVersion } from "../../package.json";
 import bundledGuide from "../../docs/guide.md?raw";
 import bundledChangelog from "../../CHANGELOG.md?raw";
@@ -105,6 +107,12 @@ export interface MemoryBackend extends Backend {
   setUpdateCheckError(message: string | null): void;
   /** 資料の索引の状態を差し替えて知らせる（作っている途中・見つからないフォルダなどの再現） */
   setSearchIndexStatus(status: Partial<SearchIndexStatus>): void;
+  /** 信号の源の状態を差し替えて知らせる */
+  setMeetingSignalStatus(status: MeetingSignalStatus): void;
+  /** 「拡張機能を入れる」を失敗させる（null で元に戻す） */
+  failExtensionOpen(message: string | null): void;
+  /** 「拡張機能を入れる」を呼んだ回数 */
+  readonly extensionOpens: number;
 }
 
 class Emitter<T> {
@@ -220,6 +228,33 @@ const DEMO_DEVICES: AudioDevice[] = [
  * メモリ上のバックエンド。ブラウザでのデザイン確認とテストに使う。
  * データは保存されず、API キーも「設定済み」フラグだけを持つ。
  */
+function cloneSignals(status: MeetingSignalStatus): MeetingSignalStatus {
+  return {
+    ...status,
+    browsers: status.browsers.map((row) => ({ ...row })),
+    microphone: [...status.microphone],
+  };
+}
+
+/** プレビューで、接続済み・入れ直し・未接続が一度に見える状態。 */
+function demoMeetingSignals(): MeetingSignalStatus {
+  const status = emptyMeetingSignals();
+  status.revision = 1;
+  for (const [id, state, version] of [
+    ["zen", "connected", "0.4.3"],
+    ["brave", "outdated", null],
+    ["firefox", "connected", "0.4.3"],
+  ] as const) {
+    const row = status.browsers.find((browser) => browser.id === id);
+    if (!row) continue;
+    row.state = state;
+    row.version = version;
+  }
+  status.zoomWindow = true;
+  status.microphone = ["teams"];
+  return status;
+}
+
 export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend {
   const now = options.now ?? (() => Date.now());
   const notes = new Map<string, Note>();
@@ -293,6 +328,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     revision: 0,
   };
   const searchIndexEvents = new Emitter<SearchIndexStatus>();
+  let meetingSignals: MeetingSignalStatus = options.demo ? demoMeetingSignals() : emptyMeetingSignals();
+  const meetingSignalEvents = new Emitter<MeetingSignalStatus>();
+  let extensionOpenError: string | null = null;
+  let extensionOpens = 0;
   const publishSearchIndex = (next: Partial<SearchIndexStatus> = {}) => {
     const on = settings.companion;
     searchFolders = searchFolders.map((folder) => ({ ...folder, files: on ? FOLDER_FILES : 0 }));
@@ -609,6 +648,28 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       if (status.folders) searchFolders = status.folders.map((folder) => ({ ...folder }));
       searchIndex = { ...searchIndex, ...status, revision: status.revision ?? searchIndex.revision + 1 };
       searchIndexEvents.emit({ ...searchIndex });
+    },
+    async getMeetingSignalStatus() {
+      return cloneSignals(meetingSignals);
+    },
+    onMeetingSignalStatus(cb, onReady) {
+      const off = meetingSignalEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
+    async openMeetingExtension() {
+      extensionOpens += 1;
+      if (extensionOpenError) throw extensionOpenError;
+    },
+    setMeetingSignalStatus(status) {
+      meetingSignals = cloneSignals(status);
+      meetingSignalEvents.emit(cloneSignals(meetingSignals));
+    },
+    failExtensionOpen(message) {
+      extensionOpenError = message;
+    },
+    get extensionOpens() {
+      return extensionOpens;
     },
 
     async listAudioDevices() {

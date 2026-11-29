@@ -16,6 +16,7 @@ import type {
   LevelEvent,
   LogSubmission,
   LogSubmitProgress,
+  MeetingSignalStatus,
   Note,
   NotePatch,
   NoteSummary,
@@ -126,6 +127,15 @@ export interface Backend {
    * deadline は、答える確認の止める時刻（どの確認への答えかを表す。もう出していない確認への答えは、録音に触れない）
    */
   answerRecordingCheck(noteId: string, deadline: number, keep: boolean): Promise<void>;
+  /** 信号の源ごとの状態（ブラウザの拡張機能、Slack、Zoom の会議の窓、マイクの使用） */
+  getMeetingSignalStatus(): Promise<MeetingSignalStatus>;
+  /** 状態が変わったとき。番号（revision）が小さい知らせは、画面が捨てる */
+  onMeetingSignalStatus(cb: (status: MeetingSignalStatus) => void, onReady?: () => void): Unsubscribe;
+  /**
+   * Chromium 系に読み込むフォルダと、Firefox 系の署名済み xpi のフォルダを開く。
+   * 開けなかったときは、パスを含まない理由で reject する
+   */
+  openMeetingExtension(): Promise<void>;
 
   // ---- デバッグ用のログ ----
   /** 「詳しい記録」の期限（オフなら verboseUntil が null） */
@@ -282,6 +292,9 @@ export function createTauriBackend(): Backend {
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),
     openSettingsFromPopup: () => invoke("open_settings_from_popup"),
     answerRecordingCheck: (noteId, deadline, keep) => invoke("answer_recording_check", { noteId, deadline, keep }),
+    getMeetingSignalStatus: () => invoke("get_meeting_signal_status"),
+    onMeetingSignalStatus: (cb, onReady) => subscribe("meeting-signal-status", cb, onReady),
+    openMeetingExtension: () => invoke("open_meeting_extension"),
     getDebugLogStatus: () => invoke("get_debug_log_status"),
     setDebugVerbose: (enabled) => invoke("set_debug_verbose", { enabled }),
     // 書けなくても失敗にしない（画面の操作を、ログのために止めない）
