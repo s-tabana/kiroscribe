@@ -55,7 +55,7 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 | --- | --- |
 | `browser-extension/` | 拡張機能のソース。Chromium 系と Firefox 系で同じもの |
 | `crates/meeting-host/` | ホストの crate。本体とは別の実行ファイル |
-| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | 署名した xpi。あるときだけインストーラに入る |
+| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | addons.mozilla.org で「自分で配る」（unlisted）の署名を受けた xpi。インストーラに入る |
 
 `npm run tauri build` は、画面のビルドのあとでホストをリリースビルドし、同梱用のフォルダへコピーします。
 ホストだけを作るときは、次です。
@@ -82,7 +82,24 @@ E2E テスト用のビルドは、作業フォルダの `registerNativeHost` が
 ### Zen の署名
 
 Firefox 系は、署名した xpi をファイルから入れます。
-このリポジトリの作業では、署名しません。
+署名した xpi は `browser-extension/signed/kiroscribe-meeting-signals.xpi` です。
+インストーラは `browser-extension/` をそのまま入れるので、このファイルもインストール先に入ります。
+パスは `%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` です。
+
+Zen では、次の手順で入れます。
+
+1. `about:addons` を開く。
+2. 歯車のメニューから「ファイルからアドオンをインストール」を選ぶ。
+3. インストール先の `browser-extension\signed\kiroscribe-meeting-signals.xpi` を選ぶ。
+4. 確認が出たら「追加」を選ぶ。
+
+拡張機能の ID は、`about:debugging#/runtime/this-firefox` で確かめます。
+「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
+実機の手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+
+拡張機能の中身を変えたあとは、製品の版を上げて、署名し直します。
+`browser-extension/manifest.json` の `version` は、`package.json` と同じ値にします。
+署名は CI では行いません。
 オーナーが次を用意してから、スクリプトを実行します。
 
 1. addons.mozilla.org のアカウントを作る。
@@ -97,11 +114,11 @@ node scripts/sign-browser-extension.mjs
 スクリプトは `web-ext sign --channel=unlisted` を実行し、署名した xpi を同梱の場所へ置きます。
 鍵は引数に渡しません。
 出力に鍵が出た場合は、`***` に置き換えてから表示します。
-拡張機能の中身を変えたあとは、製品の版を上げます。`browser-extension/manifest.json` の `version` も、`package.json` と同じ値にします。そのあと、もう一度署名します。
-
-署名した xpi が無い間は、Zen で一時的なアドオンとして読み込みます。
-ブラウザを終了すると外れます。
-手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+`web-ext sign` は、拡張機能のソースの隣に `.amo-upload-uuid` を書きます。
+次の署名で同じアドオンを更新するには、`manifest.json` の拡張機能 ID を使います。
+sign の節に、このファイルを渡す指定はありません（web-ext の command reference。web-ext 8 以降。確認日 2026-11-29）。
+https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+このファイルはコミットしません。
 
 Chromium 系は、インストール先の `browser-extension` フォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込みます。
 ID は `ldlikfibapfckllmljjnjomcjpjhiilh` です。

@@ -122,6 +122,9 @@ test("[REL-001][REL-010][MTG-045] インストーラで入れると、アプリ�
   assert.ok(fs.statSync(hostExe).size > 0, "同梱のホストが空です");
   assert.ok(fs.existsSync(extensionManifest), "同梱の拡張機能がありません");
   assert.ok(fs.statSync(extensionManifest).size > 0, "同梱の拡張機能が空です");
+  const signedXpi = path.join(info.installLocation, "browser-extension", "signed", "kiroscribe-meeting-signals.xpi");
+  assert.ok(fs.existsSync(signedXpi), "同梱の署名した xpi がありません");
+  assert.ok(fs.statSync(signedXpi).size > 0, "同梱の署名した xpi が空です");
 
   const session = await launchInstalled(ctx);
   await openSettings(session);
