@@ -161,10 +161,10 @@ Brave は、`Software\Chromium` か `Software\Google\Chrome` のどちらかを�
 | ブラウザ | 入れ方 | 再起動のあと |
 | --- | --- | --- |
 | Brave・Chrome・Edge | Kiroscribe のインストール先にある拡張機能のフォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込む | Brave で残るかは、実測で確かめる |
-| Zen・Firefox | addons.mozilla.org で「自分で配る」の署名を受けた xpi を Kiroscribe に同梱し、利用者がファイルから入れる | 署名があるので残る |
+| Zen・Firefox | 同梱の `browser-extension/signed/kiroscribe-meeting-signals.xpi` を、`about:addons` の「ファイルからアドオンをインストール」で入れる | 署名があるので残る |
 
 - 拡張機能の ID は固定する（Chromium 系は `manifest.json` の `key`、Firefox 系は `browser_specific_settings.gecko.id`）。
-- 署名は、拡張機能の中身を変えたときにオーナーが受け、署名済みの xpi をリポジトリに置く。
+- 製品の版を上げるときと、拡張機能の中身を変えるときは、`manifest.json` の `version` を `package.json` と同じにしてから `node scripts/sign-browser-extension.mjs` で署名し直し、できた xpi を同じ変更でリポジトリに置く。手順は [development.md](development.md) の「Zen の署名」です。
 - CI は、署名済みの xpi の中身と、拡張機能のソースが一致することを確かめる。
 - 拡張機能が `hello` で送る版が同梱の版より古いときは、設定の画面で知らせる。
 

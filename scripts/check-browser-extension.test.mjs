@@ -5,7 +5,7 @@ import { crc32, deflateRawSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkBrowserExtension, chromiumIdFromKey, readZip, SIGNED_XPI } from "./check-browser-extension.mjs";
+import { checkBrowserExtension, chromiumIdFromKey, readZip, reportExtensionCheck, SIGNED_XPI } from "./check-browser-extension.mjs";
 import { UsageError } from "./lib/cli.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,12 +19,56 @@ afterEach(() => {
 });
 
 test("拡張機能の版と ID がソースと合う", () => {
-  const { problems } = checkBrowserExtension(root);
+  const { problems, signed } = checkBrowserExtension(root);
+  assert.equal(signed, true);
   assert.deepEqual(problems, []);
   assert.equal(chromiumIdFromKey(KEY), "ldlikfibapfckllmljjnjomcjpjhiilh");
 });
 
-test("署名した xpi の有無は、見本だけで確かめる", () => {
+test("署名で整形し直した manifest.json は、値が同じなら一致する", () => {
+  const present = writeFixture();
+  const entries = SOURCE_FILES.map((name) => fileEntry(present, name));
+  const manifest = entries.find((entry) => entry.name === "manifest.json");
+  const value = JSON.parse(manifest.data.toString("utf8"));
+  const reversed = {};
+  for (const key of Object.keys(value).reverse()) reversed[key] = value[key];
+  manifest.data = Buffer.from(JSON.stringify(reversed, null, 2).replace("browsingActivity", "\\u0062rowsingActivity"));
+  writeXpi(present, entries);
+  const matched = checkBrowserExtension(present);
+  assert.equal(matched.signed, true);
+  assert.deepEqual(matched.problems, []);
+
+  const changed = writeFixture();
+  const changedEntries = SOURCE_FILES.map((name) => fileEntry(changed, name));
+  const changedManifest = changedEntries.find((entry) => entry.name === "manifest.json");
+  const changedValue = JSON.parse(changedManifest.data.toString("utf8"));
+  changedValue.version = "9.9.9";
+  changedManifest.data = Buffer.from(JSON.stringify(changedValue, null, 2));
+  writeXpi(changed, changedEntries);
+  const mismatch = checkBrowserExtension(changed);
+  assert.ok(mismatch.problems.some((problem) => problem.includes("manifest.json")));
+});
+
+test("改行が CRLF のソースは、署名した xpi の LF とバイトが違う", () => {
+  const dir = writeFixture();
+  writeXpi(dir, SOURCE_FILES.map((name) => fileEntry(dir, name)));
+  const js = join(dir, "browser-extension", "content-main.js");
+  writeFileSync(js, readFileSync(js).toString("utf8").replace(/\n/g, "\r\n"));
+  const once = checkBrowserExtension(dir);
+  const twice = checkBrowserExtension(dir);
+  assert.ok(once.problems.some((problem) => problem.includes("content-main.js")));
+  assert.deepEqual(twice.problems, once.problems);
+});
+
+test("署名した xpi が無いときは、検査の入口が失敗する", () => {
+  assert.throws(() => reportExtensionCheck({ problems: [], signed: false }), /署名した xpi がありません/);
+  assert.equal(
+    reportExtensionCheck({ problems: [], signed: true }),
+    "拡張機能のソースと、署名した xpi は一致しています",
+  );
+});
+
+test("署名した xpi の有無と中身の違いは、見本で確かめる", () => {
   const absent = writeFixture();
   const without = checkBrowserExtension(absent);
   assert.equal(without.signed, false);

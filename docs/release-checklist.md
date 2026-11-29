@@ -82,17 +82,11 @@
 1. Kiroscribe を起動する。
 2. 次の 4 つのキー（HKCU）の既定の値が、それぞれのマニフェストのフルパスであることを確かめる。`Software\Google\Chrome\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Microsoft\Edge\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Chromium\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Mozilla\NativeMessagingHosts\dev.kiroscribe.meeting_signals`。
 3. `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\` に `chromium.json` と `firefox.json` があり、どちらも今の版のホストを指すことを確かめる。
-4. アンインストールする。4 つのキーと `browser-host` が消え、`browser-signals` は残ることを確かめる。
-
-署名した xpi が同梱されているときは、Zen の「ファイルからアドオンをインストール」で `browser-extension\signed\kiroscribe-meeting-signals.xpi` を入れる。
-ID が `meeting-signals@kiroscribe.invalid` であることを確かめる。
-署名した xpi が無い間は、Zen の `about:debugging#/runtime/this-firefox` で「一時的なアドオンを読み込む」を選び、インストール先の `browser-extension\manifest.json` を指定する。
-ブラウザを終了すると外れる。
-次に確かめる前に、もう一度読み込む。
-
-作り替えのあと最初の 1 回は、Brave の `brave://extensions` でデベロッパー モードをオンにし、インストール先の `browser-extension` を「パッケージ化されていない拡張機能」として読み込む。
-ID が `ldlikfibapfckllmljjnjomcjpjhiilh` であることを確かめる。
-Brave を終了して起動し直し、拡張機能が残るかと、`browser-signals\signals.jsonl` に `hello` が届くかを記録する。
+4. Zen で `about:addons` を開く。歯車のメニューから「ファイルからアドオンをインストール」を選び、`%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` を入れる。確認が出たら「追加」を選ぶ。
+5. Zen で `about:debugging#/runtime/this-firefox` を開く。「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であることを確かめる。
+6. Zen を終了して起動し直す。拡張機能が残っていることを確かめる。`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl` に `hello` が届くことを確かめる。
+7. 作り替えのあと最初の 1 回は、Brave の `brave://extensions` でデベロッパー モードをオンにし、インストール先の `browser-extension` を「パッケージ化されていない拡張機能」として読み込む。ID が `ldlikfibapfckllmljjnjomcjpjhiilh` であることを確かめる。Brave を終了して起動し直し、拡張機能が残るかと、`browser-signals\signals.jsonl` に `hello` が届くかを記録する。
+8. ブラウザを閉じ、アンインストールする。4 つのキーと `browser-host` が消え、`browser-signals` は残ることを確かめる。
 
 対応: MTG-045
 

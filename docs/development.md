@@ -55,7 +55,7 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 | --- | --- |
 | `browser-extension/` | 拡張機能のソース。Chromium 系と Firefox 系で同じもの |
 | `crates/meeting-host/` | ホストの crate。本体とは別の実行ファイル |
-| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | 署名した xpi。あるときだけインストーラに入る |
+| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | addons.mozilla.org で「自分で配る」（unlisted）の署名を受けた xpi。インストーラに入る |
 
 `npm run tauri build` は、画面のビルドのあとでホストをリリースビルドし、同梱用のフォルダへコピーします。
 ホストだけを作るときは、次です。
@@ -82,13 +82,37 @@ E2E テスト用のビルドは、作業フォルダの `registerNativeHost` が
 ### Zen の署名
 
 Firefox 系は、署名した xpi をファイルから入れます。
-このリポジトリの作業では、署名しません。
-オーナーが次を用意してから、スクリプトを実行します。
+署名した xpi は `browser-extension/signed/kiroscribe-meeting-signals.xpi` です。
+インストーラは `browser-extension/` をそのまま入れるので、このファイルもインストール先に入ります。
+パスは `%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` です。
 
-1. addons.mozilla.org のアカウントを作る。
-2. API の鍵（JWT の issuer と secret）を発行する。発行の手順は Extension Workshop の「Obtain your API key」にある（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/
-3. 鍵は環境変数 `WEB_EXT_API_KEY` と `WEB_EXT_API_SECRET` に置く。リポジトリ、コマンドの引数、CI のログには置かない。
-4. Node.js の LTS で `npm install --global web-ext` を実行する。`web-ext` 8 以降は `--channel` が必須（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+Zen では、次の手順で入れます。
+
+1. `about:addons` を開く。
+2. 歯車のメニューから「ファイルからアドオンをインストール」を選ぶ。
+3. `%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` を選ぶ。
+4. 確認が出たら「追加」を選ぶ。
+
+拡張機能の ID は、`about:debugging#/runtime/this-firefox` で確かめます。
+「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
+実機の手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+
+製品の版を上げたときと、拡張機能の中身を変えたときは、次の順で署名し直します。
+
+1. `browser-extension/manifest.json` の `version` を、`package.json` と同じ値にする。
+2. 下の用意ができていれば、`node scripts/sign-browser-extension.mjs` を実行する。
+3. `node scripts/check-browser-extension.mjs` で、ソースと署名した xpi が一致することを確かめる。
+4. 署名した xpi を、版の変更と同じコミットに含める。
+
+xpi を同じコミットに含めないと、検査は失敗します。
+署名した xpi の中の版が、ソースと違うためです。
+署名は CI では行いません。
+オーナーが次を用意してから、上の 2. のスクリプトを実行します。
+
+- addons.mozilla.org のアカウントを作る。
+- API の鍵（JWT の issuer と secret）を発行する。発行の手順は Extension Workshop の「Obtain your API key」にある（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/
+- 鍵は環境変数 `WEB_EXT_API_KEY` と `WEB_EXT_API_SECRET` に置く。リポジトリ、コマンドの引数、CI のログには置かない。
+- Node.js の LTS で `npm install --global web-ext` を実行する。`web-ext` 8 以降は `--channel` が必須（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
 
 ```bash
 node scripts/sign-browser-extension.mjs
@@ -97,11 +121,12 @@ node scripts/sign-browser-extension.mjs
 スクリプトは `web-ext sign --channel=unlisted` を実行し、署名した xpi を同梱の場所へ置きます。
 鍵は引数に渡しません。
 出力に鍵が出た場合は、`***` に置き換えてから表示します。
-拡張機能の中身を変えたあとは、製品の版を上げます。`browser-extension/manifest.json` の `version` も、`package.json` と同じ値にします。そのあと、もう一度署名します。
-
-署名した xpi が無い間は、Zen で一時的なアドオンとして読み込みます。
-ブラウザを終了すると外れます。
-手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+`web-ext sign` は、`browser-extension/.amo-upload-uuid` に書きます。
+拡張機能のソースディレクトリの中です。
+次の署名で同じアドオンを更新するには、`manifest.json` の拡張機能 ID を使います。
+sign の節に、このファイルを渡す指定はありません（web-ext の command reference。web-ext 8 以降。確認日 2026-11-29）。
+https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+このファイルはコミットしません。
 
 Chromium 系は、インストール先の `browser-extension` フォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込みます。
 ID は `ldlikfibapfckllmljjnjomcjpjhiilh` です。
@@ -240,6 +265,18 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    node scripts/check-version.mjs    # そろっていればバージョンが表示される
    ```
 
+   拡張機能の版も変わるので、同じ変更で署名し直します。
+   鍵の用意と順は「Zen の署名」です。
+   署名は CI では行いません。
+
+   ```bash
+   node scripts/sign-browser-extension.mjs
+   node scripts/check-browser-extension.mjs
+   ```
+
+   できた xpi を、版を上げたコミットに含めます。
+   含めないと、ソースと署名した xpi の検査が失敗します。
+
 2. **`CHANGELOG.md` に節を書く。** 見出しは `## 0.3.0 (2026-12-01)` の形です。節の本文は、そのままアプリの「リリースノート」と GitHub のリリース本文になるので、利用者が読む文章として書きます。次のコマンドで、取り出される内容を確かめられます。
 
    ```bash
@@ -255,6 +292,13 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    - GitHub の **Actions → release → Run workflow** で main を選び、バージョン（例: `0.3.0`）を入力する
 
 バージョンの食い違い、CHANGELOG の節の不足、署名鍵の未設定、仕様とテストの対応の不足、テストの失敗（インストールと更新の通しのテストを含む）があると、Release を作らずに失敗します。公開したあとで不具合が見つかったときは、同じバージョンを差し替えずに、次のバージョンを出します。`0.3.0-beta.1` のようにハイフンの付くバージョンはプレリリースになり、利用者のアプリには配られません。
+
+ハイフンの付く版は、拡張機能の版にはできません。
+addons.mozilla.org が受け付ける版は、ドット区切りの整数が 1 個から 4 個までのものだけです。
+各整数は、0 か、先頭が 0 でない 9 桁までです（MDN の version。確認日 2026-11-29）。
+https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/version
+`browser-extension/manifest.json` に `0.3.0-beta.1` と書くと、署名を受けられません。
+プレリリースのとき、拡張機能の版をどうするかは、ここでは決めません。
 
 細かい動作は、ワークフローのファイルの中のコメントに書いてあります。
 

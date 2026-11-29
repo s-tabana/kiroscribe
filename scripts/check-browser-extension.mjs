@@ -67,7 +67,7 @@ export function checkBrowserExtension(root) {
         continue;
       }
       const source = readFileSync(join(extensionDir, name));
-      if (!packed.equals(source)) problems.push(`署名した xpi の ${name} がソースと違います`);
+      if (!samePackedSource(name, packed, source)) problems.push(`署名した xpi の ${name} がソースと違います`);
     }
   }
   return { problems, signed };
@@ -91,11 +91,41 @@ export function readZip(bytes) {
   return files;
 }
 
+/** manifest.json は、署名で整形や Unicode エスケープが変わっても、JSON の値が同じなら一致とする */
+function samePackedSource(name, packed, source) {
+  if (name !== "manifest.json") return packed.equals(source);
+  return sameJson(packed.toString("utf8"), source.toString("utf8"));
+}
+
+function sameJson(left, right) {
+  try {
+    return canonicalJson(JSON.parse(left)) === canonicalJson(JSON.parse(right));
+  } catch {
+    return false;
+  }
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** 製品の検査の入口。問題があるときと、署名した xpi が無いときは失敗させる */
+export function reportExtensionCheck({ problems, signed }) {
+  if (problems.length > 0) throw new UsageError(problems.join("\n"));
+  if (!signed) throw new UsageError("署名した xpi がありません");
+  return "拡張機能のソースと、署名した xpi は一致しています";
+}
+
 if (isMain(import.meta.url)) {
   run(() => {
     const root = join(HERE, "..");
-    const { problems, signed } = checkBrowserExtension(root);
-    if (problems.length > 0) throw new UsageError(problems.join("\n"));
-    console.log(signed ? "拡張機能のソースと、署名した xpi は一致しています" : "拡張機能のソースを確かめました。署名した xpi はまだありません");
+    console.log(reportExtensionCheck(checkBrowserExtension(root)));
   });
 }
