@@ -1,0 +1,330 @@
+# 会議の検出の設計
+
+Windows での会議の自動検出の設計です。
+会議の開始と終了を、画面の文字を読まずに、アプリとブラウザが出す信号で決めます。
+項目は[予定の仕様](spec/planned/mtg.md)に、作る順番は[開発の計画](plan.md)の「会議の検出の作り替え」にあります。
+
+## 方針
+
+- 画面の文字（UI Automation で読む部品の名前、窓やタブの題）は、検出に使わない。
+- 参加前の画面（Google Meet の待機画面など）も、会議中として扱う。
+- 動作の基準は、オーナーの Windows の PC とする（Zen・Brave と、Store 版の Slack）。
+
+ほかの PC での確認は、基準の PC で動いてから行います。
+
+## 信号と開始・終了
+
+| 会議 | 信号 | 開始 | 終了 |
+| --- | --- | --- | --- |
+| ブラウザの会議 | Kiroscribe の拡張機能の通知 | 会議のサイトのタブで、マイクのトラックが使用中になる | タブのトラックがすべて終わる。タブを閉じるか、会議のサイトから移る。通知が途絶える |
+| Slack のデスクトップ版 | Slack 自身のログの、参加と退出の行 | 参加の行（`sh_room_join`） | 退出の行（`sh_room_leave`）。Slack の終了 |
+| Zoom のデスクトップ版 | 会議の窓のクラス名と、マイクの使用 | どちらかがある | どちらも無くなる |
+| Teams・Discord のデスクトップ版 | マイクの使用 | 使用中になる | 使用が終わる |
+
+マイクの使用は、いまと同じく、Windows が記録しているマイクの使用状況（ConsentStore。MTG-020）で読みます。
+ConsentStore の読み方は、Microsoft の公式の文書にありません。
+いまの製品で使っている読み方を、そのまま使います。
+
+## 信号が取れないとき
+
+| 取れない場合 | 扱い |
+| --- | --- |
+| 拡張機能が入っていないブラウザ | そのブラウザの会議は検出しない。そのブラウザがマイクを使ったときに、一度だけ知らせる |
+| Slack を入れていない | Slack の信号が無いものとして、ほかの信号で判定する |
+| Slack のログが見つからない | Slack のマイクの使用で検出する（いまの方法） |
+| Slack のログの形が変わった | 変わったとみなした時から、Slack のマイクの使用で検出する |
+
+## 判定の組み合わせ
+
+各信号から、いま参加中の会議の候補を作ります。
+候補は、サービス（ノートの題に使う会議の名前）と、識別を持ちます。
+識別は、ブラウザの会議ではブラウザのプロセスとタブ、デスクトップのアプリではアプリです。
+
+| 段階 | 決め方 | 項目 |
+| --- | --- | --- |
+| 開始 | 同じサービスの候補が 4 秒続いたら、開始とする | MTG-007 |
+| 続き | 始めた会議と同じサービスの候補がある間は、続いているとみなす。識別が同じでも、サービスが違う候補は続きにしない | MTG-041 |
+| 終了 | 続きの候補が無くなってから 20 秒たったら、終了とする | MTG-008 |
+| 優先 | デスクトップのアプリとブラウザの候補が同時に出たら、デスクトップのアプリとする | MTG-006 |
+| 切り替え | 終了の猶予の間に、別のサービスの候補が 4 秒続いたら、前の会議を終えて次の会議を始める | MTG-010 |
+
+調べる間隔は、いまと同じ 2 秒です。
+Slack のログと拡張機能の通知は、2 秒ごとに、前回の続きから読みます。
+Slack はログとマイクのどちらから候補を作っても、同じ識別にします。
+
+## ブラウザの会議
+
+### 拡張機能の動き
+
+拡張機能は Manifest V3 で、Chromium 系と Firefox 系に同じものを使います。
+会議のサイトのページの中（`world: MAIN`）で、`getUserMedia` を包みます。
+返した音声のトラックのうち、終わっていないものをフレームごとに数えます。
+
+- ミュート（`enabled` が false）のトラックも、使用中として数える。
+- `stop()` で終えたトラックは `ended` のイベントを出さないため、`readyState` を 0.5 秒ごとに確かめる。
+- `RTCPeerConnection` の接続中の数も送るが、判定には使わず、記録だけに残す。
+
+`world: MAIN` は、Chrome 111 以降と Firefox 128 以降で使えます。
+Zen は Gecko 160 のため、使えます（オーナーの PC で確認。2026-11-29）。
+
+### 通知の形
+
+| 種類 | 送る時 | 中身 |
+| --- | --- | --- |
+| `hello` | 背景のスクリプトがホストにつないだとき | 拡張機能の版 |
+| `page-start` | 会議のサイトのフレームで、ページが始まったとき | タブ、フレーム、ホスト名 |
+| `mics` | マイクの数か接続中の数が変わったときと、マイクがある間の 5 秒ごと | タブ、フレーム、ホスト名、マイクの数、接続中の数 |
+| `tab-left` | タブが会議のサイトから別のサイトに移ったとき | タブ、移る前のホスト名 |
+| `tab-closed` | 会議のサイトを開いていたタブを閉じたとき | タブ、ホスト名 |
+
+タブ・フレーム・ホスト名は、背景のスクリプトが、送り元の情報（`sender`）から付けます。
+ページから届いた値のうち、使うのはマイクの数と接続中の数だけです。
+URL のパスとクエリ、窓やタブの題、音声、会議の名前は送りません。
+
+### 対象のサイト
+
+| ホスト名 | サービス |
+| --- | --- |
+| `meet.google.com` | Google Meet |
+| `app.slack.com` | Slack ハドル |
+| `discord.com` | Discord |
+| `teams.microsoft.com`・`teams.live.com`・`teams.cloud.microsoft` | Teams |
+| `zoom.us` のサブドメイン（`app.zoom.us` など） | Zoom |
+
+### 候補の出し方と消し方
+
+マイクの数が 1 以上のタブを、そのサイトのサービスの候補にします。
+次のどれかが起きたら、そのタブの候補を消します。
+
+- マイクの数が 0 になった、タブを閉じた、タブが会議のサイトから移った。
+- タブの最上位のフレームで、ページが始まり直した（再読み込みなど）。
+- そのブラウザのプロセスが終わった。
+
+フレームの通知が 75 秒届かないときは、そのフレームのマイクの数を 0 とします。
+Chrome は、WebRTC を使っていないページを 5 分隠すと、タイマーを 1 分に 1 回まで間引きます。
+待機画面のタブを隠しても、通知の途絶で会議を終えないための長さです。
+
+Kiroscribe を起動したときは、直近 75 秒に受け取った通知から、タブの状態を戻します。
+`hello` は接続したときにしか届かないため、時刻によらず、ブラウザのプロセスごとの最後の 1 行を戻します。
+どちらも、いま動いているプロセスの通知だけを使います。
+オーナーの PC の Zen では、待機画面を開いたときにマイクのトラックが使用中になりました。
+退出したときに、トラックが終わりました（2026-11-29）。
+
+### Native Messaging のホスト
+
+ホストは、Kiroscribe の本体とは別の、小さな実行ファイルです。
+ブラウザから届いた通知を確かめ、信号のファイルに 1 行ずつ追記します。
+Kiroscribe は、信号のファイルを 2 秒ごとに続きから読みます。
+
+| 決めごと | 内容 |
+| --- | --- |
+| 本体と分ける理由 | 本体は、2 つ目の起動を 1 つ目に渡して終わる作り（`tauri-plugin-single-instance`）で、ホストとして動けない。ブラウザが使用中の実行ファイルは、更新で上書きできない |
+| 置き場所 | Kiroscribe が起動時に、`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写して登録する（「登録先」）。使用中の古い版は、使われなくなってから消す |
+| 信号のファイル | `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl`。1MB を超えたら `signals.1.jsonl` に回し、回す前のファイルの `hello` の行を、ブラウザのプロセスごとに最後の 1 行だけ新しいファイルの頭に写す。複数のブラウザのホストは、名前付きのミューテックスで順に書く |
+| 届いた通知の確かめ | 1 件は 1MB まで。種類・番号・ホスト名の形が合わないものは捨てる |
+| ブラウザの識別 | ホストの親のプロセス（`cmd.exe` のときはその親）の、実行ファイルの名前とプロセス ID と起動時刻（`GetProcessTimes`）。プロセス ID が使い回されても、別のプロセスと取り違えない |
+
+Chrome は、`connectNative` でつないでいる間、背景のサービスワーカーを止めません（Chrome 105 以降）。
+Firefox 系は、背景のスクリプトが休むと、ホストとの接続を閉じます。
+5 秒ごとの通知が背景のスクリプトを起こし、ホストにつなぎ直します。
+
+### 登録先
+
+ホストの名前は `dev.kiroscribe.meeting_signals` です。
+Chromium 系と Firefox 系では、許す拡張機能を書くキーが違うため、ホストのマニフェストを 2 つ置きます。
+どちらも `name`・`description`・`path`・`type`（`stdio`）を持ち、`path` は今の版のホストの実行ファイルのフルパスです。
+
+| マニフェスト | 許す拡張機能のキー | 値 |
+| --- | --- | --- |
+| `browser-host\chromium.json` | `allowed_origins` | `chrome-extension://<Chromium 系の拡張機能の ID>/` だけ（ワイルドカードは使えない） |
+| `browser-host\firefox.json` | `allowed_extensions` | Firefox 系の拡張機能の ID（`browser_specific_settings.gecko.id`）だけ |
+
+各キーの既定の値には、対応するマニフェストのフルパスを書きます。
+
+| キー（HKCU） | 書くマニフェスト | 読むブラウザ | 根拠 |
+| --- | --- | --- | --- |
+| `Software\Google\Chrome\NativeMessagingHosts\<名前>` | `chromium.json` | Chrome。Edge と、Chrome の名前でない Chromium 系も、最後にここを読む | Chrome の文書、Edge の文書、Chromium のソース |
+| `Software\Microsoft\Edge\NativeMessagingHosts\<名前>` | `chromium.json` | Edge が最初に読む | Edge の文書 |
+| `Software\Chromium\NativeMessagingHosts\<名前>` | `chromium.json` | Chrome の名前でない Chromium 系のビルドが最初に読む | Chromium のソース |
+| `Software\Mozilla\NativeMessagingHosts\<名前>` | `firefox.json` | Firefox と Zen | MDN の文書、Firefox のソース。Zen のソースに、この場所の変更は無い |
+
+- Kiroscribe は起動のたびに、2 つのマニフェストと 4 つのキーの値を確かめ、違うものだけを書き直す。
+- マニフェストは、一時ファイルに書いてから置き換える。失敗したときは一時ファイルを消す。
+- アンインストールのときに、4 つのキーと 2 つのマニフェストとホストを消す。
+
+Brave がどちらの名前のビルドかは確認不可です。
+Brave は、`Software\Chromium` か `Software\Google\Chrome` のどちらかを読みます。
+どちらにも登録するので、Brave でもホストを起動できます。
+
+### 拡張機能の配り方
+
+| ブラウザ | 入れ方 | 再起動のあと |
+| --- | --- | --- |
+| Brave・Chrome・Edge | Kiroscribe のインストール先にある拡張機能のフォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込む | Brave で残るかは、実測で確かめる |
+| Zen・Firefox | addons.mozilla.org で「自分で配る」の署名を受けた xpi を Kiroscribe に同梱し、利用者がファイルから入れる | 署名があるので残る |
+
+- 拡張機能の ID は固定する（Chromium 系は `manifest.json` の `key`、Firefox 系は `browser_specific_settings.gecko.id`）。
+- 署名は、拡張機能の中身を変えたときにオーナーが受け、署名済みの xpi をリポジトリに置く。
+- CI は、署名済みの xpi の中身と、拡張機能のソースが一致することを確かめる。
+- 拡張機能が `hello` で送る版が同梱の版より古いときは、設定の画面で知らせる。
+
+Firefox の通常の版は、署名の無い拡張機能を、一時的なアドオンとしてしか入れません。
+Chrome の Windows 版は、レジストリで入れさせる拡張機能を、Chrome ウェブストアのものに限ります。
+Chrome ウェブストアには、この設計では載せません。
+
+### 拡張機能が無いブラウザ
+
+拡張機能が無いブラウザの会議は、検出しません。
+ブラウザがマイクを使い、いま動いているそのブラウザのプロセスから `hello` が届いていないときに知らせます。
+知らせは、Kiroscribe を起動してから、ブラウザごとに 1 回だけです。
+会議の自動検出がオフのとき、録音中、会議が終わったかの確認を出している間は、知らせず、1 回にも数えません。
+
+ブラウザがマイクを使ったことは、ConsentStore で読みます。
+ブラウザの窓やタブの題は、読みません。
+
+## Slack のデスクトップ版
+
+Slack のハドルは、Slack 自身のログで検出します。
+Slack の API（`users.profile.get` の `huddle_state`）は使いません。
+毎朝のハドルを、オーナーが管理していないワークスペースで行うためです。
+
+### ログの場所
+
+| Slack の種類 | ログ | 確認 |
+| --- | --- | --- |
+| Microsoft Store 版 | `%LOCALAPPDATA%\Packages\91750D7E.Slack_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | オーナーの PC で確認（2026-11-28） |
+| MSIX 版 | `%LOCALAPPDATA%\Packages\com.tinyspeck.slackdesktop_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | 確認不可 |
+| 通常のインストーラの版 | `%APPDATA%\Slack\logs\default\webapp-console.log` | 確認不可 |
+
+パッケージ版のアプリが AppData に書くファイルは、アプリごとの場所に置かれます（Microsoft の文書）。
+候補が複数あるときは、更新の時刻が新しいものを使います。
+見つからない間は、60 秒ごとに探し直します。
+
+### 読む行
+
+ID を伏せた例です。
+
+```text
+[11/28/26, 13:22:33:760] info: [HUDDLES] (T…) sh_room_join, channelId: C…, participants: 1
+[11/28/26, 13:40:26:408] info: [HUDDLES] (T…) sh_room_leave, channelId: C…, participants: 0
+[HUDDLES] updateActiveHuddleReference huddleState STARTED, substate …, optimisticState …
+```
+
+- `[HUDDLES]` と `sh_room_join,` を含む行を、参加とする。
+- `[HUDDLES]` と `sh_room_leave,` を含む行を、退出とする。
+- `huddleState` の行は記録に残すが、判定には使わない。
+
+オーナーの PC の実測（2026-11-28）で、参加と退出の行は実際の操作の時刻と合いました。
+ほかのハドルの招待では、参加の行は出ませんでした。
+行の先頭の時刻は、PC の時刻として読みます。
+
+### ハドルに参加中の判定
+
+最後の参加の行のあとに退出の行が無い間を、参加中とします。
+ただし、その参加の行より前から動いている `slack.exe` があるときに限ります。
+Slack が退出の行を書かずに終わっても、参加中のままにしないためです。
+
+Kiroscribe を起動したときと、ログを初めて見つけたときは、ファイルの末尾から最後の参加と退出の行を探します。
+見つからなければ、1 つ前のファイル（`webapp-console1.log`）も探します。
+ハドルの途中で起動しても、同じ判定で録音を始めます。
+
+### 続きからの読み方
+
+- 2 秒ごとにファイルを開き、前回の続きから最後の改行までを読み、すぐ閉じる。
+- 開くときは、読み取り・書き込み・削除の共有（`FILE_SHARE_*`）を許し、Slack がファイルを回すのを妨げない。
+- ファイルの識別が変わったか、大きさが前回の位置より小さいときは、回ったとみなす。
+
+ファイルの識別は、ボリュームのシリアル番号とファイルの番号です（`GetFileInformationByHandle`）。
+回ったときは、同じ識別の `webapp-console1.log` の残りを読んでから、新しいファイルを頭から読みます。
+ログは約 5MB で `webapp-console.log`・`webapp-console1.log`・`webapp-console2.log` と回ります（オーナーの PC で確認）。
+
+### ログの形が変わったとき
+
+次のどちらかで、ログの形が変わったとみなします。
+
+- 参加か退出の行の先頭が、時刻の形に合わない（時刻の無い続きの行は数えない）。
+- 参加中でないのに、Slack が ConsentStore で 60 秒続けてマイクを使っている。
+
+変わったとみなした時から、Slack のマイクの使用で検出します（いまの方法）。
+次に参加の行を読めたら、ログでの判定に戻します。
+音声のクリップの録音などで Slack が 60 秒を超えてマイクを使ったときも、マイクでの検出に切り替わります。
+
+### ログから残すもの
+
+ログの行から残すのは、参加と退出の別と、`huddleState` の状態の名前と、行の時刻だけです。
+チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てます。
+記録・デバッグ用のログ・画面には、ログの行の本文を出しません。
+
+## そのほかのデスクトップのアプリ
+
+| アプリ | 信号 | 根拠 |
+| --- | --- | --- |
+| Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っている | クラス名は、オーナーの PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
+| Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている | いまの方法（MTG-001） |
+| Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っている | いまの方法（MTG-001） |
+
+窓のクラス名は `GetClassNameW` で読み、窓の題は読みません。
+参加前のプレビューの窓（`VideoPreviewWndClass`）は数えません。
+プレビューでマイクを使えば、マイクの使用で検出します。
+
+画面の文字を使わずには取れない点です。
+
+| 点 | 理由 |
+| --- | --- |
+| Teams・Discord に、マイクを使わずに参加したこと | マイクを使わない間は、信号が無い。ミュートのときにマイクを使い続けるかは確認不可 |
+| Teams の会議の状態 | Teams の「サードパーティ製アプリの API」は、公式の文書に設定の手順しか無く、通信の形は確認不可。使わない |
+| Discord の通話への参加 | Discord の RPC は、アプリの登録と、承認の前は 50 人までのテスターの登録が要る。使わない |
+
+## 記録とログ
+
+- 記録（MTG-058）は、信号の源ごとの様子と、会議の候補と、確定した出来事を残す。
+- 様子には、再生に要る値（フレームの番号、ブラウザのプロセス ID と起動時刻と終わったこと、参加の行より前から slack.exe が動いているか）を含める。
+- 窓やタブの題、URL のパスとクエリ、Slack のチームやチャンネルの ID、ログの行の本文、フルパスは残さない。
+- 源を足すときは、記録に欄を足す。欄の無い記録は、その源の信号が無かったものとして再生する。
+
+記録の形の名前は `kiroscribe-meeting-signals/1` です。
+これより前の形（`kiroscribe-meeting-record/…`）の記録は、再生しません。
+窓の題による判定を外すまで（会議 4 まで）は、記録に窓の題を残し、zip に入れるときに伏せます。
+
+## PC の外に送るものと信頼の範囲
+
+- 拡張機能・ホスト・Slack のログの読み取りは、PC の外に何も送らない。
+- 会議のサイトのページは、拡張機能と同じ場所で動くため、そのタブのマイクの数を偽れる（影響は自動の録音の開始と停止に限る）。
+- 信号のファイルと Slack のログを書き換えられるのは、同じ Windows のアカウントのプロセスだけ（前提の対象外の条件）。
+
+## 実測で確かめる点
+
+| 点 | 確かめる PR |
+| --- | --- |
+| Slack の MSIX 版と通常の版の、ログの場所 | 会議 2 |
+| Brave で、読み込んだ拡張機能が再起動のあとも残るか。どのキーのホストを起動するか | 会議 3 |
+| Google Meet に、マイクをオフにして参加したときも、使用中のトラックが残るか | 会議 4 |
+| Zen で、隠したタブからも 5 秒ごとの通知が届くか | 会議 4 |
+| Slack・Discord・Teams・Zoom のブラウザ版が、`getUserMedia` で音声のトラックを取るか | 会議 4 |
+| Teams・Discord に、ミュートのまま参加したときに、マイクを使い続けるか | 会議 6 |
+
+Google Meet でトラックが残らないときは、ミュートのままの参加を検出できません。
+そのときは、記録の接続中の数を見て、判定に加えるかを決めます。
+
+## 出典
+
+確認日は、すべて 2026-11-29 です。
+
+| 事実 | 出典 |
+| --- | --- |
+| Chrome のホストの登録先（HKCU の `Software\Google\Chrome\NativeMessagingHosts`。既定の値はマニフェストのフルパス）、マニフェストのキー（`allowed_origins` は `chrome-extension://<ID>/` の形で、ワイルドカードは使えない）、1 件の上限（ホストから 1MB）、Windows で渡す引数（`--parent-window`） | Chrome for Developers「Native messaging」 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging |
+| Chrome 105 以降、`connectNative` でつないでいる間はサービスワーカーを止めない。30 秒の無操作で止める | Chrome for Developers「The extension service worker lifecycle」 https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle |
+| Edge の探す順（Microsoft\Edge、Chromium、Google\Chrome の順。最初に見つけたものだけを読む）と、マニフェストのキー（Chrome と同じ `allowed_origins`） | Microsoft Edge「Native messaging」 https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging |
+| Chrome の名前でない Chromium 系は `Software\Chromium` を先に読み、無ければ `Software\Google\Chrome` を読む。ホストは、既定では `cmd.exe` を通して起動する（ポリシー `NativeHostsExecutablesLaunchDirectly` で、`.exe` を直接起動にできる。既定は false） | Chromium のソース `chrome/browser/extensions/api/messaging/launch_context_win.cc`・`chrome/browser/prefs/browser_prefs.cc`（main） https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/messaging/launch_context_win.cc |
+| Firefox のホストの登録先（HKCU の `SOFTWARE\Mozilla\NativeMessagingHosts`。既定の値はマニフェストの場所）、マニフェストのキー（許す拡張機能は `allowed_extensions` に、アドオンの ID で書く）、起動の引数 | MDN「Native manifests」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests 、MDN「Native messaging」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging |
+| Firefox は登録先を `Software\Mozilla` に決め打ちしている。Zen のソースに、この部分の変更は無い | Firefox のソース `toolkit/components/extensions/NativeManifests.sys.mjs`（main） https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeManifests.sys.mjs 、Zen のソース https://github.com/zen-browser/desktop （`NativeManifests` を含むのは型の定義のファイルだけ） |
+| Firefox 系の背景のスクリプトは、休むときにポートを閉じる。ポートでは休むのを止められない | MDN「Background scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts |
+| `world: MAIN` は Chrome 111・Firefox 128 から | MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts 、browser-compat-data `webextensions/manifest/content_scripts.json` |
+| トラックが `stop()` 以外の理由で終わったときだけ、`ended` のイベントを出す | W3C「Media Capture and Streams」（Candidate Recommendation Draft 2026-11-19） https://www.w3.org/TR/mediacapture-streams/ |
+| WebRTC を使っていない（接続を持たない）ページを 5 分を超えて隠すと、連なったタイマーを 1 分に 1 回まで間引く | Chrome for Developers「Heavy throttling of chained JS timers beginning in Chrome 88」 https://developer.chrome.com/blog/timer-throttling-in-chrome-88 |
+| Firefox の通常の版は、署名の無い拡張機能を入れない。addons.mozilla.org で「自分で配る」（unlisted）の署名を受けられ、利用者はファイルから入れられる | Firefox Extension Workshop「Signing and distribution overview」 https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/ 、「Self-distribution」 https://extensionworkshop.com/documentation/publish/self-distribution/ |
+| Chrome の Windows 版で、レジストリから入れさせる拡張機能は、Chrome ウェブストアのものに限る | Chrome for Developers「Alternative installation methods」 https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions |
+| パッケージ版のアプリが AppData に新しく書くファイルは、利用者ごと・アプリごとの場所に置かれる | Microsoft Learn「Understanding how packaged desktop apps run on Windows」 https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes |
+| 窓のクラス名、プロセスの起動時刻、ファイルの共有の指定、ファイルの識別 | Microsoft Learn `GetClassNameW` https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclassnamew 、`GetProcessTimes` https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes 、`CreateFileW` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew 、`BY_HANDLE_FILE_INFORMATION` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information |
+| Teams の「サードパーティ製アプリの API」の文書は、設定の手順だけ | Microsoft サポート「Connect to third-party devices in Microsoft Teams」 https://support.microsoft.com/en-us/office/connect-to-third-party-devices-in-microsoft-teams-aabca9f2-47bb-407f-9f9b-81a104a883d6 |
+| Discord の RPC は、承認の前はテスター（50 人まで）にしか使わせない | Discord Developer Docs「RPC」 https://discord.com/developers/docs/topics/rpc |
