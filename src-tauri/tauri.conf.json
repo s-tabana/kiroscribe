@@ -42,8 +42,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/meeting/browser-host/": "browser-host/",
-      "resources/meeting/browser-extension/": "browser-extension/"
+      "../browser-extension/": "browser-extension/",
+      "resources/meeting/browser-host/kiroscribe-meeting-host.exe": "browser-host/kiroscribe-meeting-host.exe"
     },
     "windows": {
       "nsis": {

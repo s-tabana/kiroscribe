@@ -1,4 +1,5 @@
 fn main() {
+    ensure_meeting_host_placeholder();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
@@ -15,6 +16,20 @@ fn main() {
         embed_windows_manifest();
     }
     tauri_build::try_build(attributes).expect("tauri-build の実行に失敗しました");
+}
+
+/// 同梱するホストのパスを、tauri-build が見つけられるようにする。
+/// `tauri build` の前処理が本物の実行ファイルを置く。テストでは、まだ無ければ空のファイルを作る。
+fn ensure_meeting_host_placeholder() {
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let host = manifest_dir.join("resources/meeting/browser-host/kiroscribe-meeting-host.exe");
+    if host.exists() {
+        return;
+    }
+    if let Some(parent) = host.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&host, []);
 }
 
 /// `windows-app-manifest.xml`（tauri-build の既定のマニフェストと同じ内容）を、実行ファイルに埋め込む。
