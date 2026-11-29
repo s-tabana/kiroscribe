@@ -1010,18 +1010,18 @@ mod tests {
         fs::write(&older, leave_line()).unwrap();
         fs::write(&newer, "info: ready\n").unwrap();
         fs::write(&regular, join_line()).unwrap();
-        File::open(&older)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
-            .unwrap();
-        File::open(&newer)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(20))
-            .unwrap();
-        File::open(&regular)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(30))
-            .unwrap();
+        // Windows では、読み取り専用で開いたファイルの更新時刻を変えられない。
+        let touch = |path: &Path, secs: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        touch(&older, 10);
+        touch(&newer, 20);
+        touch(&regular, 30);
         let mut search = SlackWatcher::with_roots(local, root.path().join("roaming"));
         assert!(
             search.poll(0, false, Some(0)).view.in_huddle(),
