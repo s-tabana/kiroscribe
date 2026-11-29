@@ -16,13 +16,8 @@ fn open_meeting_extension_opens_the_chromium_folder_and_the_signed_xpi_folder() 
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(lines.len(), 2, "開くフォルダは 2 つ");
-    let names = |line: &str| -> Vec<&str> {
-        line.split(['/', '\\'])
-            .filter(|part| !part.is_empty())
-            .collect()
-    };
-    let chromium = names(lines[0]);
-    let firefox = names(lines[1]);
+    let chromium = path_names(lines[0]);
+    let firefox = path_names(lines[1]);
     assert_eq!(
         chromium.last().copied(),
         Some("browser-extension"),
@@ -42,4 +37,10 @@ fn open_meeting_extension_opens_the_chromium_folder_and_the_signed_xpi_folder() 
     let body = returned.to_string();
     assert!(!body.contains('\\'), "状態にパスを入れない");
     assert_eq!(returned["slack"], "log");
+}
+
+fn path_names(line: &str) -> Vec<&str> {
+    line.split(|ch: char| ch == '/' || ch == '\\')
+        .filter(|part| !part.is_empty())
+        .collect()
 }
