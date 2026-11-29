@@ -402,8 +402,8 @@ mod tests {
             text: "資料は https://example.test/資料?token=TEXTSECRET を見て".into(),
             previous: vec![(Speaker::Me, "前に https://docs.example.test/d#key=PREVSECRET を貼った".into())],
         });
-        for secret in ["TITLESECRET", "TEXTSECRET", "PREVSECRET", "pwd=", "token="] {
-            assert!(!judge.contains(secret), "{secret}: {judge}");
+        for marker in ["TITLESECRET", "TEXTSECRET", "PREVSECRET", "pwd=", "token="] {
+            assert!(!judge.contains(marker), "判定の要求に、除くべきクエリが残っています");
         }
         assert!(judge.contains("https://meet.example.test/abc") && judge.contains("https://example.test/資料"), "{judge}");
 
@@ -412,8 +412,8 @@ mod tests {
             "https://example.test/表?k=TARGETSECRET",
             &[candidate("https://example.test/題名?id=CANDSECRET", Some("本文 https://example.test/抜粋?t=EXCERPTSECRET"))],
         );
-        for secret in ["UTTERSECRET", "TARGETSECRET", "CANDSECRET", "EXCERPTSECRET"] {
-            assert!(!select.contains(secret), "{secret}: {select}");
+        for marker in ["UTTERSECRET", "TARGETSECRET", "CANDSECRET", "EXCERPTSECRET"] {
+            assert!(!select.contains(marker), "選択の要求に、除くべきクエリが残っています");
         }
         assert!(select.contains("発言: https://wiki.example.test/x の続き\n"), "{select}");
     }
