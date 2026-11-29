@@ -22,7 +22,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 利用者の端末 | Windows 10・11 の 64 ビットの PC。管理者の権限なしで、ユーザーごとの場所に入れる。オーナーは自宅の PC と会社の PC で使う | REL-001、[実機チェックリスト](../release-checklist.md)の準備 |
 | 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-001・MTG-002 |
 | 会議の検出の基準 | オーナーの Windows の PC での動作を基準にする（ブラウザは Zen と Brave、Slack は Microsoft Store 版）。ほかの PC での確認は、基準の PC で動いてから行う | [会議の検出の設計](../meeting-detection.md) |
-| ブラウザ | 検出の作り替えのあとは、Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [予定の仕様](planned/mtg.md)の MTG-042・MTG-048 |
+| ブラウザ | 検出の作り替えのあとは、Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042、[予定の仕様](planned/mtg.md)の MTG-048 |
 | CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`）。Linux は開発とテストだけに使い、配布しない | `.github/workflows/` |
 | 実機の確認 | オーナーが用意する Windows の PC | [実機チェックリスト](../release-checklist.md) |
 
@@ -54,7 +54,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 
 会議の相手の発言、資料の中身、AI の応答、ヘルプとリリースノートの本文は、信頼しません（SEC-006〜SEC-009）。
 会議のサイトのページは、拡張機能と同じ場所で動くため、拡張機能への通知を偽れます。
-偽れるのはそのタブのマイクの数だけで、影響は自動の録音の開始と停止に限ります（[予定の仕様](planned/mtg.md)の MTG-043）。
+偽れるのはそのタブのマイクの数だけで、影響は自動の録音の開始と停止に限ります（MTG-043）。
 更新のファイルは、署名を確かめてから使います（SEC-010）。
 
 オーナーの Cloudflare の入口に届くデバッグ用のログ（zip と、その中のファイル名・大きさ・本文）も、信頼しません。

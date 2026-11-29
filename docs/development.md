@@ -10,6 +10,8 @@ src-tauri/     Tauri アプリ（コマンドとイベント）
 e2e/           実際のアプリを起動して操作するテスト（E2E）と、そのための模擬サーバー
 src/           画面（React + TypeScript）
 scripts/       リリース用のスクリプト・仕様とテストの対応の検査と、そのテスト
+browser-extension/  会議のページでマイクの数を数える拡張機能
+crates/meeting-host/  Native Messaging のホスト（本体とは別の実行ファイル）
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
@@ -43,6 +45,84 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ```
 
 `--config scripts/tauri.ci.conf.json` は、更新用の署名を付けずにビルドするための指定です。付けないと、署名鍵（`TAURI_SIGNING_PRIVATE_KEY`）がないというエラーで止まります。
+
+## 拡張機能と Native Messaging のホスト
+
+会議のページのマイクの数を、この PC の Kiroscribe へ渡す部品です。
+判定には、まだ使いません。
+
+| 場所 | 内容 |
+| --- | --- |
+| `browser-extension/` | 拡張機能のソース。Chromium 系と Firefox 系で同じもの |
+| `crates/meeting-host/` | ホストの crate。本体とは別の実行ファイル |
+| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | 署名した xpi。あるときだけインストーラに入る |
+
+`npm run tauri build` は、画面のビルドのあとでホストをリリースビルドし、同梱用のフォルダへコピーします。
+ホストだけを作るときは、次です。
+
+```bash
+cargo build -p kiroscribe-meeting-host --release
+node scripts/check-browser-extension.mjs
+```
+
+拡張機能の版は、`package.json` の `version` と同じにします。
+違っていれば、上の検査が失敗します。
+
+リリース用のビルドは、起動のたびにホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写し、マニフェストと 4 つのキーを揃えます。
+中身が同じなら、書き直しません。
+失敗しても、アプリの起動は続けます。
+一時ファイルは、成功したときも失敗したときも残しません。
+デバッグビルドは、利用者の登録を書き換えないため、登録しません。
+E2E テスト用のビルドは、作業フォルダの `registerNativeHost` が true のときだけ登録します。
+
+アンインストーラは、更新の入れ替えを除き、同梱のホストに `--uninstall` を渡します。
+4 つのキーと、2 つのマニフェストと、写したホストを消します。
+信号のファイルは残します。
+
+### Zen の署名
+
+Firefox 系は、署名した xpi をファイルから入れます。
+このリポジトリの作業では、署名しません。
+オーナーが次を用意してから、スクリプトを実行します。
+
+1. addons.mozilla.org のアカウントを作る。
+2. API の鍵（JWT の issuer と secret）を発行する。発行の手順は Extension Workshop の「Obtain your API key」にある（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/
+3. 鍵は環境変数 `WEB_EXT_API_KEY` と `WEB_EXT_API_SECRET` に置く。リポジトリ、コマンドの引数、CI のログには置かない。
+4. Node.js の LTS で `npm install --global web-ext` を実行する。`web-ext` 8 以降は `--channel` が必須（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+
+```bash
+node scripts/sign-browser-extension.mjs
+```
+
+スクリプトは `web-ext sign --channel=unlisted` を実行し、署名した xpi を同梱の場所へ置きます。
+鍵は引数に渡しません。
+出力に鍵が出た場合は、`***` に置き換えてから表示します。
+拡張機能の中身を変えたあとは、製品の版を上げます。`browser-extension/manifest.json` の `version` も、`package.json` と同じ値にします。そのあと、もう一度署名します。
+
+署名した xpi が無い間は、Zen で一時的なアドオンとして読み込みます。
+ブラウザを終了すると外れます。
+手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+
+Chromium 系は、インストール先の `browser-extension` フォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込みます。
+ID は `ldlikfibapfckllmljjnjomcjpjhiilh` です。
+Firefox 系の ID は `meeting-signals@kiroscribe.invalid` です。
+
+収集の宣言は `browsingActivity` だけです。
+ホスト名を、ブラウザの外のプログラムへ渡すためです。
+PC の外には送りません。
+新しい拡張機能は、2025-11-03 以降この宣言が要ります（確認日 2026-11-29）。
+https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/
+宣言の画面は Firefox 140 以降なので、`strict_min_version` は 140.0 です。
+
+### 登録先
+
+確認日は 2026-11-29 です。
+
+| 事実 | 出典 |
+| --- | --- |
+| Chrome は HKCU の `Software\Google\Chrome\NativeMessagingHosts\<名前>` の既定の値に、マニフェストのフルパスを書く。`allowed_origins` は `chrome-extension://<ID>/` で、ワイルドカードは使えない。標準入力は 4 バイトの長さのあとに JSON。Windows では入出力をバイナリにする。ホストからブラウザへの 1 件は 1MB まで | Chrome for Developers「Native messaging」 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging |
+| Edge は `Software\Microsoft\Edge`、`Software\Chromium`、`Software\Google\Chrome` の順で、最初に見つけたものだけを読む | Microsoft Edge「Native messaging」 https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging |
+| Firefox は HKCU の `Software\Mozilla\NativeMessagingHosts\<名前>` を読む。許す拡張機能は `allowed_extensions` にアドオンの ID で書く | MDN「Native manifests」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests |
 
 ## 仕様とテスト
 
@@ -152,7 +232,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
 
 リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
-1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
+1. **バージョンを上げる。** `package.json` の `version`、`Cargo.toml` の `[workspace.package]` の `version`、`browser-extension/manifest.json` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
 
    ```bash
    npm install --package-lock-only   # package-lock.json

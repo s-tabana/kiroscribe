@@ -9,6 +9,7 @@ mod meeting_watch;
 mod error;
 mod help;
 mod log_submit;
+mod native_host;
 #[cfg(test)]
 mod ipc_tests;
 mod recording;
@@ -94,6 +95,7 @@ pub fn run() {
                 eprintln!("タスクトレイを作成できませんでした: {err}");
             }
             background::apply_settings(&handle, &settings);
+            native_host::register_on_startup(&handle);
             meeting_watch::spawn(handle.clone());
             recording_check::spawn(handle.clone());
             update::spawn_auto_check(handle.clone());

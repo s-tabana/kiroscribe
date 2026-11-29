@@ -2,7 +2,7 @@
 
 自動テストでは確かめられない項目（[仕様一覧](spec/README.md)で種類に「手動」がある項目）を、リリースのたびに実機で確かめるための手順です。各手順の末尾に、対応する仕様の ID を書いています。種類に「手動」がある項目がすべてここに載っていることは、`scripts/check-spec-coverage.mjs` が確かめます。
 
-- 所要時間の目安: 全部で約 35 分（準備を含む）。本物のサービスでの会議の自動検出（A-4）が 10 分で、いちばん長い。ほかに、長い録音の確認（A-5）で約 65 分待つ（操作は 3 分。待つ間は、録音を使わない作業をしてよい）。
+- 所要時間の目安: 全部で約 40 分（準備を含む）。本物のサービスでの会議の自動検出（A-4）が 10 分で、いちばん長い。ほかに、長い録音の確認（A-5）で約 65 分待つ（操作は 3 分。待つ間は、録音を使わない作業をしてよい）。
 - 結果は、手順ごとに「OK／NG（起きたこと）」を残します。NG が 1 つでもあれば、リリースを止めます。
 - 手順のうち、あとで自動テストに置き換えられるものには「自動化の候補」と書いています。置き換えたら、仕様一覧の種類から「手動」を外し、この一覧からも消します。
 - プロキシを通さないと外部に出られない環境での動作は、この一覧の対象外です（仕様一覧の「エラーの扱い」に、未検証の項目として書いています）。
@@ -75,6 +75,27 @@
 
 対応: SET-020
 
+### A-7. 拡張機能とホストの登録（5 分）
+
+ブラウザは閉じてから、アンインストールします。
+
+1. Kiroscribe を起動する。
+2. 次の 4 つのキー（HKCU）の既定の値が、それぞれのマニフェストのフルパスであることを確かめる。`Software\Google\Chrome\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Microsoft\Edge\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Chromium\NativeMessagingHosts\dev.kiroscribe.meeting_signals`、`Software\Mozilla\NativeMessagingHosts\dev.kiroscribe.meeting_signals`。
+3. `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\` に `chromium.json` と `firefox.json` があり、どちらも今の版のホストを指すことを確かめる。
+4. アンインストールする。4 つのキーと `browser-host` が消え、`browser-signals` は残ることを確かめる。
+
+署名した xpi が同梱されているときは、Zen の「ファイルからアドオンをインストール」で `browser-extension\signed\kiroscribe-meeting-signals.xpi` を入れる。
+ID が `meeting-signals@kiroscribe.invalid` であることを確かめる。
+署名した xpi が無い間は、Zen の `about:debugging#/runtime/this-firefox` で「一時的なアドオンを読み込む」を選び、インストール先の `browser-extension\manifest.json` を指定する。
+ブラウザを終了すると外れる。
+次に確かめる前に、もう一度読み込む。
+
+作り替えのあと最初の 1 回は、Brave の `brave://extensions` でデベロッパー モードをオンにし、インストール先の `browser-extension` を「パッケージ化されていない拡張機能」として読み込む。
+ID が `ldlikfibapfckllmljjnjomcjpjhiilh` であることを確かめる。
+Brave を終了して起動し直し、拡張機能が残るかと、`browser-signals\signals.jsonl` に `hello` が届くかを記録する。
+
+対応: MTG-045
+
 ## 公開の直後
 
 公開の直後の確認は、リリースのワークフローが行います（利用者のアプリが見る latest.json が新しいバージョンを指し、そこから取得したインストーラが、ビルドしたものと同じで、署名をアプリの公開鍵と 1 つ前のリリースの公開鍵で検証できること。ビルドの来歴の証明も確かめます）。確かめられなければ、ワークフローがリリースをプレリリースに戻して、利用者のアプリに配られないようにします。
@@ -91,3 +112,4 @@
 | A-4 本物のサービスでの会議の自動検出 | 10 分 | MTG-023、POP-001 |
 | A-5 長い録音の確認 | 3 分（待ち時間 約 65 分） | REC-026 |
 | A-6 デバッグ用のログの提出 | 3 分 | SET-020 |
+| A-7 拡張機能とホストの登録 | 5 分 | MTG-045 |

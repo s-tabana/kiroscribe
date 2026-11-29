@@ -10,6 +10,13 @@ import os from "node:os";
 import path from "node:path";
 
 export const PRODUCT_NAME = "Kiroscribe";
+export const NATIVE_HOST_NAME = "dev.kiroscribe.meeting_signals";
+export const NATIVE_HOST_KEYS = [
+  `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Mozilla\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+];
 export const UNINSTALL_KEY = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${PRODUCT_NAME}`;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -27,6 +34,24 @@ export function parseRegQuery(output) {
     values[name] = type === "REG_DWORD" ? Number.parseInt(raw, 16) : raw;
   }
   return values;
+}
+
+/** キーの既定の値。日本語の「(既定)」と英語の「(Default)」のどちらでも読む */
+export function registryDefault(key) {
+  const values = readRegistry(key);
+  if (!values) return null;
+  return values["(Default)"] ?? values["(既定)"] ?? null;
+}
+
+/** 起動時に写すホストと、信号のファイル */
+export function nativeHostFiles() {
+  const root = path.join(process.env.LOCALAPPDATA, "dev.kiroscribe.desktop", "browser-host");
+  return {
+    root,
+    chromium: path.join(root, "chromium.json"),
+    firefox: path.join(root, "firefox.json"),
+    signals: path.join(process.env.LOCALAPPDATA, "dev.kiroscribe.desktop", "browser-signals", "signals.jsonl"),
+  };
 }
 
 /** レジストリのキーの値を読む。キーがなければ null */

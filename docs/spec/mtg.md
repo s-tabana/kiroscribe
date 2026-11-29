@@ -36,3 +36,20 @@
 
 - **MTG-040** ［単体］ 会議の検出は、信号の源（マイクの使用、窓の題）ごとに、いま参加中の会議の候補を作り、候補に開始の確定（MTG-007）・終了（MTG-008）・優先（MTG-006）・切り替え（MTG-010）を当てはめる。候補は、サービス（Google Meet・Slack ハドル・Zoom・Teams・Discord）と識別を持つ。識別は、窓の題によるブラウザの会議ではそのブラウザの実行ファイル、マイクの使用によるデスクトップのアプリではそのアプリとする。
 - **MTG-041** ［単体］ 始まったデスクトップの会議は、そのアプリのマイクの使用の候補がある間、続いているとみなす。優先（MTG-006）で選んだ候補が始まった会議と同じサービスである間も、続いているとみなす。ほかのサービスの候補だけがあるときは、続きにしない（別のアプリがマイクを使っているときも、続きにしない）。識別が同じでも、サービスが違う候補は、それだけでは続きにしない。ブラウザの会議が、会議の候補が無くても始めたブラウザのマイクの使用で続く扱いは、MTG-009 のまま。
+
+## 拡張機能とホスト
+
+判定には、まだ使わない。対象のサイトは次のとおり。
+
+| ホスト名 | サービス |
+| --- | --- |
+| `meet.google.com` | Google Meet |
+| `app.slack.com` | Slack ハドル |
+| `discord.com` | Discord |
+| `teams.microsoft.com`・`teams.live.com`・`teams.cloud.microsoft` | Teams |
+| `zoom.us` のサブドメイン（`app.zoom.us` など。`zoom.us` そのものは含まない） | Zoom |
+
+- **MTG-042** ［単体］ 拡張機能（Manifest V3。Chromium 系と Firefox 系で同じもの）は、対象のサイトのページの中（`world: MAIN`、すべてのフレーム）で `getUserMedia` を包み、返した音声のトラックのうち `readyState` が `ended` でないものを、フレームごとのマイクの数として数える。ミュート（`enabled` が false）のトラックも数える。`stop()` で終えたトラックは `ended` のイベントを出さないため、0.5 秒ごとに `readyState` を確かめる。`RTCPeerConnection` のうち `connectionState` が `connected` のものの数（接続中の数）も数える。
+- **MTG-043** ［単体］ 拡張機能が Native Messaging のホストに送るのは、次の通知だけ: 背景のスクリプトがホストにつないだとき（`hello`。拡張機能の版）、対象のサイトのフレームでページが始まったとき（`page-start`）、マイクの数か接続中の数が変わったときと、マイクの数が 1 以上の間の 5 秒ごと（`mics`。マイクの数と接続中の数）、タブが対象のサイトから別のサイトに移ったとき（`tab-left`）、対象のサイトを開いていたタブを閉じたとき（`tab-closed`）。タブの番号・フレームの番号・ホスト名は、背景のスクリプトが送り元（`sender`）から付ける。ページから届いた値のうち、使うのはマイクの数と接続中の数だけ。URL のパスとクエリ、窓やタブの題、音声、会議の名前は送らない。
+- **MTG-044** ［単体・結合］ Native Messaging のホスト（Kiroscribe の本体とは別の実行ファイル）は、届いた通知のうち、1 件が 1MB 以下で、種類・番号・ホスト名の形が合うものだけを、受け取った時刻と、ブラウザの実行ファイルの名前とプロセス ID と起動時刻（ホストの親のプロセス。`cmd.exe` ならその親）を付けて、`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl` に 1 行ずつ追記する。複数のホストは、名前付きのミューテックスで順に書く。ファイルが 1MB を超えたら `signals.1.jsonl` に名前を変え、変える前のファイルにあった `hello` の行のうち、ブラウザのプロセスごとに最後のものを新しいファイルの頭に写してから、新しいファイルに書く。標準出力には書かない。 追記する 1 行は、`receivedAt`（受け取った時刻。UTC）、`browser`（`exe` は実行ファイルの名前、`pid`、`startedAt`）、`message`（届いた通知）を持つ。
+- **MTG-045** ［結合・手動］ Kiroscribe は起動のたびに、同梱のホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` に写し、`browser-host\` にホストのマニフェスト（名前 `dev.kiroscribe.meeting_signals`、`path` はその版のホストの実行ファイルのフルパス）を 2 つ置く: Chromium 系用の `chromium.json`（`allowed_origins` に `chrome-extension://<Chromium 系の拡張機能の ID>/` だけ）と、Firefox 系用の `firefox.json`（`allowed_extensions` に Firefox 系の拡張機能の ID だけ）。HKCU の `Software\Google\Chrome`・`Software\Microsoft\Edge`・`Software\Chromium` の下の `NativeMessagingHosts\dev.kiroscribe.meeting_signals` の既定の値に `chromium.json` のフルパスを、`Software\Mozilla` の下の同じ名前のキーに `firefox.json` のフルパスを書く。マニフェストの中身とキーの値が同じなら書き直さない。マニフェストは一時ファイルに書いてから置き換え、失敗したときは一時ファイルを消す。使われていない古い版のホストは消す。アンインストールすると、4 つのキーと 2 つのマニフェストとホストが消える。 信号のファイルは消さない。登録に失敗しても起動は続ける。一時ファイルは、成功したときも失敗したときも残さない。
