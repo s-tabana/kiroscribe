@@ -827,14 +827,14 @@ pub mod windows_observer {
     /// 見えているトップレベル窓のクラス名だけを調べ、zoom.exe の会議の窓があるかを返す。題は読まない。
     fn scan_zoom_meeting_window() -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-        let mut collect = Vec::new();
+        let mut collect: Vec<ListedWindow> = Vec::new();
         unsafe {
-            EnumWindows(Some(collect_window), &mut collect as *mut _ as isize);
+            EnumWindows(Some(collect_window), &mut collect as *mut Vec<ListedWindow> as isize);
         }
         let mut cache = HashMap::new();
         let described: Vec<(String, String)> = collect
             .into_iter()
-            .map(|row| (process_exe(row.pid, &mut cache), row.class))
+            .map(|row: ListedWindow| (process_exe(row.pid, &mut cache), row.class))
             .collect();
         super::has_zoom_meeting_window(
             described
@@ -949,9 +949,8 @@ pub mod windows_observer {
         // [MTG-020]
         #[test]
         fn observe_does_not_fail() {
-            // 実際のレジストリとウィンドウを読んでもパニックしない
+            // 実際のレジストリと、Zoom の会議の窓のクラス名を読んでもパニックしない。題は読まない。
             let _ = observe();
-            let _ = list_windows();
         }
     }
 }
