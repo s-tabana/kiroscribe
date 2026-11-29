@@ -4,9 +4,9 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { inflateRawSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readZip as readZipEntries } from "./lib/zip.mjs";
 import { UsageError, isMain, run } from "./lib/cli.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -73,26 +73,20 @@ export function checkBrowserExtension(root) {
   return { problems, signed };
 }
 
-/** 署名以外のファイルを、ZIP のローカルヘッダから読む（ZIP64 は扱わない） */
+/** 署名以外のファイルを、ZIP の中央ディレクトリから読む（ZIP64 は扱わない）。
+ * 署名した xpi は data descriptor を使う。ローカルヘッダの大きさは 0 なので、そこからは読めない。
+ */
 export function readZip(bytes) {
+  let entries;
+  try {
+    entries = readZipEntries(bytes);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new UsageError(`署名した xpi を読めません: ${message}`);
+  }
   const files = new Map();
-  let offset = 0;
-  while (offset + 30 <= bytes.length) {
-    if (bytes.readUInt32LE(offset) !== 0x04034b50) break;
-    const method = bytes.readUInt16LE(offset + 8);
-    const compressedSize = bytes.readUInt32LE(offset + 18);
-    const nameLength = bytes.readUInt16LE(offset + 26);
-    const extraLength = bytes.readUInt16LE(offset + 28);
-    const nameStart = offset + 30;
-    const dataStart = nameStart + nameLength + extraLength;
-    const name = bytes.subarray(nameStart, nameStart + nameLength).toString("utf8");
-    const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
-    let data;
-    if (method === 0) data = Buffer.from(compressed);
-    else if (method === 8) data = inflateRawSync(compressed);
-    else throw new UsageError(`署名した xpi の圧縮（${method}）は読めません`);
+  for (const [name, data] of entries) {
     if (!name.startsWith("META-INF/")) files.set(name, data);
-    offset = dataStart + compressedSize;
   }
   return files;
 }

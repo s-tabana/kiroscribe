@@ -206,3 +206,41 @@ test("[MTG-043] sendMessage の失敗では、ページからの通知を止め�
   };
   vm.runInContext(call, sandbox);
 });
+
+test("[MTG-043] ホストとの接続が切れたときは lastError を読む", () => {
+  const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
+  let reads = 0;
+  let lastError = { message: "ホストが無い" };
+  let disconnect = null;
+  const api = {
+    runtime: {
+      getManifest: () => ({ version: "0.4.3" }),
+      connectNative() {
+        return {
+          postMessage() {},
+          onDisconnect: {
+            addListener(fn) {
+              disconnect = fn;
+            },
+          },
+        };
+      },
+      onMessage: { addListener() {} },
+      get lastError() {
+        reads += 1;
+        return lastError;
+      },
+    },
+    tabs: {
+      onUpdated: { addListener() {} },
+      onRemoved: { addListener() {} },
+    },
+  };
+  sandbox.startMeetingSignals(api);
+  assert.equal(typeof disconnect, "function");
+  disconnect();
+  assert.equal(reads, 1);
+  lastError = null;
+  disconnect();
+  assert.equal(reads, 2);
+});

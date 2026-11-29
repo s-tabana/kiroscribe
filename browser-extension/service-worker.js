@@ -81,7 +81,10 @@
     if (port) return port;
     port = api.runtime.connectNative(HOST_NAME);
     port.onDisconnect.addListener(function () {
+      // 失敗は lastError に入る。読まないと、未処理のエラーとして残る。
+      var failure = api.runtime.lastError;
       port = null;
+      if (failure) return;
     });
     return port;
   }

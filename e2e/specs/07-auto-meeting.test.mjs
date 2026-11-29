@@ -10,7 +10,7 @@ import { barButton, closeSettings, noteTitles, openSettings, pressBarButton, sav
 import { ANTHROPIC_KEY, OPENAI_KEY } from "../lib/mock-server.mjs";
 import { dragWindow } from "../lib/uia.mjs";
 import { byText } from "../lib/webdriver.mjs";
-import { readZip } from "../lib/zip.mjs";
+import { readZip } from "../../scripts/lib/zip.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
