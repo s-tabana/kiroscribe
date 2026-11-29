@@ -29,6 +29,9 @@ import {
   machineAutostartCommand,
   removeAutostartCommand,
   setAutostartCommand,
+  nativeHostFiles,
+  NATIVE_HOST_KEYS,
+  registryDefault,
   shortcuts,
   splitCommand,
   uninstall,
@@ -100,7 +103,7 @@ async function waitForUpdatedLaunch(ctx, { oldPid, launchesBefore }) {
   });
 }
 
-test("[REL-001][REL-010] インストーラで入れると、アプリと機能の一覧・スタートメニューに出て、そのバージョンのアプリが起動する", async (ctx) => {
+test("[REL-001][REL-010][MTG-045] インストーラで入れると、アプリと機能の一覧・スタートメニューに出て、そのバージョンのアプリが起動する", { config: { registerNativeHost: true } }, async (ctx) => {
   // 管理者の権限を求めない作り（UAC の確認が出ない）: インストーラのマニフェストが asInvoker
   const manifest = /<requestedExecutionLevel\s+level=["']([A-Za-z]+)["']/.exec(fs.readFileSync(build.old.installer).toString("latin1"));
   assert.equal(manifest?.[1], "asInvoker", "インストーラが管理者の権限を求める作りになっている");
@@ -113,6 +116,15 @@ test("[REL-001][REL-010] インストーラで入れると、アプリと機能�
   assert.equal(fileVersion(info.exe), OLD);
   assert.ok(fs.existsSync(info.uninstaller), `アンインストーラがありません: ${info.uninstaller}`);
   assert.ok(fs.existsSync(shortcuts().startMenu), `スタートメニューのショートカットがありません: ${shortcuts().startMenu}`);
+  const hostExe = path.join(info.installLocation, "browser-host", "kiroscribe-meeting-host.exe");
+  const extensionManifest = path.join(info.installLocation, "browser-extension", "manifest.json");
+  assert.ok(fs.existsSync(hostExe), "同梱のホストがありません");
+  assert.ok(fs.statSync(hostExe).size > 0, "同梱のホストが空です");
+  assert.ok(fs.existsSync(extensionManifest), "同梱の拡張機能がありません");
+  assert.ok(fs.statSync(extensionManifest).size > 0, "同梱の拡張機能が空です");
+  const signedXpi = path.join(info.installLocation, "browser-extension", "signed", "kiroscribe-meeting-signals.xpi");
+  assert.ok(fs.existsSync(signedXpi), "同梱の署名した xpi がありません");
+  assert.ok(fs.statSync(signedXpi).size > 0, "同梱の署名した xpi が空です");
 
   const session = await launchInstalled(ctx);
   await openSettings(session);
@@ -120,6 +132,10 @@ test("[REL-001][REL-010] インストーラで入れると、アプリと機能�
   const launch = ctx.work.launches().at(-1);
   assert.equal(launch.version, OLD);
   assert.ok(sameFile(launch.exe, info.exe), launch.exe);
+  await waitFor(() => NATIVE_HOST_KEYS.every((key) => registryDefault(key)), { timeout: 30_000, message: "Native Messaging の 4 つのキーができる" });
+  const host = nativeHostFiles();
+  assert.ok(fs.existsSync(host.chromium), "Chromium 系のマニフェストがありません");
+  assert.ok(fs.existsSync(host.firefox), "Firefox 系のマニフェストがありません");
 });
 
 /** 設定画面のチェックを切り替えて保存する */
@@ -289,10 +305,18 @@ test("[REL-009] 入っている版の上に新しいインストーラを実行�
   await session.waitForText(sel.settingsDialog, `Kiroscribe ${NEW}`);
 });
 
-test("[REL-011] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", async () => {
+test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
   const info = installed() ?? (await install(build.old.installer));
+  const session = await launchInstalled(ctx);
+  await openSettings(session);
+  await session.waitForText(sel.settingsDialog, "Kiroscribe");
+  await waitFor(() => NATIVE_HOST_KEYS.every((key) => registryDefault(key)), { timeout: 30_000, message: "Native Messaging の登録ができる" });
+  await ctx.stop();
   // アプリが自動起動に登録した状態にしておく（TRY-009）
   setAutostartCommand(`${info.exe} --autostart`);
+  const host = nativeHostFiles();
+  fs.mkdirSync(path.dirname(host.signals), { recursive: true });
+  fs.writeFileSync(host.signals, "keep\n");
   // 製品のデータの場所（%APPDATA%\<識別子>）に印を置き、アンインストールで消えないことを確かめる。
   // 本物のデータがある PC では、触らずに確かめを省く
   const dataDir = path.join(process.env.APPDATA, "dev.kiroscribe.desktop");
@@ -310,7 +334,11 @@ test("[REL-011] アンインストールすると、アプリ・一覧の情報�
     assert.equal(fs.existsSync(shortcuts().desktop), false, "デスクトップのショートカットが残っています");
     assert.equal(autostartCommand(), null, "自動起動の登録が残っています（サインインのたびに、ないアプリを起動しようとする）");
     if (checkData) assert.ok(fs.existsSync(marker), "アンインストールで、アプリのデータが消えた");
+    for (const key of NATIVE_HOST_KEYS) assert.equal(registryDefault(key), null, `登録が残っています: ${key}`);
+    assert.equal(fs.existsSync(host.root), false, "写したホストが残っています");
+    assert.equal(fs.readFileSync(host.signals, "utf8"), "keep\n");
   } finally {
     if (checkData) fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(host.signals, { force: true });
   }
 });

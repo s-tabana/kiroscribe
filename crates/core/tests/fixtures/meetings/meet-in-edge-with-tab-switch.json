@@ -1,64 +1,106 @@
 {
-  "format": "kiroscribe-meeting-record/1",
+  "format": "kiroscribe-meeting-signals/1",
   "appVersion": "0.3.0",
   "ownExe": "kiroscribe.exe",
   "entries": [
     {
       "at": 1795000000000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "msedge.exe",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "msedge.exe",
+              "inUse": false
+            }
+          ]
+        }
       }
     },
     {
       "at": 1795000010000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "msedge.exe",
-            "inUse": true
-          }
-        ],
-        "windows": [
-          {
-            "exe": "msedge.exe",
-            "title": "Meet - abc-defg-hij and 2 more pages - Personal - Microsoft​ Edge"
-          }
-        ]
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "msedge.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "browser": {
+          "processes": [
+            {
+              "exe": "msedge.exe",
+              "pid": 100,
+              "startedAt": "2026-11-29T00:00:00.000Z",
+              "helloVersion": "0.4.3",
+              "tabs": [
+                {
+                  "tabId": 1,
+                  "frames": [
+                    {
+                      "frameId": 0,
+                      "host": "meet.google.com",
+                      "micCount": 1,
+                      "connectionCount": 1,
+                      "notifiedAtMs": 1795000010000
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
       }
     },
     {
       "at": 1795000040000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "msedge.exe",
-            "inUse": true
-          }
-        ],
-        "windows": [
-          {
-            "exe": "msedge.exe",
-            "title": "資料 - Google ドキュメント and 2 more pages - Personal - Microsoft​ Edge"
-          }
-        ]
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "msedge.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "browser": {
+          "processes": [
+            {
+              "exe": "msedge.exe",
+              "pid": 100,
+              "startedAt": "2026-11-29T00:00:00.000Z",
+              "helloVersion": "0.4.3",
+              "tabs": [
+                {
+                  "tabId": 1,
+                  "frames": [
+                    {
+                      "frameId": 0,
+                      "host": "meet.google.com",
+                      "micCount": 1,
+                      "connectionCount": 1,
+                      "notifiedAtMs": 1795000040000
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
       }
     },
     {
       "at": 1795000090000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "msedge.exe",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "msedge.exe",
+              "inUse": false
+            }
+          ]
+        }
       }
     }
   ],
@@ -66,5 +108,5 @@
     "started:googleMeet",
     "ended:googleMeet"
   ],
-  "description": "Edge の Google Meet。会議中に別のタブへ切り替えても（マイクは使ったまま）続き、抜けると終わる。Edge のタイトルの末尾には、見えない空白（U+200B）が入る"
+  "description": "Edge の Google Meet。別のタブを表示しても、Meet のタブのマイクが残っている間は続き、マイクが 0 になると終わる"
 }

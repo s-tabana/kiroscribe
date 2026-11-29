@@ -366,7 +366,7 @@ describe("SettingsDialog: API キーの欄", () => {
 });
 
 describe("SettingsDialog: デバッグ用のログ", () => {
-  it("[LOG-011][MTG-026] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
+  it("[LOG-011][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");
@@ -376,12 +376,9 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前と、マイクを使っているブラウザのタブの名前）/)).toBeInTheDocument();
+    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）/)).toBeInTheDocument();
     expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。/)).toBeInTheDocument();
-    // タブの名前に、会議でないページやメールの件名が入りうることと、人に渡す前に確かめることを添える
-    expect(
-      screen.getByText(/会議でないページやメールの件名も入ることがあります。人に渡す前に、zip を開いて、見せたくない内容がないか確かめてください。/),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
 
   it("[LOG-011] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
@@ -483,7 +480,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録、会議の検出の記録");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容と API キー");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("タブの名前には、会議でないページやメールの件名も入ることがあります");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
     expect(submit).not.toHaveBeenCalled();
@@ -611,5 +608,63 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     } finally {
       online.mockRestore();
     }
+  });
+
+  it("[MTG-062] 信号の源ごとの状態を表示し、古い知らせでは上書きしない", async () => {
+    const { backend } = setup();
+    expect(await screen.findByText("ログで検出中")).toBeInTheDocument();
+    expect(screen.getByText("会議の窓は無い")).toBeInTheDocument();
+    expect(screen.getByText("会議アプリはマイクを使っていません")).toBeInTheDocument();
+    const browsers = screen.getByRole("list", { name: "ブラウザの拡張機能" });
+    expect(within(browsers).getAllByText("未接続")).toHaveLength(8);
+    expect(within(browsers).getByText("Zen")).toBeInTheDocument();
+
+    const current = await backend.getMeetingSignalStatus();
+    backend.setMeetingSignalStatus({
+      ...current,
+      revision: 2,
+      slack: "logMissing",
+      zoomWindow: true,
+      microphone: ["teams"],
+      browsers: current.browsers.map((browser) =>
+        browser.id === "zen" ? { ...browser, state: "connected", version: "0.4.3" } : browser,
+      ),
+    });
+    expect(await screen.findByText("ログが見つからないため、マイクの使用で検出中")).toBeInTheDocument();
+    expect(screen.getByText("接続済み（0.4.3）")).toBeInTheDocument();
+    expect(screen.getByText("会議の窓がある")).toBeInTheDocument();
+    expect(screen.getByText("Teams がマイクを使っています")).toBeInTheDocument();
+
+    backend.setMeetingSignalStatus({ ...current, revision: 1, slack: "logShapeChanged" });
+    expect(screen.getByText("ログが見つからないため、マイクの使用で検出中")).toBeInTheDocument();
+    expect(screen.queryByText("ログの形が変わったため、マイクの使用で検出中")).not.toBeInTheDocument();
+  });
+
+  it("[MTG-063] 拡張機能を入れるとフォルダを開き、入れ方を表示する。開けなくても入れ方は残る", async () => {
+    const user = userEvent.setup();
+    const { backend } = setup();
+    const button = await screen.findByRole("button", { name: "拡張機能を入れる" });
+
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const open = vi.spyOn(backend, "openMeetingExtension").mockImplementation(() => gate);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(open).toHaveBeenCalledOnce();
+    expect(await screen.findByRole("dialog", { name: "拡張機能の入れ方" })).toBeInTheDocument();
+    expect(screen.getByText(/パッケージ化されていない拡張機能を読み込む/)).toBeInTheDocument();
+    expect(screen.getByText(/kiroscribe-meeting-signals\.xpi/)).toBeInTheDocument();
+    release?.();
+    await waitFor(() => expect(button).toBeEnabled());
+
+    open.mockRestore();
+    backend.failExtensionOpen("拡張機能を入れるフォルダを開けませんでした");
+    await user.click(screen.getByRole("button", { name: "入れ方を閉じる" }));
+    await user.click(button);
+    expect(await screen.findByText("拡張機能を入れるフォルダを開けませんでした")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "拡張機能の入れ方" })).toBeInTheDocument();
+    expect(backend.extensionOpens).toBe(1);
   });
 });

@@ -4,25 +4,32 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Local;
+use kiroscribe_core::browser_signals::{
+    list_running_processes, BrowserSignalWatcher, BrowserView, ExtensionNotices,
+};
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
+use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    browser_titles, diagnose, observe_detailed, MeetingApp, MeetingEvent, MeetingTracker, Observation,
+    diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent,
+    MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{self, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
 use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
+use kiroscribe_core::slack_log::{self, SlackWatcher};
 use kiroscribe_core::time::now_ms;
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::background::{show_popup, PopupPayload};
+use crate::background::{show_popup, BackgroundState, PopupPayload};
 use crate::recording::{start_for_note, stop_now, RecorderState};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
 
 pub const EVENT_NOTE_CREATED: &str = "note-created";
+pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 会議の検出の状態。
@@ -34,12 +41,36 @@ pub struct MeetingState {
     queue: Mutex<Option<UnboundedSender<Job>>>,
     /// 検出の記録（メモリーの中だけ。利用者が「デバッグ用のログを保存」で書き出す）
     record: Mutex<MeetingRecorder>,
+    /// 設定の画面に出す、信号の源ごとの状態。検出のスレッドが書き、コマンドが読む。
+    signals: Mutex<MeetingSignalStatus>,
 }
 
 impl MeetingState {
     /// いま続いている会議（開始を確定してから、終了を確定するまで）。
     pub fn current_meeting(&self) -> Option<MeetingApp> {
         *self.current.lock().unwrap()
+    }
+
+    /// 設定の画面が読む、信号の源ごとの状態。
+    pub fn signal_status(&self) -> MeetingSignalStatus {
+        self.signals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 様子が変わったときだけ、状態を入れ替えて画面へ送る。
+    /// ロックを持ったまま送らない。番号は、画面が古い知らせを捨てるために増やす。
+    pub fn publish_signals(&self, app: &AppHandle, next: MeetingSignalStatus) {
+        let mut slot = self.signals.lock().unwrap_or_else(|err| err.into_inner());
+        if slot.revision > 0 && slot.same_view(&next) {
+            return;
+        }
+        let mut next = next;
+        next.revision = slot.revision.saturating_add(1);
+        *slot = next.clone();
+        drop(slot);
+        let _ = app.emit(EVENT_MEETING_SIGNAL_STATUS, &next);
     }
 }
 
@@ -49,6 +80,8 @@ enum Job {
     Event(MeetingEvent),
     /// 設定の「会議の自動検出」がオフからオンに変わった
     AutoRecordEnabled,
+    /// 拡張機能が無いブラウザへの知らせ（見出し、本文）
+    ExtensionNotice(String, String),
 }
 
 /// 処理を列に入れる。前の処理（録音の停止と、残りの文字起こしの仕上げ）が終わってから、次の処理に進む。
@@ -64,6 +97,13 @@ fn enqueue(app: &AppHandle, job: Job) {
                 match job {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
+                    Job::ExtensionNotice(label, message) => show_popup(
+                        &app,
+                        PopupPayload::Error {
+                            app: label,
+                            message,
+                        },
+                    ),
                 }
             }
         });
@@ -89,11 +129,19 @@ pub fn spawn(app: AppHandle) {
     let own_exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
+    let version = app.package_info().version.to_string();
+    app.state::<MeetingState>().publish_signals(
+        &app,
+        MeetingSignalStatus::from_signals(&Observation::default(), &version),
+    );
     let spawned = std::thread::Builder::new()
         .name("kiroscribe-meetings".into())
         .spawn(move || {
             #[allow(unused_mut)]
             let mut tracker = MeetingTracker::default();
+            let mut slack = slack_watcher();
+            let mut browser_signals = browser_signal_watcher();
+            let mut notices = ExtensionNotices::default();
             // 判定の様子を、変わったときと、一定の間隔ごとに書く
             let mut check_log = CheckLog::default();
             // E2E テスト用のビルドでだけ、待ち時間を縮め、実際の検出の代わりにテストが決めた状態を使う（src/e2e.rs）
@@ -104,18 +152,56 @@ pub fn spawn(app: AppHandle) {
                 #[cfg(feature = "e2e")]
                 let simulated = crate::e2e::simulated_detection(tracker.active());
                 #[cfg(not(feature = "e2e"))]
-                let simulated: Option<(Option<kiroscribe_core::meetings::Detection>, bool)> = None;
+                let simulated: Option<(
+                    Option<kiroscribe_core::meetings::Detection>,
+                    bool,
+                )> = None;
                 let event = match simulated {
                     Some((detected, continuing)) => tracker.tick(detected, continuing, now_ms()),
                     None => {
                         let now = now_ms();
-                        let (observation, store) = observe_detailed();
+                        let (mut observation, store) = observe_detailed();
+                        let update = slack.poll(
+                            now,
+                            slack_mic_in_use(&observation, own_exe.as_deref()),
+                            slack_exe_started_ms(),
+                        );
+                        if let Some(reason) = update.switched_to_microphone {
+                            crate::debug::info(
+                                &app,
+                                "meeting.slack.switched",
+                                json!({ "mode": "microphone", "reason": reason.name() }),
+                            );
+                        }
+                        if update.returned_to_log {
+                            crate::debug::info(
+                                &app,
+                                "meeting.slack.switched",
+                                json!({ "mode": "log" }),
+                            );
+                        }
+                        observation.slack = Some(update.view);
+                        let running = list_running_processes();
+                        let browser = browser_signals.poll(now, &running);
+                        let mic_exes = mic_exe_names(&observation);
+                        if let Some(notice) =
+                            notices.next(&mic_exes, &browser, || extension_notice_allowed(&app))
+                        {
+                            enqueue(
+                                &app,
+                                Job::ExtensionNotice(notice.label.to_string(), notice.message),
+                            );
+                        }
+                        observation.browser = Some(browser);
+                        observation.at_ms = now;
+                        // 模擬の検出（E2E）では、この機械のマイクや Slack のログで表示を変えない。
+                        publish_observed(&app, &observation, &version);
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
-                        app.state::<MeetingState>()
-                            .record
-                            .lock()
-                            .unwrap()
-                            .record(now, &observation, event);
+                        app.state::<MeetingState>().record.lock().unwrap().record(
+                            now,
+                            &observation,
+                            event,
+                        );
                         let check = Check {
                             observation: &observation,
                             store: store.as_ref(),
@@ -139,6 +225,27 @@ pub fn spawn(app: AppHandle) {
     }
 }
 
+/// 実際に調べた様子を、設定の画面へ出す。
+/// E2E の模擬の検出では出さない（この機械の状態で、見本が変わらないようにする）。
+fn publish_observed(app: &AppHandle, observation: &Observation, version: &str) {
+    if !publishes_observed_signals() {
+        return;
+    }
+    app.state::<MeetingState>()
+        .publish_signals(app, MeetingSignalStatus::from_signals(observation, version));
+}
+
+fn publishes_observed_signals() -> bool {
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::uses_real_meeting_detection()
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        true
+    }
+}
+
 fn app_value(app: Option<MeetingApp>) -> Value {
     serde_json::to_value(app).unwrap_or(Value::Null)
 }
@@ -159,16 +266,15 @@ pub(crate) struct Check<'a> {
 }
 
 /// 会議の検出の判定の様子を、ログに書く形にする。なぜ録音を始めた・始めなかったかが後から分かるように、
-/// マイクを使っているアプリの名前、見たブラウザのウィンドウの数、判定とその理由、開始・終了の確定の段階、
+/// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
 /// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分）を入れる。
-/// ウィンドウのタイトル（メールの件名なども入りうる）は、「詳しい記録」のときだけ入れる。
+/// 窓やタブの題は入れない。
 /// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
 pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
     let diagnosis = diagnose(check.observation, check.own_exe);
     let phase = check.tracker.phase();
     let mut fields = json!({
         "micInUse": diagnosis.mic_in_use,
-        "browserWindows": diagnosis.browser_windows,
         "verdict": diagnosis.verdict,
         "why": diagnosis.verdict.describe(),
         "app": app_value(diagnosis.app),
@@ -179,10 +285,96 @@ pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
     if let (Some(now), Some(since)) = (now, check.tracker.confirming_since()) {
         fields["confirmingMs"] = json!(now - since);
     }
-    if check.verbose {
-        fields["browserTitles"] = json!(browser_titles(check.observation, check.own_exe));
-    }
+    fields["browser"] = browser_fields(check.observation.browser.as_ref());
+    fields["slack"] = slack_fields(check.observation);
     fields
+}
+
+/// 拡張機能の通知。ホスト名、マイクの数、接続中の数、プロセスとタブとフレームの番号だけ。題と URL のパスは入れない。
+fn browser_fields(browser: Option<&BrowserView>) -> Value {
+    let Some(browser) = browser else {
+        return Value::Null;
+    };
+    json!(browser)
+}
+
+fn mic_exe_names(observation: &Observation) -> Vec<String> {
+    observation
+        .mic_users
+        .iter()
+        .filter(|user| user.in_use)
+        .map(|user| exe_name(&user.id))
+        .collect()
+}
+
+fn browser_signal_watcher() -> BrowserSignalWatcher {
+    BrowserSignalWatcher::system()
+}
+
+/// 拡張機能が無いことの知らせを出してよいか。出せないあいだは、1 回に数えない。
+fn extension_notice_allowed(app: &AppHandle) -> bool {
+    let enabled = app
+        .state::<AppState>()
+        .db()
+        .load_settings()
+        .map(|settings| settings.auto_record_meetings)
+        .unwrap_or(false);
+    if !enabled {
+        return false;
+    }
+    let busy = tauri::async_runtime::block_on(app.state::<RecorderState>().busy_note_id());
+    if busy.is_some() {
+        return false;
+    }
+    !app.state::<BackgroundState>().confirming_meeting_end()
+}
+
+/// Slack のログの様子。行の本文、チームやチャンネルの ID、フルパスは入れない。
+fn slack_fields(observation: &Observation) -> Value {
+    let Some(slack) = observation.slack.as_ref() else {
+        return Value::Null;
+    };
+    json!({
+        "mode": slack.mode_name(),
+        "reason": slack.reason_name(),
+        "lineKind": slack.last_line.as_ref().map(|line| line.kind.name()),
+        "lineAt": slack.last_line.as_ref().and_then(|line| line.at_text.clone()),
+        "huddleState": slack.huddle_state,
+        "room": slack.room.as_ref().map(|line| line.kind.name()),
+        "slackRunningBeforeJoin": slack.slack_running_before_join,
+    })
+}
+
+/// E2E の作業フォルダがあるときは、その中のログだけを読む。配布するビルドには、この分岐は入らない。
+fn slack_watcher() -> SlackWatcher {
+    #[cfg(feature = "e2e")]
+    if let Some(dir) = kiroscribe_core::e2e::dir().ok().flatten() {
+        return SlackWatcher::override_dir(dir.join("slack-logs"));
+    }
+    SlackWatcher::system()
+}
+
+/// 動いている slack.exe の起動時刻。E2E では、作業フォルダの `slack-logs/slack-running.txt` を先に使う。
+fn slack_exe_started_ms() -> Option<i64> {
+    #[cfg(feature = "e2e")]
+    if let Some(started) = e2e_slack_started_ms() {
+        return Some(started);
+    }
+    slack_log::running_slack_exe_started_ms()
+}
+
+#[cfg(feature = "e2e")]
+fn e2e_slack_started_ms() -> Option<i64> {
+    let path = kiroscribe_core::e2e::file("slack-logs/slack-running.txt")?;
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    text.parse().ok()
 }
 
 /// 判定の様子を書くかどうかを決める: 様子が変わったとき（調べるたびに変わる値は比べない）と、
@@ -197,7 +389,11 @@ impl CheckLog {
     /// 書くなら、書く値を返す。
     pub(crate) fn next(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
         let key = check_fields(check, None);
-        let heartbeat = if check.verbose { CHECK_HEARTBEAT_VERBOSE_MS } else { CHECK_HEARTBEAT_MS };
+        let heartbeat = if check.verbose {
+            CHECK_HEARTBEAT_VERBOSE_MS
+        } else {
+            CHECK_HEARTBEAT_MS
+        };
         let changed = self.last_key.as_ref() != Some(&key);
         if !changed && now - self.last_written_ms < heartbeat {
             return None;
@@ -213,8 +409,12 @@ impl CheckLog {
 /// 確定した会議の開始・終了を書く。
 fn log_event(app: &AppHandle, event: MeetingEvent) {
     match event {
-        MeetingEvent::Started(meeting) => crate::debug::info(app, "meeting.started", json!({ "app": meeting })),
-        MeetingEvent::Ended(meeting) => crate::debug::info(app, "meeting.ended", json!({ "app": meeting })),
+        MeetingEvent::Started(meeting) => {
+            crate::debug::info(app, "meeting.started", json!({ "app": meeting }))
+        }
+        MeetingEvent::Ended(meeting) => {
+            crate::debug::info(app, "meeting.ended", json!({ "app": meeting }))
+        }
     }
 }
 
@@ -238,7 +438,11 @@ pub(crate) fn poll_interval() -> Duration {
 
 /// 例: 「Google Meet 11/20 15:04」
 pub fn note_title(meeting: MeetingApp) -> String {
-    format!("{} {}", meeting.label(), Local::now().format("%-m/%-d %H:%M"))
+    format!(
+        "{} {}",
+        meeting.label(),
+        Local::now().format("%-m/%-d %H:%M")
+    )
 }
 
 fn create_meeting_note(app: &AppHandle, meeting: MeetingApp) -> Result<Note, String> {
@@ -281,7 +485,11 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
 /// 続いている会議を勝手に録音し直すことはしない。
 async fn on_auto_record_enabled(app: &AppHandle) {
     let current = *app.state::<MeetingState>().current.lock().unwrap();
-    crate::debug::info(app, "meeting.auto_record.enabled", json!({ "currentMeeting": current }));
+    crate::debug::info(
+        app,
+        "meeting.auto_record.enabled",
+        json!({ "currentMeeting": current }),
+    );
     if let Some(meeting) = current {
         on_started(app, meeting).await;
     }
@@ -295,21 +503,37 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
         .map(|s| s.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
-        log_skipped(app, meeting, "autoRecordOff", Some("設定の「会議の自動検出」がオフ"));
+        log_skipped(
+            app,
+            meeting,
+            "autoRecordOff",
+            Some("設定の「会議の自動検出」がオフ"),
+        );
         return;
     }
     // 手動で録音中なら何もしない
     if app.state::<RecorderState>().busy_note_id().await.is_some() {
-        log_skipped(app, meeting, "alreadyRecording", Some("ほかの録音（または仕上げ）の最中"));
+        log_skipped(
+            app,
+            meeting,
+            "alreadyRecording",
+            Some("ほかの録音（または仕上げ）の最中"),
+        );
         return;
     }
     if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
-        log_skipped(app, meeting, "noOpenAiKey", Some("OpenAI の API キーが未設定"));
+        log_skipped(
+            app,
+            meeting,
+            "noOpenAiKey",
+            Some("OpenAI の API キーが未設定"),
+        );
         show_popup(
             app,
             PopupPayload::Error {
                 app: meeting.label().into(),
-                message: "OpenAI の API キーが設定されていないため、自動で録音できませんでした".into(),
+                message: "OpenAI の API キーが設定されていないため、自動で録音できませんでした"
+                    .into(),
             },
         );
         return;
@@ -332,7 +556,11 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
 
     match start_for_note(app, note.id.clone(), Some(meeting)).await {
         Ok(_) => {
-            crate::debug::info(app, "meeting.auto_record.started", json!({ "app": meeting, "noteId": note.id }));
+            crate::debug::info(
+                app,
+                "meeting.auto_record.started",
+                json!({ "app": meeting, "noteId": note.id }),
+            );
             // 画面の一覧には、録音を始められてから加える
             let _ = app.emit(EVENT_NOTE_CREATED, &note);
             show_popup(
@@ -347,8 +575,10 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
         Err(err) => {
             log_skipped(app, meeting, "startFailed", Some(&err.0));
             // 録音できなかった会議の、タイトルだけの空のノートは残さない
-            if let Err(delete_err) = state.db().delete_note(&note.id) {
-                eprintln!("空のノートを消せませんでした: {delete_err}");
+            match state.db().delete_note(&note.id) {
+                // 作ってから消すまでに、過去のノートの索引に入っていても、検索から外して消す
+                Ok(()) => crate::companion::note_deleted(app, &note.id),
+                Err(delete_err) => eprintln!("空のノートを消せませんでした: {delete_err}"),
             }
             show_popup(
                 app,
@@ -364,7 +594,11 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
 async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
     // 自動で始めた録音が続いているときだけ止める（手動で止めた・手動の録音は触らない）
     let Some((note_id, auto)) = app.state::<RecorderState>().auto_recording().await else {
-        crate::debug::info(app, "meeting.auto_stop.skipped", json!({ "app": meeting, "reason": "noAutoRecording" }));
+        crate::debug::info(
+            app,
+            "meeting.auto_stop.skipped",
+            json!({ "app": meeting, "reason": "noAutoRecording" }),
+        );
         return;
     };
     if auto != meeting {
@@ -375,7 +609,11 @@ async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
         );
         return;
     }
-    crate::debug::info(app, "meeting.auto_stop", json!({ "app": meeting, "noteId": note_id }));
+    crate::debug::info(
+        app,
+        "meeting.auto_stop",
+        json!({ "app": meeting, "noteId": note_id }),
+    );
     let title = app
         .state::<AppState>()
         .db()
@@ -403,7 +641,9 @@ async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
 
 /// 会議の検出の記録（デバッグ用のログの書き出しに入れる）。
 pub fn export_record(app: &AppHandle) -> MeetingRecord {
-    let own_exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string());
+    let own_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
     app.state::<MeetingState>()
         .record
         .lock()
@@ -413,7 +653,7 @@ pub fn export_record(app: &AppHandle) -> MeetingRecord {
 
 #[cfg(test)]
 mod tests {
-    use kiroscribe_core::meetings::{MicUser, WindowInfo};
+    use kiroscribe_core::meetings::MicUser;
 
     use super::*;
 
@@ -423,10 +663,7 @@ mod tests {
                 id: r"C:\Users\山田 太郎\AppData\Local\Google\Chrome\Application\chrome.exe".into(),
                 in_use: true,
             }],
-            windows: vec![WindowInfo {
-                exe: "chrome.exe".into(),
-                title: "受信トレイ - yamada@example.com - Gmail - Google Chrome".into(),
-            }],
+            ..Observation::default()
         }
     }
 
@@ -441,13 +678,13 @@ mod tests {
         }
     }
 
-    /// ログに書く判定の様子: マイクを使っているアプリの名前、見たウィンドウの数、判定と理由、段階、
+    /// ログに書く判定の様子: マイクを使っているアプリの名前、拡張機能の通知、判定と理由、段階、
     /// マイクの使用状況の記録（開けたか、会議アプリに見える記録の Stop の値と経過秒、名前の分類、置き場所の区分）、
-    /// 開始の確定を待ち始めてからのミリ秒。ウィンドウのタイトルは、「詳しい記録」のときだけ入れる。
+    /// 開始の確定を待ち始めてからのミリ秒。窓やタブの題は入れない。
     /// 利用者の名前を含むフルパスは入れない。
     // [LOG-005][LOG-010]
     #[test]
-    fn check_fields_tell_why_and_include_titles_only_when_verbose() {
+    fn check_fields_tell_why_without_window_titles() {
         let observation = observation();
         let store = store();
         let tracker = MeetingTracker::default();
@@ -458,17 +695,28 @@ mod tests {
             tracker: &tracker,
             verbose,
         };
-        let normal = check_fields(&check(false), Some(kiroscribe_core::mic_store::filetime_to_unix_ms(134_402_160_000_000_000)));
+        let normal = check_fields(
+            &check(false),
+            Some(kiroscribe_core::mic_store::filetime_to_unix_ms(
+                134_402_160_000_000_000,
+            )),
+        );
         assert_eq!(normal["micInUse"], json!(["chrome.exe"]));
-        assert_eq!(normal["browserWindows"], 1);
+        assert_eq!(normal["browser"], Value::Null);
         assert_eq!(normal["verdict"], "noMeetingTab");
-        assert_eq!(normal["why"], "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない");
+        assert_eq!(
+            normal["why"],
+            "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い"
+        );
         assert_eq!(normal["app"], Value::Null);
         assert_eq!(normal["phase"], "idle");
         assert_eq!(normal["micStore"]["opened"], true);
         let slack = &normal["micStore"]["entries"][0];
         assert_eq!(slack["name"], "slack.exe");
-        assert_eq!((&slack["nameKind"], &slack["location"]), (&json!("exe"), &json!("AppDataLocal")));
+        assert_eq!(
+            (&slack["nameKind"], &slack["location"]),
+            (&json!("exe"), &json!("AppDataLocal"))
+        );
         assert_eq!(slack["stop"], "134402100000000000");
         assert_eq!(slack["sinceStopSec"], 6_000);
         assert_eq!(slack["inUse"], false);
@@ -476,11 +724,11 @@ mod tests {
         assert!(!text.contains("山田") && !text.contains("Gmail"), "{text}");
 
         let verbose = check_fields(&check(true), None);
-        assert_eq!(
-            verbose["browserTitles"],
-            json!(["chrome.exe: 受信トレイ - yamada@example.com - Gmail - Google Chrome"])
-        );
-        assert!(verbose["micStore"]["entries"][0].get("sinceStopSec").is_none());
+        assert!(verbose.get("browserTitles").is_none(), "{verbose}");
+        assert!(!verbose.to_string().contains("Gmail"), "{verbose}");
+        assert!(verbose["micStore"]["entries"][0]
+            .get("sinceStopSec")
+            .is_none());
     }
 
     /// 開始の確定を待っている間は、待ち始めてからのミリ秒を書く。
@@ -488,15 +736,31 @@ mod tests {
     #[test]
     fn confirming_time_is_logged() {
         let meeting = Observation {
-            mic_users: vec![MicUser { id: r"C:\x\slack.exe".into(), in_use: true }],
-            windows: vec![],
+            mic_users: vec![MicUser {
+                id: r"C:\x\zoom.exe".into(),
+                in_use: true,
+            }],
+            ..Observation::default()
         };
         let mut tracker = MeetingTracker::default();
         tracker.observe(&meeting, None, 10_000);
-        let check = Check { observation: &meeting, store: None, own_exe: None, tracker: &tracker, verbose: false };
+        let check = Check {
+            observation: &meeting,
+            store: None,
+            own_exe: None,
+            tracker: &tracker,
+            verbose: false,
+        };
         let fields = check_fields(&check, Some(12_000));
-        assert_eq!((&fields["phase"], &fields["confirmingMs"]), (&json!("confirming"), &json!(2_000)));
-        assert_eq!(fields["micStore"], Value::Null, "Windows 以外では、記録はない");
+        assert_eq!(
+            (&fields["phase"], &fields["confirmingMs"]),
+            (&json!("confirming"), &json!(2_000))
+        );
+        assert_eq!(
+            fields["micStore"],
+            Value::Null,
+            "Windows 以外では、記録はない"
+        );
     }
 
     /// 判定の様子は、変わったときと、変わらなくても 60 秒（詳しい記録のときは 15 秒）ごとに書く。
@@ -507,23 +771,47 @@ mod tests {
         let observation = observation();
         let store = store();
         let tracker = MeetingTracker::default();
-        let check = |verbose| Check { observation: &observation, store: Some(&store), own_exe: None, tracker: &tracker, verbose };
+        let check = |verbose| Check {
+            observation: &observation,
+            store: Some(&store),
+            own_exe: None,
+            tracker: &tracker,
+            verbose,
+        };
         let mut log = CheckLog::default();
         let first = log.next(&check(false), 1_000_000).expect("最初は書く");
         assert_eq!(first["changed"], true);
-        assert!(log.next(&check(false), 1_002_000).is_none(), "様子が同じなら書かない");
+        assert!(
+            log.next(&check(false), 1_002_000).is_none(),
+            "様子が同じなら書かない"
+        );
         assert!(log.next(&check(false), 1_059_999).is_none());
-        let beat = log.next(&check(false), 1_060_000).expect("60 秒たったら書く");
+        let beat = log
+            .next(&check(false), 1_060_000)
+            .expect("60 秒たったら書く");
         assert_eq!(beat["changed"], false);
 
         let changed = Observation::default();
-        let check2 = Check { observation: &changed, store: Some(&store), own_exe: None, tracker: &tracker, verbose: false };
-        assert_eq!(log.next(&check2, 1_062_000).unwrap()["changed"], true, "変わったらすぐ書く");
+        let check2 = Check {
+            observation: &changed,
+            store: Some(&store),
+            own_exe: None,
+            tracker: &tracker,
+            verbose: false,
+        };
+        assert_eq!(
+            log.next(&check2, 1_062_000).unwrap()["changed"],
+            true,
+            "変わったらすぐ書く"
+        );
 
         let mut verbose_log = CheckLog::default();
         verbose_log.next(&check(true), 0);
         assert!(verbose_log.next(&check(true), 14_999).is_none());
-        assert!(verbose_log.next(&check(true), 15_000).is_some(), "詳しい記録のときは 15 秒ごと");
+        assert!(
+            verbose_log.next(&check(true), 15_000).is_some(),
+            "詳しい記録のときは 15 秒ごと"
+        );
     }
 
     /// 会議アプリに見える記録やブラウザのウィンドウが多く、値の数の上限を超えても、ログのファイルに書いた行には
@@ -534,40 +822,79 @@ mod tests {
         use kiroscribe_core::debug_log::{DebugLog, Level, Source};
         use kiroscribe_core::mic_store::MicEntry;
 
-        let names = ["slack.exe", "ms-teams.exe", "zoom.exe", "discord.exe", "webexmta.exe", "chrome.exe", "msedge.exe"];
+        let names = [
+            "slack.exe",
+            "ms-teams.exe",
+            "zoom.exe",
+            "discord.exe",
+            "webexmta.exe",
+            "chrome.exe",
+            "msedge.exe",
+        ];
         let mut entries: Vec<MicEntry> = (0..12)
             .map(|i| MicEntry {
-                id: format!(r"C:\Users\山田 太郎\AppData\Local\app{i}\{}", names[i % names.len()]),
+                id: format!(
+                    r"C:\Users\山田 太郎\AppData\Local\app{i}\{}",
+                    names[i % names.len()]
+                ),
                 last_start: 134_402_000_000_000_000 + i as u64,
                 last_stop: Some(134_402_100_000_000_000),
             })
             .collect();
         // 会議アプリに見えない記録も、件数には入る
-        entries.push(MicEntry { id: r"C:\Program Files\Recorder\rec.exe".into(), last_start: 1, last_stop: Some(2) });
-        let store = MicStore { opened: true, entries };
+        entries.push(MicEntry {
+            id: r"C:\Program Files\Recorder\rec.exe".into(),
+            last_start: 1,
+            last_stop: Some(2),
+        });
+        let store = MicStore {
+            opened: true,
+            entries,
+        };
         let observation = Observation {
-            mic_users: vec![MicUser { id: r"C:\x\chrome.exe".into(), in_use: true }],
-            windows: (0..12)
-                .map(|i| WindowInfo { exe: "chrome.exe".into(), title: format!("タブ {i} - Google Chrome") })
-                .collect(),
+            mic_users: vec![MicUser {
+                id: r"C:\x\chrome.exe".into(),
+                in_use: true,
+            }],
+            ..Observation::default()
         };
         let tracker = MeetingTracker::default();
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
         for verbose in [false, true] {
-            let check = Check { observation: &observation, store: Some(&store), own_exe: None, tracker: &tracker, verbose };
-            let fields = check_fields(&check, Some(kiroscribe_core::mic_store::filetime_to_unix_ms(134_402_160_000_000_000)));
-            assert!(fields["micStore"]["entries"].as_array().unwrap().len() >= 10, "{fields}");
+            let check = Check {
+                observation: &observation,
+                store: Some(&store),
+                own_exe: None,
+                tracker: &tracker,
+                verbose,
+            };
+            let fields = check_fields(
+                &check,
+                Some(kiroscribe_core::mic_store::filetime_to_unix_ms(
+                    134_402_160_000_000_000,
+                )),
+            );
+            assert!(
+                fields["micStore"]["entries"].as_array().unwrap().len() >= 10,
+                "{fields}"
+            );
             log.write(Level::Info, Source::App, "meeting.check", fields);
         }
 
         let text = std::fs::read_to_string(&log.files()[0]).unwrap();
-        let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         assert_eq!(lines.len(), 2);
         for line in &lines {
             let fields = &line["fields"];
             assert_eq!(fields["verdict"], "noMeetingTab", "{line}");
-            assert_eq!(fields["why"], "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない");
+            assert_eq!(
+                fields["why"],
+                "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い"
+            );
             assert_eq!(fields["phase"], "idle");
             assert_eq!(fields["micStore"]["opened"], true);
             assert_eq!(fields["micStore"]["total"], 13);

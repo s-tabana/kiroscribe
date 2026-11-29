@@ -3,6 +3,8 @@ import { errorMessage, useBackend, type Backend } from "../lib/backend";
 import { useUpdater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
 import type { ApiKeyStatus, AudioDevice, HelpTab, Provider, Settings } from "../lib/types";
+import { CompanionSection } from "./CompanionSection";
+import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
 import { Markdown } from "./Markdown";
 import { UpdateProgress } from "./UpdateBanner";
@@ -237,34 +239,12 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                   </label>
                 </section>
 
-                <section className="settings-section">
-                  <h3>会議の自動検出</h3>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={settings.autoRecordMeetings}
-                      onChange={(e) => update("autoRecordMeetings", e.target.checked)}
-                    />
-                    <span>
-                      会議を検出したら自動で録音・文字起こしする
-                      <small>
-                        {"Google Meet・Slack ハドル・Zoom・Teams・Discord がマイクを使い始めたら新しいノートを作って録音し、" +
-                          "マイクを使わなくなって 20 秒たったら停止します。"}
-                      </small>
-                    </span>
-                  </label>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={settings.launchAtLogin}
-                      onChange={(e) => update("launchAtLogin", e.target.checked)}
-                    />
-                    <span>
-                      Windows の起動時に Kiroscribe を起動する
-                      <small>タスクトレイに常駐し、ウィンドウを閉じても会議の検出と録音を続けます。</small>
-                    </span>
-                  </label>
-                </section>
+                <MeetingDetectionSection
+                  settings={settings}
+                  onAutoRecordChange={(value) => update("autoRecordMeetings", value)}
+                  onLaunchChange={(value) => update("launchAtLogin", value)}
+                  onError={(text) => setMessage({ kind: "error", text })}
+                />
 
                 <section className="settings-section">
                   <h3>AI 議事録・チャット</h3>
@@ -287,6 +267,20 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                     </label>
                   </div>
                 </section>
+
+                <CompanionSection
+                  settings={settings}
+                  onCompanionChange={(value) => update("companion", value)}
+                  onNotesChange={(value) => update("companionNotes", value)}
+                  onError={(text) => setMessage({ kind: "error", text })}
+                  modelSelect={
+                    <ModelSelect
+                      options={CLAUDE_MODELS}
+                      value={settings.companionModel}
+                      onChange={(value) => update("companionModel", value)}
+                    />
+                  }
+                />
               </>
             )}
 
@@ -500,7 +494,7 @@ function DebugLogSave() {
             <small>
               {verboseUntil !== null
                 ? `${shortDateTimeLabel(verboseUntil)} まで、細かい出来事も記録します。時間が過ぎると、自動でオフに戻ります。`
-                : "オンにすると、24 時間だけ、細かい出来事（会議の検出で見たブラウザのタブの名前、文字起こしの 1 回ごとの結果など）も記録します。"}
+                : "オンにすると、24 時間だけ、細かい出来事（文字起こしの 1 回ごとの結果など）も記録します。"}
             </small>
           </span>
         </label>
@@ -511,10 +505,9 @@ function DebugLogSave() {
       <small className="hint">
         {"不具合の原因を調べるための記録を、1 つの zip にまとめて保存します。" +
           "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）、" +
-          "会議の検出の記録（マイクを使ったアプリの名前と、マイクを使っているブラウザのタブの名前）、" +
+          "会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）、" +
           "アプリと OS のバージョン、設定（API キーは設定済みかどうかだけ）です。" +
-          "録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。" +
-          "タブの名前には、会議でないページやメールの件名も入ることがあります。人に渡す前に、zip を開いて、見せたくない内容がないか確かめてください。"}
+          "録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。"}
       </small>
       {message && (
         <p className={message.kind === "ok" ? "ok-text" : "error-text"} role="status">
@@ -528,12 +521,10 @@ function DebugLogSave() {
 /** 提出の前に出す確認の文 */
 export const DEBUG_LOG_SUBMIT_CONFIRM =
   "デバッグ用のログを開発者に送ります。\n\n" +
-  "送るもの: アプリの動きの記録、会議の検出の記録（マイクを使ったアプリの名前と、マイクを使っているブラウザのタブの名前）、" +
+  "送るもの: アプリの動きの記録、会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）、" +
   "アプリと OS のバージョン、設定（API キーは設定済みかどうかだけ）\n" +
   "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容と API キー\n\n" +
   "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。\n\n" +
-  "タブの名前には、会議でないページやメールの件名も入ることがあります。" +
-  "送る前に中身を確かめたいときは、取り消して「デバッグ用のログを保存…」で保存し、zip を開いてください。\n\n" +
   "送ったログは開発者だけが見られる場所に置き、30 日で消します。送りますか？";
 
 /** オフラインのときの文 */

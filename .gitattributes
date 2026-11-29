@@ -1,0 +1,4 @@
+# 署名した xpi の中は LF。Windows の checkout で CRLF にすると、ソースとバイトが合わなくなる
+browser-extension/*.js text eol=lf
+browser-extension/*.json text eol=lf
+browser-extension/signed/*.xpi binary

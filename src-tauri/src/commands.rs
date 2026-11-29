@@ -36,12 +36,15 @@ pub fn get_note(state: State<'_, AppState>, id: String) -> CmdResult<Note> {
 }
 
 #[tauri::command]
-pub fn update_note(state: State<'_, AppState>, id: String, patch: NotePatch) -> CmdResult<Note> {
-    Ok(state.db().update_note(&id, &patch)?)
+pub fn update_note(app: AppHandle, state: State<'_, AppState>, id: String, patch: NotePatch) -> CmdResult<Note> {
+    let note = state.db().update_note(&id, &patch)?;
+    crate::companion::note_saved(&app, &id);
+    Ok(note)
 }
 
 #[tauri::command]
 pub async fn delete_note(
+    app: AppHandle,
     state: State<'_, AppState>,
     recorder: State<'_, RecorderState>,
     id: String,
@@ -51,7 +54,9 @@ pub async fn delete_note(
             "録音中のノートは削除できません。先に録音を停止してください".into(),
         ));
     }
-    Ok(state.db().delete_note(&id)?)
+    state.db().delete_note(&id)?;
+    crate::companion::note_deleted(&app, &id);
+    Ok(())
 }
 
 // ---- 設定 ----
@@ -67,11 +72,13 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<Settings> {
-    let (was_auto_recording, saved) = {
+    let (before, saved) = {
         let db = state.db();
-        let before = db.load_settings().map(|before| before.auto_record_meetings).unwrap_or(false);
+        let before = db.load_settings().ok();
         (before, db.save_settings(settings)?)
     };
+    let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    crate::companion::settings_changed(&app, before.as_ref(), &saved);
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);

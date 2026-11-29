@@ -16,6 +16,7 @@ import type {
   LevelEvent,
   LogSubmission,
   LogSubmitProgress,
+  MeetingSignalStatus,
   Note,
   NotePatch,
   NoteSummary,
@@ -24,6 +25,7 @@ import type {
   Provider,
   RecordingErrorEvent,
   RecordingStatus,
+  SearchIndexStatus,
   ReleaseNotes,
   Segment,
   Settings,
@@ -58,6 +60,21 @@ export interface Backend {
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
   /** 確認ダイアログ。kind は見た目（既定は警告。削除などの取り消せない操作用） */
   confirm(message: string, title?: string, kind?: "warning" | "info"): Promise<boolean>;
+
+  // ---- 会議の相棒の資料の索引 ----
+  getSearchIndexStatus(): Promise<SearchIndexStatus>;
+  /** フォルダを選ぶダイアログ（本体が出す）で選んだフォルダを、探すフォルダに足す。取り消したら null */
+  addSearchFolder(): Promise<SearchIndexStatus | null>;
+  removeSearchFolder(path: string): Promise<SearchIndexStatus>;
+  /** 「中身を送らない」を切り替える */
+  setSearchFolderNoContent(path: string, value: boolean): Promise<SearchIndexStatus>;
+  /** 索引を空にして作り直す（相棒がオフなら、理由のメッセージで reject する） */
+  rebuildSearchIndex(): Promise<SearchIndexStatus>;
+  /**
+   * 索引の状態の知らせを待ち受ける。`onReady` は、待ち受けの登録が済んだときに呼ぶ
+   * （それより前に届いた知らせは受け取れないので、登録が済んでから状態を読み直す）
+   */
+  onSearchIndexStatus(cb: (status: SearchIndexStatus) => void, onReady?: () => void): Unsubscribe;
 
   // ---- 録音・文字起こし ----
   listAudioDevices(): Promise<AudioDevice[]>;
@@ -110,6 +127,15 @@ export interface Backend {
    * deadline は、答える確認の止める時刻（どの確認への答えかを表す。もう出していない確認への答えは、録音に触れない）
    */
   answerRecordingCheck(noteId: string, deadline: number, keep: boolean): Promise<void>;
+  /** 信号の源ごとの状態（ブラウザの拡張機能、Slack、Zoom の会議の窓、マイクの使用） */
+  getMeetingSignalStatus(): Promise<MeetingSignalStatus>;
+  /** 状態が変わったとき。番号（revision）が小さい知らせは、画面が捨てる */
+  onMeetingSignalStatus(cb: (status: MeetingSignalStatus) => void, onReady?: () => void): Unsubscribe;
+  /**
+   * Chromium 系に読み込むフォルダと、Firefox 系の署名済み xpi のフォルダを開く。
+   * 開けなかったときは、パスを含まない理由で reject する
+   */
+  openMeetingExtension(): Promise<void>;
 
   // ---- デバッグ用のログ ----
   /** 「詳しい記録」の期限（オフなら verboseUntil が null） */
@@ -164,13 +190,16 @@ function subscribeAsync<T>(event: string, cb: (payload: T) => void): Promise<Uns
   return listen<T>(event, (e) => cb(e.payload));
 }
 
-/** Tauri のイベント購読を、同期的に解除できる形にする */
-function subscribe<T>(event: string, cb: (payload: T) => void): Unsubscribe {
+/** Tauri のイベント購読を、同期的に解除できる形にする。`onReady` は、購読の登録が済んだときに呼ぶ */
+function subscribe<T>(event: string, cb: (payload: T) => void, onReady?: () => void): Unsubscribe {
   let disposed = false;
   let unlisten: (() => void) | null = null;
   void subscribeAsync<T>(event, cb).then((fn) => {
     if (disposed) fn();
-    else unlisten = fn;
+    else {
+      unlisten = fn;
+      onReady?.();
+    }
   });
   return () => {
     disposed = true;
@@ -211,6 +240,13 @@ export function createTauriBackend(): Backend {
     getApiKeyStatus: () => invoke("get_api_key_status"),
     setApiKey: (provider, value) => invoke("set_api_key", { provider, value }),
     confirm: (message, title = "Kiroscribe", kind = "warning") => ask(message, { title, kind }),
+
+    getSearchIndexStatus: () => invoke("get_search_index_status"),
+    addSearchFolder: () => invoke("add_search_folder"),
+    removeSearchFolder: (path) => invoke("remove_search_folder", { path }),
+    setSearchFolderNoContent: (path, value) => invoke("set_search_folder_no_content", { path, value }),
+    rebuildSearchIndex: () => invoke("rebuild_search_index"),
+    onSearchIndexStatus: (cb, onReady) => subscribe("search-index-status", cb, onReady),
 
     listAudioDevices: () => invoke("list_audio_devices"),
     listSegments: (noteId) => invoke("list_segments", { noteId }),
@@ -256,6 +292,9 @@ export function createTauriBackend(): Backend {
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),
     openSettingsFromPopup: () => invoke("open_settings_from_popup"),
     answerRecordingCheck: (noteId, deadline, keep) => invoke("answer_recording_check", { noteId, deadline, keep }),
+    getMeetingSignalStatus: () => invoke("get_meeting_signal_status"),
+    onMeetingSignalStatus: (cb, onReady) => subscribe("meeting-signal-status", cb, onReady),
+    openMeetingExtension: () => invoke("open_meeting_extension"),
     getDebugLogStatus: () => invoke("get_debug_log_status"),
     setDebugVerbose: (enabled) => invoke("set_debug_verbose", { enabled }),
     // 書けなくても失敗にしない（画面の操作を、ログのために止めない）

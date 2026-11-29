@@ -1,0 +1,44 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.4.0",
+  "ownExe": "kiroscribe.exe",
+  "entries": [
+    {
+      "at": 1795000000000,
+      "signals": {
+        "microphone": {
+          "users": []
+        },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 13:22:33:760]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 13:22:33:760]"
+        }
+      }
+    },
+    {
+      "at": 1795000030000,
+      "signals": {
+        "microphone": {
+          "users": []
+        },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 13:40:26:408]",
+          "slackRunningBeforeJoin": false,
+          "lineKind": "leave",
+          "lineAt": "[11/28/26, 13:40:26:408]"
+        }
+      }
+    }
+  ],
+  "expected": [
+    "started:slackHuddle",
+    "ended:slackHuddle"
+  ],
+  "description": "Slack のログの参加の行でハドルが始まり、退出の行のあと猶予を置いて終わる"
+}

@@ -23,6 +23,7 @@ const DIALOG_ANSWERS_FILE: &str = "dialogs.json";
 const DIALOG_LOG_FILE: &str = "dialogs.log";
 const CLIPBOARD_FILE: &str = "clipboard.txt";
 const OPENED_URLS_FILE: &str = "opened-urls.log";
+const OPENED_FOLDERS_FILE: &str = "opened-folders.log";
 const PID_FILE: &str = "app.pid";
 const CLOSE_WINDOW_FILE: &str = "close-window.txt";
 const RESIZE_WINDOW_FILE: &str = "resize-window.txt";
@@ -202,6 +203,8 @@ struct DialogAnswers {
     confirm: bool,
     /// 保存ダイアログで選ぶパス（書かなければ取り消し）
     save_path: Option<String>,
+    /// フォルダを選ぶダイアログで選ぶフォルダ（書かなければ取り消し）
+    folder_path: Option<String>,
 }
 
 fn dialog_answers() -> DialogAnswers {
@@ -270,6 +273,13 @@ fn save(options: Value) -> Option<String> {
         DIALOG_LOG_FILE,
         &json!({ "type": "save", "options": options, "answer": answer }).to_string(),
     );
+    answer
+}
+
+/// フォルダを選ぶダイアログ（本体が出す。会議の相棒の「フォルダを追加…」）の代わり。`dialogs.json` のフォルダを返す。
+pub fn pick_folder() -> Option<String> {
+    let answer = dialog_answers().folder_path;
+    append_line(DIALOG_LOG_FILE, &json!({ "type": "folder", "answer": answer }).to_string());
     answer
 }
 
@@ -536,6 +546,11 @@ pub fn record_opened_url(url: &str) {
     append_line(OPENED_URLS_FILE, url);
 }
 
+/// フォルダは開かず、開こうとしたパスを `opened-folders.log` に 1 行ずつ記録する。
+pub fn record_opened_path(path: &std::path::Path) {
+    append_line(OPENED_FOLDERS_FILE, &path.display().to_string());
+}
+
 // ---- 会議の検出・待ち時間 ----
 
 /// 会議の検出を調べる間隔。指定がなければ `None`（本来の値を使う）。
@@ -552,6 +567,11 @@ pub fn tune_tracker(tracker: &mut MeetingTracker) {
     if let Some(ms) = timing.meeting_end_grace_ms {
         tracker.end_grace_ms = ms;
     }
+}
+
+/// 実際のマイクと信号のファイルで検出するか（`config.json` の `realMeetingDetection`）。
+pub fn uses_real_meeting_detection() -> bool {
+    core::config().real_meeting_detection
 }
 
 /// 会議の検出の差し替え。実際の検出（マイクの使用状況）の代わりに、`meeting.txt` の内容を「いまの状態」とする。
@@ -571,6 +591,11 @@ fn simulated_tick(meeting: Option<kiroscribe_core::meetings::MeetingApp>, active
 /// Windows の自動起動に本当に登録するか（`config.json` の `registerAutostart`）。
 pub fn register_autostart() -> bool {
     core::config().register_autostart
+}
+
+/// Native Messaging のホストを本当に登録するか（`config.json` の `registerNativeHost`）。
+pub fn register_native_host() -> bool {
+    core::config().register_native_host
 }
 
 /// 起動できなかったときのダイアログを本当に出すか（`config.json` の `nativeStartupDialog`）。

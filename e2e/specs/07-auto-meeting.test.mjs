@@ -10,7 +10,7 @@ import { barButton, closeSettings, noteTitles, openSettings, pressBarButton, sav
 import { ANTHROPIC_KEY, OPENAI_KEY } from "../lib/mock-server.mjs";
 import { dragWindow } from "../lib/uia.mjs";
 import { byText } from "../lib/webdriver.mjs";
-import { readZip } from "../lib/zip.mjs";
+import { readZip } from "../../scripts/lib/zip.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -281,7 +281,26 @@ test("[MTG-015] 自動録音を始められなかったときは、理由を知�
 });
 
 test(
-  "[MTG-025][MTG-026][LOG-011] 設定の［デバッグ用のログを保存…］で、ログ・会議の検出の記録・環境の情報を zip で保存できる",
+  "[MTG-054][SEC-012] 作業フォルダの Slack のログに参加の行を足すと録音が始まり、退出の行を足すと猶予のあと止まる",
+  { config: { realMeetingDetection: true, timing: { meetingEndGraceMs: 600 } } },
+  async (ctx) => {
+    const dir = path.join(ctx.work.dir, "slack-logs");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "slack-running.txt"), "0");
+    const log = path.join(dir, "webapp-console.log");
+    fs.writeFileSync(log, "");
+    const session = await ctx.launch();
+    fs.appendFileSync(log, "[11/28/26, 13:22:33:760] info: [HUDDLES] (T…) sh_room_join, channelId: C…, participants: 1\n");
+    await ctx.app.popup({ timeout: 20_000 });
+    const started = await session.waitForText(sel.popup, "自動で録音・文字起こしを始めました");
+    assert.ok(started.includes("Slack ハドル"), started);
+    fs.appendFileSync(log, "[11/28/26, 13:40:26:408] info: [HUDDLES] (T…) sh_room_leave, channelId: C…, participants: 0\n");
+    await session.waitForText(sel.popup, "録音を停止しました", { timeout: 20_000 });
+  },
+);
+
+test(
+  "[MTG-058][MTG-059][LOG-011] 設定の［デバッグ用のログを保存…］で、ログ・会議の検出の記録・環境の情報を zip で保存できる",
   { config: { realMeetingDetection: true } },
   async (ctx) => {
     const session = await ctx.launch();
@@ -306,14 +325,16 @@ test(
 
     // 会議の検出の記録は、回帰テストの材料と同じ形で入る
     const record = JSON.parse(files.get("meeting-detection.json").toString("utf8"));
-    assert.equal(record.format, "kiroscribe-meeting-record/1");
+    assert.equal(record.format, "kiroscribe-meeting-signals/1");
     assert.ok(record.entries.length >= 1, JSON.stringify(record));
     assert.match(record.ownExe, /^kiroscribe(\.exe)?$/);
     // フルパス（利用者の名前を含む）は残さない
     for (const entry of record.entries) {
-      for (const user of entry.observation.micUsers) {
+      for (const user of entry.signals.microphone?.users ?? []) {
         assert.ok(!/[\\/]/.test(user.app), `アプリのフルパスが記録に入っている: ${user.app}`);
       }
+      const slack = JSON.stringify(entry.signals.slack ?? {});
+      assert.ok(!slack.includes("channelId") && !/[\\/]/.test(slack), `Slack の記録に残してはいけないものが入っている: ${slack}`);
     }
 
     // ログには、本体の起動・会議の検出の判断と、画面の出来事が入る

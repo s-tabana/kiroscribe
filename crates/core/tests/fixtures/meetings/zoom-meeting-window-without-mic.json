@@ -1,0 +1,28 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": {
+          "users": []
+        },
+        "zoomMeetingWindow": true
+      }
+    },
+    {
+      "at": 30000,
+      "signals": {
+        "microphone": {
+          "users": []
+        }
+      }
+    }
+  ],
+  "expected": [
+    "started:zoom",
+    "ended:zoom"
+  ],
+  "description": "Zoom の会議の窓がある間は、マイクを使っていなくても Zoom の会議にする。窓が無くなると、猶予のあとで終わる"
+}

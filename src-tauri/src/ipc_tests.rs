@@ -131,7 +131,8 @@ fn parse_frontend(source: &str) -> Frontend {
             frontend.events.push(EventBinding {
                 method: method.clone(),
                 event: event.to_string(),
-                passes_payload: rest.trim_end().trim_end_matches(',') == ", cb)",
+                // 登録が済んだときのコールバック（`onReady`）を続けて渡すものも、内容をそのまま渡す
+                passes_payload: matches!(rest.trim_end().trim_end_matches(','), ", cb)" | ", cb, onReady)"),
             });
         }
     }
@@ -203,6 +204,7 @@ export function createTauriBackend(): Backend {
     updateNote: (id, patch) => invoke("update_note", { id, patch }),
     confirm: (message, title = "Kiroscribe") => ask(message, { title }),
     onSegment: (cb) => subscribe("transcript-segment", cb),
+    onReadySegment: (cb, onReady) => subscribe("ready-segment", cb, onReady),
     async saveMarkdown(noteId, options, fileName) {
       const path = await save({ defaultPath: fileName });
       await invoke("save_markdown", { noteId, options, path });
@@ -237,6 +239,11 @@ export function createDefaultBackend(): Backend {
             EventBinding {
                 method: "onSegment".into(),
                 event: "transcript-segment".into(),
+                passes_payload: true
+            },
+            EventBinding {
+                method: "onReadySegment".into(),
+                event: "ready-segment".into(),
                 passes_payload: true
             },
             EventBinding {
@@ -355,10 +362,44 @@ fn mock_app(update_endpoint: &str) -> (tauri::App<MockRuntime>, WebviewWindow<Mo
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
     app.manage(kiroscribe_core::debug_log::DebugLog::open(debug_log_dir()).expect("デバッグ用のログを用意できません"));
+    // 資料の索引は、テストごとのフォルダに作る（相棒がオフのまま始める）
+    let index_dir = index_root().join(uuid_like());
+    crate::companion::setup(app.handle(), &index_dir, &kiroscribe_core::settings::Settings { companion: false, ..Default::default() }, Vec::new());
     let window = WebviewWindowBuilder::new(&app, MAIN_LABEL, Default::default())
         .build()
         .expect("模擬のウィンドウを作れません");
     (app, window)
+}
+
+/// 資料の索引を作るフォルダ（target の下に、テストのプロセスごとに 1 つ）。
+/// 同じ target で同時に動くほかのテストの索引を消さないよう、消すのは自分のフォルダと、1 日より前に残ったフォルダだけ。
+fn index_root() -> &'static std::path::Path {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let exe = std::env::current_exe().expect("テストの実行ファイルの場所が分かりません");
+        let parent = exe
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("target の場所が分かりません")
+            .join("ipc-search-index");
+        let stale = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > stale));
+            if old {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let dir = parent.join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    })
+}
+
+/// フォルダの名前に使う、ほかのテストと重ならない文字列。
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("{}-{}-{}", std::process::id(), kiroscribe_core::time::now_ms(), NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
 /// 模擬のアプリごとの、デバッグ用のログのフォルダ（テストの実行ファイルの隣、target の中）。
@@ -481,6 +522,113 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
     assert!(refused.to_string().contains("query"), "{refused}");
 }
 
+/// 過去のノートの索引は、相棒と「Kiroscribe の過去のノート」の両方がオンで保存したときに作り、
+/// ノートを保存するたびに更新し、ノートを削除したら消す。
+// [IDX-017][NOTE-015]
+#[test]
+fn past_notes_are_indexed_while_both_settings_are_on() {
+    #[cfg(feature = "e2e")]
+    fixture::fixture();
+    let (app, window) = mock_app("http://127.0.0.1:9/latest.json");
+    app.manage(AppState::new(Database::open_in_memory().unwrap(), Box::new(MemorySecretStore::default())));
+    let search = |term: &str| {
+        let companion = app.state::<crate::companion::CompanionState>();
+        companion.indexer.search(&[term.to_string()], None, 8).1.into_iter().map(|hit| hit.note_id).collect::<Vec<_>>()
+    };
+    let wait_for = |term: &str, expected: Vec<String>| {
+        let start = std::time::Instant::now();
+        while search(term) != expected {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{term} の検索結果が {expected:?} になりません: {:?}", search(term));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let id = invoke(&window, "create_note", json!({})).unwrap()["id"].as_str().unwrap().to_string();
+    let patch = json!({ "title": "経理の定例", "userNotes": "- 経費精算は新システムへ" });
+    invoke(&window, "update_note", json!({ "id": id, "patch": patch })).unwrap();
+
+    // 両方がオンで保存した時点で、すべてのノートを入れ直す
+    let mut settings = invoke(&window, "get_settings", json!({})).unwrap();
+    settings["companion"] = json!(false);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    settings["companion"] = json!(true);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    wait_for("経費精算", vec![id.clone()]);
+
+    // 保存するたびに更新する
+    let patch = json!({ "userNotes": "- 交通費の上限を決めた" });
+    invoke(&window, "update_note", json!({ "id": id, "patch": patch })).unwrap();
+    wait_for("交通費", vec![id.clone()]);
+    wait_for("経費精算", vec![]);
+
+    // 「Kiroscribe の過去のノート」をオフにして保存すると、ノートの索引を消す。オンに戻すと入れ直す
+    settings["companionNotes"] = json!(false);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    assert!(search("交通費").is_empty());
+    settings["companionNotes"] = json!(true);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    wait_for("交通費", vec![id.clone()]);
+
+    // ノートを削除したら消す
+    invoke(&window, "delete_note", json!({ "id": id })).unwrap();
+    wait_for("交通費", vec![]);
+}
+
+/// 録音を始めたノートは、すぐに検索から外す（索引にある前の中身も出さない）。止め終えたら、止めたノートを入れ直す。
+/// 止めた直後に別のノートの録音が始まり、A を止める処理の知らせ（録音なし）が B の開始のあとに届いても、
+/// B を検索に戻さない（索引の状態は、録音の開始と、止めたノートを指定した完了の処理だけで変える）。
+// [IDX-016][IDX-017]
+#[test]
+fn recording_notes_are_hidden_and_reindexed_when_stopped() {
+    #[cfg(feature = "e2e")]
+    fixture::fixture();
+    let (app, window) = mock_app("http://127.0.0.1:9/latest.json");
+    app.manage(AppState::new(Database::open_in_memory().unwrap(), Box::new(MemorySecretStore::default())));
+    let search = |term: &str| {
+        let companion = app.state::<crate::companion::CompanionState>();
+        let mut ids: Vec<String> = companion.indexer.search(&[term.to_string()], None, 8).1.into_iter().map(|hit| hit.note_id).collect();
+        ids.sort();
+        ids
+    };
+    let wait_for = |term: &str, expected: Vec<String>| {
+        let start = std::time::Instant::now();
+        while search(term) != expected {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{term} の検索結果が {expected:?} になりません: {:?}", search(term));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let note = |memo: &str| {
+        let id = invoke(&window, "create_note", json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        invoke(&window, "update_note", json!({ "id": id, "patch": { "userNotes": memo } })).unwrap();
+        id
+    };
+    let a = note("予算の確認");
+    let b = note("予算の見直し");
+    let mut settings = invoke(&window, "get_settings", json!({})).unwrap();
+    settings["companion"] = json!(false);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    settings["companion"] = json!(true);
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    let mut both = vec![a.clone(), b.clone()];
+    both.sort();
+    wait_for("予算", both.clone());
+
+    // A の録音を始めると、索引にある A は出さない。録音中の保存は、止めるまで入れない
+    crate::companion::recording_started(app.handle(), &a);
+    assert_eq!(search("予算"), vec![b.clone()]);
+    invoke(&window, "update_note", json!({ "id": a, "patch": { "userNotes": "予算と交通費" } })).unwrap();
+    assert!(search("交通費").is_empty());
+
+    // A を止め終えてから B の録音が始まり、そのあとに A を止める処理の古い知らせ（録音なし）が届いた
+    crate::companion::recording_stopped(app.handle(), &a);
+    crate::companion::recording_started(app.handle(), &b);
+    crate::recording::emit_status_for_test(app.handle());
+    wait_for("交通費", vec![a.clone()]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(search("予算"), vec![a.clone()], "B は録音中なので、古い知らせが届いても出さない");
+    crate::companion::recording_stopped(app.handle(), &b);
+    wait_for("予算", both);
+}
+
 // ---- 見本の書き出し ----
 
 /// 見本の値を、実行のたびに変わらない形にする。型の確認に要る情報（キー・null かどうか・列挙の値）だけを残す:
@@ -514,7 +662,7 @@ fn normalize(value: &Value) -> Value {
 /// 1 つのメソッドの見本。
 #[derive(Default)]
 struct MethodSamples {
-    /// 配列でない値（重複を除き、出てきた順）
+    /// 配列でない値（重複を除く。見本には並べ替えて出す）
     values: Vec<String>,
     /// 配列の値は、すべての呼び出しの要素をまとめて 1 つの配列にする
     array_items: Option<BTreeSet<String>>,
@@ -528,7 +676,9 @@ impl MethodSamples {
     }
 
     fn lines(&self) -> Vec<String> {
+        // 出てきた順ではなく、並べ替えた順にする（裏で進む処理のイベントは、届く順がその時々で変わるため）
         let mut lines = self.values.clone();
+        lines.sort();
         if let Some(items) = &self.array_items {
             lines.push(format!("[{}]", items.iter().cloned().collect::<Vec<_>>().join(",")));
         }

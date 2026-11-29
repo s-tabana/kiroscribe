@@ -1,42 +1,57 @@
 {
-  "format": "kiroscribe-meeting-record/1",
+  "format": "kiroscribe-meeting-signals/1",
   "appVersion": "0.3.0",
   "ownExe": "kiroscribe.exe",
   "entries": [
     {
       "at": 1795000000000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "91750D7E.Slack_8she8kybcnzg4",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "91750D7E.Slack_8she8kybcnzg4",
+              "inUse": false
+            }
+          ]
+        },
+        "slack": {
+          "mode": "microphone",
+          "reason": "notFound"
+        }
       }
     },
     {
       "at": 1795000005000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "91750D7E.Slack_8she8kybcnzg4",
-            "inUse": true
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "91750D7E.Slack_8she8kybcnzg4",
+              "inUse": true
+            }
+          ]
+        },
+        "slack": {
+          "mode": "microphone",
+          "reason": "notFound"
+        }
       }
     },
     {
       "at": 1795000065000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "91750D7E.Slack_8she8kybcnzg4",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "91750D7E.Slack_8she8kybcnzg4",
+              "inUse": false
+            }
+          ]
+        },
+        "slack": {
+          "mode": "microphone",
+          "reason": "notFound"
+        }
       }
     }
   ],
@@ -44,5 +59,5 @@
     "started:slackHuddle",
     "ended:slackHuddle"
   ],
-  "description": "Microsoft Store 版の Slack のハドル（パッケージ名で記録される）"
+  "description": "ログが見つからないときは、Microsoft Store 版のパッケージ名のマイク使用を Slack ハドルにする"
 }

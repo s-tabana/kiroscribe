@@ -14,8 +14,9 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** package.json・Cargo.toml・tauri.conf.json だけを持つ、仮のリポジトリを作る */
-function makeRepo({ pkg = "0.2.0", cargo = "0.2.0", tauri = "../package.json" } = {}) {
+/** package.json・Cargo.toml・tauri.conf.json・拡張機能の manifest を持つ、仮のリポジトリを作る */
+function makeRepo({ pkg = "0.2.0", cargo = "0.2.0", tauri = "../package.json", extension } = {}) {
+  const extensionVersion = extension === undefined ? pkg : extension;
   const root = mkdtempSync(join(tmpdir(), "kiroscribe-version-"));
   dirs.push(root);
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "kiroscribe", version: pkg }));
@@ -27,10 +28,14 @@ function makeRepo({ pkg = "0.2.0", cargo = "0.2.0", tauri = "../package.json" } 
   const config = { productName: "Kiroscribe" };
   if (tauri !== null) config.version = tauri;
   writeFileSync(join(root, "src-tauri", "tauri.conf.json"), JSON.stringify(config));
+  if (extensionVersion !== null) {
+    mkdirSync(join(root, "browser-extension"));
+    writeFileSync(join(root, "browser-extension", "manifest.json"), JSON.stringify({ version: extensionVersion }));
+  }
   return root;
 }
 
-test("[REL-003][UPD-017] 3 か所のバージョンが同じなら、そのバージョンを返す", () => {
+test("[REL-003][UPD-017] 製品と拡張機能のバージョンが同じなら、そのバージョンを返す", () => {
   assert.equal(checkVersion({ root: makeRepo() }), "0.2.0");
 });
 
@@ -63,13 +68,25 @@ test("[REL-003] tauri.conf.json にバージョンがなければ、Cargo.toml �
   assert.equal(checkVersion({ root: makeRepo({ tauri: null }) }), "0.2.0");
 });
 
+test("[REL-003] 拡張機能の版が製品と違えばエラーにする", () => {
+  assert.throws(
+    () => checkVersion({ root: makeRepo({ extension: "0.1.0" }) }),
+    /manifest\.json のバージョンは 0\.1\.0 です/,
+  );
+});
+
+test("[REL-003] 拡張機能の manifest.json が無ければエラーにする", () => {
+  assert.throws(() => checkVersion({ root: makeRepo({ extension: null }) }), /manifest\.json/);
+});
+
 test("[REL-003] 食い違いはまとめて知らせる", () => {
-  const root = makeRepo({ cargo: "0.1.0", tauri: "0.1.5" });
+  const root = makeRepo({ cargo: "0.1.0", tauri: "0.1.5", extension: "0.1.9" });
   assert.throws(
     () => checkVersion({ root, tag: "v9.9.9" }),
     (error) =>
       /Cargo\.toml/.test(error.message) &&
       /tauri\.conf\.json/.test(error.message) &&
+      /manifest\.json/.test(error.message) &&
       /タグ/.test(error.message),
   );
 });

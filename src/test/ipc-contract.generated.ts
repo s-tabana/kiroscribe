@@ -22,9 +22,12 @@ type Returned<K extends Method> = Backend[K] extends (...args: never[]) => Promi
 type Emitted<K extends Method> = Backend[K] extends (cb: (payload: infer T) => void) => unknown ? T : never;
 
 export const called = {
+  addSearchFolder: [
+    [],
+  ] satisfies Called<"addSearchFolder">[],
   answerRecordingCheck: [
-    ["…",0,true],
     ["…",0,false],
+    ["…",0,true],
   ] satisfies Called<"answerRecordingCheck">[],
   cancelAi: [
     ["…","enhance"],
@@ -62,6 +65,9 @@ export const called = {
   getGuide: [
     [],
   ] satisfies Called<"getGuide">[],
+  getMeetingSignalStatus: [
+    [],
+  ] satisfies Called<"getMeetingSignalStatus">[],
   getNote: [
     ["…"],
   ] satisfies Called<"getNote">[],
@@ -74,6 +80,9 @@ export const called = {
   getReleaseNotes: [
     [],
   ] satisfies Called<"getReleaseNotes">[],
+  getSearchIndexStatus: [
+    [],
+  ] satisfies Called<"getSearchIndexStatus">[],
   getSettings: [
     [],
   ] satisfies Called<"getSettings">[],
@@ -101,6 +110,9 @@ export const called = {
   openExternal: [
     ["…"],
   ] satisfies Called<"openExternal">[],
+  openMeetingExtension: [
+    [],
+  ] satisfies Called<"openMeetingExtension">[],
   openNoteFromPopup: [
     ["…",true],
   ] satisfies Called<"openNoteFromPopup">[],
@@ -110,11 +122,18 @@ export const called = {
   pauseRecording: [
     [],
   ] satisfies Called<"pauseRecording">[],
+  rebuildSearchIndex: [
+    [],
+  ] satisfies Called<"rebuildSearchIndex">[],
+  removeSearchFolder: [
+    ["…"],
+  ] satisfies Called<"removeSearchFolder">[],
   resumeRecording: [
     [],
   ] satisfies Called<"resumeRecording">[],
   saveSettings: [
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"}],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"}],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"}],
   ] satisfies Called<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -123,13 +142,16 @@ export const called = {
     ["…","…"],
   ] satisfies Called<"sendChatMessage">[],
   setApiKey: [
-    ["openai","…"],
     ["anthropic","…"],
+    ["openai","…"],
   ] satisfies Called<"setApiKey">[],
   setDebugVerbose: [
-    [true],
     [false],
+    [true],
   ] satisfies Called<"setDebugVerbose">[],
+  setSearchFolderNoContent: [
+    ["…",true],
+  ] satisfies Called<"setSearchFolderNoContent">[],
   startRecording: [
     ["…"],
   ] satisfies Called<"startRecording">[],
@@ -151,6 +173,12 @@ export const called = {
 };
 
 export const returned = {
+  addSearchFolder: [
+    null,
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+  ] satisfies Returned<"addSearchFolder">[],
   answerRecordingCheck: [
     null,
   ] satisfies Returned<"answerRecordingCheck">[],
@@ -190,27 +218,34 @@ export const returned = {
   getGuide: [
     {"fetchedAt":0,"markdown":"…","source":"network"},
   ] satisfies Returned<"getGuide">[],
+  getMeetingSignalStatus: [
+    {"browsers":[{"id":"arc","label":"…","state":"missing","version":null},{"id":"brave","label":"…","state":"missing","version":null},{"id":"chrome","label":"…","state":"missing","version":null},{"id":"edge","label":"…","state":"missing","version":null},{"id":"firefox","label":"…","state":"missing","version":null},{"id":"opera","label":"…","state":"missing","version":null},{"id":"vivaldi","label":"…","state":"missing","version":null},{"id":"zen","label":"…","state":"missing","version":null}],"microphone":[],"revision":0,"slack":"log","zoomWindow":false},
+  ] satisfies Returned<"getMeetingSignalStatus">[],
   getNote: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"getNote">[],
   getPopupState: [
     null,
+    {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"error","message":"…"},
     {"app":"…","kind":"recording","noteId":"…","title":"…"},
     {"app":"…","kind":"stopped","noteId":"…","title":"…"},
-    {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"stoppedUnanswered","noteId":"…","title":"…"},
   ] satisfies Returned<"getPopupState">[],
   getRecordingStatus: [
-    {"elapsedMs":0,"noteId":null,"runningSince":null,"sources":[],"state":"idle"},
-    {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
+    {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},
+    {"elapsedMs":0,"noteId":null,"runningSince":null,"sources":[],"state":"idle"},
   ] satisfies Returned<"getRecordingStatus">[],
   getReleaseNotes: [
     {"fetchedAt":0,"releases":[{"body":"…","htmlUrl":"…","name":"…","publishedAt":"…","tagName":"…","version":"…"}],"source":"network"},
   ] satisfies Returned<"getReleaseNotes">[],
+  getSearchIndexStatus: [
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+  ] satisfies Returned<"getSearchIndexStatus">[],
   getSettings: [
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
   ] satisfies Returned<"getSettings">[],
   getUpdateStatus: [
     {"available":null,"checkedAt":null,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
@@ -234,6 +269,9 @@ export const returned = {
   openExternal: [
     null,
   ] satisfies Returned<"openExternal">[],
+  openMeetingExtension: [
+    null,
+  ] satisfies Returned<"openMeetingExtension">[],
   openNoteFromPopup: [
     null,
   ] satisfies Returned<"openNoteFromPopup">[],
@@ -243,11 +281,18 @@ export const returned = {
   pauseRecording: [
     {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},
   ] satisfies Returned<"pauseRecording">[],
+  rebuildSearchIndex: [
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+  ] satisfies Returned<"rebuildSearchIndex">[],
+  removeSearchFolder: [
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
+  ] satisfies Returned<"removeSearchFolder">[],
   resumeRecording: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
   ] satisfies Returned<"resumeRecording">[],
   saveSettings: [
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
   ] satisfies Returned<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -263,6 +308,9 @@ export const returned = {
     {"verboseUntil":0},
     {"verboseUntil":null},
   ] satisfies Returned<"setDebugVerbose">[],
+  setSearchFolderNoContent: [
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+  ] satisfies Returned<"setSearchFolderNoContent">[],
   startRecording: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
   ] satisfies Returned<"startRecording">[],
@@ -297,6 +345,9 @@ export const emitted = {
   onLogSubmitProgress: [
     {"requestId":"contract","sent":0,"total":0},
   ] satisfies Emitted<"onLogSubmitProgress">[],
+  onMeetingSignalStatus: [
+    {"browsers":[{"id":"arc","label":"…","state":"missing","version":null},{"id":"brave","label":"…","state":"missing","version":null},{"id":"chrome","label":"…","state":"missing","version":null},{"id":"edge","label":"…","state":"missing","version":null},{"id":"firefox","label":"…","state":"missing","version":null},{"id":"opera","label":"…","state":"missing","version":null},{"id":"vivaldi","label":"…","state":"missing","version":null},{"id":"zen","label":"…","state":"missing","version":null}],"microphone":[],"revision":0,"slack":"log","zoomWindow":false},
+  ] satisfies Emitted<"onMeetingSignalStatus">[],
   onNoteCreated: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Emitted<"onNoteCreated">[],
@@ -304,11 +355,11 @@ export const emitted = {
     {"enhance":true,"noteId":"…"},
   ] satisfies Emitted<"onOpenNote">[],
   onPopupUpdate: [
-    {"app":"…","kind":"error","message":"…"},
-    {"app":"…","kind":"recording","noteId":"…","title":"…"},
-    {"app":"…","kind":"finishing","noteId":"…","title":"…"},
-    {"app":"…","kind":"stopped","noteId":"…","title":"…"},
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
+    {"app":"…","kind":"error","message":"…"},
+    {"app":"…","kind":"finishing","noteId":"…","title":"…"},
+    {"app":"…","kind":"recording","noteId":"…","title":"…"},
+    {"app":"…","kind":"stopped","noteId":"…","title":"…"},
     {"app":"…","kind":"stoppedUnanswered","noteId":"…","title":"…"},
   ] satisfies Emitted<"onPopupUpdate">[],
   onRecordingError: [
@@ -320,20 +371,35 @@ export const emitted = {
     {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":[],"state":"finishing"},
     {"elapsedMs":0,"noteId":null,"runningSince":null,"sources":[],"state":"idle"},
   ] satisfies Emitted<"onRecordingStatus">[],
+  onSearchIndexStatus: [
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"erasing","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"erasing","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+  ] satisfies Emitted<"onSearchIndexStatus">[],
   onSegment: [
     {"endedAt":0,"id":0,"noteId":"…","speaker":"me","startedAt":0,"text":"…"},
     {"endedAt":0,"id":0,"noteId":"…","speaker":"them","startedAt":0,"text":"…"},
   ] satisfies Emitted<"onSegment">[],
   onSettingsChanged: [
-    {"autoRecordMeetings":false,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":false,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
   ] satisfies Emitted<"onSettingsChanged">[],
   onTranscriptBreak: [
     {"id":0,"noteId":"…","round":0,"startedAt":0},
   ] satisfies Emitted<"onTranscriptBreak">[],
   onUpdateStatus: [
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"totalBytes":null},
     {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"totalBytes":0},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"totalBytes":null},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
   ] satisfies Emitted<"onUpdateStatus">[],
 };

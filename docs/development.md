@@ -10,6 +10,8 @@ src-tauri/     Tauri アプリ（コマンドとイベント）
 e2e/           実際のアプリを起動して操作するテスト（E2E）と、そのための模擬サーバー
 src/           画面（React + TypeScript）
 scripts/       リリース用のスクリプト・仕様とテストの対応の検査と、そのテスト
+browser-extension/  会議のページでマイクの数を数える拡張機能
+crates/meeting-host/  Native Messaging のホスト（本体とは別の実行ファイル）
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
@@ -43,6 +45,109 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ```
 
 `--config scripts/tauri.ci.conf.json` は、更新用の署名を付けずにビルドするための指定です。付けないと、署名鍵（`TAURI_SIGNING_PRIVATE_KEY`）がないというエラーで止まります。
+
+## 拡張機能と Native Messaging のホスト
+
+会議のページのマイクの数を、この PC の Kiroscribe へ渡す部品です。
+判定には、まだ使いません。
+
+| 場所 | 内容 |
+| --- | --- |
+| `browser-extension/` | 拡張機能のソース。Chromium 系と Firefox 系で同じもの |
+| `crates/meeting-host/` | ホストの crate。本体とは別の実行ファイル |
+| `browser-extension/signed/kiroscribe-meeting-signals.xpi` | addons.mozilla.org で「自分で配る」（unlisted）の署名を受けた xpi。インストーラに入る |
+
+`npm run tauri build` は、画面のビルドのあとでホストをリリースビルドし、同梱用のフォルダへコピーします。
+ホストだけを作るときは、次です。
+
+```bash
+cargo build -p kiroscribe-meeting-host --release
+node scripts/check-browser-extension.mjs
+```
+
+拡張機能の版は、`package.json` の `version` と同じにします。
+違っていれば、上の検査が失敗します。
+
+リリース用のビルドは、起動のたびにホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写し、マニフェストと 4 つのキーを揃えます。
+中身が同じなら、書き直しません。
+失敗しても、アプリの起動は続けます。
+一時ファイルは、成功したときも失敗したときも残しません。
+デバッグビルドは、利用者の登録を書き換えないため、登録しません。
+E2E テスト用のビルドは、作業フォルダの `registerNativeHost` が true のときだけ登録します。
+
+アンインストーラは、更新の入れ替えを除き、同梱のホストに `--uninstall` を渡します。
+4 つのキーと、2 つのマニフェストと、写したホストを消します。
+信号のファイルは残します。
+
+### Zen の署名
+
+Firefox 系は、署名した xpi をファイルから入れます。
+署名した xpi は `browser-extension/signed/kiroscribe-meeting-signals.xpi` です。
+インストーラは `browser-extension/` をそのまま入れるので、このファイルもインストール先に入ります。
+パスは `%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` です。
+
+Zen では、次の手順で入れます。
+
+1. `about:addons` を開く。
+2. 歯車のメニューから「ファイルからアドオンをインストール」を選ぶ。
+3. `%LOCALAPPDATA%\Kiroscribe\browser-extension\signed\kiroscribe-meeting-signals.xpi` を選ぶ。
+4. 確認が出たら「追加」を選ぶ。
+
+拡張機能の ID は、`about:debugging#/runtime/this-firefox` で確かめます。
+「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
+実機の手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
+
+製品の版を上げたときと、拡張機能の中身を変えたときは、次の順で署名し直します。
+
+1. `browser-extension/manifest.json` の `version` を、`package.json` と同じ値にする。
+2. 下の用意ができていれば、`node scripts/sign-browser-extension.mjs` を実行する。
+3. `node scripts/check-browser-extension.mjs` で、ソースと署名した xpi が一致することを確かめる。
+4. 署名した xpi を、版の変更と同じコミットに含める。
+
+xpi を同じコミットに含めないと、検査は失敗します。
+署名した xpi の中の版が、ソースと違うためです。
+署名は CI では行いません。
+オーナーが次を用意してから、上の 2. のスクリプトを実行します。
+
+- addons.mozilla.org のアカウントを作る。
+- API の鍵（JWT の issuer と secret）を発行する。発行の手順は Extension Workshop の「Obtain your API key」にある（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/
+- 鍵は環境変数 `WEB_EXT_API_KEY` と `WEB_EXT_API_SECRET` に置く。リポジトリ、コマンドの引数、CI のログには置かない。
+- Node.js の LTS で `npm install --global web-ext` を実行する。`web-ext` 8 以降は `--channel` が必須（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+
+```bash
+node scripts/sign-browser-extension.mjs
+```
+
+スクリプトは `web-ext sign --channel=unlisted` を実行し、署名した xpi を同梱の場所へ置きます。
+鍵は引数に渡しません。
+出力に鍵が出た場合は、`***` に置き換えてから表示します。
+`web-ext sign` は、`browser-extension/.amo-upload-uuid` に書きます。
+拡張機能のソースディレクトリの中です。
+次の署名で同じアドオンを更新するには、`manifest.json` の拡張機能 ID を使います。
+sign の節に、このファイルを渡す指定はありません（web-ext の command reference。web-ext 8 以降。確認日 2026-11-29）。
+https://extensionworkshop.com/documentation/develop/web-ext-command-reference/
+このファイルはコミットしません。
+
+Chromium 系は、インストール先の `browser-extension` フォルダを、デベロッパー モードで「パッケージ化されていない拡張機能」として読み込みます。
+ID は `ldlikfibapfckllmljjnjomcjpjhiilh` です。
+Firefox 系の ID は `meeting-signals@kiroscribe.invalid` です。
+
+収集の宣言は `browsingActivity` だけです。
+ホスト名を、ブラウザの外のプログラムへ渡すためです。
+PC の外には送りません。
+新しい拡張機能は、2025-11-03 以降この宣言が要ります（確認日 2026-11-29）。
+https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/
+宣言の画面は Firefox 140 以降なので、`strict_min_version` は 140.0 です。
+
+### 登録先
+
+確認日は 2026-11-29 です。
+
+| 事実 | 出典 |
+| --- | --- |
+| Chrome は HKCU の `Software\Google\Chrome\NativeMessagingHosts\<名前>` の既定の値に、マニフェストのフルパスを書く。`allowed_origins` は `chrome-extension://<ID>/` で、ワイルドカードは使えない。標準入力は 4 バイトの長さのあとに JSON。Windows では入出力をバイナリにする。ホストからブラウザへの 1 件は 1MB まで | Chrome for Developers「Native messaging」 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging |
+| Edge は `Software\Microsoft\Edge`、`Software\Chromium`、`Software\Google\Chrome` の順で、最初に見つけたものだけを読む | Microsoft Edge「Native messaging」 https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging |
+| Firefox は HKCU の `Software\Mozilla\NativeMessagingHosts\<名前>` を読む。許す拡張機能は `allowed_extensions` にアドオンの ID で書く | MDN「Native manifests」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests |
 
 ## 仕様とテスト
 
@@ -112,7 +217,7 @@ WebDriver が届かないところは、次の方法で確かめます。どれ�
 
 - **OS の画面（UI オートメーション）**: 起動に失敗したときのダイアログ、タスクトレイのアイコンと右クリックのメニュー、ポップアップのドラッグは、Windows の UI オートメーションで画面の部品を読み、本物のマウスの操作で押します（`e2e/lib/uia.mjs`。Windows PowerShell 5.1 から呼ぶ）。
 - **本物の音声デバイス**: `e2e.yml` の「本物の音声デバイス」のジョブは、仮想のオーディオケーブル（VB-CABLE）を入れ、Windows のプライバシー設定でマイクを許可してから、`KIROSCRIBE_E2E_REAL_AUDIO=1` で `e2e/specs/14-real-audio.test.mjs`・`15-real-meeting.test.mjs` を走らせます。模擬の音声を切って（`config.json` の `audio` を `null`）、既定の出力に鳴らした音が、マイク（自分）と PC の音声（相手）として WASAPI から届くことを確かめます。デバイスを無効にして、抜いたときの知らせも確かめます。
-- **会議の検出**: `config.json` の `realMeetingDetection` で模擬をやめ、マイクを開いたまま待つだけのプログラム（`cargo build -p kiroscribe-core --example hold_mic`）を `Zoom.exe` などの名前に写して動かしたり、Edge で「Meet - …」の題のページにマイクを使わせたりして、Windows の記録から検出できることを確かめます。
+- **会議の検出**: `config.json` の `realMeetingDetection` で模擬をやめ、マイクを開いたまま待つだけのプログラム（`cargo build -p kiroscribe-core --example hold_mic`）を `Zoom.exe` などの名前に写して動かしたり、同梱のホストへ Google Meet のマイク数を渡したりして、録音の開始と停止を確かめます。マイクが無い Windows では、ホスト経由の確認だけ模擬の音声で行います。
 - **会議の検出の記録**: 設定の「デバッグ用のログを保存…」で書き出した zip の `meeting-detection.json` に `description` と `expected` を書き足して `crates/core/tests/fixtures/meetings/` に置くと、回帰テストになります（同じフォルダの README.md）。
 
 ### インターネットの先の本物を使うテスト
@@ -152,13 +257,25 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
 
 リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
-1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
+1. **バージョンを上げる。** `package.json` の `version`、`Cargo.toml` の `[workspace.package]` の `version`、`browser-extension/manifest.json` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
 
    ```bash
    npm install --package-lock-only   # package-lock.json
    cargo update --workspace          # Cargo.lock
    node scripts/check-version.mjs    # そろっていればバージョンが表示される
    ```
+
+   拡張機能の版も変わるので、同じ変更で署名し直します。
+   鍵の用意と順は「Zen の署名」です。
+   署名は CI では行いません。
+
+   ```bash
+   node scripts/sign-browser-extension.mjs
+   node scripts/check-browser-extension.mjs
+   ```
+
+   できた xpi を、版を上げたコミットに含めます。
+   含めないと、ソースと署名した xpi の検査が失敗します。
 
 2. **`CHANGELOG.md` に節を書く。** 見出しは `## 0.3.0 (2026-12-01)` の形です。節の本文は、そのままアプリの「リリースノート」と GitHub のリリース本文になるので、利用者が読む文章として書きます。次のコマンドで、取り出される内容を確かめられます。
 
@@ -175,6 +292,13 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    - GitHub の **Actions → release → Run workflow** で main を選び、バージョン（例: `0.3.0`）を入力する
 
 バージョンの食い違い、CHANGELOG の節の不足、署名鍵の未設定、仕様とテストの対応の不足、テストの失敗（インストールと更新の通しのテストを含む）があると、Release を作らずに失敗します。公開したあとで不具合が見つかったときは、同じバージョンを差し替えずに、次のバージョンを出します。`0.3.0-beta.1` のようにハイフンの付くバージョンはプレリリースになり、利用者のアプリには配られません。
+
+ハイフンの付く版は、拡張機能の版にはできません。
+addons.mozilla.org が受け付ける版は、ドット区切りの整数が 1 個から 4 個までのものだけです。
+各整数は、0 か、先頭が 0 でない 9 桁までです（MDN の version。確認日 2026-11-29）。
+https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/version
+`browser-extension/manifest.json` に `0.3.0-beta.1` と書くと、署名を受けられません。
+プレリリースのとき、拡張機能の版をどうするかは、ここでは決めません。
 
 細かい動作は、ワークフローのファイルの中のコメントに書いてあります。
 

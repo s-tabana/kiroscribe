@@ -40,6 +40,12 @@ export interface Settings {
   launchAtLogin: boolean;
   /** 見つけた新しいバージョンを自動でインストールする（既定はオフで、知らせるだけ） */
   autoUpdate: boolean;
+  /** 会議の相棒（録音中に、聞かれたことに答える資料を探す） */
+  companion: boolean;
+  /** 会議の相棒の判定と選択に使う Claude のモデル */
+  companionModel: string;
+  /** 会議の相棒が、Kiroscribe の過去のノートからも探す */
+  companionNotes: boolean;
 }
 
 export type Provider = "openai" | "anthropic";
@@ -61,7 +67,47 @@ export const DEFAULT_SETTINGS: Settings = {
   autoRecordMeetings: true,
   launchAtLogin: true,
   autoUpdate: false,
+  companion: true,
+  companionModel: "claude-haiku-5-5",
+  companionNotes: true,
 };
+
+// ---- 会議の相棒の資料の索引 ----
+
+/**
+ * off = 相棒がオフで索引を作っていない（中身を消し終えている）、erasing = オフにして中身を消している
+ * （消せないときは消し終えるまで消し直す）、building = 作っている・更新している、ready = できている
+ */
+export type IndexState = "off" | "erasing" | "building" | "ready";
+
+/** 探すフォルダの一覧の 1 行 */
+export interface SearchFolderStatus {
+  path: string;
+  /** 「中身を送らない」 */
+  noContent: boolean;
+  /** 索引に入っているファイルの件数 */
+  files: number;
+  /** フォルダが見つからない（ドライブが外れているなど） */
+  missing: boolean;
+  /** ファイルが多く、一部だけを索引に入れている */
+  truncated: boolean;
+  /** 足したときのフォルダの実体を記録していないため、選び直すまで索引に入れない */
+  unconfirmed: boolean;
+}
+
+export interface SearchIndexStatus {
+  state: IndexState;
+  /** 作っている途中なら、調べ終えたファイルの数と、見つけたファイルの数 */
+  done: number;
+  total: number;
+  /** 索引に入っているファイルの件数 */
+  files: number;
+  /** 最後に索引を更新し終えた時刻 */
+  updatedAt: number | null;
+  folders: SearchFolderStatus[];
+  /** 状態が変わるたびに増える番号（これが小さい状態は古いので、新しい状態を上書きしない） */
+  revision: number;
+}
 
 // ---- 録音・文字起こし ----
 
@@ -175,6 +221,34 @@ export interface OpenNoteRequest {
   noteId: string;
   /** 開いたあと議事録の作成を始める */
   enhance: boolean;
+}
+
+/** ブラウザの拡張機能の接続。connected = 接続済み、missing = 未接続、outdated = 同梱より古い */
+export type BrowserExtensionState = "connected" | "missing" | "outdated";
+
+/** Slack の検出。log = ログ、logMissing = ログが見つからない、logShapeChanged = ログの形が変わった */
+export type SlackSignalMode = "log" | "logMissing" | "logShapeChanged";
+
+/** マイクの使用の欄に出す、デスクトップの会議アプリ */
+export type MeetingSignalApp = "slackHuddle" | "zoom" | "teams" | "discord";
+
+/** ブラウザ 1 つ分の、拡張機能の状態 */
+export interface BrowserExtensionStatus {
+  id: string;
+  label: string;
+  state: BrowserExtensionState;
+  /** hello の版。接続済みのときだけ入る */
+  version: string | null;
+}
+
+/** 設定の「会議の自動検出」に出す、信号の源ごとの状態 */
+export interface MeetingSignalStatus {
+  /** 画面が、これより小さい番号の知らせを捨てる */
+  revision: number;
+  browsers: BrowserExtensionStatus[];
+  slack: SlackSignalMode;
+  zoomWindow: boolean;
+  microphone: MeetingSignalApp[];
 }
 
 // ---- ヘルプ（使い方・リリースノート） ----

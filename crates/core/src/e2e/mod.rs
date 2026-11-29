@@ -12,6 +12,8 @@
 //!   config.json     起動時に 1 回読む設定（[`Config`]。接続先・模擬の音声・待ち時間）。なければすべて既定のまま
 //!   data/           アプリのデータ（データベース・API キー・ウェブビューのデータ）
 //!   meeting.txt     いま会議中として扱う会議アプリ（例: googleMeet）。なし・空なら会議中ではない
+//!   slack-logs/     Slack のログの差し替え（webapp-console.log。参加の行を足すと検出する）
+//!   slack-logs/slack-running.txt  あるとき、slack.exe の起動時刻（UNIX ミリ秒。空なら 0）として使う
 //!   mic-error.txt   あるあいだは、マイクを開けなかったことにする（中身が理由の文）
 //!   dialogs.json    確認ダイアログと保存ダイアログへの答え
 //!   dialogs.log     アプリが出そうとしたダイアログの記録（1 行 1 件の JSON）
@@ -81,10 +83,14 @@ pub struct Config {
     /// （インストールしたアプリを使うテスト用）。書かなければ、E2E テスト用のビルドは登録しない
     /// （製品の自動起動の登録を、テストのビルドで書き換えないため）
     pub register_autostart: bool,
+    /// Native Messaging のホストを、利用者の登録先へ本当に書く
+    /// （インストールしたアプリで、登録と削除を確かめるテスト用）。
+    /// 書かなければ、E2E テスト用のビルドは登録しない
+    pub register_native_host: bool,
     /// 起動できなかったときのダイアログを、記録に置き換えずに本当に出す
     /// （OS のダイアログが出て、閉じると終了することを、UI オートメーションで確かめるテスト用）
     pub native_startup_dialog: bool,
-    /// 会議の検出を `meeting.txt` で模擬せず、製品と同じく Windows のマイクの使用状況とウィンドウのタイトルから行う
+    /// 会議の検出を `meeting.txt` で模擬せず、製品と同じく Windows のマイクの使用状況と拡張機能の信号のファイルから行う
     /// （マイクを使うプログラムやブラウザを本当に動かして確かめるテスト用）
     pub real_meeting_detection: bool,
     pub audio: AudioConfig,

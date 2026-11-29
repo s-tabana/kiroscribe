@@ -1,0 +1,64 @@
+{
+  "manifest_version": 3,
+  "name": "Kiroscribe 会議の検出",
+  "version": "0.5.0",
+  "description": "会議のページのマイクの数を、この PC の Kiroscribe に知らせます。音声と URL は送りません。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1uI8Jb1bQPwVniAyDhDpRq9oaw7iQtjYf3j4mOUlPOh844OUQMQVMzoIESX8/Py4ygShi3NoKd916IZ6HdjU8dM10tl7xt0UMfckotTmBx/+xTPRfcwDsnwQvYkcGSV4WG5tBjfk311n6Fru+9aehuWk5/xjQEMVKg31j6N8IYXpepJIXAFz7GmXorZnkvOkC2hpxFbzmx0OKEos4ApHnsYF48RhNbvUZftRrNggS47SnV+JAcx7AH40JBYbmap8/aualzzX97Zc7aQGHtBEUMoNgUEH4I5MJoFVBGvvpFTF2Ke4/kl0RTldzTvIcBhfyzCJNLGkogtGYVKmB0T1sQIDAQAB",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "meeting-signals@kiroscribe.invalid",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["browsingActivity"]
+      }
+    }
+  },
+  "permissions": ["nativeMessaging", "tabs"],
+  "host_permissions": [
+    "https://meet.google.com/*",
+    "https://app.slack.com/*",
+    "https://discord.com/*",
+    "https://teams.microsoft.com/*",
+    "https://teams.live.com/*",
+    "https://teams.cloud.microsoft/*",
+    "https://*.zoom.us/*"
+  ],
+  "background": {
+    "scripts": ["service-worker.js"],
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://teams.cloud.microsoft/*",
+        "https://*.zoom.us/*"
+      ],
+      "js": ["content-main.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*",
+        "https://teams.cloud.microsoft/*",
+        "https://*.zoom.us/*"
+      ],
+      "js": ["content-isolated.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "ISOLATED"
+    }
+  ]
+}

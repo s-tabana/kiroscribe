@@ -187,7 +187,7 @@ fn ui_events_are_logged_with_their_source() {
 }
 
 /// 書き出した zip には、ログ・会議の検出の記録・環境の情報が入り、API キーと本文は入らない。
-// [LOG-011][MTG-026][SEC-002][LOG-009]
+// [LOG-011][MTG-059][SEC-002][LOG-009]
 #[test]
 fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
     let h = Harness::new();
