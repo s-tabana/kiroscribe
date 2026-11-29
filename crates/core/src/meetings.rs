@@ -1,10 +1,16 @@
 //! 会議の自動検出。
 //!
-//! 「どのアプリがマイクを使っているか」を手がかりにする。Windows はタスクバーのマイク表示のために、
-//! アプリごとのマイク使用状況をレジストリ（CapabilityAccessManager）に記録しているので、それを数秒ごとに読む。
-//! - Slack（ハドル）・Zoom・Teams・Discord のデスクトップ版は、マイクを使い始めたら会議中とみなす
-//! - ブラウザがマイクを使っているときは、ウィンドウタイトル（表示中のタブ）が Google Meet などなら会議中とみなす
+//! 信号の源ごとに、いま参加中の会議の候補を作る。
+//! - マイクの使用: Slack（ハドル）・Zoom・Teams・Discord のデスクトップ版が使っている間、そのアプリの候補
+//! - 窓の題: マイクを使っているブラウザの表示中のウィンドウが Google Meet などのとき、そのブラウザの候補
 //!
+//! 候補には、優先（デスクトップのアプリを先）・開始の確定・終了・切り替えを当てはめる。
+//! 始まったデスクトップの会議は、そのアプリのマイクの候補がある間続く。
+//! 優先で選んだ候補が同じサービスである間も続く。
+//! ブラウザの会議は、始めたブラウザがマイクを使っている間も続く。
+//!
+//! Windows は、タスクバーのマイク表示のために、アプリごとのマイク使用状況をレジストリ
+//! （CapabilityAccessManager）に記録している。それを数秒ごとに読む。
 //! 判定（[`detect`]）と開始・終了の確定（[`MeetingTracker`]）は OS に依存しないのでテストできる。
 
 use serde::{Deserialize, Serialize};
@@ -244,31 +250,129 @@ fn browsers_in_use(active: &[&MicUser]) -> Vec<String> {
 }
 
 
-/// いま会議が始まっているかどうか。`own_exe` は自分自身（録音中の Kiroscribe）を除外するためのパス。
-pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detection> {
-    let active = active_mic_users(observation, own_exe);
+/// 候補を作った信号の源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalSource {
+    /// マイクの使用（デスクトップの会議アプリ）。
+    Microphone,
+    /// マイクを使っているブラウザの窓の題。
+    WindowTitle,
+}
 
-    // デスクトップの会議アプリが優先
-    if let Some(app) = active.iter().find_map(|u| desktop_app(&u.id)) {
-        return Some(Detection::desktop(app));
+/// 候補の識別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingIdentity {
+    /// デスクトップのアプリ。
+    Desktop(MeetingApp),
+    /// 窓の題で見たブラウザの実行ファイル名（小文字。例: `chrome.exe`）。
+    Browser(&'static str),
+}
+
+/// 信号の源がいま出している、参加中の会議の候補。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeetingCandidate {
+    pub service: MeetingApp,
+    pub identity: MeetingIdentity,
+    pub source: SignalSource,
+}
+
+impl MeetingCandidate {
+    /// 検出結果の形にする。
+    pub fn to_detection(self) -> Detection {
+        match self.identity {
+            MeetingIdentity::Desktop(app) => {
+                debug_assert_eq!(app, self.service);
+                Detection::desktop(self.service)
+            }
+            MeetingIdentity::Browser(exe) => Detection::in_browser(self.service, exe),
+        }
     }
+}
 
-    // ブラウザがマイクを使っているなら、そのブラウザのウィンドウタイトル（表示中のタブ）を見る。
-    // マイクを使っているのとは別のブラウザのタブ名では、会議とみなさない
-    let mic_browsers = browsers_in_use(&active);
+/// マイクを使っているデスクトップの会議アプリを、観測の順に候補にする。
+fn microphone_candidates(active: &[&MicUser]) -> Vec<MeetingCandidate> {
+    active
+        .iter()
+        .filter_map(|user| {
+            let service = desktop_app(&user.id)?;
+            Some(MeetingCandidate {
+                service,
+                identity: MeetingIdentity::Desktop(service),
+                source: SignalSource::Microphone,
+            })
+        })
+        .collect()
+}
+
+/// マイクを使っているブラウザの、会議の題の窓を、観測の順に候補にする。
+/// マイクを使っているのとは別のブラウザの窓は、候補にしない。
+fn window_title_candidates(observation: &Observation, mic_browsers: &[String]) -> Vec<MeetingCandidate> {
     if mic_browsers.is_empty() {
-        return None;
+        return Vec::new();
     }
     observation
         .windows
         .iter()
-        .filter(|w| mic_browsers.contains(&w.exe.to_lowercase()))
-        .find_map(|w| web_meeting(&w.title).map(|app| Detection::in_browser(app, &w.exe)))
+        .filter_map(|window| {
+            let exe = window.exe.to_lowercase();
+            if !mic_browsers.iter().any(|browser| browser == &exe) {
+                return None;
+            }
+            let service = web_meeting(&window.title)?;
+            let browser = BROWSERS.iter().copied().find(|name| *name == exe)?;
+            Some(MeetingCandidate {
+                service,
+                identity: MeetingIdentity::Browser(browser),
+                source: SignalSource::WindowTitle,
+            })
+        })
+        .collect()
+}
+
+/// 信号の源ごとの候補。マイクの使用を先に、窓の題をあとに、観測の順で返す。
+pub fn meeting_candidates(observation: &Observation, own_exe: Option<&str>) -> Vec<MeetingCandidate> {
+    let active = active_mic_users(observation, own_exe);
+    let mut found = microphone_candidates(&active);
+    found.extend(window_title_candidates(observation, &browsers_in_use(&active)));
+    found
+}
+
+/// 候補に優先を当てて 1 つに決める。デスクトップのアプリを、窓の題より先にする。
+pub fn choose_candidate(candidates: &[MeetingCandidate]) -> Option<MeetingCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| matches!(candidate.identity, MeetingIdentity::Desktop(_)))
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|candidate| candidate.source == SignalSource::WindowTitle)
+        })
+}
+
+/// いま会議が始まっているかどうか。`own_exe` は自分自身（録音中の Kiroscribe）を除外するためのパス。
+pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detection> {
+    choose_candidate(&meeting_candidates(observation, own_exe)).map(MeetingCandidate::to_detection)
+}
+
+/// 同じサービスの候補で、始まった会議を続けてよいか。
+///
+/// デスクトップの会議は、そのアプリのマイクの候補がある間も続ける。
+/// 優先で選んだ候補が同じサービスである間も続ける。
+/// ブラウザの会議を、始めたブラウザのマイクだけで続ける判定はしない（[`still_active`]）。
+pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
+    let microphone = !meeting.via_browser
+        && candidates
+            .iter()
+            .any(|candidate| candidate.source == SignalSource::Microphone && candidate.service == meeting.app);
+    microphone || choose_candidate(candidates).is_some_and(|candidate| candidate.service == meeting.app)
 }
 
 /// 始まった会議が続いているか。ブラウザでの会議は、別のタブに切り替えてタイトルが変わっても、
 /// 会議を始めたブラウザがマイクを使い続けている間は続いているとみなす
 /// （別のブラウザがマイクを使っていても、続きにはしない）。
+/// デスクトップの会議は、そのアプリがマイクを使っている間だけ。
 pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
     let active = active_mic_users(observation, own_exe);
     if meeting.via_browser {
@@ -279,7 +383,7 @@ pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Opt
             None => !in_use.is_empty(),
         }
     } else {
-        active.iter().any(|u| desktop_app(&u.id) == Some(meeting.app))
+        microphone_candidates(&active).iter().any(|candidate| candidate.service == meeting.app)
     }
 }
 
@@ -448,7 +552,8 @@ impl MeetingTracker {
         self.active
     }
 
-    /// `detected` はいま始まりそうな会議、`continuing` は進行中の会議がまだ続いているか（[`still_active`]）。
+    /// `detected` はいま検出した会議、`continuing` は進行中の会議がまだ続いているか。
+    /// 観測から呼ぶときは、[`still_active`] と [`same_service_continues`] のどちらが真でも真にする。
     pub fn tick(&mut self, detected: Option<Detection>, continuing: bool, now_ms: i64) -> Option<MeetingEvent> {
         self.last_tick_ms = now_ms;
         if let Some(active) = self.active {
@@ -519,12 +624,14 @@ impl MeetingTracker {
         }
     }
 
-    /// 観測結果から 1 回分を進める。
+    /// 観測から候補を作り、優先で 1 つに決めてから、開始・終了の確定を進める。
+    /// 続いているかは、始めた会議の信号（[`still_active`]）か、同じサービスの候補（[`same_service_continues`]）。
     pub fn observe(&mut self, observation: &Observation, own_exe: Option<&str>, now_ms: i64) -> Option<MeetingEvent> {
-        let detected = detect(observation, own_exe);
-        let continuing = self
-            .active
-            .is_some_and(|active| still_active(observation, &active, own_exe));
+        let found = meeting_candidates(observation, own_exe);
+        let detected = choose_candidate(&found).map(MeetingCandidate::to_detection);
+        let continuing = self.active.is_some_and(|active| {
+            still_active(observation, &active, own_exe) || same_service_continues(&active, &found)
+        });
         self.tick(detected, continuing, now_ms)
     }
 }
