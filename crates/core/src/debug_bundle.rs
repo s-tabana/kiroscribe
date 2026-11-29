@@ -6,12 +6,13 @@
 //! - `README.txt` … 中身の説明
 //! - `environment.json` … アプリと OS のバージョン、秘密でない設定（[`Environment`]）
 //! - `meeting-detection.json` … 会議の検出の記録（[`crate::meeting_record::MeetingRecord`]）
-//! - `logs/kiroscribe-<年月日>.log` … デバッグ用のログ（[`crate::debug_log`]）
+//! - `logs/kiroscribe-<年月日>.log` … デバッグ用のログ（[`crate::debug_log`]）。0.4.3 が書いた窓やタブの題は除く
 
 use std::io::{Cursor, Write};
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -126,11 +127,12 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
-        // 書いている途中のファイルでも、読めた分だけ入れる（読めなければ飛ばす）
+        // 書いている途中のファイルでも、読めた分だけ入れる（読めなければ飛ばす）。
+        // 保存も提出もここを通る。原本は変えず、0.4.3 が残した窓やタブの題は zip に入れない。
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        add(&mut zip, format!("{LOG_DIR}/{name}"), &bytes)?;
+        add(&mut zip, format!("{LOG_DIR}/{name}"), &log_for_bundle(&bytes))?;
     }
     let cursor = zip.finish().map_err(std::io::Error::other)?;
     Ok((cursor.into_inner(), names))
@@ -141,6 +143,83 @@ pub fn write_bundle(out: &Path, input: &BundleInput<'_>) -> std::io::Result<Vec<
     let (bytes, names) = build_bundle(input)?;
     std::fs::write(out, bytes)?;
     Ok(names)
+}
+
+/// 窓やタブの題を書く欄。0.4.3 の `meeting.check` は `browserTitles`。同種の欄も同じように除く。
+const TITLE_FIELDS: &[&str] = &["browserTitles", "windowTitles", "tabTitles"];
+
+/// zip に入れるログ。原本は変えない。
+///
+/// 0.4.3 は、詳しい記録の `meeting.check` の `fields.browserTitles` に窓やタブの題を書いた。
+/// いまの形式は題を書かない。保存と提出はどちらも [`build_bundle`] を通るので、どちらの行からも題の欄を除く。
+/// 題の欄があるのに JSON として読めない行（書き込みの途中を読んだ行を含む）は、zip に入れない。
+fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (line, newline, next) = match rest.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (&rest[..at], true, &rest[at + 1..]),
+            None => (rest, false, &[][..]),
+        };
+        rest = next;
+        if !line_mentions_title_field(line) {
+            out.extend_from_slice(line);
+            if newline {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        let Some(redacted) = redact_title_line(line) else {
+            continue;
+        };
+        out.extend_from_slice(&redacted);
+        if newline {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// 行の中に、題の欄の名前が JSON の鍵として現れるか。
+fn line_mentions_title_field(line: &[u8]) -> bool {
+    TITLE_FIELDS.iter().any(|key| {
+        let pattern = format!("\"{key}\"");
+        line.windows(pattern.len()).any(|window| window == pattern.as_bytes())
+    })
+}
+
+/// 題の欄を除いた 1 行。読めないときは `None`（zip に入れない）。欄が無ければ、バイト列をそのまま返す。
+fn redact_title_line(line: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    if !strip_title_fields(&mut value) {
+        return Some(line.to_vec());
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+/// オブジェクトのどこにあっても、題の欄を除く。除いた欄があれば `true`。
+fn strip_title_fields(value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => {
+            let mut removed = false;
+            for item in items {
+                removed |= strip_title_fields(item);
+            }
+            removed
+        }
+        Value::Object(map) => {
+            let mut removed = false;
+            for key in TITLE_FIELDS {
+                removed |= map.remove(*key).is_some();
+            }
+            for child in map.values_mut() {
+                removed |= strip_title_fields(child);
+            }
+            removed
+        }
+        _ => false,
+    }
 }
 
 /// OS の名前とバージョン（例: 「Windows 11 Pro 24H2 (build 26100.2314)」「Ubuntu 24.04.1 LTS」）。
@@ -334,6 +413,68 @@ mod tests {
         assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
         let readme = read(README);
         assert!(readme.contains("API キー") && readme.contains("窓やタブの題は入っていません"), "{readme}");
+    }
+
+    /// 0.4.3 の meeting.check に残った窓やタブの題は、保存と提出の zip に入れない。
+    /// いまの形式の行と、題の欄が無い行はそのまま残す。ログの原本は変えない。
+    /// 題の欄があるのに読めない行は、zip に入れない。
+    // [LOG-011][SEC-015]
+    #[test]
+    fn old_log_titles_stay_out_of_the_saved_and_submitted_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("kiroscribe-20261128.log");
+        let old = r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMeetingTab","why":"old-why","browserTitles":["chrome.exe: yamada-title-sample"],"phase":"idle"}}"#;
+        let current = r#"{"event":"meeting.check","fields":{"verdict":"current-verdict","browser":{"processes":[{"host":"meet.google.com"}]}}}"#;
+        let exact = r#"{"event":"app.exit","marker":"keep-exact"}"#;
+        let windows = r#"{"event":"meeting.check","fields":{"windowTitles":["window-title-sample"],"verdict":"window-verdict"}}"#;
+        let tabs = r#"{"event":"note","fields":{"extra":{"tabTitles":["tab-title-sample"]},"kept":"tab-kept"}}"#;
+        let partial = r#"{"event":"meeting.check","fields":{"browserTitles":["partial-title-sample""#;
+        let original = format!("{old}\n{current}\n{exact}\n{windows}\n{tabs}\n{partial}");
+        std::fs::write(&log_path, &original).unwrap();
+        let environment = Environment {
+            app_version: "0.5.0".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-11-29T12:00:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let record = MeetingRecorder::default().export("0.5.0", None);
+        let input = BundleInput {
+            log_files: std::slice::from_ref(&log_path),
+            environment: &environment,
+            meeting_record: &record,
+        };
+        // 提出は build_bundle のバイト列を送り、保存は write_bundle が同じバイト列を書く。
+        let (submitted, _) = build_bundle(&input).unwrap();
+        assert_eq!(std::fs::read(&log_path).unwrap(), original.as_bytes(), "原本は変えない");
+        let out = dir.path().join("debug.zip");
+        write_bundle(&out, &input).unwrap();
+        assert_eq!(std::fs::read(&log_path).unwrap(), original.as_bytes(), "保存のあとも原本は変えない");
+        assert_eq!(std::fs::read(&out).unwrap(), submitted, "保存と提出は同じ zip");
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut stored = String::new();
+        for index in 0..zip.len() {
+            let mut file = zip.by_index(index).unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            stored.push_str(&text);
+        }
+        for marker in ["yamada-title-sample", "window-title-sample", "tab-title-sample", "partial-title-sample", "browserTitles", "windowTitles", "tabTitles"] {
+            assert!(!stored.contains(marker), "題が zip に残っています: {stored}");
+        }
+        let log = {
+            let mut text = String::new();
+            zip.by_name("logs/kiroscribe-20261128.log").unwrap().read_to_string(&mut text).unwrap();
+            text
+        };
+        assert!(log.contains(current), "いまの形式の行はそのまま: {log}");
+        assert!(log.contains(exact), "題の欄が無い行はそのまま: {log}");
+        assert!(log.contains("old-why") && log.contains("window-verdict") && log.contains("tab-kept"), "{log}");
+        assert!(log.contains("meet.google.com"), "ホスト名は残す: {log}");
+        assert!(!log.contains("partial-title-sample"), "{log}");
     }
 
     #[test]

@@ -65,8 +65,8 @@ export function CompanionSection({ settings, modelSelect, onCompanionChange, onN
         <span>
           録音中に、聞かれたことに答える資料を探す（会議の相棒）
           <small>
-            {"「あの資料どこ？」のような発言を見つけると、探すフォルダから答えに使える資料を探して、" +
-              "文字起こしの発言の間に出します。"}
+            {"オンにすると、過去のノートを PC の中の索引に入れます。探すフォルダは、足すまで使いません。" +
+              "この版では、録音中の文字起こしへ資料は出しません。"}
           </small>
         </span>
       </label>
