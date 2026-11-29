@@ -742,6 +742,86 @@ kbd {
   color: var(--ink-2);
 }
 
+.signal-sources {
+  margin-top: 14px;
+}
+
+.signal-sources h4,
+.signal-sources h5 {
+  margin: 12px 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.signal-sources h4 {
+  margin-top: 0;
+  font-weight: 700;
+}
+
+.signal-browsers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.signal-browsers li {
+  display: flex;
+  gap: 16px;
+  padding: 2px 0;
+  font-size: 13px;
+}
+
+.signal-browsers li span:first-child {
+  flex: none;
+  width: 6.5em;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.signal-sources dl {
+  display: grid;
+  grid-template-columns: 8.5em 1fr;
+  gap: 4px 12px;
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+
+.signal-sources dt {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.signal-sources dd {
+  margin: 0;
+}
+
+.signal-outdated {
+  color: var(--danger);
+}
+
+.signal-actions {
+  margin-top: 12px;
+}
+
+.modal-backdrop-top {
+  z-index: 30;
+}
+
+.extension-help h3 {
+  margin: 14px 0 4px;
+  font-size: 13px;
+}
+
+.extension-help ol {
+  margin: 4px 0 0;
+  padding-left: 1.4em;
+}
+
+.extension-help li + li {
+  margin-top: 4px;
+}
+
 .companion-sends {
   display: grid;
   grid-template-columns: max-content 1fr;

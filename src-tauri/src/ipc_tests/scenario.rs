@@ -168,6 +168,21 @@ fn ipc_contract_matches_the_frontend() {
     let meeting_file = fixture.dir.join("meeting.txt");
     crate::meeting_watch::spawn(app.handle().clone());
 
+    // ---- 信号の源の状態と、拡張機能のフォルダ ----
+    let signals = s.ok("get_meeting_signal_status", json!({}));
+    assert_eq!(signals["slack"], "log");
+    assert_eq!(signals["zoomWindow"], false);
+    assert_eq!(signals["microphone"], json!([]));
+    assert!(
+        signals["browsers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["state"] == "missing" && row["version"].is_null()),
+        "起動直後は、ブラウザごとに未接続"
+    );
+    assert_eq!(s.ok("open_meeting_extension", json!({})), Value::Null);
+
     // ---- 会議の検出（API キーがまだない）: 録音せず、ポップアップで知らせる ----
     assert_eq!(s.ok("get_popup_state", json!({})), Value::Null);
     std::fs::write(&meeting_file, "googleMeet").unwrap();

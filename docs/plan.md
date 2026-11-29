@@ -85,7 +85,7 @@ PR 3-0 を始める前に、オーナーが次を確かめ、結果を [conn.md]
 ## 会議の検出の作り替え
 
 会議の相棒の段階とは別に、会議の自動検出（[MTG](spec/mtg.md)）を、画面の文字に頼らない信号で決める方式に作り替えます。
-設計は[会議の検出の設計](meeting-detection.md)に、項目は[予定の仕様](spec/planned/mtg.md)にあります。
+設計は[会議の検出の設計](meeting-detection.md)にあります。項目は [mtg.md](spec/mtg.md) に移し終えました。
 置き換える既存の項目は、その PR で [retired.txt](spec/retired.txt) に移します。
 
 | PR | 中身 | 移す項目 | 合わせて直す既存の項目 | 大きさの目安 |

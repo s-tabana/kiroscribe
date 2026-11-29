@@ -5,6 +5,7 @@ mod ai;
 mod debug_log;
 mod log_submit;
 mod meeting;
+mod meeting_signals;
 mod misc;
 mod recording;
 mod recording_check;

@@ -8,9 +8,10 @@ use kiroscribe_core::browser_signals::{
     list_running_processes, BrowserSignalWatcher, BrowserView, ExtensionNotices,
 };
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
+use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent, MeetingTracker,
-    Observation,
+    diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent,
+    MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{self, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -28,6 +29,7 @@ use crate::runtime::AppHandle;
 use crate::state::AppState;
 
 pub const EVENT_NOTE_CREATED: &str = "note-created";
+pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 会議の検出の状態。
@@ -39,12 +41,36 @@ pub struct MeetingState {
     queue: Mutex<Option<UnboundedSender<Job>>>,
     /// 検出の記録（メモリーの中だけ。利用者が「デバッグ用のログを保存」で書き出す）
     record: Mutex<MeetingRecorder>,
+    /// 設定の画面に出す、信号の源ごとの状態。検出のスレッドが書き、コマンドが読む。
+    signals: Mutex<MeetingSignalStatus>,
 }
 
 impl MeetingState {
     /// いま続いている会議（開始を確定してから、終了を確定するまで）。
     pub fn current_meeting(&self) -> Option<MeetingApp> {
         *self.current.lock().unwrap()
+    }
+
+    /// 設定の画面が読む、信号の源ごとの状態。
+    pub fn signal_status(&self) -> MeetingSignalStatus {
+        self.signals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 様子が変わったときだけ、状態を入れ替えて画面へ送る。
+    /// ロックを持ったまま送らない。番号は、画面が古い知らせを捨てるために増やす。
+    pub fn publish_signals(&self, app: &AppHandle, next: MeetingSignalStatus) {
+        let mut slot = self.signals.lock().unwrap_or_else(|err| err.into_inner());
+        if slot.revision > 0 && slot.same_view(&next) {
+            return;
+        }
+        let mut next = next;
+        next.revision = slot.revision.saturating_add(1);
+        *slot = next.clone();
+        drop(slot);
+        let _ = app.emit(EVENT_MEETING_SIGNAL_STATUS, &next);
     }
 }
 
@@ -103,6 +129,11 @@ pub fn spawn(app: AppHandle) {
     let own_exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
+    let version = app.package_info().version.to_string();
+    app.state::<MeetingState>().publish_signals(
+        &app,
+        MeetingSignalStatus::from_signals(&Observation::default(), &version),
+    );
     let spawned = std::thread::Builder::new()
         .name("kiroscribe-meetings".into())
         .spawn(move || {
@@ -163,6 +194,8 @@ pub fn spawn(app: AppHandle) {
                         }
                         observation.browser = Some(browser);
                         observation.at_ms = now;
+                        // 模擬の検出（E2E）では、この機械のマイクや Slack のログで表示を変えない。
+                        publish_observed(&app, &observation, &version);
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
                         app.state::<MeetingState>().record.lock().unwrap().record(
                             now,
@@ -189,6 +222,27 @@ pub fn spawn(app: AppHandle) {
         });
     if let Err(err) = spawned {
         eprintln!("会議の検出を開始できませんでした: {err}");
+    }
+}
+
+/// 実際に調べた様子を、設定の画面へ出す。
+/// E2E の模擬の検出では出さない（この機械の状態で、見本が変わらないようにする）。
+fn publish_observed(app: &AppHandle, observation: &Observation, version: &str) {
+    if !publishes_observed_signals() {
+        return;
+    }
+    app.state::<MeetingState>()
+        .publish_signals(app, MeetingSignalStatus::from_signals(observation, version));
+}
+
+fn publishes_observed_signals() -> bool {
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::uses_real_meeting_detection()
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        true
     }
 }
 

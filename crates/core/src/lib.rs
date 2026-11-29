@@ -1,8 +1,8 @@
 //! Kiroscribe のコアロジック。Tauri に依存しないため単体でテストできる。
 
 pub mod audio;
-pub mod browser_signals;
 pub mod autostart;
+pub mod browser_signals;
 pub mod chat;
 pub mod claude;
 pub mod companion;
@@ -18,6 +18,7 @@ pub mod http;
 pub mod legacy;
 pub mod log_submit;
 pub mod meeting_record;
+pub mod meeting_status;
 pub mod meetings;
 pub mod mic_store;
 pub mod notes;
