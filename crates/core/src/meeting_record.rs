@@ -1,9 +1,10 @@
 //! 会議の検出の記録。利用者が書き出して、検出がうまくいかなかったときに調べる材料と、回帰テストの材料にする。
 //!
-//! 調べるたびの様子（マイクを使っているアプリと、ウィンドウのタイトル）のうち、検出に使うものだけを、
+//! 調べるたびの様子（マイクを使っているアプリ、ウィンドウのタイトル、Zoom の会議の窓の有無）のうち、検出に使うものだけを、
 //! 様子が変わったときと、会議の開始・終了を確定したときだけ残す。個人の情報を残しすぎないよう:
 //! - マイクを使ったアプリは、実行ファイルの名前（利用者の名前を含むフルパスは残さない）か、ストアアプリのパッケージ名だけ
 //! - ウィンドウは、いまマイクを使っているブラウザのものだけ（検出に使うのはそれだけ）。ほかのウィンドウのタイトルは残さない
+//! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
 //! - 記録はメモリーにだけ置き（新しいものから [`CAPACITY`] 件）、利用者が書き出すまでディスクには書かない
 //! - 書き出す（保存する・提出する）ときは、[`MeetingRecord::redacted`] でウィンドウのタイトルの API キーの形の文字列・
 //!   URL のクエリ・利用者のフォルダの名前を伏せる。メモリーの記録は、判定と同じタイトルのまま持つ
@@ -39,12 +40,19 @@ pub struct RecordedWindow {
     pub title: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 記録に残す、1 回分の様子（個人の情報を減らしたもの）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordedObservation {
     pub mic_users: Vec<RecordedMicUser>,
     pub windows: Vec<RecordedWindow>,
+    /// Zoom の会議の窓があるか。欄の無い記録は、無かったものとして読む。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zoom_meeting_window: bool,
 }
 
 impl RecordedObservation {
@@ -83,7 +91,7 @@ impl RecordedObservation {
                 title: w.title.clone(),
             })
             .collect();
-        Self { mic_users, windows }
+        Self { mic_users, windows, zoom_meeting_window: observation.zoom_meeting_window }
     }
 
     /// 再生のために、判定が読む形に戻す。
@@ -105,6 +113,7 @@ impl RecordedObservation {
                     title: w.title.clone(),
                 })
                 .collect(),
+            zoom_meeting_window: self.zoom_meeting_window,
         }
     }
 }
@@ -258,6 +267,7 @@ mod tests {
                     title: (*title).into(),
                 })
                 .collect(),
+            zoom_meeting_window: false,
         }
     }
 
@@ -284,6 +294,7 @@ mod tests {
         assert_eq!(
             recorded,
             RecordedObservation {
+                zoom_meeting_window: false,
                 mic_users: vec![
                     RecordedMicUser { app: "MSTeams_8wekyb3d8bbwe".into(), in_use: false },
                     RecordedMicUser { app: "chrome.exe".into(), in_use: true },
@@ -295,6 +306,28 @@ mod tests {
                 }],
             }
         );
+    }
+
+    /// Zoom の会議の窓は、あるかないかだけを残す。欄の無い記録は、窓が無かったものとして再生する。
+    // [MTG-025][MTG-057]
+    #[test]
+    fn a_zoom_meeting_window_is_recorded_as_a_flag_and_replays() {
+        let mut seen = observation(&[], &[]);
+        seen.zoom_meeting_window = true;
+        let recorded = RecordedObservation::from_observation(&seen);
+        let json = serde_json::to_string(&recorded).unwrap();
+        assert!(json.contains("zoomMeetingWindow"));
+        assert!(!json.contains("ZPContentViewWndClass"));
+        assert!(!json.contains("ConfMultiTabContentWndClass"));
+        let missing: RecordedObservation = serde_json::from_str(r#"{"micUsers":[],"windows":[]}"#).unwrap();
+        assert!(!missing.zoom_meeting_window);
+        assert!(!missing.to_observation().zoom_meeting_window);
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &seen, None);
+        seen.zoom_meeting_window = false;
+        recorder.record(30_000, &seen, None);
+        assert_eq!(replay(&recorder.export("0.0.0", None)), vec!["started:zoom".to_string(), "ended:zoom".to_string()]);
     }
 
     /// 様子が変わったときと、出来事があったときだけ残し、古いものから捨てる。
