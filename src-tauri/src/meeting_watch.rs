@@ -231,7 +231,7 @@ fn slack_fields(observation: &Observation) -> Value {
 /// E2E の作業フォルダがあるときは、その中のログだけを読む。配布するビルドには、この分岐は入らない。
 fn slack_watcher() -> SlackWatcher {
     #[cfg(feature = "e2e")]
-    if let Some(dir) = crate::e2e::dir().ok().flatten() {
+    if let Some(dir) = kiroscribe_core::e2e::dir().ok().flatten() {
         return SlackWatcher::override_dir(dir.join("slack-logs"));
     }
     SlackWatcher::system()
@@ -248,7 +248,7 @@ fn slack_exe_started_ms() -> Option<i64> {
 
 #[cfg(feature = "e2e")]
 fn e2e_slack_started_ms() -> Option<i64> {
-    let path = crate::e2e::file("slack-logs/slack-running.txt")?;
+    let path = kiroscribe_core::e2e::file("slack-logs/slack-running.txt")?;
     if !path.is_file() {
         return None;
     }
