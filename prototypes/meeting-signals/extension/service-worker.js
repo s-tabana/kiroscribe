@@ -1,3 +1,4 @@
+// Chrome、Edge、Brave ではサービスワーカー、Firefox 系ではイベントページとして動く。
 // 種類、タブの ID、ホスト名、時刻だけを Native Messaging のホストへ送る。
 "use strict";
 
@@ -70,8 +71,11 @@ function forget(tabId) {
 function ensurePort() {
   if (port) return port;
   var opened = chrome.runtime.connectNative(HOST_NAME);
-  opened.onDisconnect.addListener(function () {
+  opened.onDisconnect.addListener(function (disconnected) {
     // 失敗理由は、ホストのパスを含むことがある。残さない。
+    // Chrome は runtime.lastError、Firefox は Port.error に入れる。
+    var current = disconnected || opened;
+    if (current && current.error) void current.error;
     void chrome.runtime.lastError;
     if (port === opened) port = null;
   });
@@ -95,17 +99,6 @@ function send(kind, tabId, host) {
     }
   }
 }
-
-settle(chrome.storage.session.get(null).then(function (all) {
-  if (!all) return;
-  Object.keys(all).forEach(function (key) {
-    if (key.indexOf("tab:") !== 0 || typeof all[key] !== "string") return;
-    var tabId = Number(key.slice(4));
-    if (!Number.isInteger(tabId) || seen.has(tabId) || hosts.has(tabId)) return;
-    if (!isWatched(all[key])) return;
-    hosts.set(tabId, all[key]);
-  });
-}));
 
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || typeof message.kind !== "string" || !PAGE_KINDS[message.kind]) return;
@@ -154,3 +147,25 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
     settle(chrome.storage.session.remove(key));
   }).catch(function () {});
 });
+
+function restoreHosts() {
+  var pending;
+  try {
+    pending = chrome.storage.session.get(null);
+  } catch (e) {
+    return;
+  }
+  if (!pending || typeof pending.then !== "function") return;
+  settle(pending.then(function (all) {
+    if (!all) return;
+    Object.keys(all).forEach(function (key) {
+      if (key.indexOf("tab:") !== 0 || typeof all[key] !== "string") return;
+      var tabId = Number(key.slice(4));
+      if (!Number.isInteger(tabId) || seen.has(tabId) || hosts.has(tabId)) return;
+      if (!isWatched(all[key])) return;
+      hosts.set(tabId, all[key]);
+    });
+  }));
+}
+
+restoreHosts();

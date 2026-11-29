@@ -9,7 +9,9 @@ Chrome、Edge、Brave、Zen の拡張機能が、対象のページで次を捉�
 - `RTCPeerConnection` の `connectionState` の変化
 - タブを閉じたことと、URL の変化
 
-サービスワーカーが、種類、タブの ID、ホスト名、時刻を付けます。
+背景のスクリプトが、種類、タブの ID、ホスト名、時刻を付けます。
+Chrome、Edge、Brave ではサービスワーカーです。
+Zen ではイベントページです。
 Native Messaging のホストが、記録ファイルへ 1 行 1 件で追記します。
 ホスト名は `com.kiroscribe.proto.meeting_signals` です。
 記録ファイルは次の場所です。
@@ -35,6 +37,42 @@ Chrome、Edge、Brave の拡張機能の ID は `cpmmoclnjpoikamdegnghkpjaoodjof
 Zen の ID は `kiroscribe-proto-meeting-signals@kiroscribe.invalid` です。
 `browser_specific_settings.gecko.id` で固定します。
 秘密鍵は、リポジトリにありません。
+
+## 背景のスクリプト
+
+`manifest.json` の `background` には、`scripts` と `service_worker` の両方を書きます。
+どちらも `service-worker.js` を指します。
+このファイルは ES モジュールではありません。
+`import` は無く、`background.type` は書きません。
+省略したときの既定は classic です。
+サービスワーカーの `install` と `activate` は使いません。
+
+Firefox 系は `scripts` を使い、イベントページとして動かします。
+`service_worker` は使いません。
+Chrome 121 以降は `service_worker` を使います。
+`scripts` は、読み込みを拒まず、警告にします。
+Chrome 121 より前は、`scripts` があると読み込めません。
+Edge と Brave に渡すのも、この `manifest.json` です。
+
+1 つの `manifest.json` で、Firefox 系と Chrome 系の両方に対応します。
+確認日は 2026-11-29 です。
+
+| 文書 | 記載 |
+| --- | --- |
+| MDN の `background` | Firefox は `scripts` を使う。Chrome 121 以降は `scripts` を無視し、`service_worker` を使う |
+| Chrome for Developers | Chrome 121 から `background.scripts` は警告になり、読み込みは続く |
+
+MDN の節は「Browser support」と「Cross-browser Manifest V3 background scripts」です。
+https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background
+
+Chrome for Developers の節は「Chrome 121: Unsupported "background" keys now issue a warning」です。
+https://developer.chrome.com/docs/extensions/whats-new
+
+Native Messaging は `runtime.connectNative` でつなぎます。
+切断の通知は、Chrome では `runtime.lastError`、Firefox では `Port.error` です。
+理由の文字列は、ホストのパスを含むことがあるため、残しません。
+切れたあとの送信は、同じ関数で接続し直します。
+イベントページが休止してポートが閉じたときも、同じです。
 
 ## 記録の形
 
@@ -89,7 +127,14 @@ Firefox 128 以降は、content script の `world` に `MAIN` を指定できま
 ページの JavaScript は、MAIN の world と同じ場所で動きます。
 ページは、同じ印の `postMessage` を送れます。
 送った種類は、偽の出来事として記録されます。
-タブの出来事は、サービスワーカーが作ります。
+Firefox は、空の iframe に、`document_start` の時点では content script を入れません。
+`run_at` が `document_start` でも同じです。
+その iframe の中で、スクリプトより先に呼んだ API は、行になりません。
+出典は MDN の `content_scripts` の `match_about_blank` です。
+確認日は 2026-11-29 です。
+https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts
+
+タブの出来事は、背景のスクリプトが作ります。
 ページからは送れません。
 
 次のときは、行が出ません。
@@ -100,7 +145,7 @@ Firefox 128 以降は、content script の `world` に `MAIN` を指定できま
 - ページが、包むより先に API の参照を保存した
 - ページが `navigator.mediaDevices` を差し替えた
 - ミュートが `enabled` を変えない
-- サービスワーカーがホスト名を覚える前に、タブが閉じた
+- 背景のスクリプトがホスト名を覚える前に、タブが閉じた
 
 対象外へ移ったとき、移った先のホスト名は書きません。
 `tab-left` の `host` は、移る前の対象ホストです。
@@ -171,6 +216,8 @@ Zen の公式の文書とソースには、レジストリの場所の記載が�
 
 Chrome と Edge は、`browser_specific_settings` を使いません。
 警告が出ても、読み込みは続きます。
+Chrome 121 以降は、`background.scripts` の警告が出ても、読み込みは続きます。
+使うのは `service_worker` です。
 
 ### Brave
 
@@ -197,6 +244,8 @@ Chrome 用の同じ `extension` フォルダを読み込みます。
 Zen は `key` を使いません。
 警告が出ても、読み込みは続きます。
 ID は `browser_specific_settings.gecko.id` です。
+Zen は `background.scripts` を使い、イベントページとして動かします。
+読み込むファイルは `extension\manifest.json` のままです。
 
 終了後も残すときは、次の手順です。
 

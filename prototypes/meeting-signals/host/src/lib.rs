@@ -542,6 +542,8 @@ mod tests {
         assert!(install.contains("WaitOne(60000)"));
         assert!(uninstall.contains("WaitOne(60000)"));
         assert!(manifest.contains("\"world\": \"MAIN\""));
+        assert!(manifest.contains("\"scripts\": [\"service-worker.js\"]"));
+        assert!(manifest.contains("\"service_worker\": \"service-worker.js\""));
         assert!(manifest.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA"));
         assert!(show.contains(LOCK_NAME));
         assert!(!install.contains("BEGIN PRIVATE"));
