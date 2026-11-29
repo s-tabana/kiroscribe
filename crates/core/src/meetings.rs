@@ -4,12 +4,12 @@
 //! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補
 //! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
 //! - Zoom の会議の窓: zoom.exe の見えている窓のクラス名が会議の窓のとき、Zoom の候補（題は読まない）
-//! - 窓の題: マイクを使っているブラウザの表示中のウィンドウが Google Meet などのとき、そのブラウザの候補
+//! - 拡張機能の通知: 対象のサイトのタブで、フレームのマイクの数の合計が 1 以上のとき、そのタブの候補
 //!
 //! 候補には、優先（デスクトップのアプリを先）・開始の確定・終了・切り替えを当てはめる。
 //! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間続く。
+//! 始まったブラウザの会議は、そのタブの候補がある間続く。
 //! 優先で選んだ候補が同じサービスである間も続く。
-//! ブラウザの会議は、始めたブラウザがマイクを使っている間も続く。
 //!
 //! Windows は、タスクバーのマイク表示のために、アプリごとのマイク使用状況をレジストリ
 //! （CapabilityAccessManager）に記録している。それを数秒ごとに読む。
@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::browser_signals::{active_tabs, BrowserView};
 use crate::slack_log::SlackView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,25 +49,21 @@ pub struct MicUser {
     pub in_use: bool,
 }
 
-/// 表示中のトップレベルウィンドウ。`exe` は実行ファイル名（小文字）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowInfo {
-    pub exe: String,
-    pub title: String,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observation {
     pub mic_users: Vec<MicUser>,
-    pub windows: Vec<WindowInfo>,
     /// Slack のログを読んだ様子。無いときは、Slack のログの信号が無かったものとして扱う。
     pub slack: Option<SlackView>,
     /// zoom.exe の見えている会議の窓（最小化を含む）がある。
     /// クラス名は [`ZOOM_MEETING_WINDOW_CLASSES`]。題は持たない。
     pub zoom_meeting_window: bool,
+    /// 拡張機能の通知。無いときは、この信号が無かったものとして扱う。
+    pub browser: Option<BrowserView>,
+    /// この様子を調べた時刻（UNIX ミリ秒）。フレームの通知の鮮度に使う。
+    pub at_ms: i64,
 }
 
-/// マイクを使っていると、見えているウィンドウの題から会議を探すブラウザ（実行ファイル名、小文字）
+/// マイクの使用状況の記録で、ブラウザとして扱う実行ファイル名（小文字）。
 pub(crate) const BROWSERS: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
@@ -75,6 +72,7 @@ pub(crate) const BROWSERS: &[&str] = &[
     "vivaldi.exe",
     "opera.exe",
     "arc.exe",
+    "zen.exe",
 ];
 
 /// パスの最後の要素（実行ファイル名）を小文字で返す。
@@ -146,98 +144,35 @@ where
     })
 }
 
-/// ブラウザのウィンドウタイトル（表示中のタブ）から会議サービスを判定する。
-pub fn web_meeting(title: &str) -> Option<MeetingApp> {
-    let t = title.to_lowercase();
-    let is_meet = t.contains("google meet")
-        || t.starts_with("meet - ")
-        || t.starts_with("meet – ")
-        || t.starts_with("meet: ")
-        || t.starts_with("meet：")
-        || t.contains(" - meet - ")
-        || t.contains("meet.google.com");
-    if is_meet {
-        return Some(MeetingApp::GoogleMeet);
-    }
-    if t.contains("slack") && (t.contains("huddle") || t.contains("ハドル")) {
-        return Some(MeetingApp::SlackHuddle);
-    }
-    if t.contains("microsoft teams")
-        && (t.contains("meeting") || t.contains("会議") || t.contains("call") || t.contains("通話"))
-    {
-        return Some(MeetingApp::Teams);
-    }
-    if t.contains("zoom") && (t.contains("meeting") || t.contains("ミーティング")) {
-        return Some(MeetingApp::Zoom);
-    }
-    // ブラウザ版 Discord。ブラウザがマイクを使っていれば通話中
-    if is_discord_web_title(&t) {
-        return Some(MeetingApp::Discord);
-    }
-    None
-}
-
-/// ブラウザ版 Discord の画面のタブ名か（小文字にしたタイトルを渡す）。
-///
-/// Discord の画面のタブ名は「Discord | #雑談 | 開発チーム」か「#雑談 | 開発チーム - Discord」の形で、
-/// 未読があると「(3) 」「• 」が前に付く。ウィンドウのタイトルでは、その後ろにブラウザの名前が付く。
-/// 「discord」を含むだけのタイトル（Discord についての記事・検索結果・ヘルプのページ）は、会議とみなさない。
-fn is_discord_web_title(lower_title: &str) -> bool {
-    let mut tab = strip_browser_name(lower_title.trim());
-    loop {
-        if let Some(after) = tab.strip_prefix('•') {
-            tab = after.trim_start();
-        } else if let Some(after) = unread_count_prefix(tab) {
-            tab = after.trim_start();
-        } else {
-            break;
+/// 対象のサイトのホスト名から、会議のサービスを返す。
+pub fn service_of_host(host: &str) -> Option<MeetingApp> {
+    match host {
+        "meet.google.com" => Some(MeetingApp::GoogleMeet),
+        "app.slack.com" => Some(MeetingApp::SlackHuddle),
+        "discord.com" => Some(MeetingApp::Discord),
+        "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft" => Some(MeetingApp::Teams),
+        host if crate::browser_signals::is_target_host(host) && host.ends_with(".zoom.us") => {
+            Some(MeetingApp::Zoom)
         }
-    }
-    tab.starts_with("discord | ") || tab.ends_with(" | discord") || tab.ends_with(" - discord")
-}
-
-/// ウィンドウのタイトルの末尾に付くブラウザの名前（小文字）。Edge は、名前の途中に見えない空白を入れることがある。
-const BROWSER_TITLE_SUFFIXES: &[&str] = &[
-    "google chrome",
-    "microsoft edge",
-    "microsoft\u{200b} edge",
-    "mozilla firefox",
-    "brave",
-    "vivaldi",
-    "opera",
-];
-
-/// ウィンドウのタイトルの末尾の「 - Google Chrome」「 — Mozilla Firefox」などを除いて、タブ名だけにする。
-fn strip_browser_name(lower_title: &str) -> &str {
-    let last_separator = [" - ", " — ", " – "]
-        .iter()
-        .filter_map(|separator| lower_title.rfind(separator).map(|at| (at, separator.len())))
-        .max();
-    match last_separator {
-        Some((at, len)) if BROWSER_TITLE_SUFFIXES.contains(&lower_title[at + len..].trim()) => {
-            lower_title[..at].trim_end()
-        }
-        _ => lower_title,
+        _ => None,
     }
 }
 
-/// 先頭の「(3)」「(99+)」のような未読の数を除いた残りを返す。
-fn unread_count_prefix(title: &str) -> Option<&str> {
-    let inner = title.strip_prefix('(')?;
-    let close = inner.find(')')?;
-    let count = &inner[..close];
-    let is_count = !count.is_empty() && count.chars().all(|c| c.is_ascii_digit() || c == '+');
-    is_count.then(|| &inner[close + 1..])
+/// 拡張機能が見たタブ。プロセス ID と起動時刻で、プロセス ID の再利用と区別する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabKey {
+    pub pid: u32,
+    pub started_ms: i64,
+    pub tab_id: u64,
 }
 
-/// 検出した会議。`via_browser` ならブラウザでの会議（タブのタイトルで判定した）。
+/// 検出した会議。`via_browser` なら拡張機能の通知で見たタブの会議。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Detection {
     pub app: MeetingApp,
     pub via_browser: bool,
-    /// ブラウザでの会議なら、その会議を開いているブラウザの実行ファイル名（小文字。例: `chrome.exe`）。
-    /// 会議が続いているかどうかは、このブラウザがマイクを使っているかで決める
-    pub browser: Option<&'static str>,
+    /// ブラウザの会議なら、そのタブ。
+    pub tab: Option<TabKey>,
 }
 
 impl Detection {
@@ -246,17 +181,16 @@ impl Detection {
         Self {
             app,
             via_browser: false,
-            browser: None,
+            tab: None,
         }
     }
 
-    /// ブラウザでの会議。`exe` は、会議を開いているブラウザの実行ファイル名（一覧にないブラウザなら `None` になる）。
-    pub fn in_browser(app: MeetingApp, exe: &str) -> Self {
-        let exe = exe.to_lowercase();
+    /// 拡張機能が見たタブの会議。
+    pub fn in_browser(app: MeetingApp, tab: TabKey) -> Self {
         Self {
             app,
             via_browser: true,
-            browser: BROWSERS.iter().copied().find(|browser| *browser == exe),
+            tab: Some(tab),
         }
     }
 }
@@ -292,8 +226,8 @@ pub enum SignalSource {
     Microphone,
     /// Zoom の会議の窓のクラス名。
     ZoomWindow,
-    /// マイクを使っているブラウザの窓の題。
-    WindowTitle,
+    /// 拡張機能の通知（タブのマイクの数）。
+    Browser,
     /// Slack のログの参加の行。
     SlackLog,
 }
@@ -303,8 +237,8 @@ pub enum SignalSource {
 pub enum MeetingIdentity {
     /// デスクトップのアプリ。
     Desktop(MeetingApp),
-    /// 窓の題で見たブラウザの実行ファイル名（小文字。例: `chrome.exe`）。
-    Browser(&'static str),
+    /// 拡張機能が見たタブ。
+    Tab(TabKey),
 }
 
 /// 信号の源がいま出している、参加中の会議の候補。
@@ -323,7 +257,7 @@ impl MeetingCandidate {
                 debug_assert_eq!(app, self.service);
                 Detection::desktop(self.service)
             }
-            MeetingIdentity::Browser(exe) => Detection::in_browser(self.service, exe),
+            MeetingIdentity::Tab(tab) => Detection::in_browser(self.service, tab),
         }
     }
 }
@@ -377,35 +311,29 @@ fn zoom_window_candidates(observation: &Observation) -> Vec<MeetingCandidate> {
     }]
 }
 
-/// マイクを使っているブラウザの、会議の題の窓を、観測の順に候補にする。
-/// マイクを使っているのとは別のブラウザの窓は、候補にしない。
-fn window_title_candidates(
-    observation: &Observation,
-    mic_browsers: &[String],
-) -> Vec<MeetingCandidate> {
-    if mic_browsers.is_empty() {
+/// 拡張機能の通知で、マイクの数が 1 以上のタブを候補にする。
+fn browser_candidates(observation: &Observation) -> Vec<MeetingCandidate> {
+    let Some(browser) = observation.browser.as_ref() else {
         return Vec::new();
-    }
-    observation
-        .windows
-        .iter()
-        .filter_map(|window| {
-            let exe = window.exe.to_lowercase();
-            if !mic_browsers.iter().any(|browser| browser == &exe) {
-                return None;
-            }
-            let service = web_meeting(&window.title)?;
-            let browser = BROWSERS.iter().copied().find(|name| *name == exe)?;
+    };
+    active_tabs(browser, observation.at_ms)
+        .into_iter()
+        .filter_map(|tab| {
+            let service = service_of_host(&tab.host)?;
             Some(MeetingCandidate {
                 service,
-                identity: MeetingIdentity::Browser(browser),
-                source: SignalSource::WindowTitle,
+                identity: MeetingIdentity::Tab(TabKey {
+                    pid: tab.pid,
+                    started_ms: tab.started_ms,
+                    tab_id: tab.tab_id,
+                }),
+                source: SignalSource::Browser,
             })
         })
         .collect()
 }
 
-/// 信号の源ごとの候補。Slack のログ、マイクの使用、Zoom の会議の窓、窓の題の順で返す。
+/// 信号の源ごとの候補。Slack のログ、マイクの使用、Zoom の会議の窓、拡張機能の通知の順で返す。
 pub fn meeting_candidates(
     observation: &Observation,
     own_exe: Option<&str>,
@@ -421,14 +349,11 @@ pub fn meeting_candidates(
     }
     found.extend(microphone_candidates(&active, fallback));
     found.extend(zoom_window_candidates(observation));
-    found.extend(window_title_candidates(
-        observation,
-        &browsers_in_use(&active),
-    ));
+    found.extend(browser_candidates(observation));
     found
 }
 
-/// 候補に優先を当てて 1 つに決める。デスクトップのアプリを、窓の題より先にする。
+/// 候補に優先を当てて 1 つに決める。デスクトップのアプリを、ブラウザの会議より先にする。
 pub fn choose_candidate(candidates: &[MeetingCandidate]) -> Option<MeetingCandidate> {
     candidates
         .iter()
@@ -438,7 +363,7 @@ pub fn choose_candidate(candidates: &[MeetingCandidate]) -> Option<MeetingCandid
             candidates
                 .iter()
                 .copied()
-                .find(|candidate| candidate.source == SignalSource::WindowTitle)
+                .find(|candidate| candidate.source == SignalSource::Browser)
         })
 }
 
@@ -451,7 +376,7 @@ pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detect
 ///
 /// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間も続ける。
 /// 優先で選んだ候補が同じサービスである間も続ける。
-/// ブラウザの会議を、始めたブラウザのマイクだけで続ける判定はしない（[`still_active`]）。
+/// ブラウザの会議を、そのタブの候補だけで続ける判定は [`still_active`] が行う。
 pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
     let own_app = !meeting.via_browser && desktop_candidate(candidates, meeting.app);
     own_app
@@ -464,21 +389,21 @@ fn desktop_candidate(candidates: &[MeetingCandidate], app: MeetingApp) -> bool {
         .any(|candidate| matches!(candidate.identity, MeetingIdentity::Desktop(identity) if identity == app))
 }
 
-/// 始まった会議が続いているか。ブラウザでの会議は、別のタブに切り替えてタイトルが変わっても、
-/// 会議を始めたブラウザがマイクを使い続けている間は続いているとみなす
-/// （別のブラウザがマイクを使っていても、続きにはしない）。
+/// 始まった会議が続いているか。
+/// ブラウザの会議は、始めたタブの候補（同じサービス）がある間。
 /// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間。
 pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
-    let active = active_mic_users(observation, own_exe);
+    let found = meeting_candidates(observation, own_exe);
     if meeting.via_browser {
-        let in_use = browsers_in_use(&active);
-        match meeting.browser {
-            Some(browser) => in_use.iter().any(|exe| exe == browser),
-            // どのブラウザの会議か分からないとき（通常は起きない）は、どれかのブラウザが使っていれば続きとする
-            None => !in_use.is_empty(),
-        }
+        let Some(tab) = meeting.tab else {
+            return false;
+        };
+        found.iter().any(|candidate| {
+            candidate.service == meeting.app
+                && matches!(candidate.identity, MeetingIdentity::Tab(key) if key == tab)
+        })
     } else {
-        desktop_candidate(&meeting_candidates(observation, own_exe), meeting.app)
+        desktop_candidate(&found, meeting.app)
     }
 }
 
@@ -518,17 +443,17 @@ impl Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Verdict {
-    /// マイクを使っているアプリがない（Kiroscribe 自身を除く）
+    /// マイクを使っているアプリがない（Kiroscribe 自身を除く）。拡張機能の会議のタブもない
     NoMicUse,
-    /// マイクを使っているのは、会議アプリでもブラウザでもない
+    /// マイクを使っているのは、会議アプリでもない
     NoMeetingApp,
-    /// ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない
+    /// ブラウザがマイクを使っているが、拡張機能の会議のタブが無い
     NoMeetingTab,
     /// デスクトップの会議アプリがマイクを使っている
     DesktopApp,
     /// Zoom の会議の窓がある（マイクは使っていない）
     ZoomWindow,
-    /// マイクを使っているブラウザに、会議のタブが見えている
+    /// 拡張機能が、会議のタブのマイクを数えている
     BrowserTab,
     /// Slack のログが、ハドルへの参加を示している
     SlackLog,
@@ -539,26 +464,22 @@ impl Verdict {
     pub fn describe(self) -> &'static str {
         match self {
             Verdict::NoMicUse => "マイクを使っているアプリがない",
-            Verdict::NoMeetingApp => "マイクを使っているのは、会議アプリでもブラウザでもない",
-            Verdict::NoMeetingTab => {
-                "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない"
-            }
+            Verdict::NoMeetingApp => "マイクを使っているのは、会議アプリでもない",
+            Verdict::NoMeetingTab => "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い",
             Verdict::DesktopApp => "会議アプリがマイクを使っている",
             Verdict::ZoomWindow => "Zoom の会議の窓がある",
-            Verdict::BrowserTab => "マイクを使っているブラウザに、会議のタブが見えている",
+            Verdict::BrowserTab => "拡張機能が会議のタブのマイクを数えている",
             Verdict::SlackLog => "Slack のログがハドルへの参加を示している",
         }
     }
 }
 
 /// 1 回分の判定の様子（デバッグ用のログに書く）。なぜ会議とみなした・みなさなかったかを後から調べられるようにする。
-/// ウィンドウのタイトルは入れない（「詳しい記録」のときだけ、[`browser_titles`] で別に書く）。
+/// 窓やタブの題は入れない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnosis {
     /// いまマイクを使っているアプリ（Kiroscribe 自身を除く）。実行ファイルの名前（小文字）か、ストアアプリのパッケージ名
     pub mic_in_use: Vec<String>,
-    /// マイクを使っているブラウザの、表示中のウィンドウの数
-    pub browser_windows: usize,
     pub verdict: Verdict,
     /// 会議とみなしたなら、その会議アプリ
     pub app: Option<MeetingApp>,
@@ -581,11 +502,6 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
     mic_in_use.sort();
     mic_in_use.dedup();
     let mic_browsers = browsers_in_use(&active);
-    let browser_windows = observation
-        .windows
-        .iter()
-        .filter(|w| mic_browsers.contains(&w.exe.to_lowercase()))
-        .count();
     let zoom_mic = microphone_candidates(&active, false)
         .iter()
         .any(|candidate| candidate.service == MeetingApp::Zoom);
@@ -611,22 +527,9 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
     };
     Diagnosis {
         mic_in_use,
-        browser_windows,
         verdict,
         app,
     }
-}
-
-/// マイクを使っているブラウザの、表示中のウィンドウのタイトル（「詳しい記録」のときだけログに書く）。
-pub fn browser_titles(observation: &Observation, own_exe: Option<&str>) -> Vec<String> {
-    let active = active_mic_users(observation, own_exe);
-    let mic_browsers = browsers_in_use(&active);
-    observation
-        .windows
-        .iter()
-        .filter(|w| mic_browsers.contains(&w.exe.to_lowercase()))
-        .map(|w| format!("{}: {}", w.exe.to_lowercase(), w.title))
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,7 +696,7 @@ pub mod windows_observer {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
-    use super::{exe_name, MicUser, Observation, WindowInfo};
+    use super::{exe_name, MicUser, Observation};
     use crate::mic_store::{MicEntry, MicStore};
 
     pub const CONSENT_STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
@@ -889,12 +792,6 @@ pub mod windows_observer {
     struct ListedWindow {
         pid: u32,
         class: String,
-        title: Option<String>,
-    }
-
-    struct WindowCollect {
-        want_titles: bool,
-        windows: Vec<ListedWindow>,
     }
 
     fn utf16_prefix(buf: &[u16], len: i32) -> String {
@@ -908,77 +805,42 @@ pub mod windows_observer {
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::core::BOOL {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsWindowVisible,
+            GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
         };
-        // 最小化の窓は WS_VISIBLE のままなので含む。見えない窓は含めない。
+        // 最小化の窓は WS_VISIBLE のままなので含む。見えない窓は含めない。題は読まない。
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
-        let collect = &mut *(lparam as *mut WindowCollect);
         let mut class_buf = [0u16; 256];
         let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
         let class = utf16_prefix(&class_buf, class_len);
-        let meeting_class = super::is_zoom_meeting_window_class(&class);
-        let title = if collect.want_titles && !meeting_class {
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
-                None
-            } else {
-                let mut buf = vec![0u16; len as usize + 1];
-                let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                if copied <= 0 {
-                    None
-                } else {
-                    Some(utf16_prefix(&buf, copied))
-                }
-            }
-        } else {
-            None
-        };
-        if title.is_none() && !meeting_class {
+        if !super::is_zoom_meeting_window_class(&class) {
             return 1;
         }
+        let collect = &mut *(lparam as *mut Vec<ListedWindow>);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        collect.windows.push(ListedWindow { pid, class, title });
+        collect.push(ListedWindow { pid, class });
         1
     }
 
-    /// 見えているトップレベル窓を調べる。
-    ///
-    /// 会議のクラス名は、マイクを使っていなくても読む。題は `want_titles` のときだけ読み、
-    /// 会議のクラス名の窓では読まない。2 つ目の値は、zoom.exe の会議の窓があるか。
-    fn scan_windows(want_titles: bool) -> (Vec<WindowInfo>, bool) {
+    /// 見えているトップレベル窓のクラス名だけを調べ、zoom.exe の会議の窓があるかを返す。題は読まない。
+    fn scan_zoom_meeting_window() -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-        let mut collect = WindowCollect {
-            want_titles,
-            windows: Vec::new(),
-        };
+        let mut collect: Vec<ListedWindow> = Vec::new();
         unsafe {
-            EnumWindows(Some(collect_window), &mut collect as *mut _ as isize);
+            EnumWindows(Some(collect_window), &mut collect as *mut Vec<ListedWindow> as isize);
         }
         let mut cache = HashMap::new();
-        let mut described = Vec::with_capacity(collect.windows.len());
-        for row in collect.windows {
-            let exe = process_exe(row.pid, &mut cache);
-            described.push((exe, row.class, row.title));
-        }
-        let zoom_meeting_window = super::has_zoom_meeting_window(
+        let described: Vec<(String, String)> = collect
+            .into_iter()
+            .map(|row: ListedWindow| (process_exe(row.pid, &mut cache), row.class))
+            .collect();
+        super::has_zoom_meeting_window(
             described
                 .iter()
-                .map(|(exe, class, _)| (exe.as_str(), class.as_str(), true)),
-        );
-        let windows = described
-            .into_iter()
-            .filter_map(|(exe, _, title)| title.map(|title| WindowInfo { exe, title }))
-            .collect();
-        (windows, zoom_meeting_window)
-    }
-
-    /// 表示中のトップレベルウィンドウのタイトルと実行ファイル名。
-    pub fn list_windows() -> Vec<WindowInfo> {
-        scan_windows(true).0
+                .map(|(exe, class)| (exe.as_str(), class.as_str(), true)),
+        )
     }
 
     pub fn observe() -> Observation {
@@ -996,15 +858,15 @@ pub mod windows_observer {
                 in_use: entry.in_use(),
             })
             .collect();
-        // 題は、どれかのアプリがマイクを使っているときだけ読む。会議の窓のクラス名は、そのとき以外も読む。
-        let want_titles = mic_users.iter().any(|user| user.in_use);
-        let (windows, zoom_meeting_window) = scan_windows(want_titles);
+        // 会議の窓のクラス名だけを読む。題は読まない。
+        let zoom_meeting_window = scan_zoom_meeting_window();
         (
             Observation {
                 mic_users,
-                windows,
                 slack: None,
                 zoom_meeting_window,
+                browser: None,
+                at_ms: 0,
             },
             store,
         )
@@ -1087,9 +949,8 @@ pub mod windows_observer {
         // [MTG-020]
         #[test]
         fn observe_does_not_fail() {
-            // 実際のレジストリとウィンドウを読んでもパニックしない
+            // 実際のレジストリと、Zoom の会議の窓のクラス名を読んでもパニックしない。題は読まない。
             let _ = observe();
-            let _ = list_windows();
         }
     }
 }
@@ -1105,25 +966,54 @@ mod tests {
         }
     }
 
-    fn win(exe: &str, title: &str) -> WindowInfo {
-        WindowInfo {
-            exe: exe.into(),
-            title: title.into(),
-        }
-    }
-
     const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    const STARTED_AT: &str = "2026-11-29T00:00:00.000Z";
 
     fn app(d: Option<Detection>) -> Option<MeetingApp> {
         d.map(|d| d.app)
     }
 
+    fn tab_key() -> TabKey {
+        TabKey {
+            pid: 7,
+            started_ms: crate::browser_signals::parse_time(STARTED_AT).unwrap(),
+            tab_id: 3,
+        }
+    }
+
     fn found(app: MeetingApp, via_browser: bool) -> Option<Detection> {
         Some(if via_browser {
-            Detection::in_browser(app, "chrome.exe")
+            Detection::in_browser(app, tab_key())
         } else {
             Detection::desktop(app)
         })
+    }
+
+    fn browser_tab(host: &str, mic_count: u64) -> Observation {
+        use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+        Observation {
+            at_ms: 1_000,
+            browser: Some(BrowserView {
+                processes: vec![BrowserProcessSnap {
+                    exe: "zen.exe".into(),
+                    pid: 7,
+                    started_at: STARTED_AT.into(),
+                    ended: false,
+                    hello_version: Some("0.4.3".into()),
+                    tabs: vec![BrowserTabSnap {
+                        tab_id: 3,
+                        frames: vec![BrowserFrameSnap {
+                            frame_id: 0,
+                            host: host.into(),
+                            mic_count,
+                            connection_count: 1,
+                            notified_at_ms: 1_000,
+                        }],
+                    }],
+                }],
+            }),
+            ..Observation::default()
+        }
     }
 
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
@@ -1135,9 +1025,7 @@ mod tests {
         let none = diagnose(
             &Observation {
                 mic_users: vec![mic(own, true)],
-                windows: vec![],
-                slack: None,
-                zoom_meeting_window: false,
+                ..Observation::default()
             },
             Some(own),
         );
@@ -1147,9 +1035,7 @@ mod tests {
         let other = diagnose(
             &Observation {
                 mic_users: vec![mic(r"C:\Users\山田\Apps\Audacity.exe", true)],
-                windows: vec![],
-                slack: None,
-                zoom_meeting_window: false,
+                ..Observation::default()
             },
             None,
         );
@@ -1159,48 +1045,34 @@ mod tests {
         );
 
         let tabs = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
-            windows: vec![
-                win("chrome.exe", "受信トレイ - 山田 - Gmail - Google Chrome"),
-                win("msedge.exe", "Meet - abc"),
-            ],
-            slack: None,
+            ..Observation::default()
         };
         let no_tab = diagnose(&tabs, None);
         assert_eq!(no_tab.verdict, Verdict::NoMeetingTab);
         assert_eq!(
-            no_tab.browser_windows, 1,
-            "マイクを使っているブラウザのウィンドウだけを数える"
+            no_tab.verdict.describe(),
+            "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い"
         );
         assert_eq!(no_tab.app, None);
-        assert!(
-            !format!("{no_tab:?}").contains("Gmail"),
-            "タイトルは入れない"
-        );
-        assert_eq!(
-            browser_titles(&tabs, None),
-            vec!["chrome.exe: 受信トレイ - 山田 - Gmail - Google Chrome".to_string()]
-        );
+        assert!(!format!("{no_tab:?}").contains("Gmail"), "題は入れない");
 
-        let meet = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
-            slack: None,
-        };
+        let mut meet = browser_tab("meet.google.com", 1);
+        meet.mic_users = vec![mic(CHROME, true)];
         let found = diagnose(&meet, None);
         assert_eq!(
             (found.verdict, found.app),
             (Verdict::BrowserTab, Some(MeetingApp::GoogleMeet))
         );
+        assert_eq!(
+            found.verdict.describe(),
+            "拡張機能が会議のタブのマイクを数えている"
+        );
 
         let slack_mic = diagnose(
             &Observation {
                 mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)],
-                windows: vec![],
-                slack: None,
-                zoom_meeting_window: false,
+                ..Observation::default()
             },
             None,
         );
@@ -1216,11 +1088,10 @@ mod tests {
 
         let mut fallback = Observation {
             mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)],
-            windows: vec![],
             slack: Some(crate::slack_log::SlackView::microphone(
                 crate::slack_log::SlackFallbackReason::NotFound,
             )),
-            zoom_meeting_window: false,
+            ..Observation::default()
         };
         let by_mic = diagnose(&fallback, None);
         assert_eq!(
@@ -1272,14 +1143,12 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
     }
 
-    // [MTG-055][MTG-003][MTG-052]
+    // [MTG-055][MTG-056][MTG-052]
     #[test]
     fn desktop_apps_using_mic_are_meetings() {
         let obs = |id: &str| Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(id, true)],
-            windows: vec![],
-            slack: None,
+            ..Observation::default()
         };
         assert_eq!(
             detect(&obs(r"C:\Users\me\AppData\Local\slack\slack.exe"), None),
@@ -1325,78 +1194,66 @@ mod tests {
             None,
             "会議アプリ以外は無視"
         );
+        for ignored in [
+            r"C:\Users\me\AppData\Local\slack\update.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\Teams\ms-teamsupdate.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\Teams\msteams_autostarter.exe",
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe",
+            r"C:\Users\me\AppData\Roaming\Zoom\bin\zcscpthost.exe",
+            "Slack_",
+            "MSTeams",
+        ] {
+            assert_eq!(detect(&obs(ignored), None), None, "{ignored}");
+        }
     }
 
-    // [MTG-004]
+    // [MTG-055]
     #[test]
     fn apps_not_using_mic_now_are_ignored() {
         let obs = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(r"C:\slack\slack.exe", false)],
-            windows: vec![],
-            slack: None,
+            ..Observation::default()
         };
         assert_eq!(detect(&obs, None), None);
     }
 
-    // [MTG-002][MTG-003]
+    /// 拡張機能のタブのマイクで会議にし、マイクだけでは会議にしない。
+    // [MTG-046][MTG-048][MTG-040]
     #[test]
-    fn browser_meetings_are_detected_by_window_title() {
-        let base = |title: &str| Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, true)],
-            windows: vec![
-                win("explorer.exe", "エクスプローラー"),
-                win("chrome.exe", title),
-            ],
-            slack: None,
-        };
+    fn browser_meetings_come_from_extension_tabs() {
         assert_eq!(
-            detect(&base("Meet - abc-defg-hij - Google Chrome"), None),
+            detect(&browser_tab("meet.google.com", 1), None),
             found(MeetingApp::GoogleMeet, true)
         );
         assert_eq!(
-            app(detect(&base("Meet – 週次定例 - Google Chrome"), None)),
-            Some(MeetingApp::GoogleMeet)
-        );
-        assert_eq!(
-            app(detect(
-                &base("ハドル: #dev - Acme - Slack - Google Chrome"),
-                None
-            )),
+            app(detect(&browser_tab("app.slack.com", 1), None)),
             Some(MeetingApp::SlackHuddle)
         );
         assert_eq!(
-            detect(&base("Discord | #雑談 | 開発チーム - Google Chrome"), None),
-            found(MeetingApp::Discord, true)
-        );
-        assert_eq!(
-            app(detect(
-                &base("#general | Acme - Discord - Google Chrome"),
-                None
-            )),
+            app(detect(&browser_tab("discord.com", 1), None)),
             Some(MeetingApp::Discord)
         );
         assert_eq!(
-            detect(&base("YouTube - Google Chrome"), None),
-            None,
-            "会議以外のサイトでのマイク使用は無視"
+            app(detect(&browser_tab("teams.live.com", 1), None)),
+            Some(MeetingApp::Teams)
         );
-    }
-
-    // [MTG-004]
-    #[test]
-    fn browser_title_needs_browser_using_mic() {
-        let obs = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, false)],
-            windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
-            slack: None,
+        assert_eq!(
+            app(detect(&browser_tab("app.zoom.us", 1), None)),
+            Some(MeetingApp::Zoom)
+        );
+        assert_eq!(
+            detect(&browser_tab("meet.google.com", 0), None),
+            None,
+            "マイクの数が 0 なら会議にしない"
+        );
+        let mic_only = Observation {
+            mic_users: vec![mic(CHROME, true)],
+            ..Observation::default()
         };
         assert_eq!(
-            detect(&obs, None),
+            detect(&mic_only, None),
             None,
-            "Meet を開いているだけでは会議中としない"
+            "拡張機能が無いブラウザのマイク使用は会議にしない"
         );
     }
 
@@ -1405,19 +1262,16 @@ mod tests {
     fn own_process_is_excluded() {
         let own = r"C:\Users\me\AppData\Local\Kiroscribe\kiroscribe.exe";
         let obs = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(own, true), mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "Gmail - Google Chrome")],
-            slack: None,
+            ..Observation::default()
         };
         assert_eq!(detect(&obs, Some(own)), None);
         let obs = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(own, true), mic(r"C:\slack\slack.exe", true)],
-            windows: vec![],
             slack: Some(crate::slack_log::SlackView::microphone(
                 crate::slack_log::SlackFallbackReason::NotFound,
             )),
+            ..Observation::default()
         };
         assert_eq!(
             app(detect(&obs, Some(&own.to_uppercase()))),
@@ -1425,77 +1279,36 @@ mod tests {
         );
     }
 
-    // [MTG-009]
+    /// ブラウザの会議は、そのタブの候補がある間だけ続く。ブラウザがマイクを使っているだけでは続かない。
+    // [MTG-041][MTG-046]
     #[test]
-    fn browser_meeting_continues_after_switching_tabs() {
-        let meet = Detection::in_browser(MeetingApp::GoogleMeet, "chrome.exe");
-        // 別のタブ（資料）を見ていても、ブラウザがマイクを使っていれば続いている
-        let switched = Observation {
-            zoom_meeting_window: false,
+    fn a_browser_meeting_continues_only_while_that_tab_is_a_candidate() {
+        let meet = Detection::in_browser(MeetingApp::GoogleMeet, tab_key());
+        let active = browser_tab("meet.google.com", 1);
+        assert!(still_active(&active, &meet, None));
+        let mic_only = Observation {
             mic_users: vec![mic(CHROME, true)],
-            windows: vec![win(
-                "chrome.exe",
-                "企画書 - Google ドキュメント - Google Chrome",
-            )],
-            slack: None,
-        };
-        assert_eq!(detect(&switched, None), None);
-        assert!(still_active(&switched, &meet, None));
-        // 通話を抜けてマイクを放したら終わり
-        let left = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, false)],
-            windows: switched.windows.clone(),
-            slack: None,
-        };
-        assert!(!still_active(&left, &meet, None));
-        // 会議を始めたブラウザがマイクを放したら、別のブラウザがマイクを使っていても終わり
-        let other_browser = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![
-                mic(CHROME, false),
-                mic(
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                    true,
-                ),
-            ],
-            windows: vec![win("msedge.exe", "音声入力のテスト - Microsoft Edge")],
-            slack: None,
+            ..Observation::default()
         };
         assert!(
-            !still_active(&other_browser, &meet, None),
-            "別のブラウザのマイクの使用を、会議の続きにしている"
+            !still_active(&mic_only, &meet, None),
+            "ブラウザのマイクだけでは続けない"
         );
-        // 2 つのブラウザが使っているときは、会議を始めたほうが使っているかで決まる
-        let both = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![
-                mic(CHROME, true),
-                mic(
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                    true,
-                ),
-            ],
-            windows: vec![],
-            slack: None,
-        };
-        assert!(still_active(&both, &meet, None));
-        assert!(!still_active(
-            &both,
-            &Detection::in_browser(MeetingApp::GoogleMeet, "firefox.exe"),
-            None
-        ));
+        let other = browser_tab("teams.microsoft.com", 1);
+        assert!(
+            !still_active(&other, &meet, None),
+            "同じタブでもサービスが違えば続けない"
+        );
+        assert_eq!(detect(&other, None).map(|d| d.app), Some(MeetingApp::Teams));
     }
 
-    // [MTG-009]
+    // [MTG-041]
     #[test]
-    fn desktop_meeting_continues_only_while_that_app_uses_mic() {
+    fn desktop_meeting_continues_only_while_that_app_has_a_candidate() {
         let zoom = Detection::desktop(MeetingApp::Zoom);
         let obs = |zoom_in_use: bool| Observation {
-            zoom_meeting_window: false,
             mic_users: vec![mic(r"C:\Zoom\bin\Zoom.exe", zoom_in_use), mic(CHROME, true)],
-            windows: vec![],
-            slack: None,
+            ..Observation::default()
         };
         assert!(still_active(&obs(true), &zoom, None));
         assert!(
@@ -1504,35 +1317,21 @@ mod tests {
         );
     }
 
-    // [MTG-007][MTG-008][MTG-009]
+    // [MTG-007][MTG-008][MTG-046]
     #[test]
     fn tracker_follows_observations_end_to_end() {
         let mut t = MeetingTracker::default();
-        let in_meet = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
-            slack: None,
-        };
-        let other_tab = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "Slack - Google Chrome")],
-            slack: None,
-        };
-        let left = Observation::default();
+        let in_meet = browser_tab("meet.google.com", 1);
+        let left = browser_tab("meet.google.com", 0);
         assert_eq!(t.observe(&in_meet, None, 0), None);
         assert_eq!(
             t.observe(&in_meet, None, 4_000),
             Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
         );
-        // タブを切り替えて 1 分たっても終わらない
-        for s in 1..=30 {
-            assert_eq!(t.observe(&other_tab, None, 4_000 + s * 2_000), None);
-        }
-        assert_eq!(t.observe(&left, None, 70_000), None);
+        assert_eq!(t.observe(&in_meet, None, 10_000), None);
+        assert_eq!(t.observe(&left, None, 12_000), None);
         assert_eq!(
-            t.observe(&left, None, 84_000),
+            t.observe(&left, None, 32_000),
             Some(MeetingEvent::Ended(MeetingApp::GoogleMeet))
         );
     }
@@ -1586,24 +1385,24 @@ mod tests {
         assert_eq!(t.tick(None, false, 50_000), None);
     }
 
-    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、表示中のウィンドウのタイトル、
+    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、拡張機能の通知、
     /// Slack のログの様子、動いている slack.exe の起動時刻、Zoom の会議の窓のクラス名だけ。
-    /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
+    /// 窓の題は読まない。調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
     // [SEC-013]
     #[test]
-    fn detection_looks_only_at_mic_users_window_titles_slack_log_and_zoom_window_class() {
+    fn detection_reads_mic_users_extension_signals_slack_log_and_zoom_window_class() {
         let Observation {
             mic_users,
-            windows,
             slack,
             zoom_meeting_window,
+            browser,
+            at_ms,
         } = observe();
         assert!(slack.is_none(), "ログの様子は、監視側が観測へ足す");
+        assert!(browser.is_none(), "拡張機能の通知は、監視側が観測へ足す");
+        let _: i64 = at_ms;
         for MicUser { id, in_use } in mic_users {
             let _: (String, bool) = (id, in_use);
-        }
-        for WindowInfo { exe, title } in windows {
-            let _: (String, String) = (exe, title);
         }
         let _: bool = zoom_meeting_window;
         // 調べるのは PC の中だけ: 通信・音声・画面の取り込みの部品を、この部品（meetings.rs）は使わない
@@ -1622,10 +1421,18 @@ mod tests {
             "PrintWindow",
             "IAccessible",
             "IUIAutomation",
+            "GetWindowText",
         ] {
             assert!(
                 !code.contains(forbidden),
                 "会議の検出が {forbidden} を使っている"
+            );
+        }
+        let signals = include_str!("browser_signals.rs");
+        for forbidden in ["reqwest", "crate::http", "GetWindowText"] {
+            assert!(
+                !signals.contains(forbidden),
+                "信号の読み取りが {forbidden} を使っている"
             );
         }
     }
@@ -1662,13 +1469,11 @@ mod tests {
             true,
         )]));
 
-        let titled = Observation {
-            zoom_meeting_window: false,
-            mic_users: vec![],
-            windows: vec![win("zoom.exe", "Zoom Meeting")],
-            slack: None,
-        };
-        assert_eq!(detect(&titled, None), None, "窓の題だけでは Zoom にしない");
+        assert_eq!(
+            detect(&Observation::default(), None),
+            None,
+            "窓の題は読まず、クラス名が無いときは Zoom にしない"
+        );
 
         let mut window_only = Observation::default();
         window_only.zoom_meeting_window = true;

@@ -1,6 +1,7 @@
 //! Kiroscribe のコアロジック。Tauri に依存しないため単体でテストできる。
 
 pub mod audio;
+pub mod browser_signals;
 pub mod autostart;
 pub mod chat;
 pub mod claude;

@@ -14,11 +14,27 @@
             }
           ]
         },
-        "windowTitles": {
-          "windows": [
+        "browser": {
+          "processes": [
             {
               "exe": "chrome.exe",
-              "title": "(3) Discord | #雑談 | 開発チーム - Google Chrome"
+              "pid": 100,
+              "startedAt": "2026-11-29T00:00:00.000Z",
+              "helloVersion": "0.4.3",
+              "tabs": [
+                {
+                  "tabId": 1,
+                  "frames": [
+                    {
+                      "frameId": 0,
+                      "host": "discord.com",
+                      "micCount": 1,
+                      "connectionCount": 1,
+                      "notifiedAtMs": 1795000000000
+                    }
+                  ]
+                }
+              ]
             }
           ]
         }
@@ -34,9 +50,6 @@
               "inUse": false
             }
           ]
-        },
-        "windowTitles": {
-          "windows": []
         }
       }
     }
@@ -45,5 +58,5 @@
     "started:discord",
     "ended:discord"
   ],
-  "description": "ブラウザ版 Discord。タブ名の先頭に未読の数（(3)）が付いていても、通話中（ブラウザがマイクを使っている）なら会議とみなす"
+  "description": "ブラウザ版 Discord。拡張機能が discord.com のタブのマイクを数えている間は会議にし、マイクが 0 になると終わる"
 }

@@ -13,9 +13,6 @@
               "inUse": true
             }
           ]
-        },
-        "windowTitles": {
-          "windows": []
         }
       }
     },
@@ -34,11 +31,27 @@
             }
           ]
         },
-        "windowTitles": {
-          "windows": [
+        "browser": {
+          "processes": [
             {
               "exe": "chrome.exe",
-              "title": "Meet - xyz-abcd-efg - Google Chrome"
+              "pid": 100,
+              "startedAt": "2026-11-29T00:00:00.000Z",
+              "helloVersion": "0.4.3",
+              "tabs": [
+                {
+                  "tabId": 1,
+                  "frames": [
+                    {
+                      "frameId": 0,
+                      "host": "meet.google.com",
+                      "micCount": 1,
+                      "connectionCount": 1,
+                      "notifiedAtMs": 1795000040000
+                    }
+                  ]
+                }
+              ]
             }
           ]
         }
@@ -58,9 +71,6 @@
               "inUse": false
             }
           ]
-        },
-        "windowTitles": {
-          "windows": []
         }
       }
     }
@@ -71,5 +81,5 @@
     "started:googleMeet",
     "ended:googleMeet"
   ],
-  "description": "Zoom を抜けてすぐ（終わりの猶予のうちに）ブラウザの Google Meet に入ると、Zoom の会議を終わらせてから、Meet の会議を始める"
+  "description": "Zoom を抜けてすぐ（終わりの猶予のうちに）ブラウザの Google Meet のタブがマイクを使い始めると、Zoom の会議を終わらせてから、Meet の会議を始める"
 }

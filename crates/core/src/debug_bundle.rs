@@ -97,12 +97,11 @@ fn readme(environment: &Environment) -> String {
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
          - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キーは設定済みかどうかだけ）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（マイクを使ったアプリの名前と、マイクを使っているブラウザのタブの名前）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）\n\
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は入っていません。\n\
-         タブの名前には、会議でないページやメールの件名も入ることがあります。\n\
-         人に渡す前に、見せたくない内容がないか確かめてください。\n",
+         会議の検出の記録に、窓やタブの題は入っていません。\n",
         created = environment.created_at,
         version = environment.app_version,
     )
@@ -121,7 +120,7 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
     };
     add(&mut zip, README.into(), readme(input.environment).as_bytes())?;
     add(&mut zip, ENVIRONMENT.into(), &serde_json::to_vec_pretty(input.environment)?)?;
-    // 保存も提出も、ここを通る。記録のウィンドウのタイトルは、ここで伏せる
+    // 保存も提出も、ここを通る。記録には窓やタブの題を入れない。
     add(&mut zip, MEETING_RECORD.into(), &serde_json::to_vec_pretty(&input.meeting_record.redacted())?)?;
     for path in input.log_files {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
@@ -231,7 +230,8 @@ mod tests {
         assert_eq!(build_number("  ", 5), None);
     }
     use crate::meeting_record::MeetingRecorder;
-    use crate::meetings::{MicUser, Observation, WindowInfo};
+    use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+    use crate::meetings::{MicUser, Observation};
 
     fn settings() -> Settings {
         Settings {
@@ -267,13 +267,27 @@ mod tests {
         };
         let mut recorder = MeetingRecorder::default();
         let meeting = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![MicUser { id: "chrome.exe".into(), in_use: true }],
-            windows: vec![WindowInfo {
-                exe: "chrome.exe".into(),
-                title: "https://meet.google.com/abc-defg-hij?authuser=SECRETQUERY - Google Chrome".into(),
-            }],
-            slack: None,
+            browser: Some(BrowserView {
+                processes: vec![BrowserProcessSnap {
+                    exe: "chrome.exe".into(),
+                    pid: 7,
+                    started_at: "2026-11-29T00:00:00.000Z".into(),
+                    ended: false,
+                    hello_version: Some("0.4.3".into()),
+                    tabs: vec![BrowserTabSnap {
+                        tab_id: 3,
+                        frames: vec![BrowserFrameSnap {
+                            frame_id: 0,
+                            host: "meet.google.com".into(),
+                            mic_count: 1,
+                            connection_count: 0,
+                            notified_at_ms: 0,
+                        }],
+                    }],
+                }],
+            }),
+            ..Observation::default()
         };
         recorder.record(0, &meeting, None);
         let record = recorder.export("0.4.1", None);
@@ -314,12 +328,12 @@ mod tests {
         assert!(!env_text.contains("山田") && !env_text.contains("Realtek"), "{env_text}");
         let record: MeetingRecord = serde_json::from_str(&read(MEETING_RECORD)).unwrap();
         assert_eq!(record.format, crate::meeting_record::FORMAT, "回帰テストの材料と同じ形");
-        // ウィンドウのタイトルは伏せて入れる（判定に使う部分は残す）
-        let title = &record.entries[0].signals.window_titles.as_ref().unwrap().windows[0].title;
-        assert_eq!(title, "https://meet.google.com/abc-defg-hij?<query> - Google Chrome");
+        let stored = serde_json::to_string(&record).unwrap();
+        assert!(!stored.contains("windowTitles"), "{stored}");
+        assert!(stored.contains("meet.google.com"), "{stored}");
         assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
         let readme = read(README);
-        assert!(readme.contains("API キー") && readme.contains("確かめてください"), "{readme}");
+        assert!(readme.contains("API キー") && readme.contains("窓やタブの題は入っていません"), "{readme}");
     }
 
     #[test]

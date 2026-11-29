@@ -1,9 +1,12 @@
-//! 会議の自動検出の判定（どのアプリ・どのタイトルを会議とみなすか）の仕様のテスト。
+//! 会議の自動検出の判定（どのアプリ・どのタブを会議とみなすか）の仕様のテスト。
 
+use kiroscribe_core::browser_signals::{
+    BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+};
 use kiroscribe_core::meetings::{
-    choose_candidate, detect, meeting_candidates, observe, same_service_continues, web_meeting,
-    Detection, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
-    MicUser, Observation, SignalSource, WindowInfo,
+    choose_candidate, detect, meeting_candidates, observe, same_service_continues, Detection,
+    MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker, MicUser,
+    Observation, SignalSource, TabKey,
 };
 use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLineKind, SlackView};
 
@@ -14,20 +17,49 @@ fn mic(id: &str) -> MicUser {
     }
 }
 
-fn window(exe: &str, title: &str) -> WindowInfo {
-    WindowInfo {
-        exe: exe.to_string(),
-        title: title.to_string(),
+fn window<'a>(exe: &'a str, title: &'a str) -> (&'a str, &'a str) {
+    (exe, title)
+}
+
+const STARTED_AT: &str = "2026-11-29T00:00:00.000Z";
+
+fn tab_key(tab_id: u64) -> TabKey {
+    TabKey {
+        pid: 11,
+        started_ms: kiroscribe_core::browser_signals::parse_time(STARTED_AT).unwrap(),
+        tab_id,
     }
 }
 
-fn observation(mic_users: Vec<MicUser>, windows: Vec<WindowInfo>) -> Observation {
+fn observation(mic_users: Vec<MicUser>, _windows: Vec<(&str, &str)>) -> Observation {
     Observation {
         mic_users,
-        windows,
-        slack: None,
-        zoom_meeting_window: false,
+        ..Observation::default()
     }
+}
+
+fn on_site(mut seen: Observation, host: &str, tab_id: u64) -> Observation {
+    seen.at_ms = 1_000;
+    seen.browser = Some(BrowserView {
+        processes: vec![BrowserProcessSnap {
+            exe: "chrome.exe".into(),
+            pid: 11,
+            started_at: STARTED_AT.into(),
+            ended: false,
+            hello_version: Some("0.4.3".into()),
+            tabs: vec![BrowserTabSnap {
+                tab_id,
+                frames: vec![BrowserFrameSnap {
+                    frame_id: 0,
+                    host: host.into(),
+                    mic_count: 1,
+                    connection_count: 0,
+                    notified_at_ms: 1_000,
+                }],
+            }],
+        }],
+    });
+    seen
 }
 
 /// ログが無いときの Slack。マイクの使用で判定する。
@@ -45,11 +77,11 @@ fn browser(app: MeetingApp) -> Option<Detection> {
     browser_in(app, "chrome.exe")
 }
 
-fn browser_in(app: MeetingApp, exe: &str) -> Option<Detection> {
-    Some(Detection::in_browser(app, exe))
+fn browser_in(app: MeetingApp, _exe: &str) -> Option<Detection> {
+    Some(Detection::in_browser(app, tab_key(1)))
 }
 
-// [MTG-055][MTG-003][MTG-052]
+// [MTG-055][MTG-056][MTG-052]
 #[test]
 fn every_listed_desktop_app_is_a_meeting_while_it_uses_the_mic() {
     let slack_ids = [
@@ -185,203 +217,47 @@ fn every_listed_desktop_app_is_a_meeting_while_it_uses_the_mic() {
     }
 }
 
-// [MTG-002]
+/// 対象のサイトのタブは、マイクの数が 1 以上ならそのサービスの候補。マイクだけでは会議にしない。
+// [MTG-046][MTG-048][MTG-040]
 #[test]
-fn browser_titles_that_count_as_meetings() {
-    let cases = [
-        (
-            "Meet - abc-defg-hij - Google Chrome",
-            Some(MeetingApp::GoogleMeet),
-        ),
-        ("Meet – 週次定例", Some(MeetingApp::GoogleMeet)),
-        ("Meet: 週次定例", Some(MeetingApp::GoogleMeet)),
-        ("Meet：週次定例", Some(MeetingApp::GoogleMeet)),
-        ("Google Meet", Some(MeetingApp::GoogleMeet)),
-        (
-            "週次定例 - Meet - Microsoft Edge",
-            Some(MeetingApp::GoogleMeet),
-        ),
-        ("meet.google.com/abc-defg-hij", Some(MeetingApp::GoogleMeet)),
-        ("Huddle with 田中 - Slack", Some(MeetingApp::SlackHuddle)),
-        ("Slack | ハドルミーティング", Some(MeetingApp::SlackHuddle)),
-        // ハドルを別のウィンドウにしたときの題
-        (
-            "Huddle: 田中 - Acme - Slack 🎤",
-            Some(MeetingApp::SlackHuddle),
-        ),
-        (
-            "Huddle: 田中 - Acme - Slack - Google Chrome",
-            Some(MeetingApp::SlackHuddle),
-        ),
-        (
-            "ハドル: #dev - Acme - Slack - Microsoft Edge",
-            Some(MeetingApp::SlackHuddle),
-        ),
-        (
-            "Meeting with 田中 | Microsoft Teams",
-            Some(MeetingApp::Teams),
-        ),
-        ("会議 | Microsoft Teams", Some(MeetingApp::Teams)),
-        ("Call with 田中 | Microsoft Teams", Some(MeetingApp::Teams)),
-        ("通話 | Microsoft Teams", Some(MeetingApp::Teams)),
-        ("Zoom Meeting", Some(MeetingApp::Zoom)),
-        ("Zoom ミーティング", Some(MeetingApp::Zoom)),
-        ("Discord | #雑談 | 開発チーム", Some(MeetingApp::Discord)),
-        (
-            "Discord | #雑談 | 開発チーム - Google Chrome",
-            Some(MeetingApp::Discord),
-        ),
-        (
-            "#general | Acme - Discord - Google Chrome",
-            Some(MeetingApp::Discord),
-        ),
-        ("#general | Acme - Discord", Some(MeetingApp::Discord)),
-        (
-            "フレンド | Discord — Mozilla Firefox",
-            Some(MeetingApp::Discord),
-        ),
-        (
-            "(3) Discord | #general | Dev Team",
-            Some(MeetingApp::Discord),
-        ),
-        ("• Discord | フレンド", Some(MeetingApp::Discord)),
-        (
-            "(99+) • Discord | 🔊 作業部屋 | 開発チーム — Mozilla Firefox",
-            Some(MeetingApp::Discord),
-        ),
-        // 会議とみなさないもの
-        // Discord についての記事・検索結果・ヘルプのページ（タイトルに「discord」を含むだけ）
-        ("How to use Discord - Google 検索", None),
-        ("How to use Discord - Google 検索 - Google Chrome", None),
-        ("Discord とは - Wikipedia - Microsoft Edge", None),
-        ("Discord とは - Wikipedia", None),
-        ("Voice Channels FAQ – Discord", None),
-        ("Discord - Group Chat That’s All Fun & Games", None),
-        ("Discord の使い方 | 技術ブログ", None),
-        ("(メモ) Discord | の設定", None),
-        ("Slack | general | 開発チーム", None),
-        // ハドルを示す語のない Slack の画面（ハドル中のメインのタブも、ただのチャットも同じ題になる）
-        ("田中 - Acme - Slack", None),
-        ("田中 - Acme - Slack - Google Chrome", None),
-        // Slack 以外の「Huddle」
-        ("Huddle - ファイル共有", None),
-        ("チャット | Microsoft Teams", None),
-        ("Zoom - 料金プラン", None),
-        ("Meetup - 東京の勉強会", None),
-        ("Gmail - 受信トレイ", None),
+fn extension_tabs_are_meeting_candidates_and_bare_mic_use_is_not() {
+    let hosts = [
+        ("meet.google.com", MeetingApp::GoogleMeet),
+        ("app.slack.com", MeetingApp::SlackHuddle),
+        ("discord.com", MeetingApp::Discord),
+        ("teams.microsoft.com", MeetingApp::Teams),
+        ("teams.live.com", MeetingApp::Teams),
+        ("teams.cloud.microsoft", MeetingApp::Teams),
+        ("app.zoom.us", MeetingApp::Zoom),
     ];
-    for (title, expected) in cases {
-        assert_eq!(web_meeting(title), expected, "{title}");
+    for (host, app) in hosts {
+        let seen = on_site(observation(vec![], vec![]), host, 1);
+        assert_eq!(detect(&seen, None), browser(app), "{host}");
     }
-}
-
-// [MTG-002]
-#[test]
-fn every_listed_browser_is_checked_and_other_apps_are_not() {
-    for exe in [
-        "chrome.exe",
-        "msedge.exe",
-        "firefox.exe",
-        "brave.exe",
-        "vivaldi.exe",
-        "opera.exe",
-        "arc.exe",
-    ] {
-        let seen = observation(
-            vec![mic(&format!(r"C:\Program Files\Browser\{exe}"))],
-            vec![window(exe, "Meet - abc-defg-hij")],
-        );
-        assert_eq!(
-            detect(&seen, None),
-            browser_in(MeetingApp::GoogleMeet, exe),
-            "{exe}"
-        );
-    }
-    // ブラウザでないアプリのウィンドウのタイトルは見ない
-    let other = observation(
-        vec![mic(
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        )],
-        vec![window("notepad.exe", "Meet - メモ.txt")],
+    let mic_only = observation(
+        vec![mic(r"C:\Program Files\Google\Chrome\Application\chrome.exe")],
+        vec![],
     );
-    assert_eq!(detect(&other, None), None);
-    // ブラウザでないアプリがマイクを使っていても、ブラウザの会議にはしない
-    let recorder = observation(
-        vec![mic(r"C:\Apps\Audacity\audacity.exe")],
-        vec![window("chrome.exe", "Meet - abc-defg-hij")],
-    );
-    assert_eq!(detect(&recorder, None), None);
-}
-
-// [MTG-002]
-#[test]
-fn the_meeting_title_must_belong_to_the_browser_that_uses_the_mic() {
-    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
-    let titles = [
-        ("Meet - abc-defg-hij", MeetingApp::GoogleMeet),
-        ("Huddle with 田中 - Slack", MeetingApp::SlackHuddle),
-        ("Meeting with 田中 | Microsoft Teams", MeetingApp::Teams),
-        ("Zoom Meeting", MeetingApp::Zoom),
-        ("Discord | #雑談 | 開発チーム", MeetingApp::Discord),
-    ];
-    for (title, app) in titles {
-        // Chrome がマイクを使っていて、会議のタブは Edge にある: 会議とみなさない
-        let other_browser = observation(vec![mic(CHROME)], vec![window("msedge.exe", title)]);
-        assert_eq!(detect(&other_browser, None), None, "{title}");
-
-        // 同じブラウザなら会議とみなす（ほかのブラウザのウィンドウが並んでいても）
-        let same_browser = observation(
-            vec![mic(CHROME)],
-            vec![
-                window("msedge.exe", "ニュース - Microsoft Edge"),
-                window("chrome.exe", title),
-            ],
-        );
-        assert_eq!(detect(&same_browser, None), browser(app), "{title}");
-    }
-
-    // 2 つのブラウザがどちらもマイクを使っているときは、どちらのタブでもよい
-    let both = observation(
-        vec![
-            mic(CHROME),
-            mic(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-        ],
-        vec![window("msedge.exe", "Zoom Meeting")],
-    );
+    assert_eq!(detect(&mic_only, None), None, "拡張機能が無いブラウザは会議にしない");
     assert_eq!(
-        detect(&both, None),
-        browser_in(MeetingApp::Zoom, "msedge.exe")
+        detect(&on_site(mic_only, "meet.google.com", 1), None),
+        browser(MeetingApp::GoogleMeet)
     );
-}
-
-/// Discord についてのページを開いたまま、別のサイトでマイクを使っても、会議とみなさない。
-// [MTG-002]
-#[test]
-fn pages_about_discord_are_not_meetings() {
-    for title in [
-        "How to use Discord - Google 検索 - Google Chrome",
-        "Discord とは - Wikipedia - Google Chrome",
-        "Discord の使い方 - 技術ブログ - Google Chrome",
-    ] {
-        let seen = observation(
-            vec![mic(
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            )],
-            vec![window("chrome.exe", title)],
-        );
-        assert_eq!(detect(&seen, None), None, "{title}");
-    }
 }
 
 // [MTG-006]
 #[test]
 fn desktop_app_takes_priority_over_a_browser_meeting() {
-    let both = observation(
-        vec![
-            mic(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            mic(r"C:\Users\me\AppData\Roaming\Zoom\bin\Zoom.exe"),
-        ],
-        vec![window("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
+    let both = on_site(
+        observation(
+            vec![
+                mic(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                mic(r"C:\Users\me\AppData\Roaming\Zoom\bin\Zoom.exe"),
+            ],
+            vec![],
+        ),
+        "meet.google.com",
+        1,
     );
     assert_eq!(detect(&both, None), desktop(MeetingApp::Zoom));
 }
@@ -562,13 +438,11 @@ fn candidate(
 // [MTG-040][MTG-050]
 #[test]
 fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
-    let both = slack_fallback(observation(
-        vec![mic(CHROME), mic(SLACK)],
-        vec![
-            window("chrome.exe", "Meet - abc-defg-hij - Google Chrome"),
-            window("slack.exe", "Huddle: 田中 - Acme - Slack"),
-        ],
-    ));
+    let both = on_site(
+        slack_fallback(observation(vec![mic(CHROME), mic(SLACK)], vec![])),
+        "meet.google.com",
+        1,
+    );
     let found = meeting_candidates(&both, None);
     assert_eq!(
         found,
@@ -580,8 +454,8 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
             ),
             candidate(
                 MeetingApp::GoogleMeet,
-                MeetingIdentity::Browser("chrome.exe"),
-                SignalSource::WindowTitle
+                MeetingIdentity::Tab(tab_key(1)),
+                SignalSource::Browser
             ),
         ]
     );
@@ -653,16 +527,19 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     let own = r"C:\Apps\Kiroscribe\kiroscribe.exe";
     assert!(meeting_candidates(&observation(vec![mic(own)], vec![]), Some(own)).is_empty());
 
-    let two_tabs = observation(
-        vec![mic(CHROME)],
-        vec![
-            window("chrome.exe", "Zoom Meeting"),
-            window("chrome.exe", "Meet - abc-defg-hij"),
-        ],
-    );
-    let tabs = meeting_candidates(&two_tabs, None);
-    assert_eq!(tabs[0].identity, MeetingIdentity::Browser("chrome.exe"));
-    assert_eq!(tabs[1].identity, tabs[0].identity);
+    let two_tabs = on_site(observation(vec![mic(CHROME)], vec![]), "app.zoom.us", 1);
+    let mut meet = on_site(Observation::default(), "meet.google.com", 2);
+    if let Some(browser) = two_tabs.browser.clone() {
+        let mut merged = browser;
+        if let Some(extra) = meet.browser.take() {
+            merged.processes[0].tabs.extend(extra.processes[0].tabs.clone());
+        }
+        meet = two_tabs.clone();
+        meet.browser = Some(merged);
+    }
+    let tabs = meeting_candidates(&meet, None);
+    assert_eq!(tabs[0].identity, MeetingIdentity::Tab(tab_key(1)));
+    assert_eq!(tabs[1].identity, MeetingIdentity::Tab(tab_key(2)));
     assert_eq!(
         (tabs[0].service, tabs[1].service),
         (MeetingApp::Zoom, MeetingApp::GoogleMeet)
@@ -670,7 +547,7 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     assert_eq!(
         choose_candidate(&tabs).unwrap().service,
         MeetingApp::Zoom,
-        "窓の順で先の候補を選ぶ"
+        "タブ番号の小さい候補を選ぶ"
     );
 
     let mut tracker = MeetingTracker::default();
@@ -705,10 +582,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
         "別のアプリのマイクだけでは続かない"
     );
 
-    let zoom_tab = observation(
-        vec![mic(CHROME)],
-        vec![window("chrome.exe", "Zoom Meeting")],
-    );
+    let zoom_tab = on_site(observation(vec![mic(CHROME)], vec![]), "app.zoom.us", 2);
     assert!(same_service_continues(
         &active,
         &meeting_candidates(&zoom_tab, None)
@@ -716,7 +590,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     assert_eq!(
         tracker.observe(&zoom_tab, None, 30_000),
         None,
-        "同じサービスの窓の題なら、アプリがマイクを放しても続く"
+        "同じサービスのタブなら、アプリがマイクを放しても続く"
     );
     assert_eq!(
         tracker.active().map(|detection| detection.app),
@@ -742,9 +616,10 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
         Some(MeetingApp::SlackHuddle)
     );
 
-    let zoom_and_huddle = observation(
-        vec![mic(ZOOM), mic(CHROME)],
-        vec![window("chrome.exe", "Huddle: 田中 - Acme - Slack")],
+    let zoom_and_huddle = on_site(
+        observation(vec![mic(ZOOM), mic(CHROME)], vec![]),
+        "app.slack.com",
+        3,
     );
     let mut desktop_slack = MeetingTracker::default();
     desktop_slack.observe(&slack_mic, None, 0);
@@ -766,10 +641,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
         Some(MeetingEvent::Started(MeetingApp::Zoom))
     );
 
-    let huddle = observation(
-        vec![mic(CHROME)],
-        vec![window("chrome.exe", "Huddle: 田中 - Acme - Slack")],
-    );
+    let huddle = on_site(observation(vec![mic(CHROME)], vec![]), "app.slack.com", 4);
     let mut browser_slack = MeetingTracker::default();
     browser_slack.observe(&huddle, None, 0);
     assert_eq!(
@@ -791,18 +663,12 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     );
 }
 
-/// 識別が同じでもサービスが違う候補は続きにせず、始めたブラウザのマイクの使用は MTG-009 のまま続ける。
-// [MTG-041][MTG-009]
+/// 識別が同じでもサービスが違う候補は続きにしない。ブラウザのマイクだけでは続けない。
+// [MTG-041][MTG-046]
 #[test]
-fn a_different_service_in_the_same_browser_does_not_continue_the_meeting_by_itself() {
-    let meet = observation(
-        vec![mic(CHROME)],
-        vec![window("chrome.exe", "Meet - abc-defg-hij")],
-    );
-    let zoom_tab = observation(
-        vec![mic(CHROME)],
-        vec![window("chrome.exe", "Zoom Meeting")],
-    );
+fn a_different_service_on_the_same_tab_does_not_continue_the_meeting_by_itself() {
+    let meet = on_site(observation(vec![mic(CHROME)], vec![]), "meet.google.com", 1);
+    let zoom_tab = on_site(observation(vec![mic(CHROME)], vec![]), "app.zoom.us", 1);
     let mut tracker = MeetingTracker::default();
     tracker.observe(&meet, None, 0);
     assert_eq!(
@@ -811,36 +677,21 @@ fn a_different_service_in_the_same_browser_does_not_continue_the_meeting_by_itse
     );
     let active = tracker.active().unwrap();
     let zoom_candidates = meeting_candidates(&zoom_tab, None);
-    assert_eq!(active.browser, Some("chrome.exe"));
-    assert_eq!(
-        zoom_candidates[0].identity,
-        MeetingIdentity::Browser("chrome.exe")
-    );
+    assert_eq!(active.tab, Some(tab_key(1)));
+    assert_eq!(zoom_candidates[0].identity, MeetingIdentity::Tab(tab_key(1)));
     assert_ne!(zoom_candidates[0].service, active.app);
     assert!(
         !same_service_continues(&active, &zoom_candidates),
         "識別が同じでも、サービスが違えば続きにしない"
     );
-    assert_eq!(tracker.observe(&zoom_tab, None, 20_000), None);
-    assert_eq!(
-        tracker.active().map(|detection| detection.app),
-        Some(MeetingApp::GoogleMeet)
+    let mic_only = observation(vec![mic(CHROME)], vec![]);
+    assert!(
+        !kiroscribe_core::meetings::still_active(&mic_only, &active, None),
+        "ブラウザのマイクだけでは続けない"
     );
-
-    let zoom_without_mic = observation(
-        vec![MicUser {
-            id: CHROME.into(),
-            in_use: false,
-        }],
-        vec![window("chrome.exe", "Zoom Meeting")],
-    );
-    assert!(!same_service_continues(
-        &tracker.active().unwrap(),
-        &meeting_candidates(&zoom_without_mic, None)
-    ));
-    assert_eq!(tracker.observe(&zoom_without_mic, None, 22_000), None);
+    assert_eq!(tracker.observe(&zoom_tab, None, 8_000), None);
     assert_eq!(
-        tracker.observe(&zoom_without_mic, None, 40_000),
+        tracker.observe(&mic_only, None, 28_000),
         Some(MeetingEvent::Ended(MeetingApp::GoogleMeet))
     );
 }
