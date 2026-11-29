@@ -548,4 +548,52 @@ mod tests {
         assert!(show.contains(LOCK_NAME));
         assert!(!install.contains("BEGIN PRIVATE"));
     }
+
+    #[test]
+    fn normalize_keeps_audio_signal_kind_only() {
+        let raw = br#"{"kind":"audio-send-started","tabId":3,"host":"Meet.Google.com","time":"2026-11-29T00:19:00.000Z","packetsSent":10,"address":"dropped-address","sdp":"session-description"}"#;
+        let signal = normalize(raw).unwrap();
+        assert_eq!(signal.kind, "audio-send-started");
+        assert_eq!(signal.host, "meet.google.com");
+        let line = to_line(&signal).unwrap();
+        assert!(line.contains("audio-send-started"));
+        assert!(!line.contains("packetsSent"));
+        assert!(!line.contains("dropped-address"));
+        assert!(!line.contains("sdp"));
+        assert!(!line.contains("session-description"));
+    }
+
+    #[test]
+    fn extension_lists_audio_signals_and_measurement() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let main = fs::read_to_string(root.join("extension/content-main.js")).unwrap();
+        let isolated = fs::read_to_string(root.join("extension/content-isolated.js")).unwrap();
+        let worker = fs::read_to_string(root.join("extension/service-worker.js")).unwrap();
+        let readme = fs::read_to_string(root.join("README.md")).unwrap();
+        let kinds = [
+            "audio-track-added",
+            "audio-track-removed",
+            "audio-send-started",
+            "audio-send-stopped",
+            "audio-recv-started",
+            "audio-recv-stopped",
+        ];
+        for kind in kinds {
+            assert!(main.contains(kind), "{kind}");
+            assert!(isolated.contains(kind), "{kind}");
+            assert!(worker.contains(kind), "{kind}");
+            assert!(readme.contains(kind), "{kind}");
+        }
+        assert!(main.contains("packetsSent"));
+        assert!(main.contains("packetsReceived"));
+        assert!(main.contains("STATS_INTERVAL_MS = 3000"));
+        assert!(main.contains("WeakRef"));
+        assert!(!main.contains("localDescription"));
+        assert!(readme.contains("Zen 1.24.3b"));
+        assert!(readme.contains("Gecko 160.0.1"));
+        assert!(readme.contains("1707998"));
+        assert!(readme.contains("3 秒"));
+        assert!(!readme.contains("参加前に `RTCPeerConnection` を作らない"));
+        assert!(!readme.contains("参加まで `mic-started` が無い"));
+    }
 }

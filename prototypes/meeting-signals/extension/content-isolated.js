@@ -14,6 +14,12 @@
     "rtc-disconnected": true,
     "rtc-failed": true,
     "rtc-closed": true,
+    "audio-track-added": true,
+    "audio-track-removed": true,
+    "audio-send-started": true,
+    "audio-send-stopped": true,
+    "audio-recv-started": true,
+    "audio-recv-stopped": true,
   };
 
   window.addEventListener("message", function (event) {

@@ -6,7 +6,9 @@
 Chrome、Edge、Brave、Zen の拡張機能が、対象のページで次を捉えます。
 
 - `getUserMedia` が返した音声トラックの開始、終了、`enabled` の変化
-- `RTCPeerConnection` の `connectionState` の変化
+- `RTCPeerConnection` の `connectionState` の変化と、`close()` の呼び出し
+- 音声トラックが `RTCRtpSender` に付いたことと、外れたこと
+- 音声の `packetsSent` と `packetsReceived` が増え始めたことと、止まったこと
 - タブを閉じたことと、URL の変化
 
 背景のスクリプトが、種類、タブの ID、ホスト名、時刻を付けます。
@@ -18,6 +20,7 @@ Native Messaging のホストが、記録ファイルへ 1 行 1 件で追記し
 
 `%LOCALAPPDATA%\kiroscribe-proto\signals.jsonl`
 音声、ページの本文、URL のパス、クエリ、会議の名前は送りません。
+SDP、IP アドレス、統計の数値、統計の ID、参加者の情報も送りません。
 対象外のホスト名も書きません。
 
 ## 構成
@@ -101,7 +104,13 @@ Native Messaging は `runtime.connectNative` でつなぎます。
 | `rtc-connected` | `connectionState` が `connected` になった |
 | `rtc-disconnected` | `connectionState` が `disconnected` になった |
 | `rtc-failed` | `connectionState` が `failed` になった |
-| `rtc-closed` | `connectionState` が `closed` になった |
+| `rtc-closed` | `connectionState` が `closed` になった。`close()` を呼んだときも含む |
+| `audio-track-added` | 音声トラックが `RTCRtpSender` に付いた |
+| `audio-track-removed` | 音声トラックが `RTCRtpSender` から外れた |
+| `audio-send-started` | 音声の `outbound-rtp` の `packetsSent` が増え始めた |
+| `audio-send-stopped` | その増加が止まった |
+| `audio-recv-started` | 音声の `inbound-rtp` の `packetsReceived` が増え始めた |
+| `audio-recv-stopped` | その増加が止まった |
 | `tab-url-changed` | タブの URL が対象のホストになった |
 | `tab-left` | 対象のホストから外れた。`host` は外れる前のホスト名 |
 | `tab-removed` | 対象のホストを開いていたタブが閉じた |
@@ -109,6 +118,7 @@ Native Messaging は `runtime.connectNative` でつなぎます。
 同じホストのままパスだけが変わっても、`tab-url-changed` を書きます。
 パス自体は書きません。
 `RTCPeerConnection` が複数あると、その数だけ `rtc-` の行が出ます。
+音声の送信側と、パケットの増減も、接続ごとに出ます。
 
 対象のホストは次です。
 
@@ -145,7 +155,22 @@ https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.
 - ページが、包むより先に API の参照を保存した
 - ページが `navigator.mediaDevices` を差し替えた
 - ミュートが `enabled` を変えない
+- `connectionState` が `connected` でない間に、パケット数だけが変わった
+- パケット数の増減が、3 秒の取得より短かった
 - 背景のスクリプトがホスト名を覚える前に、タブが閉じた
+
+`close()` は、`connectionstatechange` を出さないことがあります。
+W3C の仕様では、出しません。
+そのときは、包んだ `close()` が `rtc-closed` を出します。
+ブラウザがイベントも出す場合は、`rtc-closed` は 1 件です。
+
+`getStats` は、`connectionState` が `connected` の間だけ、3 秒ごとに呼びます。
+`connected` の接続が無くなったときと、`closed` になったときに、タイマーを消します。
+応答は、パケットが増えたか止まったかを読んだあと、保持しません。
+
+音声トラックが disabled、muted、ended のとき、仕様は音声を送ることを禁じています。
+このとき `audio-send-stopped` が出ても、退出とは限りません。
+実装が仕様どおりに止めるかは、確認不可です。
 
 対象外へ移ったとき、移った先のホスト名は書きません。
 `tab-left` の `host` は、移る前の対象ホストです。
@@ -301,8 +326,6 @@ JSON として読めない行は、件数だけを表示します。
 ## 場面と、API を使ったときに出る行
 
 行は、ページがその API を呼んだときに出ます。
-各製品が実際にその API を呼ぶかは、確認不可です。
-表の行が無いときは、その API を使っていません。
 ホストは、そのページの対象ホストです。
 Teams では、対象に挙げた 3 つのホストのいずれかです。
 表は、Chrome、Edge、Brave、Zen で同じです。
@@ -311,38 +334,142 @@ Zen を一時的なアドオンで使っているときは、ブラウザを終�
 外れたあとは、行が出ません。
 もう一度読み込むと、同じ表の行が出ます。
 
-| 場面 | 出る種類 | ホスト |
+### 実測
+
+確認日は 2026-11-29 です。
+ブラウザは Zen 1.24.3b です。
+エンジンは Gecko 160.0.1 です。
+対象は、新しい信号を入れる前のコミット `1707998` です。
+Google Meet の、新しい会議を作るページで測りました。
+操作は、参加前の画面を開くことです。
+そのあと「今すぐ参加」を押し、約 30 秒後に退出しました。
+
+| 操作 | 出た行 |
+| --- | --- |
+| 参加前の画面を開いた | `tab-url-changed` が 3 件、`rtc-new` が 2 件、`rtc-connecting`、`rtc-connected`、`mic-started` が 3 件、`mic-disabled`、`mic-ended` |
+| 「今すぐ参加」を押した | なし |
+| 退出した | `mic-disabled` が 2 件、`mic-ended` が 2 件。`rtc-disconnected`、`rtc-failed`、`rtc-closed` は無し |
+
+参加前の画面で、`RTCPeerConnection` は作られています。
+`connectionState` は `connected` まで進んでいます。
+参加の操作では、当時の種類は出ていません。
+退出では、`connectionState` の行は出ていません。
+当時の信号では、参加前の画面と参加中を見分けられません。
+新しい信号は、この実測に含まれません。
+
+### 呼び方と出る行
+
+| 出来事 | 出る種類 | 根拠 |
 | --- | --- | --- |
-| Google Meet の待機画面を開いた | `tab-url-changed` | `meet.google.com` |
-| 待機画面が音声のプレビューで `getUserMedia` を呼んだ | `mic-started` | `meet.google.com` |
-| 参加前に `RTCPeerConnection` を作らない | `rtc-connected` は出ない | `meet.google.com` |
-| Google Meet に参加し、接続状態が進んだ | `rtc-connecting` のあと `rtc-connected` | `meet.google.com` |
-| 参加まで `mic-started` が無い | 参加のときに `mic-started` | `meet.google.com` |
-| ミュートし、音声トラックの `enabled` が false になった | `mic-disabled` | `meet.google.com` |
-| ミュートをやめ、`enabled` が true になった | `mic-enabled` | `meet.google.com` |
-| 退出し、音声トラックが `ended` になった | `mic-ended` | `meet.google.com` |
-| 退出で `connectionState` が `disconnected`、`failed`、`closed` のどれかに変わった | 対応する `rtc-` の行 | `meet.google.com` |
-| Google Meet のタブを閉じた | `tab-removed` | `meet.google.com` |
-| 別のタブで次の待機画面を開いた | 新しいタブ ID の `tab-url-changed` | `meet.google.com` |
-| その待機画面がプレビューで `getUserMedia` を呼んだ | 新しいタブ ID の `mic-started` | `meet.google.com` |
-| 待機画面から対象外のサイトへ移った | `tab-left`。`host` は移る前のもの | `meet.google.com` |
-| Teams のブラウザ版で会議のページを開いた | `tab-url-changed` | Teams の対象ホスト |
-| Teams で音声を取得した | `mic-started` | Teams の対象ホスト |
-| Teams で接続した | `rtc-connecting` のあと `rtc-connected` | Teams の対象ホスト |
-| Teams でミュートし、`enabled` が変わった | `mic-disabled` または `mic-enabled` | Teams の対象ホスト |
-| Teams で退出した | `mic-ended` と、変わった `rtc-` の行 | Teams の対象ホスト |
-| Teams のタブを閉じた | `tab-removed` | Teams の対象ホスト |
-| Slack のブラウザ版で `app.slack.com` を開いた | `tab-url-changed` | `app.slack.com` |
-| Slack のハドルを開始し、音声を取得した | `mic-started` | `app.slack.com` |
-| Slack のハドルが接続した | `rtc-connecting` のあと `rtc-connected` | `app.slack.com` |
-| Slack のハドルを終了した | `mic-ended` と、変わった `rtc-` の行 | `app.slack.com` |
-| Slack のタブを閉じた | `tab-removed` | `app.slack.com` |
-| Discord のブラウザ版で `discord.com` を開いた | `tab-url-changed` | `discord.com` |
-| Discord のボイスチャンネルに入り、音声を取得した | `mic-started` | `discord.com` |
-| Discord のボイスチャンネルが接続した | `rtc-connecting` のあと `rtc-connected` | `discord.com` |
-| Discord でミュートし、`enabled` が変わった | `mic-disabled` または `mic-enabled` | `discord.com` |
-| Discord のボイスチャンネルを退出した | `mic-ended` と、変わった `rtc-` の行 | `discord.com` |
-| Discord のタブを閉じた | `tab-removed` | `discord.com` |
+| タブの URL が対象のホストになった | `tab-url-changed` | 拡張機能の `tabs.onUpdated` |
+| 対象のホストから外れた | `tab-left`。`host` は外れる前 | 同上 |
+| 対象のタブを閉じた | `tab-removed` | 拡張機能の `tabs.onRemoved` |
+| `getUserMedia` が音声トラックを返した | `mic-started` | そのトラックを監視する |
+| 音声トラックの `enabled` が変わった | `mic-enabled` または `mic-disabled` | 同上 |
+| 音声トラックが `ended` になった | `mic-ended` | 同上 |
+| `connectionState` が変わった | 対応する `rtc-` | `connectionstatechange` |
+| `close()` を呼んだ | `rtc-closed` | 下の「仕様」 |
+| `addTrack` で音声トラックが送信側に付いた | `audio-track-added` | 下の「仕様」 |
+| `addTransceiver` の引数が音声トラックだった | `audio-track-added` | 下の「仕様」 |
+| `addTransceiver("audio")` だけで、トラックは付いていない | 出ない | 下の「仕様」 |
+| `removeTrack` で音声トラックが外れた | `audio-track-removed` | 下の「仕様」 |
+| `replaceTrack(null)` が成功し、音声トラックが外れた | `audio-track-removed` | 下の「仕様」 |
+| `replaceTrack` が成功し、音声トラックが新たに付いた | `audio-track-added` | 下の「仕様」 |
+| 音声トラックを、別の音声トラックへ置き換えた | 出ない | 送信側に音声が付いたままであるため |
+| `connected` の接続で、音声の `packetsSent` が増えた | `audio-send-started` | 下の「仕様」。取得は 3 秒間隔 |
+| 増えていた `packetsSent` が、次の取得で増えなかった | `audio-send-stopped` | 同上 |
+| 音声の `packetsReceived` が増えた | `audio-recv-started` | 同上 |
+| 増えていた `packetsReceived` が、次の取得で増えなかった | `audio-recv-stopped` | 同上 |
+| `connectionState` が `connected` でなくなった | 増えていたパケットがあれば `audio-send-stopped` と `audio-recv-stopped` | 取得を止めるため |
+
+`connected` になった直後の 1 回目は、基準の値です。
+増減の行は、その次の取得から出ます。
+同じ音声トラックのまま `replaceTrack` しても、着脱の行は出ません。
+
+### 確認不可
+
+| 場面 | 理由 |
+| --- | --- |
+| Google Meet の参加で、新しい信号が出るか | 参加の操作では、当時の種類が出ていません。新しい信号は未計測です |
+| Google Meet の参加前に、音声の `packetsSent` が増えるか | 参加前に `connected` になることは実測しました。音声 RTP を送るかは未計測です |
+| Google Meet の退出が `close()` を呼ぶか | 退出で `rtc-closed` は出ていません。`close()` はイベントを出さないため、この実測では呼び分けられません |
+| Teams が参加や退出でどの API を呼ぶか | この環境では実測していません |
+| Slack のハドル（`app.slack.com`）がどの API を呼ぶか | この環境では実測していません |
+| Discord がどの API を呼ぶか | この環境では実測していません |
+| Zoom の Web 版がどの API を呼ぶか | この環境では実測していません |
+| 一人の会議で `audio-recv-started` が出るか | `packetsReceived` は、相手からの音声 RTP の数です。相手がいないときに増えるかは未計測です |
+| 無音のあいだ `packetsSent` が増え続けるか | 仕様は、無音の送り方を決めていません |
+| ミュートで `packetsSent` が止まるか | 仕様は、disabled、muted、ended の音声を送ってはならない、と書きます。実装が従うかは未計測です。従うなら `audio-send-stopped` は退出だけを意味しません |
+| 参加前の画面と参加中を、どの信号が分けるか | 分けるには、参加の操作で送信側か `packetsSent` が変わる必要があります。Meet がそうするかは未計測です |
+
+### 仕様
+
+確認日は 2026-11-29 です。
+
+`addTrack` は、音声トラックを `RTCRtpSender` の `[[SenderTrack]]` に入れます。
+`addTransceiver` は、第 1 引数が音声トラックのとき、同じように入れます。
+第 1 引数が `"audio"` のときは、トラックは null です。
+出典は W3C の WebRTC、2025-03-13 版です。
+節は `addTrack` と `addTransceiver` です。
+https://www.w3.org/TR/2025/REC-webrtc-20250313/
+
+`removeTrack` は、`[[SenderTrack]]` を null にします。
+`replaceTrack` は、成功したときに `[[SenderTrack]]` を引数へ更新します。
+引数が null のときは、送りません。
+出典は同じ文書の `removeTrack` と `replaceTrack` です。
+MDN の説明も、同じ動きです。
+`addTrack` は、送るトラックを足します。
+`removeTrack` は、そのトラックの送信を止めます。
+`replaceTrack(null)` は、送信側を止めます。
+https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/addTrack
+https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/removeTrack
+https://developer.mozilla.org/en-US/docs/Web/API/RTCRtpSender/replaceTrack
+
+`track` が null のとき、`RTCRtpSender` は送りません。
+音声トラックが ended、disabled、muted のいずれかなら、音声を送ってはなりません。
+出典は同じ W3C 文書の `RTCRtpSender.track` です。
+
+`close()` は `connectionState` を `closed` にします。
+この代入は、イベントを出しません。
+出典は同じ文書の「close the connection」の手順 11 です。
+MDN は、`close()` が戻ったとき `signalingState` は `closed` だと書きます。
+イベントの有無は、MDN のその節にはありません。
+https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/close
+
+`packetsSent` は、その SSRC で送った RTP パケットの総数です。
+再送を含みます。
+`packetsReceived` は、受け取った RTP パケットの総数です。
+`outbound-rtp` は、いま送っている RTP です。
+`inbound-rtp` は、いま受け取っている RTP です。
+`kind` が `audio` のものだけを見ます。
+出典は W3C の WebRTC Statistics、2025-09-25 版です。
+https://www.w3.org/TR/2025/CRD-webrtc-stats-20250925/
+MDN の `packetsSent` と `packetsReceived` も、RTP パケットの総数だと書きます。
+https://developer.mozilla.org/en-US/docs/Web/API/RTCOutboundRtpStreamStats/packetsSent
+https://developer.mozilla.org/en-US/docs/Web/API/RTCInboundRtpStreamStats/packetsReceived
+
+統計のオブジェクトは、SDP の応答のあと、`signalingState` が `stable` に戻ったときに作られます。
+作られただけでは、パケットが増えたことにはしません。
+カウンタが増えたときだけ、開始の行を出します。
+出典は同じ統計の文書の、RTP 統計の寿命です。
+
+取得は、`connectionState` が `connected` の接続だけです。
+間隔は 3 秒です。
+仕様は、間隔を決めていません。
+この間隔は、ページの負荷を抑えるためのものです。
+3 秒のあいだに 1 つも増えなければ、止まったとみなします。
+それより短い増減は、行にならないことがあります。
+無音のときにパケットを止めるかは、仕様に無く、確認不可です。
+`connected` の接続が無くなったら、タイマーを消します。
+1 つの接続に、重なった `getStats` は出しません。
+応答から読むのは、`type`、`kind` または `mediaType`、`id`、`packetsSent`、`packetsReceived` だけです。
+`id` は、次の増減の比較にだけ使い、記録しません。
+候補、アドレス、SDP、パケット数の値は、記録しません。
+応答のオブジェクトは、読み終わったら保持しません。
+接続は `WeakRef` で指します。
+タイマーが、ページの捨てた接続を生かし続けることはありません。
+フレームにタイマーは 1 つです。
+`connected` が 0 件なら、タイマーはありません。
 
 前のタブの行は、別のタブを開いても残ります。
 Slack の API での見方は、別の文書にあります。
