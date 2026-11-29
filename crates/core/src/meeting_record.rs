@@ -687,7 +687,7 @@ mod tests {
     fn a_different_format_or_an_unknown_source_is_not_replayed() {
         let old = r#"{"format":"kiroscribe-meeting-record/1","appVersion":"0.3.0","entries":[]}"#;
         assert_eq!(load_record(old), Err(ReplayError::Format));
-        let unknown = r#"{"format":"kiroscribe-meeting-signals/1","appVersion":"0.4.0","ownExe":null,"entries":[{"at":0,"signals":{"zoomWindow":{"open":true}}}]}"#;
+        let unknown = r#"{"format":"kiroscribe-meeting-signals/1","appVersion":"0.4.0","ownExe":null,"entries":[{"at":0,"signals":{"browserExtension":{"open":true}}}]}"#;
         assert_eq!(load_record(unknown), Err(ReplayError::UnknownSource));
         let mut recorder = MeetingRecorder::default();
         recorder.record(0, &observation(&[(r"C:\x\zoom.exe", true)], &[]), None);
