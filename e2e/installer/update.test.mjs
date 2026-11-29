@@ -301,6 +301,7 @@ test("[REL-009] 入っている版の上に新しいインストーラを実行�
 test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
   const info = installed() ?? (await install(build.old.installer));
   const session = await launchInstalled(ctx);
+  await openSettings(session);
   await session.waitForText(sel.settingsDialog, "Kiroscribe");
   await waitFor(() => NATIVE_HOST_KEYS.every((key) => registryDefault(key)), { timeout: 30_000, message: "Native Messaging の登録ができる" });
   await ctx.stop();
