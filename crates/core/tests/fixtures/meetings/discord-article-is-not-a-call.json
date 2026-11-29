@@ -13,14 +13,6 @@
               "inUse": true
             }
           ]
-        },
-        "windowTitles": {
-          "windows": [
-            {
-              "exe": "chrome.exe",
-              "title": "Discord の使い方まとめ - テックブログ - Google Chrome"
-            }
-          ]
         }
       }
     },
@@ -34,13 +26,10 @@
               "inUse": false
             }
           ]
-        },
-        "windowTitles": {
-          "windows": []
         }
       }
     }
   ],
   "expected": [],
-  "description": "Discord についての記事を開いたまま、別の用事（録音サイト）でマイクを使っても、会議とはみなさない"
+  "description": "ブラウザがマイクを使っていても、拡張機能の会議のタブが無ければ会議にしない"
 }

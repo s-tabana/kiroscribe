@@ -9,9 +9,6 @@
         "microphone": {
           "users": []
         },
-        "windowTitles": {
-          "windows": []
-        },
         "slack": {
           "mode": "log",
           "room": "join",
@@ -27,9 +24,6 @@
       "signals": {
         "microphone": {
           "users": []
-        },
-        "windowTitles": {
-          "windows": []
         },
         "slack": {
           "mode": "log",

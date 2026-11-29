@@ -4,10 +4,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Local;
+use kiroscribe_core::browser_signals::{
+    list_running_processes, BrowserSignalWatcher, BrowserView, ExtensionNotices,
+};
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meetings::{
-    browser_titles, diagnose, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent,
-    MeetingTracker, Observation,
+    diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent, MeetingTracker,
+    Observation,
 };
 use kiroscribe_core::mic_store::{self, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -19,7 +22,7 @@ use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::background::{show_popup, PopupPayload};
+use crate::background::{show_popup, BackgroundState, PopupPayload};
 use crate::recording::{start_for_note, stop_now, RecorderState};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
@@ -51,6 +54,8 @@ enum Job {
     Event(MeetingEvent),
     /// 設定の「会議の自動検出」がオフからオンに変わった
     AutoRecordEnabled,
+    /// 拡張機能が無いブラウザへの知らせ（見出し、本文）
+    ExtensionNotice(String, String),
 }
 
 /// 処理を列に入れる。前の処理（録音の停止と、残りの文字起こしの仕上げ）が終わってから、次の処理に進む。
@@ -66,6 +71,13 @@ fn enqueue(app: &AppHandle, job: Job) {
                 match job {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
+                    Job::ExtensionNotice(label, message) => show_popup(
+                        &app,
+                        PopupPayload::Error {
+                            app: label,
+                            message,
+                        },
+                    ),
                 }
             }
         });
@@ -97,6 +109,8 @@ pub fn spawn(app: AppHandle) {
             #[allow(unused_mut)]
             let mut tracker = MeetingTracker::default();
             let mut slack = slack_watcher();
+            let mut browser_signals = browser_signal_watcher();
+            let mut notices = ExtensionNotices::default();
             // 判定の様子を、変わったときと、一定の間隔ごとに書く
             let mut check_log = CheckLog::default();
             // E2E テスト用のビルドでだけ、待ち時間を縮め、実際の検出の代わりにテストが決めた状態を使う（src/e2e.rs）
@@ -136,6 +150,19 @@ pub fn spawn(app: AppHandle) {
                             );
                         }
                         observation.slack = Some(update.view);
+                        let running = list_running_processes();
+                        let browser = browser_signals.poll(now, &running);
+                        let mic_exes = mic_exe_names(&observation);
+                        if let Some(notice) =
+                            notices.next(&mic_exes, &browser, || extension_notice_allowed(&app))
+                        {
+                            enqueue(
+                                &app,
+                                Job::ExtensionNotice(notice.label.to_string(), notice.message),
+                            );
+                        }
+                        observation.browser = Some(browser);
+                        observation.at_ms = now;
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
                         app.state::<MeetingState>().record.lock().unwrap().record(
                             now,
@@ -185,16 +212,15 @@ pub(crate) struct Check<'a> {
 }
 
 /// 会議の検出の判定の様子を、ログに書く形にする。なぜ録音を始めた・始めなかったかが後から分かるように、
-/// マイクを使っているアプリの名前、見たブラウザのウィンドウの数、判定とその理由、開始・終了の確定の段階、
+/// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
 /// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分）を入れる。
-/// ウィンドウのタイトル（メールの件名なども入りうる）は、「詳しい記録」のときだけ入れる。
+/// 窓やタブの題は入れない。
 /// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
 pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
     let diagnosis = diagnose(check.observation, check.own_exe);
     let phase = check.tracker.phase();
     let mut fields = json!({
         "micInUse": diagnosis.mic_in_use,
-        "browserWindows": diagnosis.browser_windows,
         "verdict": diagnosis.verdict,
         "why": diagnosis.verdict.describe(),
         "app": app_value(diagnosis.app),
@@ -205,11 +231,48 @@ pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
     if let (Some(now), Some(since)) = (now, check.tracker.confirming_since()) {
         fields["confirmingMs"] = json!(now - since);
     }
-    if check.verbose {
-        fields["browserTitles"] = json!(browser_titles(check.observation, check.own_exe));
-    }
+    fields["browser"] = browser_fields(check.observation.browser.as_ref());
     fields["slack"] = slack_fields(check.observation);
     fields
+}
+
+/// 拡張機能の通知。ホスト名、マイクの数、接続中の数、プロセスとタブとフレームの番号だけ。題と URL のパスは入れない。
+fn browser_fields(browser: Option<&BrowserView>) -> Value {
+    let Some(browser) = browser else {
+        return Value::Null;
+    };
+    json!(browser)
+}
+
+fn mic_exe_names(observation: &Observation) -> Vec<String> {
+    observation
+        .mic_users
+        .iter()
+        .filter(|user| user.in_use)
+        .map(|user| exe_name(&user.id))
+        .collect()
+}
+
+fn browser_signal_watcher() -> BrowserSignalWatcher {
+    BrowserSignalWatcher::system()
+}
+
+/// 拡張機能が無いことの知らせを出してよいか。出せないあいだは、1 回に数えない。
+fn extension_notice_allowed(app: &AppHandle) -> bool {
+    let enabled = app
+        .state::<AppState>()
+        .db()
+        .load_settings()
+        .map(|settings| settings.auto_record_meetings)
+        .unwrap_or(false);
+    if !enabled {
+        return false;
+    }
+    let busy = tauri::async_runtime::block_on(app.state::<RecorderState>().busy_note_id());
+    if busy.is_some() {
+        return false;
+    }
+    !app.state::<BackgroundState>().confirming_meeting_end()
 }
 
 /// Slack のログの様子。行の本文、チームやチャンネルの ID、フルパスは入れない。
@@ -536,22 +599,17 @@ pub fn export_record(app: &AppHandle) -> MeetingRecord {
 
 #[cfg(test)]
 mod tests {
-    use kiroscribe_core::meetings::{MicUser, WindowInfo};
+    use kiroscribe_core::meetings::MicUser;
 
     use super::*;
 
     fn observation() -> Observation {
         Observation {
-            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\Users\山田 太郎\AppData\Local\Google\Chrome\Application\chrome.exe".into(),
                 in_use: true,
             }],
-            windows: vec![WindowInfo {
-                exe: "chrome.exe".into(),
-                title: "受信トレイ - yamada@example.com - Gmail - Google Chrome".into(),
-            }],
-            slack: None,
+            ..Observation::default()
         }
     }
 
@@ -566,13 +624,13 @@ mod tests {
         }
     }
 
-    /// ログに書く判定の様子: マイクを使っているアプリの名前、見たウィンドウの数、判定と理由、段階、
+    /// ログに書く判定の様子: マイクを使っているアプリの名前、拡張機能の通知、判定と理由、段階、
     /// マイクの使用状況の記録（開けたか、会議アプリに見える記録の Stop の値と経過秒、名前の分類、置き場所の区分）、
-    /// 開始の確定を待ち始めてからのミリ秒。ウィンドウのタイトルは、「詳しい記録」のときだけ入れる。
+    /// 開始の確定を待ち始めてからのミリ秒。窓やタブの題は入れない。
     /// 利用者の名前を含むフルパスは入れない。
     // [LOG-005][LOG-010]
     #[test]
-    fn check_fields_tell_why_and_include_titles_only_when_verbose() {
+    fn check_fields_tell_why_without_window_titles() {
         let observation = observation();
         let store = store();
         let tracker = MeetingTracker::default();
@@ -590,11 +648,11 @@ mod tests {
             )),
         );
         assert_eq!(normal["micInUse"], json!(["chrome.exe"]));
-        assert_eq!(normal["browserWindows"], 1);
+        assert_eq!(normal["browser"], Value::Null);
         assert_eq!(normal["verdict"], "noMeetingTab");
         assert_eq!(
             normal["why"],
-            "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない"
+            "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い"
         );
         assert_eq!(normal["app"], Value::Null);
         assert_eq!(normal["phase"], "idle");
@@ -612,10 +670,8 @@ mod tests {
         assert!(!text.contains("山田") && !text.contains("Gmail"), "{text}");
 
         let verbose = check_fields(&check(true), None);
-        assert_eq!(
-            verbose["browserTitles"],
-            json!(["chrome.exe: 受信トレイ - yamada@example.com - Gmail - Google Chrome"])
-        );
+        assert!(verbose.get("browserTitles").is_none(), "{verbose}");
+        assert!(!verbose.to_string().contains("Gmail"), "{verbose}");
         assert!(verbose["micStore"]["entries"][0]
             .get("sinceStopSec")
             .is_none());
@@ -626,13 +682,11 @@ mod tests {
     #[test]
     fn confirming_time_is_logged() {
         let meeting = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\x\zoom.exe".into(),
                 in_use: true,
             }],
-            windows: vec![],
-            slack: None,
+            ..Observation::default()
         };
         let mut tracker = MeetingTracker::default();
         tracker.observe(&meeting, None, 10_000);
@@ -744,18 +798,11 @@ mod tests {
             entries,
         };
         let observation = Observation {
-            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\x\chrome.exe".into(),
                 in_use: true,
             }],
-            windows: (0..12)
-                .map(|i| WindowInfo {
-                    exe: "chrome.exe".into(),
-                    title: format!("タブ {i} - Google Chrome"),
-                })
-                .collect(),
-            slack: None,
+            ..Observation::default()
         };
         let tracker = MeetingTracker::default();
         let dir = tempfile::tempdir().unwrap();
@@ -792,7 +839,7 @@ mod tests {
             assert_eq!(fields["verdict"], "noMeetingTab", "{line}");
             assert_eq!(
                 fields["why"],
-                "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない"
+                "ブラウザがマイクを使っているが、拡張機能の会議のタブが無い"
             );
             assert_eq!(fields["phase"], "idle");
             assert_eq!(fields["micStore"]["opened"], true);

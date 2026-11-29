@@ -8,9 +8,6 @@
         "microphone": {
           "users": []
         },
-        "windowTitles": {
-          "windows": []
-        },
         "zoomMeetingWindow": true
       }
     },
@@ -19,9 +16,6 @@
       "signals": {
         "microphone": {
           "users": []
-        },
-        "windowTitles": {
-          "windows": []
         }
       }
     }

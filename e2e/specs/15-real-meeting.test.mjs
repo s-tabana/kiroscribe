@@ -1,18 +1,17 @@
-// 会議の自動検出を、製品と同じ仕組み（Windows が記録するマイクの使用状況と、ウィンドウのタイトル）で確かめる
-// （Windows だけ。CI では仮想のオーディオケーブルを使う。e2e/lib/audio-device.mjs）。
+// 会議の自動検出を、製品と同じ仕組み（Windows が記録するマイクの使用状況と、拡張機能の信号のファイル）で確かめる
+// （Windows だけ。デスクトップの会議は、CI の仮想のオーディオケーブルを使う。e2e/lib/audio-device.mjs）。
 //
 // ほかのテストは meeting.txt で会議中かどうかを決めるが、ここでは検出を模擬せず（config の realMeetingDetection）、
 // - デスクトップの会議アプリ: マイクを開いたまま待つだけのプログラム（crates/core/examples/hold_mic.rs）を
 //   「Zoom.exe」「Discord.exe」の名前で動かす
-// - ブラウザの会議: Edge で「Meet - …」の題のページを開き、そのページがマイクを使う
-// ことで、実際に Windows に記録させ、アプリがそれを読んで録音を始め・止めることを確かめる。
+// - ブラウザの会議: 同梱のホストに、拡張機能と同じ形の通知を Native Messaging の形で渡す
+// ことで、アプリがそれを読んで録音を始め・止めることを確かめる。
 // 実際のサービス（Zoom などそのもの）がいつマイクを使うかは、ここでは確かめない（リリース前のチェックリスト）。
-// 環境変数 KIROSCRIBE_E2E_REAL_AUDIO=1 のときだけ走る。
+// デスクトップの会議は、環境変数 KIROSCRIBE_E2E_REAL_AUDIO=1 のときだけ走る。
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
 import { ROOT, test } from "../lib/app.mjs";
 import { noteTitles, sel } from "../lib/ui.mjs";
@@ -20,9 +19,9 @@ import { noteTitles, sel } from "../lib/ui.mjs";
 const REAL_AUDIO = process.platform === "win32" && process.env.KIROSCRIBE_E2E_REAL_AUDIO === "1";
 const skip = !REAL_AUDIO && "仮想のオーディオケーブルを入れた Windows でだけ走る（KIROSCRIBE_E2E_REAL_AUDIO=1）";
 const HOLD_MIC = path.join(ROOT, "target", "debug", "examples", "hold_mic.exe");
-const EDGE = [
-  path.join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
-  path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Microsoft", "Edge", "Application", "msedge.exe"),
+const HOST = [
+  path.join(ROOT, "target", "release", "kiroscribe-meeting-host.exe"),
+  path.join(ROOT, "src-tauri", "resources", "meeting", "browser-host", "kiroscribe-meeting-host.exe"),
 ].find((file) => fs.existsSync(file));
 /** 会議が見えなくなってから録音を止めるまでの猶予（このテストでの値。製品では 20 秒） */
 const GRACE_MS = 3_000;
@@ -98,7 +97,7 @@ for (const [exeName, label] of [
   ["Zoom.exe", "Zoom"],
   ["Discord.exe", "Discord"],
 ]) {
-  test(`[MTG-055][MTG-020][MTG-024] デスクトップの会議アプリ（${exeName}）がマイクを使い始めると録音を始め、使い終わると止める`, options, async (ctx) => {
+  test(`[MTG-055][MTG-020][MTG-060] デスクトップの会議アプリ（${exeName}）がマイクを使い始めると録音を始め、使い終わると止める`, options, async (ctx) => {
     const session = await ctx.launch();
     // メインウィンドウを閉じて（トレイに残して）おく
     ctx.work.closeWindow("main");
@@ -115,45 +114,40 @@ for (const [exeName, label] of [
   });
 }
 
-test("[MTG-002][MTG-020][MTG-024] ブラウザ（Edge）で「Meet - …」のページがマイクを使うと録音を始め、閉じると止める", { ...options, skip: options.skip || (!EDGE && "Edge がない") }, async (ctx) => {
-  // マイクを使うページ（localhost は安全な場所として扱われ、マイクを使える）
-  const page = `<!doctype html><meta charset="utf-8"><title>Meet - abc-defg-hij</title>
-<p id="state">マイクを準備しています</p>
-<script>
-navigator.mediaDevices.getUserMedia({ audio: true })
-  .then((stream) => { window.stream = stream; document.getElementById("state").textContent = "マイクを使っています"; })
-  .catch((err) => { document.title = "error " + err.name; });
-</script>`;
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(page);
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = `http://127.0.0.1:${server.address().port}/`;
+/** Native Messaging の 1 件（長さ 4 バイトと JSON）。 */
+function nativeMessage(message) {
+  const body = Buffer.from(JSON.stringify(message));
+  const head = Buffer.alloc(4);
+  head.writeUInt32LE(body.length);
+  return Buffer.concat([head, body]);
+}
 
+test("[MTG-046][MTG-060] ホストに Google Meet のマイクの数を渡すと録音を始め、0 にすると止める", {
+  skip: process.platform !== "win32" ? "Windows だけ" : !HOST && "同梱のホストがありません",
+  timeout: 240_000,
+  config: options.config,
+}, async (ctx) => {
   const session = await ctx.launch();
   ctx.work.closeWindow("main");
   await session.waitUntil(async () => !(await ctx.app.isMainVisible()), { message: "メインウィンドウが隠れる" });
 
-  // 使い捨てのプロファイルで、マイクの許可を自動で与えて開く（本物のマイク＝仮想のケーブルを使う）
-  const profile = path.join(ctx.work.dir, "edge-profile");
-  const edge = spawn(
-    EDGE,
-    [
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-features=msEdgeWelcomePage",
-      "--use-fake-ui-for-media-stream",
-      `--app=${url}`,
-    ],
-    { stdio: "ignore" },
-  );
+  const host = spawn(HOST, [], { stdio: ["pipe", "ignore", "pipe"], windowsHide: true });
+  const mics = (micCount) => nativeMessage({
+    kind: "mics",
+    tabId: 1,
+    frameId: 0,
+    host: "meet.google.com",
+    micCount,
+    connectionCount: micCount,
+  });
   try {
+    host.stdin.write(nativeMessage({ kind: "hello", version: "0.4.3" }));
+    host.stdin.write(mics(1));
     await waitForMeetingStart(ctx, session, "Google Meet");
+    host.stdin.write(mics(0));
   } finally {
-    await killTree(edge);
-    server.close();
+    host.stdin.end();
+    await killTree(host);
   }
   await waitForMeetingEnd(ctx, session);
 });

@@ -90,7 +90,7 @@ pub struct Config {
     /// 起動できなかったときのダイアログを、記録に置き換えずに本当に出す
     /// （OS のダイアログが出て、閉じると終了することを、UI オートメーションで確かめるテスト用）
     pub native_startup_dialog: bool,
-    /// 会議の検出を `meeting.txt` で模擬せず、製品と同じく Windows のマイクの使用状況とウィンドウのタイトルから行う
+    /// 会議の検出を `meeting.txt` で模擬せず、製品と同じく Windows のマイクの使用状況と拡張機能の信号のファイルから行う
     /// （マイクを使うプログラムやブラウザを本当に動かして確かめるテスト用）
     pub real_meeting_detection: bool,
     pub audio: AudioConfig,

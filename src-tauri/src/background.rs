@@ -56,6 +56,16 @@ pub enum PopupPayload {
     StoppedUnanswered { app: String, note_id: String, title: String },
 }
 
+impl BackgroundState {
+    /// 会議が終わったかの確認（POP-014）を出している。
+    pub fn confirming_meeting_end(&self) -> bool {
+        matches!(
+            self.popup.lock().unwrap().as_ref(),
+            Some(PopupPayload::ConfirmEnd { .. })
+        )
+    }
+}
+
 impl PopupPayload {
     /// 録音中のノートについての表示（録音中・会議が終わったかの確認）なら、その見出しとノート。
     fn live_recording(&self) -> Option<(&str, &str, &str)> {

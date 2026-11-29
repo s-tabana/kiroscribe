@@ -14,9 +14,6 @@
             }
           ]
         },
-        "windowTitles": {
-          "windows": []
-        },
         "slack": {
           "mode": "microphone",
           "reason": "notFound"
@@ -34,9 +31,6 @@
             }
           ]
         },
-        "windowTitles": {
-          "windows": []
-        },
         "slack": {
           "mode": "microphone",
           "reason": "notFound"
@@ -53,9 +47,6 @@
               "inUse": false
             }
           ]
-        },
-        "windowTitles": {
-          "windows": []
         },
         "slack": {
           "mode": "microphone",

@@ -376,12 +376,9 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前と、マイクを使っているブラウザのタブの名前）/)).toBeInTheDocument();
+    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）/)).toBeInTheDocument();
     expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。/)).toBeInTheDocument();
-    // タブの名前に、会議でないページやメールの件名が入りうることと、人に渡す前に確かめることを添える
-    expect(
-      screen.getByText(/会議でないページやメールの件名も入ることがあります。人に渡す前に、zip を開いて、見せたくない内容がないか確かめてください。/),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
 
   it("[LOG-011] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
@@ -483,7 +480,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録、会議の検出の記録");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容と API キー");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("タブの名前には、会議でないページやメールの件名も入ることがあります");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
     expect(submit).not.toHaveBeenCalled();

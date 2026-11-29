@@ -2,7 +2,7 @@
 //!
 //! 調べるたびの様子のうち、検出に使うものだけを、様子が変わったときと、会議の開始・終了を確定したときだけ残す。
 //! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名だけ（フルパスは残さない）
-//! - ウィンドウは、いまマイクを使っているブラウザのものだけ。書き出すときは題の秘密になりうる部分を伏せる
+//! - 拡張機能の通知は、タブとフレームの番号、ホスト名、マイクの数、接続中の数、ブラウザのプロセスだけ
 //! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、参加の前から slack.exe が動いていたかだけ
 //! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
 //! - 記録はメモリーにだけ置き（新しいものから [`CAPACITY`] 件）、利用者が書き出すまでディスクには書かない
@@ -14,9 +14,10 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::browser_signals::BrowserView;
 use crate::meetings::{
     exe_name, meeting_candidates, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity,
-    MeetingTracker, MicUser, Observation, SignalSource, WindowInfo, BROWSERS,
+    MeetingTracker, MicUser, Observation, SignalSource,
 };
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
 
@@ -52,21 +53,8 @@ pub struct RecordedMicrophone {
     pub users: Vec<RecordedMicUser>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecordedWindow {
-    pub exe: String,
-    pub title: String,
-}
-
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecordedWindowTitles {
-    pub windows: Vec<RecordedWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,8 +134,9 @@ fn kept(kind: Option<&str>, at_text: Option<String>) -> Result<Option<SlackKept>
 pub struct RecordedSignals {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microphone: Option<RecordedMicrophone>,
+    /// 拡張機能の通知。欄が無いときは、この信号が無かったものとして読む。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_titles: Option<RecordedWindowTitles>,
+    pub browser: Option<BrowserView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<RecordedSlack>,
     /// Zoom の会議の窓があるか。欄が無いときは、無かったものとして読む。
@@ -158,13 +147,6 @@ pub struct RecordedSignals {
 impl RecordedSignals {
     /// 調べた様子から、検出に使うものだけを残す。
     pub fn from_observation(observation: &Observation) -> Self {
-        let browsers_in_use: Vec<String> = observation
-            .mic_users
-            .iter()
-            .filter(|user| user.in_use)
-            .map(|user| exe_name(&user.id))
-            .filter(|exe| BROWSERS.contains(&exe.as_str()))
-            .collect();
         let mut users: Vec<RecordedMicUser> = observation
             .mic_users
             .iter()
@@ -175,29 +157,16 @@ impl RecordedSignals {
             .collect();
         users.sort_by(|left, right| (&left.app, left.in_use).cmp(&(&right.app, right.in_use)));
         users.dedup();
-        let windows = observation
-            .windows
-            .iter()
-            .filter(|window| {
-                browsers_in_use
-                    .iter()
-                    .any(|exe| exe == &window.exe.to_lowercase())
-            })
-            .map(|window| RecordedWindow {
-                exe: window.exe.to_lowercase(),
-                title: window.title.clone(),
-            })
-            .collect();
         Self {
             microphone: Some(RecordedMicrophone { users }),
-            window_titles: Some(RecordedWindowTitles { windows }),
+            browser: observation.browser.clone(),
             slack: observation.slack.as_ref().map(RecordedSlack::from_view),
             zoom_meeting_window: observation.zoom_meeting_window,
         }
     }
 
-    /// 再生のために、判定が読む形に戻す。
-    pub fn to_observation(&self) -> Result<Observation, ReplayError> {
+    /// 再生のために、判定が読む形に戻す。`at_ms` は、その記録を調べた時刻。
+    pub fn to_observation(&self, at_ms: i64) -> Result<Observation, ReplayError> {
         Ok(Observation {
             mic_users: self
                 .microphone
@@ -208,21 +177,14 @@ impl RecordedSignals {
                     in_use: user.in_use,
                 })
                 .collect(),
-            windows: self
-                .window_titles
-                .iter()
-                .flat_map(|titles| titles.windows.iter())
-                .map(|window| WindowInfo {
-                    exe: window.exe.clone(),
-                    title: window.title.clone(),
-                })
-                .collect(),
             slack: self
                 .slack
                 .as_ref()
                 .map(RecordedSlack::to_view)
                 .transpose()?,
             zoom_meeting_window: self.zoom_meeting_window,
+            browser: self.browser.clone(),
+            at_ms,
         })
     }
 }
@@ -246,20 +208,34 @@ pub struct RecordedCandidate {
 fn recorded_candidates(observation: &Observation) -> Vec<RecordedCandidate> {
     meeting_candidates(observation, None)
         .into_iter()
-        .map(recorded_candidate)
+        .map(|candidate| recorded_candidate(candidate, observation))
         .collect()
 }
 
-fn recorded_candidate(candidate: MeetingCandidate) -> RecordedCandidate {
+fn recorded_candidate(candidate: MeetingCandidate, observation: &Observation) -> RecordedCandidate {
     let source = match candidate.source {
         SignalSource::Microphone => "microphone",
-        SignalSource::WindowTitle => "windowTitle",
+        SignalSource::Browser => "browser",
         SignalSource::SlackLog => "slackLog",
         SignalSource::ZoomWindow => "zoomWindow",
     };
     let identity = match candidate.identity {
         MeetingIdentity::Desktop(app) => app_token(app),
-        MeetingIdentity::Browser(exe) => exe.to_string(),
+        MeetingIdentity::Tab(tab) => {
+            let exe = observation
+                .browser
+                .as_ref()
+                .and_then(|browser| {
+                    browser.processes.iter().find(|process| {
+                        process.pid == tab.pid
+                            && crate::browser_signals::parse_time(&process.started_at)
+                                == Some(tab.started_ms)
+                    })
+                })
+                .map(|process| process.exe.as_str())
+                .unwrap_or("");
+            format!("tab:{exe}:{}:{}:{}", tab.pid, tab.started_ms, tab.tab_id)
+        }
     };
     RecordedCandidate {
         service: app_token(candidate.service),
@@ -308,19 +284,9 @@ pub struct MeetingRecord {
 }
 
 impl MeetingRecord {
-    /// 外に出す形にする: ウィンドウのタイトルを [`crate::debug_log::mask_text`] で伏せる。
-    /// 会議の判定に使う言葉（サービスの名前・ブラウザの名前・`meet.google.com` など）は残るので、再生の結果は変わらない。
-    /// 判定に使う末尾（「 | Discord」など）が欠けないよう、文字数では切らない。
+    /// 外に出す形にする。記録には窓やタブの題を残さないので、中身はそのまま。
     pub fn redacted(&self) -> Self {
-        let mut record = self.clone();
-        for entry in &mut record.entries {
-            if let Some(titles) = entry.signals.window_titles.as_mut() {
-                for window in &mut titles.windows {
-                    window.title = crate::debug_log::mask_text(&window.title);
-                }
-            }
-        }
-        record
+        self.clone()
     }
 }
 
@@ -422,12 +388,14 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
     let own_exe = record.own_exe.as_deref();
     let mut events = Vec::new();
     let mut index = 0;
-    let mut current = first.signals.to_observation()?;
+    let mut current = first.signals.to_observation(first.at)?;
     let mut now = first.at;
     while now <= end {
         while index + 1 < record.entries.len() && record.entries[index + 1].at <= now {
             index += 1;
-            current = record.entries[index].signals.to_observation()?;
+            current = record.entries[index]
+                .signals
+                .to_observation(record.entries[index].at)?;
         }
         if let Some(event) = tracker.observe(&current, own_exe, now) {
             events.push(event_name(event));
@@ -442,7 +410,7 @@ mod tests {
     use super::*;
     use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackView};
 
-    fn observation(mic: &[(&str, bool)], windows: &[(&str, &str)]) -> Observation {
+    fn observation(mic: &[(&str, bool)], _windows: &[(&str, &str)]) -> Observation {
         Observation {
             mic_users: mic
                 .iter()
@@ -451,19 +419,37 @@ mod tests {
                     in_use: *in_use,
                 })
                 .collect(),
-            windows: windows
-                .iter()
-                .map(|(exe, title)| WindowInfo {
-                    exe: (*exe).into(),
-                    title: (*title).into(),
-                })
-                .collect(),
-            slack: None,
-            zoom_meeting_window: false,
+            ..Observation::default()
         }
     }
 
-    /// 記録には、フルパス（利用者の名前を含む）や、検出に使わないウィンドウのタイトルを残さない。
+    fn with_tab(mut seen: Observation, host: &str, mic_count: u64, at_ms: i64) -> Observation {
+        use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+        seen.at_ms = at_ms;
+        seen.browser = Some(BrowserView {
+            processes: vec![BrowserProcessSnap {
+                exe: "zen.exe".into(),
+                pid: 7,
+                started_at: "2026-11-29T00:00:00.000Z".into(),
+                ended: false,
+                hello_version: Some("0.4.3".into()),
+                tabs: vec![BrowserTabSnap {
+                    tab_id: 3,
+                    frames: vec![BrowserFrameSnap {
+                        frame_id: 0,
+                        host: host.into(),
+                        mic_count,
+                        connection_count: 1,
+                        notified_at_ms: at_ms,
+                    }],
+                }],
+            }],
+        });
+        seen
+    }
+
+    /// 記録には、フルパス（利用者の名前を含む）や、窓やタブの題を残さない。
+    /// 拡張機能の通知は、ホスト名とマイクの数だけを残す。
     /// Slack のログからは、行の種類と時刻と状態の名前だけを残す。
     // [MTG-058][MTG-053]
     #[test]
@@ -494,11 +480,14 @@ mod tests {
             "[11/28/26, 13:22:33:760]",
             true,
         ));
+        seen = with_tab(seen, "meet.google.com", 1, 1_000);
         let recorded = RecordedSignals::from_observation(&seen);
         let json = serde_json::to_string(&recorded).unwrap();
         assert!(!json.contains("山田"), "{json}");
         assert!(!json.contains("example.com"), "{json}");
         assert!(!json.contains("channelId"), "{json}");
+        assert!(!json.contains("windowTitles"), "{json}");
+        assert!(json.contains("meet.google.com"), "{json}");
         assert_eq!(
             recorded.microphone.unwrap().users,
             vec![
@@ -516,13 +505,9 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            recorded.window_titles.unwrap().windows,
-            vec![RecordedWindow {
-                exe: "chrome.exe".into(),
-                title: "Meet - abc-defg-hij - Google Chrome".into(),
-            }]
-        );
+        let frame = &recorded.browser.unwrap().processes[0].tabs[0].frames[0];
+        assert_eq!(frame.host, "meet.google.com");
+        assert_eq!(frame.mic_count, 1);
         let slack = recorded.slack.unwrap();
         assert_eq!(slack.mode, "log");
         assert_eq!(slack.room.as_deref(), Some("join"));
@@ -542,10 +527,10 @@ mod tests {
         assert!(!json.contains("ZPContentViewWndClass"));
         assert!(!json.contains("ConfMultiTabContentWndClass"));
         let missing: RecordedSignals =
-            serde_json::from_str(r#"{"microphone":{"users":[]},"windowTitles":{"windows":[]}}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"microphone":{"users":[]}}"#).unwrap();
         assert!(!missing.zoom_meeting_window);
-        assert!(!missing.to_observation().unwrap().zoom_meeting_window);
+        assert!(!missing.to_observation(0).unwrap().zoom_meeting_window);
+        assert!(missing.browser.is_none(), "欄の無い拡張機能の通知は、信号が無かったもの");
 
         let mut recorder = MeetingRecorder::default();
         recorder.record(0, &seen, None);
@@ -599,18 +584,14 @@ mod tests {
     #[test]
     fn a_record_replays_with_the_product_timing() {
         let mut recorder = MeetingRecorder::default();
-        let quiet = observation(
-            &[(r"C:\b\chrome.exe", false)],
-            &[("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
+        let quiet = observation(&[(r"C:\b\chrome.exe", false)], &[]);
+        let meeting = with_tab(
+            observation(&[(r"C:\b\chrome.exe", true)], &[]),
+            "meet.google.com",
+            1,
+            10_000,
         );
-        let meeting = observation(
-            &[(r"C:\b\chrome.exe", true)],
-            &[("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
-        );
-        let other_tab = observation(
-            &[(r"C:\b\chrome.exe", true)],
-            &[("chrome.exe", "資料 - Google ドキュメント - Google Chrome")],
-        );
+        let other_tab = observation(&[(r"C:\b\chrome.exe", true)], &[]);
         recorder.record(0, &quiet, None);
         recorder.record(10_000, &meeting, None);
         recorder.record(30_000, &other_tab, None);
@@ -696,26 +677,24 @@ mod tests {
         assert_eq!(replay(&record), Err(ReplayError::Format));
     }
 
-    /// 書き出す形では、タイトルの秘密になりうる部分を伏せる。会議の判定に使う部分は残るので、再生の結果は変わらない。
+    /// 書き出す記録には、窓やタブの題を入れない。伏せる前とあとの再生は同じ。
     // [MTG-059]
     #[test]
-    fn a_redacted_record_hides_secrets_and_replays_the_same() {
+    fn a_redacted_record_has_no_window_titles_and_replays_the_same() {
         let mut recorder = MeetingRecorder::default();
         let chrome = r"C:\b\chrome.exe";
         let quiet = observation(&[(chrome, false)], &[]);
-        let meet = observation(
-            &[(chrome, true)],
-            &[(
-                "chrome.exe",
-                "https://meet.google.com/abc-defg-hij?authuser=SECRETQUERY - Google Chrome",
-            )],
+        let meet = with_tab(
+            observation(&[(chrome, true)], &[]),
+            "meet.google.com",
+            1,
+            10_000,
         );
-        let discord = observation(
-            &[(chrome, true)],
-            &[(
-                "chrome.exe",
-                r"#雑談 | C:\Users\山田 太郎\x sk-proj-SECRETKEY123 - Discord - Google Chrome",
-            )],
+        let discord = with_tab(
+            observation(&[(chrome, true)], &[]),
+            "discord.com",
+            1,
+            120_000,
         );
         recorder.record(0, &quiet, None);
         recorder.record(10_000, &meet, None);
@@ -725,16 +704,9 @@ mod tests {
         let record = recorder.export("0.4.3", None);
         let redacted = record.redacted();
         let json = serde_json::to_string(&redacted).unwrap();
-        for (label, secret) in [
-            ("URL のクエリ", "SECRETQUERY"),
-            ("API キー", "SECRETKEY"),
-            ("利用者の名前", "山田"),
-        ] {
-            assert!(!json.contains(secret), "書き出す形に{label}が残っている");
-        }
-        assert!(serde_json::to_string(&record)
-            .unwrap()
-            .contains("SECRETQUERY"));
+        assert!(!json.contains("windowTitles"), "{json}");
+        assert!(!json.contains("title"), "{json}");
+        assert_eq!(redacted, record);
         let expected = vec![
             "started:googleMeet",
             "ended:googleMeet",
