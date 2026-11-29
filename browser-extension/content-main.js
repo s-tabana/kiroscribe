@@ -103,6 +103,8 @@
         return pc;
       };
       WrappedPeerConnection.prototype = OriginalPeerConnection.prototype;
+      // 静的メソッド（generateCertificate など）を、包んだあとも残す。
+      Object.setPrototypeOf(WrappedPeerConnection, OriginalPeerConnection);
       root.RTCPeerConnection = WrappedPeerConnection;
     }
 

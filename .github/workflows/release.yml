@@ -97,7 +97,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "リリースするタグ: $tag"
 
-      # タグ（v0.2.0）と package.json・Cargo.toml・tauri.conf.json のバージョンがそろっているか
+      # タグ（v0.2.0）と package.json・Cargo.toml・tauri.conf.json・拡張機能の版がそろっているか
       - name: タグとバージョンの確認
         id: version
         shell: bash

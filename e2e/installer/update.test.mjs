@@ -116,8 +116,12 @@ test("[REL-001][REL-010][MTG-045] インストーラで入れると、アプリ�
   assert.equal(fileVersion(info.exe), OLD);
   assert.ok(fs.existsSync(info.uninstaller), `アンインストーラがありません: ${info.uninstaller}`);
   assert.ok(fs.existsSync(shortcuts().startMenu), `スタートメニューのショートカットがありません: ${shortcuts().startMenu}`);
-  assert.ok(fs.existsSync(path.join(info.installLocation, "browser-host", "kiroscribe-meeting-host.exe")), "同梱のホストがありません");
-  assert.ok(fs.existsSync(path.join(info.installLocation, "browser-extension", "manifest.json")), "同梱の拡張機能がありません");
+  const hostExe = path.join(info.installLocation, "browser-host", "kiroscribe-meeting-host.exe");
+  const extensionManifest = path.join(info.installLocation, "browser-extension", "manifest.json");
+  assert.ok(fs.existsSync(hostExe), "同梱のホストがありません");
+  assert.ok(fs.statSync(hostExe).size > 0, "同梱のホストが空です");
+  assert.ok(fs.existsSync(extensionManifest), "同梱の拡張機能がありません");
+  assert.ok(fs.statSync(extensionManifest).size > 0, "同梱の拡張機能が空です");
 
   const session = await launchInstalled(ctx);
   await openSettings(session);

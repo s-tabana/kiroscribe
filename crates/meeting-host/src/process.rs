@@ -43,7 +43,7 @@ pub fn exe_file_name(path: &str) -> Option<String> {
 /// `FILETIME`（1601-01-01 UTC からの 100 ナノ秒）を、UTC の文字列にする。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn filetime_to_rfc3339(ticks: u64) -> Option<String> {
-    const EPOCH_DIFF: u64 = 11_644_473_600_000_0000;
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     if ticks < EPOCH_DIFF {
         return None;
     }
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn filetime_epoch_is_utc() {
         assert_eq!(
-            filetime_to_rfc3339(11_644_473_600_000_0000).as_deref(),
+            filetime_to_rfc3339(116_444_736_000_000_000).as_deref(),
             Some("1970-01-01T00:00:00.000Z")
         );
         assert_eq!(filetime_to_rfc3339(0), None);

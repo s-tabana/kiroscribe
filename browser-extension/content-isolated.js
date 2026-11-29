@@ -10,17 +10,30 @@
     return Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
   }
 
+  function send(message) {
+    if (!api || !api.runtime || typeof api.runtime.sendMessage !== "function") return;
+    try {
+      api.runtime.sendMessage(message, function () {
+        // 失敗は lastError に入る。読まないと、未処理のエラーとして残る。
+        var failure = api.runtime.lastError;
+        if (failure) return;
+      });
+    } catch (error) {
+      // 拡張機能を読み込み直した直後は、送り先が無い。
+    }
+  }
+
   function forward(event) {
     if (!event || event.source !== root) return;
     var data = event.data;
     if (!data || data.source !== MARK) return;
     if (!isCount(data.micCount) || !isCount(data.connectionCount)) return;
-    api.runtime.sendMessage({ type: "mics", micCount: data.micCount, connectionCount: data.connectionCount });
+    send({ type: "mics", micCount: data.micCount, connectionCount: data.connectionCount });
   }
 
   if (!root.KIROSCRIBE_MEETING_SIGNALS_TEST) {
     root.addEventListener("message", forward);
-    api.runtime.sendMessage({ type: "page-start" });
+    send({ type: "page-start" });
   }
 
   root.forwardMeetingSignal = forward;

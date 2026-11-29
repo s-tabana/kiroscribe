@@ -97,7 +97,7 @@ node scripts/sign-browser-extension.mjs
 スクリプトは `web-ext sign --channel=unlisted` を実行し、署名した xpi を同梱の場所へ置きます。
 鍵は引数に渡しません。
 出力に鍵が出た場合は、`***` に置き換えてから表示します。
-拡張機能の中身を変えたあとは、版を上げてから、もう一度署名します。
+拡張機能の中身を変えたあとは、製品の版を上げます。`browser-extension/manifest.json` の `version` も、`package.json` と同じ値にします。そのあと、もう一度署名します。
 
 署名した xpi が無い間は、Zen で一時的なアドオンとして読み込みます。
 ブラウザを終了すると外れます。
@@ -232,7 +232,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
 
 リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
-1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
+1. **バージョンを上げる。** `package.json` の `version`、`Cargo.toml` の `[workspace.package]` の `version`、`browser-extension/manifest.json` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
 
    ```bash
    npm install --package-lock-only   # package-lock.json

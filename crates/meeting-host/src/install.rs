@@ -292,8 +292,19 @@ fn remove_file_if_present(path: &Path) -> Result<(), HostError> {
     }
 }
 
+/// ファイルが使用中で消せないときだけ true を返す。
+/// Windows では、共有違反（32）とロック違反（33）だけを使用中とする。
+/// アクセス拒否（5）は使用中とは限らないので、呼び出し側が失敗として扱う。
 fn is_busy(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(32) | Some(33))
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 #[cfg(test)]

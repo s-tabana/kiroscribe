@@ -74,7 +74,9 @@ test("[MTG-042] ミュートの音声トラックを数え、stop のあとの�
   const video = { kind: "video", readyState: "live", enabled: true, addEventListener() {} };
   let tracks = [track, video];
   win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => tracks });
+  win.RTCPeerConnection.generateCertificate = () => "cert";
   sandbox.installMeetingSignals(win);
+  assert.equal(win.RTCPeerConnection.generateCertificate(), "cert");
 
   await win.navigator.mediaDevices.getUserMedia({});
   assert.equal(win.posts.at(-1).micCount, 1);
@@ -162,4 +164,45 @@ test("[MTG-043] ページから使うのはマイクの数と接続中の数だ�
   assert.equal(posts.at(-1).host, "app.zoom.us");
   assert.equal(sandbox.isMeetingTargetHost("zoom.us"), false);
   assert.equal(sandbox.isMeetingTargetHost("app.zoom.us"), true);
+
+  api.onMessage({ type: "page-start" }, { url: "about:blank", origin: "https://meet.google.com", frameId: 4, tab: { id: 7 } });
+  assert.equal(posts.at(-1).kind, "page-start");
+  assert.equal(posts.at(-1).host, "meet.google.com");
+  assert.equal(posts.at(-1).frameId, 4);
+  assert.equal(JSON.stringify(posts.at(-1)).includes("blank"), false);
+
+  api.onMessage({ type: "page-start" }, { url: "about:srcdoc", origin: "https://app.zoom.us", frameId: 1, tab: { id: 15 } });
+  assert.equal(posts.at(-1).host, "app.zoom.us");
+
+  api.onMessage({ type: "page-start" }, { url: "about:blank", frameId: 0, tab: { id: 16, url: "https://discord.com/channels/1" } });
+  assert.equal(posts.at(-1).host, "discord.com");
+
+  const beforeOpaque = posts.length;
+  api.onMessage(
+    { type: "mics", micCount: 1, connectionCount: 0 },
+    { url: "about:blank", origin: "null", frameId: 0, tab: { id: 12, url: "https://example.com/" } },
+  );
+  assert.equal(posts.length, beforeOpaque);
+});
+
+test("[MTG-043] sendMessage の失敗では、ページからの通知を止めない", () => {
+  let reads = 0;
+  const runtime = {
+    sendMessage(_message, callback) {
+      if (callback) callback();
+    },
+    get lastError() {
+      reads += 1;
+      return { message: "受け手が無い" };
+    },
+  };
+  const sandbox = load("content-isolated.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, chrome: { runtime } });
+  const call = `forwardMeetingSignal({ source: globalThis, data: { source: "kiroscribe-meeting-signals", micCount: 1, connectionCount: 0 } })`;
+  vm.runInContext(call, sandbox);
+  assert.ok(reads >= 1);
+
+  runtime.sendMessage = () => {
+    throw new Error("受け手が無い");
+  };
+  vm.runInContext(call, sandbox);
 });

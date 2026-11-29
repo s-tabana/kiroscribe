@@ -2,7 +2,7 @@
 // インストーラに入れるホストの実行ファイルを、src-tauri/resources/meeting/ に置く。
 // 拡張機能のフォルダは、tauri.conf.json が browser-extension/ を直接同梱する。
 
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { UsageError, isMain, run } from "./lib/cli.mjs";
@@ -13,6 +13,10 @@ export function stageMeetingBundle({ root = ROOT, hostExe, dest } = {}) {
   const source = hostExe ?? defaultHostExe(root);
   if (!existsSync(source)) {
     throw new UsageError("ホストの実行ファイルがありません。先に cargo build -p kiroscribe-meeting-host --release を実行してください");
+  }
+  const info = statSync(source);
+  if (!info.isFile() || info.size === 0) {
+    throw new UsageError("ホストの実行ファイルが空です。cargo build -p kiroscribe-meeting-host --release をやり直してください");
   }
   const hostOut = dest ?? join(root, "src-tauri", "resources", "meeting", "browser-host", "kiroscribe-meeting-host.exe");
   mkdirSync(dirname(hostOut), { recursive: true });

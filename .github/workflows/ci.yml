@@ -50,7 +50,7 @@ jobs:
       - name: 依存関係のインストール
         run: npm ci
 
-      # package.json・Cargo.toml・tauri.conf.json のバージョンがそろっているか
+      # package.json・Cargo.toml・tauri.conf.json・拡張機能の版がそろっているか
       - name: バージョンの確認
         run: node scripts/check-version.mjs
 

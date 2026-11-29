@@ -49,6 +49,26 @@
     }
   }
 
+  function isAboutBlank(url) {
+    try {
+      var parsed = new URL(url);
+      return parsed.protocol === "about:" && (parsed.pathname === "blank" || parsed.pathname === "srcdoc");
+    } catch (error) {
+      return false;
+    }
+  }
+
+  // about:blank のホスト名は空になる。親から受け継いだオリジンか、タブの URL を使う。
+  function hostFromSender(sender) {
+    if (!sender) return null;
+    if (isAboutBlank(sender.url)) {
+      var inherited = hostOf(sender.origin);
+      if (inherited) return inherited;
+      return hostOf(sender.tab && sender.tab.url);
+    }
+    return hostOf(sender.url);
+  }
+
   function isCount(value) {
     return Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
   }
@@ -80,7 +100,7 @@
   }
 
   function onRuntimeMessage(message, sender) {
-    var host = hostOf(sender && sender.url);
+    var host = hostFromSender(sender);
     var tabId = sender && sender.tab ? sender.tab.id : undefined;
     var frameId = sender ? sender.frameId : undefined;
     if (!host || !isId(tabId)) return;
