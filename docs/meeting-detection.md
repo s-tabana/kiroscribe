@@ -164,7 +164,7 @@ Brave は、`Software\Chromium` か `Software\Google\Chrome` のどちらかを�
 | Zen・Firefox | 同梱の `browser-extension/signed/kiroscribe-meeting-signals.xpi` を、`about:addons` の「ファイルからアドオンをインストール」で入れる | 署名があるので残る |
 
 - 拡張機能の ID は固定する（Chromium 系は `manifest.json` の `key`、Firefox 系は `browser_specific_settings.gecko.id`）。
-- 拡張機能の中身を変えたときは、製品の版を上げ、`manifest.json` の `version` をその版と同じにしてから、署名し直してリポジトリに置く。
+- 製品の版を上げるときと、拡張機能の中身を変えるときは、`manifest.json` の `version` を `package.json` と同じにしてから `node scripts/sign-browser-extension.mjs` で署名し直し、できた xpi を同じ変更でリポジトリに置く。手順は [development.md](development.md) の「Zen の署名」です。
 - CI は、署名済みの xpi の中身と、拡張機能のソースが一致することを確かめる。
 - 拡張機能が `hello` で送る版が同梱の版より古いときは、設定の画面で知らせる。
 

@@ -5,7 +5,7 @@ import { crc32, deflateRawSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkBrowserExtension, chromiumIdFromKey, readZip, SIGNED_XPI } from "./check-browser-extension.mjs";
+import { checkBrowserExtension, chromiumIdFromKey, readZip, reportExtensionCheck, SIGNED_XPI } from "./check-browser-extension.mjs";
 import { UsageError } from "./lib/cli.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,6 +47,25 @@ test("署名で整形し直した manifest.json は、値が同じなら一致�
   writeXpi(changed, changedEntries);
   const mismatch = checkBrowserExtension(changed);
   assert.ok(mismatch.problems.some((problem) => problem.includes("manifest.json")));
+});
+
+test("改行が CRLF のソースは、署名した xpi の LF とバイトが違う", () => {
+  const dir = writeFixture();
+  writeXpi(dir, SOURCE_FILES.map((name) => fileEntry(dir, name)));
+  const js = join(dir, "browser-extension", "content-main.js");
+  writeFileSync(js, readFileSync(js).toString("utf8").replace(/\n/g, "\r\n"));
+  const once = checkBrowserExtension(dir);
+  const twice = checkBrowserExtension(dir);
+  assert.ok(once.problems.some((problem) => problem.includes("content-main.js")));
+  assert.deepEqual(twice.problems, once.problems);
+});
+
+test("署名した xpi が無いときは、検査の入口が失敗する", () => {
+  assert.throws(() => reportExtensionCheck({ problems: [], signed: false }), /署名した xpi がありません/);
+  assert.equal(
+    reportExtensionCheck({ problems: [], signed: true }),
+    "拡張機能のソースと、署名した xpi は一致しています",
+  );
 });
 
 test("署名した xpi の有無と中身の違いは、見本で確かめる", () => {

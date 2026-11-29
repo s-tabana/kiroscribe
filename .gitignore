@@ -29,7 +29,7 @@ src-tauri/resources/meeting/
 # アプリ内更新の署名鍵（秘密鍵は GitHub の Secret にだけ置き、コミットしない）
 *.key
 
-# web-ext sign が拡張機能のソースの隣に書く。次の署名で同じアドオンを指定するファイルではない
+# web-ext sign が browser-extension/.amo-upload-uuid（ソースディレクトリの中）に書く。次の署名で同じアドオンを指定するファイルではない
 browser-extension/.amo-upload-uuid
 
 # MCP の設定（API キーを含むことがある）

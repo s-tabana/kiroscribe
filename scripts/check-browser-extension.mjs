@@ -116,11 +116,16 @@ function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
+/** 製品の検査の入口。問題があるときと、署名した xpi が無いときは失敗させる */
+export function reportExtensionCheck({ problems, signed }) {
+  if (problems.length > 0) throw new UsageError(problems.join("\n"));
+  if (!signed) throw new UsageError("署名した xpi がありません");
+  return "拡張機能のソースと、署名した xpi は一致しています";
+}
+
 if (isMain(import.meta.url)) {
   run(() => {
     const root = join(HERE, "..");
-    const { problems, signed } = checkBrowserExtension(root);
-    if (problems.length > 0) throw new UsageError(problems.join("\n"));
-    console.log(signed ? "拡張機能のソースと、署名した xpi は一致しています" : "拡張機能のソースを確かめました。署名した xpi はまだありません");
+    console.log(reportExtensionCheck(checkBrowserExtension(root)));
   });
 }
