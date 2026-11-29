@@ -1,30 +1,38 @@
 {
-  "format": "kiroscribe-meeting-record/1",
+  "format": "kiroscribe-meeting-signals/1",
   "appVersion": "0.3.0",
   "ownExe": "kiroscribe.exe",
   "entries": [
     {
       "at": 1795000000000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "kiroscribe.exe",
-            "inUse": true
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "kiroscribe.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": []
+        }
       }
     },
     {
       "at": 1795000060000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "kiroscribe.exe",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "kiroscribe.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": []
+        }
       }
     }
   ],

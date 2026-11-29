@@ -1,55 +1,67 @@
 {
-  "format": "kiroscribe-meeting-record/1",
+  "format": "kiroscribe-meeting-signals/1",
   "appVersion": "0.3.0",
   "ownExe": "kiroscribe.exe",
   "entries": [
     {
       "at": 1795000000000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "zoom.exe",
-            "inUse": true
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "zoom.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": []
+        }
       }
     },
     {
       "at": 1795000040000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "zoom.exe",
-            "inUse": false
-          },
-          {
-            "app": "chrome.exe",
-            "inUse": true
-          }
-        ],
-        "windows": [
-          {
-            "exe": "chrome.exe",
-            "title": "Meet - xyz-abcd-efg - Google Chrome"
-          }
-        ]
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "zoom.exe",
+              "inUse": false
+            },
+            {
+              "app": "chrome.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": [
+            {
+              "exe": "chrome.exe",
+              "title": "Meet - xyz-abcd-efg - Google Chrome"
+            }
+          ]
+        }
       }
     },
     {
       "at": 1795000100000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "zoom.exe",
-            "inUse": false
-          },
-          {
-            "app": "chrome.exe",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "zoom.exe",
+              "inUse": false
+            },
+            {
+              "app": "chrome.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": []
+        }
       }
     }
   ],

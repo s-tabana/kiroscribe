@@ -366,7 +366,7 @@ describe("SettingsDialog: API キーの欄", () => {
 });
 
 describe("SettingsDialog: デバッグ用のログ", () => {
-  it("[LOG-011][MTG-026] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
+  it("[LOG-011][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");

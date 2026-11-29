@@ -243,7 +243,7 @@ mod tests {
 
     /// zip には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
     /// 設定は秘密でないものだけで、API キーは設定済みかどうか、呼び名とマイクは決めてあるかどうかだけ。
-    // [LOG-011][MTG-026]
+    // [LOG-011][MTG-059]
     #[test]
     fn the_bundle_holds_logs_record_and_environment() {
         let dir = tempfile::tempdir().unwrap();
@@ -272,6 +272,7 @@ mod tests {
                 exe: "chrome.exe".into(),
                 title: "https://meet.google.com/abc-defg-hij?authuser=SECRETQUERY - Google Chrome".into(),
             }],
+            slack: None,
         };
         recorder.record(0, &meeting, None);
         let record = recorder.export("0.4.1", None);
@@ -313,7 +314,7 @@ mod tests {
         let record: MeetingRecord = serde_json::from_str(&read(MEETING_RECORD)).unwrap();
         assert_eq!(record.format, crate::meeting_record::FORMAT, "回帰テストの材料と同じ形");
         // ウィンドウのタイトルは伏せて入れる（判定に使う部分は残す）
-        let title = &record.entries[0].observation.windows[0].title;
+        let title = &record.entries[0].signals.window_titles.as_ref().unwrap().windows[0].title;
         assert_eq!(title, "https://meet.google.com/abc-defg-hij?<query> - Google Chrome");
         assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
         let readme = read(README);

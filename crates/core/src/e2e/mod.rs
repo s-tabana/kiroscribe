@@ -12,6 +12,8 @@
 //!   config.json     起動時に 1 回読む設定（[`Config`]。接続先・模擬の音声・待ち時間）。なければすべて既定のまま
 //!   data/           アプリのデータ（データベース・API キー・ウェブビューのデータ）
 //!   meeting.txt     いま会議中として扱う会議アプリ（例: googleMeet）。なし・空なら会議中ではない
+//!   slack-logs/     Slack のログの差し替え（webapp-console.log。参加の行を足すと検出する）
+//!   slack-logs/slack-running.txt  あるとき、slack.exe の起動時刻（UNIX ミリ秒。空なら 0）として使う
 //!   mic-error.txt   あるあいだは、マイクを開けなかったことにする（中身が理由の文）
 //!   dialogs.json    確認ダイアログと保存ダイアログへの答え
 //!   dialogs.log     アプリが出そうとしたダイアログの記録（1 行 1 件の JSON）

@@ -20,7 +20,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 場所 | 内容 | 根拠 |
 | --- | --- | --- |
 | 利用者の端末 | Windows 10・11 の 64 ビットの PC。管理者の権限なしで、ユーザーごとの場所に入れる。オーナーは自宅の PC と会社の PC で使う | REL-001、[実機チェックリスト](../release-checklist.md)の準備 |
-| 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-001・MTG-002 |
+| 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-050・MTG-052・MTG-055・MTG-002 |
 | 会議の検出の基準 | オーナーの Windows の PC での動作を基準にする（ブラウザは Zen と Brave、Slack は Microsoft Store 版）。ほかの PC での確認は、基準の PC で動いてから行う | [会議の検出の設計](../meeting-detection.md) |
 | ブラウザ | 検出の作り替えのあとは、Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042、[予定の仕様](planned/mtg.md)の MTG-048 |
 | CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`）。Linux は開発とテストだけに使い、配布しない | `.github/workflows/` |
@@ -91,7 +91,7 @@ Orca の自動実行「デバッグ用のログが届いた」は、この 3 つ
 - 書き込みの途中で電源が切れた、または OS が止まった直後の状態（CI の runner と実機の確認の PC を含む）。
 - 通常の手順では起きない、複数の失敗の重なり（例: 索引を消せず、消去待ちの記録も作れない）。
 - 提出用の値（`X-Log-Token`）が、配布物から読めること（`crates/core/src/log_submit.rs`）。
-- 会議のサービスや Slack が、ページの API の呼び方やログの書き方を、製品のその版より後に変えた（Slack のログの形の変化への備えは、[予定の仕様](planned/mtg.md)の MTG-052）。
+- 会議のサービスや Slack が、ページの API の呼び方やログの書き方を、製品のその版より後に変えた（Slack のログの形の変化への備えは、[mtg.md](mtg.md)の MTG-052）。
 
 提出用の値が読めることは、High 以上にしません。
 そのため、届いたログは信頼しないものとして、受け取る側で扱います（「届いたログを受け取る側の前提」）。
@@ -108,7 +108,7 @@ High は、前提の中の普段の使い方で、主な機能が壊れるか、
 | Critical | API キーがログ・データベース・画面に出る、または別のサービスに送られる（SEC-001・SEC-002・SEC-004） |
 | Critical | 署名の合わない更新をインストールする、または fork の PR から署名鍵を読める（SEC-010） |
 | Critical | 同意なしにログを送る、またはアプリが提出するログに API キーか会議の内容（録音・文字起こし・議事録など）が入る（SEC-014・SEC-015） |
-| High | Slack のハドルに入っても録音が始まらない、または終わっても止まらない（MTG-001・MTG-002・MTG-008） |
+| High | Slack のハドルに入っても録音が始まらない、または終わっても止まらない（MTG-050・MTG-002・MTG-008） |
 | High | 拡張機能を入れた Zen か Brave で Google Meet に入っても録音が始まらない、または抜けても止まらない（予定の仕様の MTG-046） |
 | High | 普段の会議で、文字起こしか議事録が作れない、またはノートが消える |
 | High | 探すフォルダを足しても索引に入らない、または「中身を送らない」の抜粋を送る（IDX-001・IDX-034） |

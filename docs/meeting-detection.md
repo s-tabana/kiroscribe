@@ -260,8 +260,8 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 | アプリ | 信号 | 根拠 |
 | --- | --- | --- |
 | Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っている | クラス名は、オーナーの PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
-| Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている | いまの方法（MTG-001） |
-| Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っている | いまの方法（MTG-001） |
+| Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている | MTG-055 |
+| Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っている | MTG-055 |
 
 窓のクラス名は `GetClassNameW` で読み、窓の題は読みません。
 参加前のプレビューの窓（`VideoPreviewWndClass`）は数えません。

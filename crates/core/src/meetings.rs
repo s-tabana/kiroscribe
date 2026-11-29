@@ -1,11 +1,12 @@
 //! 会議の自動検出。
 //!
 //! 信号の源ごとに、いま参加中の会議の候補を作る。
-//! - マイクの使用: Slack（ハドル）・Zoom・Teams・Discord のデスクトップ版が使っている間、そのアプリの候補
+//! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補
+//! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
 //! - 窓の題: マイクを使っているブラウザの表示中のウィンドウが Google Meet などのとき、そのブラウザの候補
 //!
 //! 候補には、優先（デスクトップのアプリを先）・開始の確定・終了・切り替えを当てはめる。
-//! 始まったデスクトップの会議は、そのアプリのマイクの候補がある間続く。
+//! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間続く。
 //! 優先で選んだ候補が同じサービスである間も続く。
 //! ブラウザの会議は、始めたブラウザがマイクを使っている間も続く。
 //!
@@ -14,6 +15,8 @@
 //! 判定（[`detect`]）と開始・終了の確定（[`MeetingTracker`]）は OS に依存しないのでテストできる。
 
 use serde::{Deserialize, Serialize};
+
+use crate::slack_log::SlackView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +58,8 @@ pub struct WindowInfo {
 pub struct Observation {
     pub mic_users: Vec<MicUser>,
     pub windows: Vec<WindowInfo>,
+    /// Slack のログを読んだ様子。無いときは、Slack のログの信号が無かったものとして扱う。
+    pub slack: Option<SlackView>,
 }
 
 /// マイクを使っていると、見えているウィンドウの題から会議を探すブラウザ（実行ファイル名、小文字）
@@ -107,7 +112,9 @@ pub(crate) fn desktop_app(id: &str) -> Option<MeetingApp> {
         // ms-teams_modulehost.exe は、新しい Teams の通話を受け持つプロセス（Microsoft 365 メッセージセンター MC1189656）
         "ms-teams.exe" | "ms-teams_modulehost.exe" | "teams.exe" => Some(MeetingApp::Teams),
         // Discord はボイスチャンネル・通話に入っている間だけマイクを使う（PTB・Canary・Development 版も対象）
-        "discord.exe" | "discordptb.exe" | "discordcanary.exe" | "discorddevelopment.exe" => Some(MeetingApp::Discord),
+        "discord.exe" | "discordptb.exe" | "discordcanary.exe" | "discorddevelopment.exe" => {
+            Some(MeetingApp::Discord)
+        }
         _ => None,
     }
 }
@@ -128,7 +135,9 @@ pub fn web_meeting(title: &str) -> Option<MeetingApp> {
     if t.contains("slack") && (t.contains("huddle") || t.contains("ハドル")) {
         return Some(MeetingApp::SlackHuddle);
     }
-    if t.contains("microsoft teams") && (t.contains("meeting") || t.contains("会議") || t.contains("call") || t.contains("通話")) {
+    if t.contains("microsoft teams")
+        && (t.contains("meeting") || t.contains("会議") || t.contains("call") || t.contains("通話"))
+    {
         return Some(MeetingApp::Teams);
     }
     if t.contains("zoom") && (t.contains("meeting") || t.contains("ミーティング")) {
@@ -249,7 +258,6 @@ fn browsers_in_use(active: &[&MicUser]) -> Vec<String> {
         .collect()
 }
 
-
 /// 候補を作った信号の源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalSource {
@@ -257,6 +265,8 @@ pub enum SignalSource {
     Microphone,
     /// マイクを使っているブラウザの窓の題。
     WindowTitle,
+    /// Slack のログの参加の行。
+    SlackLog,
 }
 
 /// 候補の識別。
@@ -290,11 +300,15 @@ impl MeetingCandidate {
 }
 
 /// マイクを使っているデスクトップの会議アプリを、観測の順に候補にする。
-fn microphone_candidates(active: &[&MicUser]) -> Vec<MeetingCandidate> {
+/// Slack は、ログが使えずマイクの使用で判定しているときだけ含める。
+fn microphone_candidates(active: &[&MicUser], slack_fallback: bool) -> Vec<MeetingCandidate> {
     active
         .iter()
         .filter_map(|user| {
             let service = desktop_app(&user.id)?;
+            if service == MeetingApp::SlackHuddle && !slack_fallback {
+                return None;
+            }
             Some(MeetingCandidate {
                 service,
                 identity: MeetingIdentity::Desktop(service),
@@ -304,9 +318,30 @@ fn microphone_candidates(active: &[&MicUser]) -> Vec<MeetingCandidate> {
         .collect()
 }
 
+/// Slack のログがハドルへの参加を示しているとき、その候補。
+fn slack_log_candidate(slack: Option<&SlackView>) -> Option<MeetingCandidate> {
+    slack
+        .filter(|slack| slack.in_huddle())
+        .map(|_| MeetingCandidate {
+            service: MeetingApp::SlackHuddle,
+            identity: MeetingIdentity::Desktop(MeetingApp::SlackHuddle),
+            source: SignalSource::SlackLog,
+        })
+}
+
+/// Slack（slack.exe、または Store 版・MSIX 版のパッケージ名）がマイクを使っている。
+pub fn slack_mic_in_use(observation: &Observation, own_exe: Option<&str>) -> bool {
+    active_mic_users(observation, own_exe)
+        .iter()
+        .any(|user| desktop_app(&user.id) == Some(MeetingApp::SlackHuddle))
+}
+
 /// マイクを使っているブラウザの、会議の題の窓を、観測の順に候補にする。
 /// マイクを使っているのとは別のブラウザの窓は、候補にしない。
-fn window_title_candidates(observation: &Observation, mic_browsers: &[String]) -> Vec<MeetingCandidate> {
+fn window_title_candidates(
+    observation: &Observation,
+    mic_browsers: &[String],
+) -> Vec<MeetingCandidate> {
     if mic_browsers.is_empty() {
         return Vec::new();
     }
@@ -329,11 +364,25 @@ fn window_title_candidates(observation: &Observation, mic_browsers: &[String]) -
         .collect()
 }
 
-/// 信号の源ごとの候補。マイクの使用を先に、窓の題をあとに、観測の順で返す。
-pub fn meeting_candidates(observation: &Observation, own_exe: Option<&str>) -> Vec<MeetingCandidate> {
+/// 信号の源ごとの候補。Slack のログ、マイクの使用、窓の題の順で返す。
+pub fn meeting_candidates(
+    observation: &Observation,
+    own_exe: Option<&str>,
+) -> Vec<MeetingCandidate> {
     let active = active_mic_users(observation, own_exe);
-    let mut found = microphone_candidates(&active);
-    found.extend(window_title_candidates(observation, &browsers_in_use(&active)));
+    let fallback = observation
+        .slack
+        .as_ref()
+        .is_some_and(SlackView::uses_microphone);
+    let mut found = Vec::new();
+    if let Some(slack) = slack_log_candidate(observation.slack.as_ref()) {
+        found.push(slack);
+    }
+    found.extend(microphone_candidates(&active, fallback));
+    found.extend(window_title_candidates(
+        observation,
+        &browsers_in_use(&active),
+    ));
     found
 }
 
@@ -358,21 +407,25 @@ pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detect
 
 /// 同じサービスの候補で、始まった会議を続けてよいか。
 ///
-/// デスクトップの会議は、そのアプリのマイクの候補がある間も続ける。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間も続ける。
 /// 優先で選んだ候補が同じサービスである間も続ける。
 /// ブラウザの会議を、始めたブラウザのマイクだけで続ける判定はしない（[`still_active`]）。
 pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
-    let microphone = !meeting.via_browser
-        && candidates
-            .iter()
-            .any(|candidate| candidate.source == SignalSource::Microphone && candidate.service == meeting.app);
-    microphone || choose_candidate(candidates).is_some_and(|candidate| candidate.service == meeting.app)
+    let own_app = !meeting.via_browser && desktop_candidate(candidates, meeting.app);
+    own_app
+        || choose_candidate(candidates).is_some_and(|candidate| candidate.service == meeting.app)
+}
+
+fn desktop_candidate(candidates: &[MeetingCandidate], app: MeetingApp) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| matches!(candidate.identity, MeetingIdentity::Desktop(identity) if identity == app))
 }
 
 /// 始まった会議が続いているか。ブラウザでの会議は、別のタブに切り替えてタイトルが変わっても、
 /// 会議を始めたブラウザがマイクを使い続けている間は続いているとみなす
 /// （別のブラウザがマイクを使っていても、続きにはしない）。
-/// デスクトップの会議は、そのアプリがマイクを使っている間だけ。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間。
 pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
     let active = active_mic_users(observation, own_exe);
     if meeting.via_browser {
@@ -383,7 +436,7 @@ pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Opt
             None => !in_use.is_empty(),
         }
     } else {
-        microphone_candidates(&active).iter().any(|candidate| candidate.service == meeting.app)
+        desktop_candidate(&meeting_candidates(observation, own_exe), meeting.app)
     }
 }
 
@@ -433,6 +486,8 @@ pub enum Verdict {
     DesktopApp,
     /// マイクを使っているブラウザに、会議のタブが見えている
     BrowserTab,
+    /// Slack のログが、ハドルへの参加を示している
+    SlackLog,
 }
 
 impl Verdict {
@@ -441,9 +496,12 @@ impl Verdict {
         match self {
             Verdict::NoMicUse => "マイクを使っているアプリがない",
             Verdict::NoMeetingApp => "マイクを使っているのは、会議アプリでもブラウザでもない",
-            Verdict::NoMeetingTab => "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない",
+            Verdict::NoMeetingTab => {
+                "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない"
+            }
             Verdict::DesktopApp => "会議アプリがマイクを使っている",
             Verdict::BrowserTab => "マイクを使っているブラウザに、会議のタブが見えている",
+            Verdict::SlackLog => "Slack のログがハドルへの参加を示している",
         }
     }
 }
@@ -484,6 +542,12 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
         .filter(|w| mic_browsers.contains(&w.exe.to_lowercase()))
         .count();
     let (verdict, app) = match detect(observation, own_exe) {
+        Some(detection)
+            if detection.app == MeetingApp::SlackHuddle
+                && observation.slack.as_ref().is_some_and(SlackView::in_huddle) =>
+        {
+            (Verdict::SlackLog, Some(detection.app))
+        }
         Some(detection) if detection.via_browser => (Verdict::BrowserTab, Some(detection.app)),
         Some(detection) => (Verdict::DesktopApp, Some(detection.app)),
         None if active.is_empty() => (Verdict::NoMicUse, None),
@@ -554,7 +618,12 @@ impl MeetingTracker {
 
     /// `detected` はいま検出した会議、`continuing` は進行中の会議がまだ続いているか。
     /// 観測から呼ぶときは、[`still_active`] と [`same_service_continues`] のどちらが真でも真にする。
-    pub fn tick(&mut self, detected: Option<Detection>, continuing: bool, now_ms: i64) -> Option<MeetingEvent> {
+    pub fn tick(
+        &mut self,
+        detected: Option<Detection>,
+        continuing: bool,
+        now_ms: i64,
+    ) -> Option<MeetingEvent> {
         self.last_tick_ms = now_ms;
         if let Some(active) = self.active {
             // 進行中の会議が続いている（同じアプリの会議がまた見えたときも、続きとみなす）。
@@ -617,7 +686,9 @@ impl MeetingTracker {
     /// いまの段階（デバッグ用のログに書く）。
     pub fn phase(&self) -> Phase {
         match (self.active, self.candidate) {
-            (Some(active), _) if self.last_seen_ms == self.last_tick_ms => Phase::Active(active.app),
+            (Some(active), _) if self.last_seen_ms == self.last_tick_ms => {
+                Phase::Active(active.app)
+            }
             (Some(active), _) => Phase::Fading(active.app),
             (None, Some((candidate, _))) => Phase::Confirming(candidate.app),
             (None, None) => Phase::Idle,
@@ -626,7 +697,12 @@ impl MeetingTracker {
 
     /// 観測から候補を作り、優先で 1 つに決めてから、開始・終了の確定を進める。
     /// 続いているかは、始めた会議の信号（[`still_active`]）か、同じサービスの候補（[`same_service_continues`]）。
-    pub fn observe(&mut self, observation: &Observation, own_exe: Option<&str>, now_ms: i64) -> Option<MeetingEvent> {
+    pub fn observe(
+        &mut self,
+        observation: &Observation,
+        own_exe: Option<&str>,
+        now_ms: i64,
+    ) -> Option<MeetingEvent> {
         let found = meeting_candidates(observation, own_exe);
         let detected = choose_candidate(&found).map(MeetingCandidate::to_detection);
         let continuing = self.active.is_some_and(|active| {
@@ -665,8 +741,7 @@ pub mod windows_observer {
     use super::{exe_name, MicUser, Observation, WindowInfo};
     use crate::mic_store::{MicEntry, MicStore};
 
-    pub const CONSENT_STORE: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    pub const CONSENT_STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
 
     /// 記録 1 件の生の値を読む。
     fn entry(id: String, key: &RegKey) -> MicEntry {
@@ -698,7 +773,10 @@ pub mod windows_observer {
                 entries.push(entry(name, &key));
             }
         }
-        MicStore { opened: true, entries }
+        MicStore {
+            opened: true,
+            entries,
+        }
     }
 
     /// `root\path` 以下のマイク使用記録を読む（テストでは別のキーを渡す）。
@@ -729,7 +807,13 @@ pub mod windows_observer {
             if !handle.is_null() {
                 let mut buf = [0u16; 1024];
                 let mut size = buf.len() as u32;
-                if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size) != 0 {
+                if QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    buf.as_mut_ptr(),
+                    &mut size,
+                ) != 0
+                {
                     name = exe_name(&String::from_utf16_lossy(&buf[..size as usize]));
                 }
                 CloseHandle(handle);
@@ -802,7 +886,14 @@ pub mod windows_observer {
         } else {
             Vec::new()
         };
-        (Observation { mic_users, windows }, store)
+        (
+            Observation {
+                mic_users,
+                windows,
+                slack: None,
+            },
+            store,
+        )
     }
 
     #[cfg(test)]
@@ -817,25 +908,45 @@ pub mod windows_observer {
         #[test]
         fn reads_consent_store_layout() {
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-            let path = format!(r"Software\Kiroscribe-test-{}\microphone", std::process::id());
+            let path = format!(
+                r"Software\Kiroscribe-test-{}\microphone",
+                std::process::id()
+            );
             let (base, _) = hkcu.create_subkey(&path).unwrap();
             let (np, _) = base.create_subkey("NonPackaged").unwrap();
-            let (slack, _) = np.create_subkey(r"C:#Users#me#AppData#Local#slack#slack.exe").unwrap();
-            slack.set_value("LastUsedTimeStart", &133_000_000_000_000_000u64).unwrap();
+            let (slack, _) = np
+                .create_subkey(r"C:#Users#me#AppData#Local#slack#slack.exe")
+                .unwrap();
+            slack
+                .set_value("LastUsedTimeStart", &133_000_000_000_000_000u64)
+                .unwrap();
             slack.set_value("LastUsedTimeStop", &0u64).unwrap();
-            let (chrome, _) = np.create_subkey(r"C:#Program Files#Google#Chrome#Application#chrome.exe").unwrap();
-            chrome.set_value("LastUsedTimeStart", &133_000_000_000_000_000u64).unwrap();
-            chrome.set_value("LastUsedTimeStop", &133_000_000_000_100_000u64).unwrap();
+            let (chrome, _) = np
+                .create_subkey(r"C:#Program Files#Google#Chrome#Application#chrome.exe")
+                .unwrap();
+            chrome
+                .set_value("LastUsedTimeStart", &133_000_000_000_000_000u64)
+                .unwrap();
+            chrome
+                .set_value("LastUsedTimeStop", &133_000_000_000_100_000u64)
+                .unwrap();
             let (teams, _) = base.create_subkey("MSTeams_8wekyb3d8bbwe").unwrap();
-            teams.set_value("LastUsedTimeStart", &133_000_000_000_000_000u64).unwrap();
+            teams
+                .set_value("LastUsedTimeStart", &133_000_000_000_000_000u64)
+                .unwrap();
             teams.set_value("LastUsedTimeStop", &0u64).unwrap();
 
             let mut users = read_mic_users(&hkcu, &path);
             users.sort_by(|a, b| a.id.cmp(&b.id));
             let store = read_mic_store(&hkcu, &path);
-            hkcu.delete_subkey_all(path.rsplit_once('\\').unwrap().0).unwrap();
+            hkcu.delete_subkey_all(path.rsplit_once('\\').unwrap().0)
+                .unwrap();
             assert!(store.opened);
-            let chrome_entry = store.entries.iter().find(|e| e.id.ends_with("chrome.exe")).unwrap();
+            let chrome_entry = store
+                .entries
+                .iter()
+                .find(|e| e.id.ends_with("chrome.exe"))
+                .unwrap();
             assert_eq!(chrome_entry.last_stop, Some(133_000_000_000_100_000));
             assert!(!read_mic_store(&hkcu, &path).opened, "消したキーは開けない");
 
@@ -843,8 +954,20 @@ pub mod windows_observer {
             let slack = users.iter().find(|u| u.id.ends_with("slack.exe")).unwrap();
             assert_eq!(slack.id, r"C:\Users\me\AppData\Local\slack\slack.exe");
             assert!(slack.in_use);
-            assert!(!users.iter().find(|u| u.id.ends_with("chrome.exe")).unwrap().in_use);
-            assert!(users.iter().find(|u| u.id.starts_with("MSTeams")).unwrap().in_use);
+            assert!(
+                !users
+                    .iter()
+                    .find(|u| u.id.ends_with("chrome.exe"))
+                    .unwrap()
+                    .in_use
+            );
+            assert!(
+                users
+                    .iter()
+                    .find(|u| u.id.starts_with("MSTeams"))
+                    .unwrap()
+                    .in_use
+            );
         }
 
         // [MTG-020]
@@ -895,41 +1018,111 @@ mod tests {
     #[test]
     fn diagnosis_tells_why_a_meeting_was_or_was_not_detected() {
         let own = r"C:\Users\山田\AppData\Local\Kiroscribe\kiroscribe.exe";
-        let none = diagnose(&Observation { mic_users: vec![mic(own, true)], windows: vec![] }, Some(own));
+        let none = diagnose(
+            &Observation {
+                mic_users: vec![mic(own, true)],
+                windows: vec![],
+                slack: None,
+            },
+            Some(own),
+        );
         assert_eq!(none.verdict, Verdict::NoMicUse);
         assert!(none.mic_in_use.is_empty(), "Kiroscribe 自身は入れない");
 
         let other = diagnose(
-            &Observation { mic_users: vec![mic(r"C:\Users\山田\Apps\Audacity.exe", true)], windows: vec![] },
+            &Observation {
+                mic_users: vec![mic(r"C:\Users\山田\Apps\Audacity.exe", true)],
+                windows: vec![],
+                slack: None,
+            },
             None,
         );
-        assert_eq!((other.verdict, other.mic_in_use.clone()), (Verdict::NoMeetingApp, vec!["audacity.exe".to_string()]));
+        assert_eq!(
+            (other.verdict, other.mic_in_use.clone()),
+            (Verdict::NoMeetingApp, vec!["audacity.exe".to_string()])
+        );
 
         let tabs = Observation {
             mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "受信トレイ - 山田 - Gmail - Google Chrome"), win("msedge.exe", "Meet - abc")],
+            windows: vec![
+                win("chrome.exe", "受信トレイ - 山田 - Gmail - Google Chrome"),
+                win("msedge.exe", "Meet - abc"),
+            ],
+            slack: None,
         };
         let no_tab = diagnose(&tabs, None);
         assert_eq!(no_tab.verdict, Verdict::NoMeetingTab);
-        assert_eq!(no_tab.browser_windows, 1, "マイクを使っているブラウザのウィンドウだけを数える");
+        assert_eq!(
+            no_tab.browser_windows, 1,
+            "マイクを使っているブラウザのウィンドウだけを数える"
+        );
         assert_eq!(no_tab.app, None);
-        assert!(!format!("{no_tab:?}").contains("Gmail"), "タイトルは入れない");
-        assert_eq!(browser_titles(&tabs, None), vec!["chrome.exe: 受信トレイ - 山田 - Gmail - Google Chrome".to_string()]);
+        assert!(
+            !format!("{no_tab:?}").contains("Gmail"),
+            "タイトルは入れない"
+        );
+        assert_eq!(
+            browser_titles(&tabs, None),
+            vec!["chrome.exe: 受信トレイ - 山田 - Gmail - Google Chrome".to_string()]
+        );
 
         let meet = Observation {
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
+            slack: None,
         };
         let found = diagnose(&meet, None);
-        assert_eq!((found.verdict, found.app), (Verdict::BrowserTab, Some(MeetingApp::GoogleMeet)));
+        assert_eq!(
+            (found.verdict, found.app),
+            (Verdict::BrowserTab, Some(MeetingApp::GoogleMeet))
+        );
 
-        let slack = diagnose(
-            &Observation { mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)], windows: vec![] },
+        let slack_mic = diagnose(
+            &Observation {
+                mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)],
+                windows: vec![],
+                slack: None,
+            },
             None,
         );
-        assert_eq!((slack.verdict, slack.app), (Verdict::DesktopApp, Some(MeetingApp::SlackHuddle)));
-        assert_eq!(slack.mic_in_use, vec!["com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()]);
-        assert!(!Verdict::NoMeetingTab.describe().is_empty());
+        assert_eq!(
+            (slack_mic.verdict, slack_mic.app),
+            (Verdict::NoMeetingApp, None),
+            "ログの信号が無い Slack のマイク使用は、会議にしない"
+        );
+        assert_eq!(
+            slack_mic.mic_in_use,
+            vec!["com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()]
+        );
+
+        let mut fallback = Observation {
+            mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)],
+            windows: vec![],
+            slack: Some(crate::slack_log::SlackView::microphone(
+                crate::slack_log::SlackFallbackReason::NotFound,
+            )),
+        };
+        let by_mic = diagnose(&fallback, None);
+        assert_eq!(
+            (by_mic.verdict, by_mic.app),
+            (Verdict::DesktopApp, Some(MeetingApp::SlackHuddle))
+        );
+        fallback.slack = Some(crate::slack_log::SlackView::log_room(
+            crate::slack_log::SlackLineKind::Join,
+            "[11/28/26, 13:22:33:760]",
+            true,
+        ));
+        fallback.mic_users.clear();
+        let by_log = diagnose(&fallback, None);
+        assert_eq!(
+            (by_log.verdict, by_log.app),
+            (Verdict::SlackLog, Some(MeetingApp::SlackHuddle))
+        );
+        assert_eq!(
+            by_log.verdict.describe(),
+            "Slack のログがハドルへの参加を示している"
+        );
+        assert!(!format!("{by_log:?}").contains("channelId"));
     }
 
     /// 開始の確定待ち・続いている・猶予の間を、段階として読める。
@@ -949,25 +1142,58 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
     }
 
-    // [MTG-001][MTG-003]
+    // [MTG-055][MTG-003][MTG-052]
     #[test]
     fn desktop_apps_using_mic_are_meetings() {
         let obs = |id: &str| Observation {
             mic_users: vec![mic(id, true)],
             windows: vec![],
+            slack: None,
         };
-        assert_eq!(detect(&obs(r"C:\Users\me\AppData\Local\slack\slack.exe"), None), found(MeetingApp::SlackHuddle, false));
-        assert_eq!(app(detect(&obs(r"C:\Users\me\AppData\Roaming\Zoom\bin\Zoom.exe"), None)), Some(MeetingApp::Zoom));
-        assert_eq!(app(detect(&obs("MSTeams_8wekyb3d8bbwe"), None)), Some(MeetingApp::Teams));
         assert_eq!(
-            detect(&obs(r"C:\Users\me\AppData\Local\Discord\app-1.0.9187\Discord.exe"), None),
+            detect(&obs(r"C:\Users\me\AppData\Local\slack\slack.exe"), None),
+            None,
+            "Slack のマイク使用だけでは会議にしない"
+        );
+        let mut slack = obs(r"C:\Users\me\AppData\Local\slack\slack.exe");
+        slack.slack = Some(crate::slack_log::SlackView::microphone(
+            crate::slack_log::SlackFallbackReason::NotFound,
+        ));
+        assert_eq!(
+            detect(&slack, None),
+            found(MeetingApp::SlackHuddle, false),
+            "ログが無いときはマイクの使用で判定する"
+        );
+        assert_eq!(
+            app(detect(
+                &obs(r"C:\Users\me\AppData\Roaming\Zoom\bin\Zoom.exe"),
+                None
+            )),
+            Some(MeetingApp::Zoom)
+        );
+        assert_eq!(
+            app(detect(&obs("MSTeams_8wekyb3d8bbwe"), None)),
+            Some(MeetingApp::Teams)
+        );
+        assert_eq!(
+            detect(
+                &obs(r"C:\Users\me\AppData\Local\Discord\app-1.0.9187\Discord.exe"),
+                None
+            ),
             found(MeetingApp::Discord, false)
         );
         assert_eq!(
-            app(detect(&obs(r"C:\Users\me\AppData\Local\DiscordPTB\app-1.0.1100\DiscordPTB.exe"), None)),
+            app(detect(
+                &obs(r"C:\Users\me\AppData\Local\DiscordPTB\app-1.0.1100\DiscordPTB.exe"),
+                None
+            )),
             Some(MeetingApp::Discord)
         );
-        assert_eq!(detect(&obs(r"C:\Program Files\Audacity\Audacity.exe"), None), None, "会議アプリ以外は無視");
+        assert_eq!(
+            detect(&obs(r"C:\Program Files\Audacity\Audacity.exe"), None),
+            None,
+            "会議アプリ以外は無視"
+        );
     }
 
     // [MTG-004]
@@ -976,6 +1202,7 @@ mod tests {
         let obs = Observation {
             mic_users: vec![mic(r"C:\slack\slack.exe", false)],
             windows: vec![],
+            slack: None,
         };
         assert_eq!(detect(&obs, None), None);
     }
@@ -985,14 +1212,43 @@ mod tests {
     fn browser_meetings_are_detected_by_window_title() {
         let base = |title: &str| Observation {
             mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("explorer.exe", "エクスプローラー"), win("chrome.exe", title)],
+            windows: vec![
+                win("explorer.exe", "エクスプローラー"),
+                win("chrome.exe", title),
+            ],
+            slack: None,
         };
-        assert_eq!(detect(&base("Meet - abc-defg-hij - Google Chrome"), None), found(MeetingApp::GoogleMeet, true));
-        assert_eq!(app(detect(&base("Meet – 週次定例 - Google Chrome"), None)), Some(MeetingApp::GoogleMeet));
-        assert_eq!(app(detect(&base("ハドル: #dev - Acme - Slack - Google Chrome"), None)), Some(MeetingApp::SlackHuddle));
-        assert_eq!(detect(&base("Discord | #雑談 | 開発チーム - Google Chrome"), None), found(MeetingApp::Discord, true));
-        assert_eq!(app(detect(&base("#general | Acme - Discord - Google Chrome"), None)), Some(MeetingApp::Discord));
-        assert_eq!(detect(&base("YouTube - Google Chrome"), None), None, "会議以外のサイトでのマイク使用は無視");
+        assert_eq!(
+            detect(&base("Meet - abc-defg-hij - Google Chrome"), None),
+            found(MeetingApp::GoogleMeet, true)
+        );
+        assert_eq!(
+            app(detect(&base("Meet – 週次定例 - Google Chrome"), None)),
+            Some(MeetingApp::GoogleMeet)
+        );
+        assert_eq!(
+            app(detect(
+                &base("ハドル: #dev - Acme - Slack - Google Chrome"),
+                None
+            )),
+            Some(MeetingApp::SlackHuddle)
+        );
+        assert_eq!(
+            detect(&base("Discord | #雑談 | 開発チーム - Google Chrome"), None),
+            found(MeetingApp::Discord, true)
+        );
+        assert_eq!(
+            app(detect(
+                &base("#general | Acme - Discord - Google Chrome"),
+                None
+            )),
+            Some(MeetingApp::Discord)
+        );
+        assert_eq!(
+            detect(&base("YouTube - Google Chrome"), None),
+            None,
+            "会議以外のサイトでのマイク使用は無視"
+        );
     }
 
     // [MTG-004]
@@ -1001,8 +1257,13 @@ mod tests {
         let obs = Observation {
             mic_users: vec![mic(CHROME, false)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
+            slack: None,
         };
-        assert_eq!(detect(&obs, None), None, "Meet を開いているだけでは会議中としない");
+        assert_eq!(
+            detect(&obs, None),
+            None,
+            "Meet を開いているだけでは会議中としない"
+        );
     }
 
     // [MTG-005]
@@ -1012,13 +1273,20 @@ mod tests {
         let obs = Observation {
             mic_users: vec![mic(own, true), mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Gmail - Google Chrome")],
+            slack: None,
         };
         assert_eq!(detect(&obs, Some(own)), None);
         let obs = Observation {
             mic_users: vec![mic(own, true), mic(r"C:\slack\slack.exe", true)],
             windows: vec![],
+            slack: Some(crate::slack_log::SlackView::microphone(
+                crate::slack_log::SlackFallbackReason::NotFound,
+            )),
         };
-        assert_eq!(app(detect(&obs, Some(&own.to_uppercase()))), Some(MeetingApp::SlackHuddle));
+        assert_eq!(
+            app(detect(&obs, Some(&own.to_uppercase()))),
+            Some(MeetingApp::SlackHuddle)
+        );
     }
 
     // [MTG-009]
@@ -1028,7 +1296,11 @@ mod tests {
         // 別のタブ（資料）を見ていても、ブラウザがマイクを使っていれば続いている
         let switched = Observation {
             mic_users: vec![mic(CHROME, true)],
-            windows: vec![win("chrome.exe", "企画書 - Google ドキュメント - Google Chrome")],
+            windows: vec![win(
+                "chrome.exe",
+                "企画書 - Google ドキュメント - Google Chrome",
+            )],
+            slack: None,
         };
         assert_eq!(detect(&switched, None), None);
         assert!(still_active(&switched, &meet, None));
@@ -1036,21 +1308,43 @@ mod tests {
         let left = Observation {
             mic_users: vec![mic(CHROME, false)],
             windows: switched.windows.clone(),
+            slack: None,
         };
         assert!(!still_active(&left, &meet, None));
         // 会議を始めたブラウザがマイクを放したら、別のブラウザがマイクを使っていても終わり
         let other_browser = Observation {
-            mic_users: vec![mic(CHROME, false), mic(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", true)],
+            mic_users: vec![
+                mic(CHROME, false),
+                mic(
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    true,
+                ),
+            ],
             windows: vec![win("msedge.exe", "音声入力のテスト - Microsoft Edge")],
+            slack: None,
         };
-        assert!(!still_active(&other_browser, &meet, None), "別のブラウザのマイクの使用を、会議の続きにしている");
+        assert!(
+            !still_active(&other_browser, &meet, None),
+            "別のブラウザのマイクの使用を、会議の続きにしている"
+        );
         // 2 つのブラウザが使っているときは、会議を始めたほうが使っているかで決まる
         let both = Observation {
-            mic_users: vec![mic(CHROME, true), mic(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", true)],
+            mic_users: vec![
+                mic(CHROME, true),
+                mic(
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    true,
+                ),
+            ],
             windows: vec![],
+            slack: None,
         };
         assert!(still_active(&both, &meet, None));
-        assert!(!still_active(&both, &Detection::in_browser(MeetingApp::GoogleMeet, "firefox.exe"), None));
+        assert!(!still_active(
+            &both,
+            &Detection::in_browser(MeetingApp::GoogleMeet, "firefox.exe"),
+            None
+        ));
     }
 
     // [MTG-009]
@@ -1060,9 +1354,13 @@ mod tests {
         let obs = |zoom_in_use: bool| Observation {
             mic_users: vec![mic(r"C:\Zoom\bin\Zoom.exe", zoom_in_use), mic(CHROME, true)],
             windows: vec![],
+            slack: None,
         };
         assert!(still_active(&obs(true), &zoom, None));
-        assert!(!still_active(&obs(false), &zoom, None), "ブラウザがマイクを使っていても Zoom の会議は終わり");
+        assert!(
+            !still_active(&obs(false), &zoom, None),
+            "ブラウザがマイクを使っていても Zoom の会議は終わり"
+        );
     }
 
     // [MTG-007][MTG-008][MTG-009]
@@ -1072,20 +1370,28 @@ mod tests {
         let in_meet = Observation {
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
+            slack: None,
         };
         let other_tab = Observation {
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Slack - Google Chrome")],
+            slack: None,
         };
         let left = Observation::default();
         assert_eq!(t.observe(&in_meet, None, 0), None);
-        assert_eq!(t.observe(&in_meet, None, 4_000), Some(MeetingEvent::Started(MeetingApp::GoogleMeet)));
+        assert_eq!(
+            t.observe(&in_meet, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+        );
         // タブを切り替えて 1 分たっても終わらない
         for s in 1..=30 {
             assert_eq!(t.observe(&other_tab, None, 4_000 + s * 2_000), None);
         }
         assert_eq!(t.observe(&left, None, 70_000), None);
-        assert_eq!(t.observe(&left, None, 84_000), Some(MeetingEvent::Ended(MeetingApp::GoogleMeet)));
+        assert_eq!(
+            t.observe(&left, None, 84_000),
+            Some(MeetingEvent::Ended(MeetingApp::GoogleMeet))
+        );
     }
 
     // [MTG-007]
@@ -1095,7 +1401,10 @@ mod tests {
         let meet = found(MeetingApp::GoogleMeet, true);
         assert_eq!(t.tick(meet, false, 0), None);
         assert_eq!(t.tick(meet, false, 2_000), None);
-        assert_eq!(t.tick(meet, false, 4_000), Some(MeetingEvent::Started(MeetingApp::GoogleMeet)));
+        assert_eq!(
+            t.tick(meet, false, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+        );
         assert_eq!(app(t.active()), Some(MeetingApp::GoogleMeet));
         assert_eq!(t.tick(meet, true, 6_000), None, "開始は一度だけ");
     }
@@ -1108,7 +1417,10 @@ mod tests {
         assert_eq!(t.tick(slack, false, 0), None);
         assert_eq!(t.tick(None, false, 2_000), None);
         assert_eq!(t.tick(slack, false, 4_000), None, "途切れたら数え直す");
-        assert_eq!(t.tick(slack, false, 8_000), Some(MeetingEvent::Started(MeetingApp::SlackHuddle)));
+        assert_eq!(
+            t.tick(slack, false, 8_000),
+            Some(MeetingEvent::Started(MeetingApp::SlackHuddle))
+        );
     }
 
     // [MTG-008]
@@ -1123,17 +1435,25 @@ mod tests {
         assert_eq!(t.tick(None, false, 19_000), None);
         assert_eq!(t.tick(None, true, 20_000), None, "戻ってきたら続き");
         assert_eq!(t.tick(None, false, 30_000), None);
-        assert_eq!(t.tick(None, false, 40_000), Some(MeetingEvent::Ended(MeetingApp::Zoom)));
+        assert_eq!(
+            t.tick(None, false, 40_000),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
         assert_eq!(t.active(), None);
         assert_eq!(t.tick(None, false, 50_000), None);
     }
 
-    /// 会議の検出が調べるのは、マイクを使っているアプリの名前と、表示中のウィンドウのタイトルだけ。
+    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、表示中のウィンドウのタイトル、Slack のログの様子だけ。
     /// 調べるものを増やすとき（項目を足すとき）は、ここがコンパイルできなくなるので、仕様（SEC-013）と一緒に見直す。
     // [SEC-013]
     #[test]
-    fn detection_looks_only_at_mic_users_and_window_titles() {
-        let Observation { mic_users, windows } = observe();
+    fn detection_looks_only_at_mic_users_window_titles_and_slack_log() {
+        let Observation {
+            mic_users,
+            windows,
+            slack,
+        } = observe();
+        assert!(slack.is_none(), "ログの様子は、監視側が観測へ足す");
         for MicUser { id, in_use } in mic_users {
             let _: (String, bool) = (id, in_use);
         }
@@ -1143,13 +1463,26 @@ mod tests {
         // 調べるのは PC の中だけ: 通信・音声・画面の取り込みの部品を、この部品（meetings.rs）は使わない
         // （Windows では改行が CRLF で取り出されることがあるので、そろえてから探す）
         let source = include_str!("meetings.rs").replace("\r\n", "\n");
-        let code = &source[..source.find("\n#[cfg(test)]\nmod tests").expect("テストの手前まで")];
-        for forbidden in ["reqwest", "crate::http", "crate::audio", "crate::transcribe", "crate::claude", "BitBlt", "PrintWindow"] {
-            assert!(!code.contains(forbidden), "会議の検出が {forbidden} を使っている");
+        let code = &source[..source
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("テストの手前まで")];
+        for forbidden in [
+            "reqwest",
+            "crate::http",
+            "crate::audio",
+            "crate::transcribe",
+            "crate::claude",
+            "BitBlt",
+            "PrintWindow",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "会議の検出が {forbidden} を使っている"
+            );
         }
     }
 
-    // [MTG-001]
+    // [MTG-055]
     #[test]
     fn exe_name_handles_both_separators() {
         assert_eq!(exe_name(r"C:\A\Slack.EXE"), "slack.exe");

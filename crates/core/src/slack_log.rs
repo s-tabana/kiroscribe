@@ -1,0 +1,1122 @@
+//! Slack のデスクトップ版のログを読み、ハドルへの参加を判定する。
+//!
+//! ログは 2 秒ごとに開き、前回の続きから最後の改行まで読んで、すぐ閉じる。
+//! 開いているあいだは、読み取り・書き込み・削除を共有し、Slack がファイルを回すのを妨げない。
+//! 行から残すのは、参加と退出の別、`huddleState` の状態の名前、行の時刻だけ。
+//! チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てる。
+
+use chrono::{Local, NaiveDate, TimeZone};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// ログが見つからないあいだ、探し直す間隔（ミリ秒）。
+pub const SEARCH_INTERVAL_MS: i64 = 60_000;
+/// 参加中でないのに Slack がマイクを使い続けたら、マイクの使用で判定するまでの時間（ミリ秒）。
+pub const MIC_FALLBACK_MS: i64 = 60_000;
+
+const LOG_FILE_NAME: &str = "webapp-console.log";
+const ROTATED_FILE_NAME: &str = "webapp-console1.log";
+const STORE_PREFIX: &str = "91750d7e.slack_";
+const MSIX_PREFIX: &str = "com.tinyspeck.slackdesktop_";
+
+/// ログの行から残す種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackLineKind {
+    /// `sh_room_join,`
+    Join,
+    /// `sh_room_leave,`
+    Leave,
+    /// `huddleState` の行。判定には使わない。
+    HuddleState,
+}
+
+impl SlackLineKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            SlackLineKind::Join => "join",
+            SlackLineKind::Leave => "leave",
+            SlackLineKind::HuddleState => "huddleState",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "join" => Some(Self::Join),
+            "leave" => Some(Self::Leave),
+            "huddleState" => Some(Self::HuddleState),
+            _ => None,
+        }
+    }
+}
+
+/// 残した 1 行。本文は持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackKept {
+    pub kind: SlackLineKind,
+    /// 行の先頭の時刻。`[MM/DD/YY, HH:MM:SS:mmm]`。無い行では `None`。
+    pub at_text: Option<String>,
+}
+
+/// ログで判定しているか、マイクの使用で判定しているか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackMode {
+    Log,
+    Microphone,
+}
+
+impl SlackMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            SlackMode::Log => "log",
+            SlackMode::Microphone => "microphone",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "log" => Some(Self::Log),
+            "microphone" => Some(Self::Microphone),
+            _ => None,
+        }
+    }
+}
+
+/// マイクの使用へ切り替えた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackFallbackReason {
+    /// ログが見つからない。
+    NotFound,
+    /// 参加か退出の行の先頭が、時刻の形に合わない。
+    BadTimestamp,
+    /// 参加中でないのに、Slack がマイクを 60 秒続けて使っている。
+    MicWhileIdle,
+}
+
+impl SlackFallbackReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            SlackFallbackReason::NotFound => "notFound",
+            SlackFallbackReason::BadTimestamp => "badTimestamp",
+            SlackFallbackReason::MicWhileIdle => "micWhileIdle",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "notFound" => Some(Self::NotFound),
+            "badTimestamp" => Some(Self::BadTimestamp),
+            "micWhileIdle" => Some(Self::MicWhileIdle),
+            _ => None,
+        }
+    }
+}
+
+/// 1 回の読み取りで分かった、Slack の様子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackView {
+    pub mode: SlackMode,
+    pub reason: Option<SlackFallbackReason>,
+    /// 最後の参加または退出。`huddleState` では置き換えない。
+    pub room: Option<SlackKept>,
+    /// 直近に残した行（参加、退出、`huddleState` のどれか）。
+    pub last_line: Option<SlackKept>,
+    /// 直近の `huddleState` の状態の名前。
+    pub huddle_state: Option<String>,
+    /// 参加の行の時刻より前から、`slack.exe` が動いている。
+    pub slack_running_before_join: bool,
+}
+
+impl SlackView {
+    /// ログの参加または退出。`running_before_join` は、参加の行の時刻より前から slack.exe が動いているか。
+    pub fn log_room(kind: SlackLineKind, at_text: &str, running_before_join: bool) -> Self {
+        let kept = SlackKept {
+            kind,
+            at_text: Some(at_text.to_string()),
+        };
+        Self {
+            mode: SlackMode::Log,
+            reason: None,
+            room: Some(kept.clone()),
+            last_line: Some(kept),
+            huddle_state: None,
+            slack_running_before_join: running_before_join,
+        }
+    }
+
+    /// ログが見つからないため、マイクの使用で判定する。
+    pub fn microphone(reason: SlackFallbackReason) -> Self {
+        Self {
+            mode: SlackMode::Microphone,
+            reason: Some(reason),
+            room: None,
+            last_line: None,
+            huddle_state: None,
+            slack_running_before_join: false,
+        }
+    }
+
+    /// 参加の行があり、その時刻より前から `slack.exe` が動いている。
+    pub fn in_huddle(&self) -> bool {
+        self.mode == SlackMode::Log
+            && self.slack_running_before_join
+            && self
+                .room
+                .as_ref()
+                .is_some_and(|line| line.kind == SlackLineKind::Join)
+    }
+
+    pub fn uses_microphone(&self) -> bool {
+        self.mode == SlackMode::Microphone
+    }
+
+    pub fn mode_name(&self) -> &'static str {
+        self.mode.name()
+    }
+
+    pub fn reason_name(&self) -> Option<&'static str> {
+        self.reason.map(SlackFallbackReason::name)
+    }
+}
+
+/// 1 回分の読み取りの結果。切り替えたときは、その回だけ理由を返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackUpdate {
+    pub view: SlackView,
+    pub switched_to_microphone: Option<SlackFallbackReason>,
+    pub returned_to_log: bool,
+}
+
+#[derive(Clone)]
+enum LogRoots {
+    /// `%LOCALAPPDATA%` と `%APPDATA%`。
+    System {
+        local_app_data: PathBuf,
+        app_data: PathBuf,
+    },
+    /// このフォルダの `webapp-console.log` だけを読む（E2E の作業フォルダ）。
+    Directory(PathBuf),
+}
+
+/// ログの場所、読み取り位置、参加の状態を持つ。会議の検出のスレッドだけが使う。
+pub struct SlackWatcher {
+    roots: LogRoots,
+    path: Option<PathBuf>,
+    identity: Option<FileId>,
+    offset: u64,
+    caught_up: bool,
+    last_search_ms: Option<i64>,
+    mode: SlackMode,
+    reason: Option<SlackFallbackReason>,
+    room: Option<SlackKept>,
+    last_line: Option<SlackKept>,
+    huddle_state: Option<String>,
+    slack_running_before_join: bool,
+    mic_since_ms: Option<i64>,
+}
+
+impl SlackWatcher {
+    /// 環境変数の `%LOCALAPPDATA%` と `%APPDATA%` から探す。
+    pub fn system() -> Self {
+        Self::with_roots(env_path("LOCALAPPDATA"), env_path("APPDATA"))
+    }
+
+    /// テストと、場所の探索の確認用。`local_app_data` は `%LOCALAPPDATA%`、`app_data` は `%APPDATA%` に当たる。
+    pub fn with_roots(local_app_data: impl Into<PathBuf>, app_data: impl Into<PathBuf>) -> Self {
+        Self::new(LogRoots::System {
+            local_app_data: local_app_data.into(),
+            app_data: app_data.into(),
+        })
+    }
+
+    /// 作業フォルダなど、ログの場所を差し替えたとき。`dir` の直下の `webapp-console.log` を読む。
+    pub fn override_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::new(LogRoots::Directory(dir.into()))
+    }
+
+    fn new(roots: LogRoots) -> Self {
+        Self {
+            roots,
+            path: None,
+            identity: None,
+            offset: 0,
+            caught_up: false,
+            last_search_ms: None,
+            mode: SlackMode::Log,
+            reason: None,
+            room: None,
+            last_line: None,
+            huddle_state: None,
+            slack_running_before_join: false,
+            mic_since_ms: None,
+        }
+    }
+
+    /// ログを 1 回読む。`now_ms` は調べた時刻、`slack_mic` は Slack がマイクを使っているか、
+    /// `slack_exe_started_ms` は動いている `slack.exe` のうち最も早い起動時刻（UNIX ミリ秒。無ければ `None`）。
+    pub fn poll(
+        &mut self,
+        now_ms: i64,
+        slack_mic: bool,
+        slack_exe_started_ms: Option<i64>,
+    ) -> SlackUpdate {
+        let mut flags = PollFlags::default();
+        if self.ensure_path(now_ms) {
+            // 読めなかったときは、開いたファイルを閉じたうえで、前の位置のまま次の回にやり直す。
+            let _ = self.read(slack_exe_started_ms, &mut flags);
+        } else {
+            self.switch_to_mic(SlackFallbackReason::NotFound, &mut flags);
+        }
+        self.consider_mic(now_ms, slack_mic, &mut flags);
+        SlackUpdate {
+            view: self.view(),
+            switched_to_microphone: flags.switched,
+            returned_to_log: flags.returned_to_log,
+        }
+    }
+
+    fn view(&self) -> SlackView {
+        SlackView {
+            mode: self.mode,
+            reason: self.reason,
+            room: self.room.clone(),
+            last_line: self.last_line.clone(),
+            huddle_state: self.huddle_state.clone(),
+            slack_running_before_join: self.slack_running_before_join,
+        }
+    }
+
+    fn ensure_path(&mut self, now_ms: i64) -> bool {
+        if let Some(path) = &self.path {
+            if path.is_file() {
+                return true;
+            }
+            self.path = None;
+            self.identity = None;
+            self.offset = 0;
+            self.caught_up = false;
+        }
+        let due = self
+            .last_search_ms
+            .is_none_or(|searched| now_ms.saturating_sub(searched) >= SEARCH_INTERVAL_MS);
+        if !due {
+            return false;
+        }
+        self.last_search_ms = Some(now_ms);
+        match locate(&self.roots) {
+            Some(path) => {
+                self.path = Some(path);
+                self.identity = None;
+                self.offset = 0;
+                self.caught_up = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn read(&mut self, slack_started_ms: Option<i64>, flags: &mut PollFlags) -> io::Result<()> {
+        let path = self.path.clone().expect("ログのパスがある");
+        if !self.caught_up {
+            self.catch_up(&path, slack_started_ms, flags)?;
+            self.caught_up = true;
+            return Ok(());
+        }
+        self.read_incremental(&path, slack_started_ms, flags)
+    }
+
+    fn catch_up(
+        &mut self,
+        path: &Path,
+        slack_started_ms: Option<i64>,
+        flags: &mut PollFlags,
+    ) -> io::Result<()> {
+        let file = open_shared(path)?;
+        let id = file_identity(&file)?;
+        let chunk = read_until_last_newline(&file, 0)?;
+        drop(file);
+        if !text_has_room_line(&chunk.text) {
+            let previous = path.with_file_name(ROTATED_FILE_NAME);
+            if previous.is_file() {
+                if let Ok(previous_file) = open_shared(&previous) {
+                    let previous_chunk = read_until_last_newline(&previous_file, 0)?;
+                    drop(previous_file);
+                    self.ingest(&previous_chunk.text, slack_started_ms, flags);
+                }
+            }
+        }
+        self.identity = Some(id);
+        self.offset = chunk.next_offset;
+        self.ingest(&chunk.text, slack_started_ms, flags);
+        Ok(())
+    }
+
+    fn read_incremental(
+        &mut self,
+        path: &Path,
+        slack_started_ms: Option<i64>,
+        flags: &mut PollFlags,
+    ) -> io::Result<()> {
+        let file = open_shared(path)?;
+        let id = file_identity(&file)?;
+        let len = file.metadata()?.len();
+        let rotated = self
+            .identity
+            .is_some_and(|old| old != id || len < self.offset);
+        if rotated {
+            if let Some(old) = self.identity {
+                let previous = path.with_file_name(ROTATED_FILE_NAME);
+                if let Ok(previous_file) = open_shared(&previous) {
+                    if file_identity(&previous_file).ok() == Some(old) {
+                        let (rest, next_offset) = read_to_end(&previous_file, self.offset)?;
+                        drop(previous_file);
+                        // 新しいファイルを読む前に位置を進める。ここで失敗しても、残りを二度読まない。
+                        self.offset = next_offset;
+                        self.ingest(&rest, slack_started_ms, flags);
+                    }
+                }
+            }
+            let chunk = read_until_last_newline(&file, 0)?;
+            drop(file);
+            self.identity = Some(id);
+            self.offset = chunk.next_offset;
+            self.ingest(&chunk.text, slack_started_ms, flags);
+            return Ok(());
+        }
+        let chunk = read_until_last_newline(&file, self.offset)?;
+        drop(file);
+        self.identity = Some(id);
+        self.offset = chunk.next_offset;
+        self.ingest(&chunk.text, slack_started_ms, flags);
+        Ok(())
+    }
+
+    fn ingest(&mut self, text: &str, slack_started_ms: Option<i64>, flags: &mut PollFlags) {
+        for line in text.split('\n') {
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                self.ingest_line(line, slack_started_ms, flags);
+            }
+        }
+    }
+
+    fn ingest_line(&mut self, line: &str, slack_started_ms: Option<i64>, flags: &mut PollFlags) {
+        let Some(kind) = classify(line) else {
+            return;
+        };
+        match kind {
+            SlackLineKind::Join | SlackLineKind::Leave => match stamp_at_start(line) {
+                Stamp::Present { at_ms, text } => {
+                    let kept = SlackKept {
+                        kind,
+                        at_text: Some(text),
+                    };
+                    if kind == SlackLineKind::Join {
+                        let running = slack_started_ms.is_some_and(|started| started < at_ms);
+                        self.accept_join(kept, running, flags);
+                    } else if self.mode == SlackMode::Log {
+                        self.room = Some(kept.clone());
+                        self.last_line = Some(kept);
+                        self.slack_running_before_join = false;
+                    } else {
+                        self.last_line = Some(kept);
+                    }
+                }
+                Stamp::Absent | Stamp::Malformed => {
+                    self.last_line = Some(SlackKept {
+                        kind,
+                        at_text: None,
+                    });
+                    self.switch_to_mic(SlackFallbackReason::BadTimestamp, flags);
+                }
+            },
+            SlackLineKind::HuddleState => {
+                let at_text = match stamp_at_start(line) {
+                    Stamp::Present { text, .. } => Some(text),
+                    Stamp::Absent | Stamp::Malformed => None,
+                };
+                if let Some(name) = state_name(line) {
+                    self.huddle_state = Some(name);
+                }
+                self.last_line = Some(SlackKept {
+                    kind: SlackLineKind::HuddleState,
+                    at_text,
+                });
+            }
+        }
+    }
+
+    fn accept_join(&mut self, kept: SlackKept, running: bool, flags: &mut PollFlags) {
+        if self.mode == SlackMode::Microphone {
+            flags.returned_to_log = true;
+        }
+        self.mode = SlackMode::Log;
+        self.reason = None;
+        self.room = Some(kept.clone());
+        self.last_line = Some(kept);
+        self.slack_running_before_join = running;
+        self.mic_since_ms = None;
+    }
+
+    fn switch_to_mic(&mut self, reason: SlackFallbackReason, flags: &mut PollFlags) {
+        if self.mode == SlackMode::Microphone && self.reason == Some(reason) {
+            return;
+        }
+        self.mode = SlackMode::Microphone;
+        self.reason = Some(reason);
+        self.mic_since_ms = None;
+        flags.switched = Some(reason);
+    }
+
+    fn consider_mic(&mut self, now_ms: i64, slack_mic: bool, flags: &mut PollFlags) {
+        if self.mode != SlackMode::Log {
+            self.mic_since_ms = None;
+            return;
+        }
+        if self.view().in_huddle() || !slack_mic {
+            self.mic_since_ms = None;
+            return;
+        }
+        match self.mic_since_ms {
+            None => self.mic_since_ms = Some(now_ms),
+            Some(since) if now_ms.saturating_sub(since) >= MIC_FALLBACK_MS => {
+                self.switch_to_mic(SlackFallbackReason::MicWhileIdle, flags);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct PollFlags {
+    switched: Option<SlackFallbackReason>,
+    returned_to_log: bool,
+}
+
+fn env_path(key: &str) -> PathBuf {
+    std::env::var_os(key).map(PathBuf::from).unwrap_or_default()
+}
+
+fn locate(roots: &LogRoots) -> Option<PathBuf> {
+    match roots {
+        LogRoots::Directory(dir) => {
+            let path = dir.join(LOG_FILE_NAME);
+            path.is_file().then_some(path)
+        }
+        LogRoots::System {
+            local_app_data,
+            app_data,
+        } => newest(&candidate_logs(local_app_data, app_data)),
+    }
+}
+
+fn candidate_logs(local_app_data: &Path, app_data: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let packages = local_app_data.join("Packages");
+    if let Ok(entries) = fs::read_dir(&packages) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            if name.starts_with(STORE_PREFIX) || name.starts_with(MSIX_PREFIX) {
+                let log = package_log(&entry.path());
+                if log.is_file() {
+                    found.push(log);
+                }
+            }
+        }
+    }
+    let regular = app_data
+        .join("Slack")
+        .join("logs")
+        .join("default")
+        .join(LOG_FILE_NAME);
+    if regular.is_file() {
+        found.push(regular);
+    }
+    found
+}
+
+fn package_log(package_dir: &Path) -> PathBuf {
+    package_dir
+        .join("LocalCache")
+        .join("Roaming")
+        .join("Slack")
+        .join("logs")
+        .join("default")
+        .join(LOG_FILE_NAME)
+}
+
+fn newest(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+        .cloned()
+}
+
+fn classify(line: &str) -> Option<SlackLineKind> {
+    if !line.contains("[HUDDLES]") {
+        return None;
+    }
+    if line.contains("sh_room_join,") {
+        return Some(SlackLineKind::Join);
+    }
+    if line.contains("sh_room_leave,") {
+        return Some(SlackLineKind::Leave);
+    }
+    if line.contains("huddleState") {
+        return Some(SlackLineKind::HuddleState);
+    }
+    None
+}
+
+fn text_has_room_line(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        matches!(
+            classify(line.trim_end_matches('\r')),
+            Some(SlackLineKind::Join | SlackLineKind::Leave)
+        )
+    })
+}
+
+enum Stamp {
+    Present { at_ms: i64, text: String },
+    Absent,
+    Malformed,
+}
+
+fn stamp_at_start(line: &str) -> Stamp {
+    let Some(rest) = line.strip_prefix('[') else {
+        return Stamp::Absent;
+    };
+    let Some((inside, _)) = rest.split_once(']') else {
+        return Stamp::Malformed;
+    };
+    match parse_stamp(inside) {
+        Some(at_ms) => Stamp::Present {
+            at_ms,
+            text: format!("[{inside}]"),
+        },
+        None => Stamp::Malformed,
+    }
+}
+
+/// `[MM/DD/YY, HH:MM:SS:mmm]` の中身を、PC のローカル時刻として UNIX ミリ秒にする。
+fn parse_stamp(inside: &str) -> Option<i64> {
+    let (date, time) = inside.split_once(", ")?;
+    let mut dates = date.split('/');
+    let month = fixed_digits(dates.next()?, 2)?;
+    let day = fixed_digits(dates.next()?, 2)?;
+    let year = fixed_digits(dates.next()?, 2)?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let mut times = time.split(':');
+    let hour = fixed_digits(times.next()?, 2)?;
+    let minute = fixed_digits(times.next()?, 2)?;
+    let second = fixed_digits(times.next()?, 2)?;
+    let millis = fixed_digits(times.next()?, 3)?;
+    if times.next().is_some() {
+        return None;
+    }
+    let naive = NaiveDate::from_ymd_opt(2000 + year as i32, month, day)?
+        .and_hms_milli_opt(hour, minute, second, millis)?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|local| local.timestamp_millis())
+}
+
+fn fixed_digits(text: &str, len: usize) -> Option<u32> {
+    if text.len() != len || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn state_name(line: &str) -> Option<String> {
+    let rest = line.split("huddleState").nth(1)?;
+    let mut name = String::new();
+    for ch in rest.trim_start().chars() {
+        if name.len() >= 64 || !(ch.is_ascii_alphanumeric() || ch == '_') {
+            break;
+        }
+        name.push(ch);
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+struct Chunk {
+    text: String,
+    next_offset: u64,
+}
+
+fn read_until_last_newline(file: &File, offset: u64) -> io::Result<Chunk> {
+    let bytes = read_bytes(file, offset)?;
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(pos) => Ok(Chunk {
+            text: String::from_utf8_lossy(&bytes[..=pos]).into_owned(),
+            next_offset: offset + pos as u64 + 1,
+        }),
+        None => Ok(Chunk {
+            text: String::new(),
+            next_offset: offset,
+        }),
+    }
+}
+
+/// 回り終わったファイルの残り。末尾が改行で終わっていなくても、最後の行まで読む。
+fn read_to_end(file: &File, offset: u64) -> io::Result<(String, u64)> {
+    let bytes = read_bytes(file, offset)?;
+    let next_offset = offset + bytes.len() as u64;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), next_offset))
+}
+
+fn read_bytes(file: &File, offset: u64) -> io::Result<Vec<u8>> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn open_shared(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index: u128,
+}
+
+fn file_identity(file: &File) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow);
+        Ok(FileId {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(FileId {
+            volume: meta.dev(),
+            index: u128::from(meta.ino()),
+        })
+    }
+}
+
+/// 動いている `slack.exe` のうち、最も早い起動時刻（UNIX ミリ秒）。無いとき、または Windows 以外では `None`。
+pub fn running_slack_exe_started_ms() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        earliest_slack_exe_start()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn earliest_slack_exe_start() -> Option<i64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    struct Snapshot(HANDLE);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _snapshot = Snapshot(handle);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut earliest: Option<i64> = None;
+    unsafe {
+        if Process32FirstW(handle, &mut entry) == 0 {
+            return None;
+        }
+        loop {
+            if exe_is_slack(&entry.szExeFile) {
+                if let Some(started) = process_started_ms(entry.th32ProcessID) {
+                    earliest = Some(earliest.map_or(started, |so_far| so_far.min(started)));
+                }
+            }
+            if Process32NextW(handle, &mut entry) == 0 {
+                break;
+            }
+        }
+    }
+    earliest
+}
+
+#[cfg(windows)]
+fn exe_is_slack(buf: &[u16]) -> bool {
+    let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]);
+    name.eq_ignore_ascii_case("slack.exe")
+}
+
+#[cfg(windows)]
+fn process_started_ms(pid: u32) -> Option<i64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit_time = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = GetProcessTimes(handle, &mut created, &mut exit_time, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Some(crate::mic_store::filetime_to_unix_ms(ticks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn join_line() -> String {
+        "[11/28/26, 13:22:33:760] info: [HUDDLES] (TSECRET123) sh_room_join, channelId: CSECRET456, participants: 1\n".into()
+    }
+
+    fn leave_line() -> String {
+        "[11/28/26, 13:40:26:408] info: [HUDDLES] (TSECRET123) sh_room_leave, channelId: CSECRET456, participants: 0\n".into()
+    }
+
+    fn state_line() -> String {
+        "[HUDDLES] updateActiveHuddleReference huddleState STARTED, substate OTHER, optimisticState NONE\n".into()
+    }
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn watcher(path: &Path) -> SlackWatcher {
+        SlackWatcher::override_dir(path)
+    }
+
+    fn assert_no_secrets(view: &SlackView) {
+        let dump = format!("{view:?}");
+        assert!(!dump.contains("SECRET"), "{dump}");
+        assert!(!dump.contains("channelId"), "{dump}");
+        assert!(!dump.contains("participants"), "{dump}");
+    }
+
+    /// 参加と退出の行を見分け、ID は残さない。時刻は PC のローカル時刻として読む。
+    // [MTG-050][MTG-053]
+    #[test]
+    fn join_and_leave_lines_keep_only_the_kind_and_the_time() {
+        let folder = dir();
+        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        let mut slack = watcher(folder.path());
+        let update = slack.poll(0, false, Some(0));
+        assert!(update.view.in_huddle());
+        assert_eq!(update.view.room.as_ref().unwrap().kind, SlackLineKind::Join);
+        assert_eq!(
+            update.view.room.as_ref().unwrap().at_text.as_deref(),
+            Some("[11/28/26, 13:22:33:760]")
+        );
+        let expected = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 11, 28)
+                    .unwrap()
+                    .and_hms_milli_opt(13, 22, 33, 760)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parse_stamp("11/28/26, 13:22:33:760"), Some(expected));
+        assert_no_secrets(&update.view);
+
+        fs::write(
+            folder.path().join(LOG_FILE_NAME),
+            format!("{}{}", join_line(), leave_line()),
+        )
+        .unwrap();
+        let mut again = watcher(folder.path());
+        let left = again.poll(0, false, Some(0));
+        assert!(!left.view.in_huddle());
+        assert_eq!(left.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
+        assert_no_secrets(&left.view);
+    }
+
+    /// 参加の行より前から slack.exe が動いていなければ、候補にしない。招待（参加の行が無い）もしない。
+    // [MTG-050]
+    #[test]
+    fn a_join_without_an_earlier_slack_process_is_not_a_huddle() {
+        let folder = dir();
+        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        let mut slack = watcher(folder.path());
+        let late = slack.poll(0, false, Some(i64::MAX));
+        assert!(!late.view.in_huddle());
+        assert!(!late.view.slack_running_before_join);
+        assert_eq!(late.view.mode, SlackMode::Log);
+
+        let mut missing = watcher(folder.path());
+        let none = missing.poll(0, false, None);
+        assert!(!none.view.in_huddle());
+
+        fs::write(folder.path().join(LOG_FILE_NAME), state_line()).unwrap();
+        let mut invite = watcher(folder.path());
+        let only_state = invite.poll(0, false, Some(0));
+        assert!(!only_state.view.in_huddle());
+        assert_eq!(only_state.view.huddle_state.as_deref(), Some("STARTED"));
+        assert_eq!(
+            only_state.view.last_line.as_ref().unwrap().kind,
+            SlackLineKind::HuddleState
+        );
+        assert_no_secrets(&only_state.view);
+    }
+
+    /// 起動したときは末尾の参加と退出を使い、無ければ 1 つ前のファイルも見る。続きは前回の位置から読む。
+    // [MTG-051]
+    #[test]
+    fn startup_reads_the_tail_and_the_previous_file_and_later_reads_continue() {
+        let folder = dir();
+        fs::write(folder.path().join(ROTATED_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), "info: ready\n").unwrap();
+        let mut slack = watcher(folder.path());
+        assert!(
+            slack.poll(0, false, Some(0)).view.in_huddle(),
+            "前のファイルの参加を使う"
+        );
+
+        let current = folder.path().join(LOG_FILE_NAME);
+        fs::write(folder.path().join(ROTATED_FILE_NAME), leave_line()).unwrap();
+        fs::write(&current, join_line()).unwrap();
+        let mut fresh = watcher(folder.path());
+        assert!(
+            fresh.poll(0, false, Some(0)).view.in_huddle(),
+            "今のファイルに参加があれば、前のファイルは見ない"
+        );
+
+        let mut extra = join_line();
+        extra.push_str(&leave_line());
+        fs::write(&current, &extra).unwrap();
+        fs::rename(&current, folder.path().join(ROTATED_FILE_NAME)).unwrap();
+        fs::write(&current, state_line()).unwrap();
+        let rotated = fresh.poll(2_000, false, Some(0));
+        assert!(
+            !rotated.view.in_huddle(),
+            "回ったファイルの残りを読んでから、新しいファイルを読む"
+        );
+        assert_eq!(rotated.view.huddle_state.as_deref(), Some("STARTED"));
+        assert_eq!(
+            rotated.view.last_line.as_ref().unwrap().kind,
+            SlackLineKind::HuddleState
+        );
+        fs::rename(&current, folder.path().join("moved.log")).unwrap();
+    }
+
+    /// 見つからない間は 60 秒ごとに探し、複数あるときは更新が新しいログを使う。
+    // [MTG-049]
+    #[test]
+    fn missing_logs_are_retried_and_the_newest_log_wins() {
+        let folder = dir();
+        let mut slack = watcher(folder.path());
+        let missing = slack.poll(0, false, Some(0));
+        assert_eq!(
+            missing.switched_to_microphone,
+            Some(SlackFallbackReason::NotFound)
+        );
+        assert!(missing.view.uses_microphone());
+        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        let soon = slack.poll(1_000, false, Some(0));
+        assert!(
+            soon.view.uses_microphone(),
+            "60 秒たたないうちは探し直さない"
+        );
+        let found = slack.poll(SEARCH_INTERVAL_MS, false, Some(0));
+        assert!(found.returned_to_log);
+        assert!(found.view.in_huddle());
+
+        let root = dir();
+        let local = root.path().join("local");
+        let older = package_log(&local.join("Packages").join("91750D7E.Slack_publisher"));
+        let newer = package_log(
+            &local
+                .join("Packages")
+                .join("com.tinyspeck.slackdesktop_publisher"),
+        );
+        let regular = root
+            .path()
+            .join("roaming")
+            .join("Slack")
+            .join("logs")
+            .join("default")
+            .join(LOG_FILE_NAME);
+        for path in [&older, &newer, &regular] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&older, leave_line()).unwrap();
+        fs::write(&newer, "info: ready\n").unwrap();
+        fs::write(&regular, join_line()).unwrap();
+        File::open(&older)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
+            .unwrap();
+        File::open(&newer)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(20))
+            .unwrap();
+        File::open(&regular)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(30))
+            .unwrap();
+        let mut search = SlackWatcher::with_roots(local, root.path().join("roaming"));
+        assert!(
+            search.poll(0, false, Some(0)).view.in_huddle(),
+            "更新が新しい通常版のログを使う"
+        );
+    }
+
+    /// 時刻の形が合わない参加の行と、参加中でない 60 秒のマイク使用で、マイクの判定に切り替え、次の参加で戻す。
+    /// 時刻の無い続きの行は、形の変化に数えない。
+    // [MTG-052]
+    #[test]
+    fn a_bad_timestamp_or_a_long_mic_use_switches_and_a_join_returns() {
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        fs::write(&log, "    at Object.join (app.js:1)\n").unwrap();
+        let mut slack = watcher(folder.path());
+        let ignored = slack.poll(0, false, Some(0));
+        assert_eq!(ignored.view.mode, SlackMode::Log);
+        assert!(ignored.switched_to_microphone.is_none());
+
+        fs::write(
+            &log,
+            "[HUDDLES] (TSECRET) sh_room_join, channelId: CSECRET, participants: 1\n",
+        )
+        .unwrap();
+        let mut broken = watcher(folder.path());
+        let bad = broken.poll(0, false, Some(0));
+        assert_eq!(
+            bad.switched_to_microphone,
+            Some(SlackFallbackReason::BadTimestamp)
+        );
+        assert!(bad.view.uses_microphone());
+        assert_no_secrets(&bad.view);
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(join_line().as_bytes()).unwrap();
+        drop(file);
+        let back = broken.poll(2_000, false, Some(0));
+        assert!(back.returned_to_log);
+        assert!(back.view.in_huddle());
+
+        fs::write(&log, leave_line()).unwrap();
+        let mut idle = watcher(folder.path());
+        assert_eq!(idle.poll(0, true, Some(0)).view.mode, SlackMode::Log);
+        assert_eq!(
+            idle.poll(MIC_FALLBACK_MS - 1, true, Some(0)).view.mode,
+            SlackMode::Log
+        );
+        let switched = idle.poll(MIC_FALLBACK_MS, true, Some(0));
+        assert_eq!(
+            switched.switched_to_microphone,
+            Some(SlackFallbackReason::MicWhileIdle)
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(join_line().as_bytes()).unwrap();
+        drop(file);
+        let returned = idle.poll(MIC_FALLBACK_MS + 2_000, false, Some(0));
+        assert!(returned.returned_to_log);
+        assert!(returned.view.in_huddle());
+    }
+
+    /// 参加中でないマイク使用が途切れたら、60 秒を数え直す。
+    // [MTG-052]
+    #[test]
+    fn a_gap_in_mic_use_restarts_the_fallback_timer() {
+        let folder = dir();
+        fs::write(folder.path().join(LOG_FILE_NAME), leave_line()).unwrap();
+        let mut slack = watcher(folder.path());
+        slack.poll(0, true, Some(0));
+        slack.poll(30_000, false, Some(0));
+        assert_eq!(slack.poll(50_000, true, Some(0)).view.mode, SlackMode::Log);
+        assert_eq!(
+            slack
+                .poll(50_000 + MIC_FALLBACK_MS - 1, true, Some(0))
+                .view
+                .mode,
+            SlackMode::Log
+        );
+        assert!(slack
+            .poll(50_000 + MIC_FALLBACK_MS, true, Some(0))
+            .view
+            .uses_microphone());
+    }
+
+    /// ログの読み取りは PC の中だけ行い、通信の部品を使わない。
+    // [SEC-013]
+    #[test]
+    fn slack_log_reading_stays_on_the_pc() {
+        let source = include_str!("slack_log.rs").replace("\r\n", "\n");
+        let code = &source[..source
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("テストの手前まで")];
+        for forbidden in ["reqwest", "crate::http", "TcpStream", "std::net"] {
+            assert!(!code.contains(forbidden), "{forbidden}");
+        }
+    }
+}
