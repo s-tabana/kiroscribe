@@ -123,9 +123,8 @@ function nativeMessage(message) {
 }
 
 test("[MTG-046][MTG-060] ホストに Google Meet のマイクの数を渡すと録音を始め、0 にすると止める", {
-  skip: process.platform !== "win32" ? "Windows だけ" : !HOST && "同梱のホストがありません",
-  timeout: 240_000,
-  config: options.config,
+  ...options,
+  skip: options.skip || (!HOST && "同梱のホストがありません"),
 }, async (ctx) => {
   const session = await ctx.launch();
   ctx.work.closeWindow("main");
