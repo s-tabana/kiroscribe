@@ -98,7 +98,7 @@ for (const [exeName, label] of [
   ["Zoom.exe", "Zoom"],
   ["Discord.exe", "Discord"],
 ]) {
-  test(`[MTG-001][MTG-020][MTG-024] デスクトップの会議アプリ（${exeName}）がマイクを使い始めると録音を始め、使い終わると止める`, options, async (ctx) => {
+  test(`[MTG-055][MTG-020][MTG-024] デスクトップの会議アプリ（${exeName}）がマイクを使い始めると録音を始め、使い終わると止める`, options, async (ctx) => {
     const session = await ctx.launch();
     // メインウィンドウを閉じて（トレイに残して）おく
     ctx.work.closeWindow("main");

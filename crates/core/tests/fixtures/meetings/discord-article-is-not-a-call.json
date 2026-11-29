@@ -1,35 +1,43 @@
 {
-  "format": "kiroscribe-meeting-record/1",
+  "format": "kiroscribe-meeting-signals/1",
   "appVersion": "0.3.0",
   "ownExe": "kiroscribe.exe",
   "entries": [
     {
       "at": 1795000000000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "chrome.exe",
-            "inUse": true
-          }
-        ],
-        "windows": [
-          {
-            "exe": "chrome.exe",
-            "title": "Discord の使い方まとめ - テックブログ - Google Chrome"
-          }
-        ]
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "chrome.exe",
+              "inUse": true
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": [
+            {
+              "exe": "chrome.exe",
+              "title": "Discord の使い方まとめ - テックブログ - Google Chrome"
+            }
+          ]
+        }
       }
     },
     {
       "at": 1795000060000,
-      "observation": {
-        "micUsers": [
-          {
-            "app": "chrome.exe",
-            "inUse": false
-          }
-        ],
-        "windows": []
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "chrome.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "windowTitles": {
+          "windows": []
+        }
       }
     }
   ],

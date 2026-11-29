@@ -397,7 +397,7 @@ fn ipc_contract_matches_the_frontend() {
         .unwrap_err();
     assert!(refused.contains(".md / .markdown / .txt"), "{refused}");
 
-    // ---- デバッグ用のログ（詳しい記録の切り替え・画面の出来事・zip の保存）[LOG-010][LOG-011][MTG-026] ----
+    // ---- デバッグ用のログ（詳しい記録の切り替え・画面の出来事・zip の保存）[LOG-010][LOG-011][MTG-059] ----
     let status = s.ok("get_debug_log_status", json!({}));
     assert_eq!(status["verboseUntil"], Value::Null);
     let on = s.ok("set_debug_verbose", json!({ "enabled": true }));

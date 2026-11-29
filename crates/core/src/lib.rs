@@ -28,6 +28,7 @@ pub mod search;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod slack_log;
 pub mod sse;
 pub mod time;
 pub mod transcribe;
