@@ -31,3 +31,20 @@
 - **MTG-024** ［E2E］〔見直し予定〕 会議の検出は、製品と同じ仕組みで動く: デスクトップの会議アプリの名前（zoom.exe・discord.exe など）のプログラムが本物のマイクを使い始めると、Windows のマイクの使用状況の記録から読み取って録音を始め、使い終わると猶予のあとで止める。ブラウザ（Edge）が「Meet - …」の題のページで本物のマイクを使い始めたときも同じ。メインウィンドウを閉じて、トレイにいるときに確かめる。
 - **MTG-025** ［単体・結合］〔見直し予定〕 会議の検出で調べた様子を、様子が変わったときと、会議の開始・終了を確定したときだけ、メモリーに新しいものから 300 件まで残す（この記録はディスクには書かない。デバッグ用のログに書く判定の様子は LOG-005・LOG-010）。残すのは、マイクを使ったアプリの実行ファイルの名前（利用者の名前を含むフルパスは残さない）かストアアプリのパッケージ名と、いまマイクを使っているブラウザのウィンドウのタイトルだけ。記録は、製品と同じ間隔（2 秒）と判定で再生でき、`crates/core/tests/fixtures/meetings/` に置いた記録は、書いておいた出来事（開始・終了）がその順に起きることを、回帰テストで確かめる。
 - **MTG-026** ［単体・結合・E2E］〔見直し予定〕 会議の検出の記録（MTG-025）は、設定画面の「デバッグ用のログを保存…」で保存する zip（LOG-011）に、`meeting-detection.json` として入れる。形は、`crates/core/tests/fixtures/meetings/` に置く回帰テストの材料と同じ（JSON の `format` が `kiroscribe-meeting-record/1`）。zip に入れるとき（保存とログの提出の両方）は、ウィンドウのタイトルの API キーの形の文字列・URL のクエリ・パスの中の利用者のフォルダの名前を伏せる（LOG-009 と同じ伏せ方。判定に使う末尾が欠けないよう、文字数では切らない）。伏せた記録を再生しても、検出の結果は変わらない。
+
+## 拡張機能とホスト
+
+判定には、まだ使わない。対象のサイトは次のとおり。
+
+| ホスト名 | サービス |
+| --- | --- |
+| `meet.google.com` | Google Meet |
+| `app.slack.com` | Slack ハドル |
+| `discord.com` | Discord |
+| `teams.microsoft.com`・`teams.live.com`・`teams.cloud.microsoft` | Teams |
+| `zoom.us` のサブドメイン（`app.zoom.us` など。`zoom.us` そのものは含まない） | Zoom |
+
+- **MTG-042** ［単体］ 拡張機能（Manifest V3。Chromium 系と Firefox 系で同じもの）は、対象のサイトのページの中（`world: MAIN`、すべてのフレーム）で `getUserMedia` を包み、返した音声のトラックのうち `readyState` が `ended` でないものを、フレームごとのマイクの数として数える。ミュート（`enabled` が false）のトラックも数える。`stop()` で終えたトラックは `ended` のイベントを出さないため、0.5 秒ごとに `readyState` を確かめる。`RTCPeerConnection` のうち `connectionState` が `connected` のものの数（接続中の数）も数える。
+- **MTG-043** ［単体］ 拡張機能が Native Messaging のホストに送るのは、次の通知だけ: 背景のスクリプトがホストにつないだとき（`hello`。拡張機能の版）、対象のサイトのフレームでページが始まったとき（`page-start`）、マイクの数か接続中の数が変わったときと、マイクの数が 1 以上の間の 5 秒ごと（`mics`。マイクの数と接続中の数）、タブが対象のサイトから別のサイトに移ったとき（`tab-left`）、対象のサイトを開いていたタブを閉じたとき（`tab-closed`）。タブの番号・フレームの番号・ホスト名は、背景のスクリプトが送り元（`sender`）から付ける。ページから届いた値のうち、使うのはマイクの数と接続中の数だけ。URL のパスとクエリ、窓やタブの題、音声、会議の名前は送らない。
+- **MTG-044** ［単体・結合］ Native Messaging のホスト（Kiroscribe の本体とは別の実行ファイル）は、届いた通知のうち、1 件が 1MB 以下で、種類・番号・ホスト名の形が合うものだけを、受け取った時刻と、ブラウザの実行ファイルの名前とプロセス ID と起動時刻（ホストの親のプロセス。`cmd.exe` ならその親）を付けて、`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl` に 1 行ずつ追記する。複数のホストは、名前付きのミューテックスで順に書く。ファイルが 1MB を超えたら `signals.1.jsonl` に名前を変え、変える前のファイルにあった `hello` の行のうち、ブラウザのプロセスごとに最後のものを新しいファイルの頭に写してから、新しいファイルに書く。標準出力には書かない。 追記する 1 行は、`receivedAt`（受け取った時刻。UTC）、`browser`（`exe` は実行ファイルの名前、`pid`、`startedAt`）、`message`（届いた通知）を持つ。
+- **MTG-045** ［結合・手動］ Kiroscribe は起動のたびに、同梱のホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` に写し、`browser-host\` にホストのマニフェスト（名前 `dev.kiroscribe.meeting_signals`、`path` はその版のホストの実行ファイルのフルパス）を 2 つ置く: Chromium 系用の `chromium.json`（`allowed_origins` に `chrome-extension://<Chromium 系の拡張機能の ID>/` だけ）と、Firefox 系用の `firefox.json`（`allowed_extensions` に Firefox 系の拡張機能の ID だけ）。HKCU の `Software\Google\Chrome`・`Software\Microsoft\Edge`・`Software\Chromium` の下の `NativeMessagingHosts\dev.kiroscribe.meeting_signals` の既定の値に `chromium.json` のフルパスを、`Software\Mozilla` の下の同じ名前のキーに `firefox.json` のフルパスを書く。マニフェストの中身とキーの値が同じなら書き直さない。マニフェストは一時ファイルに書いてから置き換え、失敗したときは一時ファイルを消す。使われていない古い版のホストは消す。アンインストールすると、4 つのキーと 2 つのマニフェストとホストが消える。 信号のファイルは消さない。登録に失敗しても起動は続ける。一時ファイルは、成功したときも失敗したときも残さない。

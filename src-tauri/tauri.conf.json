@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && cargo build -p kiroscribe-meeting-host --release --locked && node scripts/stage-meeting-bundle.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -41,9 +41,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "resources/meeting/browser-host/": "browser-host/",
+      "resources/meeting/browser-extension/": "browser-extension/"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "installerHooks": "windows/hooks.nsh",
         "languages": [
           "Japanese",
           "English"

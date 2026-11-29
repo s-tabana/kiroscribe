@@ -582,6 +582,11 @@ pub fn register_autostart() -> bool {
     core::config().register_autostart
 }
 
+/// Native Messaging のホストを本当に登録するか（`config.json` の `registerNativeHost`）。
+pub fn register_native_host() -> bool {
+    core::config().register_native_host
+}
+
 /// 起動できなかったときのダイアログを本当に出すか（`config.json` の `nativeStartupDialog`）。
 pub fn native_startup_dialog() -> bool {
     core::config().native_startup_dialog

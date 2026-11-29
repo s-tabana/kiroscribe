@@ -1,0 +1,34 @@
+[package]
+name = "kiroscribe-meeting-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "会議のページからマイクの数を受け取り、信号のファイルへ書く Native Messaging のホスト"
+
+[lib]
+name = "kiroscribe_meeting_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kiroscribe-meeting-host"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2 = "0.10"
+base64 = "0.22"
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

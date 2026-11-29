@@ -23,6 +23,9 @@ release-assets/
 # E2E テストが失敗したときに残す、スクリーンショットとログ
 e2e/artifacts/
 
+# インストーラへ入れる直前に揃える、ホストと拡張機能
+src-tauri/resources/meeting/
+
 # アプリ内更新の署名鍵（秘密鍵は GitHub の Secret にだけ置き、コミットしない）
 *.key
 
