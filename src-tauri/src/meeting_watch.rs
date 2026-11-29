@@ -542,6 +542,7 @@ mod tests {
 
     fn observation() -> Observation {
         Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\Users\山田 太郎\AppData\Local\Google\Chrome\Application\chrome.exe".into(),
                 in_use: true,
@@ -625,6 +626,7 @@ mod tests {
     #[test]
     fn confirming_time_is_logged() {
         let meeting = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\x\zoom.exe".into(),
                 in_use: true,
@@ -742,6 +744,7 @@ mod tests {
             entries,
         };
         let observation = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![MicUser {
                 id: r"C:\x\chrome.exe".into(),
                 in_use: true,

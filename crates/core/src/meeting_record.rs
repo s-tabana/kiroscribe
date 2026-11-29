@@ -4,6 +4,7 @@
 //! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名だけ（フルパスは残さない）
 //! - ウィンドウは、いまマイクを使っているブラウザのものだけ。書き出すときは題の秘密になりうる部分を伏せる
 //! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、参加の前から slack.exe が動いていたかだけ
+//! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
 //! - 記録はメモリーにだけ置き（新しいものから [`CAPACITY`] 件）、利用者が書き出すまでディスクには書かない
 //!
 //! 書き出したファイル（[`MeetingRecord`]）は、[`replay`] で製品と同じ間隔・同じ判定のまま再生できる。
@@ -56,6 +57,10 @@ pub struct RecordedMicrophone {
 pub struct RecordedWindow {
     pub exe: String,
     pub title: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +150,9 @@ pub struct RecordedSignals {
     pub window_titles: Option<RecordedWindowTitles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<RecordedSlack>,
+    /// Zoom の会議の窓があるか。欄が無いときは、無かったものとして読む。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zoom_meeting_window: bool,
 }
 
 impl RecordedSignals {
@@ -184,6 +192,7 @@ impl RecordedSignals {
             microphone: Some(RecordedMicrophone { users }),
             window_titles: Some(RecordedWindowTitles { windows }),
             slack: observation.slack.as_ref().map(RecordedSlack::from_view),
+            zoom_meeting_window: observation.zoom_meeting_window,
         }
     }
 
@@ -213,6 +222,7 @@ impl RecordedSignals {
                 .as_ref()
                 .map(RecordedSlack::to_view)
                 .transpose()?,
+            zoom_meeting_window: self.zoom_meeting_window,
         })
     }
 }
@@ -245,6 +255,7 @@ fn recorded_candidate(candidate: MeetingCandidate) -> RecordedCandidate {
         SignalSource::Microphone => "microphone",
         SignalSource::WindowTitle => "windowTitle",
         SignalSource::SlackLog => "slackLog",
+        SignalSource::ZoomWindow => "zoomWindow",
     };
     let identity = match candidate.identity {
         MeetingIdentity::Desktop(app) => app_token(app),
@@ -284,7 +295,8 @@ pub struct RecordEntry {
 pub struct MeetingRecord {
     pub format: String,
     pub app_version: String,
-    /// 自分自身（Kiroscribe）の実行ファイルの名前。録音中の自分は、判定に入れない
+    /// 自分自身（Kiroscribe）の実行ファイルの名前。録音中の自分は、判定に入れない。欄が無ければ、除外しない。
+    #[serde(default)]
     pub own_exe: Option<String>,
     pub entries: Vec<RecordEntry>,
     /// 回帰テストで、再生したときに起きるはずの出来事（[`event_name`] の形）。書き出したときは空
@@ -447,6 +459,7 @@ mod tests {
                 })
                 .collect(),
             slack: None,
+            zoom_meeting_window: false,
         }
     }
 
@@ -515,6 +528,33 @@ mod tests {
         assert_eq!(slack.room.as_deref(), Some("join"));
         assert_eq!(slack.room_at.as_deref(), Some("[11/28/26, 13:22:33:760]"));
         assert!(slack.slack_running_before_join);
+    }
+
+    /// Zoom の会議の窓は、あるかないかだけを残す。欄の無い記録は、窓が無かったものとして再生する。
+    // [MTG-058][MTG-057]
+    #[test]
+    fn a_zoom_meeting_window_is_recorded_as_a_flag_and_replays() {
+        let mut seen = observation(&[], &[]);
+        seen.zoom_meeting_window = true;
+        let recorded = RecordedSignals::from_observation(&seen);
+        let json = serde_json::to_string(&recorded).unwrap();
+        assert!(json.contains("zoomMeetingWindow"));
+        assert!(!json.contains("ZPContentViewWndClass"));
+        assert!(!json.contains("ConfMultiTabContentWndClass"));
+        let missing: RecordedSignals =
+            serde_json::from_str(r#"{"microphone":{"users":[]},"windowTitles":{"windows":[]}}"#)
+                .unwrap();
+        assert!(!missing.zoom_meeting_window);
+        assert!(!missing.to_observation().unwrap().zoom_meeting_window);
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &seen, None);
+        seen.zoom_meeting_window = false;
+        recorder.record(30_000, &seen, None);
+        assert_eq!(
+            replay(&recorder.export("0.0.0", None)).unwrap(),
+            vec!["started:zoom".to_string(), "ended:zoom".to_string()]
+        );
     }
 
     /// 様子が変わったときと、出来事があったときだけ残し、古いものから捨てる。

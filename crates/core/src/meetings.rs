@@ -3,10 +3,11 @@
 //! 信号の源ごとに、いま参加中の会議の候補を作る。
 //! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補
 //! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
+//! - Zoom の会議の窓: zoom.exe の見えている窓のクラス名が会議の窓のとき、Zoom の候補（題は読まない）
 //! - 窓の題: マイクを使っているブラウザの表示中のウィンドウが Google Meet などのとき、そのブラウザの候補
 //!
 //! 候補には、優先（デスクトップのアプリを先）・開始の確定・終了・切り替えを当てはめる。
-//! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間続く。
+//! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間続く。
 //! 優先で選んだ候補が同じサービスである間も続く。
 //! ブラウザの会議は、始めたブラウザがマイクを使っている間も続く。
 //!
@@ -60,6 +61,9 @@ pub struct Observation {
     pub windows: Vec<WindowInfo>,
     /// Slack のログを読んだ様子。無いときは、Slack のログの信号が無かったものとして扱う。
     pub slack: Option<SlackView>,
+    /// zoom.exe の見えている会議の窓（最小化を含む）がある。
+    /// クラス名は [`ZOOM_MEETING_WINDOW_CLASSES`]。題は持たない。
+    pub zoom_meeting_window: bool,
 }
 
 /// マイクを使っていると、見えているウィンドウの題から会議を探すブラウザ（実行ファイル名、小文字）
@@ -117,6 +121,29 @@ pub(crate) fn desktop_app(id: &str) -> Option<MeetingApp> {
         }
         _ => None,
     }
+}
+
+/// Zoom のデスクトップ版の、会議の窓のクラス名。
+/// 参加前のプレビュー（`VideoPreviewWndClass`）は含めない。
+pub const ZOOM_MEETING_WINDOW_CLASSES: &[&str] =
+    &["ZPContentViewWndClass", "ConfMultiTabContentWndClass"];
+
+/// クラス名が Zoom の会議の窓か。大文字小文字は区別する。
+pub fn is_zoom_meeting_window_class(class: &str) -> bool {
+    ZOOM_MEETING_WINDOW_CLASSES.contains(&class)
+}
+
+/// 見えている zoom.exe の窓に、会議のクラス名があるか。
+///
+/// 各要素は（実行ファイルの名前かパス、クラス名、見えているか）。
+/// 見えていない窓と、プレビューの窓は数えない。最小化は見えているものとする。
+pub fn has_zoom_meeting_window<'a, I>(windows: I) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str, bool)>,
+{
+    windows.into_iter().any(|(exe, class, visible)| {
+        visible && exe_name(exe) == "zoom.exe" && is_zoom_meeting_window_class(class)
+    })
 }
 
 /// ブラウザのウィンドウタイトル（表示中のタブ）から会議サービスを判定する。
@@ -263,6 +290,8 @@ fn browsers_in_use(active: &[&MicUser]) -> Vec<String> {
 pub enum SignalSource {
     /// マイクの使用（デスクトップの会議アプリ）。
     Microphone,
+    /// Zoom の会議の窓のクラス名。
+    ZoomWindow,
     /// マイクを使っているブラウザの窓の題。
     WindowTitle,
     /// Slack のログの参加の行。
@@ -336,6 +365,18 @@ pub fn slack_mic_in_use(observation: &Observation, own_exe: Option<&str>) -> boo
         .any(|user| desktop_app(&user.id) == Some(MeetingApp::SlackHuddle))
 }
 
+/// Zoom の会議の窓があるとき、Zoom の候補を 1 つ返す。識別はマイクの使用と同じアプリ。
+fn zoom_window_candidates(observation: &Observation) -> Vec<MeetingCandidate> {
+    if !observation.zoom_meeting_window {
+        return Vec::new();
+    }
+    vec![MeetingCandidate {
+        service: MeetingApp::Zoom,
+        identity: MeetingIdentity::Desktop(MeetingApp::Zoom),
+        source: SignalSource::ZoomWindow,
+    }]
+}
+
 /// マイクを使っているブラウザの、会議の題の窓を、観測の順に候補にする。
 /// マイクを使っているのとは別のブラウザの窓は、候補にしない。
 fn window_title_candidates(
@@ -364,7 +405,7 @@ fn window_title_candidates(
         .collect()
 }
 
-/// 信号の源ごとの候補。Slack のログ、マイクの使用、窓の題の順で返す。
+/// 信号の源ごとの候補。Slack のログ、マイクの使用、Zoom の会議の窓、窓の題の順で返す。
 pub fn meeting_candidates(
     observation: &Observation,
     own_exe: Option<&str>,
@@ -379,6 +420,7 @@ pub fn meeting_candidates(
         found.push(slack);
     }
     found.extend(microphone_candidates(&active, fallback));
+    found.extend(zoom_window_candidates(observation));
     found.extend(window_title_candidates(
         observation,
         &browsers_in_use(&active),
@@ -407,7 +449,7 @@ pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detect
 
 /// 同じサービスの候補で、始まった会議を続けてよいか。
 ///
-/// デスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間も続ける。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間も続ける。
 /// 優先で選んだ候補が同じサービスである間も続ける。
 /// ブラウザの会議を、始めたブラウザのマイクだけで続ける判定はしない（[`still_active`]）。
 pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
@@ -425,7 +467,7 @@ fn desktop_candidate(candidates: &[MeetingCandidate], app: MeetingApp) -> bool {
 /// 始まった会議が続いているか。ブラウザでの会議は、別のタブに切り替えてタイトルが変わっても、
 /// 会議を始めたブラウザがマイクを使い続けている間は続いているとみなす
 /// （別のブラウザがマイクを使っていても、続きにはしない）。
-/// デスクトップの会議は、そのアプリの候補（マイクの使用、または Slack のログ）がある間。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間。
 pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
     let active = active_mic_users(observation, own_exe);
     if meeting.via_browser {
@@ -484,6 +526,8 @@ pub enum Verdict {
     NoMeetingTab,
     /// デスクトップの会議アプリがマイクを使っている
     DesktopApp,
+    /// Zoom の会議の窓がある（マイクは使っていない）
+    ZoomWindow,
     /// マイクを使っているブラウザに、会議のタブが見えている
     BrowserTab,
     /// Slack のログが、ハドルへの参加を示している
@@ -500,6 +544,7 @@ impl Verdict {
                 "ブラウザがマイクを使っているが、そのブラウザに会議のタブが見えない"
             }
             Verdict::DesktopApp => "会議アプリがマイクを使っている",
+            Verdict::ZoomWindow => "Zoom の会議の窓がある",
             Verdict::BrowserTab => "マイクを使っているブラウザに、会議のタブが見えている",
             Verdict::SlackLog => "Slack のログがハドルへの参加を示している",
         }
@@ -541,6 +586,9 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
         .iter()
         .filter(|w| mic_browsers.contains(&w.exe.to_lowercase()))
         .count();
+    let zoom_mic = microphone_candidates(&active, false)
+        .iter()
+        .any(|candidate| candidate.service == MeetingApp::Zoom);
     let (verdict, app) = match detect(observation, own_exe) {
         Some(detection)
             if detection.app == MeetingApp::SlackHuddle
@@ -549,6 +597,13 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
             (Verdict::SlackLog, Some(detection.app))
         }
         Some(detection) if detection.via_browser => (Verdict::BrowserTab, Some(detection.app)),
+        Some(detection)
+            if detection.app == MeetingApp::Zoom
+                && observation.zoom_meeting_window
+                && !zoom_mic =>
+        {
+            (Verdict::ZoomWindow, Some(detection.app))
+        }
         Some(detection) => (Verdict::DesktopApp, Some(detection.app)),
         None if active.is_empty() => (Verdict::NoMicUse, None),
         None if mic_browsers.is_empty() => (Verdict::NoMeetingApp, None),
@@ -793,7 +848,7 @@ pub mod windows_observer {
     }
 
     fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION,
@@ -801,26 +856,51 @@ pub mod windows_observer {
         if let Some(name) = cache.get(&pid) {
             return name.clone();
         }
+        struct Opened(HANDLE);
+        impl Drop for Opened {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
         let mut name = String::new();
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !handle.is_null() {
+            let opened = Opened(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+            if !opened.0.is_null() {
                 let mut buf = [0u16; 1024];
                 let mut size = buf.len() as u32;
                 if QueryFullProcessImageNameW(
-                    handle,
+                    opened.0,
                     PROCESS_NAME_WIN32,
                     buf.as_mut_ptr(),
                     &mut size,
                 ) != 0
                 {
-                    name = exe_name(&String::from_utf16_lossy(&buf[..size as usize]));
+                    let n = (size as usize).min(buf.len());
+                    name = exe_name(&String::from_utf16_lossy(&buf[..n]));
                 }
-                CloseHandle(handle);
             }
         }
         cache.insert(pid, name.clone());
         name
+    }
+
+    struct ListedWindow {
+        pid: u32,
+        class: String,
+        title: Option<String>,
+    }
+
+    struct WindowCollect {
+        want_titles: bool,
+        windows: Vec<ListedWindow>,
+    }
+
+    fn utf16_prefix(buf: &[u16], len: i32) -> String {
+        let n = (len.max(0) as usize).min(buf.len());
+        let end = buf[..n].iter().position(|unit| *unit == 0).unwrap_or(n);
+        String::from_utf16_lossy(&buf[..end])
     }
 
     unsafe extern "system" fn collect_window(
@@ -828,41 +908,77 @@ pub mod windows_observer {
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::core::BOOL {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+            GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
         };
-        let list = &mut *(lparam as *mut Vec<(u32, String)>);
+        // 最小化の窓は WS_VISIBLE のままなので含む。見えない窓は含めない。
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return 1;
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if copied <= 0 {
+        let collect = &mut *(lparam as *mut WindowCollect);
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class = utf16_prefix(&class_buf, class_len);
+        let meeting_class = super::is_zoom_meeting_window_class(&class);
+        let title = if collect.want_titles && !meeting_class {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                None
+            } else {
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if copied <= 0 {
+                    None
+                } else {
+                    Some(utf16_prefix(&buf, copied))
+                }
+            }
+        } else {
+            None
+        };
+        if title.is_none() && !meeting_class {
             return 1;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        list.push((pid, String::from_utf16_lossy(&buf[..copied as usize])));
+        collect.windows.push(ListedWindow { pid, class, title });
         1
+    }
+
+    /// 見えているトップレベル窓を調べる。
+    ///
+    /// 会議のクラス名は、マイクを使っていなくても読む。題は `want_titles` のときだけ読み、
+    /// 会議のクラス名の窓では読まない。2 つ目の値は、zoom.exe の会議の窓があるか。
+    fn scan_windows(want_titles: bool) -> (Vec<WindowInfo>, bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+        let mut collect = WindowCollect {
+            want_titles,
+            windows: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(collect_window), &mut collect as *mut _ as isize);
+        }
+        let mut cache = HashMap::new();
+        let mut described = Vec::with_capacity(collect.windows.len());
+        for row in collect.windows {
+            let exe = process_exe(row.pid, &mut cache);
+            described.push((exe, row.class, row.title));
+        }
+        let zoom_meeting_window = super::has_zoom_meeting_window(
+            described
+                .iter()
+                .map(|(exe, class, _)| (exe.as_str(), class.as_str(), true)),
+        );
+        let windows = described
+            .into_iter()
+            .filter_map(|(exe, _, title)| title.map(|title| WindowInfo { exe, title }))
+            .collect();
+        (windows, zoom_meeting_window)
     }
 
     /// 表示中のトップレベルウィンドウのタイトルと実行ファイル名。
     pub fn list_windows() -> Vec<WindowInfo> {
-        use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-        let mut raw: Vec<(u32, String)> = Vec::new();
-        unsafe {
-            EnumWindows(Some(collect_window), &mut raw as *mut _ as isize);
-        }
-        let mut cache = HashMap::new();
-        raw.into_iter()
-            .map(|(pid, title)| WindowInfo {
-                exe: process_exe(pid, &mut cache),
-                title,
-            })
-            .collect()
+        scan_windows(true).0
     }
 
     pub fn observe() -> Observation {
@@ -880,17 +996,15 @@ pub mod windows_observer {
                 in_use: entry.in_use(),
             })
             .collect();
-        // ウィンドウを列挙するのは、ブラウザがマイクを使っているときだけ
-        let windows = if mic_users.iter().any(|u| u.in_use) {
-            list_windows()
-        } else {
-            Vec::new()
-        };
+        // 題は、どれかのアプリがマイクを使っているときだけ読む。会議の窓のクラス名は、そのとき以外も読む。
+        let want_titles = mic_users.iter().any(|user| user.in_use);
+        let (windows, zoom_meeting_window) = scan_windows(want_titles);
         (
             Observation {
                 mic_users,
                 windows,
                 slack: None,
+                zoom_meeting_window,
             },
             store,
         )
@@ -1023,6 +1137,7 @@ mod tests {
                 mic_users: vec![mic(own, true)],
                 windows: vec![],
                 slack: None,
+                zoom_meeting_window: false,
             },
             Some(own),
         );
@@ -1034,6 +1149,7 @@ mod tests {
                 mic_users: vec![mic(r"C:\Users\山田\Apps\Audacity.exe", true)],
                 windows: vec![],
                 slack: None,
+                zoom_meeting_window: false,
             },
             None,
         );
@@ -1043,6 +1159,7 @@ mod tests {
         );
 
         let tabs = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![
                 win("chrome.exe", "受信トレイ - 山田 - Gmail - Google Chrome"),
@@ -1067,6 +1184,7 @@ mod tests {
         );
 
         let meet = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
             slack: None,
@@ -1082,6 +1200,7 @@ mod tests {
                 mic_users: vec![mic("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true)],
                 windows: vec![],
                 slack: None,
+                zoom_meeting_window: false,
             },
             None,
         );
@@ -1101,6 +1220,7 @@ mod tests {
             slack: Some(crate::slack_log::SlackView::microphone(
                 crate::slack_log::SlackFallbackReason::NotFound,
             )),
+            zoom_meeting_window: false,
         };
         let by_mic = diagnose(&fallback, None);
         assert_eq!(
@@ -1123,6 +1243,16 @@ mod tests {
             "Slack のログがハドルへの参加を示している"
         );
         assert!(!format!("{by_log:?}").contains("channelId"));
+
+        let mut zoom_window = Observation::default();
+        zoom_window.zoom_meeting_window = true;
+        let by_window = diagnose(&zoom_window, None);
+        assert_eq!(
+            (by_window.verdict, by_window.app),
+            (Verdict::ZoomWindow, Some(MeetingApp::Zoom))
+        );
+        assert_eq!(by_window.verdict.describe(), "Zoom の会議の窓がある");
+        assert!(by_window.mic_in_use.is_empty());
     }
 
     /// 開始の確定待ち・続いている・猶予の間を、段階として読める。
@@ -1146,6 +1276,7 @@ mod tests {
     #[test]
     fn desktop_apps_using_mic_are_meetings() {
         let obs = |id: &str| Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(id, true)],
             windows: vec![],
             slack: None,
@@ -1200,6 +1331,7 @@ mod tests {
     #[test]
     fn apps_not_using_mic_now_are_ignored() {
         let obs = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(r"C:\slack\slack.exe", false)],
             windows: vec![],
             slack: None,
@@ -1211,6 +1343,7 @@ mod tests {
     #[test]
     fn browser_meetings_are_detected_by_window_title() {
         let base = |title: &str| Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![
                 win("explorer.exe", "エクスプローラー"),
@@ -1255,6 +1388,7 @@ mod tests {
     #[test]
     fn browser_title_needs_browser_using_mic() {
         let obs = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, false)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
             slack: None,
@@ -1271,12 +1405,14 @@ mod tests {
     fn own_process_is_excluded() {
         let own = r"C:\Users\me\AppData\Local\Kiroscribe\kiroscribe.exe";
         let obs = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(own, true), mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Gmail - Google Chrome")],
             slack: None,
         };
         assert_eq!(detect(&obs, Some(own)), None);
         let obs = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(own, true), mic(r"C:\slack\slack.exe", true)],
             windows: vec![],
             slack: Some(crate::slack_log::SlackView::microphone(
@@ -1295,6 +1431,7 @@ mod tests {
         let meet = Detection::in_browser(MeetingApp::GoogleMeet, "chrome.exe");
         // 別のタブ（資料）を見ていても、ブラウザがマイクを使っていれば続いている
         let switched = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win(
                 "chrome.exe",
@@ -1306,6 +1443,7 @@ mod tests {
         assert!(still_active(&switched, &meet, None));
         // 通話を抜けてマイクを放したら終わり
         let left = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, false)],
             windows: switched.windows.clone(),
             slack: None,
@@ -1313,6 +1451,7 @@ mod tests {
         assert!(!still_active(&left, &meet, None));
         // 会議を始めたブラウザがマイクを放したら、別のブラウザがマイクを使っていても終わり
         let other_browser = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![
                 mic(CHROME, false),
                 mic(
@@ -1329,6 +1468,7 @@ mod tests {
         );
         // 2 つのブラウザが使っているときは、会議を始めたほうが使っているかで決まる
         let both = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![
                 mic(CHROME, true),
                 mic(
@@ -1352,6 +1492,7 @@ mod tests {
     fn desktop_meeting_continues_only_while_that_app_uses_mic() {
         let zoom = Detection::desktop(MeetingApp::Zoom);
         let obs = |zoom_in_use: bool| Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(r"C:\Zoom\bin\Zoom.exe", zoom_in_use), mic(CHROME, true)],
             windows: vec![],
             slack: None,
@@ -1368,11 +1509,13 @@ mod tests {
     fn tracker_follows_observations_end_to_end() {
         let mut t = MeetingTracker::default();
         let in_meet = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Meet - abc-defg-hij - Google Chrome")],
             slack: None,
         };
         let other_tab = Observation {
+            zoom_meeting_window: false,
             mic_users: vec![mic(CHROME, true)],
             windows: vec![win("chrome.exe", "Slack - Google Chrome")],
             slack: None,
@@ -1443,15 +1586,17 @@ mod tests {
         assert_eq!(t.tick(None, false, 50_000), None);
     }
 
-    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、表示中のウィンドウのタイトル、Slack のログの様子だけ。
-    /// 調べるものを増やすとき（項目を足すとき）は、ここがコンパイルできなくなるので、仕様（SEC-013）と一緒に見直す。
+    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、表示中のウィンドウのタイトル、
+    /// Slack のログの様子、Zoom の会議の窓のクラス名だけ。
+    /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
     // [SEC-013]
     #[test]
-    fn detection_looks_only_at_mic_users_window_titles_and_slack_log() {
+    fn detection_looks_only_at_mic_users_window_titles_slack_log_and_zoom_window_class() {
         let Observation {
             mic_users,
             windows,
             slack,
+            zoom_meeting_window,
         } = observe();
         assert!(slack.is_none(), "ログの様子は、監視側が観測へ足す");
         for MicUser { id, in_use } in mic_users {
@@ -1460,6 +1605,7 @@ mod tests {
         for WindowInfo { exe, title } in windows {
             let _: (String, String) = (exe, title);
         }
+        let _: bool = zoom_meeting_window;
         // 調べるのは PC の中だけ: 通信・音声・画面の取り込みの部品を、この部品（meetings.rs）は使わない
         // （Windows では改行が CRLF で取り出されることがあるので、そろえてから探す）
         let source = include_str!("meetings.rs").replace("\r\n", "\n");
@@ -1474,12 +1620,106 @@ mod tests {
             "crate::claude",
             "BitBlt",
             "PrintWindow",
+            "IAccessible",
+            "IUIAutomation",
         ] {
             assert!(
                 !code.contains(forbidden),
                 "会議の検出が {forbidden} を使っている"
             );
         }
+    }
+
+    /// 見えている zoom.exe の会議のクラス名だけを候補にする。題では会議にしない。
+    // [MTG-057][MTG-040]
+    #[test]
+    fn zoom_meeting_window_class_is_a_candidate_without_a_title() {
+        assert!(is_zoom_meeting_window_class("ZPContentViewWndClass"));
+        assert!(is_zoom_meeting_window_class("ConfMultiTabContentWndClass"));
+        assert!(!is_zoom_meeting_window_class("VideoPreviewWndClass"));
+        assert!(!is_zoom_meeting_window_class("confmultitabcontentwndclass"));
+        assert!(has_zoom_meeting_window([(
+            r"C:\Zoom\bin\Zoom.exe",
+            "ConfMultiTabContentWndClass",
+            true,
+        )]));
+        assert!(has_zoom_meeting_window([(
+            "ZOOM.EXE",
+            "ZPContentViewWndClass",
+            true,
+        )]));
+        assert!(
+            !has_zoom_meeting_window([("Zoom.exe", "ConfMultiTabContentWndClass", false)]),
+            "見えない窓"
+        );
+        assert!(
+            !has_zoom_meeting_window([("Zoom.exe", "VideoPreviewWndClass", true)]),
+            "参加前のプレビュー"
+        );
+        assert!(!has_zoom_meeting_window([(
+            "cpthost.exe",
+            "ConfMultiTabContentWndClass",
+            true,
+        )]));
+
+        let titled = Observation {
+            zoom_meeting_window: false,
+            mic_users: vec![],
+            windows: vec![win("zoom.exe", "Zoom Meeting")],
+            slack: None,
+        };
+        assert_eq!(detect(&titled, None), None, "窓の題だけでは Zoom にしない");
+
+        let mut window_only = Observation::default();
+        window_only.zoom_meeting_window = true;
+        assert_eq!(detect(&window_only, None), found(MeetingApp::Zoom, false));
+        let candidates = meeting_candidates(&window_only, None);
+        assert_eq!(candidates[0].source, SignalSource::ZoomWindow);
+        assert_eq!(
+            candidates[0].identity,
+            MeetingIdentity::Desktop(MeetingApp::Zoom)
+        );
+
+        let mut tracker = MeetingTracker::default();
+        assert_eq!(tracker.observe(&window_only, None, 0), None);
+        assert_eq!(
+            tracker.observe(&window_only, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Zoom))
+        );
+
+        let mut with_slack = window_only.clone();
+        with_slack.mic_users.push(mic(r"C:\slack\slack.exe", true));
+        assert_eq!(
+            detect(&with_slack, None).map(|detection| detection.app),
+            Some(MeetingApp::Zoom),
+            "ログの信号が無い Slack のマイク使用は、Zoom の会議の窓を奪わない"
+        );
+        assert!(still_active(
+            &with_slack,
+            &Detection::desktop(MeetingApp::Zoom),
+            None
+        ));
+        assert_eq!(
+            tracker.observe(&with_slack, None, 10_000),
+            None,
+            "窓がある間は Zoom が続く"
+        );
+
+        let mut mic_kept = Observation::default();
+        mic_kept.mic_users.push(mic(r"C:\Zoom\bin\Zoom.exe", true));
+        assert_eq!(diagnose(&mic_kept, None).verdict, Verdict::DesktopApp);
+        assert_eq!(
+            tracker.observe(&mic_kept, None, 20_000),
+            None,
+            "マイクを使っている間も続く"
+        );
+
+        let gone = Observation::default();
+        assert_eq!(tracker.observe(&gone, None, 22_000), None);
+        assert_eq!(
+            tracker.observe(&gone, None, 40_000),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
     }
 
     // [MTG-055]

@@ -26,6 +26,7 @@ fn observation(mic_users: Vec<MicUser>, windows: Vec<WindowInfo>) -> Observation
         mic_users,
         windows,
         slack: None,
+        zoom_meeting_window: false,
     }
 }
 

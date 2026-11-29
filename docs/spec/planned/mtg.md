@@ -17,7 +17,6 @@
 ## そのほかのデスクトップのアプリ
 
 - **MTG-056** ［単体］ 会議アプリと一緒に入る更新・起動のためのプロセス（Slack の update.exe、Teams の ms-teamsupdate.exe・msteams_autostarter.exe）、ほかのアプリも使う部品（msedgewebview2.exe、Zoom の SDK 用の zcscpthost.exe）、会議アプリのパッケージ名に似ているだけのもの、一覧にないアプリのマイクの使用は、候補にしない。
-- **MTG-057** ［単体］ zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある間は、Zoom の候補にする。参加前のプレビューの窓（`VideoPreviewWndClass`）と、見えない窓では候補にしない。窓の題は読まない。
 
 ## 確かめ方
 
