@@ -43,7 +43,7 @@ ConsentStore の読み方は、Microsoft の公式の文書にありません。
 | 段階 | 決め方 | 項目 |
 | --- | --- | --- |
 | 開始 | 同じサービスの候補が 4 秒続いたら、開始とする | MTG-007 |
-| 続き | 始めた会議と同じ識別か、同じサービスの候補がある間は、続いているとみなす | MTG-041 |
+| 続き | 始めた会議と同じサービスの候補がある間は、続いているとみなす。識別が同じでも、サービスが違う候補は続きにしない | MTG-041 |
 | 終了 | 続きの候補が無くなってから 20 秒たったら、終了とする | MTG-008 |
 | 優先 | デスクトップのアプリとブラウザの候補が同時に出たら、デスクトップのアプリとする | MTG-006 |
 | 切り替え | 終了の猶予の間に、別のサービスの候補が 4 秒続いたら、前の会議を終えて次の会議を始める | MTG-010 |
@@ -105,6 +105,8 @@ Chrome は、WebRTC を使っていないページを 5 分隠すと、タイマ
 待機画面のタブを隠しても、通知の途絶で会議を終えないための長さです。
 
 Kiroscribe を起動したときは、直近 75 秒に受け取った通知から、タブの状態を戻します。
+`hello` は接続したときにしか届かないため、時刻によらず、ブラウザのプロセスごとの最後の 1 行を戻します。
+どちらも、いま動いているプロセスの通知だけを使います。
 オーナーの PC の Zen では、待機画面を開いたときにマイクのトラックが使用中になりました。
 退出したときに、トラックが終わりました（2026-11-29）。
 
@@ -117,10 +119,10 @@ Kiroscribe は、信号のファイルを 2 秒ごとに続きから読みます
 | 決めごと | 内容 |
 | --- | --- |
 | 本体と分ける理由 | 本体は、2 つ目の起動を 1 つ目に渡して終わる作り（`tauri-plugin-single-instance`）で、ホストとして動けない。ブラウザが使用中の実行ファイルは、更新で上書きできない |
-| 置き場所 | Kiroscribe が起動時に、`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写して登録する。使用中の古い版は、使われなくなってから消す |
-| 信号のファイル | `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl`。1MB を超えたら `signals.1.jsonl` に回す。複数のブラウザのホストは、名前付きのミューテックスで順に書く |
+| 置き場所 | Kiroscribe が起動時に、`%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写して登録する（「登録先」）。使用中の古い版は、使われなくなってから消す |
+| 信号のファイル | `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-signals\signals.jsonl`。1MB を超えたら `signals.1.jsonl` に回し、回す前のファイルの `hello` の行を、ブラウザのプロセスごとに最後の 1 行だけ新しいファイルの頭に写す。複数のブラウザのホストは、名前付きのミューテックスで順に書く |
 | 届いた通知の確かめ | 1 件は 1MB まで。種類・番号・ホスト名の形が合わないものは捨てる |
-| ブラウザの識別 | ホストの親のプロセス（`cmd.exe` のときはその親）の、実行ファイルの名前とプロセス ID |
+| ブラウザの識別 | ホストの親のプロセス（`cmd.exe` のときはその親）の、実行ファイルの名前とプロセス ID と起動時刻（`GetProcessTimes`）。プロセス ID が使い回されても、別のプロセスと取り違えない |
 
 Chrome は、`connectNative` でつないでいる間、背景のサービスワーカーを止めません（Chrome 105 以降）。
 Firefox 系は、背景のスクリプトが休むと、ホストとの接続を閉じます。
@@ -129,15 +131,26 @@ Firefox 系は、背景のスクリプトが休むと、ホストとの接続を
 ### 登録先
 
 ホストの名前は `dev.kiroscribe.meeting_signals` です。
-Kiroscribe は、次の 4 つのキーに、同じマニフェストの場所を書きます。
-アンインストールのときに、4 つのキーとマニフェストとホストを消します。
+Chromium 系と Firefox 系では、許す拡張機能を書くキーが違うため、ホストのマニフェストを 2 つ置きます。
+どちらも `name`・`description`・`path`・`type`（`stdio`）を持ち、`path` は今の版のホストの実行ファイルのフルパスです。
 
-| キー（HKCU） | 読むブラウザ | 根拠 |
+| マニフェスト | 許す拡張機能のキー | 値 |
 | --- | --- | --- |
-| `Software\Google\Chrome\NativeMessagingHosts\<名前>` | Chrome。Edge と、Chrome の名前でない Chromium 系も、最後にここを読む | Chrome の文書、Edge の文書、Chromium のソース |
-| `Software\Microsoft\Edge\NativeMessagingHosts\<名前>` | Edge が最初に読む | Edge の文書 |
-| `Software\Chromium\NativeMessagingHosts\<名前>` | Chrome の名前でない Chromium 系のビルドが最初に読む | Chromium のソース |
-| `Software\Mozilla\NativeMessagingHosts\<名前>` | Firefox と Zen | MDN の文書、Firefox のソース。Zen のソースに、この場所の変更は無い |
+| `browser-host\chromium.json` | `allowed_origins` | `chrome-extension://<Chromium 系の拡張機能の ID>/` だけ（ワイルドカードは使えない） |
+| `browser-host\firefox.json` | `allowed_extensions` | Firefox 系の拡張機能の ID（`browser_specific_settings.gecko.id`）だけ |
+
+各キーの既定の値には、対応するマニフェストのフルパスを書きます。
+
+| キー（HKCU） | 書くマニフェスト | 読むブラウザ | 根拠 |
+| --- | --- | --- | --- |
+| `Software\Google\Chrome\NativeMessagingHosts\<名前>` | `chromium.json` | Chrome。Edge と、Chrome の名前でない Chromium 系も、最後にここを読む | Chrome の文書、Edge の文書、Chromium のソース |
+| `Software\Microsoft\Edge\NativeMessagingHosts\<名前>` | `chromium.json` | Edge が最初に読む | Edge の文書 |
+| `Software\Chromium\NativeMessagingHosts\<名前>` | `chromium.json` | Chrome の名前でない Chromium 系のビルドが最初に読む | Chromium のソース |
+| `Software\Mozilla\NativeMessagingHosts\<名前>` | `firefox.json` | Firefox と Zen | MDN の文書、Firefox のソース。Zen のソースに、この場所の変更は無い |
+
+- Kiroscribe は起動のたびに、2 つのマニフェストと 4 つのキーの値を確かめ、違うものだけを書き直す。
+- マニフェストは、一時ファイルに書いてから置き換える。失敗したときは一時ファイルを消す。
+- アンインストールのときに、4 つのキーと 2 つのマニフェストとホストを消す。
 
 Brave がどちらの名前のビルドかは確認不可です。
 Brave は、`Software\Chromium` か `Software\Google\Chrome` のどちらかを読みます。
@@ -162,8 +175,9 @@ Chrome ウェブストアには、この設計では載せません。
 ### 拡張機能が無いブラウザ
 
 拡張機能が無いブラウザの会議は、検出しません。
-ブラウザがマイクを使い、そのブラウザから `hello` が届いていないときに知らせます。
+ブラウザがマイクを使い、いま動いているそのブラウザのプロセスから `hello` が届いていないときに知らせます。
 知らせは、Kiroscribe を起動してから、ブラウザごとに 1 回だけです。
+会議の自動検出がオフのとき、録音中、会議が終わったかの確認を出している間は、知らせず、1 回にも数えません。
 
 ブラウザがマイクを使ったことは、ConsentStore で読みます。
 ブラウザの窓やタブの題は、読みません。
@@ -228,7 +242,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 次のどちらかで、ログの形が変わったとみなします。
 
-- 新しく読んだ行が 20 行続けて、行の先頭の時刻の形に合わない。
+- 参加か退出の行の先頭が、時刻の形に合わない（時刻の無い続きの行は数えない）。
 - 参加中でないのに、Slack が ConsentStore で 60 秒続けてマイクを使っている。
 
 変わったとみなした時から、Slack のマイクの使用で検出します（いまの方法）。
@@ -264,6 +278,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 ## 記録とログ
 
 - 記録（MTG-058）は、信号の源ごとの様子と、会議の候補と、確定した出来事を残す。
+- 様子には、再生に要る値（フレームの番号、ブラウザのプロセス ID と起動時刻と終わったこと、参加の行より前から slack.exe が動いているか）を含める。
 - 窓やタブの題、URL のパスとクエリ、Slack のチームやチャンネルの ID、ログの行の本文、フルパスは残さない。
 - 源を足すときは、記録に欄を足す。欄の無い記録は、その源の信号が無かったものとして再生する。
 
@@ -297,11 +312,11 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 
 | 事実 | 出典 |
 | --- | --- |
-| Chrome のホストの登録先（HKCU の `Software\Google\Chrome\NativeMessagingHosts`）、1 件の上限（ホストから 1MB）、Windows で渡す引数（`--parent-window`） | Chrome for Developers「Native messaging」 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging |
+| Chrome のホストの登録先（HKCU の `Software\Google\Chrome\NativeMessagingHosts`。既定の値はマニフェストのフルパス）、マニフェストのキー（`allowed_origins` は `chrome-extension://<ID>/` の形で、ワイルドカードは使えない）、1 件の上限（ホストから 1MB）、Windows で渡す引数（`--parent-window`） | Chrome for Developers「Native messaging」 https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging |
 | Chrome 105 以降、`connectNative` でつないでいる間はサービスワーカーを止めない。30 秒の無操作で止める | Chrome for Developers「The extension service worker lifecycle」 https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle |
-| Edge の探す順（Microsoft\Edge、Chromium、Google\Chrome の順。最初に見つけたものだけを読む） | Microsoft Edge「Native messaging」 https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging |
+| Edge の探す順（Microsoft\Edge、Chromium、Google\Chrome の順。最初に見つけたものだけを読む）と、マニフェストのキー（Chrome と同じ `allowed_origins`） | Microsoft Edge「Native messaging」 https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging |
 | Chrome の名前でない Chromium 系は `Software\Chromium` を先に読み、無ければ `Software\Google\Chrome` を読む。ホストは、既定では `cmd.exe` を通して起動する（ポリシー `NativeHostsExecutablesLaunchDirectly` で、`.exe` を直接起動にできる。既定は false） | Chromium のソース `chrome/browser/extensions/api/messaging/launch_context_win.cc`・`chrome/browser/prefs/browser_prefs.cc`（main） https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/messaging/launch_context_win.cc |
-| Firefox のホストの登録先（HKCU の `SOFTWARE\Mozilla\NativeMessagingHosts`）と、起動の引数 | MDN「Native manifests」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests 、MDN「Native messaging」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging |
+| Firefox のホストの登録先（HKCU の `SOFTWARE\Mozilla\NativeMessagingHosts`。既定の値はマニフェストの場所）、マニフェストのキー（許す拡張機能は `allowed_extensions` に、アドオンの ID で書く）、起動の引数 | MDN「Native manifests」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests 、MDN「Native messaging」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging |
 | Firefox は登録先を `Software\Mozilla` に決め打ちしている。Zen のソースに、この部分の変更は無い | Firefox のソース `toolkit/components/extensions/NativeManifests.sys.mjs`（main） https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeManifests.sys.mjs 、Zen のソース https://github.com/zen-browser/desktop （`NativeManifests` を含むのは型の定義のファイルだけ） |
 | Firefox 系の背景のスクリプトは、休むときにポートを閉じる。ポートでは休むのを止められない | MDN「Background scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts |
 | `world: MAIN` は Chrome 111・Firefox 128 から | MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts 、browser-compat-data `webextensions/manifest/content_scripts.json` |
