@@ -8,6 +8,8 @@
 // ことで、アプリがそれを読んで録音を始め・止めることを確かめる。
 // 実際のサービス（Zoom などそのもの）がいつマイクを使うかは、ここでは確かめない（リリース前のチェックリスト）。
 // デスクトップの会議は、環境変数 KIROSCRIBE_E2E_REAL_AUDIO=1 のときだけ走る。
+// ブラウザの会議は、Windows でホストがあるときに走る。マイクが無いときは模擬の音声で開始と停止を確かめ、
+// 本物の音声のジョブでは audio を null にして、デバイスからの録音も一緒に確かめる。
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -123,8 +125,12 @@ function nativeMessage(message) {
 }
 
 test("[MTG-046][MTG-060] ホストに Google Meet のマイクの数を渡すと録音を始め、0 にすると止める", {
-  ...options,
-  skip: options.skip || (!HOST && "同梱のホストがありません"),
+  skip: process.platform !== "win32" ? "Windows だけ" : !HOST && "同梱のホストがありません",
+  timeout: 240_000,
+  // 検出は製品と同じ。録音は、マイクがあるジョブだけ本物のデバイスを使う。
+  config: REAL_AUDIO
+    ? options.config
+    : { realMeetingDetection: true, timing: { meetingEndGraceMs: GRACE_MS } },
 }, async (ctx) => {
   const session = await ctx.launch();
   ctx.work.closeWindow("main");
