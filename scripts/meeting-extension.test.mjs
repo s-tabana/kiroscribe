@@ -28,6 +28,38 @@ function audioTrack(readyState = "live") {
   };
 }
 
+function messagingPage() {
+  const win = page();
+  const listeners = [];
+  // vm では、内側の global と外側のオブジェクトが === にならない。
+  // 登録時の this を、メッセージの source にする。
+  let messageSource = win;
+  win.addEventListener = function (type, fn) {
+    if (type !== "message") return;
+    messageSource = this;
+    listeners.push(fn);
+    if (!Object.hasOwn(this, "messageListeners")) this.messageListeners = [];
+    this.messageListeners.push(fn);
+  };
+  win.postMessage = function (data) {
+    win.posts.push(data);
+    for (const fn of listeners.slice()) fn({ source: messageSource, data });
+  };
+  return win;
+}
+
+function backgroundRuntime(sent) {
+  return {
+    sendMessage(message, callback) {
+      sent.push(message);
+      if (callback) callback();
+    },
+    get lastError() {
+      return null;
+    },
+  };
+}
+
 function page() {
   const posts = [];
   const timers = [];
@@ -243,4 +275,121 @@ test("[MTG-043] ホストとの接続が切れたときは lastError を読む",
   lastError = null;
   disconnect();
   assert.equal(reads, 2);
+});
+
+test("[MTG-043] Firefox の content script では、window で受けた mics を背景へ渡す", async () => {
+  const sent = [];
+  const win = messagingPage();
+  const track = audioTrack();
+  win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+  const main = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
+  main.installMeetingSignals(win);
+
+  const isolated = Object.create(win);
+  isolated.window = win;
+  isolated.chrome = { runtime: backgroundRuntime(sent) };
+  load("content-isolated.js", isolated);
+  assert.notEqual(isolated, win);
+  assert.equal(isolated.window, win);
+  assert.equal(Object.hasOwn(win, "messageListeners"), true);
+  assert.equal(Object.hasOwn(isolated, "messageListeners"), false);
+  assert.equal(sent[0].type, "page-start");
+
+  const beforeForgery = sent.length;
+  isolated.forwardMeetingSignal({
+    source: isolated,
+    data: { source: "kiroscribe-meeting-signals", micCount: 9, connectionCount: 0 },
+  });
+  assert.equal(sent.length, beforeForgery);
+
+  win.addEventListener = function () {
+    throw new Error("差し替え後の addEventListener");
+  };
+  await win.navigator.mediaDevices.getUserMedia({});
+  assert.equal(sent.at(-1).type, "mics");
+  assert.equal(sent.at(-1).micCount, 1);
+  assert.equal(sent.at(-1).connectionCount, 0);
+});
+
+test("[MTG-043] Chromium では globalThis と window が同じでも、mics を背景へ渡す", async () => {
+  const sent = [];
+  const win = messagingPage();
+  win.window = win;
+  const track = audioTrack();
+  win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+  const main = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
+  main.installMeetingSignals(win);
+  win.chrome = { runtime: backgroundRuntime(sent) };
+  load("content-isolated.js", win);
+  assert.equal(win.window, win);
+
+  const beforeForgery = sent.length;
+  win.forwardMeetingSignal({
+    source: {},
+    data: { source: "kiroscribe-meeting-signals", micCount: 9, connectionCount: 0 },
+  });
+  assert.equal(sent.length, beforeForgery);
+
+  win.addEventListener = function () {
+    throw new Error("差し替え後の addEventListener");
+  };
+  await win.navigator.mediaDevices.getUserMedia({});
+  assert.equal(sent.at(-1).type, "mics");
+  assert.equal(sent.at(-1).micCount, 1);
+  assert.equal(sent.filter((message) => message.type === "page-start").length, 1);
+});
+
+test("[MTG-042] ほかのスクリプトが旗を立てていても、マイクを数える", async () => {
+  const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
+  const win = page();
+  const track = audioTrack();
+  win.__kiroscribeMeetingSignals = true;
+  win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+  const api = sandbox.installMeetingSignals(win);
+  await win.navigator.mediaDevices.getUserMedia({});
+  assert.equal(api.countMics(), 1);
+  assert.equal(win.posts.at(-1).micCount, 1);
+  assert.equal(win.posts.at(-1).connectionCount, 0);
+});
+
+test("[MTG-042] ほかのスクリプトが先に getUserMedia を包んでいても、配布版が数える", async () => {
+  const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
+  const win = page();
+  const track = audioTrack();
+  let foreignCalls = 0;
+  const real = async () => ({ getTracks: () => [track] });
+  const foreign = function () {
+    foreignCalls += 1;
+    return real();
+  };
+  win.navigator.mediaDevices.getUserMedia = foreign;
+  win.__kiroscribeMeetingSignals = true;
+  const api = sandbox.installMeetingSignals(win);
+  assert.notEqual(win.navigator.mediaDevices.getUserMedia, foreign);
+  await win.navigator.mediaDevices.getUserMedia({});
+  assert.equal(foreignCalls, 1);
+  assert.equal(api.countMics(), 1);
+  assert.equal(win.posts.filter((post) => post.micCount === 1).length, 1);
+});
+
+test("[MTG-042] 自分が包んだ関数の再入では、マイクと接続を二重に数えない", async () => {
+  const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
+  const win = page();
+  const tracks = [audioTrack(), audioTrack()];
+  win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => tracks });
+  const api = sandbox.installMeetingSignals(win);
+  const wrappedMedia = win.navigator.mediaDevices.getUserMedia;
+  const wrappedPeer = win.RTCPeerConnection;
+  const again = sandbox.installMeetingSignals(win);
+  assert.equal(again, undefined);
+  assert.equal(win.navigator.mediaDevices.getUserMedia, wrappedMedia);
+  assert.equal(win.RTCPeerConnection, wrappedPeer);
+  assert.equal(win.timers.length, 1);
+
+  await win.navigator.mediaDevices.getUserMedia({});
+  assert.equal(api.countMics(), 2);
+  const peer = new win.RTCPeerConnection();
+  peer.connectionState = "connected";
+  peer.listeners.connectionstatechange();
+  assert.equal(api.countConnections(), 1);
 });

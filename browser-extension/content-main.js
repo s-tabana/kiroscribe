@@ -1,15 +1,37 @@
 // 対象のページの中（MAIN）で、getUserMedia が返した音声トラックと、
 // connectionState が connected の RTCPeerConnection を数える。
 // ページへ返す値は、マイクの数と接続中の数だけ。
+// ほかのスクリプトが立てた旗では戻らない。包んだ関数の印があるときだけ、再入を避ける。
 
 (function () {
   var MARK = "kiroscribe-meeting-signals";
   var POLL_MS = 500;
   var HEARTBEAT_MS = 5000;
+  // ページと世界を共有するため、文字列の旗はほかのスクリプトも立てられる。
+  // 印は、この拡張機能が包んだ関数だけに付ける。
+  var WRAPPED = Symbol.for("kiroscribe-meeting-signals.wrapped");
+
+  function isWrapped(fn) {
+    return typeof fn === "function" && fn[WRAPPED] === true;
+  }
+
+  function markWrapped(fn) {
+    try {
+      Object.defineProperty(fn, WRAPPED, { value: true });
+    } catch (error) {
+      fn[WRAPPED] = true;
+    }
+    return fn;
+  }
 
   function installMeetingSignals(root) {
-    if (!root || root.__kiroscribeMeetingSignals) return;
-    root.__kiroscribeMeetingSignals = true;
+    if (!root) return;
+    var devices = root.navigator && root.navigator.mediaDevices;
+    var currentGetUserMedia = devices && devices.getUserMedia;
+    var CurrentPeerConnection = root.RTCPeerConnection;
+    // 自分が包んだ関数が、まだその場所にあるときだけ戻る。
+    if (isWrapped(currentGetUserMedia)) return;
+    if (typeof currentGetUserMedia !== "function" && isWrapped(CurrentPeerConnection)) return;
 
     var tracks = new Set();
     var connections = new Set();
@@ -84,29 +106,30 @@
       publish(false);
     }
 
-    var devices = root.navigator && root.navigator.mediaDevices;
-    if (devices && typeof devices.getUserMedia === "function") {
-      var originalGetUserMedia = devices.getUserMedia.bind(devices);
-      devices.getUserMedia = function (constraints) {
+    if (devices && typeof currentGetUserMedia === "function") {
+      var originalGetUserMedia = currentGetUserMedia.bind(devices);
+      devices.getUserMedia = markWrapped(function (constraints) {
         return originalGetUserMedia(constraints).then(function (stream) {
           watchStream(stream);
           return stream;
         });
-      };
+      });
     }
 
-    var OriginalPeerConnection = root.RTCPeerConnection;
-    if (typeof OriginalPeerConnection === "function") {
-      var WrappedPeerConnection = function () {
-        var pc = Reflect.construct(OriginalPeerConnection, arguments, new.target || WrappedPeerConnection);
+    if (typeof CurrentPeerConnection === "function" && !isWrapped(CurrentPeerConnection)) {
+      var WrappedPeerConnection = markWrapped(function () {
+        var pc = Reflect.construct(CurrentPeerConnection, arguments, new.target || WrappedPeerConnection);
         watchConnection(pc);
         return pc;
-      };
-      WrappedPeerConnection.prototype = OriginalPeerConnection.prototype;
+      });
+      WrappedPeerConnection.prototype = CurrentPeerConnection.prototype;
       // 静的メソッド（generateCertificate など）を、包んだあとも残す。
-      Object.setPrototypeOf(WrappedPeerConnection, OriginalPeerConnection);
+      Object.setPrototypeOf(WrappedPeerConnection, CurrentPeerConnection);
       root.RTCPeerConnection = WrappedPeerConnection;
     }
+
+    // 古いコピーは、この旗があると包まずに戻る。判定には使わない。
+    root.__kiroscribeMeetingSignals = true;
 
     root.setInterval(function () {
       publish(false);

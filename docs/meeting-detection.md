@@ -67,6 +67,40 @@ Slack はログとマイクのどちらから候補を作っても、同じ識�
 `world: MAIN` は、Chrome 111 以降と Firefox 128 以降で使えます。
 Zen は Gecko 160 のため、使えます（オーナーの PC で確認。2026-11-29）。
 
+### ページから isolated への受け渡し
+
+MAIN は、ページの `window.postMessage` でマイクの数と接続中の数を送ります。
+isolated は、`window` の `message` だけを背景へ渡します。
+渡す条件は、`event.source` が `window` であることです。
+
+Firefox の content script では、`globalThis` は `window` と別のオブジェクトです。
+`globalThis` は `window` を継承します。
+このオブジェクトで受けると、MAIN の `message` は比較に合わず、捨てられます。
+Chromium 系と Firefox 系のどちらも、受け側は `window` にします。
+
+スクリプトの先頭で、その時点の `window.addEventListener` を変数に取り、その関数で登録します。
+マニフェストの `run_at` は `document_start` です。
+Chrome では、`document_start` はページのほかのスクリプトより前です。
+登録のあとで `window.addEventListener` を差し替えても、登録済みの受け手は残ります。
+content script は、ページが差し替えた組み込みのプロパティではなく、元のプロパティを見ます。
+
+### ほかのスクリプトとの共存
+
+`getUserMedia` と `RTCPeerConnection` は、この拡張機能が包んだ関数だけを再入とみなします。
+包んだ関数には、`Symbol.for` の印を付けます。
+印がある関数は、重ねて包みません。
+ページの `__kiroscribeMeetingSignals` があっても、それだけでは戻りません。
+ほかのスクリプトが先に `getUserMedia` を包んでいても、その外側を包みます。
+返った音声トラックは、そのフレームの集まりへ 1 回だけ入れます。
+
+包んだあとで、`__kiroscribeMeetingSignals` を立てます。
+同じ旗を見る古いコピーは、そこで戻ります。
+この拡張機能の判定には、その旗を使いません。
+
+`world: MAIN` は、ページと JavaScript の世界を共有します。
+ページは、印と旗を読めます。
+文字列の旗だけで戻ると、この拡張機能が包んでいなくても数を送りません。
+
 ### 通知の形
 
 | 種類 | 送る時 | 中身 |
@@ -308,7 +342,7 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 
 ## 出典
 
-確認日は、すべて 2026-11-29 です。
+確認日は、行に書いていないものは 2026-11-29 です。
 
 | 事実 | 出典 |
 | --- | --- |
@@ -320,6 +354,10 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 | Firefox は登録先を `Software\Mozilla` に決め打ちしている。Zen のソースに、この部分の変更は無い | Firefox のソース `toolkit/components/extensions/NativeManifests.sys.mjs`（main） https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeManifests.sys.mjs 、Zen のソース https://github.com/zen-browser/desktop （`NativeManifests` を含むのは型の定義のファイルだけ） |
 | Firefox 系の背景のスクリプトは、休むときにポートを閉じる。ポートでは休むのを止められない | MDN「Background scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts |
 | `world: MAIN` は Chrome 111・Firefox 128 から | MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts 、browser-compat-data `webextensions/manifest/content_scripts.json` |
+| Firefox の content script では、`globalThis` は `window` と別のオブジェクトで、`window` を継承する。ページが組み込みの DOM プロパティを差し替えても、content script からは元のプロパティが見える | MDN「Content scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts （確認日 2026-11-30） |
+| ページと content script の受け渡しは、`window.postMessage` と `window.addEventListener` を使い、`event.source === window` で確かめる | MDN「Content scripts」の「Communicating with the web page」（確認日 2026-11-30）。Chrome も同じ比較の例を示す。Chrome for Developers「Content scripts」 https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts （確認日 2026-11-30） |
+| Chrome の `document_start` は、CSS のあと、ページのほかのスクリプトより前に注入する。MDN の `run_at` の `document_start` は、`loading` で DOM の読み込み中 | Chrome for Developers「Content scripts」（確認日 2026-11-30）。MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts （確認日 2026-11-30） |
+| `world: MAIN` はページと JavaScript の世界を共有する。ページは、そのスクリプトを読んで干渉できる | MDN「content_scripts」の `world`（確認日 2026-11-30） |
 | トラックが `stop()` 以外の理由で終わったときだけ、`ended` のイベントを出す | W3C「Media Capture and Streams」（Candidate Recommendation Draft 2026-11-19） https://www.w3.org/TR/mediacapture-streams/ |
 | WebRTC を使っていない（接続を持たない）ページを 5 分を超えて隠すと、連なったタイマーを 1 分に 1 回まで間引く | Chrome for Developers「Heavy throttling of chained JS timers beginning in Chrome 88」 https://developer.chrome.com/blog/timer-throttling-in-chrome-88 |
 | Firefox の通常の版は、署名の無い拡張機能を入れない。addons.mozilla.org で「自分で配る」（unlisted）の署名を受けられ、利用者はファイルから入れられる | Firefox Extension Workshop「Signing and distribution overview」 https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/ 、「Self-distribution」 https://extensionworkshop.com/documentation/publish/self-distribution/ |
