@@ -5,9 +5,9 @@
 //   node scripts/check-version.mjs [--tag v0.2.0] [--root <リポジトリのルート>]
 //
 // 確かめること:
-// - package.json（正）と、Cargo.toml の [workspace.package]、src-tauri/tauri.conf.json、
-//   browser-extension/manifest.json のバージョンが同じであること
-//   （tauri.conf.json が "../package.json" を指していれば、その先を読む）
+// - package.json（正）と、Cargo.toml の [workspace.package]、src-tauri/tauri.conf.json の
+//   バージョンが同じであること（tauri.conf.json が "../package.json" を指していれば、その先を読む）
+// - browser-extension/manifest.json に、空でない version があること。アプリの版と同じとは限らない
 // - --tag を渡したときは、タグが「v + package.json のバージョン」であること
 //
 // 問題がなければバージョン（例: 0.2.0）だけを標準出力に書く。
@@ -88,10 +88,8 @@ export function checkVersion({ root = ".", tag } = {}) {
   const manifestPath = join(root, "browser-extension", "manifest.json");
   try {
     const manifestVersion = readJson(manifestPath).version;
-    if (typeof manifestVersion !== "string" || manifestVersion === "") {
+    if (typeof manifestVersion !== "string" || manifestVersion.trim() === "") {
       problems.push(`${manifestPath} に version がありません`);
-    } else if (manifestVersion !== version) {
-      problems.push(`${manifestPath} のバージョンは ${manifestVersion} です`);
     }
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
