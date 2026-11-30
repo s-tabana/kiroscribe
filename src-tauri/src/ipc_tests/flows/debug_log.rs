@@ -43,7 +43,10 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert_eq!(started[0]["source"], "app");
     assert_eq!(h.debug_log_events("recording.paused").len(), 1);
     assert_eq!(h.debug_log_events("recording.resumed").len(), 1);
-    assert_eq!(h.debug_log_events("recording.stopping").len(), 1);
+    let stopping = h.debug_log_events("recording.stopping");
+    assert_eq!(stopping.len(), 1);
+    assert_eq!(stopping[0]["fields"]["reason"], "userMain");
+    assert!(stopping[0]["fields"]["elapsedMs"].as_i64().is_some(), "{stopping:?}");
     let stopped = h.debug_log_events("recording.stopped");
     assert_eq!(stopped.len(), 1);
     let fields = &stopped[0]["fields"];
@@ -83,6 +86,133 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     ] {
         assert!(!text.contains(secret), "ログに{label}が入っている");
     }
+}
+
+const MIN: i64 = 60_000;
+
+fn check_at(h: &Harness, now: i64) {
+    let handle = h.app.handle().clone();
+    tauri::async_runtime::block_on(async move { crate::recording_check::tick(&handle, now).await });
+}
+
+/// 直前の `recording.stopping` が、この入口の理由であることを確かめる。
+fn expect_stop(h: &Harness, reason: &str, note: &str, auto: Option<&str>, seen: &mut Vec<String>) {
+    seen.push(reason.to_string());
+    let stopping = h.debug_log_events("recording.stopping");
+    assert_eq!(stopping.len(), seen.len(), "{stopping:?}");
+    let last = stopping.last().unwrap();
+    assert_eq!(last["fields"]["reason"], reason, "{last}");
+    assert_eq!(last["fields"]["noteId"], note, "{last}");
+    match auto {
+        Some(name) => assert_eq!(last["fields"]["auto"], name, "{last}"),
+        None => assert!(last["fields"]["auto"].is_null(), "{last}"),
+    }
+    assert!(last["fields"]["elapsedMs"].as_i64().is_some(), "{last}");
+    assert!(!last.to_string().contains(TRANSCRIPT), "{last}");
+    assert_eq!(h.recording_state(), "idle");
+    assert_eq!(h.debug_log_events("recording.stopped").len(), seen.len());
+}
+
+/// 入口ごとに `recording.stopping` の理由が違い、提出する zip にも残る。会話の本文は入れない。
+// [LOG-006][LOG-009][SEC-015]
+#[test]
+fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
+    let h = Harness::new();
+    let mut seen = Vec::new();
+    tauri::WebviewWindowBuilder::new(h.app.handle(), "other", Default::default())
+        .build()
+        .expect("別のウィンドウを作れません");
+
+    // 自動で始めた録音をメイン画面から止める。会議アプリは残り、理由は利用者の停止。
+    // 同じ会議が続いていても、録音は始め直さない。
+    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    let meet = h.popup()["noteId"].as_str().unwrap().to_string();
+    h.ok("stop_recording", json!({}));
+    expect_stop(&h, "userMain", &meet, Some("googleMeet"), &mut seen);
+    let stopped = seen.len();
+    h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
+    assert_eq!(h.debug_log_events("recording.stopping").len(), stopped);
+    assert_eq!(h.recording_state(), "idle");
+    assert_eq!(
+        h.debug_log_events("meeting.auto_stop.skipped").last().unwrap()["fields"]["reason"],
+        "noAutoRecording"
+    );
+
+    h.meeting(MeetingEvent::Started(MeetingApp::Teams));
+    let teams = h.popup()["noteId"].as_str().unwrap().to_string();
+    h.meeting(MeetingEvent::Ended(MeetingApp::Teams));
+    expect_stop(&h, "meetingEnded", &teams, Some("teams"), &mut seen);
+
+    let popup_note = h.note("ポップアップで止める", "");
+    h.ok("start_recording", json!({ "noteId": popup_note }));
+    h.ok_from(crate::background::POPUP_LABEL, "stop_recording", json!({}));
+    expect_stop(&h, "userPopup", &popup_note, None, &mut seen);
+
+    let tray_note = h.note("トレイで止める", "");
+    h.ok("start_recording", json!({ "noteId": tray_note }));
+    crate::background::on_tray_menu(h.app.handle(), "stop-recording");
+    wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
+    expect_stop(&h, "userTray", &tray_note, None, &mut seen);
+
+    let other_note = h.note("別の画面で止める", "");
+    h.ok("start_recording", json!({ "noteId": other_note }));
+    h.ok_from("other", "stop_recording", json!({}));
+    expect_stop(&h, "userOther", &other_note, None, &mut seen);
+
+    let answered = h.note("確認で止める", "");
+    h.ok("start_recording", json!({ "noteId": answered }));
+    let start = now_ms();
+    check_at(&h, start + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    let deadline = h.popup()["deadline"].as_i64().unwrap();
+    h.ok(
+        "answer_recording_check",
+        json!({ "noteId": answered, "deadline": deadline, "keep": false }),
+    );
+    expect_stop(&h, "checkStop", &answered, None, &mut seen);
+
+    let unanswered = h.note("答えがなく止める", "");
+    h.ok("start_recording", json!({ "noteId": unanswered }));
+    let start = now_ms();
+    check_at(&h, start + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    check_at(&h, start + 63 * MIN);
+    expect_stop(&h, "checkUnanswered", &unanswered, None, &mut seen);
+
+    *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
+    let rejected = h.note("キーの誤り", "");
+    h.ok("start_recording", json!({ "noteId": rejected }));
+    wait_until("キーの誤りで停止", || (h.recording_state() == "idle").then_some(()));
+    expect_stop(&h, "authError", &rejected, None, &mut seen);
+    assert!(!h.debug_log_events("recording.error").is_empty());
+    *h.fixture.api.transcription_status.lock().unwrap() = None;
+
+    let quitting = h.note("終了で止める", "");
+    h.ok("start_recording", json!({ "noteId": quitting }));
+    let handle = h.app.handle().clone();
+    tauri::async_runtime::block_on(async move { crate::background::prepare_quit(&handle).await });
+    expect_stop(&h, "appQuit", &quitting, None, &mut seen);
+
+    h.ok("submit_debug_logs", json!({ "requestId": "reasons" }));
+    let requests = h.requests("/logs/v1/logs/kiroscribe");
+    assert_eq!(requests.len(), 1);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(requests[0].body.clone())).unwrap();
+    let mut logs = String::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let name = file.name().unwrap().to_string();
+        if name.starts_with("logs/") {
+            file.read_to_string(&mut logs).unwrap();
+        }
+    }
+    let submitted: Vec<String> = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["event"] == "recording.stopping")
+        .map(|line| line["fields"]["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(submitted, seen);
+    assert!(!logs.contains(TRANSCRIPT), "提出する zip に文字起こしの本文が入っている");
 }
 
 /// 「詳しい記録」がオンの間は、文字起こしの 1 回ごとの成否と時間も書く（文字起こしの本文は書かない）。
@@ -240,6 +370,7 @@ fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
     assert_eq!(env["settings"]["openaiKeyConfigured"], true);
     assert_eq!(env["settings"]["myNameSet"], true);
     assert!(all.contains("recording.started"), "ログのファイルが入っていない");
+    assert!(all.contains("\"reason\":\"userMain\""), "保存する zip に停止の理由が入っていない");
     // 書き出しを始めたことも書く
     assert_eq!(h.debug_log_events("log.bundle.saving").len(), 1);
 }
