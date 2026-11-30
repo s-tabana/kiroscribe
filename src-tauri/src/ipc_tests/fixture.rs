@@ -505,6 +505,23 @@ impl Harness {
             .unwrap_or_else(|err| panic!("{command} が失敗しました: {err}"))
     }
 
+    /// `label` のウィンドウから、画面の `invoke` と同じ経路でコマンドを呼ぶ。
+    pub fn call_from(&self, label: &str, command: &str, args: Value) -> Result<Value, String> {
+        let window = self
+            .app
+            .get_webview_window(label)
+            .unwrap_or_else(|| panic!("ウィンドウ {label} がありません"));
+        invoke(&window, command, args).map_err(|err| match err {
+            Value::String(message) => message,
+            other => panic!("{command}: 失敗の理由が文字列ではありません: {other}"),
+        })
+    }
+
+    pub fn ok_from(&self, label: &str, command: &str, args: Value) -> Value {
+        self.call_from(label, command, args)
+            .unwrap_or_else(|err| panic!("{label} から {command} が失敗しました: {err}"))
+    }
+
     /// 別のスレッドでコマンドを呼ぶ（終わるまで時間のかかるコマンドの途中で、ほかの操作をするため）。
     pub fn spawn(&self, command: &'static str, args: Value) -> std::thread::JoinHandle<Result<Value, String>> {
         let window = self.window.clone();
@@ -628,7 +645,7 @@ impl Drop for Harness {
         // 録音が残っていたら止める（音声のスレッドと文字起こしを、次のテストに持ち越さない）
         let handle = self.app.handle().clone();
         tauri::async_runtime::block_on(async move {
-            crate::recording::stop_now(&handle).await;
+            crate::recording::stop_now(&handle, crate::recording::StopReason::TestHarness).await;
         });
     }
 }

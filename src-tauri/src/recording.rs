@@ -16,9 +16,9 @@ use serde::Serialize;
 use serde_json::json;
 use tauri::{Emitter, Manager, State};
 
-use crate::background::{popup_recording_stopped, recording_changed, show_popup, PopupPayload};
+use crate::background::{popup_recording_stopped, recording_changed, show_popup, PopupPayload, MAIN_LABEL, POPUP_LABEL};
 use crate::error::{CmdResult, CommandError};
-use crate::runtime::AppHandle;
+use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
 
 pub const EVENT_STATUS: &str = "recording-status";
@@ -364,7 +364,7 @@ impl RecorderSink for TauriSink {
         let note_id = self.note_id.clone();
         // ここは文字起こしの処理の中なので、止めるのは別のタスクに任せる（停止は、この処理が終わるのを待つ）
         tauri::async_runtime::spawn(async move {
-            let Some(stopped) = stop_active(&app, Some(&note_id)).await else {
+            let Some(stopped) = stop_active(&app, Some(&note_id), StopReason::AuthError).await else {
                 return;
             };
             match stopped.auto {
@@ -572,6 +572,59 @@ pub async fn resume_recording(
     Ok(status)
 }
 
+/// 録音を止めた理由。`recording.stopping` の `reason` に書く。止め方は理由で変えない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// メイン画面の「停止」
+    UserMain,
+    /// トレイの「録音を停止」
+    UserTray,
+    /// ポップアップの「停止」
+    UserPopup,
+    /// メイン画面でもポップアップでもない画面からの停止
+    UserOther,
+    /// 会議の終了を検出した自動停止
+    MeetingEnded,
+    /// 1 時間を超えた確認で「止める」と答えた
+    CheckStop,
+    /// 1 時間を超えた確認に答えがなかった
+    CheckUnanswered,
+    /// API キーの誤りで文字起こしを続けられない
+    AuthError,
+    /// アプリの終了
+    AppQuit,
+    /// テストの後始末。製品の停止ではない
+    #[cfg(test)]
+    TestHarness,
+}
+
+impl StopReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserMain => "userMain",
+            Self::UserTray => "userTray",
+            Self::UserPopup => "userPopup",
+            Self::UserOther => "userOther",
+            Self::MeetingEnded => "meetingEnded",
+            Self::CheckStop => "checkStop",
+            Self::CheckUnanswered => "checkUnanswered",
+            Self::AuthError => "authError",
+            Self::AppQuit => "appQuit",
+            #[cfg(test)]
+            Self::TestHarness => "testHarness",
+        }
+    }
+
+    /// `stop_recording` を呼んだ画面から、利用者の停止の理由を決める。
+    pub(crate) fn from_label(label: &str) -> Self {
+        match label {
+            MAIN_LABEL => Self::UserMain,
+            POPUP_LABEL => Self::UserPopup,
+            _ => Self::UserOther,
+        }
+    }
+}
+
 /// 止めた録音。
 pub struct Stopped {
     pub note_id: String,
@@ -584,7 +637,8 @@ pub(crate) struct TakenRecording(ActiveRecording);
 
 /// 録音を止め、残りの文字起こしが終わるまで待つ。録音していなければ `None`。
 /// `only_note` を渡したときは、そのノートの録音だけを止める（その間に始まった別のノートの録音には触れない）。
-pub async fn stop_active(app: &AppHandle, only_note: Option<&str>) -> Option<Stopped> {
+/// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
+pub async fn stop_active(app: &AppHandle, only_note: Option<&str>, reason: StopReason) -> Option<Stopped> {
     let recorder = app.state::<RecorderState>();
     let taken = {
         let mut active = recorder.active.lock().await;
@@ -597,11 +651,12 @@ pub async fn stop_active(app: &AppHandle, only_note: Option<&str>) -> Option<Sto
             None
         }
     }?;
-    Some(finish_stop(app, taken).await)
+    Some(finish_stop(app, taken, reason).await)
 }
 
 /// 取り出した録音を止め、残りの文字起こしが終わるまで待つ。
-pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording) -> Stopped {
+/// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
+pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording, reason: StopReason) -> Stopped {
     let recorder = app.state::<RecorderState>();
     let TakenRecording(recording) = taken;
     emit_status(app, &recorder.status().await);
@@ -614,7 +669,12 @@ pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording) -> Stopp
     crate::debug::info(
         app,
         "recording.stopping",
-        json!({ "noteId": recording.note_id, "auto": recording.auto, "elapsedMs": elapsed_ms }),
+        json!({
+            "noteId": recording.note_id,
+            "auto": recording.auto,
+            "elapsedMs": elapsed_ms,
+            "reason": reason.as_str(),
+        }),
     );
     let finishing_since = std::time::Instant::now();
     let stats = recording.stats.clone();
@@ -647,21 +707,59 @@ pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording) -> Stopp
 }
 
 /// 録音を止め、残りの文字起こしが終わるまで待ってから、いまの状態を返す。
-pub async fn stop_now(app: &AppHandle) -> RecordingStatus {
-    stop_active(app, None).await;
+/// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
+pub async fn stop_now(app: &AppHandle, reason: StopReason) -> RecordingStatus {
+    stop_active(app, None, reason).await;
     app.state::<RecorderState>().status().await
 }
 
-/// 利用者が録音を止めた（メインウィンドウの「停止」とトレイの「録音を停止」）。
+/// 利用者が録音を止めた（メイン画面の「停止」、トレイの「録音を停止」、ポップアップの「停止」）。
+/// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
 /// ポップアップがその録音を知らせていたら（自動で始めた録音・会議が終わったかの確認）、停止の表示にする。
-pub async fn stop_by_user(app: &AppHandle) -> RecordingStatus {
-    if let Some(stopped) = stop_active(app, None).await {
+pub async fn stop_by_user(app: &AppHandle, reason: StopReason) -> RecordingStatus {
+    if let Some(stopped) = stop_active(app, None, reason).await {
         popup_recording_stopped(app, &stopped.note_id);
     }
     app.state::<RecorderState>().status().await
 }
 
 #[tauri::command]
-pub async fn stop_recording(app: AppHandle) -> CmdResult<RecordingStatus> {
-    Ok(stop_by_user(&app).await)
+pub async fn stop_recording(app: AppHandle, webview: tauri::Webview<Runtime>) -> CmdResult<RecordingStatus> {
+    Ok(stop_by_user(&app, StopReason::from_label(webview.label())).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StopReason;
+    use crate::background::{MAIN_LABEL, POPUP_LABEL};
+
+    /// 画面の名前と、ログに書く停止の理由が対応する。理由の文字列は、入口ごとに重ならない。
+    // [LOG-006]
+    #[test]
+    fn stop_reasons_name_each_entry_once() {
+        assert_eq!(StopReason::from_label(MAIN_LABEL), StopReason::UserMain);
+        assert_eq!(StopReason::from_label(POPUP_LABEL), StopReason::UserPopup);
+        assert_eq!(StopReason::from_label("other"), StopReason::UserOther);
+
+        let named = [
+            (StopReason::UserMain, "userMain"),
+            (StopReason::UserTray, "userTray"),
+            (StopReason::UserPopup, "userPopup"),
+            (StopReason::UserOther, "userOther"),
+            (StopReason::MeetingEnded, "meetingEnded"),
+            (StopReason::CheckStop, "checkStop"),
+            (StopReason::CheckUnanswered, "checkUnanswered"),
+            (StopReason::AuthError, "authError"),
+            (StopReason::AppQuit, "appQuit"),
+            (StopReason::TestHarness, "testHarness"),
+        ];
+        let texts: Vec<&str> = named.iter().map(|(_, text)| *text).collect();
+        let mut unique = texts.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), texts.len(), "{texts:?}");
+        for (reason, text) in named {
+            assert_eq!(reason.as_str(), text);
+        }
+    }
 }
