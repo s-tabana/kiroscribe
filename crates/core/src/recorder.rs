@@ -14,14 +14,18 @@ use crate::audio::chunker::{Chunk, Chunker, ChunkerConfig};
 use crate::audio::dsp::{rms, Resampler};
 use crate::audio::wav::encode_wav_mono_i16;
 use crate::audio::TARGET_SAMPLE_RATE;
+use serde_json::{json, Map, Value};
+
 use crate::error::CoreError;
 use crate::retry::{retry_async, RetryPolicy};
-use crate::transcribe::{clean_transcript, context_tail, Transcribe};
+use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
 
 /// 録音の結果を受け取る側（アプリでは DB 保存と画面への通知）。
 pub trait RecorderSink: Send + Sync {
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String);
+    /// 文字起こし 1 件の結果（保存したか、捨てたか）。本文は渡さない。
+    fn on_transcript_observed(&self, _observation: TranscriptObservation) {}
     /// 入力レベル（0.0〜1.0 目安）。約 0.1 秒ごと。
     fn on_level(&self, speaker: Speaker, level: f32);
     /// 録音は続けられるが知らせるべき問題。
@@ -50,6 +54,39 @@ pub struct TranscribeJob {
     pub started_at: i64,
     pub ended_at: i64,
     pub wav: Vec<u8>,
+    /// 同じ発話を時間で分割した続き（TRN-004）なら true。
+    pub continues_utterance: bool,
+}
+
+/// 文字起こし 1 件の記録。本文と `prompt` の文字列は持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptObservation {
+    pub speaker: Speaker,
+    pub started_at: i64,
+    pub ended_at: i64,
+    /// 前後の空白を除いた文字数
+    pub chars: usize,
+    /// 送った `prompt` の文字数。送っていないときは 0
+    pub prompt_chars: usize,
+    /// 捨てた理由。保存したときは `None`
+    pub dropped: Option<TranscriptDrop>,
+}
+
+impl TranscriptObservation {
+    /// デバッグ用のログに書く値。本文と `prompt` の文字列は入れない。
+    pub fn log_fields(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("speaker".into(), json!(self.speaker.as_str()));
+        fields.insert("startedAt".into(), json!(self.started_at));
+        fields.insert("endedAt".into(), json!(self.ended_at));
+        fields.insert("chars".into(), json!(self.chars));
+        fields.insert("promptChars".into(), json!(self.prompt_chars));
+        fields.insert(
+            "dropped".into(),
+            self.dropped.map(|reason| Value::String(reason.as_str().into())).unwrap_or(Value::Null),
+        );
+        fields
+    }
 }
 
 /// 実時間より音声が遅れたとみなす差。これを超えたら無音を補う。
@@ -174,6 +211,7 @@ impl SourceProcessor {
             started_at: to_ms(chunk.start_sample),
             ended_at: to_ms(chunk.end_sample()),
             wav: encode_wav_mono_i16(&chunk.samples, TARGET_SAMPLE_RATE),
+            continues_utterance: chunk.continues_utterance,
         };
         self.sink.on_speech(job.speaker, job.ended_at);
         // 受け手が先に終わっている（停止処理中）なら捨ててよい
@@ -235,12 +273,15 @@ pub async fn run_transcription_worker_shared(
     policy: RetryPolicy,
     auth_failed: Arc<AtomicBool>,
 ) {
-    let mut context = String::new();
+    let mut previous_saved = String::new();
+    // 時間で分割した続きに渡す、直前のチャンクの本文。保存していないときは渡さない。
+    let mut previous_chunk: Option<String> = None;
     while let Some(job) = jobs.recv().await {
         if auth_failed.load(Ordering::SeqCst) {
             continue;
         }
-        let prompt = (!context.is_empty()).then(|| context.clone());
+        let prompt = continuation_prompt(job.continues_utterance, previous_chunk.as_deref());
+        let prompt_chars = prompt.as_ref().map(|text| text.chars().count()).unwrap_or(0);
         let result = retry_async(
             &policy,
             || transcriber.transcribe(job.wav.clone(), prompt.clone()),
@@ -249,12 +290,27 @@ pub async fn run_transcription_worker_shared(
         .await;
         match result {
             Ok(text) => {
-                if let Some(text) = clean_transcript(&text) {
-                    context = context_tail(&format!("{context}{text}"), 200);
-                    sink.on_transcript(job.speaker, job.started_at, job.ended_at, text);
+                let duration_ms = job.ended_at.saturating_sub(job.started_at);
+                let decision = decide_transcript(&text, transcriber.language(), &previous_saved, duration_ms);
+                sink.on_transcript_observed(TranscriptObservation {
+                    speaker: job.speaker,
+                    started_at: job.started_at,
+                    ended_at: job.ended_at,
+                    chars: text.trim().chars().count(),
+                    prompt_chars,
+                    dropped: decision.as_ref().err().copied(),
+                });
+                match decision {
+                    Ok(text) => {
+                        previous_saved = text.clone();
+                        previous_chunk = Some(text.clone());
+                        sink.on_transcript(job.speaker, job.started_at, job.ended_at, text);
+                    }
+                    Err(_) => previous_chunk = None,
                 }
             }
             Err(err @ CoreError::Api { status: 401 | 403, .. }) => {
+                previous_chunk = None;
                 // キーが無効なら以降も失敗するので、一度だけ知らせて残りは送らない
                 // （もう一方の音源が先に知らせていたら、重ねて知らせない）
                 if !auth_failed.swap(true, Ordering::SeqCst) {
@@ -263,11 +319,14 @@ pub async fn run_transcription_worker_shared(
                     ));
                 }
             }
-            Err(err) => sink.on_error(format!(
-                "{}の発話（{}〜）を文字起こしできませんでした: {err}",
-                job.speaker.label(),
-                clock_label(job.started_at)
-            )),
+            Err(err) => {
+                previous_chunk = None;
+                sink.on_error(format!(
+                    "{}の発話（{}〜）を文字起こしできませんでした: {err}",
+                    job.speaker.label(),
+                    clock_label(job.started_at)
+                ));
+            }
         }
     }
 }
@@ -280,7 +339,7 @@ mod tests {
 
     use super::*;
     use crate::error::Result;
-    use crate::transcribe::BoxFuture;
+    use crate::transcribe::{BoxFuture, SHORT_REPEAT_MS};
 
     #[derive(Default)]
     struct TestSink {
@@ -288,6 +347,7 @@ mod tests {
         levels: Mutex<Vec<(Speaker, f32)>>,
         errors: Mutex<Vec<String>>,
         speech: Mutex<Vec<(Speaker, i64)>>,
+        observations: Mutex<Vec<TranscriptObservation>>,
     }
 
     impl RecorderSink for TestSink {
@@ -296,6 +356,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((speaker, started_at, ended_at, text));
+        }
+        fn on_transcript_observed(&self, observation: TranscriptObservation) {
+            self.observations.lock().unwrap().push(observation);
         }
         fn on_level(&self, speaker: Speaker, level: f32) {
             self.levels.lock().unwrap().push((speaker, level));
@@ -316,6 +379,10 @@ mod tests {
     }
 
     impl Transcribe for FakeTranscriber {
+        fn language(&self) -> &str {
+            ""
+        }
+
         fn transcribe(&self, wav: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, Result<String>> {
             Box::pin(async move {
                 assert_eq!(&wav[0..4], b"RIFF");
@@ -509,12 +576,13 @@ mod tests {
             started_at,
             ended_at: started_at + 1_000,
             wav: encode_wav_mono_i16(&[0.0; 16], TARGET_SAMPLE_RATE),
+            continues_utterance: false,
         }
     }
 
     // [TRN-010][TRN-011]
     #[tokio::test]
-    async fn worker_transcribes_in_order_with_context() {
+    async fn worker_transcribes_separate_utterances_in_order_without_prompt() {
         let (tx, rx) = mpsc::unbounded_channel();
         let transcriber = Arc::new(FakeTranscriber::default());
         let sink = Arc::new(TestSink::default());
@@ -531,11 +599,8 @@ mod tests {
                 (Speaker::Them, T0 + 2_000, T0 + 3_000, "発話2。".to_string()),
             ]
         );
-        // 2 回目には直前の発話が文脈として渡る
-        assert_eq!(
-            *transcriber.calls.lock().unwrap(),
-            vec![None, Some("発話1。".to_string())]
-        );
+        // 無音で区切った発話には、直前の文を prompt として渡さない
+        assert_eq!(*transcriber.calls.lock().unwrap(), vec![None, None]);
     }
 
     // [TRN-014]
@@ -575,5 +640,150 @@ mod tests {
         assert_eq!(transcriber.calls.lock().unwrap().len(), 4);
         assert_eq!(sink.errors.lock().unwrap().len(), 2);
         assert!(sink.errors.lock().unwrap()[0].starts_with("自分の発話"));
+    }
+
+    /// 決めた文を順に返す偽の文字起こし。渡した `prompt` を記録する。
+    struct Scripted {
+        language: &'static str,
+        replies: Mutex<Vec<String>>,
+        prompts: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Transcribe for Scripted {
+        fn language(&self) -> &str {
+            self.language
+        }
+
+        fn transcribe(&self, _: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move {
+                self.prompts.lock().unwrap().push(prompt);
+                Ok(self.replies.lock().unwrap().remove(0))
+            })
+        }
+    }
+
+    fn timed(started_at: i64, duration_ms: i64, continues_utterance: bool) -> TranscribeJob {
+        TranscribeJob {
+            speaker: Speaker::Me,
+            started_at,
+            ended_at: started_at + duration_ms,
+            wav: encode_wav_mono_i16(&[0.0; 16], TARGET_SAMPLE_RATE),
+            continues_utterance,
+        }
+    }
+
+    async fn run_scripted(
+        language: &'static str,
+        jobs: Vec<TranscribeJob>,
+        replies: &[&str],
+    ) -> (Arc<Scripted>, Arc<TestSink>) {
+        let transcriber = Arc::new(Scripted {
+            language,
+            replies: Mutex::new(replies.iter().map(|text| (*text).to_string()).collect()),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(TestSink::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        for job in jobs {
+            tx.send(job).unwrap();
+        }
+        drop(tx);
+        run_transcription_worker(rx, transcriber.clone(), sink.clone(), fast_policy()).await;
+        (transcriber, sink)
+    }
+
+    fn saved_texts(sink: &TestSink) -> Vec<String> {
+        sink.transcripts.lock().unwrap().iter().map(|item| item.3.clone()).collect()
+    }
+
+    // [TRN-012][LOG-010]
+    #[tokio::test]
+    async fn worker_drops_short_repeats_and_records_the_reason_without_text() {
+        let sentence = "見積もりは来週です。";
+        let (_, sink) = run_scripted(
+            "ja",
+            vec![
+                timed(T0, 5_000, false),
+                timed(T0 + 6_000, 900, false),
+                timed(T0 + 8_000, SHORT_REPEAT_MS, false),
+                timed(T0 + 12_000, 800, false),
+            ],
+            &[sentence, sentence, sentence, "別の文です。"],
+        )
+        .await;
+        assert_eq!(
+            saved_texts(&sink),
+            vec![sentence.to_string(), sentence.to_string(), "別の文です。".to_string()]
+        );
+        let observations = sink.observations.lock().unwrap().clone();
+        assert_eq!(
+            observations.iter().map(|item| item.dropped).collect::<Vec<_>>(),
+            vec![None, Some(TranscriptDrop::RepeatedShort), None, None]
+        );
+        assert_eq!(observations[1].prompt_chars, 0);
+        assert_eq!(observations[1].chars, sentence.trim().chars().count());
+        let logged = serde_json::to_string(&observations[1].log_fields()).unwrap();
+        assert!(!logged.contains("見積もり"), "{logged}");
+        assert_eq!(observations[1].log_fields()["dropped"], "repeatedShort");
+        assert_eq!(observations[1].log_fields()["speaker"], "me");
+    }
+
+    // [TRN-012]
+    #[tokio::test]
+    async fn worker_drops_unexpected_script_only_for_japanese() {
+        let arabic = "مرحبا";
+        let (_, sink) = run_scripted(
+            "ja",
+            vec![timed(T0, 1_200, false), timed(T0 + 2_000, 2_000, false), timed(T0 + 5_000, 2_000, false)],
+            &[arabic, "Zoom", "会議です"],
+        )
+        .await;
+        assert_eq!(saved_texts(&sink), vec!["Zoom".to_string(), "会議です".to_string()]);
+        assert_eq!(sink.observations.lock().unwrap()[0].dropped, Some(TranscriptDrop::UnexpectedScript));
+        let logged = serde_json::to_string(&sink.observations.lock().unwrap()[0].log_fields()).unwrap();
+        assert!(!logged.contains(arabic), "{logged}");
+
+        let (_, sink) = run_scripted("", vec![timed(T0, 1_200, false)], &[arabic]).await;
+        assert_eq!(saved_texts(&sink), vec![arabic.to_string()]);
+        assert_eq!(sink.observations.lock().unwrap()[0].dropped, None);
+    }
+
+    // [TRN-010]
+    #[tokio::test]
+    async fn worker_passes_prompt_only_for_a_split_continuation() {
+        let first = "あ".repeat(250);
+        let second = "い".repeat(150);
+        let third = "う".repeat(10);
+        let (transcriber, sink) = run_scripted(
+            "ja",
+            vec![
+                timed(T0, 25_000, false),
+                timed(T0 + 25_000, 25_000, true),
+                timed(T0 + 50_000, 25_000, true),
+                timed(T0 + 80_000, 2_000, false),
+            ],
+            &[&first, &second, &third, "別の発話"],
+        )
+        .await;
+        let prompts = transcriber.prompts.lock().unwrap().clone();
+        assert_eq!(prompts[0], None);
+        assert_eq!(prompts[1].as_deref(), Some("あ".repeat(200).as_str()));
+        assert_eq!(prompts[2].as_deref(), Some(second.as_str()), "直前のチャンクだけで、それより前は渡さない");
+        assert_eq!(prompts[3], None);
+        assert_eq!(sink.observations.lock().unwrap()[1].prompt_chars, 200);
+        assert_eq!(sink.observations.lock().unwrap()[3].prompt_chars, 0);
+        assert_eq!(saved_texts(&sink).len(), 4);
+
+        // 続きの直前のチャンクを捨てたときは、その次の続きにも prompt を渡さない
+        let (transcriber, _) = run_scripted(
+            "ja",
+            vec![timed(T0, 25_000, false), timed(T0 + 25_000, 25_000, true), timed(T0 + 50_000, 25_000, true)],
+            &["長い発話です", "مرحبا", "続きです"],
+        )
+        .await;
+        assert_eq!(
+            transcriber.prompts.lock().unwrap().clone(),
+            vec![None, Some("長い発話です".to_string()), None]
+        );
     }
 }

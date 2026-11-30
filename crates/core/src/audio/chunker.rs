@@ -58,6 +58,8 @@ pub struct Chunk {
     pub start_sample: u64,
     pub samples: Vec<f32>,
     pub speech_ms: u32,
+    /// 最大長で切った同じ発話の続きなら true。無音で区切った発話は false。
+    pub continues_utterance: bool,
 }
 
 impl Chunk {
@@ -78,6 +80,8 @@ pub struct Chunker {
     silence_frames: u32,
     recent_levels: Vec<f32>,
     recent_index: usize,
+    /// 直前のチャンクを最大長で切り、発話が続いている。次に確定するチャンクが続きになる。
+    next_continues: bool,
 }
 
 impl Chunker {
@@ -94,6 +98,7 @@ impl Chunker {
             silence_frames: 0,
             recent_levels: Vec::with_capacity(cfg.noise_window_frames),
             recent_index: 0,
+            next_continues: false,
             cfg,
         }
     }
@@ -158,6 +163,8 @@ impl Chunker {
                     let excess = self.current.len() - preroll;
                     self.current.drain(..excess);
                     self.current_start += excess as u64;
+                    // 語頭用に残す長さを超える無音が空いたら、前の発話の続きではない
+                    self.next_continues = false;
                 }
             }
             return None;
@@ -179,14 +186,20 @@ impl Chunker {
         }
         if length_ms >= self.cfg.max_chunk_ms {
             let chunk = self.finalize(false);
-            // 話の途中で切った場合は、次のチャンクも発話中として続ける
+            // 話の途中で切った場合は、次のチャンクも発話中として続ける。
+            // 切った瞬間のフレームが弱くても、間が空かなければ同じ発話の続きにする。
             self.in_speech = is_speech;
+            self.next_continues = chunk.is_some();
             return chunk;
         }
         None
     }
 
     fn finalize(&mut self, trim_trailing_silence: bool) -> Option<Chunk> {
+        let continues_utterance = self.next_continues;
+        if trim_trailing_silence {
+            self.next_continues = false;
+        }
         let mut samples = std::mem::take(&mut self.current);
         let start = self.current_start;
 
@@ -214,6 +227,7 @@ impl Chunker {
             start_sample: start,
             samples,
             speech_ms,
+            continues_utterance,
         })
     }
 
@@ -231,6 +245,7 @@ impl Chunker {
             self.consumed += partial.len() as u64;
             self.current.clear();
             self.current_start = self.consumed;
+            self.next_continues = false;
             None
         }
     }
@@ -244,6 +259,7 @@ impl Chunker {
         self.in_speech = false;
         self.speech_frames = 0;
         self.silence_frames = 0;
+        self.next_continues = false;
     }
 }
 
@@ -266,7 +282,13 @@ mod tests {
         tone(seconds, amp)
             .into_iter()
             .enumerate()
-            .map(|(i, s)| if (i * 1000 / RATE) % 300 < 200 { s } else { s * 0.02 })
+            .map(|(i, s)| {
+                if (i * 1000 / RATE) % 300 < 200 {
+                    s
+                } else {
+                    s * 0.02
+                }
+            })
             .collect()
     }
 
@@ -313,7 +335,15 @@ mod tests {
 
         let mut c = Chunker::new(ChunkerConfig::default());
         let chunks = run(&mut c, &audio);
-        assert_eq!(chunks.len(), 2, "{:?}", chunks.iter().map(|c| (sec(c.start_sample), sec(c.end_sample()))).collect::<Vec<_>>());
+        assert_eq!(
+            chunks.len(),
+            2,
+            "{:?}",
+            chunks
+                .iter()
+                .map(|c| (sec(c.start_sample), sec(c.end_sample())))
+                .collect::<Vec<_>>()
+        );
 
         // 語頭の前に約 0.3 秒の余白、語尾の後に約 0.2 秒の余白
         assert!((sec(chunks[0].start_sample) - 0.7).abs() < 0.05);
@@ -321,6 +351,7 @@ mod tests {
         assert!((sec(chunks[1].start_sample) - 3.4).abs() < 0.05);
         assert!((sec(chunks[1].end_sample()) - 5.9).abs() < 0.06);
         assert!(chunks[1].speech_ms >= 1_900);
+        assert!(chunks.iter().all(|chunk| !chunk.continues_utterance));
     }
 
     // [TRN-004]
@@ -336,6 +367,30 @@ mod tests {
         assert_eq!(chunks[0].end_sample(), chunks[1].start_sample);
         assert_eq!(chunks[1].end_sample(), chunks[2].start_sample);
         assert!((sec(chunks[2].end_sample()) - 60.0).abs() < 0.05);
+        assert!(!chunks[0].continues_utterance);
+        assert!(chunks[1].continues_utterance && chunks[2].continues_utterance);
+    }
+
+    // [TRN-004]
+    #[test]
+    fn silence_after_a_split_starts_a_new_utterance() {
+        let cfg = ChunkerConfig {
+            max_chunk_ms: 2_000,
+            ..ChunkerConfig::default()
+        };
+        let mut c = Chunker::new(cfg);
+        let mut audio = speechlike(5.0, 0.3);
+        audio.extend(silence(1.5));
+        audio.extend(speechlike(1.6, 0.3));
+        audio.extend(silence(1.5));
+        let chunks = run(&mut c, &audio);
+        assert!(chunks.len() >= 3, "{}", chunks.len());
+        assert!(!chunks[0].continues_utterance);
+        assert!(chunks.iter().any(|chunk| chunk.continues_utterance));
+        assert!(
+            !chunks.last().unwrap().continues_utterance,
+            "無音のあとの発話は続きではない"
+        );
     }
 
     // [TRN-002]
@@ -370,7 +425,15 @@ mod tests {
 
         let mut c = Chunker::new(ChunkerConfig::default());
         let chunks = run(&mut c, &audio);
-        assert_eq!(chunks.len(), 1, "{:?}", chunks.iter().map(|c| (sec(c.start_sample), sec(c.end_sample()))).collect::<Vec<_>>());
+        assert_eq!(
+            chunks.len(),
+            1,
+            "{:?}",
+            chunks
+                .iter()
+                .map(|c| (sec(c.start_sample), sec(c.end_sample())))
+                .collect::<Vec<_>>()
+        );
         assert!((sec(chunks[0].start_sample) - 2.7).abs() < 0.1);
         assert!(chunks[0].speech_ms >= 1_300);
     }

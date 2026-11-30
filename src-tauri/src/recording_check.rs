@@ -13,7 +13,7 @@ use crate::background::{
 };
 use crate::error::CmdResult;
 use crate::meeting_watch::MeetingState;
-use crate::recording::{finish_stop, Answer, CheckStep, RecorderState};
+use crate::recording::{finish_stop, Answer, CheckStep, RecorderState, StopReason};
 use crate::runtime::AppHandle;
 
 /// 確かめる処理を進める間隔（確かめる間隔・答えを待つ時間は、kiroscribe_core::recording_check の決まり）
@@ -70,7 +70,7 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
         }),
     );
     if let Some(taken) = taken {
-        finish_stop(app, taken).await;
+        finish_stop(app, taken, StopReason::CheckUnanswered).await;
         stopped_unanswered(app, &step);
     }
 }
@@ -124,7 +124,7 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
         crate::debug::info(&app, "recording.check.answered", serde_json::json!({ "noteId": note_id, "keep": false }));
         match recorder.take_for_answer(&note_id, deadline).await {
             Answer::Applied(taken) => {
-                let stopped = finish_stop(&app, taken).await;
+                let stopped = finish_stop(&app, taken, StopReason::CheckStop).await;
                 // 保存が終わってから、ポップアップを停止の表示にする
                 popup_recording_stopped(&app, &stopped.note_id);
                 return Ok(());

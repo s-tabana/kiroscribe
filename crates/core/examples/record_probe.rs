@@ -42,6 +42,10 @@ impl RecorderSink for PrintSink {
 struct DryRun;
 
 impl Transcribe for DryRun {
+    fn language(&self) -> &str {
+        ""
+    }
+
     fn transcribe(&self, wav: Vec<u8>, _prompt: Option<String>) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { Ok(format!("（WAV {} KB）", wav.len() / 1024)) })
     }

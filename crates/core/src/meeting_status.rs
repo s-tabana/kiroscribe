@@ -218,6 +218,17 @@ fn extension_state(versions: &[String], bundled: &str) -> (BrowserExtensionState
     (BrowserExtensionState::Connected, shown.cloned())
 }
 
+/// 同梱の `manifest.json` から、拡張機能の版を読む。空や JSON でないときは `None`。
+pub fn manifest_version(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let version = value.get("version")?.as_str()?.trim();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.to_string())
+    }
+}
+
 /// `hello` の版が同梱より古いか。数字と点以外の版は、古いとはみなさない。
 fn version_older(hello: &str, bundled: &str) -> bool {
     let Some(hello) = parse_version(hello) else {
@@ -465,8 +476,19 @@ mod tests {
 
     // [MTG-062]
     #[test]
+    fn manifest_version_reads_the_bundled_extension() {
+        assert_eq!(manifest_version(r#"{"version":"0.5.1"}"#).as_deref(), Some("0.5.1"));
+        assert_eq!(manifest_version(r#"{"version":" 0.5.1 "}"#).as_deref(), Some("0.5.1"));
+        assert_eq!(manifest_version(r#"{"version":"  "}"#), None);
+        assert_eq!(manifest_version("not json"), None);
+    }
+
+    // [MTG-062]
+    #[test]
     fn version_compare_uses_numbers_and_ignores_unparsed_text() {
         assert!(version_older("0.4.2", "0.4.3"));
+        assert!(version_older("0.5.0", "0.5.1"));
+        assert!(!version_older("0.5.1", "0.5.1"));
         assert!(!version_older("0.4.3", "0.4.3"));
         assert!(!version_older("0.4.10", "0.4.3"));
         assert!(version_older("0.4", "0.4.3"));

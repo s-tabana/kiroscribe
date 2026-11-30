@@ -67,6 +67,40 @@ Slack はログとマイクのどちらから候補を作っても、同じ識�
 `world: MAIN` は、Chrome 111 以降と Firefox 128 以降で使えます。
 Zen は Gecko 160 のため、使えます（オーナーの PC で確認。2026-11-29）。
 
+### ページから isolated への受け渡し
+
+MAIN は、ページの `window.postMessage` でマイクの数と接続中の数を送ります。
+isolated は、`window` の `message` だけを背景へ渡します。
+渡す条件は、`event.source` が `window` であることです。
+
+Firefox の content script では、`globalThis` は `window` と別のオブジェクトです。
+`globalThis` は `window` を継承します。
+このオブジェクトで受けると、MAIN の `message` は比較に合わず、捨てられます。
+Chromium 系と Firefox 系のどちらも、受け側は `window` にします。
+
+スクリプトの先頭で、その時点の `window.addEventListener` を変数に取り、その関数で登録します。
+マニフェストの `run_at` は `document_start` です。
+Chrome では、`document_start` はページのほかのスクリプトより前です。
+登録のあとで `window.addEventListener` を差し替えても、登録済みの受け手は残ります。
+content script は、ページが差し替えた組み込みのプロパティではなく、元のプロパティを見ます。
+
+### ほかのスクリプトとの共存
+
+`getUserMedia` と `RTCPeerConnection` は、この拡張機能が包んだ関数だけを再入とみなします。
+包んだ関数には、`Symbol.for` の印を付けます。
+印がある関数は、重ねて包みません。
+ページの `__kiroscribeMeetingSignals` があっても、それだけでは戻りません。
+ほかのスクリプトが先に `getUserMedia` を包んでいても、その外側を包みます。
+返った音声トラックは、そのフレームの集まりへ 1 回だけ入れます。
+
+包んだあとで、`__kiroscribeMeetingSignals` を立てます。
+同じ旗を見る古いコピーは、そこで戻ります。
+この拡張機能の判定には、その旗を使いません。
+
+`world: MAIN` は、ページと JavaScript の世界を共有します。
+ページは、印と旗を読めます。
+文字列の旗だけで戻ると、この拡張機能が包んでいなくても数を送りません。
+
 ### 通知の形
 
 | 種類 | 送る時 | 中身 |
@@ -164,9 +198,9 @@ Brave は、`Software\Chromium` か `Software\Google\Chrome` のどちらかを�
 | Zen・Firefox | 同梱の `browser-extension/signed/kiroscribe-meeting-signals.xpi` を、`about:addons` の「ファイルからアドオンをインストール」で入れる | 署名があるので残る |
 
 - 拡張機能の ID は固定する（Chromium 系は `manifest.json` の `key`、Firefox 系は `browser_specific_settings.gecko.id`）。
-- 製品の版を上げるときと、拡張機能の中身を変えるときは、`manifest.json` の `version` を `package.json` と同じにしてから `node scripts/sign-browser-extension.mjs` で署名し直し、できた xpi を同じ変更でリポジトリに置く。手順は [development.md](development.md) の「Zen の署名」です。
+- 拡張機能の中身を変えるときは、`manifest.json` の `version` を上げてから `node scripts/sign-browser-extension.mjs` で署名し直し、できた xpi を同じ変更でリポジトリに置く。アプリの版とは別に上げる。addons.mozilla.org は、同じ版を署名し直せないためです。手順は [development.md](development.md) の「Zen の署名」です。
 - CI は、署名済みの xpi の中身と、拡張機能のソースが一致することを確かめる。
-- 拡張機能が `hello` で送る版が同梱の版より古いときは、設定の画面で知らせる。
+- 拡張機能が `hello` で送る版が、同梱の `manifest.json` の `version` より古いときは、設定の画面で知らせる。この版は、アプリの版とは限らない。
 
 Firefox の通常の版は、署名の無い拡張機能を、一時的なアドオンとしてしか入れません。
 Chrome の Windows 版は、レジストリで入れさせる拡張機能を、Chrome ウェブストアのものに限ります。
@@ -281,6 +315,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 - 様子には、再生に要る値（フレームの番号、ブラウザのプロセス ID と起動時刻と終わったこと、参加の行より前から slack.exe が動いているか）を含める。
 - 窓やタブの題、URL のパスとクエリ、Slack のチームやチャンネルの ID、ログの行の本文、フルパスは残さない。
 - 源を足すときは、記録に欄を足す。欄の無い記録は、その源の信号が無かったものとして再生する。
+- 会議の終了で自動の録音を止めたときは、デバッグ用のログの `recording.stopping` の `reason` に `meetingEnded` を書く（ほかの止め方の値は [LOG-006](spec/log.md)）。
 
 記録の形の名前は `kiroscribe-meeting-signals/1` です。
 これより前の形（`kiroscribe-meeting-record/…`）の記録は、再生しません。
@@ -308,7 +343,7 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 
 ## 出典
 
-確認日は、すべて 2026-11-29 です。
+確認日は、行に書いていないものは 2026-11-29 です。
 
 | 事実 | 出典 |
 | --- | --- |
@@ -320,6 +355,10 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 | Firefox は登録先を `Software\Mozilla` に決め打ちしている。Zen のソースに、この部分の変更は無い | Firefox のソース `toolkit/components/extensions/NativeManifests.sys.mjs`（main） https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeManifests.sys.mjs 、Zen のソース https://github.com/zen-browser/desktop （`NativeManifests` を含むのは型の定義のファイルだけ） |
 | Firefox 系の背景のスクリプトは、休むときにポートを閉じる。ポートでは休むのを止められない | MDN「Background scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts |
 | `world: MAIN` は Chrome 111・Firefox 128 から | MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts 、browser-compat-data `webextensions/manifest/content_scripts.json` |
+| Firefox の content script では、`globalThis` は `window` と別のオブジェクトで、`window` を継承する。ページが組み込みの DOM プロパティを差し替えても、content script からは元のプロパティが見える | MDN「Content scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts （確認日 2026-11-30） |
+| ページと content script の受け渡しは、`window.postMessage` と `window.addEventListener` を使い、`event.source === window` で確かめる | MDN「Content scripts」の「Communicating with the web page」（確認日 2026-11-30）。Chrome も同じ比較の例を示す。Chrome for Developers「Content scripts」 https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts （確認日 2026-11-30） |
+| Chrome の `document_start` は、CSS のあと、ページのほかのスクリプトより前に注入する。MDN の `run_at` の `document_start` は、`loading` で DOM の読み込み中 | Chrome for Developers「Content scripts」（確認日 2026-11-30）。MDN「content_scripts」 https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts （確認日 2026-11-30） |
+| `world: MAIN` はページと JavaScript の世界を共有する。ページは、そのスクリプトを読んで干渉できる | MDN「content_scripts」の `world`（確認日 2026-11-30） |
 | トラックが `stop()` 以外の理由で終わったときだけ、`ended` のイベントを出す | W3C「Media Capture and Streams」（Candidate Recommendation Draft 2026-11-19） https://www.w3.org/TR/mediacapture-streams/ |
 | WebRTC を使っていない（接続を持たない）ページを 5 分を超えて隠すと、連なったタイマーを 1 分に 1 回まで間引く | Chrome for Developers「Heavy throttling of chained JS timers beginning in Chrome 88」 https://developer.chrome.com/blog/timer-throttling-in-chrome-88 |
 | Firefox の通常の版は、署名の無い拡張機能を入れない。addons.mozilla.org で「自分で配る」（unlisted）の署名を受けられ、利用者はファイルから入れられる | Firefox Extension Workshop「Signing and distribution overview」 https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/ 、「Self-distribution」 https://extensionworkshop.com/documentation/publish/self-distribution/ |
