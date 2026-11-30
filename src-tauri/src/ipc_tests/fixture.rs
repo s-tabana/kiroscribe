@@ -5,6 +5,7 @@
 //! 外部の API は手元の模擬サーバー（wiremock）、音声は模擬の取り込み（発話に似た合成音）に差し替わる。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,8 +27,8 @@ use crate::state::AppState;
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 pub(super) const OPENAI_KEY: &str = "sk-test-openai";
 pub(super) const ANTHROPIC_KEY: &str = "sk-ant-test";
-/// 文字起こしの模擬サーバーが返す文
-pub(super) const TRANSCRIPT: &str = "来週の予定を確認します。";
+/// 文字起こしの模擬サーバーが返す文の共通部分。呼び出しごとに番号を足して、同じ文が続かないようにする。
+pub(super) const TRANSCRIPT: &str = "来週の予定を確認します";
 
 /// Claude の模擬の応答。
 #[derive(Debug, Clone)]
@@ -66,6 +67,8 @@ impl ClaudeReply {
 pub(super) struct Api {
     /// 文字起こし API が返す HTTP の状態（`None` なら成功）
     pub transcription_status: Mutex<Option<u16>>,
+    /// 成功した文字起こしの通し番号。同じ文が続いて保存から落ちないように、返す文を変える。
+    transcription_n: AtomicUsize,
     /// 文字起こし API が応答するまでの時間
     pub transcription_delay: Mutex<Duration>,
     pub claude: Mutex<ClaudeReply>,
@@ -78,6 +81,7 @@ impl Api {
     fn new() -> Self {
         Self {
             transcription_status: Mutex::new(None),
+            transcription_n: AtomicUsize::new(0),
             transcription_delay: Mutex::new(Duration::ZERO),
             claude: Mutex::new(Self::default_claude()),
             log_intake_status: Mutex::new(None),
@@ -91,6 +95,7 @@ impl Api {
 
     fn reset(&self) {
         *self.transcription_status.lock().unwrap() = None;
+        self.transcription_n.store(0, Ordering::SeqCst);
         *self.transcription_delay.lock().unwrap() = Duration::ZERO;
         *self.claude.lock().unwrap() = Self::default_claude();
         *self.log_intake_status.lock().unwrap() = None;
@@ -111,7 +116,10 @@ impl Respond for Transcription {
             Some(status) => {
                 ResponseTemplate::new(status).set_body_json(json!({ "error": { "message": "模擬サーバーのエラー" } }))
             }
-            None => ResponseTemplate::new(200).set_body_json(json!({ "text": TRANSCRIPT })),
+            None => {
+                let n = self.0.transcription_n.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({ "text": format!("{TRANSCRIPT}{n}。") }))
+            }
         };
         response.set_delay(delay)
     }

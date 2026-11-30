@@ -52,6 +52,7 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert!(fields["transcriptionTotalMs"].as_i64().is_some() && fields["finishMs"].as_i64().is_some());
     // 文字起こしの 1 回ごとの結果は、「詳しい記録」のときだけ
     assert!(h.debug_log_events("transcription.finished").is_empty());
+    assert!(h.debug_log_events("transcription.result").is_empty());
 
     let ai_started: Vec<String> = h
         .debug_log_events("ai.started")
@@ -98,6 +99,17 @@ fn verbose_logging_adds_each_transcription() {
     assert!(!each.is_empty());
     assert_eq!(each[0]["level"], "detail");
     assert!(each[0]["fields"]["ms"].as_i64().is_some() && each[0]["fields"]["chars"].as_i64().is_some());
+    let results = h.debug_log_events("transcription.result");
+    assert!(!results.is_empty());
+    for line in &results {
+        assert_eq!(line["level"], "detail");
+        let fields = &line["fields"];
+        assert!(fields["speaker"].as_str().is_some());
+        assert!(fields["startedAt"].as_i64().is_some() && fields["endedAt"].as_i64().is_some());
+        assert!(fields["chars"].as_i64().unwrap() > 0);
+        assert_eq!(fields["promptChars"], 0);
+        assert!(fields["dropped"].is_null());
+    }
     assert!(!h.debug_log_text().contains(TRANSCRIPT));
     assert_eq!(h.settings_value("debugVerboseUntil").is_some(), true, "期限は、起動し直しても残るよう保存する");
 

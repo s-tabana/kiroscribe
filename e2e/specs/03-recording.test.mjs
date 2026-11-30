@@ -93,14 +93,13 @@ test("[REC-001][REC-009][REC-015][TRN-016][TRN-024][NOTE-019][SEC-011] 録音を
     assert.equal(fields.language, "ja");
     assert.equal(fields.response_format, "json");
     assert.equal(files.file.filename, "audio.wav");
+    // 無音で区切った発話には、直前の文字起こしを prompt として送らない
+    assert.equal(fields.prompt, undefined);
     const wav = describeWav(files.file.data);
     assert.deepEqual([wav.channels, wav.sampleRate, wav.bitsPerSample], [1, 16_000, 16]);
     // 停止のときに話している途中だった発話は、短いまま送られる（声の部分が 0.4 秒に満たない音は送らない）
     assert.ok(wav.seconds >= 0.4 && wav.seconds <= 26, `発話の長さ: ${wav.seconds} 秒`);
   }
-  // 2 回目以降は、直前の発話を文脈として渡す
-  assert.ok(ctx.server.transcriptions.some((request) => request.multipart.fields.prompt?.includes("模擬の文字起こし")));
-
   // 音声は、文字起こしのために OpenAI へ送るだけ: ほかの宛先には何も送らず、ファイルとしても保存しない
   const withBody = ctx.server.requests.filter((request) => request.body.length > 0);
   assert.ok(withBody.length > 0);

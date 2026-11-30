@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::meetings::MeetingApp;
-use kiroscribe_core::recorder::RecorderSink;
+use kiroscribe_core::recorder::{RecorderSink, TranscriptObservation};
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
 use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
@@ -284,6 +284,10 @@ struct LoggedTranscriber {
 }
 
 impl Transcribe for LoggedTranscriber {
+    fn language(&self) -> &str {
+        self.inner.language()
+    }
+
     fn transcribe(&self, wav: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, kiroscribe_core::Result<String>> {
         Box::pin(async move {
             let bytes = wav.len();
@@ -324,6 +328,12 @@ struct TauriSink {
 }
 
 impl RecorderSink for TauriSink {
+    fn on_transcript_observed(&self, observation: TranscriptObservation) {
+        let mut fields = observation.log_fields();
+        fields.insert("noteId".into(), json!(self.note_id));
+        crate::debug::detail(&self.app, "transcription.result", serde_json::Value::Object(fields));
+    }
+
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String) {
         let state = self.app.state::<AppState>();
         let saved = state

@@ -60,7 +60,7 @@ fn recording_lifecycle_through_the_commands() {
     assert_eq!(h.ok("get_note", json!({ "id": note }))["id"], note.as_str());
 
     wait_until("最初の発話の文字起こし", || (!h.segments(&note).is_empty()).then_some(()));
-    assert_eq!(h.segments(&note)[0]["text"], TRANSCRIPT);
+    assert!(h.segments(&note)[0]["text"].as_str().unwrap().starts_with(TRANSCRIPT));
 
     // 一時停止: 経過時間が止まり、一時停止中の音声はどこにも送らない
     let paused = h.ok("pause_recording", json!({}));
