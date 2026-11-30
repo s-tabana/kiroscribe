@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::background::{show_popup, BackgroundState, PopupPayload};
 use crate::meeting_signals::bundled_extension_version;
-use crate::recording::{start_for_note, stop_now, RecorderState};
+use crate::recording::{start_for_note, stop_now, RecorderState, StopReason};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
 
@@ -629,7 +629,7 @@ async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
             title: title.clone(),
         },
     );
-    stop_now(app).await;
+    stop_now(app, StopReason::MeetingEnded).await;
     show_popup(
         app,
         PopupPayload::Stopped {

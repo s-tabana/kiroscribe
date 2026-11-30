@@ -10,7 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::error::CmdResult;
-use crate::recording::{stop_by_user, stop_now, RecordingState};
+use crate::recording::{stop_by_user, stop_now, RecordingState, StopReason};
 use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
 
@@ -402,7 +402,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
     app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
-    stop_now(app).await;
+    stop_now(app, StopReason::AppQuit).await;
 }
 
 /// 終了する。録音中なら止めて、最後の発話の文字起こしを待ってから終わる。
@@ -422,7 +422,7 @@ pub(crate) fn on_tray_menu(app: &AppHandle, id: &str) {
         "stop-recording" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                stop_by_user(&app).await;
+                stop_by_user(&app, StopReason::UserTray).await;
             });
         }
         "auto-record" => {

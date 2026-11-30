@@ -12,8 +12,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// 文字起こしエンジン。テストでは偽物に差し替える。
 pub trait Transcribe: Send + Sync {
-    /// 16kHz モノラル WAV を文字にする。`prompt` は直前の文脈（表記ゆれ・固有名詞の手がかり）。
+    /// 16kHz モノラル WAV を文字にする。
+    /// `prompt` は、長い発話を時間で分割した続きのチャンクにだけ渡す、直前のチャンクの末尾。
     fn transcribe(&self, wav: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, Result<String>>;
+
+    /// 設定の言語。空と `auto` のときは空文字。想定外の文字体系を捨てるかの判定に使う。
+    fn language(&self) -> &str;
 }
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -102,6 +106,10 @@ impl Transcribe for OpenAiTranscriber {
     fn transcribe(&self, wav: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, Result<String>> {
         Box::pin(self.request(wav, prompt))
     }
+
+    fn language(&self) -> &str {
+        self.language.as_deref().unwrap_or("")
+    }
 }
 
 /// 接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
@@ -124,24 +132,196 @@ const HALLUCINATIONS: &[&str] = &[
     "thanksforwatching",
 ];
 
+/// 続きのチャンクに渡す `prompt` の最大文字数。
+pub const CONTEXT_TAIL_CHARS: usize = 200;
+
+/// この長さ未満で、直前に保存した結果と一致する文字起こしは保存しない。
+pub const SHORT_REPEAT_MS: i64 = 3_000;
+
+/// 文字起こしを保存しない理由。ログには [`TranscriptDrop::as_str`] だけを書く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptDrop {
+    /// 空白だけ
+    Empty,
+    /// 記号・句読点だけで、文字も数字もない
+    Symbols,
+    /// 無音に対して出やすい定型文
+    Hallucination,
+    /// 言語が ja のとき、想定外の文字体系だけ
+    UnexpectedScript,
+    /// 直前に保存した結果と一致し、区間が [`SHORT_REPEAT_MS`] 未満
+    RepeatedShort,
+}
+
+impl TranscriptDrop {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Symbols => "symbols",
+            Self::Hallucination => "hallucination",
+            Self::UnexpectedScript => "unexpectedScript",
+            Self::RepeatedShort => "repeatedShort",
+        }
+    }
+}
+
 /// 文字起こし結果を整え、意味のないものは `None` にする。
+/// 言語による文字体系の判定と、直前の文との一致は [`decide_transcript`] が行う。
 pub fn clean_transcript(text: &str) -> Option<String> {
+    judge_transcript(text, "").ok()
+}
+
+/// 保存する文を返す。捨てるときは理由を返す。
+///
+/// 空、記号だけ、定型文、言語が ja のときの想定外の文字体系、の順に見る。
+/// 残った文が、直前に保存した結果と前後の空白と句読点を除いて一致し、
+/// 区間が [`SHORT_REPEAT_MS`] 未満なら、繰り返しとして捨てる。
+pub fn decide_transcript(
+    text: &str,
+    language: &str,
+    previous: &str,
+    duration_ms: i64,
+) -> std::result::Result<String, TranscriptDrop> {
+    let text = judge_transcript(text, language)?;
+    if is_repeated_short(&text, previous, duration_ms) {
+        return Err(TranscriptDrop::RepeatedShort);
+    }
+    Ok(text)
+}
+
+fn judge_transcript(text: &str, language: &str) -> std::result::Result<String, TranscriptDrop> {
     let trimmed = text.trim();
-    let normalized: String = trimmed
-        .chars()
+    if trimmed.is_empty() {
+        return Err(TranscriptDrop::Empty);
+    }
+    let normalized = normalized_alnum(trimmed);
+    if normalized.is_empty() {
+        return Err(TranscriptDrop::Symbols);
+    }
+    if HALLUCINATIONS.contains(&normalized.as_str()) {
+        return Err(TranscriptDrop::Hallucination);
+    }
+    if unexpected_script_only(trimmed, language) {
+        return Err(TranscriptDrop::UnexpectedScript);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalized_alnum(text: &str) -> String {
+    text.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect();
-    if normalized.is_empty() || HALLUCINATIONS.contains(&normalized.as_str()) {
-        return None;
+        .collect()
+}
+
+/// 言語が ja のとき、文字と数字が想定外の文字体系だけなら true。
+/// ひらがな・カタカナ・漢字・ラテン文字・数字が 1 文字でもあれば false。
+/// 空、`auto`、ja 以外の言語では false。
+fn unexpected_script_only(text: &str, language: &str) -> bool {
+    if !language.trim().eq_ignore_ascii_case("ja") {
+        return false;
     }
-    Some(trimmed.to_string())
+    let mut allowed = false;
+    let mut other = false;
+    for c in text.chars() {
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        if is_allowed_alnum(c) {
+            allowed = true;
+        } else {
+            other = true;
+        }
+    }
+    other && !allowed
+}
+
+/// 日本語の文字起こしで残す文字。記号と句読点はここでは見ない。
+fn is_allowed_alnum(c: char) -> bool {
+    if c.is_ascii_alphanumeric() {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}' // ひらがな
+        | '\u{30A0}'..='\u{30FF}' // カタカナ
+        | '\u{31F0}'..='\u{31FF}' // カタカナ拡張
+        | '\u{1B000}'..='\u{1B12F}' // 変体仮名など
+        | '\u{FF66}'..='\u{FF9F}' // 半角カタカナ
+        | '\u{FF10}'..='\u{FF19}' // 全角数字
+        | '\u{FF21}'..='\u{FF3A}'
+        | '\u{FF41}'..='\u{FF5A}' // 全角ラテン文字
+        | '\u{4E00}'..='\u{9FFF}' // 漢字
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{3005}' | '\u{3006}' | '\u{3007}' // 々〆〇
+        | '\u{00C0}'..='\u{024F}' // ラテン文字（アクセント付き）
+        | '\u{1E00}'..='\u{1EFF}'
+        | '\u{2C60}'..='\u{2C7F}'
+        | '\u{A720}'..='\u{A7FF}'
+        | '\u{20000}'..='\u{2A6DF}'
+        | '\u{2A700}'..='\u{2B73F}'
+        | '\u{2B740}'..='\u{2B81F}'
+        | '\u{2B820}'..='\u{2CEAF}'
+        | '\u{2CEB0}'..='\u{2EBEF}'
+        | '\u{2F800}'..='\u{2FA1F}'
+        | '\u{30000}'..='\u{3134F}'
+    )
+}
+
+fn is_repeated_short(text: &str, previous: &str, duration_ms: i64) -> bool {
+    duration_ms < SHORT_REPEAT_MS && same_ignoring_edge_marks(text, previous)
+}
+
+/// 前後の空白と、端の句読点・記号の違いを無視して一致するか。
+fn same_ignoring_edge_marks(left: &str, right: &str) -> bool {
+    let left = strip_edge_marks(left);
+    let right = strip_edge_marks(right);
+    !left.is_empty() && left == right
+}
+
+fn strip_edge_marks(text: &str) -> &str {
+    let trimmed = text.trim();
+    let start = trimmed
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    let end = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(index, c)| index + c.len_utf8())
+        .unwrap_or(start);
+    if end < start {
+        return "";
+    }
+    &trimmed[start..end]
 }
 
 /// 直前の発話の末尾を、次のリクエストの文脈として渡す長さに切り詰める。
 pub fn context_tail(previous: &str, max_chars: usize) -> String {
     let count = previous.chars().count();
-    previous.chars().skip(count.saturating_sub(max_chars)).collect()
+    previous
+        .chars()
+        .skip(count.saturating_sub(max_chars))
+        .collect()
+}
+
+/// 時間で分割した続きのチャンクに渡す `prompt`。続きでないときと、直前のチャンクが無いときは `None`。
+pub(crate) fn continuation_prompt(
+    continues_utterance: bool,
+    previous_chunk: Option<&str>,
+) -> Option<String> {
+    if !continues_utterance {
+        return None;
+    }
+    let tail = context_tail(previous_chunk?, CONTEXT_TAIL_CHARS);
+    if tail.trim().is_empty() {
+        None
+    } else {
+        Some(tail)
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +350,7 @@ mod tests {
 
         let t = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja")
             .with_base_url(&server.uri());
+        assert_eq!(Transcribe::language(&t), "ja");
         let text = t
             .transcribe(b"RIFFfake".to_vec(), Some("前回の続き".into()))
             .await
@@ -187,10 +368,13 @@ mod tests {
     async fn auto_language_is_not_sent() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hi"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hi"})),
+            )
             .mount(&server)
             .await;
         let t = OpenAiTranscriber::new("k", "whisper-1", "auto").with_base_url(&server.uri());
+        assert_eq!(Transcribe::language(&t), "");
         t.transcribe(vec![0; 4], None).await.unwrap();
         let requests = server.received_requests().await.unwrap();
         let body = String::from_utf8_lossy(&requests[0].body);
@@ -208,7 +392,8 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let t = OpenAiTranscriber::new("bad", "gpt-4o-transcribe", "ja").with_base_url(&server.uri());
+        let t =
+            OpenAiTranscriber::new("bad", "gpt-4o-transcribe", "ja").with_base_url(&server.uri());
         let err = t.transcribe(vec![0; 4], None).await.unwrap_err();
         match err {
             CoreError::Api {
@@ -242,5 +427,114 @@ mod tests {
     fn context_tail_keeps_last_chars() {
         assert_eq!(context_tail("あいうえお", 3), "うえお");
         assert_eq!(context_tail("abc", 10), "abc");
+    }
+
+    // [TRN-012]
+    #[test]
+    fn short_repeat_is_dropped_but_long_or_different_text_is_kept() {
+        let previous = "見積もりは来週です。";
+        assert_eq!(
+            decide_transcript("見積もりは来週です", "ja", previous, 2_999),
+            Err(TranscriptDrop::RepeatedShort)
+        );
+        assert_eq!(
+            decide_transcript("  見積もりは来週です！ ", "ja", previous, 1),
+            Err(TranscriptDrop::RepeatedShort)
+        );
+        assert_eq!(
+            decide_transcript(previous, "ja", previous, SHORT_REPEAT_MS).as_deref(),
+            Ok(previous)
+        );
+        assert_eq!(
+            decide_transcript("見積もりは、来週です", "ja", previous, 500).as_deref(),
+            Ok("見積もりは、来週です")
+        );
+        assert_eq!(
+            decide_transcript("別の文です。", "ja", previous, 800).as_deref(),
+            Ok("別の文です。")
+        );
+        assert_eq!(
+            decide_transcript(previous, "ja", "", 100).as_deref(),
+            Ok(previous),
+            "直前が無い短い文は残す"
+        );
+    }
+
+    // [TRN-012]
+    #[test]
+    fn unexpected_script_is_dropped_only_when_language_is_japanese() {
+        for (text, reason) in [
+            ("مرحبا", TranscriptDrop::UnexpectedScript),
+            ("Привет", TranscriptDrop::UnexpectedScript),
+            ("안녕", TranscriptDrop::UnexpectedScript),
+            ("สวัสดี", TranscriptDrop::UnexpectedScript),
+            ("١٢٣", TranscriptDrop::UnexpectedScript),
+        ] {
+            assert_eq!(
+                decide_transcript(text, "ja", "", 5_000),
+                Err(reason),
+                "{text}"
+            );
+            assert_eq!(
+                decide_transcript(text, "auto", "", 5_000).as_deref(),
+                Ok(text),
+                "{text}"
+            );
+            assert_eq!(
+                decide_transcript(text, "", "", 5_000).as_deref(),
+                Ok(text),
+                "{text}"
+            );
+            assert_eq!(
+                decide_transcript(text, "en", "", 5_000).as_deref(),
+                Ok(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "Zoom",
+            "ＡＢＣ",
+            "１２３",
+            "ｱｲｳ",
+            "会議",
+            "こんにちは",
+            "Zoomで話します",
+            "価格は100円です",
+        ] {
+            assert_eq!(
+                decide_transcript(text, "ja", "", 1_000).as_deref(),
+                Ok(text),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            decide_transcript("。مرحبا。", "ja", "", 1_000),
+            Err(TranscriptDrop::UnexpectedScript)
+        );
+        assert_eq!(
+            decide_transcript("こんにちはمرحبا", "ja", "", 1_000).as_deref(),
+            Ok("こんにちはمرحبا")
+        );
+        assert_eq!(
+            decide_transcript("Thank you for watching!", "ja", "", 1_000),
+            Err(TranscriptDrop::Hallucination)
+        );
+    }
+
+    // [TRN-010]
+    #[test]
+    fn continuation_prompt_is_only_the_previous_chunk_tail() {
+        assert_eq!(continuation_prompt(false, Some("直前のチャンク")), None);
+        assert_eq!(continuation_prompt(true, None), None);
+        assert_eq!(continuation_prompt(true, Some("")), None);
+        let previous = "あ".repeat(250);
+        assert_eq!(
+            continuation_prompt(true, Some(&previous)).as_deref(),
+            Some("あ".repeat(CONTEXT_TAIL_CHARS).as_str())
+        );
+        assert_eq!(
+            continuation_prompt(true, Some("短い続き")).as_deref(),
+            Some("短い続き")
+        );
     }
 }

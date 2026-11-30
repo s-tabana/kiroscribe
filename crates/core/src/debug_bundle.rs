@@ -477,6 +477,24 @@ mod tests {
         assert!(!log.contains("partial-title-sample"), "{log}");
     }
 
+    /// 題の欄を除く処理は、保存と提出のどちらも通る。停止の理由は、その処理のあとも残る。
+    // [LOG-006]
+    #[test]
+    fn a_stopping_reason_stays_in_the_bundle_when_titles_are_removed() {
+        let with_title = br#"{"event":"recording.stopping","fields":{"noteId":"n1","auto":"googleMeet","elapsedMs":12000,"reason":"userMain","browserTitles":["secret-title"]}}"#;
+        let kept = String::from_utf8(log_for_bundle(with_title)).unwrap();
+        let value: Value = serde_json::from_str(kept.trim()).unwrap();
+        assert_eq!(value["event"], "recording.stopping");
+        assert_eq!(value["fields"]["reason"], "userMain");
+        assert_eq!(value["fields"]["noteId"], "n1");
+        assert_eq!(value["fields"]["elapsedMs"], 12000);
+        assert!(value["fields"].get("browserTitles").is_none(), "{value}");
+        assert!(!kept.contains("secret-title"), "{kept}");
+
+        let plain = br#"{"event":"recording.stopping","fields":{"reason":"meetingEnded"}}"#;
+        assert_eq!(log_for_bundle(plain), plain);
+    }
+
     #[test]
     fn os_description_is_not_empty() {
         assert!(!os_description().trim().is_empty());
