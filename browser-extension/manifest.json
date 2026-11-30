@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kiroscribe 会議の検出",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "会議のページのマイクの数を、この PC の Kiroscribe に知らせます。音声と URL は送りません。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1uI8Jb1bQPwVniAyDhDpRq9oaw7iQtjYf3j4mOUlPOh844OUQMQVMzoIESX8/Py4ygShi3NoKd916IZ6HdjU8dM10tl7xt0UMfckotTmBx/+xTPRfcwDsnwQvYkcGSV4WG5tBjfk311n6Fru+9aehuWk5/xjQEMVKg31j6N8IYXpepJIXAFz7GmXorZnkvOkC2hpxFbzmx0OKEos4ApHnsYF48RhNbvUZftRrNggS47SnV+JAcx7AH40JBYbmap8/aualzzX97Zc7aQGHtBEUMoNgUEH4I5MJoFVBGvvpFTF2Ke4/kl0RTldzTvIcBhfyzCJNLGkogtGYVKmB0T1sQIDAQAB",
   "browser_specific_settings": {

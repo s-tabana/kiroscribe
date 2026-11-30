@@ -65,8 +65,11 @@ cargo build -p kiroscribe-meeting-host --release
 node scripts/check-browser-extension.mjs
 ```
 
-拡張機能の版は、`package.json` の `version` と同じにします。
-違っていれば、上の検査が失敗します。
+拡張機能の版は、`browser-extension/manifest.json` の `version` です。
+アプリの版とは別に上げます。
+addons.mozilla.org は、同じ版を署名し直せないためです。
+アプリの版を上げるとき、拡張機能の中身が変わっていなければ、拡張機能の版は上げません。
+検査は、アプリの版がそろっていることと、拡張機能のソースと署名した xpi が一致することを確かめます。
 
 リリース用のビルドは、起動のたびにホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写し、マニフェストと 4 つのキーを揃えます。
 中身が同じなら、書き直しません。
@@ -97,9 +100,9 @@ Zen では、次の手順で入れます。
 「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
 実機の手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
 
-製品の版を上げたときと、拡張機能の中身を変えたときは、次の順で署名し直します。
+拡張機能の中身を変えたときは、次の順で署名し直します。
 
-1. `browser-extension/manifest.json` の `version` を、`package.json` と同じ値にする。
+1. `browser-extension/manifest.json` の `version` を、いま署名されている版より上げる。アプリの版は、ここでは変えない。
 2. 下の用意ができていれば、`node scripts/sign-browser-extension.mjs` を実行する。
 3. `node scripts/check-browser-extension.mjs` で、ソースと署名した xpi が一致することを確かめる。
 4. 署名した xpi を、版の変更と同じコミットに含める。
@@ -257,7 +260,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
 
 リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
-1. **バージョンを上げる。** `package.json` の `version`、`Cargo.toml` の `[workspace.package]` の `version`、`browser-extension/manifest.json` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
+1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。拡張機能の中身を変えたときだけ、`browser-extension/manifest.json` の `version` を上げます。
 
    ```bash
    npm install --package-lock-only   # package-lock.json
@@ -265,7 +268,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    node scripts/check-version.mjs    # そろっていればバージョンが表示される
    ```
 
-   拡張機能の版も変わるので、同じ変更で署名し直します。
+   拡張機能の中身も変えたときは、同じ変更で署名し直します。
    鍵の用意と順は「Zen の署名」です。
    署名は CI では行いません。
 

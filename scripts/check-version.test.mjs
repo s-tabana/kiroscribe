@@ -68,11 +68,12 @@ test("[REL-003] tauri.conf.json にバージョンがなければ、Cargo.toml �
   assert.equal(checkVersion({ root: makeRepo({ tauri: null }) }), "0.2.0");
 });
 
-test("[REL-003] 拡張機能の版が製品と違えばエラーにする", () => {
-  assert.throws(
-    () => checkVersion({ root: makeRepo({ extension: "0.1.0" }) }),
-    /manifest\.json のバージョンは 0\.1\.0 です/,
-  );
+test("[REL-003] 拡張機能の版が製品と違っても、版があれば通す", () => {
+  assert.equal(checkVersion({ root: makeRepo({ extension: "0.5.1" }) }), "0.2.0");
+});
+
+test("[REL-003] 拡張機能の版が空ならエラーにする", () => {
+  assert.throws(() => checkVersion({ root: makeRepo({ extension: "  " }) }), /manifest\.json に version がありません/);
 });
 
 test("[REL-003] 拡張機能の manifest.json が無ければエラーにする", () => {
@@ -86,8 +87,8 @@ test("[REL-003] 食い違いはまとめて知らせる", () => {
     (error) =>
       /Cargo\.toml/.test(error.message) &&
       /tauri\.conf\.json/.test(error.message) &&
-      /manifest\.json/.test(error.message) &&
-      /タグ/.test(error.message),
+      /タグ/.test(error.message) &&
+      !/manifest\.json/.test(error.message),
   );
 });
 

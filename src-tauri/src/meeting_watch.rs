@@ -24,6 +24,7 @@ use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::background::{show_popup, BackgroundState, PopupPayload};
+use crate::meeting_signals::bundled_extension_version;
 use crate::recording::{start_for_note, stop_now, RecorderState};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
@@ -129,7 +130,7 @@ pub fn spawn(app: AppHandle) {
     let own_exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
-    let version = app.package_info().version.to_string();
+    let version = bundled_extension_version(&app);
     app.state::<MeetingState>().publish_signals(
         &app,
         MeetingSignalStatus::from_signals(&Observation::default(), &version),

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 拡張機能のソースが、製品の版と ID の決めごとに合っているかを確かめる。
+// 拡張機能のソースが、ID の決めごとに合っているかを確かめる。
 // 署名した xpi があるときは、中のソースが同じであることも確かめる。
 
 import { createHash } from "node:crypto";
@@ -35,9 +35,8 @@ export function checkBrowserExtension(root) {
   } catch (error) {
     throw new UsageError(`拡張機能のマニフェストを読めません: ${error.message}`);
   }
-  const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  if (manifest.version !== packageJson.version) {
-    problems.push(`拡張機能の版（${manifest.version}）が package.json（${packageJson.version}）と違います`);
+  if (typeof manifest.version !== "string" || manifest.version.trim() === "") {
+    problems.push("拡張機能の版がありません");
   }
   for (const name of SOURCE_FILES) {
     if (!existsSync(join(extensionDir, name))) problems.push(`${name} がありません`);
