@@ -1,0 +1,110 @@
+// ブラウザを起動しない、通知の読み方と後始末のテスト。
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  HOST_NAME,
+  HOST_SOURCE,
+  MEET_HOST,
+  ROOM_MARKER,
+  ROOT,
+  TITLE_MARKER,
+  disposeAll,
+  encodeFrame,
+  parseLog,
+  removeWorkDir,
+  signalProblems,
+} from "./harness.mjs";
+
+const version = "0.5.1";
+
+function meetingMessages() {
+  return [
+    { kind: "hello", version },
+    { kind: "page-start", tabId: 3, frameId: 0, host: MEET_HOST },
+    { kind: "mics", tabId: 3, frameId: 0, host: MEET_HOST, micCount: 1, connectionCount: 0 },
+    { kind: "mics", tabId: 3, frameId: 0, host: MEET_HOST, micCount: 0, connectionCount: 0 },
+    { kind: "tab-closed", tabId: 3, host: MEET_HOST },
+  ];
+}
+
+test("改行で終わる通知だけを読み、書きかけの行は残す", () => {
+  const text = `${JSON.stringify({ kind: "hello", version })}\n{"kind":"page-start"`;
+  const parsed = parseLog(text);
+  assert.equal(parsed.messages.length, 1);
+  assert.equal(parsed.messages[0].kind, "hello");
+  assert.deepEqual(parsed.problems, []);
+});
+
+test("hello、page-start、mics の 1 と 0、tab-closed が揃うと問題が無い", () => {
+  const problems = signalProblems(meetingMessages(), { version, forbidden: [ROOM_MARKER, TITLE_MARKER] });
+  assert.deepEqual(problems, []);
+});
+
+test("mics が無い記録は、11/30 の不具合と同じく不合格にする", () => {
+  const messages = [
+    { kind: "hello", version },
+    { kind: "page-start", tabId: 3, frameId: 0, host: MEET_HOST },
+  ];
+  const problems = signalProblems(messages, { version, forbidden: [ROOM_MARKER, TITLE_MARKER] });
+  assert.ok(problems.some((problem) => problem.includes("mics の 1")));
+});
+
+test("通知に URL やページの題が入ると不合格にする", () => {
+  const messages = meetingMessages();
+  messages[1].title = TITLE_MARKER;
+  const problems = signalProblems(messages, { version, forbidden: [ROOM_MARKER, TITLE_MARKER] });
+  assert.ok(problems.some((problem) => problem.includes("題")));
+});
+
+test("ホストの名前は、拡張機能の背景スクリプトと同じである", () => {
+  const source = fs.readFileSync(path.join(ROOT, "browser-extension/service-worker.js"), "utf8");
+  assert.ok(source.includes(HOST_NAME));
+});
+
+test("ホストは、届いた通知を 1 行ずつ書く", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kiroscribe-browser-e2e-"));
+  const logPath = path.join(dir, "messages.jsonl");
+  const child = spawn(process.execPath, [HOST_SOURCE], {
+    env: { ...process.env, KIROSCRIBE_BROWSER_E2E_LOG: logPath },
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  const stderr = [];
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => stderr.push(chunk));
+  try {
+    const first = encodeFrame({ kind: "hello", version });
+    const second = encodeFrame({ kind: "page-start", tabId: 1, frameId: 0, host: MEET_HOST });
+    const bytes = Buffer.concat([first, second]);
+    child.stdin.write(bytes.subarray(0, 3));
+    child.stdin.write(bytes.subarray(3));
+    child.stdin.end();
+    const code = await new Promise((resolve) => child.once("exit", resolve));
+    assert.equal(code, 0, stderr.join(""));
+    const parsed = parseLog(fs.readFileSync(logPath, "utf8"));
+    assert.equal(parsed.messages.length, 2);
+    assert.equal(parsed.messages[0].kind, "hello");
+    assert.equal(parsed.messages[1].kind, "page-start");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    removeWorkDir(dir);
+  }
+});
+
+test("作業フォルダは、停止が失敗しても消える", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kiroscribe-browser-e2e-"));
+  fs.writeFileSync(path.join(dir, "note.txt"), "x");
+  let called = false;
+  await disposeAll(dir, [
+    async () => {
+      called = true;
+      throw new Error("停止に失敗しました");
+    },
+  ]);
+  assert.equal(called, true);
+  assert.equal(fs.existsSync(dir), false);
+});

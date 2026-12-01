@@ -4,6 +4,7 @@
 #   外部の API・音声・会議の検出などは模擬のものに差し替わるので、Secret は使わない
 #   （フォークからのプルリクエストでも同じ内容が動く）。
 # - 配布する形（Windows）と、開発に使う Linux の両方で走らせる。
+# - Linux では、配布と同じ拡張機能を本物の Firefox と Chromium に入れ、模擬の会議ページで通知を確かめる。
 # - アクションは、タグではなくコミットのハッシュで固定している（タグは後から付け替えられるため）。
 #   行末のコメントがそのバージョンで、Dependabot がハッシュとコメントをまとめて更新する。
 name: e2e
@@ -210,6 +211,55 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-artifacts-real-audio
+          path: e2e/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # 配布と同じ拡張機能を、ランナーの Firefox と Playwright の Chromium に入れる（e2e/browser/）。
+  # 会議のページは手元の模擬ページで、名前の解決も手元へ向ける。本物の会議サービスには接続しない。
+  # Firefox は署名した xpi を常設で、ソースを一時で入れる。Chromium は配布と同じフォルダを読む。
+  # Zen はランナーに無い。テストは、Zen があっても失敗にしない。
+  real-browser:
+    name: E2E（Linux・本物のブラウザ）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/browser/package-lock.json
+
+      - name: Firefox の確認
+        run: |
+          if ! command -v firefox >/dev/null; then
+            echo "::error title=Firefox がありません::ubuntu-latest の Firefox を使います。"
+            exit 1
+          fi
+          firefox --version
+
+      - name: 依存関係のインストール
+        working-directory: e2e/browser
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Playwright の Chromium
+        working-directory: e2e/browser
+        run: npx playwright install --with-deps chromium
+
+      - name: 本物のブラウザの E2E
+        run: npm run test:e2e:browser
+
+      - name: 失敗したテストのログを保存
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-artifacts-linux-browser
           path: e2e/artifacts/
           if-no-files-found: ignore
           retention-days: 14
