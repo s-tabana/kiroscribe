@@ -435,7 +435,7 @@ fn e2e_slack_started_ms() -> Option<i64> {
     text.parse().ok()
 }
 
-/// 判定の様子を書くかどうかを決める: 様子が変わったとき（調べるたびに変わる値は比べない）と、
+/// 判定の様子を書くかどうかを決める: ログに残る値（調べるたびに変わる経過は除く）が変わったときと、
 /// 前に書いてから一定の時間（[`CHECK_HEARTBEAT_MS`]）がたったとき。
 #[derive(Default)]
 pub(crate) struct CheckLog {
@@ -444,21 +444,26 @@ pub(crate) struct CheckLog {
 }
 
 impl CheckLog {
-    /// 書くなら、書く値を返す。
+    /// 書くなら、ログに残る形にした値を返す。
+    /// 変わったかは、書いたあとに残る値で決める。上限で落ちる欄の変化では、変わったことにしない。
     pub(crate) fn next(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
-        let key = check_fields(check, None);
         let heartbeat = if check.verbose {
             CHECK_HEARTBEAT_VERBOSE_MS
         } else {
             CHECK_HEARTBEAT_MS
         };
+        let mut fields = check_fields(check, Some(now));
+        // `changed` は比べる前から入れる。あるときと無いときで、ほかの欄の残り方が変わらないようにする。
+        fields["changed"] = json!(false);
+        let fields = kiroscribe_core::debug_log::sanitize_value(fields);
+        let key = kiroscribe_core::debug_log::stable_fields(&fields);
         let changed = self.last_key.as_ref() != Some(&key);
         if !changed && now - self.last_written_ms < heartbeat {
             return None;
         }
         self.last_key = Some(key);
         self.last_written_ms = now;
-        let mut fields = check_fields(check, Some(now));
+        let mut fields = fields;
         fields["changed"] = json!(changed);
         Some(fields)
     }
@@ -890,8 +895,8 @@ mod tests {
         );
     }
 
-    /// 会議アプリに見える記録やブラウザのウィンドウが多く、値の数の上限を超えても、ログのファイルに書いた行には
-    /// 判定・理由・段階と、記録を開けたか・記録の件数が残る。
+    /// 会議アプリに見える記録が多くても、ログのファイルに書いた行には、判定・理由・段階と、
+    /// 記録を開けたか・記録の件数と、記録の名前と時刻が残る。
     // [LOG-005][LOG-009]
     #[test]
     fn a_check_with_many_entries_keeps_the_verdict_in_the_log_file() {
@@ -978,6 +983,14 @@ mod tests {
             assert_eq!(fields["phase"], "idle");
             assert_eq!(fields["micStore"]["opened"], true);
             assert_eq!(fields["micStore"]["total"], 13);
+            let entries = fields["micStore"]["entries"].as_array().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry["name"] == "discord.exe" && entry["start"].is_string()),
+                "{}",
+                fields["micStore"]["entries"]
+            );
         }
         assert!(!text.contains("山田"), "{text}");
     }
