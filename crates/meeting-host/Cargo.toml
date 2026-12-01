@@ -19,7 +19,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
