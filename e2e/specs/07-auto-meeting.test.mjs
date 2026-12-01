@@ -309,7 +309,9 @@ test(
     const out = `${ctx.work.dir}${process.platform === "win32" ? "\\" : "/"}debug.zip`;
     ctx.work.answerDialogs({ savePath: out });
     await openSettings(session);
-    await session.click(byText("button", "デバッグ用のログを保存…"));
+    const saveLog = await session.$(byText("button", "デバッグ用のログを保存…"));
+    await saveLog.scrollIntoView();
+    await saveLog.click();
     const shown = await session.waitForText(sel.settingsDialog, /デバッグ用のログを保存しました: /);
     assert.ok(shown.includes(out), shown);
     const saveDialog = ctx.work.dialogs().find((d) => d.type === "save");

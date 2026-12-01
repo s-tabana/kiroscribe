@@ -366,6 +366,57 @@ impl RecorderSink for TauriSink {
         );
     }
 
+    fn on_stream_rebuilt(&self, speaker: Speaker, reason: &str, restored: bool) {
+        crate::debug::info(
+            &self.app,
+            "recording.stream_rebuilt",
+            json!({
+                "noteId": self.note_id,
+                "speaker": speaker.as_str(),
+                "reason": reason,
+                "ok": restored,
+            }),
+        );
+    }
+
+    fn on_source_lost(&self, speaker: Speaker) {
+        if speaker != Speaker::Them {
+            return;
+        }
+        let app = self.app.clone();
+        let note_id = self.note_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let recorder = app.state::<RecorderState>();
+            let status = {
+                let mut active = recorder.active.lock().await;
+                let Some(recording) = active.as_mut() else {
+                    return;
+                };
+                if recording.note_id != note_id {
+                    return;
+                }
+                recording.session.drop_source(Speaker::Them);
+                recording.status()
+            };
+            emit_status(&app, &status);
+        });
+    }
+
+    /// マイクを開き直せないときは、録音を止める。知らせは `on_error` で 1 回出す。
+    /// 停止は別のタスクに任せる（この呼び出しは取り込みスレッドから来る。ここで待つと停止と待ち合う）。
+    fn on_capture_failed(&self, message: String) {
+        self.on_error(message);
+        let app = self.app.clone();
+        let note_id = self.note_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(stopped) = stop_active(&app, Some(&note_id), StopReason::DeviceLost).await else {
+                return;
+            };
+            // ポップアップが録音中のままだと、止まったあとも録音が続いているように見える。
+            popup_recording_stopped(&app, &stopped.note_id);
+        });
+    }
+
     /// API キーの誤りでは、このあとの発話も文字起こしできないので、録音そのものを止める
     /// （「録音中」のまま、何も記録されない時間が続かないように）。知らせは、ここで 1 回だけ出す。
     fn on_auth_error(&self, message: String) {
@@ -601,6 +652,8 @@ pub(crate) enum StopReason {
     CheckUnanswered,
     /// API キーの誤りで文字起こしを続けられない
     AuthError,
+    /// マイクのストリームを開き直せなかった
+    DeviceLost,
     /// アプリの終了
     AppQuit,
     /// テストの後始末。製品の停止ではない
@@ -619,6 +672,7 @@ impl StopReason {
             Self::CheckStop => "checkStop",
             Self::CheckUnanswered => "checkUnanswered",
             Self::AuthError => "authError",
+            Self::DeviceLost => "deviceLost",
             Self::AppQuit => "appQuit",
             #[cfg(test)]
             Self::TestHarness => "testHarness",
@@ -760,6 +814,7 @@ mod tests {
             (StopReason::CheckStop, "checkStop"),
             (StopReason::CheckUnanswered, "checkUnanswered"),
             (StopReason::AuthError, "authError"),
+            (StopReason::DeviceLost, "deviceLost"),
             (StopReason::AppQuit, "appQuit"),
             (StopReason::TestHarness, "testHarness"),
         ];

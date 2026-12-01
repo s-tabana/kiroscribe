@@ -2,21 +2,29 @@
 //!
 //! - マイク: 入力デバイスから取り込み「自分」とする
 //! - システム音声: 既定の出力デバイスを WASAPI のループバックで取り込み「相手」とする（Windows のみ）。
-//!   cpal は出力デバイスに対して入力ストリームを作ると自動的にループバック録音になる。
+//!   cpal は出力デバイスに対して入力ストリームを作ると、ループバック録音になる。
+//!
+//! 既定の装置は、cpal の仮想の既定装置（`ActivateAudioInterfaceAsync`）では開かない。
+//! その時点の端点を指定して開く。仮想の既定装置は、装置の変更通知のあと
+//! `RPC_E_CHANGED_MODE` で開けなくなる。
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
-use serde::{Deserialize, Serialize};
 
+use super::dsp::Resampler;
+use super::supervisor::{
+    self, CaptureBackend, CaptureRequest, CaptureTiming, MicOpened, Opened as Supervised,
+    RebuildReason,
+};
 use crate::error::{CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink};
 use crate::time::now_ms;
 use crate::transcript::Speaker;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDevice {
     pub id: String,
@@ -32,12 +40,25 @@ fn audio_error(context: &str, err: impl std::fmt::Display) -> CoreError {
 pub const MSG_MIC_ACCESS_DENIED: &str = "マイクを使う許可がありません。Windows の「設定」→「プライバシーとセキュリティ」（Windows 10 では「プライバシー」）→「マイク」で、\
 「マイクへのアクセス」と「デスクトップ アプリがマイクにアクセスできるようにする」をオンにしてください";
 
+/// 選んだマイクが無いとき、既定のマイクで続ける知らせ。
+pub(crate) const MIC_FALLBACK_NOTICE: &str =
+    "選択したマイクが見つからないため、既定のマイクで録音します";
+
+const MSG_MIC_MISSING: &str = "マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください";
+
 /// 音声デバイスのエラーが「アクセスが拒否された」（E_ACCESSDENIED。プライバシー設定でマイクが許可されていない）か。
 /// 文は Windows の言語で変わるので、番号（10 進・16 進）と、英語・日本語の文のどれかで見分ける
 pub fn is_access_denied(err: &str) -> bool {
-    ["-2147024891", "0x80070005", "0X80070005", "E_ACCESSDENIED", "Access is denied", "アクセスが拒否されました"]
-        .iter()
-        .any(|sign| err.contains(sign))
+    [
+        "-2147024891",
+        "0x80070005",
+        "0X80070005",
+        "E_ACCESSDENIED",
+        "Access is denied",
+        "アクセスが拒否されました",
+    ]
+    .iter()
+    .any(|sign| err.contains(sign))
 }
 
 /// マイク（自分）を開けなかったときのエラー。プライバシー設定で許可されていないときは、どこを直せばよいかを知らせる。
@@ -60,12 +81,38 @@ fn device_id(device: &cpal::Device) -> Option<String> {
     device.id().ok().map(|id| id.to_string())
 }
 
+/// このスレッドを MTA にしてから cpal を使う。
+/// cpal は STA で `CoInitializeEx` し、成功するとスレッド終了時に `CoUninitialize` する。
+/// 先に MTA にしておくと、その呼び出しは `RPC_E_CHANGED_MODE` になり、解除されない。
+/// 同じスレッドでは 1 回だけ初期化する（参照カウントを増やし続けない）。
+fn ensure_mta() {
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+        thread_local! {
+            static READY: Cell<bool> = const { Cell::new(false) };
+        }
+        READY.with(|ready| {
+            if ready.get() {
+                return;
+            }
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+            if hr == 0 || hr == 1 || supervisor::is_com_changed_mode(hr) {
+                ready.set(true);
+            }
+        });
+    }
+}
+
 /// 録音に使えるマイクの一覧。
 pub fn list_input_devices() -> Result<Vec<AudioDevice>> {
     #[cfg(feature = "e2e")]
     if crate::e2e::audio::enabled() {
         return Ok(crate::e2e::audio::devices());
     }
+    ensure_mta();
     let host = cpal::default_host();
     let default_id = host.default_input_device().as_ref().and_then(device_id);
     let devices = host
@@ -91,153 +138,359 @@ pub struct OpenedSource {
     pub frames: Receiver<AudioFrame>,
 }
 
-fn build_stream<T>(
+/// マイクと（指定があれば）システム音声を、停止まで取り込む。
+/// ストリームが無効になったときと、既定の装置が変わったときは、同じ送信側のまま作り直す。
+/// 音源の一覧は、開けた時点で `ready_tx` に 1 回送る。
+pub fn serve(
+    mic_device_id: Option<&str>,
+    capture_system_audio: bool,
+    sink: Arc<dyn RecorderSink>,
+    stop_rx: Receiver<()>,
+    ready_tx: Sender<Result<Vec<OpenedSource>>>,
+) {
+    #[cfg(feature = "e2e")]
+    if crate::e2e::audio::enabled() {
+        serve_e2e(capture_system_audio, sink, stop_rx, ready_tx);
+        return;
+    }
+    let mut backend = CpalBackend::new();
+    supervisor::serve_with(
+        &mut backend,
+        CaptureRequest {
+            mic_device_id: mic_device_id.map(str::to_string),
+            capture_system_audio,
+            timing: CaptureTiming::product(),
+        },
+        sink,
+        &stop_rx,
+        &ready_tx,
+    );
+}
+
+#[cfg(feature = "e2e")]
+fn serve_e2e(
+    capture_system_audio: bool,
+    sink: Arc<dyn RecorderSink>,
+    stop_rx: Receiver<()>,
+    ready_tx: Sender<Result<Vec<OpenedSource>>>,
+) {
+    use crate::e2e::audio::open;
+    match open_with(
+        capture_system_audio,
+        sink,
+        || open(Speaker::Me),
+        || open(Speaker::Them),
+    ) {
+        Ok((guards, sources)) => {
+            if ready_tx.send(Ok(sources)).is_err() {
+                return;
+            }
+            let _ = stop_rx.recv();
+            drop(guards);
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+        }
+    }
+}
+
+struct CpalBackend {
+    host: cpal::Host,
+}
+
+impl CpalBackend {
+    fn new() -> Self {
+        ensure_mta();
+        Self {
+            host: cpal::default_host(),
+        }
+    }
+}
+
+impl CaptureBackend for CpalBackend {
+    type Stream = cpal::Stream;
+
+    fn open_mic(
+        &mut self,
+        preferred_id: Option<&str>,
+        frames: &Sender<AudioFrame>,
+        target_rate: Option<u32>,
+    ) -> Result<MicOpened<Self::Stream>> {
+        let (device, endpoint_id, follows_default, notice) = match preferred_id {
+            Some(id) => match device_by_stored_id(&self.host, id) {
+                Some(device) => (device, id.to_string(), false, None),
+                None => {
+                    let (device, endpoint_id) = default_input(&self.host)?;
+                    (
+                        device,
+                        endpoint_id,
+                        true,
+                        Some(MIC_FALLBACK_NOTICE.to_string()),
+                    )
+                }
+            },
+            None => {
+                let (device, endpoint_id) = default_input(&self.host)?;
+                (device, endpoint_id, true, None)
+            }
+        };
+        let opened = open_capture(
+            &device,
+            Speaker::Me,
+            endpoint_id,
+            follows_default,
+            frames,
+            target_rate,
+            |device| device.default_input_config(),
+            "マイクの設定を取得できません",
+        )?;
+        Ok(MicOpened {
+            opened,
+            fallback_notice: notice,
+        })
+    }
+
+    fn open_loopback(
+        &mut self,
+        frames: &Sender<AudioFrame>,
+        target_rate: Option<u32>,
+    ) -> Result<Supervised<Self::Stream>> {
+        #[cfg(not(windows))]
+        {
+            let _ = (frames, target_rate);
+            return Err(CoreError::Audio(
+                "相手の声（システム音声）の取り込みは Windows のみ対応しています".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let (device, endpoint_id) = default_output(&self.host)?;
+            open_capture(
+                &device,
+                Speaker::Them,
+                endpoint_id,
+                true,
+                frames,
+                target_rate,
+                |device| device.default_output_config(),
+                "出力デバイスの設定を取得できません",
+            )
+        }
+    }
+
+    fn default_endpoint(&mut self, speaker: Speaker) -> Option<String> {
+        let device = match speaker {
+            Speaker::Me => self.host.default_input_device(),
+            Speaker::Them => self.host.default_output_device(),
+        }?;
+        device.id().ok().map(|id| id.to_string())
+    }
+}
+
+/// 仮想の既定装置から、いまの端点を指定した装置を得る。
+fn concrete_default(
+    host: &cpal::Host,
+    device: cpal::Device,
+    missing: &str,
+) -> Result<(cpal::Device, String)> {
+    let id = device
+        .id()
+        .map_err(|err| audio_error("装置の識別子を取得できません", err))?;
+    let key = id.to_string();
+    let concrete = host
+        .device_by_id(&id)
+        .ok_or_else(|| CoreError::Audio(missing.into()))?;
+    Ok((concrete, key))
+}
+
+fn default_input(host: &cpal::Host) -> Result<(cpal::Device, String)> {
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| CoreError::Audio(MSG_MIC_MISSING.into()))?;
+    concrete_default(host, device, MSG_MIC_MISSING)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn default_output(host: &cpal::Host) -> Result<(cpal::Device, String)> {
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| CoreError::Audio("音声の出力デバイスが見つかりません".into()))?;
+    concrete_default(host, device, "音声の出力デバイスが見つかりません")
+}
+
+fn device_by_stored_id(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
+    let parsed = id.parse().ok()?;
+    host.device_by_id(&parsed)
+}
+
+fn open_capture(
+    device: &cpal::Device,
+    speaker: Speaker,
+    endpoint_id: String,
+    follows_default: bool,
+    frames: &Sender<AudioFrame>,
+    target_rate: Option<u32>,
+    config_of: impl FnOnce(&cpal::Device) -> std::result::Result<SupportedStreamConfig, cpal::Error>,
+    config_context: &str,
+) -> Result<Supervised<cpal::Stream>> {
+    let config = config_of(device).map_err(|err| device_error(speaker, config_context, err))?;
+    let sample_rate = config.sample_rate();
+    let pipeline_rate = target_rate.unwrap_or(sample_rate);
+    let (fault_tx, fault_rx) = channel();
+    let frames = frames.clone();
+    let stream =
+        build_stream(device, config, frames, speaker, fault_tx, pipeline_rate).map_err(|err| {
+            device_error(
+                speaker,
+                &format!("{}の音声を開けません", speaker.label()),
+                err,
+            )
+        })?;
+    stream.play().map_err(|err| {
+        device_error(
+            speaker,
+            &format!("{}の録音を開始できません", speaker.label()),
+            err,
+        )
+    })?;
+    Ok(Supervised {
+        stream,
+        fault_rx,
+        endpoint_id,
+        follows_default,
+        sample_rate: pipeline_rate,
+        device_name: device_name(device),
+    })
+}
+
+fn build_stream(
+    device: &cpal::Device,
+    config: SupportedStreamConfig,
+    frames: Sender<AudioFrame>,
+    speaker: Speaker,
+    fault_tx: Sender<RebuildReason>,
+    pipeline_rate: u32,
+) -> std::result::Result<cpal::Stream, cpal::Error> {
+    let format = config.sample_format();
+    let device_rate = config.sample_rate();
+    let stream_config: StreamConfig = config.into();
+    match format {
+        SampleFormat::F32 => build_typed::<f32>(
+            device,
+            stream_config,
+            frames,
+            speaker,
+            fault_tx,
+            device_rate,
+            pipeline_rate,
+        ),
+        SampleFormat::I16 => build_typed::<i16>(
+            device,
+            stream_config,
+            frames,
+            speaker,
+            fault_tx,
+            device_rate,
+            pipeline_rate,
+        ),
+        SampleFormat::I32 => build_typed::<i32>(
+            device,
+            stream_config,
+            frames,
+            speaker,
+            fault_tx,
+            device_rate,
+            pipeline_rate,
+        ),
+        SampleFormat::U16 => build_typed::<u16>(
+            device,
+            stream_config,
+            frames,
+            speaker,
+            fault_tx,
+            device_rate,
+            pipeline_rate,
+        ),
+        SampleFormat::U8 => build_typed::<u8>(
+            device,
+            stream_config,
+            frames,
+            speaker,
+            fault_tx,
+            device_rate,
+            pipeline_rate,
+        ),
+        other => Err(cpal::Error::with_message(
+            cpal::ErrorKind::UnsupportedConfig,
+            format!("未対応の音声フォーマットです: {other}"),
+        )),
+    }
+}
+
+fn build_typed<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    tx: Sender<AudioFrame>,
-    speaker: Speaker,
-    sink: Arc<dyn RecorderSink>,
+    frames: Sender<AudioFrame>,
+    _speaker: Speaker,
+    fault_tx: Sender<RebuildReason>,
+    device_rate: u32,
+    pipeline_rate: u32,
 ) -> std::result::Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
+    let mut resampler = Resampler::new(device_rate, pipeline_rate);
     device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
-            let mono: Vec<f32> = if channels <= 1 {
-                data.iter().map(|s| s.to_sample::<f32>()).collect()
-            } else {
-                data.chunks_exact(channels)
-                    .map(|frame| {
-                        frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32
-                    })
-                    .collect()
-            };
-            let _ = tx.send(AudioFrame {
+            let mono = downmix_samples(data, channels);
+            let samples = resampler.process(&mono);
+            if samples.is_empty() {
+                return;
+            }
+            let _ = frames.send(AudioFrame {
                 captured_at: now_ms(),
-                samples: mono,
+                samples,
             });
         },
         move |err: cpal::Error| {
-            // 取りこぼし（xrun）は頻繁に起きうるので通知しない
-            if !matches!(err.kind(), cpal::ErrorKind::Xrun) {
-                sink.on_error(format!("{}の音声デバイスでエラーが発生しました: {err}", speaker.label()));
+            if let Some(reason) = supervisor::classify_cpal(&err) {
+                let _ = fault_tx.send(reason);
             }
         },
         None,
     )
 }
 
-fn open_device(
-    device: &cpal::Device,
-    config: SupportedStreamConfig,
-    speaker: Speaker,
-    sink: Arc<dyn RecorderSink>,
-) -> Result<(cpal::Stream, OpenedSource)> {
-    let (tx, rx) = channel();
-    let sample_rate = config.sample_rate();
-    let format = config.sample_format();
-    let stream_config: StreamConfig = config.into();
-    let stream = match format {
-        SampleFormat::F32 => build_stream::<f32>(device, stream_config, tx, speaker, sink),
-        SampleFormat::I16 => build_stream::<i16>(device, stream_config, tx, speaker, sink),
-        SampleFormat::I32 => build_stream::<i32>(device, stream_config, tx, speaker, sink),
-        SampleFormat::U16 => build_stream::<u16>(device, stream_config, tx, speaker, sink),
-        SampleFormat::U8 => build_stream::<u8>(device, stream_config, tx, speaker, sink),
-        other => {
-            return Err(CoreError::Audio(format!(
-                "未対応の音声フォーマットです: {other}"
-            )))
-        }
+fn downmix_samples<T>(data: &[T], channels: usize) -> Vec<f32>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    if channels <= 1 {
+        data.iter()
+            .map(|sample| sample.to_sample::<f32>())
+            .collect()
+    } else {
+        data.chunks_exact(channels)
+            .map(|frame| {
+                frame
+                    .iter()
+                    .map(|sample| sample.to_sample::<f32>())
+                    .sum::<f32>()
+                    / channels as f32
+            })
+            .collect()
     }
-    .map_err(|e| device_error(speaker, &format!("{}の音声を開けません", speaker.label()), e))?;
-    stream
-        .play()
-        .map_err(|e| device_error(speaker, &format!("{}の録音を開始できません", speaker.label()), e))?;
-    Ok((
-        stream,
-        OpenedSource {
-            speaker,
-            sample_rate,
-            device_name: device_name(device),
-            frames: rx,
-        },
-    ))
 }
 
-fn open_microphone(
-    host: &cpal::Host,
-    device_id: Option<&str>,
-    sink: Arc<dyn RecorderSink>,
-) -> Result<(cpal::Stream, OpenedSource)> {
-    let selected = device_id.and_then(|id| {
-        let parsed = id.parse::<cpal::DeviceId>().ok()?;
-        host.device_by_id(&parsed)
-    });
-    if device_id.is_some() && selected.is_none() {
-        sink.on_error("選択したマイクが見つからないため、既定のマイクで録音します".to_string());
-    }
-    let device = selected
-        .or_else(|| host.default_input_device())
-        .ok_or_else(|| CoreError::Audio("マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください".into()))?;
-    let config = device
-        .default_input_config()
-        .map_err(|e| device_error(Speaker::Me, "マイクの設定を取得できません", e))?;
-    open_device(&device, config, Speaker::Me, sink)
-}
-
-#[cfg(windows)]
-fn open_system_loopback(
-    host: &cpal::Host,
-    sink: Arc<dyn RecorderSink>,
-) -> Result<(cpal::Stream, OpenedSource)> {
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| CoreError::Audio("音声の出力デバイスが見つかりません".into()))?;
-    let config = device
-        .default_output_config()
-        .map_err(|e| audio_error("出力デバイスの設定を取得できません", e))?;
-    open_device(&device, config, Speaker::Them, sink)
-}
-
-#[cfg(not(windows))]
-fn open_system_loopback(
-    _host: &cpal::Host,
-    _sink: Arc<dyn RecorderSink>,
-) -> Result<(cpal::Stream, OpenedSource)> {
-    Err(CoreError::Audio(
-        "相手の声（システム音声）の取り込みは Windows のみ対応しています".into(),
-    ))
-}
-
-/// 取り込みを続けているあいだ保持するもの（実際のデバイスでは `cpal::Stream`）。
-/// 破棄すると取り込みが止まり、`frames` の送信側も閉じる。
+/// 取り込みを続けているあいだ保持するもの。破棄すると取り込みが止まる。
+#[cfg(feature = "e2e")]
 pub type CaptureGuard = Box<dyn std::any::Any>;
 
-/// マイクと（指定があれば）システム音声を開く。マイクが開けなければエラー、
-/// システム音声だけ失敗した場合はマイクのみで続ける（`sink` に知らせる）。
-pub fn open_sources(
-    mic_device_id: Option<&str>,
-    capture_system_audio: bool,
-    sink: Arc<dyn RecorderSink>,
-) -> Result<(Vec<CaptureGuard>, Vec<OpenedSource>)> {
-    // E2E テストで模擬の音声が指定されていれば、実際のデバイスの代わりにそれを開く
-    #[cfg(feature = "e2e")]
-    if crate::e2e::audio::enabled() {
-        use crate::e2e::audio::open;
-        return open_with(capture_system_audio, sink, || open(Speaker::Me), || open(Speaker::Them));
-    }
-    let host = cpal::default_host();
-    open_with(
-        capture_system_audio,
-        sink.clone(),
-        || open_microphone(&host, mic_device_id, sink.clone()),
-        || open_system_loopback(&host, sink.clone()),
-    )
-}
-
+#[cfg(feature = "e2e")]
 fn open_with<G: 'static>(
     capture_system_audio: bool,
     sink: Arc<dyn RecorderSink>,
@@ -257,7 +510,7 @@ fn open_with<G: 'static>(
                 guards.push(Box::new(guard));
                 sources.push(source);
             }
-            Err(err) => sink.on_error(format!("相手の声は取り込まず、マイクだけで録音します（{err}）")),
+            Err(err) => sink.on_error(supervisor::loopback_skipped_message(&err.to_string())),
         }
     }
     Ok((guards, sources))
@@ -266,6 +519,7 @@ fn open_with<G: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::dsp::Resampler;
 
     /// Windows のプライバシー設定でマイクが許可されていないときは、英語の技術的な文ではなく、直す場所を知らせる。
     // [REC-022]
@@ -274,8 +528,9 @@ mod tests {
         let english = "Failed to initialize audio client: Access is denied. (os error -2147024891)";
         let japanese = "オーディオ クライアントを初期化できません: アクセスが拒否されました。 (os error -2147024891)";
         let hex = "IAudioClient::Initialize failed: 0x80070005";
-        // Windows 11 と Windows 10 のどちらの設定の名前でも、直す場所が分かる
-        assert!(MSG_MIC_ACCESS_DENIED.contains("「プライバシーとセキュリティ」（Windows 10 では「プライバシー」）→「マイク」"));
+        assert!(MSG_MIC_ACCESS_DENIED.contains(
+            "「プライバシーとセキュリティ」（Windows 10 では「プライバシー」）→「マイク」"
+        ));
         for err in [english, japanese, hex] {
             assert!(is_access_denied(err), "{err}");
             match device_error(Speaker::Me, "自分の音声を開けません", err) {
@@ -283,15 +538,64 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // ほかのエラーは、そのまま理由を知らせる
-        match device_error(Speaker::Me, "自分の音声を開けません", "The requested device is no longer available.") {
-            CoreError::Audio(message) => assert_eq!(message, "自分の音声を開けません: The requested device is no longer available."),
+        match device_error(
+            Speaker::Me,
+            "自分の音声を開けません",
+            "The requested device is no longer available.",
+        ) {
+            CoreError::Audio(message) => {
+                assert_eq!(
+                    message,
+                    "自分の音声を開けません: The requested device is no longer available."
+                )
+            }
             other => panic!("{other:?}"),
         }
-        // PC の音声（相手）の取り込みは、マイクの許可とは関係がないので、そのまま知らせる
         match device_error(Speaker::Them, "相手の音声を開けません", english) {
-            CoreError::Audio(message) => assert!(message.starts_with("相手の音声を開けません: "), "{message}"),
+            CoreError::Audio(message) => {
+                assert!(message.starts_with("相手の音声を開けません: "), "{message}")
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 作り直した装置のレートが違っても、録音を始めたときのレートへ戻してから渡す。
+    // [REC-021]
+    #[test]
+    fn rebuilt_audio_is_resampled_to_the_rate_at_start() {
+        let mut resampler = Resampler::new(48_000, 48_000);
+        assert_eq!(resampler.process(&[0.25, -0.25]), vec![0.25, -0.25]);
+        let mut resampler = Resampler::new(48_000, 16_000);
+        let input = vec![0.2; 48_000];
+        let output = resampler.process(&input);
+        assert!(
+            (15_000..16_500).contains(&output.len()),
+            "48kHz の 1 秒は、16kHz へ戻すと約 16000 サンプル（{}）",
+            output.len()
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::supervisor::is_com_changed_mode;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    };
+
+    /// 新しいスレッドを先に MTA にすると、あとの STA 初期化は `RPC_E_CHANGED_MODE` になる。
+    /// cpal はその戻り値では `CoUninitialize` しない。
+    // [REC-021]
+    #[test]
+    fn mta_thread_rejects_a_later_sta_initialization() {
+        std::thread::spawn(|| {
+            let mta = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+            assert_eq!(mta, 0, "MTA の初期化: {mta}");
+            let sta = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            assert!(is_com_changed_mode(sta), "STA の初期化: {sta}");
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
     }
 }

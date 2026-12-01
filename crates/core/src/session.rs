@@ -41,23 +41,13 @@ impl RecordingSession {
         let capture_thread = std::thread::Builder::new()
             .name("kiroscribe-capture".into())
             .spawn(move || {
-                match capture::open_sources(
+                capture::serve(
                     options.mic_device_id.as_deref(),
                     options.capture_system_audio,
                     capture_sink,
-                ) {
-                    Ok((streams, sources)) => {
-                        if ready_tx.send(Ok(sources)).is_err() {
-                            return;
-                        }
-                        // 停止の合図（または送信側の破棄）まで取り込みを続ける
-                        let _ = stop_rx.recv();
-                        drop(streams);
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                    }
-                }
+                    stop_rx,
+                    ready_tx,
+                );
             })
             .map_err(|e| CoreError::Audio(format!("録音スレッドを起動できません: {e}")))?;
 
@@ -104,6 +94,11 @@ impl RecordingSession {
     /// 取り込んでいる音源（自分・相手）。
     pub fn sources(&self) -> &[Speaker] {
         &self.sources
+    }
+
+    /// 開き直せなかった音源を、表示から外す。
+    pub fn drop_source(&mut self, speaker: Speaker) {
+        self.sources.retain(|source| *source != speaker);
     }
 
     pub fn pause(&self) {
