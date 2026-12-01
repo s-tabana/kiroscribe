@@ -4,6 +4,6 @@
   "type": "module",
   "devDependencies": {
     "playwright": "^1.57.0",
-    "web-ext": "^8.0.0"
+    "web-ext": "^10.8.0"
   }
 }
