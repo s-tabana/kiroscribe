@@ -146,10 +146,16 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// メインウィンドウを表示しているか（閉じてトレイにいる間は `false`）。分からなければ、表示しているものとして扱う。
+/// OS が見ているメインウィンドウの表示。`None` は判定できない（ウィンドウが無い、または問い合わせに失敗した）。
+pub fn main_window_visibility(app: &AppHandle) -> Option<bool> {
+    let window = app.get_webview_window(MAIN_LABEL)?;
+    window.is_visible().ok()
+}
+
+/// メインウィンドウを表示しているか（閉じてトレイにいる間は `false`）。
+/// 判定できないときは、表示しているものとして扱う。
 pub fn main_window_visible(app: &AppHandle) -> bool {
-    app.get_webview_window(MAIN_LABEL)
-        .is_some_and(|window| window.is_visible().unwrap_or(true))
+    main_window_visibility(app).unwrap_or(true)
 }
 
 /// ポップアップを表示する（既にあれば内容を差し替える）。会議中の画面からフォーカスを奪わないよう、作るときに focus しない。

@@ -272,6 +272,21 @@ impl<U: Clone> Tracker<U> {
         self.auto_update
     }
 
+    /// 自動のダウンロードかインストールに失敗して、次の確認まで自動では試さないか。
+    pub fn auto_failed(&self) -> bool {
+        self.auto_failed
+    }
+
+    /// このバージョンを、自動では入れないことになっているか。
+    pub fn skips_version(&self, version: &str) -> bool {
+        self.auto_skip.as_deref() == Some(version)
+    }
+
+    /// 自動のダウンロードの最中か。
+    pub fn downloading(&self) -> bool {
+        self.status.phase == UpdatePhase::Downloading
+    }
+
     /// インストールを待っている、ダウンロード済みの更新があるか（ダウンロードやインストールの最中は `false`）。
     pub fn downloaded(&self) -> bool {
         self.package.is_some() && !self.installing()
@@ -370,6 +385,8 @@ impl InstallConditions {
 
 pub struct UpdateState {
     tracker: Mutex<Tracker<Update>>,
+    /// 最後にログへ書いた自動インストールの判断（理由と、対象のバージョン）
+    last_decision: Mutex<Option<(&'static str, String)>>,
     /// 次の定期的な判定を待たずに、自動更新の処理を進めたいときに知らせる
     wake: Notify,
 }
@@ -378,6 +395,7 @@ impl UpdateState {
     pub fn new(auto_update: bool, auto_skip: Option<String>) -> Self {
         Self {
             tracker: Mutex::new(Tracker::new(auto_update, auto_skip)),
+            last_decision: Mutex::new(None),
             wake: Notify::new(),
         }
     }
@@ -486,31 +504,136 @@ pub fn spawn_auto_check(app: AppHandle) {
     });
 }
 
-/// 自動でインストールしてよいかを決める材料を集める。
-async fn install_conditions(app: &AppHandle) -> InstallConditions {
+/// 自動でインストールするかどうかを決める材料。ログに、見送った理由を残すためにも使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoInstallInput {
+    pub has_update: bool,
+    pub auto_update: bool,
+    /// 見つかっている版を、自動では入れないことになっている
+    pub version_skipped: bool,
+    pub auto_failed: bool,
+    pub downloading: bool,
+    pub downloaded: bool,
+    pub recording: bool,
+    pub ai_busy: bool,
+    /// OS が表示中と返したか。`None` は判定できない
+    pub window_visible: Option<bool>,
+    pub popup_open: bool,
+}
+
+/// 自動で入れるかどうかと、その理由。`reason` はログに書く決まった名前。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoInstallDecision {
+    pub install: bool,
+    pub reason: &'static str,
+    /// 新しい版があるときだけログに書く（無いあいだは書かない）
+    pub report: bool,
+}
+
+impl AutoInstallInput {
+    /// 入れるか、見送るか。見送る理由は、この順で最初に当てはまるものだけを返す。
+    /// ウィンドウの表示が判定できないときは、表示しているものとして見送る。
+    pub fn decide(self) -> AutoInstallDecision {
+        let reason = if !self.auto_update {
+            "autoOff"
+        } else if self.version_skipped {
+            "versionSkipped"
+        } else if self.auto_failed {
+            "waitingAfterFailure"
+        } else if self.downloading {
+            "downloading"
+        } else if !self.downloaded {
+            "notDownloaded"
+        } else if self.recording {
+            "recording"
+        } else if self.ai_busy {
+            "aiBusy"
+        } else if self.window_visible.is_none() {
+            "windowUnknown"
+        } else if self.window_visible == Some(true) {
+            "windowVisible"
+        } else if self.popup_open {
+            "popupOpen"
+        } else {
+            "ready"
+        };
+        AutoInstallDecision {
+            install: reason == "ready",
+            reason,
+            report: self.has_update || self.downloading || self.downloaded || self.auto_failed,
+        }
+    }
+}
+
+/// ログに残す、いまの自動インストールの判断。
+/// ウィンドウの問い合わせは、更新の状態のロックを持たずに行う（画面の処理がロックを待たないように）。
+async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
     let recording = app.state::<RecorderState>().busy_note_id().await.is_some();
-    let (auto_update, downloaded) = {
+    let (version, auto_update, version_skipped, auto_failed, downloading, downloaded) = {
         let state = app.state::<UpdateState>();
         let tracker = state.lock();
-        (tracker.auto_update(), tracker.downloaded())
+        let version = tracker.status().available.as_ref().map(|update| update.version.clone());
+        let version_skipped = version.as_deref().is_some_and(|version| tracker.skips_version(version));
+        (version, tracker.auto_update(), version_skipped, tracker.auto_failed(), tracker.downloading(), tracker.downloaded())
     };
-    InstallConditions {
+    let input = AutoInstallInput {
+        has_update: version.is_some(),
         auto_update,
+        version_skipped,
+        auto_failed,
+        downloading,
         downloaded,
         recording,
         ai_busy: app.state::<AiState>().is_busy(),
-        window_visible: background::main_window_visible(app),
+        window_visible: background::main_window_visibility(app),
         popup_open: app.get_webview_window(POPUP_LABEL).is_some(),
+    };
+    (input, version)
+}
+
+/// 判断の理由が、対象のバージョンごとに変わったときだけ書く。
+fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<&str>) {
+    let decision = input.decide();
+    if !decision.report {
+        return;
     }
+    let version_key = version.unwrap_or("").to_string();
+    let state = app.state::<UpdateState>();
+    let mut last = state.last_decision.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *last == Some((decision.reason, version_key.clone())) {
+        return;
+    }
+    *last = Some((decision.reason, version_key));
+    crate::debug::info(
+        app,
+        "update.auto_decision",
+        serde_json::json!({
+            "install": decision.install,
+            "reason": decision.reason,
+            "auto": input.auto_update,
+            "downloaded": input.downloaded,
+            "downloading": input.downloading,
+            "recording": input.recording,
+            "aiBusy": input.ai_busy,
+            "windowKnown": input.window_visible.is_some(),
+            "windowVisible": input.window_visible,
+            "popupOpen": input.popup_open,
+            "versionSkipped": input.version_skipped,
+            "version": version,
+        }),
+    );
 }
 
 /// 自動更新を 1 歩進める。まだなら更新をダウンロードして署名を確かめ、インストールしてよい状態なら
 /// インストールする。よくなければ何もせず、次に呼ばれたときに判定し直す。
+/// 入れるか見送るかは、理由が変わったときにログへ書く。
 /// 失敗は画面に出さない（次に確認できたときに、ダウンロードからやり直す）。
 async fn auto_update_step(app: &AppHandle) {
     let state = app.state::<UpdateState>();
     let to_download = state.lock().begin_background_download();
     if let Some(mut update) = to_download {
+        let (input, version) = auto_install_input(app).await;
+        log_auto_decision(app, &input, version.as_deref());
         update.timeout = Some(DOWNLOAD_TIMEOUT);
         emit_status(app, &state.lock().status());
         let status = match download(app, &update).await {
@@ -525,7 +648,9 @@ async fn auto_update_step(app: &AppHandle) {
     }
 
     // インストーラを起動する直前の状態で判定する（ダウンロード中に録音が始まった・ウィンドウを開いた等）
-    if !install_conditions(app).await.allows_install() {
+    let (input, version) = auto_install_input(app).await;
+    log_auto_decision(app, &input, version.as_deref());
+    if !input.decide().install {
         return;
     }
     let Some((update, package)) = state.lock().begin_auto_install() else {
@@ -546,6 +671,8 @@ async fn auto_update_step(app: &AppHandle) {
         log_failure(app, "update.install_failed", Some(true), &err);
         let status = state.lock().fail_auto();
         emit_status(app, &status);
+        let (input, version) = auto_install_input(app).await;
+        log_auto_decision(app, &input, version.as_deref());
         return;
     }
     // Windows ではここに来ない（インストーラの起動後にプロセスが終了する）
@@ -1065,7 +1192,73 @@ mod tests {
                 popup_open: flag(5),
             };
             assert_eq!(conditions.allows_install(), conditions == quiet, "{conditions:?}");
+            // ログに残す判断と、インストールしてよいかの判定は、同じ条件で一致する
+            let decision = AutoInstallInput {
+                has_update: true,
+                auto_update: conditions.auto_update,
+                version_skipped: false,
+                auto_failed: false,
+                downloading: false,
+                downloaded: conditions.downloaded,
+                recording: conditions.recording,
+                ai_busy: conditions.ai_busy,
+                window_visible: Some(conditions.window_visible),
+                popup_open: conditions.popup_open,
+            }
+            .decide();
+            assert_eq!(decision.install, conditions.allows_install(), "{conditions:?}");
         }
+    }
+
+    // [UPD-022][LOG-004]
+    #[test]
+    fn an_automatic_install_is_skipped_with_a_reason_that_the_log_can_show() {
+        let ready = AutoInstallInput {
+            has_update: true,
+            auto_update: true,
+            version_skipped: false,
+            auto_failed: false,
+            downloading: false,
+            downloaded: true,
+            recording: false,
+            ai_busy: false,
+            window_visible: Some(false),
+            popup_open: false,
+        };
+        assert_eq!(ready.decide().reason, "ready");
+        assert!(ready.decide().install);
+        assert!(ready.decide().report);
+
+        let cases = [
+            (AutoInstallInput { auto_update: false, ..ready }, "autoOff"),
+            (AutoInstallInput { version_skipped: true, ..ready }, "versionSkipped"),
+            (AutoInstallInput { auto_failed: true, ..ready }, "waitingAfterFailure"),
+            (AutoInstallInput { downloading: true, downloaded: false, ..ready }, "downloading"),
+            (AutoInstallInput { downloaded: false, ..ready }, "notDownloaded"),
+            (AutoInstallInput { recording: true, ..ready }, "recording"),
+            (AutoInstallInput { ai_busy: true, ..ready }, "aiBusy"),
+            (AutoInstallInput { window_visible: None, ..ready }, "windowUnknown"),
+            (AutoInstallInput { window_visible: Some(true), ..ready }, "windowVisible"),
+            (AutoInstallInput { popup_open: true, ..ready }, "popupOpen"),
+        ];
+        for (input, reason) in cases {
+            let decision = input.decide();
+            assert!(!decision.install, "{reason}");
+            assert_eq!(decision.reason, reason);
+            assert!(decision.report, "{reason}");
+        }
+
+        // 録音中かつウィンドウを表示中なら、先に録音中と分かる
+        let both = AutoInstallInput { recording: true, window_visible: Some(true), ..ready };
+        assert_eq!(both.decide().reason, "recording");
+
+        // 新しい版が無いあいだは、ログに書かない
+        let idle = AutoInstallInput { has_update: false, downloaded: false, ..ready };
+        assert!(!idle.decide().report);
+        assert!(!idle.decide().install);
+
+        // 判定できないウィンドウは、閉じて見えても入れない
+        assert!(!AutoInstallInput { window_visible: None, ..ready }.decide().install);
     }
 
     // [UPD-022]
