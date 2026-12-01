@@ -435,8 +435,9 @@ fn e2e_slack_started_ms() -> Option<i64> {
     text.parse().ok()
 }
 
-/// 判定の様子を書くかどうかを決める: ログに残る値（調べるたびに変わる経過は除く）が変わったときと、
+/// 判定の様子を書くかどうかを決める: ログに残る値（経過秒と、最上位の `changed` を除く）が変わったときと、
 /// 前に書いてから一定の時間（[`CHECK_HEARTBEAT_MS`]）がたったとき。
+/// `micStore.changed` が変わったときも、その時点で書く。
 #[derive(Default)]
 pub(crate) struct CheckLog {
     last_key: Option<Value>,
@@ -1096,6 +1097,119 @@ mod tests {
             log.next(&changed_capture, 2_000).unwrap()["changed"],
             true,
             "セッションの状態が変わったときは書く"
+        );
+    }
+
+    /// 会議アプリに見えない記録の Start・Stop が、件数を変えずに再び変わったとき、
+    /// その時点で行を書く。同じ値のあいだは、次の定期の行まで行を足さない。
+    /// 会議の検出の判定は変えない。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn a_later_non_meeting_mic_change_is_logged_when_it_happens() {
+        use kiroscribe_core::mic_store::{MicChanges, MicEntry};
+
+        fn voice_store(start: u64, stop: u64) -> MicStore {
+            MicStore {
+                opened: true,
+                entries: vec![MicEntry {
+                    id: r"C:\Program Files\VoiceHost\voicehost.exe".into(),
+                    last_start: start,
+                    last_stop: Some(stop),
+                }],
+            }
+        }
+        fn check<'a>(
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+            store: &'a MicStore,
+            changed: &'a [ChangedMic],
+            total: usize,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: Some(store),
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: None,
+                changed,
+                changed_total: total,
+            }
+        }
+
+        let baseline = voice_store(10, 20);
+        let once = voice_store(30, 40);
+        let twice = voice_store(50, 0);
+        let mut changes = MicChanges::default();
+        changes.observe(&baseline);
+        let (total0, changed0) = changes.changed_entries(&baseline);
+        assert_eq!(total0, 0, "最初に読んだ記録は、変化にしない");
+
+        let observation = observation();
+        let tracker = MeetingTracker::default();
+        let mut log = CheckLog::default();
+        let first = log
+            .next(
+                &check(&observation, &tracker, &baseline, &changed0, total0),
+                1_000,
+            )
+            .expect("最初は書く");
+        assert_eq!(first["changed"], true);
+        assert_eq!(first["verdict"], "noMeetingTab");
+        assert!(first["micStore"].get("changed").is_none());
+        assert!(
+            log.next(
+                &check(&observation, &tracker, &baseline, &changed0, total0),
+                3_000,
+            )
+            .is_none(),
+            "変化が無いときは行を足さない"
+        );
+
+        changes.observe(&once);
+        let (total1, changed1) = changes.changed_entries(&once);
+        assert_eq!(total1, 1);
+        let opened = log
+            .next(
+                &check(&observation, &tracker, &once, &changed1, total1),
+                5_000,
+            )
+            .expect("最初の変化は書く");
+        assert_eq!(opened["changed"], true);
+        assert_eq!(opened["micStore"]["changed"][0]["name"], "voicehost.exe");
+        assert_eq!(opened["micStore"]["changed"][0]["start"], "30");
+        assert!(
+            log.next(
+                &check(&observation, &tracker, &once, &changed1, total1),
+                7_000,
+            )
+            .is_none(),
+            "同じ一覧のあいだは行を足さない"
+        );
+
+        changes.observe(&twice);
+        let (total2, changed2) = changes.changed_entries(&twice);
+        assert_eq!(total2, 1, "2 回目も件数は 1 のまま");
+        let again = log
+            .next(
+                &check(&observation, &tracker, &twice, &changed2, total2),
+                9_000,
+            )
+            .expect("2 回目の変化は、その時点で書く");
+        assert_eq!(again["changed"], true);
+        assert_eq!(again["micStore"]["changed"][0]["start"], "50");
+        assert_eq!(again["micStore"]["changed"][0]["stop"], "0");
+        assert_eq!(again["micStore"]["changedTotal"], 1);
+        assert_eq!(again["verdict"], first["verdict"]);
+        assert_eq!(again["micInUse"], first["micInUse"]);
+        assert!(
+            log.next(
+                &check(&observation, &tracker, &twice, &changed2, total2),
+                11_000,
+            )
+            .is_none(),
+            "同じ値のあいだは行を足さない"
         );
     }
 }
