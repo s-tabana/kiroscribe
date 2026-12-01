@@ -728,15 +728,28 @@ mod tests {
             self.shared.state.lock().unwrap().opens.clone()
         }
 
-        fn wait_opens(&self, pred: impl Fn(&[OpenLog]) -> bool) {
+        /// 条件が揃うまで、2 秒を上限に 5 ミリ秒ごとに見る。
+        /// 開きの記録は知らせより先に残る。知らせそのものを条件にする。
+        fn wait_until(&self, what: &str, mut pred: impl FnMut() -> bool) {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(2) {
-                if pred(&self.opens()) {
+                if pred() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            panic!("開き直しが来ない: {:?}", self.opens());
+            panic!(
+                "{what}が来ない: opens={:?} errors={:?} rebuilt={:?} failed={:?} lost={:?}",
+                self.opens(),
+                self.sink.errors.lock().unwrap().clone(),
+                self.sink.rebuilt.lock().unwrap().clone(),
+                self.sink.failed.lock().unwrap().clone(),
+                self.sink.lost.lock().unwrap().clone(),
+            );
+        }
+
+        fn wait_opens(&self, pred: impl Fn(&[OpenLog]) -> bool) {
+            self.wait_until("開き直し", || pred(&self.opens()));
         }
 
         fn stop(mut self) {
@@ -772,6 +785,11 @@ mod tests {
                     && open.endpoint == "out-fast"
                     && open.target_rate == Some(48_000)
             })
+        });
+        // 開いた記録のあとに on_stream_rebuilt が届く。届いてから読む。
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("作り直しの知らせ", || {
+            !sink.rebuilt.lock().unwrap().is_empty()
         });
         let rebuilt = running.sink.rebuilt.lock().unwrap().clone();
         assert_eq!(
@@ -833,6 +851,12 @@ mod tests {
                 .count()
                 >= 3
         });
+        // 失敗の記録のあと、エラー、作り直し、on_source_lost の順に届く。
+        // 最後の知らせまで待ってから読む。
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("相手の音源を外した知らせ", || {
+            !sink.lost.lock().unwrap().is_empty()
+        });
         let errors = running.sink.errors.lock().unwrap().clone();
         assert!(
             errors.iter().any(
@@ -867,12 +891,11 @@ mod tests {
             shared: Arc::clone(&running.shared),
         };
         shared_fake.push_fault(Speaker::Me, RebuildReason::DeviceUnavailable);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2)
-            && running.sink.failed.lock().unwrap().is_empty()
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // on_capture_failed が最後に届く。その前の作り直しも、ここから先で読める。
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("マイクを失った知らせ", || {
+            !sink.failed.lock().unwrap().is_empty()
+        });
         let failed = running.sink.failed.lock().unwrap().clone();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
