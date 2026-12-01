@@ -35,6 +35,15 @@ pub trait RecorderSink: Send + Sync {
     fn on_auth_error(&self, message: String) {
         self.on_error(message);
     }
+    /// ストリームを作り直した結果。`restored` が false のときは、その音源を開き直せなかった。
+    /// `reason` は `streamInvalidated`、`deviceUnavailable`、`defaultDeviceChanged`、`streamError`。
+    fn on_stream_rebuilt(&self, _speaker: Speaker, _reason: &str, _restored: bool) {}
+    /// マイクを開き直せなかった。録音を止めるのは、受け取る側の役目。既定では知らせるだけ。
+    fn on_capture_failed(&self, message: String) {
+        self.on_error(message);
+    }
+    /// 相手の声を開き直せず、マイクだけで続けるとき。画面の音源から外すのは、受け取る側の役目。
+    fn on_source_lost(&self, _speaker: Speaker) {}
     /// 発話を 1 つ区切った（文字起こしに回す前に呼ばれる）。`ended_at` は発話の終わりの時刻（UNIX ミリ秒）。
     /// 長い録音で、会議が続いているかを確かめる手がかりにする。既定では何もしない。
     fn on_speech(&self, _speaker: Speaker, _ended_at: i64) {}
