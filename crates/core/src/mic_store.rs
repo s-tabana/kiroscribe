@@ -8,8 +8,13 @@
 //!
 //! ログには、実行ファイルの名前かパッケージ名と、置き場所の区分（Program Files・AppData など）だけを書く。
 //! 利用者の名前を含むフルパスは書かない。
+//! この起動の間に Start か Stop が変わった記録と、マイクの許可と、入力デバイスの録音セッションも、同じ形で書く。
+//! 録音セッションは判定に使わない。
+
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::meetings::{app_name, desktop_app, exe_name, MeetingApp, BROWSERS};
 
@@ -40,7 +45,16 @@ pub struct MicStore {
 }
 
 /// 会議アプリに見える名前に含まれる語（当たらない名前も、ログで見られるようにする）。
-const LOOKS_LIKE: &[&str] = &["slack", "teams", "zoom", "discord", "webex", "meet", "skype", "msedgewebview2"];
+const LOOKS_LIKE: &[&str] = &[
+    "slack",
+    "teams",
+    "zoom",
+    "discord",
+    "webex",
+    "meet",
+    "skype",
+    "msedgewebview2",
+];
 
 /// ログに書く、記録 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,6 +92,309 @@ pub struct MicStoreReport {
     pub total: usize,
     /// 会議アプリ・ブラウザに見える記録
     pub entries: Vec<MicEntryReport>,
+    /// この起動の間に Start か Stop が変わった記録の件数（一覧を短くしたときも、切る前の数）
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changed_total: usize,
+    /// 変わった記録。会議アプリに見えない名前も含む。無いときは書かない
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<ChangedMic>,
+}
+
+/// `meeting.check` に書く、Start か Stop が変わった記録 1 件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedMic {
+    /// 実行ファイルの名前（小文字）か、パッケージ名
+    pub name: String,
+    /// 置き場所の区分（[`location`]）
+    pub location: &'static str,
+    /// `LastUsedTimeStart`（FILETIME の十進文字列）
+    pub start: String,
+    /// `LastUsedTimeStop`。値が無いときは書かない
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+}
+
+/// ログに書く組の上限。件数そのものは [`MicStoreReport::changed_total`] に残す。
+const CHANGED_LOG_LIMIT: usize = 8;
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// マイクの許可の値。レジストリの `Value` のうち、Allow と Deny だけをそのまま書く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentToken {
+    Allow,
+    Deny,
+    /// キーも値も無い
+    Absent,
+    /// キーを開けない
+    Unreadable,
+    /// Allow でも Deny でもない
+    Other,
+}
+
+impl ConsentToken {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+            Self::Other => "other",
+        }
+    }
+
+    /// レジストリの文字列を、ログに書いてよい語にする。
+    pub fn parse(raw: &str) -> Self {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("Allow") {
+            Self::Allow
+        } else if text.eq_ignore_ascii_case("Deny") {
+            Self::Deny
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl Serialize for ConsentToken {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// HKCU と HKLM の、マイクの許可。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicConsent {
+    pub hkcu: ConsentToken,
+    pub hkcu_non_packaged: ConsentToken,
+    pub hklm: ConsentToken,
+    pub hklm_non_packaged: ConsentToken,
+}
+
+/// この起動で見た Start と Stop。最初に開けた記録を基準にし、その後の変化だけを覚える。
+#[derive(Debug, Default, Clone)]
+pub struct MicChanges {
+    seen: HashMap<String, (u64, Option<u64>)>,
+    changed: HashSet<String>,
+    baseline: bool,
+}
+
+impl MicChanges {
+    /// 1 回読んだ記録を取り込む。開けなかったときは、基準も変化も変えない。
+    pub fn observe(&mut self, store: &MicStore) {
+        if !store.opened {
+            return;
+        }
+        if !self.baseline {
+            for entry in &store.entries {
+                self.seen.insert(entry.id.clone(), stamp(entry));
+            }
+            self.baseline = true;
+            return;
+        }
+        let mut present = HashSet::new();
+        for entry in &store.entries {
+            present.insert(entry.id.clone());
+            let current = stamp(entry);
+            match self.seen.get(&entry.id) {
+                Some(previous) if previous != &current => {
+                    self.changed.insert(entry.id.clone());
+                }
+                None => {
+                    self.changed.insert(entry.id.clone());
+                }
+                _ => {}
+            }
+            self.seen.insert(entry.id.clone(), current);
+        }
+        for id in self.seen.keys() {
+            if !present.contains(id) {
+                self.changed.insert(id.clone());
+            }
+        }
+    }
+
+    /// 変わった記録を、ログに書く順（名前、置き場所、Start、Stop）で返す。
+    /// 先頭の数は、切る前の件数。
+    pub fn changed_entries(&self, store: &MicStore) -> (usize, Vec<ChangedMic>) {
+        let mut rows = Vec::new();
+        for id in &self.changed {
+            let (start, stop) =
+                if let Some(entry) = store.entries.iter().find(|entry| entry.id == *id) {
+                    stamp(entry)
+                } else if let Some(previous) = self.seen.get(id) {
+                    *previous
+                } else {
+                    continue;
+                };
+            rows.push(ChangedMic::from_id(id, start, stop));
+        }
+        rows.sort_by(|left, right| {
+            (&left.name, left.location, &left.start, &left.stop).cmp(&(
+                &right.name,
+                right.location,
+                &right.start,
+                &right.stop,
+            ))
+        });
+        let total = rows.len();
+        rows.truncate(CHANGED_LOG_LIMIT);
+        (total, rows)
+    }
+}
+
+fn stamp(entry: &MicEntry) -> (u64, Option<u64>) {
+    (entry.last_start, entry.last_stop)
+}
+
+impl ChangedMic {
+    fn from_id(id: &str, start: u64, stop: Option<u64>) -> Self {
+        Self {
+            name: app_name(id),
+            location: location(id),
+            start: start.to_string(),
+            stop: stop.map(|value| value.to_string()),
+        }
+    }
+}
+
+/// 録音セッションを 1 件読んだ値。プロセスの表示名は持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSample {
+    /// 実行ファイルのパスか名前。空なら名前が取れなかった
+    pub process: String,
+    /// プロセス ID。`Some(0)` はシステムのセッション。`None` は ID が取れなかった
+    pub pid: Option<u32>,
+    /// `AudioSessionState`（0 inactive、1 active、2 expired）
+    pub state: i32,
+}
+
+/// ログに書く、録音セッションのまとまり。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSession {
+    pub name: String,
+    pub state: String,
+    pub count: u32,
+}
+
+/// ログに書く、入力デバイスの録音セッション。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureReport {
+    pub opened: bool,
+    /// 列挙できなかったときの種類（`com` か `endpoints`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
+    /// 読んだセッションの件数
+    pub total: usize,
+    /// 上限で読み切った
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    pub sessions: Vec<CaptureSession>,
+}
+
+/// ログに書く組の上限。`active` を先に残す。
+const CAPTURE_GROUP_LIMIT: usize = 8;
+
+/// 状態の番号を、ログの語にする。
+pub fn session_state_name(state: i32) -> &'static str {
+    match state {
+        0 => "inactive",
+        1 => "active",
+        2 => "expired",
+        _ => "other",
+    }
+}
+
+fn capture_process_name(sample: &CaptureSample) -> String {
+    match sample.pid {
+        Some(0) => "system".to_string(),
+        Some(_) => {
+            let name = exe_name(&sample.process);
+            if name.is_empty() {
+                "unknown".to_string()
+            } else {
+                name
+            }
+        }
+        None => "unknown".to_string(),
+    }
+}
+
+/// 読んだセッションを、名前と状態ごとにまとめてログの形にする。
+pub fn capture_report(samples: &[CaptureSample], truncated: bool) -> CaptureReport {
+    let mut groups: Vec<CaptureSession> = Vec::new();
+    for sample in samples {
+        let name = capture_process_name(sample);
+        let state = session_state_name(sample.state).to_string();
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|row| row.name == name && row.state == state)
+        {
+            existing.count += 1;
+        } else {
+            groups.push(CaptureSession {
+                name,
+                state,
+                count: 1,
+            });
+        }
+    }
+    groups.sort_by(|left, right| {
+        let rank = |state: &str| if state == "active" { 0 } else { 1 };
+        (rank(&left.state), &left.name, &left.state).cmp(&(
+            rank(&right.state),
+            &right.name,
+            &right.state,
+        ))
+    });
+    groups.truncate(CAPTURE_GROUP_LIMIT);
+    CaptureReport {
+        opened: true,
+        error: None,
+        total: samples.len(),
+        truncated,
+        sessions: groups,
+    }
+}
+
+/// 録音セッションを列挙できなかったときのログ。
+pub fn capture_unavailable(error: &'static str) -> CaptureReport {
+    CaptureReport {
+        opened: false,
+        error: Some(error),
+        total: 0,
+        truncated: false,
+        sessions: Vec::new(),
+    }
+}
+
+/// `meeting.check` に足す、マイク使用の欄。
+pub struct UsageLog<'a> {
+    pub store: Option<&'a MicStore>,
+    pub now_ms: Option<i64>,
+    pub changed: &'a [ChangedMic],
+    pub changed_total: usize,
+    pub consent: Option<&'a MicConsent>,
+    pub capture: Option<&'a CaptureReport>,
+}
+
+/// マイクの使用状況、許可、録音セッションを、ログの値にする。
+pub fn usage_fields(log: UsageLog<'_>) -> Value {
+    json!({
+        "micStore": log.store.map(|store| report_with(store, log.now_ms, log.changed, log.changed_total)),
+        "micConsent": log.consent,
+        "captureSessions": log.capture,
+    })
 }
 
 /// 名前の分類。
@@ -103,7 +420,11 @@ pub fn name_kind(id: &str) -> &'static str {
 pub fn location(id: &str) -> &'static str {
     let lower = id.to_lowercase().replace('/', "\\");
     if !lower.contains('\\') {
-        return if name_kind(id) == "package" { "package" } else { "unknown" };
+        return if name_kind(id) == "package" {
+            "package"
+        } else {
+            "unknown"
+        };
     }
     if lower.contains("\\windowsapps\\") {
         "WindowsApps"
@@ -135,12 +456,23 @@ fn age_sec(filetime: u64, now_ms: i64) -> Option<i64> {
 
 fn looks_like_meeting(id: &str) -> bool {
     let name = exe_name(id);
-    desktop_app(id).is_some() || BROWSERS.contains(&name.as_str()) || LOOKS_LIKE.iter().any(|word| name.contains(word))
+    desktop_app(id).is_some()
+        || BROWSERS.contains(&name.as_str())
+        || LOOKS_LIKE.iter().any(|word| name.contains(word))
 }
 
 /// 記録の様子をログに書く形にする。`now_ms` を渡すと、経過の秒数も入れる
 /// （経過の秒数は調べるたびに変わるので、様子が変わったかを比べるときは `None` で作る）。
 pub fn report(store: &MicStore, now_ms: Option<i64>) -> MicStoreReport {
+    report_with(store, now_ms, &[], 0)
+}
+
+fn report_with(
+    store: &MicStore,
+    now_ms: Option<i64>,
+    changed: &[ChangedMic],
+    changed_total: usize,
+) -> MicStoreReport {
     let mut entries: Vec<MicEntryReport> = store
         .entries
         .iter()
@@ -155,7 +487,8 @@ pub fn report(store: &MicStore, now_ms: Option<i64>) -> MicStoreReport {
             start: entry.last_start.to_string(),
             stop: entry.last_stop.map(|stop| stop.to_string()),
             since_start_sec: now_ms.and_then(|now| age_sec(entry.last_start, now)),
-            since_stop_sec: now_ms.and_then(|now| entry.last_stop.and_then(|stop| age_sec(stop, now))),
+            since_stop_sec: now_ms
+                .and_then(|now| entry.last_stop.and_then(|stop| age_sec(stop, now))),
         })
         .collect();
     entries.sort_by(|a, b| (&a.name, &a.location).cmp(&(&b.name, &b.location)));
@@ -163,6 +496,8 @@ pub fn report(store: &MicStore, now_ms: Option<i64>) -> MicStoreReport {
         opened: store.opened,
         total: store.entries.len(),
         entries,
+        changed_total: changed_total.max(changed.len()),
+        changed: changed.to_vec(),
     }
 }
 
@@ -211,47 +546,245 @@ mod tests {
         assert!(report.opened);
         assert_eq!(report.total, 4);
         let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["com.tinyspeck.slackdesktop_8yrtsj140pw4g", "msedgewebview2.exe", "slack.exe"]);
+        assert_eq!(
+            names,
+            vec![
+                "com.tinyspeck.slackdesktop_8yrtsj140pw4g",
+                "msedgewebview2.exe",
+                "slack.exe"
+            ]
+        );
 
         let slack = &report.entries[2];
         assert_eq!((slack.name_kind, slack.location), ("exe", "AppDataLocal"));
         assert_eq!(slack.app, Some(MeetingApp::SlackHuddle));
         assert!(!slack.in_use);
-        assert_eq!(slack.stop.as_deref(), Some((NOW_FT - 2 * 86_400 * 10_000_000).to_string().as_str()));
+        assert_eq!(
+            slack.stop.as_deref(),
+            Some((NOW_FT - 2 * 86_400 * 10_000_000).to_string().as_str())
+        );
         assert_eq!(slack.since_stop_sec, Some(2 * 86_400));
         assert_eq!(slack.since_start_sec, Some(3 * 86_400));
 
         let msix = &report.entries[0];
         assert_eq!((msix.name_kind, msix.location), ("package", "package"));
         assert!(msix.in_use);
-        assert_eq!(msix.since_stop_sec, None, "使用中は、終了からの秒数を入れない");
+        assert_eq!(
+            msix.since_stop_sec, None,
+            "使用中は、終了からの秒数を入れない"
+        );
         assert_eq!(msix.since_start_sec, Some(30));
 
         let webview = &report.entries[1];
-        assert_eq!((webview.location, webview.app, webview.stop.clone()), ("ProgramFilesX86", None, None));
+        assert_eq!(
+            (webview.location, webview.app, webview.stop.clone()),
+            ("ProgramFilesX86", None, None)
+        );
         assert!(!webview.in_use, "Stop がない記録は使用中にしない");
 
         let json = serde_json::to_string(&report).unwrap();
-        assert!(!json.contains("山田") && !json.contains("Audacity"), "{json}");
+        assert!(
+            !json.contains("山田") && !json.contains("Audacity"),
+            "{json}"
+        );
 
         // 経過の秒数なしで作ると、比べるための形になる（調べるたびに変わる値を入れない）
         let stable = super::report(&store, None);
-        assert!(stable.entries.iter().all(|e| e.since_start_sec.is_none() && e.since_stop_sec.is_none()));
+        assert!(stable
+            .entries
+            .iter()
+            .all(|e| e.since_start_sec.is_none() && e.since_stop_sec.is_none()));
         assert!(!serde_json::to_string(&stable).unwrap().contains("since"));
 
-        assert!(!super::report(&MicStore::default(), None).opened, "開けなかったことが分かる");
+        assert!(
+            !super::report(&MicStore::default(), None).opened,
+            "開けなかったことが分かる"
+        );
     }
 
     #[test]
     fn locations_and_name_kinds() {
-        assert_eq!(location(r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_4.53.0.0_x64__8yrtsj140pw4g\app\Slack.exe"), "WindowsApps");
-        assert_eq!(location(r"C:\Program Files\Zoom\bin\Zoom.exe"), "ProgramFiles");
-        assert_eq!(location(r"C:\Users\x\AppData\Roaming\Zoom\bin\Zoom.exe"), "AppDataRoaming");
+        assert_eq!(
+            location(
+                r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_4.53.0.0_x64__8yrtsj140pw4g\app\Slack.exe"
+            ),
+            "WindowsApps"
+        );
+        assert_eq!(
+            location(r"C:\Program Files\Zoom\bin\Zoom.exe"),
+            "ProgramFiles"
+        );
+        assert_eq!(
+            location(r"C:\Users\x\AppData\Roaming\Zoom\bin\Zoom.exe"),
+            "AppDataRoaming"
+        );
         assert_eq!(location(r"C:\Windows\System32\svchost.exe"), "Windows");
         assert_eq!(location(r"C:\Users\x\Desktop\tool.exe"), "UserFolder");
         assert_eq!(location(r"D:\tools\tool.exe"), "other");
         assert_eq!(location("MSTeams_8wekyb3d8bbwe"), "package");
         assert_eq!(name_kind("slack.exe"), "exe");
         assert_eq!(name_kind(r"C:\x\runner"), "other");
+    }
+
+    fn entry(id: &str, start: u64, stop: Option<u64>) -> MicEntry {
+        MicEntry {
+            id: id.into(),
+            last_start: start,
+            last_stop: stop,
+        }
+    }
+
+    /// 差し替えた ConsentStore と録音中のプロセスから、ログの項目が出る。
+    /// 会議アプリに見えない名前は、この起動で Start か Stop が変わったときだけ書く。
+    /// フルパスと、許可の値のそれ以外の文字列は書かない。最初に読んだ値は、変化にしない。
+    // [LOG-005]
+    #[test]
+    fn usage_fields_show_changed_entries_consent_and_capture_sessions() {
+        let slack = r"C:\Users\山田 太郎\AppData\Local\slack\app-4.53.292\slack.exe";
+        let voice = r"C:\Users\山田 太郎\AppData\Local\VoiceHost\voicehost.exe";
+        let discord = r"C:\Program Files\Discord\Discord.exe";
+        let baseline = MicStore {
+            opened: true,
+            entries: vec![
+                entry(slack, 10, Some(20)),
+                entry(voice, 10, Some(20)),
+                entry(discord, 10, Some(20)),
+            ],
+        };
+        let current = MicStore {
+            opened: true,
+            entries: vec![
+                entry(slack, 10, Some(20)),
+                entry(voice, 30, Some(40)),
+                entry(discord, 50, Some(0)),
+            ],
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&baseline);
+        let (before, rows) = changes.changed_entries(&baseline);
+        assert_eq!(
+            (before, rows.len()),
+            (0, 0),
+            "最初に読んだ記録は、変化にしない"
+        );
+        changes.observe(&MicStore::default());
+        assert_eq!(
+            changes.changed_entries(&current).0,
+            0,
+            "開けなかった読みは、基準を消さない"
+        );
+        changes.observe(&current);
+        let (changed_total, changed) = changes.changed_entries(&current);
+        assert_eq!(changed_total, 2);
+
+        let capture = capture_report(
+            &[
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\AppData\Local\Discord\app-1.0.9\Discord.exe"
+                        .into(),
+                    pid: Some(4242),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\Discord\Discord.exe".into(),
+                    pid: Some(4243),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: String::new(),
+                    pid: Some(0),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: String::new(),
+                    pid: None,
+                    state: 9,
+                },
+            ],
+            false,
+        );
+        let consent = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Deny,
+            hklm: ConsentToken::Absent,
+            hklm_non_packaged: ConsentToken::parse(r"C:\Users\山田 太郎\secret"),
+        };
+        assert_eq!(consent.hklm_non_packaged, ConsentToken::Other);
+
+        let fields = usage_fields(UsageLog {
+            store: Some(&current),
+            now_ms: None,
+            changed: &changed,
+            changed_total,
+            consent: Some(&consent),
+            capture: Some(&capture),
+        });
+        let names: Vec<&str> = fields["micStore"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["discord.exe", "slack.exe"]);
+        assert_eq!(fields["micStore"]["changedTotal"], 2);
+        assert_eq!(
+            fields["micStore"]["changed"],
+            json!([
+                { "name": "discord.exe", "location": "ProgramFiles", "start": "50", "stop": "0" },
+                { "name": "voicehost.exe", "location": "AppDataLocal", "start": "30", "stop": "40" },
+            ])
+        );
+        assert_eq!(
+            fields["micConsent"],
+            json!({
+                "hkcu": "Allow",
+                "hkcuNonPackaged": "Deny",
+                "hklm": "absent",
+                "hklmNonPackaged": "other",
+            })
+        );
+        assert_eq!(fields["captureSessions"]["opened"], true);
+        assert_eq!(fields["captureSessions"]["total"], 4);
+        assert_eq!(
+            fields["captureSessions"]["sessions"],
+            json!([
+                { "name": "discord.exe", "state": "active", "count": 2 },
+                { "name": "system", "state": "inactive", "count": 1 },
+                { "name": "unknown", "state": "other", "count": 1 },
+            ])
+        );
+        let text = fields.to_string();
+        assert!(
+            !text.contains("山田") && !text.contains("app-1.0.9") && !text.contains("Users"),
+            "{text}"
+        );
+
+        let nine: Vec<MicEntry> = (0..9)
+            .map(|index| {
+                entry(
+                    &format!(r"C:\Program Files\Tool{index}\tool{index}.exe"),
+                    index,
+                    Some(1),
+                )
+            })
+            .collect();
+        let mut many = MicChanges::default();
+        many.observe(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        many.observe(&MicStore {
+            opened: true,
+            entries: nine,
+        });
+        let (total, listed) = many.changed_entries(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        assert_eq!(total, 9);
+        assert_eq!(listed.len(), CHANGED_LOG_LIMIT);
+
+        let failed = capture_unavailable("com");
+        assert_eq!((failed.opened, failed.error), (false, Some("com")));
     }
 }

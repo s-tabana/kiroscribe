@@ -376,7 +376,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）/)).toBeInTheDocument();
+    expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前と使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）/)).toBeInTheDocument();
     expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。/)).toBeInTheDocument();
     expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
