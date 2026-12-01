@@ -7,7 +7,7 @@ Kiroscribe をビルドする人と、リリースを出す人のための説明
 ```text
 crates/core/   画面に依存しないロジック（保存・音声処理・文字起こし・Claude API・書き出し）
 src-tauri/     Tauri アプリ（コマンドとイベント）
-e2e/           実際のアプリを起動して操作するテスト（E2E）と、そのための模擬サーバー
+e2e/           実際のアプリを起動して操作するテスト（E2E）と、Linux で本物のブラウザに拡張機能を入れるテスト
 src/           画面（React + TypeScript）
 scripts/       リリース用のスクリプト・仕様とテストの対応の検査と、そのテスト
 browser-extension/  会議のページでマイクの数を数える拡張機能
@@ -200,6 +200,27 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 ほかに、Linux では WebKitWebDriver（Ubuntu のパッケージは `webkitgtk-webdriver`。24.04 までは `webkit2gtk-driver`）と `xvfb`、Windows では WebView2 と同じバージョンの `msedgedriver.exe`（PATH に置くか、環境変数 `KIROSCRIBE_E2E_NATIVE_DRIVER` で場所を指定）が要ります。失敗したテストのスクリーンショットとログは `e2e/artifacts/` に残ります。`cargo build` や `cargo test` のあとは、`target/debug/` のアプリが E2E テスト用でなくなっていることがあるので、`npm run build:e2e` をやり直してください。
 
 `npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオがあるので、Node.js は組み込みの SQLite（`node:sqlite`）を使える 22.13 以上が要ります。
+
+### 本物のブラウザの拡張機能（Linux）
+
+配布と同じ拡張機能を Firefox と Chromium に入れ、模擬の会議ページで、`hello`・`page-start`・`mics`・`tab-closed` がホストまで届くかを確かめます（`e2e/browser/`）。
+CI では `e2e.yml` の「Linux・本物のブラウザ」が動かします。
+本物の会議サービスには接続しません。
+
+```bash
+npm ci --prefix e2e/browser
+npx --prefix e2e/browser playwright install chromium
+npm run test:e2e:browser
+```
+
+`firefox` が実行ファイルならそれを使います。
+起動スクリプトだけのときは、Mozilla の Firefox 160.0.1 を検証してから取得します。
+geckodriver 0.37.1 も、テストが検証してから取得します。
+Chromium は、Playwright に同梱のものを使います。
+Firefox は、署名した xpi を常設で入れた場合と、ソースを一時で入れた場合を、別々に確かめます。
+Chromium は、配布と同じ `browser-extension` フォルダを読みます。
+Zen があるときは参考として動かし、失敗にはしません。
+`web-ext lint` も、このコマンドの中で動きます。
 
 ### インストールと更新の通しのテスト（Windows）
 
