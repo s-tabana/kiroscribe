@@ -20,7 +20,7 @@ thiserror.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 base64 = "0.22"
-dirs = "6"
+dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
