@@ -10,7 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::error::CmdResult;
-use crate::recording::{stop_by_user, stop_now, RecordingState};
+use crate::recording::{stop_by_user, stop_now, RecordingState, StopReason};
 use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
 
@@ -146,10 +146,16 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// メインウィンドウを表示しているか（閉じてトレイにいる間は `false`）。分からなければ、表示しているものとして扱う。
+/// OS が見ているメインウィンドウの表示。`None` は判定できない（ウィンドウが無い、または問い合わせに失敗した）。
+pub fn main_window_visibility(app: &AppHandle) -> Option<bool> {
+    let window = app.get_webview_window(MAIN_LABEL)?;
+    window.is_visible().ok()
+}
+
+/// メインウィンドウを表示しているか（閉じてトレイにいる間は `false`）。
+/// 判定できないときは、表示しているものとして扱う。
 pub fn main_window_visible(app: &AppHandle) -> bool {
-    app.get_webview_window(MAIN_LABEL)
-        .is_some_and(|window| window.is_visible().unwrap_or(true))
+    main_window_visibility(app).unwrap_or(true)
 }
 
 /// ポップアップを表示する（既にあれば内容を差し替える）。会議中の画面からフォーカスを奪わないよう、作るときに focus しない。
@@ -402,7 +408,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
     app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
-    stop_now(app).await;
+    stop_now(app, StopReason::AppQuit).await;
 }
 
 /// 終了する。録音中なら止めて、最後の発話の文字起こしを待ってから終わる。
@@ -422,7 +428,7 @@ pub(crate) fn on_tray_menu(app: &AppHandle, id: &str) {
         "stop-recording" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                stop_by_user(&app).await;
+                stop_by_user(&app, StopReason::UserTray).await;
             });
         }
         "auto-record" => {

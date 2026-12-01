@@ -347,7 +347,7 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(s.ok("stop_recording", json!({}))["state"], "idle");
     let segments = s.ok("list_segments", json!({ "noteId": id }));
     assert!(segments.as_array().unwrap().len() >= 2, "{segments}");
-    assert_eq!(segments[0]["text"], "来週の予定を確認します。");
+    assert!(segments[0]["text"].as_str().unwrap().starts_with("来週の予定を確認します"));
     assert!(!events_named(&events, "audio-level").is_empty());
     let states: Vec<Value> = events_named(&events, "recording-status")
         .iter()
@@ -401,7 +401,7 @@ fn ipc_contract_matches_the_frontend() {
     let options = json!({ "minutes": true, "notes": true, "transcript": true });
     let exported = s.ok("export_markdown", json!({ "noteId": id, "options": options }));
     let markdown = exported["markdown"].as_str().unwrap();
-    assert!(markdown.contains("リリースは 12/5") && markdown.contains("来週の予定を確認します。"), "{markdown}");
+    assert!(markdown.contains("リリースは 12/5") && markdown.contains("来週の予定を確認します"), "{markdown}");
     assert!(exported["fileName"].as_str().unwrap().ends_with(".md"));
     let out = fixture.dir.join("書き出し.md");
     let saved = s.ok("save_markdown", json!({ "noteId": id, "options": options, "path": out }));

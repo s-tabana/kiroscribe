@@ -111,15 +111,16 @@ async fn slow_transcription_times_out_and_is_retried_as_a_network_error() {
 }
 
 /// いま誰も待ち受けていないポート（接続すると拒否される）。
+/// 127.0.0.1 は、同じプロセスの模擬サーバーが空いた番号をすぐ使うので、別のループバックアドレスにする。
 fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
     listener.local_addr().unwrap().port()
 }
 
 // [ERR-005]
 #[tokio::test]
 async fn connection_failure_explains_what_to_check() {
-    let base = format!("http://127.0.0.1:{}", closed_port());
+    let base = format!("http://127.0.0.2:{}", closed_port());
 
     let transcriber = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja").with_base_url(&base);
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
@@ -343,6 +344,7 @@ fn job(started_at: i64) -> TranscribeJob {
         started_at,
         ended_at: started_at + 1_000,
         wav: b"RIFFfake".to_vec(),
+        continues_utterance: false,
     }
 }
 
@@ -421,6 +423,10 @@ struct LongTexts {
 }
 
 impl Transcribe for LongTexts {
+    fn language(&self) -> &str {
+        ""
+    }
+
     fn transcribe(&self, _: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let mut prompts = self.prompts.lock().unwrap();
@@ -434,25 +440,31 @@ impl Transcribe for LongTexts {
 
 // [TRN-010]
 #[tokio::test]
-async fn context_passed_to_the_next_utterance_is_the_last_200_chars() {
+async fn prompt_is_sent_only_for_a_time_split_continuation() {
     let transcriber = Arc::new(LongTexts {
         prompts: Mutex::new(Vec::new()),
     });
     let sink = Arc::new(Collect::default());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    for i in 0..3 {
-        tx.send(job(1_700_000_000_000 + i * 2_000)).unwrap();
+    for (i, continues) in [false, true, true].into_iter().enumerate() {
+        let started_at = 1_700_000_000_000 + i as i64 * 25_000;
+        tx.send(TranscribeJob {
+            continues_utterance: continues,
+            ended_at: started_at + 25_000,
+            ..job(started_at)
+        })
+        .unwrap();
     }
     drop(tx);
     run_transcription_worker(rx, transcriber.clone(), sink.clone(), fast()).await;
 
     let prompts = transcriber.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 3);
-    assert_eq!(prompts[0], None, "最初の発話では送らない");
+    assert_eq!(prompts[0], None, "分割の先頭では送らない");
+    // 1 件目は 150 文字なので、末尾を切らずにそのまま渡す
     assert_eq!(prompts[1].as_deref(), Some("あ".repeat(150).as_str()));
-    // 2 件ぶん（300 文字）のうち、末尾の 200 文字だけ
-    let expected = format!("{}{}", "あ".repeat(50), "い".repeat(150));
-    assert_eq!(prompts[2].as_deref(), Some(expected.as_str()));
+    // 直前のチャンクだけ。1 件目は渡さない
+    assert_eq!(prompts[2].as_deref(), Some("い".repeat(150).as_str()));
     assert_eq!(sink.transcripts.lock().unwrap().len(), 3);
 }
 
@@ -539,6 +551,10 @@ struct Unauthorized {
 }
 
 impl Transcribe for Unauthorized {
+    fn language(&self) -> &str {
+        ""
+    }
+
     fn transcribe(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);

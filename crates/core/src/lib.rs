@@ -3,6 +3,8 @@
 pub mod audio;
 pub mod autostart;
 pub mod browser_signals;
+#[cfg(windows)]
+pub mod capture_sessions;
 pub mod chat;
 pub mod claude;
 pub mod companion;

@@ -1,7 +1,7 @@
 {
   "name": "kiroscribe",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.2",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build:e2e": "tauri build --debug --no-bundle --features e2e --config scripts/tauri.ci.conf.json",
     "test:e2e": "node e2e/run.mjs",
+    "test:e2e:browser": "node --test --test-concurrency=1 --test-timeout=180000 e2e/browser/harness.test.mjs e2e/browser/lint.test.mjs e2e/browser/browser.test.mjs",
     "build:e2e:installer": "node e2e/installer/build.mjs",
     "test:e2e:installer": "node e2e/installer/run.mjs",
     "test": "npm run test:web && npm run test:rust",

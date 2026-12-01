@@ -7,7 +7,7 @@ Kiroscribe をビルドする人と、リリースを出す人のための説明
 ```text
 crates/core/   画面に依存しないロジック（保存・音声処理・文字起こし・Claude API・書き出し）
 src-tauri/     Tauri アプリ（コマンドとイベント）
-e2e/           実際のアプリを起動して操作するテスト（E2E）と、そのための模擬サーバー
+e2e/           実際のアプリを起動して操作するテスト（E2E）と、Linux で本物のブラウザに拡張機能を入れるテスト
 src/           画面（React + TypeScript）
 scripts/       リリース用のスクリプト・仕様とテストの対応の検査と、そのテスト
 browser-extension/  会議のページでマイクの数を数える拡張機能
@@ -65,8 +65,11 @@ cargo build -p kiroscribe-meeting-host --release
 node scripts/check-browser-extension.mjs
 ```
 
-拡張機能の版は、`package.json` の `version` と同じにします。
-違っていれば、上の検査が失敗します。
+拡張機能の版は、`browser-extension/manifest.json` の `version` です。
+アプリの版とは別に上げます。
+addons.mozilla.org は、同じ版を署名し直せないためです。
+アプリの版を上げるとき、拡張機能の中身が変わっていなければ、拡張機能の版は上げません。
+検査は、アプリの版がそろっていることと、拡張機能のソースと署名した xpi が一致することを確かめます。
 
 リリース用のビルドは、起動のたびにホストを `%LOCALAPPDATA%\dev.kiroscribe.desktop\browser-host\<版>\` へ写し、マニフェストと 4 つのキーを揃えます。
 中身が同じなら、書き直しません。
@@ -97,9 +100,9 @@ Zen では、次の手順で入れます。
 「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
 実機の手順は、[リリース前のチェックリスト](release-checklist.md)の A-7 にあります。
 
-製品の版を上げたときと、拡張機能の中身を変えたときは、次の順で署名し直します。
+拡張機能の中身を変えたときは、次の順で署名し直します。
 
-1. `browser-extension/manifest.json` の `version` を、`package.json` と同じ値にする。
+1. `browser-extension/manifest.json` の `version` を、いま署名されている版より上げる。アプリの版は、ここでは変えない。
 2. 下の用意ができていれば、`node scripts/sign-browser-extension.mjs` を実行する。
 3. `node scripts/check-browser-extension.mjs` で、ソースと署名した xpi が一致することを確かめる。
 4. 署名した xpi を、版の変更と同じコミットに含める。
@@ -198,6 +201,27 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 
 `npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオがあるので、Node.js は組み込みの SQLite（`node:sqlite`）を使える 22.13 以上が要ります。
 
+### 本物のブラウザの拡張機能（Linux）
+
+配布と同じ拡張機能を Firefox と Chromium に入れ、模擬の会議ページで、`hello`・`page-start`・`mics`・`tab-closed` がホストまで届くかを確かめます（`e2e/browser/`）。
+CI では `e2e.yml` の「Linux・本物のブラウザ」が動かします。
+本物の会議サービスには接続しません。
+
+```bash
+npm ci --prefix e2e/browser
+npx --prefix e2e/browser playwright install chromium
+npm run test:e2e:browser
+```
+
+`firefox` が実行ファイルならそれを使います。
+起動スクリプトだけのときは、Mozilla の Firefox 160.0.1 を検証してから取得します。
+geckodriver 0.37.1 も、テストが検証してから取得します。
+Chromium は、Playwright に同梱のものを使います。
+Firefox は、署名した xpi を常設で入れた場合と、ソースを一時で入れた場合を、別々に確かめます。
+Chromium は、配布と同じ `browser-extension` フォルダを読みます。
+Zen があるときは参考として動かし、失敗にはしません。
+`web-ext lint` も、このコマンドの中で動きます。
+
 ### インストールと更新の通しのテスト（Windows）
 
 利用者と同じインストーラ（NSIS）でアプリを入れ、アプリ内更新で新しい版（本物のインストーラ）に更新するまでを確かめるテストです（`e2e/installer/`。CI では `.github/workflows/installer-e2e.yml`、リリースの前にも走ります）。
@@ -257,7 +281,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
 
 リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
-1. **バージョンを上げる。** `package.json` の `version`、`Cargo.toml` の `[workspace.package]` の `version`、`browser-extension/manifest.json` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。
+1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。拡張機能の中身を変えたときだけ、`browser-extension/manifest.json` の `version` を上げます。
 
    ```bash
    npm install --package-lock-only   # package-lock.json
@@ -265,7 +289,7 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    node scripts/check-version.mjs    # そろっていればバージョンが表示される
    ```
 
-   拡張機能の版も変わるので、同じ変更で署名し直します。
+   拡張機能の中身も変えたときは、同じ変更で署名し直します。
    鍵の用意と順は「Zen の署名」です。
    署名は CI では行いません。
 

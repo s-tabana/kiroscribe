@@ -98,7 +98,7 @@ fn readme(environment: &Environment) -> String {
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
          - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キーは設定済みかどうかだけ）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（マイクを使ったアプリの名前、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（マイクを使ったアプリの名前と使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）\n\
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は入っていません。\n\
@@ -475,6 +475,24 @@ mod tests {
         assert!(log.contains("old-why") && log.contains("window-verdict") && log.contains("tab-kept"), "{log}");
         assert!(log.contains("meet.google.com"), "ホスト名は残す: {log}");
         assert!(!log.contains("partial-title-sample"), "{log}");
+    }
+
+    /// 題の欄を除く処理は、保存と提出のどちらも通る。停止の理由は、その処理のあとも残る。
+    // [LOG-006]
+    #[test]
+    fn a_stopping_reason_stays_in_the_bundle_when_titles_are_removed() {
+        let with_title = br#"{"event":"recording.stopping","fields":{"noteId":"n1","auto":"googleMeet","elapsedMs":12000,"reason":"userMain","browserTitles":["secret-title"]}}"#;
+        let kept = String::from_utf8(log_for_bundle(with_title)).unwrap();
+        let value: Value = serde_json::from_str(kept.trim()).unwrap();
+        assert_eq!(value["event"], "recording.stopping");
+        assert_eq!(value["fields"]["reason"], "userMain");
+        assert_eq!(value["fields"]["noteId"], "n1");
+        assert_eq!(value["fields"]["elapsedMs"], 12000);
+        assert!(value["fields"].get("browserTitles").is_none(), "{value}");
+        assert!(!kept.contains("secret-title"), "{kept}");
+
+        let plain = br#"{"event":"recording.stopping","fields":{"reason":"meetingEnded"}}"#;
+        assert_eq!(log_for_bundle(plain), plain);
     }
 
     #[test]

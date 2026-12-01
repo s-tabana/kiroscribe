@@ -23,6 +23,18 @@ pub fn open_meeting_extension(app: AppHandle) -> CmdResult<()> {
     meeting_status::open_install_dirs(&root, open_dir).map_err(install_error)
 }
 
+/// `hello` と比べる、同梱の拡張機能の版。manifest が読めなければ、アプリの版を使う。
+pub(crate) fn bundled_extension_version(app: &AppHandle) -> String {
+    let fallback = app.package_info().version.to_string();
+    let Ok(root) = extension_root(app) else {
+        return fallback;
+    };
+    let Ok(text) = std::fs::read_to_string(root.join("manifest.json")) else {
+        return fallback;
+    };
+    meeting_status::manifest_version(&text).unwrap_or(fallback)
+}
+
 fn install_error(err: OpenInstallError) -> CommandError {
     CommandError(err.message().to_string())
 }

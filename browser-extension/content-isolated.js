@@ -1,10 +1,14 @@
 // MAIN の世界から届いた数だけを、背景のスクリプトへ渡す。
 // URL、題、音声は見ない。ページの開始は、このスクリプトの読み込みで知らせる。
+// 受け手は window にする。Firefox の content script では、globalThis と window は別のオブジェクトである。
 
 (function () {
   var MARK = "kiroscribe-meeting-signals";
   var root = typeof globalThis !== "undefined" ? globalThis : self;
   var api = root.chrome || root.browser;
+  var pageWindow = typeof window !== "undefined" ? window : root;
+  // document_start で、この時点の addEventListener を先に取る。
+  var addMessageListener = pageWindow.addEventListener;
 
   function isCount(value) {
     return Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
@@ -24,7 +28,7 @@
   }
 
   function forward(event) {
-    if (!event || event.source !== root) return;
+    if (!event || event.source !== pageWindow) return;
     var data = event.data;
     if (!data || data.source !== MARK) return;
     if (!isCount(data.micCount) || !isCount(data.connectionCount)) return;
@@ -32,7 +36,9 @@
   }
 
   if (!root.KIROSCRIBE_MEETING_SIGNALS_TEST) {
-    root.addEventListener("message", forward);
+    if (typeof addMessageListener === "function") {
+      addMessageListener.call(pageWindow, "message", forward);
+    }
     send({ type: "page-start" });
   }
 

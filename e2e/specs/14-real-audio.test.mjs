@@ -135,20 +135,18 @@ test("[REC-019][SET-006] 選んだマイクが見つからないときは、既�
   await pressBarButton(session, "停止");
 });
 
-test("[REC-021] 録音中に音声デバイスで問題が起きても、エラーを知らせて落ちず、停止できる", options, async (ctx) => {
+test("[REC-021] 録音中に音声デバイスが無効になったら、開き直せなければ録音を止めて知らせる", options, async (ctx) => {
   const session = await ctx.launch();
   await createNote(session, { title: "デバイスの問題" });
   await pressBarButton(session, "録音を開始");
   await session.waitForText(timer, "録音中");
   try {
     // 録音中のデバイスは、OS が無効にさせてくれない（使用中）。代わりに Windows の音声サービスを止めて、
-    // 開いているデバイスを使えなくする（USB のマイクを抜いたときと同じく、アプリにはデバイスのエラーが届く）
+    // 開いているストリームを無効にする。開き直しも失敗するので、録音は止まる。
     setAudioServiceRunning(false);
-    await toastText(session, "の音声デバイスでエラーが発生しました", { timeout: 30_000 });
+    await toastText(session, "開き直せなかったため、録音を停止しました", { timeout: 30_000 });
     assert.equal(ctx.app.isRunning(), true, "デバイスの問題で、アプリが落ちた");
     await dismissToast(session);
-    await pressBarButton(session, "停止");
-    // 止まると、録音していない状態に戻る（文字起こしがまだなければ「録音を開始」、あれば「録音を再開」）
     await session.$(
       `xpath://*[@aria-label="録音"]//button[normalize-space(.)="録音を開始" or normalize-space(.)="録音を再開"]`,
       { timeout: 30_000 },
