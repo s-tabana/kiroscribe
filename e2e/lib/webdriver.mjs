@@ -265,6 +265,14 @@ export class Element {
     return this.command("POST", "/click", {});
   }
 
+  /** 設定画面のように、親がスクロールする中にある要素を、押せる位置まで出す。 */
+  scrollIntoView() {
+    return this.session.execute(
+      "arguments[0].scrollIntoView({block:'center', inline:'nearest'})",
+      { [ELEMENT_KEY]: this.id },
+    );
+  }
+
   /** キーボードから入力する（改行は Enter キーとして送る。"\n" のままだと入力されないドライバーがある） */
   type(text) {
     return this.command("POST", "/value", { text: text.replaceAll("\n", Key.Enter) });
