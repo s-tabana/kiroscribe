@@ -111,15 +111,16 @@ async fn slow_transcription_times_out_and_is_retried_as_a_network_error() {
 }
 
 /// いま誰も待ち受けていないポート（接続すると拒否される）。
+/// 127.0.0.1 は、同じプロセスの模擬サーバーが空いた番号をすぐ使うので、別のループバックアドレスにする。
 fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
     listener.local_addr().unwrap().port()
 }
 
 // [ERR-005]
 #[tokio::test]
 async fn connection_failure_explains_what_to_check() {
-    let base = format!("http://127.0.0.1:{}", closed_port());
+    let base = format!("http://127.0.0.2:{}", closed_port());
 
     let transcriber = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja").with_base_url(&base);
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();

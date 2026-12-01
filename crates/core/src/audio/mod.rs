@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod chunker;
 pub mod dsp;
+mod supervisor;
 pub mod wav;
 
 /// 文字起こし API に送るサンプルレート。音声認識には 16kHz モノラルで十分。
