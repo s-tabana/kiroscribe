@@ -134,7 +134,8 @@ jobs:
   # Windows のランナーには音声デバイスがないので、仮想のオーディオケーブル（VB-CABLE）を入れる。
   # 入れるのは、音声を扱うソフトウェアの CI で使われている LABSN/sound-ci-helpers（コミットで固定）。
   # VB-CABLE は vb-audio.com から取得する（寄付で支えられているソフトウェアで、この使い捨ての環境にだけ入れる）。
-  # Pack46 の Windows 10 用ドライバは 16 チャンネルの出力を足すので、入れた直後にその出力だけを無効にする。
+  # Pack46 の Windows 10 用ドライバは 16 チャンネルの出力を足す。
+  # 入れた直後に、その出力を無効にし、ループバックを有効にし、既定の入出力をステレオ側に揃える。
   real-audio:
     name: E2E（Windows・本物の音声デバイス）
     runs-on: windows-latest
@@ -158,41 +159,17 @@ jobs:
       - name: 仮想のオーディオケーブルのインストール
         uses: LABSN/sound-ci-helpers@9df0c7029878c4491796f328e463bb45a6e9979e # v1
 
-      # Pack46 の Windows 10 用ドライバは、出力「CABLE In 16 Ch (VB-Audio Virtual Cable)」を足す。
-      # 既定の出力がそれになると、WASAPI のループバックから相手の声のレベルが取れない。
-      # テストが使う出力は Speakers (VB-Audio Virtual Cable) だけなので、16 チャンネル側を無効にする。
-      # ランナーは捨てられるので、無効にしたデバイスを戻す処理は置かない。
-      - name: 16 チャンネルの出力を無効にする
+      # ステレオの出力の表示名は Speakers (VB-Audio Virtual Cable)。入力は CABLE Output (VB-Audio Virtual Cable)。
+      # ドライバのもう一つの出力は CABLE In 16 Ch (VB-Audio Virtual Cable)。ステレオ側と同時には使えない。
+      # devcon で入れると、公式のセットアップが書くループバックの設定が入らない。
+      # 16 チャンネル側を無効にし、ループバックを有効にし、既定の入出力をステレオ側にする。
+      # 揃わないと、自分の文字起こしだけ届いて相手の入力レベルが動かない。
+      # ランナーは捨てられるので、無効にした端点とレジストリは戻さない。
+      - name: 仮想ケーブルの入出力をテストの形にする
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $extra = @(Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue |
-            Where-Object { $_.FriendlyName -like 'CABLE In 16 Ch*' -and $_.Status -eq 'OK' })
-          foreach ($d in $extra) {
-            Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false
-            "無効にしました: $($d.FriendlyName)"
-          }
-          foreach ($svc in 'AudioEndpointBuilder', 'AudioSrv') {
-            Restart-Service -Name $svc -Force
-          }
-          $ready = $false
-          for ($i = 0; $i -lt 10; $i++) {
-            Start-Sleep -Seconds 2
-            $names = @(Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue |
-              Where-Object { $_.Status -eq 'OK' } |
-              ForEach-Object { $_.FriendlyName })
-            ($names -join ', ')
-            $has16 = @($names | Where-Object { $_ -like 'CABLE In 16 Ch*' }).Count -gt 0
-            $hasSpeakers = @($names | Where-Object { $_ -eq 'Speakers (VB-Audio Virtual Cable)' }).Count -gt 0
-            $hasOutput = @($names | Where-Object { $_ -eq 'CABLE Output (VB-Audio Virtual Cable)' }).Count -gt 0
-            if (-not $has16 -and $hasSpeakers -and $hasOutput) {
-              $ready = $true
-              break
-            }
-          }
-          if (-not $ready) {
-            throw '仮想ケーブルの入出力が、Speakers と CABLE Output だけになりませんでした'
-          }
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+          ./e2e/lib/prepare-cable.ps1
 
       # Windows のプライバシー設定で、デスクトップ アプリがマイクを使えるようにする（ランナーの既定では拒否されている）。
       # 拒否されているときの知らせは、テスト（REC-022）の中で切り替えて確かめる

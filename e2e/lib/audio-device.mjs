@@ -1,12 +1,15 @@
 // 本物の音声デバイスを使うテストの道具（Windows だけ）。
 //
 // CI では、仮想のオーディオケーブル（VB-CABLE。.github/workflows/e2e.yml で入れる）を使う。
-// 「CABLE Input」（出力デバイス）に流した音が、「CABLE Output」（入力デバイス＝マイク）から聞こえる。
-// どちらも既定のデバイスになるので、既定の出力に音を流すと、アプリには
-// マイク（自分）と PC から流れる音声（相手）の両方として届く。
+// 出力の表示名は Speakers (VB-Audio Virtual Cable)（ドライバ上の名前は CABLE Input）。
+// 入力の表示名は CABLE Output (VB-Audio Virtual Cable)。
+// 出力に流した音が、入力（マイク）から聞こえる。
+// どちらも既定の装置にする（e2e/lib/prepare-cable.ps1）。
+// 既定の出力に音を流すと、アプリにはマイク（自分）と PC から流れる音声（相手）の両方として届く。
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 
 /** 発話に似た音（音節ごとに大きさの変わる声の高さの音と、文の間の無音）の WAV（16 ビット・モノラル） */
 export function speechLikeWav({ seconds = 12, rate = 48_000 } = {}) {
@@ -52,11 +55,11 @@ export function wavRms(wav) {
   return n === 0 ? 0 : Math.sqrt(sum / n);
 }
 
-function powershell(script, env = {}) {
+function powershell(script, env = {}, timeout = 120_000) {
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
     encoding: "utf8",
     windowsHide: true,
-    timeout: 120_000,
+    timeout,
     env: { ...process.env, ...env },
   });
   if (result.status !== 0) throw new Error(`PowerShell が失敗しました（終了コード ${result.status}）: ${result.stderr || result.stdout}`);
@@ -115,6 +118,14 @@ foreach ($d in $devices) {
     { KIROSCRIBE_CLASS: className, KIROSCRIBE_NAME: namePattern, KIROSCRIBE_ENABLE: enabled ? "1" : "0" },
   );
   if (out !== "done") throw new Error(`デバイスが見つかりません: ${className} ${namePattern}`);
+  // 装置を有効に戻すと 16 チャンネルの出力も戻る。ジョブの最初と同じ形に戻す。
+  if (enabled && className === "MEDIA" && namePattern === CABLE) prepareCable();
+}
+
+/** 仮想ケーブルを、テストが想定する入出力にする（e2e/lib/prepare-cable.ps1） */
+function prepareCable() {
+  const script = fileURLToPath(new URL("./prepare-cable.ps1", import.meta.url));
+  powershell("& $env:KIROSCRIBE_PREPARE_CABLE", { KIROSCRIBE_PREPARE_CABLE: script }, 180_000);
 }
 
 /** 仮想のオーディオケーブル（デバイスそのもの）の名前 */

@@ -240,7 +240,7 @@ npm run test:e2e:installer    # 入れる → 更新する → 起動し直す �
 WebDriver が届かないところは、次の方法で確かめます。どれも CI の Windows で走ります。
 
 - **OS の画面（UI オートメーション）**: 起動に失敗したときのダイアログ、タスクトレイのアイコンと右クリックのメニュー、ポップアップのドラッグは、Windows の UI オートメーションで画面の部品を読み、本物のマウスの操作で押します（`e2e/lib/uia.mjs`。Windows PowerShell 5.1 から呼ぶ）。
-- **本物の音声デバイス**: `e2e.yml` の「本物の音声デバイス」のジョブは、仮想のオーディオケーブル（VB-CABLE）を入れ、Windows のプライバシー設定でマイクを許可してから、`KIROSCRIBE_E2E_REAL_AUDIO=1` で `e2e/specs/14-real-audio.test.mjs`・`15-real-meeting.test.mjs` を走らせます。模擬の音声を切って（`config.json` の `audio` を `null`）、既定の出力に鳴らした音が、マイク（自分）と PC の音声（相手）として WASAPI から届くことを確かめます。デバイスを無効にして、抜いたときの知らせも確かめます。
+- **本物の音声デバイス**: `e2e.yml` の「本物の音声デバイス」のジョブは、仮想のオーディオケーブル（VB-CABLE）を入れ、Windows のプライバシー設定でマイクを許可してから、`KIROSCRIBE_E2E_REAL_AUDIO=1` で `e2e/specs/14-real-audio.test.mjs`・`15-real-meeting.test.mjs` を走らせます。模擬の音声を切って（`config.json` の `audio` を `null`）、既定の出力に鳴らした音が、マイク（自分）と PC の音声（相手）として WASAPI から届くことを確かめます。デバイスを無効にして、抜いたときの知らせも確かめます。Pack46 では、出力の表示名は Speakers、入力は CABLE Output です。16 チャンネルの出力（CABLE In 16 Ch）を無効にし、ドライバのループバックを有効にし、この二つを既定にしてから始めます（`e2e/lib/prepare-cable.ps1`）。
 - **会議の検出**: `config.json` の `realMeetingDetection` で模擬をやめ、マイクを開いたまま待つだけのプログラム（`cargo build -p kiroscribe-core --example hold_mic`）を `Zoom.exe` などの名前に写して動かしたり、同梱のホストへ Google Meet のマイク数を渡したりして、録音の開始と停止を確かめます。マイクが無い Windows では、ホスト経由の確認だけ模擬の音声で行います。
 - **会議の検出の記録**: 設定の「デバッグ用のログを保存…」で書き出した zip の `meeting-detection.json` に `description` と `expected` を書き足して `crates/core/tests/fixtures/meetings/` に置くと、回帰テストになります（同じフォルダの README.md）。
 

@@ -51,14 +51,23 @@ test("[SET-006][REC-001][REC-009] 本物の音声デバイスから、マイク�
   await pressBarButton(session, "録音を開始");
   await session.waitForText(timer, "録音中");
   const playing = playSpeech(ctx.work.dir, 12);
-  // 鳴らしているあいだ、自分と相手の入力の大きさのバーが動く
-  await session.waitUntil(
-    () =>
-      session.execute(
-        "return ['me', 'them'].every((s) => document.querySelectorAll(`.level-${s} .level-bars i.on`).length > 0)",
-      ),
-    { timeout: 15_000, message: "自分と相手の入力の大きさのバーが動く" },
-  );
+  // 鳴らしているあいだ、自分と相手の入力の大きさのバーが動く。どちらが止まったかを残す。
+  const seen = { me: 0, them: 0 };
+  const deadline = Date.now() + 15_000;
+  let both = false;
+  while (Date.now() < deadline) {
+    const counts = await session.execute(
+      "return { me: document.querySelectorAll('.level-me .level-bars i.on').length, them: document.querySelectorAll('.level-them .level-bars i.on').length }",
+    );
+    seen.me = Math.max(seen.me, counts.me);
+    seen.them = Math.max(seen.them, counts.them);
+    if (counts.me > 0 && counts.them > 0) {
+      both = true;
+      break;
+    }
+    await sleep(100);
+  }
+  assert.equal(both, true, `自分と相手の入力の大きさのバーが動く（自分の最大 ${seen.me} 本、相手の最大 ${seen.them} 本）`);
   await playing;
   await session.waitUntil(async () => (await speakersShown(session)).size === 2, {
     timeout: 30_000,
