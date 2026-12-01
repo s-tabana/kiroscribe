@@ -42,13 +42,49 @@ const REGISTRY_KEYS: &[(&str, ManifestKind)] = &[
     ),
 ];
 
+/// 古い版のホストを消した結果。版の名前だけを持ち、パスは持たない。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostCleanup {
+    pub removed: Vec<String>,
+    pub deferred: Vec<DeferredHost>,
+    pub failed: Vec<FailedHost>,
+}
+
+/// いまは消せない古い版（実行中など）。あとで消し直す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredHost {
+    pub version: String,
+    /// `permissionDenied`（権限がない）か `busy`（使用中）
+    pub kind: &'static str,
+}
+
+/// 権限や使用中以外の理由で消せなかった古い版。消し直しはしない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedHost {
+    pub version: String,
+    /// `other`
+    pub kind: &'static str,
+}
+
+impl HostCleanup {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.deferred.is_empty() && self.failed.is_empty()
+    }
+}
+
+/// 前回と同じ結果なら、ログに書かない。何も消していない空の結果も書かない。
+pub fn cleanup_should_log(previous: &HostCleanup, next: &HostCleanup) -> bool {
+    !next.is_empty() && previous != next
+}
+
 /// 同梱のホストを写し、マニフェストと 4 つのキーを、今の値と違うときだけ書く。
+/// 古い版を消せなくても、写しと登録は成功のまま返す（消し残しは [`HostCleanup`]）。
 pub fn register(
     bundled_exe: &Path,
     version: &str,
     local_app_data: &Path,
     registry: &mut dyn HostRegistry,
-) -> Result<(), HostError> {
+) -> Result<HostCleanup, HostError> {
     if !valid_version(version) {
         return Err(HostError::message("ホストの版の名前が使えません"));
     }
@@ -76,8 +112,7 @@ pub fn register(
         }
         registry.write_default(key, value)?;
     }
-    remove_old_versions(&root, version)?;
-    Ok(())
+    remove_old_versions(&root, version)
 }
 
 /// 4 つのキーと、2 つのマニフェストと、写したホストを消す。信号のファイルは残す。
@@ -109,7 +144,7 @@ pub fn install_bundled_host(
     bundled_exe: &Path,
     version: &str,
     local_app_data: &Path,
-) -> Result<(), HostError> {
+) -> Result<HostCleanup, HostError> {
     #[cfg(windows)]
     {
         let mut registry = crate::registry::WindowsRegistry;
@@ -122,6 +157,15 @@ pub fn install_bundled_host(
             "Native Messaging の登録は Windows で行います",
         ))
     }
+}
+
+/// いまの版以外のホストを消す。起動のたびに、および起動したあとの消し直しから呼ぶ。
+/// 登録の書き直しはしない。
+pub fn cleanup_old_hosts(local_app_data: &Path, version: &str) -> Result<HostCleanup, HostError> {
+    if !valid_version(version) {
+        return Err(HostError::message("ホストの版の名前が使えません"));
+    }
+    remove_old_versions(&host_root(local_app_data), version)
 }
 
 /// アンインストーラと `--uninstall` から呼ぶ。
@@ -256,12 +300,23 @@ fn path_text(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn remove_old_versions(root: &Path, current: &str) -> Result<(), HostError> {
+fn remove_old_versions(root: &Path, current: &str) -> Result<HostCleanup, HostError> {
+    remove_old_versions_with(root, current, |path| fs::remove_dir_all(path))
+}
+
+/// 古い版のフォルダを `delete` で消す。いまの版は渡さない。
+/// 権限がない・使用中は失敗にせず、消し残しとして返す。
+fn remove_old_versions_with(
+    root: &Path,
+    current: &str,
+    mut delete: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<HostCleanup, HostError> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HostCleanup::default()),
         Err(err) => return Err(failed("ホストのフォルダを読めませんでした", err)),
     };
+    let mut cleanup = HostCleanup::default();
     for entry in entries {
         let entry = entry.map_err(|err| failed("ホストのフォルダを読めませんでした", err))?;
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
@@ -270,9 +325,51 @@ fn remove_old_versions(root: &Path, current: &str) -> Result<(), HostError> {
         if entry.file_name() == current {
             continue;
         }
-        remove_dir_best_effort(&entry.path())?;
+        let label = version_label(&entry.file_name());
+        match delete(&entry.path()) {
+            Ok(()) => cleanup.removed.push(label),
+            Err(err) => match classify_remove_error(&err) {
+                RemoveClass::Removed => cleanup.removed.push(label),
+                RemoveClass::Deferred(kind) => cleanup.deferred.push(DeferredHost { version: label, kind }),
+                RemoveClass::Failed(kind) => cleanup.failed.push(FailedHost { version: label, kind }),
+            },
+        }
     }
-    Ok(())
+    cleanup.removed.sort();
+    cleanup.deferred.sort_by(|left, right| left.version.cmp(&right.version));
+    cleanup.failed.sort_by(|left, right| left.version.cmp(&right.version));
+    Ok(cleanup)
+}
+
+fn version_label(name: &std::ffi::OsStr) -> String {
+    match name.to_str() {
+        Some(text) if valid_version(text) => text.to_string(),
+        _ => "other".to_string(),
+    }
+}
+
+enum RemoveClass {
+    Removed,
+    Deferred(&'static str),
+    Failed(&'static str),
+}
+
+/// フォルダを消せなかった理由。
+/// Windows では、実行中のホストを `remove_dir_all` で消すと、共有違反（32・33）ではなく
+/// アクセス拒否（5、`PermissionDenied`）になることが多い。どちらもあとで消し直す。
+fn classify_remove_error(err: &std::io::Error) -> RemoveClass {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return RemoveClass::Removed;
+    }
+    match err.raw_os_error() {
+        Some(32) | Some(33) => return RemoveClass::Deferred("busy"),
+        Some(5) => return RemoveClass::Deferred("permissionDenied"),
+        _ => {}
+    }
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return RemoveClass::Deferred("permissionDenied");
+    }
+    RemoveClass::Failed("other")
 }
 
 fn remove_dir_best_effort(path: &Path) -> Result<(), HostError> {
@@ -370,7 +467,9 @@ mod tests {
         let old = local.join(DATA_DIR).join(HOST_DIR).join("0.4.2");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("old.exe"), b"old").unwrap();
-        register(&bundled, "0.4.3", &local, &mut registry).unwrap();
+        let cleanup = register(&bundled, "0.4.3", &local, &mut registry).unwrap();
+        assert_eq!(cleanup.removed, vec!["0.4.2".to_string()]);
+        assert!(cleanup.deferred.is_empty());
         assert!(!old.exists());
         let signals = local
             .join(DATA_DIR)
@@ -400,6 +499,69 @@ mod tests {
         let err = register(&bundled, "0.4.3", &local, &mut registry).unwrap_err();
         assert!(err.to_string().contains("ホスト"));
         assert_eq!(registry.writes, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // [MTG-045]
+    #[test]
+    fn a_busy_old_host_is_left_and_removed_on_the_next_cleanup() {
+        let root = crate::test_dir("busy-host");
+        let host = root.join(DATA_DIR).join(HOST_DIR);
+        let current = host.join("0.5.1");
+        let old = host.join("0.5.0");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(HOST_EXE_NAME), b"running").unwrap();
+        fs::write(current.join(HOST_EXE_NAME), b"new").unwrap();
+
+        let first = remove_old_versions_with(&host, "0.5.1", |_path| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap();
+        assert_eq!(first.deferred, vec![DeferredHost { version: "0.5.0".into(), kind: "permissionDenied" }]);
+        assert!(old.exists(), "消せなかった実行ファイルを消している");
+        assert!(current.join(HOST_EXE_NAME).is_file(), "いまの版まで消している");
+        assert!(!cleanup_should_log(&HostCleanup::default(), &HostCleanup::default()));
+        assert!(cleanup_should_log(&HostCleanup::default(), &first));
+        assert!(!cleanup_should_log(&first, &first), "同じ消し残しを繰り返して書いている");
+
+        let second = remove_old_versions_with(&host, "0.5.1", |path| fs::remove_dir_all(path)).unwrap();
+        assert_eq!(second.removed, vec!["0.5.0".to_string()]);
+        assert!(second.deferred.is_empty());
+        assert!(cleanup_should_log(&first, &second));
+        assert!(!old.exists());
+        assert!(current.exists());
+
+        // 実行中の共有違反（32）と、アクセス拒否の OS エラー（5）も、あとで消し直す
+        assert!(matches!(classify_remove_error(&std::io::Error::from_raw_os_error(32)), RemoveClass::Deferred("busy")));
+        assert!(matches!(
+            classify_remove_error(&std::io::Error::from_raw_os_error(5)),
+            RemoveClass::Deferred("permissionDenied")
+        ));
+        assert!(matches!(classify_remove_error(&std::io::Error::from_raw_os_error(33)), RemoveClass::Deferred("busy")));
+        assert!(matches!(
+            classify_remove_error(&std::io::Error::new(std::io::ErrorKind::Other, "x")),
+            RemoveClass::Failed("other")
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // [MTG-045]
+    #[test]
+    fn cleanup_does_not_ask_to_delete_the_current_version() {
+        let root = crate::test_dir("keep-current");
+        let host = root.join("host");
+        fs::create_dir_all(host.join("0.5.1")).unwrap();
+        fs::create_dir_all(host.join("0.5.0")).unwrap();
+        let mut asked = Vec::new();
+        let cleanup = remove_old_versions_with(&host, "0.5.1", |path| {
+            asked.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(asked, vec!["0.5.0".to_string()]);
+        assert_eq!(cleanup.removed, vec!["0.5.0".to_string()]);
+        assert!(host.join("0.5.1").is_dir());
         let _ = fs::remove_dir_all(root);
     }
 }
