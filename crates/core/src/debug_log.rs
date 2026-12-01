@@ -37,7 +37,11 @@ pub const VERBOSE_MS: i64 = 24 * 60 * 60 * 1000;
 /// 文字列の値の長さの上限（文字数）。
 pub const MAX_TEXT_CHARS: usize = 300;
 /// 1 つの出来事に入れる値の数の上限（入れ子を含む）。
-const MAX_VALUES: usize = 64;
+/// 会議の検出の 1 回分（会議アプリに見える記録、変わった記録、録音セッション、許可、拡張機能の通知）が収まる大きさ。
+const MAX_VALUES: usize = 1024;
+/// 上限を超えても、ほかに短くできる配列があるあいだは末尾を落とさない配列。
+/// 診断に必要な名前・状態・時刻が入っている。
+const PROTECTED_ARRAYS: &[&str] = &["changed", "sessions", "users"];
 /// 1 日のファイルが上限に達したことを書く出来事の名前。
 const FULL_EVENT: &str = "log.file.full";
 
@@ -207,61 +211,216 @@ pub fn sanitize_text(text: &str) -> String {
 }
 
 /// 値の中の文字列をすべて [`sanitize_text`] で整え、値の数を [`MAX_VALUES`] までにする。
-/// 上限を超えるときは、浅いところの値から順に残す（深いところの細かい値だけを落とす）。
-/// 例えば `meeting.check` では、マイクの使用状況の記録が多くても、判定・理由・段階と、記録を開けたか・件数は残る。
+/// 上限を超えるときは、要素の多い配列の末尾から要素をまとめて落とす。
+/// [`PROTECTED_ARRAYS`] は、ほかに短くできる配列があるあいだは落とさない。
+/// 落とした要素の枠だけを空のオブジェクトとして残さない。
+/// 配列を落としても超えるときは、要素の多いオブジェクトから欄を 1 つずつ落とす。
 pub fn sanitize_value(value: Value) -> Value {
-    let (cut_depth, kept_at_cut) = cutoff(&value, MAX_VALUES);
-    let mut seen_at_cut = 0;
-    prune(value, 0, cut_depth, kept_at_cut, &mut seen_at_cut).unwrap_or(Value::Null)
+    let mut value = value;
+    shrink_to_budget(&mut value, MAX_VALUES);
+    mask_value(value)
 }
 
-fn children(value: &Value) -> Vec<&Value> {
+/// ログに残した値から、調べるたびに変わる欄を除く。
+/// 会議の検出は、この形が変わったときだけ、様子が変わったものとして書く。
+pub fn stable_fields(value: &Value) -> Value {
+    let mut value = value.clone();
+    strip_named(
+        &mut value,
+        &["confirmingMs", "sinceStartSec", "sinceStopSec", "changed"],
+    );
+    value
+}
+
+fn count_values(value: &Value) -> usize {
+    1 + match value {
+        Value::Array(items) => items.iter().map(count_values).sum(),
+        Value::Object(map) => map.values().map(count_values).sum(),
+        _ => 0,
+    }
+}
+
+fn shrink_to_budget(value: &mut Value, budget: usize) {
+    while count_values(value) > budget {
+        if !drop_one_array_element(value) && !drop_one_field(value) {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Index(usize),
+    Key(String),
+}
+
+struct ArrayTarget {
+    len: usize,
+    protected: bool,
+    path: Vec<Step>,
+}
+
+fn drop_one_array_element(value: &mut Value) -> bool {
+    let Some(target) = find_array(value) else {
+        return false;
+    };
+    pop_at(value, &target.path)
+}
+
+/// 短くする配列。保護していない配列のうち最も長いものを優先し、無ければ保護している配列を返す。
+fn find_array(value: &Value) -> Option<ArrayTarget> {
+    let mut best: Option<ArrayTarget> = None;
+    let mut path = Vec::new();
+    walk_arrays(value, "", &mut path, &mut best);
+    best
+}
+
+fn walk_arrays(value: &Value, key: &str, path: &mut Vec<Step>, best: &mut Option<ArrayTarget>) {
     match value {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(map) => map.values().collect(),
-        _ => Vec::new(),
+        Value::Array(items) => {
+            if !items.is_empty() {
+                let candidate = ArrayTarget {
+                    len: items.len(),
+                    protected: PROTECTED_ARRAYS.contains(&key),
+                    path: path.clone(),
+                };
+                let replace = match best {
+                    None => true,
+                    Some(current) => match (candidate.protected, current.protected) {
+                        (false, true) => true,
+                        (true, false) => false,
+                        _ => {
+                            candidate.len > current.len
+                                || (candidate.len == current.len && candidate.path > current.path)
+                        }
+                    },
+                };
+                if replace {
+                    *best = Some(candidate);
+                }
+            }
+            for (index, item) in items.iter().enumerate() {
+                path.push(Step::Index(index));
+                walk_arrays(item, "", path, best);
+                path.pop();
+            }
+        }
+        Value::Object(map) => {
+            for (child_key, child) in map {
+                path.push(Step::Key(child_key.clone()));
+                walk_arrays(child, child_key, path, best);
+                path.pop();
+            }
+        }
+        _ => {}
     }
 }
 
-/// 浅い順に数えて `budget` に収まる範囲: 途中で収まらなくなる深さと、その深さで残す値の数（左から）。
-/// すべて収まるなら、いちばん深い値の次の深さと 0。
-fn cutoff(value: &Value, budget: usize) -> (usize, usize) {
-    let mut level = vec![value];
-    let mut left = budget;
-    let mut depth = 0;
-    while !level.is_empty() {
-        if level.len() > left {
-            return (depth, left);
-        }
-        left -= level.len();
-        level = level.into_iter().flat_map(children).collect();
-        depth += 1;
+fn pop_at(value: &mut Value, path: &[Step]) -> bool {
+    if path.is_empty() {
+        return match value {
+            Value::Array(items) => items.pop().is_some(),
+            _ => false,
+        };
     }
-    (depth, 0)
+    match (&path[0], value) {
+        (Step::Key(key), Value::Object(map)) => {
+            map.get_mut(key).is_some_and(|child| pop_at(child, &path[1..]))
+        }
+        (Step::Index(index), Value::Array(items)) => items
+            .get_mut(*index)
+            .is_some_and(|child| pop_at(child, &path[1..])),
+        _ => false,
+    }
 }
 
-/// [`cutoff`] で決めた範囲の値だけを残し、文字列を整える。同じ深さの値は、左から（深さ優先でたどった順に）数える。
-fn prune(value: Value, depth: usize, cut_depth: usize, kept_at_cut: usize, seen_at_cut: &mut usize) -> Option<Value> {
-    if depth > cut_depth {
-        return None;
+fn drop_one_field(value: &mut Value) -> bool {
+    let mut best_len = 0usize;
+    let mut best_path = Vec::new();
+    let mut path = Vec::new();
+    walk_objects(value, &mut path, &mut best_len, &mut best_path);
+    if best_len == 0 {
+        return false;
     }
-    if depth == cut_depth {
-        if *seen_at_cut >= kept_at_cut {
-            return None;
+    remove_last_key(value, &best_path)
+}
+
+fn walk_objects(value: &Value, path: &mut Vec<Step>, best_len: &mut usize, best_path: &mut Vec<Step>) {
+    match value {
+        Value::Object(map) => {
+            if map.len() > *best_len {
+                *best_len = map.len();
+                *best_path = path.clone();
+            }
+            for (key, child) in map {
+                path.push(Step::Key(key.clone()));
+                walk_objects(child, path, best_len, best_path);
+                path.pop();
+            }
         }
-        *seen_at_cut += 1;
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                path.push(Step::Index(index));
+                walk_objects(item, path, best_len, best_path);
+                path.pop();
+            }
+        }
+        _ => {}
     }
-    let mut child = |value: Value| prune(value, depth + 1, cut_depth, kept_at_cut, seen_at_cut);
-    Some(match value {
+}
+
+fn remove_last_key(value: &mut Value, path: &[Step]) -> bool {
+    if path.is_empty() {
+        let Value::Object(map) = value else {
+            return false;
+        };
+        let Some(key) = map.keys().next_back().cloned() else {
+            return false;
+        };
+        map.remove(&key);
+        return true;
+    }
+    match (&path[0], value) {
+        (Step::Key(key), Value::Object(map)) => map
+            .get_mut(key)
+            .is_some_and(|child| remove_last_key(child, &path[1..])),
+        (Step::Index(index), Value::Array(items)) => items
+            .get_mut(*index)
+            .is_some_and(|child| remove_last_key(child, &path[1..])),
+        _ => false,
+    }
+}
+
+fn mask_value(value: Value) -> Value {
+    match value {
         Value::String(text) => Value::String(sanitize_text(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().filter_map(&mut child).collect()),
+        Value::Array(items) => Value::Array(items.into_iter().map(mask_value).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .filter_map(|(key, value)| child(value).map(|value| (sanitize_text(&key), value)))
+                .map(|(key, child)| (sanitize_text(&key), mask_value(child)))
                 .collect(),
         ),
         other => other,
-    })
+    }
+}
+
+fn strip_named(value: &mut Value, names: &[&str]) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                strip_named(item, names);
+            }
+        }
+        Value::Object(map) => {
+            for name in names {
+                map.remove(*name);
+            }
+            for child in map.values_mut() {
+                strip_named(child, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// ログに書く時刻の形（RFC 3339、ミリ秒まで、PC の時刻帯）。
@@ -721,41 +880,66 @@ mod tests {
         assert!(fs::read_to_string(&other).unwrap().contains("app.started"));
     }
 
-    /// 値が多すぎるときは、浅いところの値から残す。会議の検出の判定の様子なら、マイクの使用状況の記録が多くても、
-    /// 判定・理由・段階と、記録を開けたか・件数は残る。
+    /// 値が多すぎるときは、要素の多い配列の末尾から要素をまとめて落とす。
+    /// 判定・理由・段階と、記録を開けたか・件数は残る。残した記録の中身は空にしない。
+    /// 変わった記録と録音セッションは、記録の一覧より先に残す。
     // [LOG-005][LOG-009]
     #[test]
-    fn shallow_values_are_kept_when_there_are_too_many() {
+    fn bulky_arrays_are_shortened_without_empty_objects() {
         let entry = |n: usize| {
             json!({
                 "name": format!("app{n}.exe"), "nameKind": "exe", "location": "ProgramFiles", "app": null,
                 "browser": false, "inUse": false, "start": "1", "stop": "2", "sinceStartSec": 3, "sinceStopSec": 4,
             })
         };
+        let changed = |n: usize| {
+            json!({ "name": format!("changed{n}.exe"), "location": "ProgramFiles", "start": "10", "stop": "20" })
+        };
+        let session = |n: usize| json!({ "name": format!("session{n}.exe"), "state": "active", "count": 1 });
         let fields = json!({
             "micInUse": ["chrome.exe"],
-            "browserWindows": 1,
-            "verdict": "noMeetingTab",
+            "verdict": "noMicUse",
             "why": "理由",
             "app": null,
             "phase": "idle",
             "phaseApp": null,
-            "micStore": { "opened": true, "total": 40, "entries": (0..12).map(entry).collect::<Vec<_>>() },
+            "micStore": {
+                "opened": true,
+                "total": 400,
+                "entries": (0..400).map(entry).collect::<Vec<_>>(),
+                "changedTotal": 8,
+                "changed": (0..8).map(changed).collect::<Vec<_>>(),
+            },
+            "captureSessions": {
+                "opened": true,
+                "total": 8,
+                "sessions": (0..8).map(session).collect::<Vec<_>>(),
+            },
         });
         let kept = sanitize_value(fields);
-        for key in ["verdict", "why", "phase", "browserWindows", "micInUse"] {
-            assert!(kept.get(key).is_some(), "{key} がない: {kept}");
-        }
-        assert_eq!(kept["verdict"], "noMeetingTab");
-        assert_eq!((&kept["micStore"]["opened"], &kept["micStore"]["total"]), (&json!(true), &json!(40)));
+        assert_eq!(kept["verdict"], "noMicUse");
+        assert_eq!(kept["why"], "理由");
+        assert_eq!(kept["phase"], "idle");
+        assert_eq!(
+            (&kept["micStore"]["opened"], &kept["micStore"]["total"]),
+            (&json!(true), &json!(400))
+        );
         let entries = kept["micStore"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 12, "記録の数は分かる");
-        assert_eq!(entries[0]["name"], "app0.exe", "先の記録は中身も残る");
-        assert!(entries[11].as_object().unwrap().is_empty(), "後の記録の中身は落とす: {}", entries[11]);
-        fn count(value: &Value) -> usize {
-            1 + children(value).into_iter().map(count).sum::<usize>()
-        }
-        assert_eq!(count(&kept), MAX_VALUES);
+        assert!(entries.len() < 400, "末尾の記録は落とす");
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|row| row["name"].as_str().is_some_and(|name| !name.is_empty())),
+            "残した記録を空のオブジェクトにしない: {entries:?}"
+        );
+        assert_eq!(entries[0]["name"], "app0.exe");
+        let changed_rows = kept["micStore"]["changed"].as_array().unwrap();
+        assert_eq!(changed_rows.len(), 8);
+        assert!(changed_rows.iter().all(|row| row["name"].as_str().is_some() && row["start"].as_str().is_some()));
+        let sessions = kept["captureSessions"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 8);
+        assert_eq!(sessions[0]["name"], "session0.exe");
+        assert_eq!(sessions[0]["state"], "active");
+        assert!(count_values(&kept) <= MAX_VALUES);
     }
 
     /// API キーの形の文字列と、利用者のフォルダの名前を伏せ、長い文字列は切る。
@@ -804,8 +988,9 @@ mod tests {
         assert!(!text.contains("SECRET") && !text.contains("XYZ123") && !text.contains("someone"), "{text}");
 
         // 値の数が多すぎるときは、上限で打ち切る
-        let many = sanitize_value(Value::Array((0..1000).map(|i| json!(i)).collect()));
+        let many = sanitize_value(Value::Array((0..MAX_VALUES + 50).map(|i| json!(i)).collect()));
         assert!(many.as_array().unwrap().len() < MAX_VALUES);
+        assert!(count_values(&many) <= MAX_VALUES);
 
         // ファイルにも、伏せた形で書く
         let dir = tempfile::tempdir().unwrap();
@@ -824,5 +1009,291 @@ mod tests {
         assert_eq!(day_of("other-20260105.log"), None);
         assert!(valid_event_name("meeting.check"));
         assert!(!valid_event_name("Meeting check"));
+    }
+
+    /// 記録の件数が多い `meeting.check` でも、マイクの許可、Start か Stop が変わった記録、
+    /// 録音セッションの名前・状態・件数・時刻は、ログのファイルと提出の zip の両方に残る。
+    /// 会議の検出の記録に書いた Start と Stop も、zip に残る。
+    /// 利用者の名前を含むパスは残らない。
+    // [LOG-005][LOG-009][LOG-011][MTG-059]
+    #[test]
+    fn mic_diagnostics_survive_the_log_file_and_the_bundle() {
+        use std::io::{Cursor, Read};
+
+        use crate::debug_bundle::{build_bundle, BundleInput, Environment, LOG_DIR, MEETING_RECORD};
+        use crate::meeting_record::MeetingRecorder;
+        use crate::meetings::{MicUser, Observation};
+        use crate::mic_store::{
+            capture_report, usage_fields, CaptureSample, ConsentToken, MicChanges, MicConsent,
+            MicEntry, MicStore, UsageLog,
+        };
+
+        let names = [
+            "slack.exe",
+            "discord.exe",
+            "zoom.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "ms-teams.exe",
+        ];
+        let mut entries = Vec::new();
+        for index in 0..24 {
+            entries.push(MicEntry {
+                id: format!(
+                    r"C:\Users\山田 太郎\AppData\Local\app{index}\{}",
+                    names[index % names.len()]
+                ),
+                last_start: 50 + index as u64,
+                last_stop: Some(if index % 5 == 0 { 0 } else { 80 + index as u64 }),
+            });
+        }
+        entries.push(MicEntry {
+            id: r"C:\Users\山田 太郎\AppData\Local\VoiceHost\voicehost.exe".into(),
+            last_start: 30,
+            last_stop: Some(40),
+        });
+        let current = MicStore {
+            opened: true,
+            entries,
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        changes.observe(&current);
+        let (changed_total, changed) = changes.changed_entries(&current);
+        assert!(changed_total > 8, "一覧を 8 件に切る前の件数");
+        let consent = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Deny,
+            hklm: ConsentToken::Absent,
+            hklm_non_packaged: ConsentToken::Unreadable,
+        };
+        let capture = capture_report(
+            &[
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                    pid: Some(9),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                    pid: Some(10),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: "audacity.exe".into(),
+                    pid: Some(3),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: String::new(),
+                    pid: Some(4),
+                    state: 2,
+                },
+                CaptureSample {
+                    process: "x".into(),
+                    pid: None,
+                    state: 9,
+                },
+                CaptureSample {
+                    process: "audiodg.exe".into(),
+                    pid: Some(0),
+                    state: 0,
+                },
+            ],
+            false,
+        );
+        let usage = usage_fields(UsageLog {
+            store: Some(&current),
+            now_ms: Some(1_700_000_000_000),
+            changed: &changed,
+            changed_total,
+            consent: Some(&consent),
+            capture: Some(&capture),
+        });
+        let mut fields = json!({
+            "micInUse": [],
+            "verdict": "noMicUse",
+            "why": "マイクを使っているアプリがない",
+            "app": null,
+            "phase": "idle",
+            "phaseApp": null,
+            "browser": {
+                "processes": [{
+                    "exe": "chrome.exe",
+                    "pid": 1,
+                    "startedAt": "2026-12-02T00:00:00.000Z",
+                    "helloVersion": "0.5.2"
+                }]
+            },
+            "slack": {
+                "mode": "log",
+                "reason": null,
+                "lineKind": "huddleState",
+                "lineAt": "2026-12-02T00:00:00.000Z",
+                "huddleState": "idle",
+                "room": "join",
+                "slackRunningBeforeJoin": false
+            },
+            "changed": true
+        });
+        for (key, value) in usage.as_object().unwrap() {
+            fields[key] = value.clone();
+        }
+        assert!(
+            count_values(&fields) > 64,
+            "0.5.2 で診断の欄が空になったときと同じく、値の数が 64 を超える量にする"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.write(Level::Info, Source::App, "meeting.check", fields);
+        let log_path = log.files()[0].clone();
+        let written = fs::read_to_string(&log_path).unwrap();
+        assert!(!written.contains("山田") && !written.contains("Users"), "{written}");
+        let line: Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_diagnostics(&line["fields"]);
+
+        let mut recorder = MeetingRecorder::default();
+        let recorded = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: r"C:\Program Files\Discord\Discord.exe".into(),
+                last_start: 111,
+                last_stop: Some(0),
+            }],
+        };
+        recorder.record_with_store(
+            1_700_000_000_000,
+            &Observation {
+                mic_users: vec![MicUser {
+                    id: r"C:\Program Files\Discord\Discord.exe".into(),
+                    in_use: true,
+                }],
+                ..Observation::default()
+            },
+            None,
+            Some(&recorded),
+        );
+        let record = recorder.export("0.5.2", None);
+        let environment = Environment {
+            app_version: "0.5.2".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-12-02T07:26:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: &[log_path],
+            environment: &environment,
+            meeting_record: &record,
+        })
+        .unwrap();
+        assert!(names.iter().any(|name| name.starts_with(&format!("{LOG_DIR}/"))));
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut zipped_log = String::new();
+        archive
+            .by_name(names.iter().find(|name| name.starts_with(&format!("{LOG_DIR}/"))).unwrap())
+            .unwrap()
+            .read_to_string(&mut zipped_log)
+            .unwrap();
+        let zipped_line: Value = serde_json::from_str(zipped_log.lines().next().unwrap()).unwrap();
+        assert_diagnostics(&zipped_line["fields"]);
+        assert!(!zipped_log.contains("山田") && !zipped_log.contains("Users"), "{zipped_log}");
+
+        let mut record_text = String::new();
+        archive
+            .by_name(MEETING_RECORD)
+            .unwrap()
+            .read_to_string(&mut record_text)
+            .unwrap();
+        let stored: Value = serde_json::from_str(&record_text).unwrap();
+        let users = stored["entries"][0]["signals"]["microphone"]["users"]
+            .as_array()
+            .unwrap();
+        let discord = users
+            .iter()
+            .find(|user| user["app"] == "discord.exe")
+            .expect("実行ファイルの名前");
+        assert_eq!(discord["start"], "111");
+        assert_eq!(discord["stop"], "0");
+        assert!(!record_text.contains("Program Files") && !record_text.contains("山田"), "{record_text}");
+    }
+
+    fn assert_diagnostics(fields: &Value) {
+        for key in ["hkcu", "hkcuNonPackaged", "hklm", "hklmNonPackaged"] {
+            assert!(
+                fields["micConsent"][key].as_str().is_some_and(|text| !text.is_empty()),
+                "{key} が空: {fields}"
+            );
+        }
+        assert!(fields["micStore"]["changedTotal"].as_u64().unwrap() > 8);
+        let changed = fields["micStore"]["changed"].as_array().expect("changed");
+        assert!(!changed.is_empty());
+        assert!(
+            changed.iter().any(|row| {
+                row["name"] == "discord.exe"
+                    && row["location"].as_str().is_some_and(|text| !text.is_empty())
+                    && row["start"].as_str().is_some_and(|text| !text.is_empty())
+                    && row["stop"].as_str().is_some_and(|text| !text.is_empty())
+            }),
+            "変わった記録の名前と時刻が残る: {}",
+            fields["micStore"]["changed"]
+        );
+        let sessions = fields["captureSessions"]["sessions"].as_array().expect("sessions");
+        assert!(!sessions.is_empty());
+        assert!(
+            sessions.iter().any(|row| {
+                row["name"] == "discord.exe"
+                    && row["state"] == "active"
+                    && row["count"].as_u64() == Some(2)
+            }),
+            "録音セッションの名前と状態と件数が残る: {}",
+            fields["captureSessions"]["sessions"]
+        );
+        assert!(fields["captureSessions"]["total"].as_u64().unwrap() >= 6);
+        let entries = fields["micStore"]["entries"].as_array().expect("entries");
+        assert!(entries.len() >= 24, "{}", entries.len());
+        assert!(entries.iter().all(|row| {
+            row["name"].as_str().is_some_and(|name| name.ends_with(".exe"))
+                && row["start"].as_str().is_some_and(|start| !start.is_empty())
+        }));
+    }
+
+    /// 調べるたびに変わる経過秒だけでは、ログに残る形は変わらない。
+    /// 録音セッションの名前が変わったときは、値が多くても残った形が変わる。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn stable_fields_ignore_elapsed_time_and_keep_session_names() {
+        let mut fields = json!({
+            "confirmingMs": 10,
+            "changed": false,
+            "micStore": {
+                "entries": [{
+                    "name": "slack.exe",
+                    "start": "1",
+                    "stop": "2",
+                    "sinceStartSec": 3,
+                    "sinceStopSec": 4
+                }]
+            },
+            "captureSessions": {
+                "sessions": [{ "name": "discord.exe", "state": "active", "count": 1 }]
+            }
+        });
+        let before = stable_fields(&sanitize_value(fields.clone()));
+        fields["confirmingMs"] = json!(999);
+        fields["changed"] = json!(true);
+        fields["micStore"]["entries"][0]["sinceStartSec"] = json!(50);
+        fields["micStore"]["entries"][0]["sinceStopSec"] = json!(40);
+        assert_eq!(stable_fields(&sanitize_value(fields.clone())), before);
+        fields["captureSessions"]["sessions"][0]["name"] = json!("other.exe");
+        let after = stable_fields(&sanitize_value(fields));
+        assert_ne!(after, before);
+        assert_eq!(after["captureSessions"]["sessions"][0]["name"], "other.exe");
     }
 }
