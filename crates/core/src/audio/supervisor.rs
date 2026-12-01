@@ -49,8 +49,9 @@ pub(crate) fn classify_cpal(err: &CpalError) -> Option<RebuildReason> {
 }
 
 /// WASAPI の HRESULT を、作り直す理由に分ける。
-/// cpal 0.18 は同じ番号を [`ErrorKind`] に写す。ここは、その対応を実機なしで固定する。
+/// cpal 0.18 は同じ番号を [`ErrorKind`] に写す。製品の分岐は `ErrorKind` を使い、ここは番号の対応を固定する。
 /// `RPC_E_CHANGED_MODE`（0x80010106）はストリームの異常ではなく、開き方の問題なので対象にしない。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_audclnt(code: u32) -> Option<RebuildReason> {
     match code {
         // AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED
