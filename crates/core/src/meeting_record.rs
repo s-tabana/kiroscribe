@@ -1,7 +1,7 @@
 //! 会議の検出の記録。利用者が書き出して、検出がうまくいかなかったときに調べる材料と、回帰テストの材料にする。
 //!
 //! 調べるたびの様子のうち、検出に使うものだけを、様子が変わったときと、会議の開始・終了を確定したときだけ残す。
-//! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名だけ（フルパスは残さない）
+//! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名と、Start と Stop の生の値（フルパスは残さない）
 //! - 拡張機能の通知は、タブとフレームの番号、ホスト名、マイクの数、接続中の数、ブラウザのプロセスだけ
 //! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、参加の前から slack.exe が動いていたかだけ
 //! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
@@ -19,6 +19,7 @@ use crate::meetings::{
     exe_name, meeting_candidates, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity,
     MeetingTracker, MicUser, Observation, SignalSource,
 };
+use crate::mic_store::MicStore;
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
 
 /// 書き出すファイルの形式の名前。
@@ -45,6 +46,12 @@ pub struct RecordedMicUser {
     /// 実行ファイルの名前（小文字）か、ストアアプリのパッケージ名
     pub app: String,
     pub in_use: bool,
+    /// `LastUsedTimeStart`（FILETIME の十進文字列）。記録が無いときは書かない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// `LastUsedTimeStop`。値が無いときと、この欄の無い記録では書かない。使用中は `"0"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,15 +154,36 @@ pub struct RecordedSignals {
 impl RecordedSignals {
     /// 調べた様子から、検出に使うものだけを残す。
     pub fn from_observation(observation: &Observation) -> Self {
+        Self::from_observation_with_store(observation, None)
+    }
+
+    /// [`from_observation`] に、マイクの使用状況の生の値を足す。判定は `in_use` のまま。
+    pub fn from_observation_with_store(
+        observation: &Observation,
+        store: Option<&MicStore>,
+    ) -> Self {
         let mut users: Vec<RecordedMicUser> = observation
             .mic_users
             .iter()
-            .map(|user| RecordedMicUser {
-                app: app_name(&user.id),
-                in_use: user.in_use,
+            .map(|user| {
+                let matched =
+                    store.and_then(|store| store.entries.iter().find(|entry| entry.id == user.id));
+                RecordedMicUser {
+                    app: app_name(&user.id),
+                    in_use: user.in_use,
+                    start: matched.map(|entry| entry.last_start.to_string()),
+                    stop: matched.and_then(|entry| entry.last_stop.map(|stop| stop.to_string())),
+                }
             })
             .collect();
-        users.sort_by(|left, right| (&left.app, left.in_use).cmp(&(&right.app, right.in_use)));
+        users.sort_by(|left, right| {
+            (&left.app, left.in_use, &left.start, &left.stop).cmp(&(
+                &right.app,
+                right.in_use,
+                &right.start,
+                &right.stop,
+            ))
+        });
         users.dedup();
         Self {
             microphone: Some(RecordedMicrophone { users }),
@@ -166,17 +194,25 @@ impl RecordedSignals {
     }
 
     /// 再生のために、判定が読む形に戻す。`at_ms` は、その記録を調べた時刻。
+    /// Start と Stop は戻さない。判定は記録した `in_use` を使う。
     pub fn to_observation(&self, at_ms: i64) -> Result<Observation, ReplayError> {
+        let mut mic_users = Vec::new();
+        for user in self
+            .microphone
+            .iter()
+            .flat_map(|microphone| microphone.users.iter())
+        {
+            let next = MicUser {
+                id: user.app.clone(),
+                in_use: user.in_use,
+            };
+            // 同じアプリの Start と Stop が複数あっても、判定に渡す使用中かは 1 件にする。
+            if mic_users.last() != Some(&next) {
+                mic_users.push(next);
+            }
+        }
         Ok(Observation {
-            mic_users: self
-                .microphone
-                .iter()
-                .flat_map(|microphone| microphone.users.iter())
-                .map(|user| MicUser {
-                    id: user.app.clone(),
-                    in_use: user.in_use,
-                })
-                .collect(),
+            mic_users,
             slack: self
                 .slack
                 .as_ref()
@@ -327,7 +363,18 @@ pub struct MeetingRecorder {
 impl MeetingRecorder {
     /// 1 回分の様子を記録する。前の記録と同じ様子で、出来事もなければ残さない。
     pub fn record(&mut self, at: i64, observation: &Observation, event: Option<MeetingEvent>) {
-        let signals = RecordedSignals::from_observation(observation);
+        self.record_with_store(at, observation, event, None);
+    }
+
+    /// [`record`] に、同じ調査で読んだマイクの使用状況を足す。
+    pub fn record_with_store(
+        &mut self,
+        at: i64,
+        observation: &Observation,
+        event: Option<MeetingEvent>,
+        store: Option<&MicStore>,
+    ) {
+        let signals = RecordedSignals::from_observation_with_store(observation, store);
         let unchanged = self
             .entries
             .back()
@@ -493,15 +540,21 @@ mod tests {
             vec![
                 RecordedMicUser {
                     app: "MSTeams_8wekyb3d8bbwe".into(),
-                    in_use: false
+                    in_use: false,
+                    start: None,
+                    stop: None,
                 },
                 RecordedMicUser {
                     app: "chrome.exe".into(),
-                    in_use: true
+                    in_use: true,
+                    start: None,
+                    stop: None,
                 },
                 RecordedMicUser {
                     app: "zoom.exe".into(),
-                    in_use: false
+                    in_use: false,
+                    start: None,
+                    stop: None,
                 },
             ]
         );
@@ -530,7 +583,10 @@ mod tests {
             serde_json::from_str(r#"{"microphone":{"users":[]}}"#).unwrap();
         assert!(!missing.zoom_meeting_window);
         assert!(!missing.to_observation(0).unwrap().zoom_meeting_window);
-        assert!(missing.browser.is_none(), "欄の無い拡張機能の通知は、信号が無かったもの");
+        assert!(
+            missing.browser.is_none(),
+            "欄の無い拡張機能の通知は、信号が無かったもの"
+        );
 
         let mut recorder = MeetingRecorder::default();
         recorder.record(0, &seen, None);
@@ -715,5 +771,95 @@ mod tests {
         ];
         assert_eq!(replay(&record).unwrap(), expected);
         assert_eq!(replay(&redacted).unwrap(), expected);
+    }
+
+    /// 各アプリの Start と Stop を残す。再生の判定は in_use のまま。フルパスは残さない。
+    /// 欄の無い記録も読める。
+    // [MTG-058][LOG-005]
+    #[test]
+    fn the_record_keeps_raw_start_and_stop_without_changing_replay() {
+        use crate::mic_store::{MicEntry, MicStore};
+
+        let path = r"C:\Users\山田 太郎\AppData\Local\Zoom\bin\Zoom.exe";
+        let other = r"C:\Program Files\Zoom\bin\Zoom.exe";
+        let quiet = observation(&[(path, false)], &[]);
+        let busy = observation(&[(path, true), (other, true)], &[]);
+        let store_quiet = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: path.into(),
+                last_start: 50,
+                last_stop: Some(80),
+            }],
+        };
+        let store_busy = MicStore {
+            opened: true,
+            entries: vec![
+                MicEntry {
+                    id: path.into(),
+                    last_start: 50,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: other.into(),
+                    last_start: 60,
+                    last_stop: Some(0),
+                },
+            ],
+        };
+
+        let mut plain = MeetingRecorder::default();
+        let mut stamped = MeetingRecorder::default();
+        plain.record(0, &quiet, None);
+        stamped.record_with_store(0, &quiet, None, Some(&store_quiet));
+        plain.record(10_000, &busy, None);
+        stamped.record_with_store(10_000, &busy, None, Some(&store_busy));
+        plain.record(40_000, &quiet, None);
+        stamped.record_with_store(40_000, &quiet, None, Some(&store_quiet));
+
+        let plain_record = plain.export("0.5.1", None);
+        let stamped_record = stamped.export("0.5.1", None);
+        let events = vec!["started:zoom".to_string(), "ended:zoom".to_string()];
+        assert_eq!(replay(&plain_record).unwrap(), events);
+        assert_eq!(replay(&stamped_record).unwrap(), events);
+
+        let users = &stamped_record.entries[1]
+            .signals
+            .microphone
+            .as_ref()
+            .unwrap()
+            .users;
+        assert_eq!(users.len(), 2, "Start が違う同じアプリは、記録には両方残す");
+        assert!(users
+            .iter()
+            .all(|user| user.app == "zoom.exe" && user.in_use));
+        assert_eq!(
+            users
+                .iter()
+                .map(|user| user.start.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("50"), Some("60")]
+        );
+        assert!(users.iter().all(|user| user.stop.as_deref() == Some("0")));
+        let observed = stamped_record.entries[1]
+            .signals
+            .to_observation(10_000)
+            .unwrap();
+        assert_eq!(
+            observed.mic_users.len(),
+            1,
+            "再生の判定には、同じアプリを 1 件だけ渡す"
+        );
+        assert_eq!(observed.mic_users[0].id, "zoom.exe");
+        assert!(observed.mic_users[0].in_use);
+
+        let json = serde_json::to_string(&stamped_record).unwrap();
+        assert!(!json.contains("山田") && !json.contains("Users"), "{json}");
+
+        let old: RecordedSignals =
+            serde_json::from_str(r#"{"microphone":{"users":[{"app":"zoom.exe","inUse":true}]}}"#)
+                .unwrap();
+        assert!(old.microphone.as_ref().unwrap().users[0].start.is_none());
+        assert_eq!(old.to_observation(0).unwrap().mic_users[0].in_use, true);
     }
 }

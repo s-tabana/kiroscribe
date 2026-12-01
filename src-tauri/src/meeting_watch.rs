@@ -13,7 +13,7 @@ use kiroscribe_core::meetings::{
     diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent,
     MeetingTracker, Observation,
 };
-use kiroscribe_core::mic_store::{self, MicStore};
+use kiroscribe_core::mic_store::{self, CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
 use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
@@ -145,6 +145,8 @@ pub fn spawn(app: AppHandle) {
             let mut notices = ExtensionNotices::default();
             // 判定の様子を、変わったときと、一定の間隔ごとに書く
             let mut check_log = CheckLog::default();
+            // この起動で最初に読めたマイクの記録を基準に、その後の Start と Stop の変化を覚える
+            let mut mic_changes = kiroscribe_core::mic_store::MicChanges::default();
             // E2E テスト用のビルドでだけ、待ち時間を縮め、実際の検出の代わりにテストが決めた状態を使う（src/e2e.rs）
             #[cfg(feature = "e2e")]
             crate::e2e::tune_tracker(&mut tracker);
@@ -198,17 +200,30 @@ pub fn spawn(app: AppHandle) {
                         // 模擬の検出（E2E）では、この機械のマイクや Slack のログで表示を変えない。
                         publish_observed(&app, &observation, &version);
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
-                        app.state::<MeetingState>().record.lock().unwrap().record(
-                            now,
-                            &observation,
-                            event,
-                        );
+                        app.state::<MeetingState>()
+                            .record
+                            .lock()
+                            .unwrap()
+                            .record_with_store(now, &observation, event, store.as_ref());
+                        if let Some(store) = store.as_ref() {
+                            mic_changes.observe(store);
+                        }
+                        let (changed_total, changed) = store
+                            .as_ref()
+                            .map(|store| mic_changes.changed_entries(store))
+                            .unwrap_or((0, Vec::new()));
+                        let consent = current_consent();
+                        let capture = current_capture();
                         let check = Check {
                             observation: &observation,
                             store: store.as_ref(),
                             own_exe: own_exe.as_deref(),
                             tracker: &tracker,
                             verbose: crate::debug::verbose(&app),
+                            consent: consent.as_ref(),
+                            capture: capture.as_ref(),
+                            changed: &changed,
+                            changed_total,
                         };
                         if let Some(fields) = check_log.next(&check, now) {
                             crate::debug::info(&app, "meeting.check", fields);
@@ -234,6 +249,28 @@ fn publish_observed(app: &AppHandle, observation: &Observation, version: &str) {
     }
     app.state::<MeetingState>()
         .publish_signals(app, MeetingSignalStatus::from_signals(observation, version));
+}
+
+fn current_consent() -> Option<MicConsent> {
+    #[cfg(windows)]
+    {
+        Some(kiroscribe_core::meetings::windows_observer::read_mic_consent())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn current_capture() -> Option<CaptureReport> {
+    #[cfg(windows)]
+    {
+        Some(kiroscribe_core::capture_sessions::read())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn publishes_observed_signals() -> bool {
@@ -264,16 +301,32 @@ pub(crate) struct Check<'a> {
     pub own_exe: Option<&'a str>,
     pub tracker: &'a MeetingTracker,
     pub verbose: bool,
+    /// マイクの許可。Windows 以外では `None`
+    pub consent: Option<&'a MicConsent>,
+    /// 入力デバイスの録音セッション。判定には使わない。Windows 以外では `None`
+    pub capture: Option<&'a CaptureReport>,
+    /// この起動の間に Start か Stop が変わった記録
+    pub changed: &'a [ChangedMic],
+    pub changed_total: usize,
 }
 
 /// 会議の検出の判定の様子を、ログに書く形にする。なぜ録音を始めた・始めなかったかが後から分かるように、
 /// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
-/// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分）を入れる。
-/// 窓やタブの題は入れない。
+/// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分、
+/// この起動で Start か Stop が変わった記録）、マイクの許可、入力デバイスの録音セッションを入れる。
+/// 録音セッションは判定に使わない。窓やタブの題は入れない。
 /// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
 pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
     let diagnosis = diagnose(check.observation, check.own_exe);
     let phase = check.tracker.phase();
+    let usage = mic_store::usage_fields(mic_store::UsageLog {
+        store: check.store,
+        now_ms: now,
+        changed: check.changed,
+        changed_total: check.changed_total,
+        consent: check.consent,
+        capture: check.capture,
+    });
     let mut fields = json!({
         "micInUse": diagnosis.mic_in_use,
         "verdict": diagnosis.verdict,
@@ -281,8 +334,12 @@ pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
         "app": app_value(diagnosis.app),
         "phase": phase.name(),
         "phaseApp": app_value(phase.app()),
-        "micStore": check.store.map(|store| mic_store::report(store, now)),
     });
+    if let Some(object) = usage.as_object() {
+        for (key, value) in object {
+            fields[key.as_str()] = value.clone();
+        }
+    }
     if let (Some(now), Some(since)) = (now, check.tracker.confirming_since()) {
         fields["confirmingMs"] = json!(now - since);
     }
@@ -695,6 +752,10 @@ mod tests {
             own_exe: None,
             tracker: &tracker,
             verbose,
+            consent: None,
+            capture: None,
+            changed: &[],
+            changed_total: 0,
         };
         let normal = check_fields(
             &check(false),
@@ -751,6 +812,10 @@ mod tests {
             own_exe: None,
             tracker: &tracker,
             verbose: false,
+            consent: None,
+            capture: None,
+            changed: &[],
+            changed_total: 0,
         };
         let fields = check_fields(&check, Some(12_000));
         assert_eq!(
@@ -762,6 +827,8 @@ mod tests {
             Value::Null,
             "Windows 以外では、記録はない"
         );
+        assert_eq!(fields["micConsent"], Value::Null);
+        assert_eq!(fields["captureSessions"], Value::Null);
     }
 
     /// 判定の様子は、変わったときと、変わらなくても 60 秒（詳しい記録のときは 15 秒）ごとに書く。
@@ -778,6 +845,10 @@ mod tests {
             own_exe: None,
             tracker: &tracker,
             verbose,
+            consent: None,
+            capture: None,
+            changed: &[],
+            changed_total: 0,
         };
         let mut log = CheckLog::default();
         let first = log.next(&check(false), 1_000_000).expect("最初は書く");
@@ -799,6 +870,10 @@ mod tests {
             own_exe: None,
             tracker: &tracker,
             verbose: false,
+            consent: None,
+            capture: None,
+            changed: &[],
+            changed_total: 0,
         };
         assert_eq!(
             log.next(&check2, 1_062_000).unwrap()["changed"],
@@ -869,6 +944,10 @@ mod tests {
                 own_exe: None,
                 tracker: &tracker,
                 verbose,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
             };
             let fields = check_fields(
                 &check,
@@ -901,5 +980,109 @@ mod tests {
             assert_eq!(fields["micStore"]["total"], 13);
         }
         assert!(!text.contains("山田"), "{text}");
+    }
+
+    /// 差し替えた ConsentStore と録音中のプロセスは、meeting.check に出る。
+    /// 判定は変えない。許可とセッションが同じあいだは、行を足さない。
+    // [LOG-005]
+    #[test]
+    fn substituted_mic_usage_is_logged_without_changing_the_verdict() {
+        use kiroscribe_core::mic_store::{
+            capture_report, CaptureSample, ConsentToken, MicChanges, MicConsent, MicEntry, UsageLog,
+        };
+
+        let observation = observation();
+        let voice = r"C:\Users\山田 太郎\AppData\Local\VoiceHost\voicehost.exe";
+        let baseline = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: voice.into(),
+                last_start: 1,
+                last_stop: Some(2),
+            }],
+        };
+        let current = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: voice.into(),
+                last_start: 3,
+                last_stop: Some(0),
+            }],
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&baseline);
+        changes.observe(&current);
+        let (changed_total, changed) = changes.changed_entries(&current);
+        let consent = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Deny,
+            hklm: ConsentToken::Absent,
+            hklm_non_packaged: ConsentToken::Unreadable,
+        };
+        let capture = capture_report(
+            &[CaptureSample {
+                process: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                pid: Some(9),
+                state: 1,
+            }],
+            false,
+        );
+        let tracker = MeetingTracker::default();
+        let check = Check {
+            observation: &observation,
+            store: Some(&current),
+            own_exe: None,
+            tracker: &tracker,
+            verbose: false,
+            consent: Some(&consent),
+            capture: Some(&capture),
+            changed: &changed,
+            changed_total,
+        };
+        let fields = check_fields(&check, None);
+        assert_eq!(fields["verdict"], "noMeetingTab");
+        assert_eq!(fields["micInUse"], json!(["chrome.exe"]));
+        let usage = mic_store::usage_fields(UsageLog {
+            store: Some(&current),
+            now_ms: None,
+            changed: &changed,
+            changed_total,
+            consent: Some(&consent),
+            capture: Some(&capture),
+        });
+        assert_eq!(fields["micStore"], usage["micStore"]);
+        assert_eq!(fields["micConsent"], usage["micConsent"]);
+        assert_eq!(fields["captureSessions"], usage["captureSessions"]);
+        assert_eq!(fields["micStore"]["changed"][0]["name"], "voicehost.exe");
+        assert_eq!(
+            fields["captureSessions"]["sessions"][0]["name"],
+            "discord.exe"
+        );
+        assert_eq!(fields["captureSessions"]["sessions"][0]["state"], "active");
+        assert!(!fields.to_string().contains("山田"));
+
+        let mut log = CheckLog::default();
+        assert!(log.next(&check, 0).is_some());
+        assert!(
+            log.next(&check, 1_000).is_none(),
+            "同じ許可とセッションでは行を足さない"
+        );
+        let capture_off = capture_report(
+            &[CaptureSample {
+                process: "Discord.exe".into(),
+                pid: Some(9),
+                state: 0,
+            }],
+            false,
+        );
+        let changed_capture = Check {
+            capture: Some(&capture_off),
+            ..check
+        };
+        assert_eq!(
+            log.next(&changed_capture, 2_000).unwrap()["changed"],
+            true,
+            "セッションの状態が変わったときは書く"
+        );
     }
 }

@@ -750,7 +750,7 @@ pub mod windows_observer {
             .collect()
     }
 
-    fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
+    pub(crate) fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -829,7 +829,10 @@ pub mod windows_observer {
         use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
         let mut collect: Vec<ListedWindow> = Vec::new();
         unsafe {
-            EnumWindows(Some(collect_window), &mut collect as *mut Vec<ListedWindow> as isize);
+            EnumWindows(
+                Some(collect_window),
+                &mut collect as *mut Vec<ListedWindow> as isize,
+            );
         }
         let mut cache = HashMap::new();
         let described: Vec<(String, String)> = collect
@@ -872,6 +875,41 @@ pub mod windows_observer {
         )
     }
 
+    /// レジストリの `Value` を、ログに書いてよい語にする。
+    pub fn consent_token(root: &RegKey, path: &str) -> crate::mic_store::ConsentToken {
+        use std::io::ErrorKind;
+
+        use crate::mic_store::ConsentToken;
+
+        let sub = match root.open_subkey(path) {
+            Ok(sub) => sub,
+            Err(err) if err.kind() == ErrorKind::NotFound => return ConsentToken::Absent,
+            Err(_) => return ConsentToken::Unreadable,
+        };
+        match sub.get_value::<String, _>("Value") {
+            Ok(text) => ConsentToken::parse(&text),
+            Err(err) if err.kind() == ErrorKind::NotFound => ConsentToken::Absent,
+            Err(_) => ConsentToken::Other,
+        }
+    }
+
+    /// HKCU と HKLM の、マイクそのものと NonPackaged の許可。
+    pub fn read_mic_consent() -> crate::mic_store::MicConsent {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+
+        use crate::mic_store::MicConsent;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let non_packaged = format!(r"{CONSENT_STORE}\NonPackaged");
+        MicConsent {
+            hkcu: consent_token(&hkcu, CONSENT_STORE),
+            hkcu_non_packaged: consent_token(&hkcu, &non_packaged),
+            hklm: consent_token(&hklm, CONSENT_STORE),
+            hklm_non_packaged: consent_token(&hklm, &non_packaged),
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -888,8 +926,24 @@ pub mod windows_observer {
                 r"Software\Kiroscribe-test-{}\microphone",
                 std::process::id()
             );
+            // 失敗したときも、テスト用のキーを残さない。
+            struct RemoveKey<'a> {
+                root: &'a RegKey,
+                parent: String,
+            }
+            impl Drop for RemoveKey<'_> {
+                fn drop(&mut self) {
+                    let _ = self.root.delete_subkey_all(&self.parent);
+                }
+            }
+            let _remove = RemoveKey {
+                root: &hkcu,
+                parent: path.rsplit_once('\\').unwrap().0.to_string(),
+            };
             let (base, _) = hkcu.create_subkey(&path).unwrap();
+            base.set_value("Value", &"Allow").unwrap();
             let (np, _) = base.create_subkey("NonPackaged").unwrap();
+            np.set_value("Value", &"Deny").unwrap();
             let (slack, _) = np
                 .create_subkey(r"C:#Users#me#AppData#Local#slack#slack.exe")
                 .unwrap();
@@ -915,6 +969,18 @@ pub mod windows_observer {
             let mut users = read_mic_users(&hkcu, &path);
             users.sort_by(|a, b| a.id.cmp(&b.id));
             let store = read_mic_store(&hkcu, &path);
+            assert_eq!(
+                consent_token(&hkcu, &path),
+                crate::mic_store::ConsentToken::Allow
+            );
+            assert_eq!(
+                consent_token(&hkcu, &format!(r"{path}\NonPackaged")),
+                crate::mic_store::ConsentToken::Deny
+            );
+            assert_eq!(
+                consent_token(&hkcu, &format!(r"{path}\missing")),
+                crate::mic_store::ConsentToken::Absent
+            );
             hkcu.delete_subkey_all(path.rsplit_once('\\').unwrap().0)
                 .unwrap();
             assert!(store.opened);
@@ -951,6 +1017,7 @@ pub mod windows_observer {
         fn observe_does_not_fail() {
             // 実際のレジストリと、Zoom の会議の窓のクラス名を読んでもパニックしない。題は読まない。
             let _ = observe();
+            let _ = read_mic_consent();
         }
     }
 }
