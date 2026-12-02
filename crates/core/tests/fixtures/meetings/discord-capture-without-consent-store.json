@@ -1,0 +1,109 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "discord.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [
+            {
+              "name": "discord.exe",
+              "state": "inactive"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "at": 12000,
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "discord.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": true
+        }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "discord.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [
+            {
+              "name": "discord.exe",
+              "state": "active"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "at": 50000,
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "discord.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": false
+        }
+      }
+    },
+    {
+      "at": 70000,
+      "signals": {
+        "microphone": {
+          "users": [
+            {
+              "app": "discord.exe",
+              "inUse": false
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [
+            {
+              "name": "discord.exe",
+              "state": "inactive"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "expected": [
+    "started:discord",
+    "ended:discord"
+  ],
+  "description": "ConsentStore が使用中を示さなくても、Discord のデスクトップ版の録音セッションが Active なら会議にする。Inactive のまま残るセッションでは始めない。一覧が読めないあいだは終わらず、Active でなくなってから 20 秒で終わる"
+}

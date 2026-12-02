@@ -10,8 +10,8 @@ use kiroscribe_core::browser_signals::{
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    diagnose, exe_name, observe_detailed, slack_mic_in_use, MeetingApp, MeetingEvent,
-    MeetingTracker, Observation,
+    diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal, MeetingApp,
+    MeetingEvent, MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{self, CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -197,9 +197,12 @@ pub fn spawn(app: AppHandle) {
                         }
                         observation.browser = Some(browser);
                         observation.at_ms = now;
-                        // 模擬の検出（E2E）では、この機械のマイクや Slack のログで表示を変えない。
-                        publish_observed(&app, &observation, &version);
+                        let reading = current_reading();
+                        observation.capture = reading.as_ref().map(|(signal, _)| signal.clone());
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
+                        // 読めなかった回は、直前に読めたセッションで画面を出す。
+                        let shown = tracker.judged(&observation);
+                        publish_observed(&app, shown.as_ref(), &version);
                         app.state::<MeetingState>()
                             .record
                             .lock()
@@ -213,7 +216,7 @@ pub fn spawn(app: AppHandle) {
                             .map(|store| mic_changes.changed_entries(store))
                             .unwrap_or((0, Vec::new()));
                         let consent = current_consent();
-                        let capture = current_capture();
+                        let capture = reading.as_ref().map(|(_, report)| report);
                         let check = Check {
                             observation: &observation,
                             store: store.as_ref(),
@@ -221,7 +224,7 @@ pub fn spawn(app: AppHandle) {
                             tracker: &tracker,
                             verbose: crate::debug::verbose(&app),
                             consent: consent.as_ref(),
-                            capture: capture.as_ref(),
+                            capture,
                             changed: &changed,
                             changed_total,
                         };
@@ -262,10 +265,10 @@ fn current_consent() -> Option<MicConsent> {
     }
 }
 
-fn current_capture() -> Option<CaptureReport> {
+fn current_reading() -> Option<(CaptureSignal, CaptureReport)> {
     #[cfg(windows)]
     {
-        Some(kiroscribe_core::capture_sessions::read())
+        Some(kiroscribe_core::capture_sessions::read_signal_and_report())
     }
     #[cfg(not(windows))]
     {
@@ -303,7 +306,7 @@ pub(crate) struct Check<'a> {
     pub verbose: bool,
     /// マイクの許可。Windows 以外では `None`
     pub consent: Option<&'a MicConsent>,
-    /// 入力デバイスの録音セッション。判定には使わない。Windows 以外では `None`
+    /// 入力デバイスの録音セッション（ログの形）。Windows 以外では `None`
     pub capture: Option<&'a CaptureReport>,
     /// この起動の間に Start か Stop が変わった記録
     pub changed: &'a [ChangedMic],
@@ -314,10 +317,12 @@ pub(crate) struct Check<'a> {
 /// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
 /// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分、
 /// この起動で Start か Stop が変わった記録）、マイクの許可、入力デバイスの録音セッションを入れる。
-/// 録音セッションは判定に使わない。窓やタブの題は入れない。
+/// 窓やタブの題は入れない。
+/// 録音セッションのログは、その回に読んだ結果である。判定の理由は、読めなかったときは直前の結果に合わせる。
 /// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
 pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
-    let diagnosis = diagnose(check.observation, check.own_exe);
+    let judged = check.tracker.judged(check.observation);
+    let diagnosis = diagnose(judged.as_ref(), check.own_exe);
     let phase = check.tracker.phase();
     let usage = mic_store::usage_fields(mic_store::UsageLog {
         store: check.store,

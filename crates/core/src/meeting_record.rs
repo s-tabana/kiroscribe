@@ -5,6 +5,7 @@
 //! - 拡張機能の通知は、タブとフレームの番号、ホスト名、マイクの数、接続中の数、ブラウザのプロセスだけ
 //! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、参加の前から slack.exe が動いていたかだけ
 //! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
+//! - 録音セッションは、列挙できたか、読み切ったか、実行ファイルの名前と状態だけを残す。表示名とフルパスは残さない
 //! - 記録はメモリーにだけ置き（新しいものから [`CAPACITY`] 件）、利用者が書き出すまでディスクには書かない
 //!
 //! 書き出したファイル（[`MeetingRecord`]）は、[`replay`] で製品と同じ間隔・同じ判定のまま再生できる。
@@ -16,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::BrowserView;
 use crate::meetings::{
-    exe_name, meeting_candidates, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity,
-    MeetingTracker, MicUser, Observation, SignalSource,
+    exe_name, meeting_candidates, CaptureSignal, CaptureSnap, MeetingApp, MeetingCandidate,
+    MeetingEvent, MeetingIdentity, MeetingTracker, MicUser, Observation, SignalSource,
 };
 use crate::mic_store::MicStore;
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
@@ -149,6 +150,69 @@ pub struct RecordedSignals {
     /// Zoom の会議の窓があるか。欄が無いときは、無かったものとして読む。
     #[serde(default, skip_serializing_if = "is_false")]
     pub zoom_meeting_window: bool,
+    /// 入力デバイスの録音セッション。欄が無いときは、この信号が無かったものとして読む。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sessions: Option<RecordedCapture>,
+}
+
+fn default_complete() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// 記録に残す録音セッション。表示名、デバイスの ID、フルパスは持たない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordedCapture {
+    pub opened: bool,
+    /// 上限まで読めたか。省略したときは、読めたものとする。
+    #[serde(default = "default_complete", skip_serializing_if = "is_true")]
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<RecordedCaptureSession>,
+}
+
+/// 記録に残す録音セッション 1 件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordedCaptureSession {
+    pub name: String,
+    pub state: String,
+}
+
+impl RecordedCapture {
+    fn from_signal(signal: &CaptureSignal) -> Self {
+        Self {
+            opened: signal.opened,
+            complete: signal.complete,
+            sessions: signal
+                .sessions
+                .iter()
+                .map(|snap| RecordedCaptureSession {
+                    name: snap.name.clone(),
+                    state: snap.state.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn to_signal(&self) -> CaptureSignal {
+        CaptureSignal {
+            opened: self.opened,
+            complete: self.complete,
+            sessions: self
+                .sessions
+                .iter()
+                .map(|row| CaptureSnap {
+                    name: row.name.clone(),
+                    state: row.state.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl RecordedSignals {
@@ -190,6 +254,10 @@ impl RecordedSignals {
             browser: observation.browser.clone(),
             slack: observation.slack.as_ref().map(RecordedSlack::from_view),
             zoom_meeting_window: observation.zoom_meeting_window,
+            capture_sessions: observation
+                .capture
+                .as_ref()
+                .map(RecordedCapture::from_signal),
         }
     }
 
@@ -221,6 +289,10 @@ impl RecordedSignals {
             zoom_meeting_window: self.zoom_meeting_window,
             browser: self.browser.clone(),
             at_ms,
+            capture: self
+                .capture_sessions
+                .as_ref()
+                .map(RecordedCapture::to_signal),
         })
     }
 }
@@ -251,6 +323,7 @@ fn recorded_candidates(observation: &Observation) -> Vec<RecordedCandidate> {
 fn recorded_candidate(candidate: MeetingCandidate, observation: &Observation) -> RecordedCandidate {
     let source = match candidate.source {
         SignalSource::Microphone => "microphone",
+        SignalSource::Capture => "capture",
         SignalSource::Browser => "browser",
         SignalSource::SlackLog => "slackLog",
         SignalSource::ZoomWindow => "zoomWindow",
@@ -471,7 +544,9 @@ mod tests {
     }
 
     fn with_tab(mut seen: Observation, host: &str, mic_count: u64, at_ms: i64) -> Observation {
-        use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+        use crate::browser_signals::{
+            BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+        };
         seen.at_ms = at_ms;
         seen.browser = Some(BrowserView {
             processes: vec![BrowserProcessSnap {
@@ -596,6 +671,36 @@ mod tests {
             replay(&recorder.export("0.0.0", None)).unwrap(),
             vec!["started:zoom".to_string(), "ended:zoom".to_string()]
         );
+    }
+
+    /// 録音セッションは、名前と状態だけを残す。フルパスは残さない。
+    /// 欄の無い記録は、この信号が無かったものとして再生する。
+    // [MTG-058][MTG-064]
+    #[test]
+    fn a_capture_session_is_recorded_without_a_path() {
+        let mut seen = observation(&[("discord.exe", false)], &[]);
+        seen.capture = Some(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![CaptureSnap {
+                name: "discord.exe".into(),
+                state: "active".into(),
+            }],
+        });
+        let recorded = RecordedSignals::from_observation(&seen);
+        let json = serde_json::to_string(&recorded).unwrap();
+        assert!(json.contains("discord.exe"), "{json}");
+        assert!(!json.contains('\\'), "{json}");
+        assert!(
+            !json.contains("complete"),
+            "読み切ったときは complete を書かない"
+        );
+        assert_eq!(recorded.to_observation(0).unwrap().capture, seen.capture);
+
+        let missing: RecordedSignals =
+            serde_json::from_str(r#"{"microphone":{"users":[]}}"#).unwrap();
+        assert!(missing.capture_sessions.is_none());
+        assert!(missing.to_observation(0).unwrap().capture.is_none());
     }
 
     /// 様子が変わったときと、出来事があったときだけ残し、古いものから捨てる。

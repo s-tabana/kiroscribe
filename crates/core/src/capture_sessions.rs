@@ -1,7 +1,7 @@
-//! 入力デバイスの録音セッション。判定には使わない。
+//! 入力デバイスの録音セッション。
 //!
 //! Core Audio の `IAudioSessionManager2` で、有効な入力デバイスのセッションを読む。
-//! ログに残すのは、プロセスの実行ファイルの名前と状態だけ。
+//! 判定とログに残すのは、プロセスの実行ファイルの名前と状態だけ。
 //! 表示名、デバイスの ID、フルパスは読んでも捨てる。
 //!
 //! 呼び出しごとに COM を初期化し、戻るときに戻す。
@@ -30,12 +30,23 @@ const IID_I_AUDIO_SESSION_CONTROL_2: GUID = GUID::from_u128(0xBFB7FF88_7239_4FC9
 /// 別のスレッドモデルで既に初期化されている。
 const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 
-/// 入力デバイスの録音セッションを読む。失敗してもパニックしない。
-pub fn read() -> CaptureReport {
+/// 入力デバイスの録音セッションを、判定に使う形とログの形で読む。失敗してもパニックしない。
+pub fn read_signal_and_report() -> (crate::meetings::CaptureSignal, CaptureReport) {
     match read_samples() {
-        Ok((samples, truncated)) => capture_report(&samples, truncated),
-        Err(error) => capture_unavailable(error),
+        Ok((samples, truncated)) => (
+            crate::meetings::CaptureSignal::from_samples(&samples, truncated),
+            capture_report(&samples, truncated),
+        ),
+        Err(error) => (
+            crate::meetings::CaptureSignal::failed(),
+            capture_unavailable(error),
+        ),
     }
+}
+
+/// 入力デバイスの録音セッションを、ログの形で読む。失敗してもパニックしない。
+pub fn read() -> CaptureReport {
+    read_signal_and_report().1
 }
 
 struct ComApartment(bool);
