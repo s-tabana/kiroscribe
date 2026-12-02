@@ -72,6 +72,26 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests[0].body, body, "zip をそのまま送る");
     assert_eq!(requests[0].headers.get("content-length").unwrap(), "200000");
+    let header_names: Vec<String> = requests[0]
+        .headers
+        .keys()
+        .map(|name| name.as_str().to_ascii_lowercase())
+        .collect();
+    for name in &header_names {
+        assert!(
+            !matches!(
+                name.as_str(),
+                "x-forwarded-for"
+                    | "forwarded"
+                    | "x-real-ip"
+                    | "client-ip"
+                    | "x-log-client-ip"
+                    | "cf-connecting-ip"
+                    | "true-client-ip"
+            ),
+            "送信元の IP アドレスは、アプリがヘッダーに入れない: {header_names:?}"
+        );
+    }
 
     // 進み具合は、送った分が増えていき、最後は全体に届く
     let seen = seen.lock().unwrap().clone();
