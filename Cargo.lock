@@ -2593,16 +2593,16 @@ dependencies = [
 
 [[package]]
 name = "keyring-core"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fbf4b551298c67925f38cf341a1ada797a75f1837bdf8ae1fc8e2ebc6efb59"
+checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "kiroscribe"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "kiroscribe-core",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "cpal",
@@ -2655,15 +2655,15 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-meeting-host"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "libc",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
  "winreg",
@@ -7061,9 +7061,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.8.1"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

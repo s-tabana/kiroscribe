@@ -6,6 +6,8 @@ updates:
   # フロントエンド（npm）
   - package-ecosystem: npm
     directory: /
+    # 開発は next に入れ、配布のときに main へ取り込む。更新のプルリクエストも next に出す。
+    target-branch: next
     schedule:
       interval: weekly
       day: monday
@@ -25,6 +27,8 @@ updates:
   # Rust（Cargo ワークスペース）
   - package-ecosystem: cargo
     directory: /
+    # 開発は next に入れ、配布のときに main へ取り込む。更新のプルリクエストも next に出す。
+    target-branch: next
     schedule:
       interval: weekly
       day: monday
@@ -44,6 +48,8 @@ updates:
   # GitHub Actions（ワークフローで使うアクション）
   - package-ecosystem: github-actions
     directory: /
+    # 開発は next に入れ、配布のときに main へ取り込む。更新のプルリクエストも next に出す。
+    target-branch: next
     schedule:
       interval: weekly
       day: monday
@@ -53,3 +59,6 @@ updates:
       actions:
         patterns:
           - "*"
+    # Pack46 の Windows 10 用ドライバでは、相手の声のループバックのレベルが取れない。今のコミットのままにする。
+    ignore:
+      - dependency-name: "LABSN/sound-ci-helpers"
