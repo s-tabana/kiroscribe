@@ -9,7 +9,7 @@
 //! ログには、実行ファイルの名前かパッケージ名と、置き場所の区分（Program Files・AppData など）だけを書く。
 //! 利用者の名前を含むフルパスは書かない。
 //! この起動の間に Start か Stop が変わった記録と、マイクの許可と、入力デバイスの録音セッションも、同じ形で書く。
-//! 録音セッションは判定に使わない。
+//! ログの録音セッションは名前と状態をまとめたもの。判定は、まとめる前の読み取りを使う。
 
 use std::collections::{HashMap, HashSet};
 
@@ -315,7 +315,7 @@ pub fn session_state_name(state: i32) -> &'static str {
     }
 }
 
-fn capture_process_name(sample: &CaptureSample) -> String {
+pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
         Some(_) => {
