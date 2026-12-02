@@ -15,7 +15,7 @@ updates:
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
     groups:
-      # Tauri は npm 側と Rust 側のバージョンをそろえる必要があるため、まとめて上げる
+      # @tauri-apps は一つのプルリクエストにまとめる。Rust 側とは別のプルリクエストになる。
       tauri:
         patterns:
           - "@tauri-apps/*"
@@ -23,6 +23,9 @@ updates:
         update-types:
           - minor
           - patch
+        # パターンの無いまとめの方が優先されるため、Tauri はここから外す。
+        exclude-patterns:
+          - "@tauri-apps/*"
 
   # Rust（Cargo ワークスペース）
   - package-ecosystem: cargo
@@ -36,6 +39,7 @@ updates:
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
     groups:
+      # tauri と tauri-* は一つのプルリクエストにまとめる。npm 側とは別のプルリクエストになる。
       tauri:
         patterns:
           - "tauri"
@@ -44,6 +48,10 @@ updates:
         update-types:
           - minor
           - patch
+        # パターンの無いまとめの方が優先されるため、Tauri はここから外す。
+        exclude-patterns:
+          - "tauri"
+          - "tauri-*"
 
   # GitHub Actions（ワークフローで使うアクション）
   - package-ecosystem: github-actions
