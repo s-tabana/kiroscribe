@@ -1,5 +1,6 @@
 //! デバッグ用のログの提出（`log_submit`）を、契約どおりに振る舞う偽の入口を相手に確かめるテスト。
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::log_submit::{
@@ -72,26 +73,22 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests[0].body, body, "zip をそのまま送る");
     assert_eq!(requests[0].headers.get("content-length").unwrap(), "200000");
-    let header_names: Vec<String> = requests[0]
+    let header_names: BTreeSet<String> = requests[0]
         .headers
         .keys()
         .map(|name| name.as_str().to_ascii_lowercase())
         .collect();
-    for name in &header_names {
-        assert!(
-            !matches!(
-                name.as_str(),
-                "x-forwarded-for"
-                    | "forwarded"
-                    | "x-real-ip"
-                    | "client-ip"
-                    | "x-log-client-ip"
-                    | "cf-connecting-ip"
-                    | "true-client-ip"
-            ),
-            "送信元の IP アドレスは、アプリがヘッダーに入れない: {header_names:?}"
-        );
-    }
+    let allowed = BTreeSet::from([
+        "accept".to_string(),
+        "content-length".to_string(),
+        "content-type".to_string(),
+        "host".to_string(),
+        "user-agent".to_string(),
+        "x-log-app-version".to_string(),
+        "x-log-client-id".to_string(),
+        "x-log-token".to_string(),
+    ]);
+    assert_eq!(header_names, allowed, "送るヘッダーは、決めた名前だけである");
 
     // 進み具合は、送った分が増えていき、最後は全体に届く
     let seen = seen.lock().unwrap().clone();
