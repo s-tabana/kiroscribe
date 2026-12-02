@@ -221,13 +221,18 @@ pub fn sanitize_value(value: Value) -> Value {
     mask_value(value)
 }
 
-/// ログに残した値から、調べるたびに変わる欄を除く。
+/// ログに残した値から、調べるたびに変わる経過と、最上位の `changed` を除く。
+/// `changed` は、その行を変化で書いたかを示す値なので、最上位のオブジェクトからだけ除く。
+/// 入れ子の `micStore.changed`（Start か Stop が変わった記録）は、変化の判定に含める。
 /// 会議の検出は、この形が変わったときだけ、様子が変わったものとして書く。
 pub fn stable_fields(value: &Value) -> Value {
     let mut value = value.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("changed");
+    }
     strip_named(
         &mut value,
-        &["confirmingMs", "sinceStartSec", "sinceStopSec", "changed"],
+        &["confirmingMs", "sinceStartSec", "sinceStopSec"],
     );
     value
 }
