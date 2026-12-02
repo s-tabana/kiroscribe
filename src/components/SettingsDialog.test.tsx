@@ -470,7 +470,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     return { backend, confirm, submit, setOpen: (open: boolean) => rerender(dialog(open)) };
   }
 
-  it("[SET-014][SEC-015] 押すと、送るもの・送らないもの・置く期間を確認し、取り消したら送らない", async () => {
+  it("[SET-014][SEC-015] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
     const user = userEvent.setup();
     const { confirm, submit } = setupSubmit();
     confirm.mockReturnValue(false);
@@ -483,6 +483,10 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain(
+      "送ると、受け取り側に送信元の IP アドレスが記録され、ログと同じく 30 日で消えます。",
+    );
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("IP アドレスを送");
     expect(submit).not.toHaveBeenCalled();
     expect(screen.queryByText(/ログを提出しました/)).not.toBeInTheDocument();
   });
