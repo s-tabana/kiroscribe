@@ -324,9 +324,9 @@ ID は鍵ではありませんが、公開のリポジトリの実行記録に�
    `browser-extension/manifest.json` に `0.3.0-beta.1` と書くと、署名を受けられません。
    プレリリースのとき、拡張機能の版をどうするかは、ここでは決めません。
 
-6. **配布のあと、実機で確かめる。** 配布したインストーラで、[実機チェックリスト](release-checklist.md)の「A. 配布のあとの確認」を行います。会議の検出か、録音の停止の判定を変えたリリースでは、「Discord の通話の途中のミュート」も、A-4 と同じ機会に行います。NG があったときは、次の版で直し、自動更新で配ります。配った版の配布は続けます。インストール・アプリ内の更新・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が確かめます。公開の直後の確認は、リリースのワークフローが行います。この 2 つは、チェックリストにはありません。
+6. **配布のあと、実機で確かめる。** 配布したインストーラで、[実機チェックリスト](release-checklist.md)の「A. 配布のあとの確認」を行います。「Discord の通話の途中のミュート」を行うかは、同じチェックリストのその節に従います。NG があったときは、次の版で直し、自動更新で配ります。配った版の配布は続けます。インストール・アプリ内の更新・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が確かめます。公開の直後の確認は、リリースのワークフローが行います。この 2 つは、チェックリストにはありません。
 
-7. **配布のあと、main を next へ戻す。** next から作業ブランチを作ります（例: `git switch -c main-into-next-<版> origin/next`）。そのブランチで `git merge --no-ff main` し、next へのプルリクエストをマージコミットで入れます。GitHub では「Create a merge commit」を選びます。squash と rebase は使いません。main のコミットを next の祖先として残すためです。祖先でないと、次に next を main へ取り込むとき、`CHANGELOG.md` と `Cargo.toml` と `package.json` が衝突します。
+7. **配布のあと、main を next へ戻す。** `git fetch origin` のあと、next から作業ブランチを作り、`origin/main` をマージします（例: `git switch -c main-into-next-<版> origin/next` のあと `git merge --no-ff origin/main`）。手元の main は、この手順では更新しないため使いません。next へのプルリクエストは、マージコミットで入れます。GitHub では「Create a merge commit」を選びます。squash と rebase は使いません。main のコミットを next の祖先として残すためです。祖先でないと、次に next を main へ取り込むとき、`CHANGELOG.md` と `Cargo.toml` と `package.json` が衝突します。
 
 細かい動作は、ワークフローのファイルの中のコメントに書いてあります。
 
