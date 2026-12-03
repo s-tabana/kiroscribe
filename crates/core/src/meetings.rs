@@ -2061,7 +2061,7 @@ mod tests {
         assert_eq!(
             tracker.phase(),
             Phase::Fading(MeetingApp::Discord),
-            "60 秒を過ぎた読み残しは、直前の Active を終わらせる"
+            "60 秒を過ぎた読み残しでは直前の Active を使わず、終了の猶予に入る"
         );
         assert_eq!(
             tracker.observe(&with_capture(partial), None, expired + 20_000),

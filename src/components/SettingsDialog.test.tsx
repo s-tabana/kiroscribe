@@ -484,7 +484,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain(
-      "送ると、受付先に送信元の IP アドレスが、開発者だけが見られる場所に記録され、ログと同じく 30 日で消えます。",
+      "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。",
     );
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("アプリの作者");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("受け取り側");
