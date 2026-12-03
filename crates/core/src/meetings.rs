@@ -103,7 +103,8 @@ impl CaptureSignal {
 
     /// 読んだセッションから、判定に使う形を作る。
     /// 同じ名前は 1 件にし、`active` をほかの状態より先にする。
-    pub fn from_samples(samples: &[crate::mic_store::CaptureSample], truncated: bool) -> Self {
+    /// `incomplete` が真のときは、読み切れていない（失敗か、件数の上限）。
+    pub fn from_samples(samples: &[crate::mic_store::CaptureSample], incomplete: bool) -> Self {
         let mut sessions: Vec<CaptureSnap> = Vec::new();
         for sample in samples {
             let name = crate::mic_store::capture_process_name(sample);
@@ -119,11 +120,17 @@ impl CaptureSignal {
         sessions.sort_by(|left, right| left.name.cmp(&right.name));
         Self {
             opened: true,
-            complete: !truncated,
+            complete: !incomplete,
             sessions,
         }
     }
 }
+
+/// 読めない、または読み残した一覧の代わりに、直前の読み切りを使ってよい時間。
+///
+/// 調査は 2 秒ごとである。60 秒は、その 30 回分にあたる。
+/// 短い失敗では会議を終わらせず、失敗が続くときに直前の Active を使い続けて録音が止まらなくなることを防ぐ。
+pub const CAPTURE_HOLD_MS: i64 = 60_000;
 
 /// `active` をいちばん強い状態にする。
 fn capture_state_rank(state: &str) -> u8 {
@@ -135,14 +142,19 @@ fn capture_state_rank(state: &str) -> u8 {
     }
 }
 
-/// 読み残しのある一覧を、直前に読めた一覧へ重ねる。
-/// 今回読めた名前だけ状態を更新し、今回の一覧に無い名前は残す。
-fn merge_partial(last: Option<&CaptureSignal>, partial: &CaptureSignal) -> CaptureSignal {
-    let mut sessions = last
+/// 読み切れていない一覧を、終了の判定に使わない形にする。
+///
+/// 直前の一覧は残す。今回 Active と読めた名前は足す。
+/// 今回の一覧に無いことと、Inactive への変化では、会議を終わらせない。
+fn hold_capture(held: Option<&CaptureSignal>, partial: &CaptureSignal) -> CaptureSignal {
+    let mut sessions = held
         .filter(|signal| signal.opened)
         .map(|signal| signal.sessions.clone())
         .unwrap_or_default();
     for snap in &partial.sessions {
+        if snap.state != "active" {
+            continue;
+        }
         if let Some(existing) = sessions.iter_mut().find(|row| row.name == snap.name) {
             existing.state = snap.state.clone();
         } else {
@@ -692,8 +704,13 @@ pub struct MeetingTracker {
     last_seen_ms: i64,
     /// 最後に調べた時刻
     last_tick_ms: i64,
-    /// 直前に読めた録音セッション。読めなかった回と、読み残した回で維持する。
+    /// 直前に読み切れた録音セッション。
     last_capture: Option<CaptureSignal>,
+    /// [`last_capture`] を読んだ時刻。これより [`CAPTURE_HOLD_MS`] を過ぎた一覧は使わない。
+    last_capture_at: Option<i64>,
+    /// 直前の [`observe`] が判定に使った録音セッション。
+    /// 外側の `None` は、まだ調べていないこと。内側の `None` は、分からないこと。
+    judged_capture: Option<Option<CaptureSignal>>,
 }
 
 impl Default for MeetingTracker {
@@ -706,6 +723,8 @@ impl Default for MeetingTracker {
             last_seen_ms: 0,
             last_tick_ms: 0,
             last_capture: None,
+            last_capture_at: None,
+            judged_capture: None,
         }
     }
 }
@@ -804,16 +823,17 @@ impl MeetingTracker {
         own_exe: Option<&str>,
         now_ms: i64,
     ) -> Option<MeetingEvent> {
+        let decided = self.capture_for_detection(observation.capture.clone(), now_ms);
+        self.judged_capture = Some(decided.clone());
         let owned;
-        let observation = match self.capture_for_detection(observation.capture.clone()) {
-            replaced if replaced == observation.capture => observation,
-            replaced => {
-                owned = Observation {
-                    capture: replaced,
-                    ..observation.clone()
-                };
-                &owned
-            }
+        let observation = if decided == observation.capture {
+            observation
+        } else {
+            owned = Observation {
+                capture: decided,
+                ..observation.clone()
+            };
+            &owned
         };
         let found = meeting_candidates(observation, own_exe);
         let detected = choose_candidate(&found).map(MeetingCandidate::to_detection);
@@ -824,38 +844,53 @@ impl MeetingTracker {
     }
 
     /// ログの理由を、判定に使った録音セッションに合わせる。
-    /// 読めなかった回は、直前に読めた一覧を返す。
+    /// まだ [`observe`] していないときは、渡された様子をそのまま返す。
     pub fn judged<'a>(&self, observation: &'a Observation) -> Cow<'a, Observation> {
-        let Some(incoming) = observation.capture.as_ref() else {
+        let Some(decided) = &self.judged_capture else {
             return Cow::Borrowed(observation);
         };
-        if incoming.opened && incoming.complete {
+        if decided == &observation.capture {
             return Cow::Borrowed(observation);
         }
-        match &self.last_capture {
-            Some(held) if Some(held) != observation.capture.as_ref() => Cow::Owned(Observation {
-                capture: Some(held.clone()),
-                ..observation.clone()
-            }),
-            _ => Cow::Borrowed(observation),
-        }
+        Cow::Owned(Observation {
+            capture: decided.clone(),
+            ..observation.clone()
+        })
     }
 
-    /// 判定に使う録音セッション。成功した読み取りは覚え、失敗と読み残しでは直前を維持する。
-    fn capture_for_detection(&mut self, incoming: Option<CaptureSignal>) -> Option<CaptureSignal> {
+    /// 判定に使う録音セッション。
+    ///
+    /// 読み切れた一覧は覚え、その時刻から [`CAPTURE_HOLD_MS`] まで、
+    /// 失敗と読み残しの代わりに使う。そのあいだは、終了の判定に使わない。
+    /// 期限を過ぎたら、古い一覧は使わない（分からない）。
+    /// 読み残しのうち、今回 Active と読めた名前だけは、期限のあとでも開始と続きに使う。
+    fn capture_for_detection(
+        &mut self,
+        incoming: Option<CaptureSignal>,
+        now_ms: i64,
+    ) -> Option<CaptureSignal> {
         let Some(incoming) = incoming else {
             return None;
         };
+        if incoming.opened && incoming.complete {
+            self.last_capture = Some(incoming.clone());
+            self.last_capture_at = Some(now_ms);
+            return Some(incoming);
+        }
+        let held = self.fresh_capture(now_ms);
         if !incoming.opened {
-            return self.last_capture.clone();
+            return held;
         }
-        if !incoming.complete {
-            let merged = merge_partial(self.last_capture.as_ref(), &incoming);
-            self.last_capture = Some(merged.clone());
-            return Some(merged);
+        Some(hold_capture(held.as_ref(), &incoming))
+    }
+
+    /// 期限の内にある、直前の読み切り。
+    fn fresh_capture(&self, now_ms: i64) -> Option<CaptureSignal> {
+        let at = self.last_capture_at?;
+        if now_ms.saturating_sub(at) > CAPTURE_HOLD_MS {
+            return None;
         }
-        self.last_capture = Some(incoming.clone());
-        Some(incoming)
+        self.last_capture.clone()
     }
 }
 
@@ -1919,6 +1954,97 @@ mod tests {
         assert_eq!(
             tracker.observe(&gone, None, 54_000),
             Some(MeetingEvent::Ended(MeetingApp::Teams))
+        );
+    }
+
+    /// 読み取りの失敗を 60 秒を超えて続けると、直前の Active は使わない。
+    /// そのあと 20 秒で会議は終わる。失敗の瞬間は、会議が無いことにはしない。
+    // [MTG-064][MTG-008]
+    #[test]
+    fn a_capture_hold_expires_after_sixty_seconds() {
+        assert_eq!(CAPTURE_HOLD_MS, 60_000);
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let failed = with_capture(CaptureSignal::failed());
+        tracker.observe(&active, None, 0);
+        assert_eq!(
+            tracker.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord))
+        );
+        let at_limit = 4_000 + CAPTURE_HOLD_MS;
+        assert_eq!(tracker.observe(&failed, None, at_limit), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
+        let expired = at_limit + 2_000;
+        assert_eq!(tracker.observe(&failed, None, expired), None);
+        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Discord));
+        assert!(tracker.judged(&failed).capture.is_none(), "期限のあとは分からない");
+        assert_eq!(
+            tracker.observe(&failed, None, expired + 20_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+    }
+
+    /// 読み残しで Discord が見えなくても、また Inactive と読めなくても、会議は終わらない。
+    /// 読み残しの中の Active は、開始に使える。
+    // [MTG-064]
+    #[test]
+    fn an_incomplete_capture_read_does_not_end_the_meeting() {
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        tracker.observe(&active, None, 0);
+        tracker.observe(&active, None, 4_000);
+        let missing = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("chrome.exe", "active")],
+        };
+        assert_eq!(tracker.observe(&with_capture(missing), None, 6_000), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
+        let inactive = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("discord.exe", "inactive")],
+        };
+        assert_eq!(tracker.observe(&with_capture(inactive), None, 8_000), None);
+        assert_eq!(
+            tracker.phase(),
+            Phase::Active(MeetingApp::Discord),
+            "読み残しの Inactive では終わらない"
+        );
+
+        let mut fresh = MeetingTracker::default();
+        let partial = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("discord.exe", "active")],
+        };
+        fresh.observe(&with_capture(partial.clone()), None, 0);
+        assert_eq!(
+            fresh.observe(&with_capture(partial), None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord)),
+            "読み残しでも Active なら始められる"
+        );
+    }
+
+    /// 4 秒続く前に Active でなくなれば、会議にしない。
+    /// 4 秒続けば、設定の音声入力の確認でも会議にする。
+    // [MTG-064][MTG-007]
+    #[test]
+    fn a_short_capture_is_not_a_meeting_and_four_seconds_is() {
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let quiet = with_capture(opened(vec![snap("discord.exe", "inactive")]));
+        let mut brief = MeetingTracker::default();
+        assert_eq!(brief.observe(&active, None, 0), None);
+        assert_eq!(brief.observe(&quiet, None, 2_000), None);
+        assert_eq!(brief.observe(&quiet, None, 30_000), None);
+        assert!(brief.active().is_none(), "4 秒未満は会議にしない");
+
+        let mut held = MeetingTracker::default();
+        assert_eq!(held.observe(&active, None, 0), None);
+        assert_eq!(
+            held.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord)),
+            "4 秒続けば会議にする"
         );
     }
 

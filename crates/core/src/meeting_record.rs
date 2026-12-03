@@ -447,7 +447,21 @@ impl MeetingRecorder {
         event: Option<MeetingEvent>,
         store: Option<&MicStore>,
     ) {
-        let signals = RecordedSignals::from_observation_with_store(observation, store);
+        self.record_parts(at, observation, observation, event, store);
+    }
+
+    /// 信号は調べたままを残し、候補は判定に使った様子から残す。
+    ///
+    /// 読み取りに失敗した回は、信号には失敗が残り、候補には維持した判定が残る。
+    pub fn record_parts(
+        &mut self,
+        at: i64,
+        signals_from: &Observation,
+        candidates_from: &Observation,
+        event: Option<MeetingEvent>,
+        store: Option<&MicStore>,
+    ) {
+        let signals = RecordedSignals::from_observation_with_store(signals_from, store);
         let unchanged = self
             .entries
             .back()
@@ -461,7 +475,7 @@ impl MeetingRecorder {
         self.entries.push_back(RecordEntry {
             at,
             signals,
-            candidates: recorded_candidates(observation),
+            candidates: recorded_candidates(candidates_from),
             event: event.map(event_name),
         });
     }
@@ -701,6 +715,33 @@ mod tests {
             serde_json::from_str(r#"{"microphone":{"users":[]}}"#).unwrap();
         assert!(missing.capture_sessions.is_none());
         assert!(missing.to_observation(0).unwrap().capture.is_none());
+    }
+
+    /// 読み取りに失敗した回は、信号には失敗を残し、候補には判定に使った会議を残す。
+    // [MTG-058][MTG-064]
+    #[test]
+    fn a_failed_read_records_the_failure_and_the_judged_candidate() {
+        let raw = Observation {
+            capture: Some(CaptureSignal::failed()),
+            ..observation(&[], &[])
+        };
+        let judged = Observation {
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: true,
+                sessions: vec![CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "active".into(),
+                }],
+            }),
+            ..observation(&[], &[])
+        };
+        let mut recorder = MeetingRecorder::default();
+        recorder.record_parts(0, &raw, &judged, None, None);
+        let entry = &recorder.export("0.0.0", None).entries[0];
+        assert!(!entry.signals.capture_sessions.as_ref().unwrap().opened);
+        assert_eq!(entry.candidates[0].service, "discord");
+        assert_eq!(entry.candidates[0].source, "capture");
     }
 
     /// 様子が変わったときと、出来事があったときだけ残し、古いものから捨てる。

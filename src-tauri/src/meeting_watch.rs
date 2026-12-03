@@ -207,7 +207,7 @@ pub fn spawn(app: AppHandle) {
                             .record
                             .lock()
                             .unwrap()
-                            .record_with_store(now, &observation, event, store.as_ref());
+                            .record_parts(now, &observation, shown.as_ref(), event, store.as_ref());
                         if let Some(store) = store.as_ref() {
                             mic_changes.observe(store);
                         }

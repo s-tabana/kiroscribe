@@ -1,0 +1,39 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "complete": false,
+          "sessions": [{ "name": "chrome.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 30000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": ["started:discord", "ended:discord"],
+  "description": "読み残しで Discord が一覧に無くても、読み切れていないあいだは会議を終わらせない。そのあと読み切れて Inactive になれば、20 秒で終わる"
+}
