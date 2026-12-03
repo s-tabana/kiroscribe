@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 仕様一覧（docs/spec/）のすべての項目が、テストかリリース前のチェックリストに結び付いているかを確かめる。
+// 仕様一覧（docs/spec/）のすべての項目が、テストか実機チェックリストに結び付いているかを確かめる。
 //
 // 使い方:
 //   node scripts/check-spec-coverage.mjs [--strict] [--root <リポジトリのルート>]
@@ -8,7 +8,7 @@
 // - 仕様一覧の項目の行が「- **NOTE-001** ［単体・E2E］ 〜」の形で、ID の重複・形の誤り・知らない種類がないこと
 // - 種類に「単体」か「結合」がある項目は、その ID を参照するテストが 1 つ以上あること
 // - 種類に「E2E」がある項目は、e2e/ の下のテストからの参照が 1 つ以上あること
-// - 種類に「手動」がある項目は、リリース前のチェックリスト（docs/release-checklist.md）に ID が載っていること
+// - 種類に「手動」がある項目は、実機チェックリスト（docs/release-checklist.md）に ID が載っていること
 // - テストとチェックリストが、仕様一覧にない ID を参照していないこと
 // - 〔実装待ち〕の印の付いた項目が、未対応の一覧に載っていること
 //
@@ -421,7 +421,7 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
     }
 
     if (kinds.includes("手動") && !checklist.has(id)) {
-      fail(`${id}［${kinds.join("・")}］が、リリース前のチェックリスト（${CHECKLIST_FILE}）に載っていません`);
+      fail(`${id}［${kinds.join("・")}］が、実機チェックリスト（${CHECKLIST_FILE}）に載っていません`);
     }
 
     if (item.marks.includes("実装待ち") && listed.size === 0) {
@@ -480,7 +480,7 @@ export function formatSummary(summary) {
     `| 　参照するテストがない（test） | ${summary.pendingLines.test} |`,
     `| 　本体のコマンドの層のテストがない（tauri） | ${summary.pendingLines.tauri} |`,
     `| 　E2E のテストがない（e2e） | ${summary.pendingLines.e2e} |`,
-    `| 手動（リリース前のチェックリストで確かめる項目） | ${summary.manual} |`,
+    `| 手動（実機チェックリストで確かめる項目） | ${summary.manual} |`,
     `| 　うち、手動だけの項目 | ${summary.manualOnly} |`,
     `| 未検証の項目 | ${summary.unverified} |`,
     `| 見直し予定の項目 | ${summary.review} |`,
