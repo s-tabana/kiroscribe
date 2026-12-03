@@ -27,8 +27,12 @@ export interface NotePatch {
   enhancedNotes?: string;
 }
 
+/** 文字起こしのモデル。選択肢はこれだけ。 */
+export const TRANSCRIPTION_MODEL = "gpt-transcribe" as const;
+
 export interface Settings {
   language: string;
+  /** 文字起こしのモデル。使える値は gpt-transcribe だけ */
   transcriptionModel: string;
   claudeModel: string;
   inputDeviceId: string | null;
@@ -59,7 +63,7 @@ export interface ApiKeyStatus {
 
 export const DEFAULT_SETTINGS: Settings = {
   language: "ja",
-  transcriptionModel: "gpt-transcribe",
+  transcriptionModel: TRANSCRIPTION_MODEL,
   claudeModel: "claude-opus-5-5",
   inputDeviceId: null,
   captureSystemAudio: true,

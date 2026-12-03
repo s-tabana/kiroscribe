@@ -342,6 +342,13 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
     assert!(body.contains("12") && body.contains('5'), "議事録が会議の内容に沿っていません:\n{body}");
 }
 
+/// 週次の live-api が試す文字起こしのモデルは、設定画面の選択肢と同じである。
+// [SET-008][TRN-022]
+#[test]
+fn selectable_transcription_models_follow_the_settings_screen() {
+    assert_eq!(models("TRANSCRIPTION_MODELS"), vec!["gpt-transcribe".to_string()]);
+}
+
 /// 設定画面で選べるすべての文字起こしのモデルが、アプリと同じ送り方（16 ビットの WAV）を受け付ける
 // [TRN-022][SET-008]
 #[tokio::test]

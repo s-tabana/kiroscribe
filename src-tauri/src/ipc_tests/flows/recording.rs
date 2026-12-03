@@ -138,23 +138,26 @@ fn saved_settings_apply_from_the_next_recording_and_ai_request() {
         settings.transcription_model = "whisper-1".into();
     });
 
-    // 相手の声を取り込まない設定なら、マイクだけ
+    // 相手の声を取り込まない設定なら、マイクだけ。文字起こしのモデルは gpt-transcribe だけを送る
     let started = h.ok("start_recording", json!({ "noteId": note }));
     assert_eq!(started["sources"], json!(["me"]));
     wait_until("最初の発話の文字起こし", || (!h.segments(&note).is_empty()).then_some(()));
     let first = &h.transcriptions()[0];
-    assert_eq!(field(first, "model").as_deref(), Some("whisper-1"));
-    assert_eq!(field(first, "language").as_deref(), Some("en"));
+    assert_eq!(field(first, "model").as_deref(), Some("gpt-transcribe"));
+    assert_eq!(field(first, "languages[]").as_deref(), Some("en"));
+    assert_eq!(field(first, "language"), None);
 
     // 録音の途中で設定を変えても、その録音には効かない
     h.save_settings(|settings| {
         settings.capture_system_audio = true;
+        settings.language = "ja".into();
         settings.transcription_model = "gpt-4o-mini-transcribe".into();
         settings.claude_model = "claude-haiku-5-5".into();
     });
     let sent = h.transcriptions().len();
     wait_until("設定を変えたあとの発話", || (h.transcriptions().len() > sent).then_some(()));
-    assert_eq!(field(h.transcriptions().last().unwrap(), "model").as_deref(), Some("whisper-1"));
+    assert_eq!(field(h.transcriptions().last().unwrap(), "model").as_deref(), Some("gpt-transcribe"));
+    assert_eq!(field(h.transcriptions().last().unwrap(), "languages[]").as_deref(), Some("en"));
     assert_eq!(h.ok("get_recording_status", json!({}))["sources"], json!(["me"]));
     h.ok("stop_recording", json!({}));
     assert!(h.segments(&note).iter().all(|segment| segment["speaker"] == "me"));
@@ -163,7 +166,11 @@ fn saved_settings_apply_from_the_next_recording_and_ai_request() {
     let sent = h.transcriptions().len();
     assert_eq!(h.ok("start_recording", json!({ "noteId": note }))["sources"], json!(["me", "them"]));
     wait_until("次の録音の発話", || (h.transcriptions().len() > sent).then_some(()));
-    assert_eq!(field(h.transcriptions().last().unwrap(), "model").as_deref(), Some("gpt-4o-mini-transcribe"));
+    let transcriptions = h.transcriptions();
+    let next = transcriptions.last().unwrap();
+    assert_eq!(field(next, "model").as_deref(), Some("gpt-transcribe"));
+    assert_eq!(field(next, "languages[]").as_deref(), Some("ja"));
+    assert_eq!(field(next, "language"), None);
     h.ok("stop_recording", json!({}));
 
     // 議事録と AI チャットも、保存した Claude のモデルを使う

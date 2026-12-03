@@ -7,10 +7,6 @@ use crate::db::Database;
 use crate::error::Result;
 
 pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
-/// 以前の文字起こしモデルの既定値。保存値がこれと一致し、まだ移していなければ、いまの既定値へ移す。
-const PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
-/// 以前の既定値からの移行を、1 回だけ行ったことの印。設定の JSON には入れない。
-const TRANSCRIPTION_DEFAULT_MIGRATED_KEY: &str = "transcription_default_migrated";
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_LANGUAGE: &str = "ja";
 /// 会議の相棒の判定と選択に使う Claude のモデルの初期値。
@@ -24,7 +20,7 @@ const SETTINGS_KEY: &str = "app";
 pub struct Settings {
     /// 文字起こしの言語（ISO-639-1）。
     pub language: String,
-    /// OpenAI の文字起こしモデル。
+    /// 文字起こしのモデル。使う値は [`DEFAULT_TRANSCRIPTION_MODEL`] だけ。
     pub transcription_model: String,
     /// 議事録生成・チャットに使う Claude のモデル。
     pub claude_model: String,
@@ -76,7 +72,8 @@ impl Settings {
             *value = if trimmed.is_empty() { default } else { trimmed };
         };
         fix(&mut self.language, defaults.language);
-        fix(&mut self.transcription_model, defaults.transcription_model);
+        // 文字起こしのモデルは gpt-transcribe だけを使う。
+        self.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
         fix(&mut self.claude_model, defaults.claude_model);
         fix(&mut self.companion_model, defaults.companion_model);
         self.my_name = self.my_name.trim().to_string();
@@ -88,61 +85,77 @@ impl Settings {
     }
 }
 
+/// 保存された文字起こしのモデルが、前後の空白を除いて gpt-transcribe でないとき。
+/// 項目が無いときと、文字列でないときは対象にしない（読み込み側が既定値にするか、エラーにする）。
+fn stored_transcription_model_is_unsupported(json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    match value.get("transcriptionModel") {
+        Some(serde_json::Value::String(model)) => model.trim() != DEFAULT_TRANSCRIPTION_MODEL,
+        _ => false,
+    }
+}
+
+/// 文字起こしのモデルの項目だけを gpt-transcribe に置き換える。ほかの項目はそのまま。
+fn with_supported_transcription_model(json: &str) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(json)?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(json.to_string());
+    };
+    object.insert(
+        "transcriptionModel".to_string(),
+        serde_json::Value::String(DEFAULT_TRANSCRIPTION_MODEL.to_string()),
+    );
+    Ok(serde_json::to_string(&value)?)
+}
+
 impl Database {
     pub fn load_settings(&self) -> Result<Settings> {
-        let raw: Option<String> = self
+        let Some(json) = self.settings_json()? else {
+            return Ok(Settings::default());
+        };
+        if stored_transcription_model_is_unsupported(&json) {
+            self.migrate_unsupported_transcription_model()?;
+            let Some(json) = self.settings_json()? else {
+                return Ok(Settings::default());
+            };
+            return Ok(serde_json::from_str::<Settings>(&json)?.normalized());
+        }
+        Ok(serde_json::from_str::<Settings>(&json)?.normalized())
+    }
+
+    fn settings_json(&self) -> Result<Option<String>> {
+        Ok(self
             .conn()
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 [SETTINGS_KEY],
                 |row| row.get(0),
             )
-            .optional()?;
-        let mut settings = match &raw {
-            Some(json) => serde_json::from_str::<Settings>(json)?.normalized(),
-            None => Settings::default(),
-        };
-        if self.get_value(TRANSCRIPTION_DEFAULT_MIGRATED_KEY)?.is_none() {
-            self.migrate_previous_transcription_default(&mut settings, raw.is_some())?;
-        }
-        Ok(settings)
+            .optional()?)
     }
 
-    /// 保存値が以前の既定値なら、いまの既定値へ移してから印を付ける。設定の書き込みが先で、印はそのあと。
-    fn migrate_previous_transcription_default(
-        &self,
-        settings: &mut Settings,
-        had_row: bool,
-    ) -> Result<()> {
+    /// 保存された文字起こしのモデルが gpt-transcribe でなければ、その項目だけを置き換えて保存する。
+    /// トランザクションの中で読み直す。失敗したときは書き込まずにエラーを返す。
+    fn migrate_unsupported_transcription_model(&self) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        let already: Option<String> = tx
+        let raw: Option<String> = tx
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
-                [TRANSCRIPTION_DEFAULT_MIGRATED_KEY],
+                [SETTINGS_KEY],
                 |row| row.get(0),
             )
             .optional()?;
-        if already.is_some() {
-            tx.commit()?;
-            return Ok(());
-        }
-        if had_row && settings.transcription_model == PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL {
-            settings.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
-            let json = serde_json::to_string(&*settings)?;
+        if let Some(json) = raw.filter(|json| stored_transcription_model_is_unsupported(json)) {
+            let updated = with_supported_transcription_model(&json)?;
+            serde_json::from_str::<Settings>(&updated)?;
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![SETTINGS_KEY, json],
+                params![SETTINGS_KEY, updated],
             )?;
         }
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![
-                TRANSCRIPTION_DEFAULT_MIGRATED_KEY,
-                PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
-            ],
-        )?;
         tx.commit()?;
         Ok(())
     }
@@ -183,8 +196,6 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::params;
-
     use super::*;
 
     // [SET-001]
@@ -343,98 +354,94 @@ mod tests {
         assert_eq!(db.get_value("help.guide").unwrap(), None);
     }
 
-    /// 保存値が以前の既定値なら、最初の読み込みでいまの既定値へ移す。移したあとの選び直しは残す。
+    /// 提供を終えるモデルと、知らない名前は、読み込んだときに gpt-transcribe へ移して保存する。
+    /// ほかの項目は変えない。設定とは別のキーがあっても、同じように移す。
     // [SET-008]
     #[test]
-    fn previous_default_transcription_model_moves_once() {
-        let db = Database::open_in_memory().unwrap();
-        db.conn()
-            .execute(
-                "INSERT INTO settings (key, value) VALUES ('app', ?1)",
-                params![
-                    r#"{"transcriptionModel":" gpt-4o-transcribe ","claudeModel":"claude-sonnet-5-5","myName":"田花"}"#
-                ],
-            )
-            .unwrap();
+    fn unsupported_transcription_models_move_to_gpt_transcribe() {
+        for model in [
+            " gpt-4o-transcribe ",
+            "gpt-4o-mini-transcribe",
+            "whisper-1",
+            "my-transcriber",
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            let original = format!(
+                r#"{{"transcriptionModel":"{model}","claudeModel":"claude-sonnet-5-5","myName":" 田花 ","companionModel":"claude-haiku-5-5","logIntakeUrl":"https://example.invalid"}}"#
+            );
+            db.set_value(SETTINGS_KEY, &original).unwrap();
+            db.set_value("transcription_default_migrated", "gpt-4o-transcribe").unwrap();
 
-        let loaded = db.load_settings().unwrap();
-        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
-        assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
-        assert_eq!(loaded.my_name, "田花");
-        let stored = db.get_value("app").unwrap().unwrap();
-        assert!(stored.contains("gpt-transcribe"), "{stored}");
-        assert!(!stored.contains("gpt-4o-transcribe"), "{stored}");
-        assert_eq!(
-            db.load_settings().unwrap().transcription_model,
-            DEFAULT_TRANSCRIPTION_MODEL
-        );
+            let loaded = db.load_settings().unwrap();
+            assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL, "{model}");
+            assert_eq!(loaded.claude_model, "claude-sonnet-5-5", "{model}");
+            assert_eq!(loaded.my_name, "田花", "{model}");
+            assert_eq!(loaded.companion_model, "claude-haiku-5-5", "{model}");
 
-        let saved = db
-            .save_settings(Settings {
-                transcription_model: PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL.into(),
-                ..loaded
-            })
-            .unwrap();
-        assert_eq!(
-            saved.transcription_model,
-            PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
-        );
-        assert_eq!(
-            db.load_settings().unwrap().transcription_model,
-            PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
-        );
+            let stored: serde_json::Value =
+                serde_json::from_str(&db.get_value(SETTINGS_KEY).unwrap().unwrap()).unwrap();
+            assert_eq!(stored["transcriptionModel"], DEFAULT_TRANSCRIPTION_MODEL, "{model}");
+            assert_eq!(stored["claudeModel"], "claude-sonnet-5-5", "{model}");
+            assert_eq!(stored["myName"], " 田花 ", "{model}");
+            assert_eq!(stored["companionModel"], "claude-haiku-5-5", "{model}");
+            assert_eq!(stored["logIntakeUrl"], "https://example.invalid", "{model}");
+            assert_eq!(
+                db.get_value("transcription_default_migrated").unwrap().as_deref(),
+                Some("gpt-4o-transcribe"),
+                "{model}"
+            );
+
+            let again = db.get_value(SETTINGS_KEY).unwrap();
+            assert_eq!(db.load_settings().unwrap().transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+            assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), again, "{model}");
+        }
     }
 
-    /// 以前の既定値以外は移さない。何も保存していない状態で以前の既定値を選んでも、次の読み込みで戻さない。
+    /// 何も保存していないときは gpt-transcribe を使い、設定の行は作らない。
+    // [SET-001][SET-008]
+    #[test]
+    fn nothing_saved_uses_gpt_transcribe_without_writing() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_value("help.guide", "v1").unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded, Settings::default());
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), None);
+        assert_eq!(db.get_value("help.guide").unwrap().as_deref(), Some("v1"));
+        assert_eq!(db.get_value("transcription_default_migrated").unwrap(), None);
+    }
+
+    /// すでに gpt-transcribe のときは、保存してある JSON を書き換えない。
     // [SET-008]
     #[test]
-    fn other_transcription_models_stay_and_the_previous_default_can_be_chosen() {
+    fn supported_transcription_model_is_left_unchanged() {
         let db = Database::open_in_memory().unwrap();
-        db.conn()
-            .execute(
-                "INSERT INTO settings (key, value) VALUES ('app', ?1)",
-                params![
-                    r#"{"transcriptionModel":"whisper-1","companionModel":"claude-sonnet-5-5"}"#
-                ],
-            )
-            .unwrap();
+        let original = r#"{"transcriptionModel":"gpt-transcribe","myName":"田花","logIntakeUrl":"https://example.invalid"}"#;
+        db.set_value(SETTINGS_KEY, original).unwrap();
+        db.set_value("transcription_default_migrated", "gpt-4o-transcribe").unwrap();
         let loaded = db.load_settings().unwrap();
-        assert_eq!(loaded.transcription_model, "whisper-1");
-        assert_eq!(loaded.companion_model, "claude-sonnet-5-5");
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(loaded.my_name, "田花");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+    }
+
+    /// 保存するときも、gpt-transcribe 以外は gpt-transcribe になる。Claude のモデルは変えない。
+    // [SET-008]
+    #[test]
+    fn saving_an_unsupported_transcription_model_stores_gpt_transcribe() {
+        let db = Database::open_in_memory().unwrap();
         let saved = db
             .save_settings(Settings {
-                transcription_model: "gpt-4o-transcribe".into(),
-                ..loaded
-            })
-            .unwrap();
-        assert_eq!(saved.transcription_model, "gpt-4o-transcribe");
-        assert_eq!(
-            db.load_settings().unwrap().transcription_model,
-            "gpt-4o-transcribe"
-        );
-
-        let fresh = Database::open_in_memory().unwrap();
-        assert_eq!(
-            fresh.load_settings().unwrap().transcription_model,
-            DEFAULT_TRANSCRIPTION_MODEL
-        );
-        let chosen = fresh
-            .save_settings(Settings {
-                transcription_model: "gpt-4o-mini-transcribe".into(),
+                transcription_model: "whisper-1".into(),
+                claude_model: "claude-sonnet-5-5".into(),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(chosen.transcription_model, "gpt-4o-mini-transcribe");
-        let chosen = fresh
-            .save_settings(Settings {
-                transcription_model: "gpt-4o-transcribe".into(),
-                ..chosen
-            })
-            .unwrap();
-        assert_eq!(
-            fresh.load_settings().unwrap().transcription_model,
-            "gpt-4o-transcribe"
-        );
-        assert_eq!(chosen.claude_model, DEFAULT_CLAUDE_MODEL);
+        assert_eq!(saved.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(saved.claude_model, "claude-sonnet-5-5");
+        assert_eq!(db.load_settings().unwrap().transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(db.load_settings().unwrap().claude_model, "claude-sonnet-5-5");
+        let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
+        assert!(!stored.contains("whisper-1"), "{stored}");
     }
 }
