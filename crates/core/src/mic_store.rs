@@ -335,7 +335,11 @@ pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
 }
 
 /// 読んだセッションを、名前と状態ごとにまとめてログの形にする。
-pub fn capture_report(samples: &[CaptureSample], truncated: bool, incomplete: bool) -> CaptureReport {
+pub fn capture_report(
+    samples: &[CaptureSample],
+    truncated: bool,
+    incomplete: bool,
+) -> CaptureReport {
     let mut groups: Vec<CaptureSession> = Vec::new();
     for sample in samples {
         let name = capture_process_name(sample);

@@ -1,0 +1,35 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": { "opened": false }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    }
+  ],
+  "expected": ["started:discord"],
+  "description": "一覧が読めない状態が 20 秒より長く続いても、60 秒以内なら会議は終わらない。最後に読み切れた Active に戻る。途中で終えると、戻ったときに新しい会議が始まる"
+}
