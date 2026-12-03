@@ -21,9 +21,12 @@ Windows での会議の自動検出の設計です。
 | Zoom のデスクトップ版 | 会議の窓のクラス名と、マイクの使用 | どちらかがある | どちらも無くなる |
 | Teams・Discord のデスクトップ版 | マイクの使用 | 使用中になる | 使用が終わる |
 
-マイクの使用は、いまと同じく、Windows が記録しているマイクの使用状況（ConsentStore。MTG-020）で読みます。
+マイクの使用は、Windows が記録しているマイクの使用状況（ConsentStore。MTG-020）と、入力デバイスの録音セッションが Active であること（MTG-064）の、どちらからでも読みます。
 ConsentStore の読み方は、Microsoft の公式の文書にありません。
 いまの製品で使っている読み方を、そのまま使います。
+録音セッションは、Core Audio の `AudioSessionState` を読みます。
+Active のときだけ、MTG-055 のアプリの候補にします。
+Slack のハドルには使いません。
 
 ## 信号が取れないとき
 
@@ -33,6 +36,7 @@ ConsentStore の読み方は、Microsoft の公式の文書にありません。
 | Slack を入れていない | Slack の信号が無いものとして、ほかの信号で判定する |
 | Slack のログが見つからない | Slack のマイクの使用で検出する（いまの方法） |
 | Slack のログの形が変わった | 変わったとみなした時から、Slack のマイクの使用で検出する |
+| 録音セッションの一覧が読めない、または読み残す | 会議が無いとはみなさない。直前に読み切れた一覧を 60 秒使う。60 秒を過ぎたら、その一覧は使わない。読み残しは、会議の終了の判定に使わない |
 
 ## 判定の組み合わせ
 
@@ -293,9 +297,9 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 | アプリ | 信号 | 根拠 |
 | --- | --- | --- |
-| Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っている | クラス名は、オーナーの PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
-| Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている | MTG-055 |
-| Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っている | MTG-055 |
+| Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っているか、録音セッションが Active | クラス名は、オーナーの PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
+| Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている。または、その実行ファイルの録音セッションが Active | MTG-055、MTG-064 |
+| Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っているか、録音セッションが Active | MTG-055、MTG-064 |
 
 窓のクラス名は `GetClassNameW` で読み、窓の題は読みません。
 参加前のプレビューの窓（`VideoPreviewWndClass`）は数えません。
@@ -305,7 +309,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 | 点 | 理由 |
 | --- | --- |
-| Teams・Discord に、マイクを使わずに参加したこと | マイクを使わない間は、信号が無い。ミュートのときにマイクを使い続けるかは確認不可 |
+| Teams・Discord に、マイクを使わずに参加したこと | 録音セッションが Active にならなければ、信号が無い。ミュートや無音で Inactive になることと、通話を抜けて Inactive に戻ることは、セッションの有無では区別できない。Active でなくなってから 20 秒で終わる（MTG-064） |
 | Teams の会議の状態 | Teams の「サードパーティ製アプリの API」は、公式の文書に設定の手順しか無く、通信の形は確認不可。使わない |
 | Discord の通話への参加 | Discord の RPC は、アプリの登録と、承認の前は 50 人までのテスターの登録が要る。使わない |
 
@@ -367,3 +371,4 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 | 窓のクラス名、プロセスの起動時刻、ファイルの共有の指定、ファイルの識別 | Microsoft Learn `GetClassNameW` https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclassnamew 、`GetProcessTimes` https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes 、`CreateFileW` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew 、`BY_HANDLE_FILE_INFORMATION` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information |
 | Teams の「サードパーティ製アプリの API」の文書は、設定の手順だけ | Microsoft サポート「Connect to third-party devices in Microsoft Teams」 https://support.microsoft.com/en-us/office/connect-to-third-party-devices-in-microsoft-teams-aabca9f2-47bb-407f-9f9b-81a104a883d6 |
 | Discord の RPC は、承認の前はテスター（50 人まで）にしか使わせない | Discord Developer Docs「RPC」 https://discord.com/developers/docs/topics/rpc |
+| 録音セッションの状態。Inactive はストリームがあるが動いていない。Active はストリームが動いている。Expired はストリームが無い（クライアントが手放した） | Microsoft Learn「AudioSessionState」 https://learn.microsoft.com/en-us/windows/win32/api/audiosessiontypes/ne-audiosessiontypes-audiosessionstate （確認日 2026-12-03。Windows Vista 以降のデスクトップアプリ） |

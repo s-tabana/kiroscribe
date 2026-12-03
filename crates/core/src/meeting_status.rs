@@ -282,11 +282,25 @@ fn microphone_apps(observation: &Observation) -> Vec<MeetingApp> {
         if !user.in_use {
             continue;
         }
-        let Some(app) = desktop_app(&user.id) else {
-            continue;
-        };
-        if MIC_ORDER.contains(&app) && !apps.contains(&app) {
-            apps.push(app);
+        push_mic_app(&mut apps, desktop_app(&user.id));
+    }
+    if let Some(capture) = observation
+        .capture
+        .as_ref()
+        .filter(|capture| capture.opened)
+    {
+        for snap in &capture.sessions {
+            if snap.state != "active" {
+                continue;
+            }
+            let Some(app) = desktop_app(&snap.name) else {
+                continue;
+            };
+            // Slack は録音セッションだけではハドルにしない。
+            if app == MeetingApp::SlackHuddle {
+                continue;
+            }
+            push_mic_app(&mut apps, Some(app));
         }
     }
     apps.sort_by_key(|app| {
@@ -298,11 +312,20 @@ fn microphone_apps(observation: &Observation) -> Vec<MeetingApp> {
     apps
 }
 
+fn push_mic_app(apps: &mut Vec<MeetingApp>, app: Option<MeetingApp>) {
+    let Some(app) = app else {
+        return;
+    };
+    if MIC_ORDER.contains(&app) && !apps.contains(&app) {
+        apps.push(app);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::browser_signals::{BrowserProcessSnap, NOTICE_BROWSERS};
-    use crate::meetings::MicUser;
+    use crate::meetings::{CaptureSignal, CaptureSnap, MicUser};
     use crate::slack_log::SlackFallbackReason;
     use std::fs;
 
@@ -474,11 +497,49 @@ mod tests {
         assert!(!json.contains('\\'));
     }
 
+    /// 録音セッションが Active の Zoom・Teams・Discord も、マイクを使っている表示にする。
+    /// Slack の録音セッションだけでは表示しない。
+    // [MTG-062][MTG-064]
+    #[test]
+    fn an_active_capture_session_shows_the_desktop_meeting_app() {
+        let discord = Observation {
+            mic_users: vec![MicUser {
+                id: "discord.exe".into(),
+                in_use: false,
+            }],
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: true,
+                sessions: vec![
+                    CaptureSnap {
+                        name: "discord.exe".into(),
+                        state: "active".into(),
+                    },
+                    CaptureSnap {
+                        name: "slack.exe".into(),
+                        state: "active".into(),
+                    },
+                ],
+            }),
+            ..Observation::default()
+        };
+        assert_eq!(
+            MeetingSignalStatus::from_signals(&discord, BUNDLED).microphone,
+            vec![MeetingApp::Discord]
+        );
+    }
+
     // [MTG-062]
     #[test]
     fn manifest_version_reads_the_bundled_extension() {
-        assert_eq!(manifest_version(r#"{"version":"0.5.1"}"#).as_deref(), Some("0.5.1"));
-        assert_eq!(manifest_version(r#"{"version":" 0.5.1 "}"#).as_deref(), Some("0.5.1"));
+        assert_eq!(
+            manifest_version(r#"{"version":"0.5.1"}"#).as_deref(),
+            Some("0.5.1")
+        );
+        assert_eq!(
+            manifest_version(r#"{"version":" 0.5.1 "}"#).as_deref(),
+            Some("0.5.1")
+        );
         assert_eq!(manifest_version(r#"{"version":"  "}"#), None);
         assert_eq!(manifest_version("not json"), None);
     }

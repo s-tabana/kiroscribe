@@ -3,17 +3,20 @@
 //! 信号の源ごとに、いま参加中の会議の候補を作る。
 //! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補
 //! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
+//! - 録音セッション: 同じアプリの入力セッションが Active の間、そのアプリの候補。Slack は含めない
 //! - Zoom の会議の窓: zoom.exe の見えている窓のクラス名が会議の窓のとき、Zoom の候補（題は読まない）
 //! - 拡張機能の通知: 対象のサイトのタブで、フレームのマイクの数の合計が 1 以上のとき、そのタブの候補
 //!
 //! 候補には、優先（デスクトップのアプリを先）・開始の確定・終了・切り替えを当てはめる。
-//! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間続く。
+//! 始まったデスクトップの会議は、そのアプリの候補（マイクの使用、録音セッション、Slack のログ、Zoom の会議の窓）がある間続く。
 //! 始まったブラウザの会議は、そのタブの候補がある間続く。
 //! 優先で選んだ候補が同じサービスである間も続く。
 //!
 //! Windows は、タスクバーのマイク表示のために、アプリごとのマイク使用状況をレジストリ
 //! （CapabilityAccessManager）に記録している。それを数秒ごとに読む。
 //! 判定（[`detect`]）と開始・終了の確定（[`MeetingTracker`]）は OS に依存しないのでテストできる。
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +64,109 @@ pub struct Observation {
     pub browser: Option<BrowserView>,
     /// この様子を調べた時刻（UNIX ミリ秒）。フレームの通知の鮮度に使う。
     pub at_ms: i64,
+    /// 入力デバイスの録音セッション。
+    /// `None` は、この信号を調べていない（Windows 以外、記録に欄が無い）。
+    /// 欄の無い記録は、この信号が無かったものとして再生する。
+    pub capture: Option<CaptureSignal>,
+}
+
+/// 1 回に読んだ、入力デバイスの録音セッション。
+///
+/// 判定に使うのは、実行ファイルの名前と状態だけ。
+/// 表示名、デバイスの ID、フルパスは持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSignal {
+    /// セッション一覧を読めたか。
+    /// `false` は、API のエラーで一覧が取れなかったことであり、セッションが無いことではない。
+    pub opened: bool,
+    /// 上限まで読めたか。`false` は、読み残しがあること。
+    pub complete: bool,
+    pub sessions: Vec<CaptureSnap>,
+}
+
+/// 録音セッション 1 件。`name` は実行ファイルの名前（小文字）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSnap {
+    pub name: String,
+    pub state: String,
+}
+
+impl CaptureSignal {
+    /// 一覧を読めなかったときの信号。候補は作らない。直前に読めた一覧は、追跡側が維持する。
+    pub fn failed() -> Self {
+        Self {
+            opened: false,
+            complete: false,
+            sessions: Vec::new(),
+        }
+    }
+
+    /// 読んだセッションから、判定に使う形を作る。
+    /// 同じ名前は 1 件にし、`active` をほかの状態より先にする。
+    /// `incomplete` が真のときは、読み切れていない（失敗か、件数の上限）。
+    pub fn from_samples(samples: &[crate::mic_store::CaptureSample], incomplete: bool) -> Self {
+        let mut sessions: Vec<CaptureSnap> = Vec::new();
+        for sample in samples {
+            let name = crate::mic_store::capture_process_name(sample);
+            let state = crate::mic_store::session_state_name(sample.state).to_string();
+            if let Some(existing) = sessions.iter_mut().find(|row| row.name == name) {
+                if capture_state_rank(&state) > capture_state_rank(&existing.state) {
+                    existing.state = state;
+                }
+            } else {
+                sessions.push(CaptureSnap { name, state });
+            }
+        }
+        sessions.sort_by(|left, right| left.name.cmp(&right.name));
+        Self {
+            opened: true,
+            complete: !incomplete,
+            sessions,
+        }
+    }
+}
+
+/// 読めない、または読み残した一覧の代わりに、直前の読み切りを使ってよい時間。
+///
+/// 調査は 2 秒ごとである。60 秒は、その 30 回分にあたる。
+/// 短い失敗では会議を終わらせず、失敗が続くときに直前の Active を使い続けて録音が止まらなくなることを防ぐ。
+pub const CAPTURE_HOLD_MS: i64 = 60_000;
+
+/// `active` をいちばん強い状態にする。
+fn capture_state_rank(state: &str) -> u8 {
+    match state {
+        "active" => 3,
+        "inactive" => 2,
+        "expired" => 1,
+        _ => 0,
+    }
+}
+
+/// 読み切れていない一覧を、終了の判定に使わない形にする。
+///
+/// 直前の一覧は残す。今回 Active と読めた名前は足す。
+/// 今回の一覧に無いことと、Inactive への変化では、会議を終わらせない。
+fn hold_capture(held: Option<&CaptureSignal>, partial: &CaptureSignal) -> CaptureSignal {
+    let mut sessions = held
+        .filter(|signal| signal.opened)
+        .map(|signal| signal.sessions.clone())
+        .unwrap_or_default();
+    for snap in &partial.sessions {
+        if snap.state != "active" {
+            continue;
+        }
+        if let Some(existing) = sessions.iter_mut().find(|row| row.name == snap.name) {
+            existing.state = snap.state.clone();
+        } else {
+            sessions.push(snap.clone());
+        }
+    }
+    sessions.sort_by(|left, right| left.name.cmp(&right.name));
+    CaptureSignal {
+        opened: true,
+        complete: false,
+        sessions,
+    }
 }
 
 /// マイクの使用状況の記録で、ブラウザとして扱う実行ファイル名（小文字）。
@@ -150,7 +256,9 @@ pub fn service_of_host(host: &str) -> Option<MeetingApp> {
         "meet.google.com" => Some(MeetingApp::GoogleMeet),
         "app.slack.com" => Some(MeetingApp::SlackHuddle),
         "discord.com" => Some(MeetingApp::Discord),
-        "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft" => Some(MeetingApp::Teams),
+        "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft" => {
+            Some(MeetingApp::Teams)
+        }
         host if crate::browser_signals::is_target_host(host) && host.ends_with(".zoom.us") => {
             Some(MeetingApp::Zoom)
         }
@@ -224,6 +332,8 @@ fn browsers_in_use(active: &[&MicUser]) -> Vec<String> {
 pub enum SignalSource {
     /// マイクの使用（デスクトップの会議アプリ）。
     Microphone,
+    /// 入力デバイスの録音セッションが Active。
+    Capture,
     /// Zoom の会議の窓のクラス名。
     ZoomWindow,
     /// 拡張機能の通知（タブのマイクの数）。
@@ -281,6 +391,47 @@ fn microphone_candidates(active: &[&MicUser], slack_fallback: bool) -> Vec<Meeti
         .collect()
 }
 
+/// 録音セッションが Active のデスクトップ会議アプリを候補にする。
+///
+/// Slack は含めない。ハドルはログで判定し、ログが使えないときは ConsentStore だけを使う。
+/// Inactive と Expired は候補にしない。アプリが動いているだけの Discord は Inactive のままである。
+fn capture_candidates(observation: &Observation, own_exe: Option<&str>) -> Vec<MeetingCandidate> {
+    let Some(capture) = observation.capture.as_ref() else {
+        return Vec::new();
+    };
+    if !capture.opened {
+        return Vec::new();
+    }
+    let own_name = own_exe.map(exe_name);
+    let mut found = Vec::new();
+    for snap in &capture.sessions {
+        if snap.state != "active" {
+            continue;
+        }
+        if own_name.as_deref() == Some(snap.name.as_str()) {
+            continue;
+        }
+        let Some(service) = desktop_app(&snap.name) else {
+            continue;
+        };
+        if service == MeetingApp::SlackHuddle {
+            continue;
+        }
+        if found
+            .iter()
+            .any(|candidate: &MeetingCandidate| candidate.service == service)
+        {
+            continue;
+        }
+        found.push(MeetingCandidate {
+            service,
+            identity: MeetingIdentity::Desktop(service),
+            source: SignalSource::Capture,
+        });
+    }
+    found
+}
+
 /// Slack のログがハドルへの参加を示しているとき、その候補。
 fn slack_log_candidate(slack: Option<&SlackView>) -> Option<MeetingCandidate> {
     slack
@@ -333,7 +484,7 @@ fn browser_candidates(observation: &Observation) -> Vec<MeetingCandidate> {
         .collect()
 }
 
-/// 信号の源ごとの候補。Slack のログ、マイクの使用、Zoom の会議の窓、拡張機能の通知の順で返す。
+/// 信号の源ごとの候補。Slack のログ、マイクの使用、録音セッション、Zoom の会議の窓、拡張機能の通知の順で返す。
 pub fn meeting_candidates(
     observation: &Observation,
     own_exe: Option<&str>,
@@ -348,6 +499,7 @@ pub fn meeting_candidates(
         found.push(slack);
     }
     found.extend(microphone_candidates(&active, fallback));
+    found.extend(capture_candidates(observation, own_exe));
     found.extend(zoom_window_candidates(observation));
     found.extend(browser_candidates(observation));
     found
@@ -374,7 +526,7 @@ pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detect
 
 /// 同じサービスの候補で、始まった会議を続けてよいか。
 ///
-/// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間も続ける。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、録音セッション、Slack のログ、Zoom の会議の窓）がある間も続ける。
 /// 優先で選んだ候補が同じサービスである間も続ける。
 /// ブラウザの会議を、そのタブの候補だけで続ける判定は [`still_active`] が行う。
 pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
@@ -391,7 +543,7 @@ fn desktop_candidate(candidates: &[MeetingCandidate], app: MeetingApp) -> bool {
 
 /// 始まった会議が続いているか。
 /// ブラウザの会議は、始めたタブの候補（同じサービス）がある間。
-/// デスクトップの会議は、そのアプリの候補（マイクの使用、Slack のログ、Zoom の会議の窓）がある間。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、録音セッション、Slack のログ、Zoom の会議の窓）がある間。
 pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
     let found = meeting_candidates(observation, own_exe);
     if meeting.via_browser {
@@ -457,6 +609,8 @@ pub enum Verdict {
     BrowserTab,
     /// Slack のログが、ハドルへの参加を示している
     SlackLog,
+    /// 会議アプリの録音セッションが Active
+    CaptureSession,
 }
 
 impl Verdict {
@@ -470,6 +624,7 @@ impl Verdict {
             Verdict::ZoomWindow => "Zoom の会議の窓がある",
             Verdict::BrowserTab => "拡張機能が会議のタブのマイクを数えている",
             Verdict::SlackLog => "Slack のログがハドルへの参加を示している",
+            Verdict::CaptureSession => "会議アプリの録音セッションが動作している",
         }
     }
 }
@@ -502,25 +657,21 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
     mic_in_use.sort();
     mic_in_use.dedup();
     let mic_browsers = browsers_in_use(&active);
-    let zoom_mic = microphone_candidates(&active, false)
-        .iter()
-        .any(|candidate| candidate.service == MeetingApp::Zoom);
-    let (verdict, app) = match detect(observation, own_exe) {
-        Some(detection)
-            if detection.app == MeetingApp::SlackHuddle
-                && observation.slack.as_ref().is_some_and(SlackView::in_huddle) =>
-        {
-            (Verdict::SlackLog, Some(detection.app))
+    let found = meeting_candidates(observation, own_exe);
+    let (verdict, app) = match choose_candidate(&found) {
+        Some(candidate) if candidate.source == SignalSource::SlackLog => {
+            (Verdict::SlackLog, Some(candidate.service))
         }
-        Some(detection) if detection.via_browser => (Verdict::BrowserTab, Some(detection.app)),
-        Some(detection)
-            if detection.app == MeetingApp::Zoom
-                && observation.zoom_meeting_window
-                && !zoom_mic =>
-        {
-            (Verdict::ZoomWindow, Some(detection.app))
+        Some(candidate) if candidate.source == SignalSource::Browser => {
+            (Verdict::BrowserTab, Some(candidate.service))
         }
-        Some(detection) => (Verdict::DesktopApp, Some(detection.app)),
+        Some(candidate) if candidate.source == SignalSource::ZoomWindow => {
+            (Verdict::ZoomWindow, Some(candidate.service))
+        }
+        Some(candidate) if candidate.source == SignalSource::Capture => {
+            (Verdict::CaptureSession, Some(candidate.service))
+        }
+        Some(candidate) => (Verdict::DesktopApp, Some(candidate.service)),
         None if active.is_empty() => (Verdict::NoMicUse, None),
         None if mic_browsers.is_empty() => (Verdict::NoMeetingApp, None),
         None => (Verdict::NoMeetingTab, None),
@@ -553,6 +704,13 @@ pub struct MeetingTracker {
     last_seen_ms: i64,
     /// 最後に調べた時刻
     last_tick_ms: i64,
+    /// 直前に読み切れた録音セッション。
+    last_capture: Option<CaptureSignal>,
+    /// [`last_capture`] を読んだ時刻。これより [`CAPTURE_HOLD_MS`] を過ぎた一覧は使わない。
+    last_capture_at: Option<i64>,
+    /// 直前の [`observe`] が判定に使った録音セッション。
+    /// 外側の `None` は、まだ調べていないこと。内側の `None` は、分からないこと。
+    judged_capture: Option<Option<CaptureSignal>>,
 }
 
 impl Default for MeetingTracker {
@@ -564,6 +722,9 @@ impl Default for MeetingTracker {
             active: None,
             last_seen_ms: 0,
             last_tick_ms: 0,
+            last_capture: None,
+            last_capture_at: None,
+            judged_capture: None,
         }
     }
 }
@@ -655,18 +816,81 @@ impl MeetingTracker {
 
     /// 観測から候補を作り、優先で 1 つに決めてから、開始・終了の確定を進める。
     /// 続いているかは、始めた会議の信号（[`still_active`]）か、同じサービスの候補（[`same_service_continues`]）。
+    /// 録音セッションの一覧が読めないときは、直前に読めた一覧で判定し、会議が無いとはみなさない。
     pub fn observe(
         &mut self,
         observation: &Observation,
         own_exe: Option<&str>,
         now_ms: i64,
     ) -> Option<MeetingEvent> {
+        let decided = self.capture_for_detection(observation.capture.clone(), now_ms);
+        self.judged_capture = Some(decided.clone());
+        let owned;
+        let observation = if decided == observation.capture {
+            observation
+        } else {
+            owned = Observation {
+                capture: decided,
+                ..observation.clone()
+            };
+            &owned
+        };
         let found = meeting_candidates(observation, own_exe);
         let detected = choose_candidate(&found).map(MeetingCandidate::to_detection);
         let continuing = self.active.is_some_and(|active| {
             still_active(observation, &active, own_exe) || same_service_continues(&active, &found)
         });
         self.tick(detected, continuing, now_ms)
+    }
+
+    /// ログの理由を、判定に使った録音セッションに合わせる。
+    /// まだ [`observe`] していないときは、渡された様子をそのまま返す。
+    pub fn judged<'a>(&self, observation: &'a Observation) -> Cow<'a, Observation> {
+        let Some(decided) = &self.judged_capture else {
+            return Cow::Borrowed(observation);
+        };
+        if decided == &observation.capture {
+            return Cow::Borrowed(observation);
+        }
+        Cow::Owned(Observation {
+            capture: decided.clone(),
+            ..observation.clone()
+        })
+    }
+
+    /// 判定に使う録音セッション。
+    ///
+    /// 読み切れた一覧は覚え、その時刻から [`CAPTURE_HOLD_MS`] まで、
+    /// 失敗と読み残しの代わりに使う。そのあいだは、終了の判定に使わない。
+    /// 期限を過ぎたら、古い一覧は使わない（分からない）。
+    /// 読み残しのうち、今回 Active と読めた名前だけは、期限のあとでも開始と続きに使う。
+    fn capture_for_detection(
+        &mut self,
+        incoming: Option<CaptureSignal>,
+        now_ms: i64,
+    ) -> Option<CaptureSignal> {
+        let Some(incoming) = incoming else {
+            return None;
+        };
+        if incoming.opened && incoming.complete {
+            self.last_capture = Some(incoming.clone());
+            self.last_capture_at = Some(now_ms);
+            return Some(incoming);
+        }
+        let held = self.fresh_capture(now_ms);
+        if !incoming.opened {
+            return held;
+        }
+        Some(hold_capture(held.as_ref(), &incoming))
+    }
+
+    /// 期限の内にある、直前の読み切り。
+    fn fresh_capture(&self, now_ms: i64) -> Option<CaptureSignal> {
+        let at = self.last_capture_at?;
+        if now_ms.saturating_sub(at) > CAPTURE_HOLD_MS {
+            return None;
+        }
+        self.last_capture.clone()
     }
 }
 
@@ -870,6 +1094,7 @@ pub mod windows_observer {
                 zoom_meeting_window,
                 browser: None,
                 at_ms: 0,
+                capture: None,
             },
             store,
         )
@@ -1057,7 +1282,9 @@ mod tests {
     }
 
     fn browser_tab(host: &str, mic_count: u64) -> Observation {
-        use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+        use crate::browser_signals::{
+            BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+        };
         Observation {
             at_ms: 1_000,
             browser: Some(BrowserView {
@@ -1452,9 +1679,11 @@ mod tests {
         assert_eq!(t.tick(None, false, 50_000), None);
     }
 
-    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、拡張機能の通知、
-    /// Slack のログの様子、動いている slack.exe の起動時刻、Zoom の会議の窓のクラス名だけ。
-    /// 窓の題は読まない。調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
+    /// 会議の検出が調べるのは、マイクを使っているアプリの名前、録音セッションの名前と状態、
+    /// 拡張機能の通知、Slack のログの様子、動いている slack.exe の起動時刻、
+    /// Zoom の会議の窓のクラス名だけ。窓の題は読まない。
+    /// 録音セッションの列挙は監視側が行い、この関数は足さない。
+    /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
     // [SEC-013]
     #[test]
     fn detection_reads_mic_users_extension_signals_slack_log_and_zoom_window_class() {
@@ -1464,9 +1693,11 @@ mod tests {
             zoom_meeting_window,
             browser,
             at_ms,
+            capture,
         } = observe();
         assert!(slack.is_none(), "ログの様子は、監視側が観測へ足す");
         assert!(browser.is_none(), "拡張機能の通知は、監視側が観測へ足す");
+        assert!(capture.is_none(), "録音セッションは、監視側が観測へ足す");
         let _: i64 = at_ms;
         for MicUser { id, in_use } in mic_users {
             let _: (String, bool) = (id, in_use);
@@ -1592,6 +1823,368 @@ mod tests {
             tracker.observe(&gone, None, 40_000),
             Some(MeetingEvent::Ended(MeetingApp::Zoom))
         );
+    }
+
+    fn snap(name: &str, state: &str) -> CaptureSnap {
+        CaptureSnap {
+            name: name.into(),
+            state: state.into(),
+        }
+    }
+
+    fn opened(sessions: Vec<CaptureSnap>) -> CaptureSignal {
+        CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions,
+        }
+    }
+
+    fn with_capture(signal: CaptureSignal) -> Observation {
+        Observation {
+            capture: Some(signal),
+            ..Observation::default()
+        }
+    }
+
+    /// ConsentStore が使用中を示さなくても、Active の録音セッションで会議を始める。
+    /// Inactive のまま残るセッションでは始めない。Active でなくなれば、20 秒後に終わる。
+    /// 20 秒より短い Inactive では終わらない。
+    // [MTG-064][MTG-007][MTG-008][MTG-055]
+    #[test]
+    fn an_active_capture_session_starts_a_meeting_without_consent_store() {
+        let stale = Observation {
+            mic_users: vec![mic("discord.exe", false)],
+            ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
+        };
+        assert_eq!(detect(&stale, None), None, "Inactive だけでは会議にしない");
+        let mut tracker = MeetingTracker::default();
+        assert_eq!(tracker.observe(&stale, None, 0), None);
+
+        let active = Observation {
+            mic_users: vec![mic("discord.exe", false)],
+            ..with_capture(opened(vec![snap("Discord.EXE", "active")]))
+        };
+        assert_eq!(
+            detect(&active, None),
+            found(MeetingApp::Discord, false),
+            "ConsentStore が使用中でなくても Active なら会議"
+        );
+        assert_eq!(
+            diagnose(&active, None).verdict.describe(),
+            "会議アプリの録音セッションが動作している"
+        );
+        assert_eq!(tracker.observe(&active, None, 10_000), None);
+        assert_eq!(
+            tracker.observe(&active, None, 14_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord))
+        );
+
+        let quiet = Observation {
+            mic_users: vec![mic("discord.exe", false)],
+            ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
+        };
+        assert_eq!(
+            tracker.observe(&quiet, None, 16_000),
+            None,
+            "短い Inactive では終わらない"
+        );
+        assert_eq!(
+            tracker.observe(&active, None, 20_000),
+            None,
+            "Active に戻れば続く"
+        );
+        assert_eq!(tracker.observe(&quiet, None, 22_000), None);
+        assert_eq!(
+            tracker.observe(&quiet, None, 42_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord)),
+            "Active でなくなってから 20 秒で終わる"
+        );
+    }
+
+    /// 一覧が読めないことは、会議が無いことではない。録音中の会議は終わらない。
+    /// 読み残しで今回の一覧に無いアプリは、直前の状態を残す。
+    // [MTG-064]
+    #[test]
+    fn a_failed_capture_read_does_not_end_or_start_a_meeting() {
+        let mut tracker = MeetingTracker::default();
+        let failed = with_capture(CaptureSignal::failed());
+        assert_eq!(tracker.observe(&failed, None, 0), None);
+        assert_eq!(
+            tracker.observe(&failed, None, 10_000),
+            None,
+            "最初の失敗では始めない"
+        );
+
+        let active = with_capture(opened(vec![snap("ms-teams.exe", "active")]));
+        tracker.observe(&active, None, 0);
+        assert_eq!(
+            tracker.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Teams))
+        );
+        assert_eq!(tracker.observe(&failed, None, 6_000), None);
+        assert_eq!(
+            tracker.phase(),
+            Phase::Active(MeetingApp::Teams),
+            "読めないあいだは録音中の会議を続けて"
+        );
+        assert_eq!(
+            diagnose(tracker.judged(&failed).as_ref(), None).verdict,
+            Verdict::CaptureSession
+        );
+        assert_eq!(
+            tracker.observe(&failed, None, 30_000),
+            None,
+            "失敗が続いても終わらない"
+        );
+
+        let partial = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("chrome.exe", "active")],
+        };
+        assert_eq!(
+            tracker.observe(&with_capture(partial), None, 32_000),
+            None,
+            "読み残しで Teams が見えなくても、直前の Active を残す"
+        );
+
+        let gone = with_capture(opened(vec![]));
+        assert_eq!(tracker.observe(&gone, None, 34_000), None);
+        assert_eq!(
+            tracker.observe(&gone, None, 54_000),
+            Some(MeetingEvent::Ended(MeetingApp::Teams))
+        );
+    }
+
+    /// 読み取りの失敗を 60 秒を超えて続けると、直前の Active は使わない。
+    /// そのあと 20 秒で会議は終わる。失敗の瞬間は、会議が無いことにはしない。
+    // [MTG-064][MTG-008]
+    #[test]
+    fn a_capture_hold_expires_after_sixty_seconds() {
+        assert_eq!(CAPTURE_HOLD_MS, 60_000);
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let failed = with_capture(CaptureSignal::failed());
+        tracker.observe(&active, None, 0);
+        assert_eq!(
+            tracker.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord))
+        );
+        let at_limit = 4_000 + CAPTURE_HOLD_MS;
+        assert_eq!(tracker.observe(&failed, None, at_limit), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
+        let expired = at_limit + 2_000;
+        assert_eq!(tracker.observe(&failed, None, expired), None);
+        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Discord));
+        assert!(tracker.judged(&failed).capture.is_none(), "期限のあとは分からない");
+        assert_eq!(
+            tracker.observe(&failed, None, expired + 20_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+    }
+
+    /// 読み残しで Discord が見えなくても、また Inactive と読めなくても、会議は終わらない。
+    /// 読み残しの中の Active は、開始に使える。
+    // [MTG-064]
+    #[test]
+    fn an_incomplete_capture_read_does_not_end_the_meeting() {
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        tracker.observe(&active, None, 0);
+        tracker.observe(&active, None, 4_000);
+        let missing = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("chrome.exe", "active")],
+        };
+        assert_eq!(tracker.observe(&with_capture(missing), None, 6_000), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
+        let inactive = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("discord.exe", "inactive")],
+        };
+        assert_eq!(tracker.observe(&with_capture(inactive), None, 8_000), None);
+        assert_eq!(
+            tracker.phase(),
+            Phase::Active(MeetingApp::Discord),
+            "読み残しの Inactive では終わらない"
+        );
+
+        let mut fresh = MeetingTracker::default();
+        let partial = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("discord.exe", "active")],
+        };
+        fresh.observe(&with_capture(partial.clone()), None, 0);
+        assert_eq!(
+            fresh.observe(&with_capture(partial), None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord)),
+            "読み残しでも Active なら始められる"
+        );
+    }
+
+    /// 読み残しが 60 秒を超えて続くと、直前の Active は使わない。
+    /// 期限の判定を外すと、この会議は終わらない。
+    // [MTG-064][MTG-008]
+    #[test]
+    fn an_incomplete_capture_past_the_hold_ends_the_meeting() {
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let partial = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("chrome.exe", "active")],
+        };
+        tracker.observe(&active, None, 0);
+        assert_eq!(
+            tracker.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord))
+        );
+        let during = 4_000 + CAPTURE_HOLD_MS;
+        assert_eq!(
+            tracker.observe(&with_capture(partial.clone()), None, during),
+            None
+        );
+        assert_eq!(
+            tracker.phase(),
+            Phase::Active(MeetingApp::Discord),
+            "60 秒ちょうどまでは直前の Active を使う"
+        );
+        let expired = during + 2_000;
+        assert_eq!(
+            tracker.observe(&with_capture(partial.clone()), None, expired),
+            None
+        );
+        assert_eq!(
+            tracker.phase(),
+            Phase::Fading(MeetingApp::Discord),
+            "60 秒を過ぎた読み残しは、直前の Active を終わらせる"
+        );
+        assert_eq!(
+            tracker.observe(&with_capture(partial), None, expired + 20_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+    }
+
+    /// 4 秒続く前に Active でなくなれば、会議にしない。
+    /// 4 秒続けば、設定の音声入力の確認でも会議にする。
+    // [MTG-064][MTG-007]
+    #[test]
+    fn a_short_capture_is_not_a_meeting_and_four_seconds_is() {
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let quiet = with_capture(opened(vec![snap("discord.exe", "inactive")]));
+        let mut brief = MeetingTracker::default();
+        assert_eq!(brief.observe(&active, None, 0), None);
+        assert_eq!(brief.observe(&quiet, None, 2_000), None);
+        assert_eq!(brief.observe(&quiet, None, 30_000), None);
+        assert!(brief.active().is_none(), "4 秒未満は会議にしない");
+
+        let mut held = MeetingTracker::default();
+        assert_eq!(held.observe(&active, None, 0), None);
+        assert_eq!(
+            held.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord)),
+            "4 秒続けば会議にする"
+        );
+    }
+
+    /// 録音セッションで候補にするのは、マイクの使用と同じデスクトップの会議アプリである。
+    /// Slack、ブラウザ、自分自身、Expired は候補にしない。
+    // [MTG-064][MTG-005][MTG-052][MTG-056]
+    #[test]
+    fn capture_sessions_use_the_same_desktop_apps_as_the_microphone() {
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("zoom.exe", "active")])),
+                None
+            ),
+            found(MeetingApp::Zoom, false)
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("cpthost.exe", "active")])),
+                None
+            ),
+            found(MeetingApp::Zoom, false)
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("discordptb.exe", "active")])),
+                None
+            ),
+            found(MeetingApp::Discord, false)
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("slack.exe", "active")])),
+                None
+            ),
+            None,
+            "Slack の録音セッションだけではハドルにしない"
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("chrome.exe", "active")])),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("discord.exe", "expired")])),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("discord.exe", "active")])),
+                Some(r"C:\Kiroscribe\discord.exe")
+            ),
+            None,
+            "自分自身のセッションは入れない"
+        );
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![
+                    snap("discord.exe", "active"),
+                    snap("kiroscribe.exe", "active"),
+                ])),
+                Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe")
+            ),
+            found(MeetingApp::Discord, false),
+            "自分自身を除いても、Discord の Active は会議にする"
+        );
+
+        let both = Observation {
+            mic_users: vec![mic("zoom.exe", true)],
+            ..with_capture(opened(vec![snap("discord.exe", "active")]))
+        };
+        assert_eq!(
+            meeting_candidates(&both, None)[0].source,
+            SignalSource::Microphone,
+            "ConsentStore の使用中を、録音セッションより先に見る"
+        );
+        assert_eq!(diagnose(&both, None).verdict, Verdict::DesktopApp);
+
+        let samples = [
+            crate::mic_store::CaptureSample {
+                process: r"C:\Program Files\Discord\Discord.exe".into(),
+                pid: Some(4),
+                state: 0,
+            },
+            crate::mic_store::CaptureSample {
+                process: r"C:\Program Files\Discord\Discord.exe".into(),
+                pid: Some(4),
+                state: 1,
+            },
+        ];
+        let signal = CaptureSignal::from_samples(&samples, true);
+        assert!(!signal.complete);
+        assert_eq!(signal.sessions, vec![snap("discord.exe", "active")]);
     }
 
     // [MTG-055]

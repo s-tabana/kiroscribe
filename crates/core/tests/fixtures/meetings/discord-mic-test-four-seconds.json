@@ -1,0 +1,28 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 6000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": ["started:discord", "ended:discord"],
+  "description": "録音セッションの Active が 4 秒続けば、会議にする。設定の音声入力の確認が 4 秒以上続くときも、同じ確定の時間で会議にする。Active でなくなってから 20 秒で終わる"
+}

@@ -9,7 +9,7 @@
 //! ログには、実行ファイルの名前かパッケージ名と、置き場所の区分（Program Files・AppData など）だけを書く。
 //! 利用者の名前を含むフルパスは書かない。
 //! この起動の間に Start か Stop が変わった記録と、マイクの許可と、入力デバイスの録音セッションも、同じ形で書く。
-//! 録音セッションは判定に使わない。
+//! ログの録音セッションは名前と状態をまとめたもの。判定は、まとめる前の読み取りを使う。
 
 use std::collections::{HashMap, HashSet};
 
@@ -299,6 +299,10 @@ pub struct CaptureReport {
     /// 上限で読み切った
     #[serde(skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// デバイスかセッションの読み取りに失敗した、または上限で打ち切った。
+    /// 読み切れたときは書かない。
+    #[serde(skip_serializing_if = "is_false")]
+    pub incomplete: bool,
     pub sessions: Vec<CaptureSession>,
 }
 
@@ -315,7 +319,7 @@ pub fn session_state_name(state: i32) -> &'static str {
     }
 }
 
-fn capture_process_name(sample: &CaptureSample) -> String {
+pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
         Some(_) => {
@@ -331,7 +335,7 @@ fn capture_process_name(sample: &CaptureSample) -> String {
 }
 
 /// 読んだセッションを、名前と状態ごとにまとめてログの形にする。
-pub fn capture_report(samples: &[CaptureSample], truncated: bool) -> CaptureReport {
+pub fn capture_report(samples: &[CaptureSample], truncated: bool, incomplete: bool) -> CaptureReport {
     let mut groups: Vec<CaptureSession> = Vec::new();
     for sample in samples {
         let name = capture_process_name(sample);
@@ -363,6 +367,7 @@ pub fn capture_report(samples: &[CaptureSample], truncated: bool) -> CaptureRepo
         error: None,
         total: samples.len(),
         truncated,
+        incomplete,
         sessions: groups,
     }
 }
@@ -374,6 +379,7 @@ pub fn capture_unavailable(error: &'static str) -> CaptureReport {
         error: Some(error),
         total: 0,
         truncated: false,
+        incomplete: false,
         sessions: Vec::new(),
     }
 }
@@ -702,6 +708,7 @@ mod tests {
                 },
             ],
             false,
+            false,
         );
         let consent = MicConsent {
             hkcu: ConsentToken::Allow,
@@ -745,6 +752,10 @@ mod tests {
         );
         assert_eq!(fields["captureSessions"]["opened"], true);
         assert_eq!(fields["captureSessions"]["total"], 4);
+        assert!(
+            fields["captureSessions"].get("incomplete").is_none(),
+            "読み切れたときは incomplete を書かない"
+        );
         assert_eq!(
             fields["captureSessions"]["sessions"],
             json!([
@@ -786,5 +797,10 @@ mod tests {
 
         let failed = capture_unavailable("com");
         assert_eq!((failed.opened, failed.error), (false, Some("com")));
+
+        let partial = capture_report(&[], false, true);
+        let partial_json = serde_json::to_value(&partial).unwrap();
+        assert_eq!(partial_json["incomplete"], true);
+        assert!(partial_json.get("truncated").is_none());
     }
 }

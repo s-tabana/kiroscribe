@@ -1,7 +1,7 @@
-//! 入力デバイスの録音セッション。判定には使わない。
+//! 入力デバイスの録音セッション。
 //!
 //! Core Audio の `IAudioSessionManager2` で、有効な入力デバイスのセッションを読む。
-//! ログに残すのは、プロセスの実行ファイルの名前と状態だけ。
+//! 判定とログに残すのは、プロセスの実行ファイルの名前と状態だけ。
 //! 表示名、デバイスの ID、フルパスは読んでも捨てる。
 //!
 //! 呼び出しごとに COM を初期化し、戻るときに戻す。
@@ -30,12 +30,32 @@ const IID_I_AUDIO_SESSION_CONTROL_2: GUID = GUID::from_u128(0xBFB7FF88_7239_4FC9
 /// 別のスレッドモデルで既に初期化されている。
 const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 
-/// 入力デバイスの録音セッションを読む。失敗してもパニックしない。
-pub fn read() -> CaptureReport {
+struct SampleBatch {
+    samples: Vec<CaptureSample>,
+    /// 件数の上限で打ち切った。
+    truncated: bool,
+    /// デバイスかセッションの読み取りに失敗した、または件数の上限で打ち切った。
+    /// 読み切れていない一覧は、会議の終了の判定に使わない。
+    incomplete: bool,
+}
+
+/// 入力デバイスの録音セッションを、判定に使う形とログの形で読む。失敗してもパニックしない。
+pub fn read_signal_and_report() -> (crate::meetings::CaptureSignal, CaptureReport) {
     match read_samples() {
-        Ok((samples, truncated)) => capture_report(&samples, truncated),
-        Err(error) => capture_unavailable(error),
+        Ok(batch) => (
+            crate::meetings::CaptureSignal::from_samples(&batch.samples, batch.incomplete),
+            capture_report(&batch.samples, batch.truncated, batch.incomplete),
+        ),
+        Err(error) => (
+            crate::meetings::CaptureSignal::failed(),
+            capture_unavailable(error),
+        ),
     }
+}
+
+/// 入力デバイスの録音セッションを、ログの形で読む。失敗してもパニックしない。
+pub fn read() -> CaptureReport {
+    read_signal_and_report().1
 }
 
 struct ComApartment(bool);
@@ -93,43 +113,61 @@ impl Drop for Com {
     }
 }
 
-fn read_samples() -> Result<(Vec<CaptureSample>, bool), &'static str> {
+fn read_samples() -> Result<SampleBatch, &'static str> {
     let _apartment = ComApartment::enter()?;
     let enumerator = create_enumerator()?;
     let devices = enum_endpoints(&enumerator)?;
     let device_count = collection_count(&devices)?;
     let mut samples = Vec::new();
     let mut truncated = device_count > DEVICE_LIMIT;
+    let mut incomplete = truncated;
     let mut names = HashMap::new();
     let limit = device_count.min(DEVICE_LIMIT);
     for index in 0..limit {
         if samples.len() >= SESSION_LIMIT {
             truncated = true;
+            incomplete = true;
             break;
         }
         let Some(device) = collection_item(&devices, index) else {
+            incomplete = true;
             continue;
         };
         let Some(manager) = activate_manager(&device) else {
+            incomplete = true;
             continue;
         };
         let Some(sessions) = session_enumerator(&manager) else {
+            incomplete = true;
             continue;
         };
         let Ok(count) = session_count(&sessions) else {
+            incomplete = true;
             continue;
         };
         for session_index in 0..count {
             if samples.len() >= SESSION_LIMIT {
                 truncated = true;
+                incomplete = true;
                 break;
             }
-            if let Some(sample) = read_session(&sessions, session_index, &mut names) {
-                samples.push(sample);
+            match read_session(&sessions, session_index, &mut names) {
+                Some(sample) => {
+                    // プロセスが取れないセッションは、誰の録音か分からない。
+                    if sample.pid.is_none() {
+                        incomplete = true;
+                    }
+                    samples.push(sample);
+                }
+                None => incomplete = true,
             }
         }
     }
-    Ok((samples, truncated))
+    Ok(SampleBatch {
+        samples,
+        truncated,
+        incomplete,
+    })
 }
 
 fn create_enumerator() -> Result<Com, &'static str> {
