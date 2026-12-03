@@ -1,6 +1,6 @@
 {
   "language": "ja",
-  "transcriptionModel": "gpt-4o-transcribe",
+  "transcriptionModel": "gpt-transcribe",
   "claudeModel": "claude-opus-5-5",
   "inputDeviceId": null,
   "captureSystemAudio": true,
