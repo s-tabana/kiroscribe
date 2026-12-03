@@ -2026,6 +2026,49 @@ mod tests {
         );
     }
 
+    /// 読み残しが 60 秒を超えて続くと、直前の Active は使わない。
+    /// 期限の判定を外すと、この会議は終わらない。
+    // [MTG-064][MTG-008]
+    #[test]
+    fn an_incomplete_capture_past_the_hold_ends_the_meeting() {
+        let mut tracker = MeetingTracker::default();
+        let active = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let partial = CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: vec![snap("chrome.exe", "active")],
+        };
+        tracker.observe(&active, None, 0);
+        assert_eq!(
+            tracker.observe(&active, None, 4_000),
+            Some(MeetingEvent::Started(MeetingApp::Discord))
+        );
+        let during = 4_000 + CAPTURE_HOLD_MS;
+        assert_eq!(
+            tracker.observe(&with_capture(partial.clone()), None, during),
+            None
+        );
+        assert_eq!(
+            tracker.phase(),
+            Phase::Active(MeetingApp::Discord),
+            "60 秒ちょうどまでは直前の Active を使う"
+        );
+        let expired = during + 2_000;
+        assert_eq!(
+            tracker.observe(&with_capture(partial.clone()), None, expired),
+            None
+        );
+        assert_eq!(
+            tracker.phase(),
+            Phase::Fading(MeetingApp::Discord),
+            "60 秒を過ぎた読み残しは、直前の Active を終わらせる"
+        );
+        assert_eq!(
+            tracker.observe(&with_capture(partial), None, expired + 20_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+    }
+
     /// 4 秒続く前に Active でなくなれば、会議にしない。
     /// 4 秒続けば、設定の音声入力の確認でも会議にする。
     // [MTG-064][MTG-007]

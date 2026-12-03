@@ -1109,6 +1109,7 @@ mod tests {
                 },
             ],
             false,
+            false,
         );
         let usage = usage_fields(UsageLog {
             store: Some(&current),
