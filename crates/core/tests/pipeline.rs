@@ -82,7 +82,7 @@ async fn audio_flows_through_to_transcripts() {
     let thread = spawn_source_thread(processor, frame_rx);
 
     let transcriber = Arc::new(
-        OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja").with_base_url(&server.uri()),
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
     );
     let policy = RetryPolicy {
         max_attempts: 3,

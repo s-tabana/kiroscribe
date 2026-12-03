@@ -88,7 +88,7 @@ async fn slow_transcription_times_out_and_is_retried_as_a_network_error() {
         )
         .mount(&server)
         .await;
-    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja")
+    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
         .with_base_url(&server.uri())
         .with_timeout(Duration::from_millis(150));
 
@@ -122,7 +122,7 @@ fn closed_port() -> u16 {
 async fn connection_failure_explains_what_to_check() {
     let base = format!("http://127.0.0.2:{}", closed_port());
 
-    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja").with_base_url(&base);
+    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&base);
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
     assert!(
         err.to_string()
@@ -150,7 +150,7 @@ async fn broken_response_is_reported_as_a_communication_failure() {
         // 何も返さずに閉じる
     });
 
-    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja")
+    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
         .with_base_url(&format!("http://127.0.0.1:{port}"));
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
     server.join().unwrap();
@@ -277,7 +277,7 @@ async fn each_key_goes_only_to_its_own_service_and_github_gets_none() {
         .mount(&server)
         .await;
 
-    OpenAiTranscriber::new("sk-openai-KEY", "gpt-4o-transcribe", "ja")
+    OpenAiTranscriber::new("sk-openai-KEY", "gpt-transcribe", "ja")
         .with_base_url(&server.uri())
         .transcribe(vec![0; 4], None)
         .await
@@ -370,7 +370,7 @@ async fn key_fragments_in_api_errors_do_not_reach_messages_or_logs() {
 
     // 文字起こしのエラー: 表示する文（Display）にも、ログに出る形（Debug）にも出ない
     let transcriber = Arc::new(
-        OpenAiTranscriber::new(LEAKED_KEY, "gpt-4o-transcribe", "ja").with_base_url(&server.uri()),
+        OpenAiTranscriber::new(LEAKED_KEY, "gpt-transcribe", "ja").with_base_url(&server.uri()),
     );
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
     assert_no_key(&err.to_string());
