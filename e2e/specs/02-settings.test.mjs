@@ -126,7 +126,7 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   await openSettings(session);
   assert.equal(await (await session.$(myName)).value(), "");
   assert.equal(await (await session.$(claudeModel)).value(), "claude-opus-5-5");
-  assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-4o-transcribe");
+  assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-transcribe");
 
   // 「設定を保存」で保存する
   await (await session.$(myName)).type("田中");

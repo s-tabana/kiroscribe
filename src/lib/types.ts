@@ -59,7 +59,7 @@ export interface ApiKeyStatus {
 
 export const DEFAULT_SETTINGS: Settings = {
   language: "ja",
-  transcriptionModel: "gpt-4o-transcribe",
+  transcriptionModel: "gpt-transcribe",
   claudeModel: "claude-opus-5-5",
   inputDeviceId: null,
   captureSystemAudio: true,

@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use crate::db::Database;
 use crate::error::Result;
 
-pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
+/// 以前の文字起こしモデルの既定値。保存値がこれと一致し、まだ移していなければ、いまの既定値へ移す。
+const PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+/// 以前の既定値からの移行を、1 回だけ行ったことの印。設定の JSON には入れない。
+const TRANSCRIPTION_DEFAULT_MIGRATED_KEY: &str = "transcription_default_migrated";
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_LANGUAGE: &str = "ja";
 /// 会議の相棒の判定と選択に使う Claude のモデルの初期値。
@@ -94,10 +98,53 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(match raw {
-            Some(json) => serde_json::from_str::<Settings>(&json)?.normalized(),
+        let mut settings = match &raw {
+            Some(json) => serde_json::from_str::<Settings>(json)?.normalized(),
             None => Settings::default(),
-        })
+        };
+        if self.get_value(TRANSCRIPTION_DEFAULT_MIGRATED_KEY)?.is_none() {
+            self.migrate_previous_transcription_default(&mut settings, raw.is_some())?;
+        }
+        Ok(settings)
+    }
+
+    /// 保存値が以前の既定値なら、いまの既定値へ移してから印を付ける。設定の書き込みが先で、印はそのあと。
+    fn migrate_previous_transcription_default(
+        &self,
+        settings: &mut Settings,
+        had_row: bool,
+    ) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        let already: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [TRANSCRIPTION_DEFAULT_MIGRATED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            tx.commit()?;
+            return Ok(());
+        }
+        if had_row && settings.transcription_model == PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL {
+            settings.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
+            let json = serde_json::to_string(&*settings)?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTINGS_KEY, json],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                TRANSCRIPTION_DEFAULT_MIGRATED_KEY,
+                PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
@@ -136,6 +183,8 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::params;
+
     use super::*;
 
     // [SET-001]
@@ -292,5 +341,100 @@ mod tests {
         assert_eq!(db.load_settings().unwrap(), Settings::default());
         db.delete_value("help.guide").unwrap();
         assert_eq!(db.get_value("help.guide").unwrap(), None);
+    }
+
+    /// 保存値が以前の既定値なら、最初の読み込みでいまの既定値へ移す。移したあとの選び直しは残す。
+    // [SET-008]
+    #[test]
+    fn previous_default_transcription_model_moves_once() {
+        let db = Database::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', ?1)",
+                params![
+                    r#"{"transcriptionModel":" gpt-4o-transcribe ","claudeModel":"claude-sonnet-5-5","myName":"田花"}"#
+                ],
+            )
+            .unwrap();
+
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
+        assert_eq!(loaded.my_name, "田花");
+        let stored = db.get_value("app").unwrap().unwrap();
+        assert!(stored.contains("gpt-transcribe"), "{stored}");
+        assert!(!stored.contains("gpt-4o-transcribe"), "{stored}");
+        assert_eq!(
+            db.load_settings().unwrap().transcription_model,
+            DEFAULT_TRANSCRIPTION_MODEL
+        );
+
+        let saved = db
+            .save_settings(Settings {
+                transcription_model: PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL.into(),
+                ..loaded
+            })
+            .unwrap();
+        assert_eq!(
+            saved.transcription_model,
+            PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
+        );
+        assert_eq!(
+            db.load_settings().unwrap().transcription_model,
+            PREVIOUS_DEFAULT_TRANSCRIPTION_MODEL
+        );
+    }
+
+    /// 以前の既定値以外は移さない。何も保存していない状態で以前の既定値を選んでも、次の読み込みで戻さない。
+    // [SET-008]
+    #[test]
+    fn other_transcription_models_stay_and_the_previous_default_can_be_chosen() {
+        let db = Database::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', ?1)",
+                params![
+                    r#"{"transcriptionModel":"whisper-1","companionModel":"claude-sonnet-5-5"}"#
+                ],
+            )
+            .unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_model, "whisper-1");
+        assert_eq!(loaded.companion_model, "claude-sonnet-5-5");
+        let saved = db
+            .save_settings(Settings {
+                transcription_model: "gpt-4o-transcribe".into(),
+                ..loaded
+            })
+            .unwrap();
+        assert_eq!(saved.transcription_model, "gpt-4o-transcribe");
+        assert_eq!(
+            db.load_settings().unwrap().transcription_model,
+            "gpt-4o-transcribe"
+        );
+
+        let fresh = Database::open_in_memory().unwrap();
+        assert_eq!(
+            fresh.load_settings().unwrap().transcription_model,
+            DEFAULT_TRANSCRIPTION_MODEL
+        );
+        let chosen = fresh
+            .save_settings(Settings {
+                transcription_model: "gpt-4o-mini-transcribe".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(chosen.transcription_model, "gpt-4o-mini-transcribe");
+        let chosen = fresh
+            .save_settings(Settings {
+                transcription_model: "gpt-4o-transcribe".into(),
+                ..chosen
+            })
+            .unwrap();
+        assert_eq!(
+            fresh.load_settings().unwrap().transcription_model,
+            "gpt-4o-transcribe"
+        );
+        assert_eq!(chosen.claude_model, DEFAULT_CLAUDE_MODEL);
     }
 }

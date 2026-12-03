@@ -27,7 +27,8 @@ const CLAUDE_MODELS: ModelOption[] = [
   { value: "claude-fable-5-2", label: "Claude Fable 5.2（最も高性能・高価）" },
 ];
 const TRANSCRIPTION_MODELS: ModelOption[] = [
-  { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe（標準）" },
+  { value: "gpt-transcribe", label: "gpt-transcribe（標準）" },
+  { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe" },
   { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe（速くて安い）" },
   { value: "whisper-1", label: "whisper-1" },
 ];

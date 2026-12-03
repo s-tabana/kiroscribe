@@ -92,13 +92,18 @@ describe("SettingsDialog", () => {
     const { backend } = setup();
 
     const select = await screen.findByLabelText("モデル");
-    expect(select).toHaveValue("gpt-4o-transcribe");
+    expect(select).toHaveValue("gpt-transcribe");
     const options = within(select).getAllByRole("option") as HTMLOptionElement[];
     expect(options.map((option) => option.value)).toEqual([
+      "gpt-transcribe",
       "gpt-4o-transcribe",
       "gpt-4o-mini-transcribe",
       "whisper-1",
     ]);
+
+    await user.selectOptions(select, "gpt-4o-transcribe");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-4o-transcribe"));
 
     await user.selectOptions(select, "gpt-4o-mini-transcribe");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));

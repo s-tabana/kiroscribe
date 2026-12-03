@@ -89,8 +89,9 @@ test("[REC-001][REC-009][REC-015][TRN-016][TRN-024][NOTE-019][SEC-011] 録音を
   assert.ok(ctx.server.transcriptions.length >= 2);
   for (const request of ctx.server.transcriptions) {
     const { fields, files } = request.multipart;
-    assert.equal(fields.model, "gpt-4o-transcribe");
-    assert.equal(fields.language, "ja");
+    assert.equal(fields.model, "gpt-transcribe");
+    assert.equal(fields["languages[]"], "ja");
+    assert.equal(fields.language, undefined);
     assert.equal(fields.response_format, "json");
     assert.equal(files.file.filename, "audio.wav");
     // 無音で区切った発話には、直前の文字起こしを prompt として送らない

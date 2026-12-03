@@ -74,7 +74,13 @@ impl OpenAiTranscriber {
             .text("model", self.model.clone())
             .text("response_format", "json");
         if let Some(language) = &self.language {
-            form = form.text("language", language.clone());
+            // gpt-transcribe は `languages` で言語を受け取る。ほかのモデルは `language`。両方は送らない。
+            let field = if self.model == "gpt-transcribe" {
+                "languages[]"
+            } else {
+                "language"
+            };
+            form = form.text(field, language.clone());
         }
         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
             form = form.text("prompt", prompt);
@@ -379,7 +385,46 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body = String::from_utf8_lossy(&requests[0].body);
         assert!(!body.contains("name=\"language\""));
+        assert!(!body.contains("name=\"languages[]\""));
         assert!(!body.contains("name=\"prompt\""));
+    }
+
+    /// gpt-transcribe は言語を `languages[]` で送り、応答の `text` 以外の項目は読まない。
+    // [TRN-008][TRN-009][TRN-010]
+    #[tokio::test]
+    async fn gpt_transcribe_sends_languages_and_reads_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "こんにちは",
+                "languages": [{ "code": "ja" }],
+                "usage": { "type": "duration", "seconds": 1 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let t =
+            OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri());
+        let text = t
+            .transcribe(b"RIFFfake".to_vec(), Some("前回の続き".into()))
+            .await
+            .unwrap();
+        assert_eq!(text, "こんにちは");
+
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("name=\"model\""));
+        assert!(body.contains("gpt-transcribe"));
+        assert!(body.contains("name=\"languages[]\""));
+        assert!(body.contains("ja"));
+        assert!(!body.contains("name=\"language\""));
+        assert!(body.contains("name=\"prompt\""));
+        assert!(body.contains("前回の続き"));
+        assert!(body.contains("name=\"response_format\""));
+        assert!(body.contains("json"));
+        assert!(body.contains("filename=\"audio.wav\""));
     }
 
     // [ERR-003]

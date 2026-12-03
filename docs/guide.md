@@ -12,6 +12,11 @@
 
 > ヘッドホンをおすすめします。スピーカーだと相手の声がマイクにも入り、二重に記録されます。
 
+文字起こしのモデルの初期値は **gpt-transcribe** です。
+設定の「モデル」から、gpt-transcribe、gpt-4o-transcribe、gpt-4o-mini-transcribe、whisper-1 を選べます。
+以前の版で文字起こしのモデルが gpt-4o-transcribe のまま保存されているときは、次に設定を読み込んだときに gpt-transcribe へ移します。
+移したあとで gpt-4o-transcribe を選び直して保存すると、その選択は残ります。
+
 ## 会議を自動で記録する
 
 Google Meet・Slack ハドル・Zoom・Teams・Discord で会議や通話に入ると、数秒後に右下へポップアップが出て、**自動で録音と文字起こしが始まります**。
