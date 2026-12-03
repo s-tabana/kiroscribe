@@ -323,7 +323,7 @@ test("テストのない項目・E2E のない項目・チェックリストに�
   assert.deepEqual(problems, [
     "NOTE-001［単体］を参照するテストがありません（docs/spec/note.md:1）",
     "NOTE-002［単体・E2E］を参照する E2E のテスト（e2e/ の下）がありません（docs/spec/note.md:2）",
-    "NOTE-003［結合・手動］が、リリース前のチェックリスト（docs/release-checklist.md）に載っていません",
+    "NOTE-003［結合・手動］が、実機チェックリスト（docs/release-checklist.md）に載っていません",
     "NOTE-004［E2E］を参照する E2E のテスト（e2e/ の下）がありません（docs/spec/note.md:4）",
   ]);
   assert.equal(summary.covered, 0);
@@ -469,7 +469,7 @@ test("件数の要約を Markdown の表にする", () => {
   assert.match(table, /^\| 仕様とテストの対応 \| 件数 \|\n\| --- \| ---: \|\n\| 仕様の項目 \| 2 \|\n/);
   assert.match(table, /\| テストあり（求めるテストがすべてそろっている項目） \| 1 \|/);
   assert.match(table, /\| 未対応（未対応の一覧に載っている項目） \| 1 \|/);
-  assert.match(table, /\| 手動（リリース前のチェックリストで確かめる項目） \| 1 \|/);
+  assert.match(table, /\| 手動（実機チェックリストで確かめる項目） \| 1 \|/);
   assert.match(table, /\| 未対応の理由 \| 行数 \|\n\| --- \| ---: \|\n\| E2E のテスト待ち \| 1 \|\n$/);
 });
 

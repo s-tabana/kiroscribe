@@ -42,15 +42,20 @@ struct SampleBatch {
 /// 入力デバイスの録音セッションを、判定に使う形とログの形で読む。失敗してもパニックしない。
 pub fn read_signal_and_report() -> (crate::meetings::CaptureSignal, CaptureReport) {
     match read_samples() {
-        Ok(batch) => (
-            crate::meetings::CaptureSignal::from_samples(&batch.samples, batch.incomplete),
-            capture_report(&batch.samples, batch.truncated, batch.incomplete),
-        ),
+        Ok(batch) => signal_and_report(&batch),
         Err(error) => (
             crate::meetings::CaptureSignal::failed(),
             capture_unavailable(error),
         ),
     }
+}
+
+/// 読んだ一覧から、判定の信号とログの報告を作る。
+fn signal_and_report(batch: &SampleBatch) -> (crate::meetings::CaptureSignal, CaptureReport) {
+    (
+        crate::meetings::CaptureSignal::from_samples(&batch.samples, batch.incomplete),
+        capture_report(&batch.samples, batch.truncated, batch.incomplete),
+    )
 }
 
 /// 入力デバイスの録音セッションを、ログの形で読む。失敗してもパニックしない。
@@ -362,7 +367,27 @@ mod tests {
         AudioSessionStateActive, AudioSessionStateExpired, AudioSessionStateInactive,
     };
 
-    use crate::mic_store::session_state_name;
+    use crate::mic_store::{session_state_name, CaptureSample};
+
+    /// デバイスかセッションの読み取りに失敗した一覧は、件数の上限で打ち切った一覧とは別である。
+    /// 信号は読み切れていない。ログは incomplete が真、truncated が偽である。
+    // [MTG-064][LOG-005]
+    #[test]
+    fn an_incomplete_read_is_not_marked_truncated() {
+        let batch = SampleBatch {
+            samples: vec![CaptureSample {
+                process: "discord.exe".to_string(),
+                pid: Some(1),
+                state: 1,
+            }],
+            truncated: false,
+            incomplete: true,
+        };
+        let (signal, report) = signal_and_report(&batch);
+        assert!(!signal.complete, "読み残しでは complete が偽");
+        assert!(report.incomplete, "読み残しでは incomplete が真");
+        assert!(!report.truncated, "読み残しだけでは truncated が偽");
+    }
 
     /// 状態の番号は、Windows SDK の `AudioSessionState` と一致する。
     #[test]
