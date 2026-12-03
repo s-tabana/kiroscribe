@@ -2,6 +2,7 @@ import type { Backend, Unsubscribe } from "./backend";
 import { toSummary } from "./notes";
 import {
   DEFAULT_SETTINGS,
+  TRANSCRIPTION_MODEL,
   IDLE_STATUS,
   NO_UPDATE,
   type ApiKeyStatus,
@@ -263,7 +264,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let breakId = 0;
   /** 録音中の回の区切り（何も話さずに止めたら消す） */
   let openBreak: TranscriptBreak | null = null;
-  let settings: Settings = { ...DEFAULT_SETTINGS, ...options.settings };
+  let settings: Settings = {
+    ...DEFAULT_SETTINGS,
+    ...options.settings,
+    transcriptionModel: TRANSCRIPTION_MODEL,
+  };
   const keys: Record<Provider, boolean> = { openai: false, anthropic: false };
   let counter = 0;
   let segmentId = 0;
@@ -590,7 +595,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       settings = {
         ...next,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
-        transcriptionModel: next.transcriptionModel.trim() || DEFAULT_SETTINGS.transcriptionModel,
+        transcriptionModel: TRANSCRIPTION_MODEL,
         claudeModel: next.claudeModel.trim() || DEFAULT_SETTINGS.claudeModel,
         myName: next.myName.trim(),
         inputDeviceId: next.inputDeviceId?.trim() || null,

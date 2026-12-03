@@ -127,11 +127,18 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   assert.equal(await (await session.$(myName)).value(), "");
   assert.equal(await (await session.$(claudeModel)).value(), "claude-opus-5-5");
   assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-transcribe");
+  assert.deepEqual(
+    await session.execute(`
+      const label = Array.from(document.querySelectorAll("label")).find((l) => l.querySelector("span")?.textContent === "モデル");
+      const select = label?.querySelector("select");
+      return select ? Array.from(select.options).map((option) => option.value) : null;
+    `),
+    ["gpt-transcribe"],
+  );
 
   // 「設定を保存」で保存する
   await (await session.$(myName)).type("田中");
   await selectOption(session, claudeModel, "claude-sonnet-5-5");
-  await selectOption(session, transcriptionModel, "gpt-4o-mini-transcribe");
   await saveSettings(session);
   await closeSettings(session);
 
@@ -141,7 +148,14 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   await session.waitUntil(() => ctx.server.transcriptions.length > 0, { timeout: 30_000, message: "文字起こしの API が呼ばれる" });
   await pressBarButton(session, "停止");
   await session.$(barButton("録音を再開"), { timeout: 30_000 });
-  assert.ok(ctx.server.transcriptions.every((request) => request.multipart.fields.model === "gpt-4o-mini-transcribe"));
+  assert.ok(
+    ctx.server.transcriptions.every(
+      (request) =>
+        request.multipart.fields.model === "gpt-transcribe" &&
+        request.multipart.fields["languages[]"] === "ja" &&
+        request.multipart.fields.language === undefined,
+    ),
+  );
   await pressBarButton(session, "議事録を作成");
   await session.waitForText(`${sel.minutes}[aria-busy="false"]`, "リリースは 12/5");
   assert.equal(ctx.server.messages[0].json.model, "claude-sonnet-5-5");
@@ -152,7 +166,7 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   await openSettings(session);
   assert.equal(await (await session.$(myName)).value(), "田中");
   assert.equal(await (await session.$(claudeModel)).value(), "claude-sonnet-5-5");
-  assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-4o-mini-transcribe");
+  assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-transcribe");
   // 録音に使うマイクの一覧も出ている（E2E では模擬のマイク）
   await session.waitUntil(
     async () =>

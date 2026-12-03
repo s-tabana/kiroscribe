@@ -74,13 +74,8 @@ impl OpenAiTranscriber {
             .text("model", self.model.clone())
             .text("response_format", "json");
         if let Some(language) = &self.language {
-            // gpt-transcribe は `languages` で言語を受け取る。ほかのモデルは `language`。両方は送らない。
-            let field = if self.model == "gpt-transcribe" {
-                "languages[]"
-            } else {
-                "language"
-            };
-            form = form.text(field, language.clone());
+            // gpt-transcribe は言語を `languages[]` で受け取る。自動判定のときは送らない。
+            form = form.text("languages[]", language.clone());
         }
         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
             form = form.text("prompt", prompt);
@@ -337,6 +332,11 @@ mod tests {
 
     use super::*;
 
+    /// 項目名の閉じ引用符までを数える。`name="language"` は `name="languages[]"` に含まれない。
+    fn form_field_count(body: &str, name: &str) -> usize {
+        body.matches(&format!("name=\"{name}\"")).count()
+    }
+
     // [TRN-008][TRN-009][SEC-004]
     #[tokio::test]
     async fn sends_multipart_and_returns_text() {
@@ -344,8 +344,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/audio/transcriptions"))
             .and(header("authorization", "Bearer sk-test"))
-            .and(body_string_contains("gpt-4o-transcribe"))
-            .and(body_string_contains("name=\"language\""))
+            .and(body_string_contains("gpt-transcribe"))
+            .and(body_string_contains("name=\"languages[]\""))
             .and(body_string_contains("前回の続き"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "こんにちは"})),
@@ -354,8 +354,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let t = OpenAiTranscriber::new("sk-test", "gpt-4o-transcribe", "ja")
-            .with_base_url(&server.uri());
+        let t = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri());
         assert_eq!(Transcribe::language(&t), "ja");
         let text = t
             .transcribe(b"RIFFfake".to_vec(), Some("前回の続き".into()))
@@ -367,6 +366,8 @@ mod tests {
         let body = String::from_utf8_lossy(&requests[0].body);
         assert!(body.contains("filename=\"audio.wav\""));
         assert!(body.contains("audio/wav"));
+        assert_eq!(form_field_count(&body, "languages[]"), 1);
+        assert_eq!(form_field_count(&body, "language"), 0);
     }
 
     // [TRN-009][TRN-010]
@@ -379,13 +380,14 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let t = OpenAiTranscriber::new("k", "whisper-1", "auto").with_base_url(&server.uri());
+        let t = OpenAiTranscriber::new("k", "gpt-transcribe", "auto").with_base_url(&server.uri());
         assert_eq!(Transcribe::language(&t), "");
         t.transcribe(vec![0; 4], None).await.unwrap();
         let requests = server.received_requests().await.unwrap();
         let body = String::from_utf8_lossy(&requests[0].body);
-        assert!(!body.contains("name=\"language\""));
-        assert!(!body.contains("name=\"languages[]\""));
+        assert!(body.contains("gpt-transcribe"));
+        assert_eq!(form_field_count(&body, "language"), 0);
+        assert_eq!(form_field_count(&body, "languages[]"), 0);
         assert!(!body.contains("name=\"prompt\""));
     }
 
@@ -417,9 +419,9 @@ mod tests {
         let body = String::from_utf8_lossy(&requests[0].body);
         assert!(body.contains("name=\"model\""));
         assert!(body.contains("gpt-transcribe"));
-        assert!(body.contains("name=\"languages[]\""));
+        assert_eq!(form_field_count(&body, "languages[]"), 1);
         assert!(body.contains("ja"));
-        assert!(!body.contains("name=\"language\""));
+        assert_eq!(form_field_count(&body, "language"), 0);
         assert!(body.contains("name=\"prompt\""));
         assert!(body.contains("前回の続き"));
         assert!(body.contains("name=\"response_format\""));
@@ -438,7 +440,7 @@ mod tests {
             .mount(&server)
             .await;
         let t =
-            OpenAiTranscriber::new("bad", "gpt-4o-transcribe", "ja").with_base_url(&server.uri());
+            OpenAiTranscriber::new("bad", "gpt-transcribe", "ja").with_base_url(&server.uri());
         let err = t.transcribe(vec![0; 4], None).await.unwrap_err();
         match err {
             CoreError::Api {
