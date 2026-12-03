@@ -115,14 +115,15 @@ impl Database {
         let Some(json) = self.settings_json()? else {
             return Ok(Settings::default());
         };
+        let settings = serde_json::from_str::<Settings>(&json)?.normalized();
         if stored_transcription_model_is_unsupported(&json) {
-            self.migrate_unsupported_transcription_model()?;
-            let Some(json) = self.settings_json()? else {
-                return Ok(Settings::default());
-            };
-            return Ok(serde_json::from_str::<Settings>(&json)?.normalized());
+            if let Err(err) = self.migrate_unsupported_transcription_model() {
+                eprintln!(
+                    "文字起こしのモデルを {DEFAULT_TRANSCRIPTION_MODEL} へ移して保存できませんでした。次に設定を保存するときに書き込みます: {err}"
+                );
+            }
         }
-        Ok(serde_json::from_str::<Settings>(&json)?.normalized())
+        Ok(settings)
     }
 
     fn settings_json(&self) -> Result<Option<String>> {
@@ -138,6 +139,7 @@ impl Database {
 
     /// 保存された文字起こしのモデルが gpt-transcribe でなければ、その項目だけを置き換えて保存する。
     /// トランザクションの中で読み直す。失敗したときは書き込まずにエラーを返す。
+    /// 呼び出し側は、そのエラーをログに残し、正規化済みの設定で読み込みを続ける。
     fn migrate_unsupported_transcription_model(&self) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
         let raw: Option<String> = tx
@@ -409,6 +411,51 @@ mod tests {
         assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), None);
         assert_eq!(db.get_value("help.guide").unwrap().as_deref(), Some("v1"));
         assert_eq!(db.get_value("transcription_default_migrated").unwrap(), None);
+    }
+
+    /// 文字起こしのモデルの項目が無い保存値は、書き換えない。読み込み結果のモデルは gpt-transcribe。
+    // [SET-008]
+    #[test]
+    fn missing_transcription_model_is_not_rewritten() {
+        let db = Database::open_in_memory().unwrap();
+        let original = r#"{"claudeModel":"claude-sonnet-5-5","myName":" 田花 ","logIntakeUrl":"https://example.invalid"}"#;
+        db.set_value(SETTINGS_KEY, original).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
+        assert_eq!(loaded.my_name, "田花");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+    }
+
+    /// 移す書き込みに失敗しても、読み込んだ設定を返して起動を続ける。保存値は変えない。
+    // [SET-008]
+    #[test]
+    fn failed_transcription_model_migration_still_returns_settings() {
+        let db = Database::open_in_memory().unwrap();
+        let original =
+            r#"{"transcriptionModel":"whisper-1","claudeModel":"claude-sonnet-5-5","myName":"田花"}"#;
+        db.set_value(SETTINGS_KEY, original).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER settings_app_update_fails
+                 BEFORE UPDATE ON settings
+                 WHEN OLD.key = 'app'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'settings write failed');
+                 END;",
+            )
+            .unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
+        assert_eq!(loaded.my_name, "田花");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+
+        db.conn().execute_batch("DROP TRIGGER settings_app_update_fails;").unwrap();
+        db.save_settings(loaded).unwrap();
+        let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
+        assert!(stored.contains(DEFAULT_TRANSCRIPTION_MODEL), "{stored}");
+        assert!(!stored.contains("whisper-1"), "{stored}");
     }
 
     /// すでに gpt-transcribe のときは、保存してある JSON を書き換えない。
