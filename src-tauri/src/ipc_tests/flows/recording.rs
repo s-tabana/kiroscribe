@@ -166,7 +166,8 @@ fn saved_settings_apply_from_the_next_recording_and_ai_request() {
     let sent = h.transcriptions().len();
     assert_eq!(h.ok("start_recording", json!({ "noteId": note }))["sources"], json!(["me", "them"]));
     wait_until("次の録音の発話", || (h.transcriptions().len() > sent).then_some(()));
-    let next = h.transcriptions().last().unwrap();
+    let transcriptions = h.transcriptions();
+    let next = transcriptions.last().unwrap();
     assert_eq!(field(next, "model").as_deref(), Some("gpt-transcribe"));
     assert_eq!(field(next, "languages[]").as_deref(), Some("ja"));
     assert_eq!(field(next, "language"), None);
