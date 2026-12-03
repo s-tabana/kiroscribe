@@ -20,13 +20,16 @@
       }
     },
     {
-      "at": 90000,
+      "at": 40000,
       "signals": {
         "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
-        "captureSessions": { "opened": false }
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
       }
     }
   ],
-  "expected": ["started:discord", "ended:discord"],
-  "description": "録音セッションの一覧が読めないあいだは、直前の読み切りを 60 秒使う。60 秒を過ぎたらその一覧は使わず、そのあと 20 秒で会議が終わる"
+  "expected": ["started:discord"],
+  "description": "一覧が読めない状態が 20 秒より長く続いても、60 秒以内なら会議は終わらない。最後に読み切れた Active に戻る。途中で終えると、戻ったときに新しい会議が始まる"
 }

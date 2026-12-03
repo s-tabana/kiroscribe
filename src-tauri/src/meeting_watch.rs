@@ -1045,6 +1045,7 @@ mod tests {
                 state: 1,
             }],
             false,
+            false,
         );
         let tracker = MeetingTracker::default();
         let check = Check {
@@ -1092,6 +1093,7 @@ mod tests {
                 pid: Some(9),
                 state: 0,
             }],
+            false,
             false,
         );
         let changed_capture = Check {

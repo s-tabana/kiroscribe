@@ -24,16 +24,16 @@
       }
     },
     {
-      "at": 30000,
+      "at": 40000,
       "signals": {
         "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
         "captureSessions": {
           "opened": true,
-          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
         }
       }
     }
   ],
-  "expected": ["started:discord", "ended:discord"],
-  "description": "読み残しで Discord が一覧に無くても、読み切れていないあいだは会議を終わらせない。そのあと読み切れて Inactive になれば、20 秒で終わる"
+  "expected": ["started:discord"],
+  "description": "読み残しが 20 秒より長く続いても、会議は終わらない。最後に読み切れた Active に戻る。途中で終えると、戻ったときに新しい会議が始まる"
 }

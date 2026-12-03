@@ -44,7 +44,7 @@ pub fn read_signal_and_report() -> (crate::meetings::CaptureSignal, CaptureRepor
     match read_samples() {
         Ok(batch) => (
             crate::meetings::CaptureSignal::from_samples(&batch.samples, batch.incomplete),
-            capture_report(&batch.samples, batch.truncated),
+            capture_report(&batch.samples, batch.truncated, batch.incomplete),
         ),
         Err(error) => (
             crate::meetings::CaptureSignal::failed(),
