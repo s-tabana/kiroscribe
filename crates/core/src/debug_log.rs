@@ -221,9 +221,10 @@ pub fn sanitize_value(value: Value) -> Value {
     mask_value(value)
 }
 
-/// ログに残した値から、調べるたびに変わる経過と、最上位の `changed` を除く。
+/// ログに残した値から、調べるたびに変わる経過と通知の時刻、最上位の `changed` を除く。
 /// `changed` は、その行を変化で書いたかを示す値なので、最上位のオブジェクトからだけ除く。
 /// 入れ子の `micStore.changed`（Start か Stop が変わった記録）は、変化の判定に含める。
+/// `notifiedAtMs` は、拡張機能が通知を送った時刻で、会議のあいだ約 5 秒ごとに変わる。
 /// 会議の検出は、この形が変わったときだけ、様子が変わったものとして書く。
 pub fn stable_fields(value: &Value) -> Value {
     let mut value = value.clone();
@@ -232,7 +233,12 @@ pub fn stable_fields(value: &Value) -> Value {
     }
     strip_named(
         &mut value,
-        &["confirmingMs", "sinceStartSec", "sinceStopSec"],
+        &[
+            "confirmingMs",
+            "sinceStartSec",
+            "sinceStopSec",
+            "notifiedAtMs",
+        ],
     );
     value
 }
@@ -1270,7 +1276,7 @@ mod tests {
         }));
     }
 
-    /// 調べるたびに変わる経過秒だけでは、ログに残る形は変わらない。
+    /// 調べるたびに変わる経過秒と、拡張機能の通知の時刻だけでは、ログに残る形は変わらない。
     /// 録音セッションの名前が変わったときは、値が多くても残った形が変わる。
     // [LOG-005][LOG-009]
     #[test]
@@ -1289,6 +1295,12 @@ mod tests {
             },
             "captureSessions": {
                 "sessions": [{ "name": "discord.exe", "state": "active", "count": 1 }]
+            },
+            "browser": {
+                "processes": [{
+                    "exe": "chrome.exe",
+                    "tabs": [{ "frames": [{ "host": "meet.google.com", "notifiedAtMs": 1 }] }]
+                }]
             }
         });
         let before = stable_fields(&sanitize_value(fields.clone()));
@@ -1296,6 +1308,7 @@ mod tests {
         fields["changed"] = json!(true);
         fields["micStore"]["entries"][0]["sinceStartSec"] = json!(50);
         fields["micStore"]["entries"][0]["sinceStopSec"] = json!(40);
+        fields["browser"]["processes"][0]["tabs"][0]["frames"][0]["notifiedAtMs"] = json!(5_001);
         assert_eq!(stable_fields(&sanitize_value(fields.clone())), before);
         fields["captureSessions"]["sessions"][0]["name"] = json!("other.exe");
         let after = stable_fields(&sanitize_value(fields));

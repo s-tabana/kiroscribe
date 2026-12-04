@@ -441,7 +441,7 @@ fn e2e_slack_started_ms() -> Option<i64> {
     text.parse().ok()
 }
 
-/// 判定の様子を書くかどうかを決める: ログに残る値（経過秒と、最上位の `changed` を除く）が変わったときと、
+/// 判定の様子を書くかどうかを決める: ログに残る値（経過秒と通知の時刻、最上位の `changed` を除く）が変わったときと、
 /// 前に書いてから一定の時間（[`CHECK_HEARTBEAT_MS`]）がたったとき。
 /// `micStore.changed` が変わったときも、その時点で書く。
 /// 日付が変わったときと、「詳しい記録」を始めたときも、その時点で書く。
@@ -1580,5 +1580,95 @@ mod tests {
             full_bytes > summary_bytes + 2 * 1024,
             "一覧が行の大半であること（要約 {summary_bytes}、一覧あり {full_bytes}）"
         );
+    }
+
+    /// ブラウザの会議のあいだ、拡張機能の通知の時刻だけが進んでも、変化の行は続かない。
+    /// 通知の時刻は行には残る。ホストが変わったときは、その時点で書く。
+    // [LOG-005]
+    #[test]
+    fn a_browser_notification_time_does_not_keep_writing_changed_lines() {
+        use kiroscribe_core::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap};
+
+        fn meeting(notified_at_ms: i64) -> Observation {
+            Observation {
+                at_ms: notified_at_ms,
+                mic_users: vec![MicUser {
+                    id: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                    in_use: true,
+                }],
+                browser: Some(BrowserView {
+                    processes: vec![BrowserProcessSnap {
+                        exe: "chrome.exe".into(),
+                        pid: 100,
+                        started_at: "2026-12-04T00:00:00.000Z".into(),
+                        ended: false,
+                        hello_version: Some("0.5.6".into()),
+                        tabs: vec![BrowserTabSnap {
+                            tab_id: 1,
+                            frames: vec![BrowserFrameSnap {
+                                frame_id: 0,
+                                host: "meet.google.com".into(),
+                                mic_count: 1,
+                                connection_count: 1,
+                                notified_at_ms,
+                            }],
+                        }],
+                    }],
+                }),
+                ..Observation::default()
+            }
+        }
+        fn check<'a>(observation: &'a Observation, tracker: &'a MeetingTracker) -> Check<'a> {
+            Check {
+                observation,
+                store: None,
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+
+        let tracker = MeetingTracker::default();
+        let mut log = CheckLog::default();
+        let start = 1_700_000_000_000;
+        let first_obs = meeting(start);
+        let first = log
+            .next(&check(&first_obs, &tracker), start)
+            .expect("起動の最初");
+        assert_eq!(first["changed"], true);
+        assert_eq!(
+            first["browser"]["processes"][0]["tabs"][0]["frames"][0]["notifiedAtMs"],
+            start
+        );
+
+        let later = start + 5_000;
+        let later_obs = meeting(later);
+        assert!(
+            log.next(&check(&later_obs, &tracker), later).is_none(),
+            "通知の時刻だけでは書かない"
+        );
+
+        let beat_at = start + CHECK_HEARTBEAT_MS;
+        let beat_obs = meeting(beat_at);
+        let beat = log
+            .next(&check(&beat_obs, &tracker), beat_at)
+            .expect("60 秒の定期");
+        assert_eq!(beat["changed"], false);
+        assert_eq!(
+            beat["browser"]["processes"][0]["tabs"][0]["frames"][0]["notifiedAtMs"],
+            beat_at
+        );
+
+        let mut moved = meeting(beat_at);
+        moved.browser.as_mut().unwrap().processes[0].tabs[0].frames[0].host =
+            "teams.microsoft.com".into();
+        let edited = log
+            .next(&check(&moved, &tracker), beat_at + 1_000)
+            .expect("ホストが変わったら書く");
+        assert_eq!(edited["changed"], true);
     }
 }

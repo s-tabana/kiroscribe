@@ -100,18 +100,18 @@ Kiroscribe は、不具合の原因を調べるために、アプリの動き（
 
 ### 録音が止まった経路
 
-録音が止まったときは、ログに `recording.stopping` が 1 行あります。`fields.reason` が、止めた経路です。
+録音が止まったときは、ログに `recording.stopping` が 1 行あります。`fields.reason` が、止めた経路です。アプリが強制終了したときなどは残りません。
 
 | reason | 経路 |
 | --- | --- |
-| `userMain` | メインウィンドウの「停止」 |
-| `userPopup` | ポップアップの「停止」 |
+| `userMain` | メイン画面の「停止」 |
 | `userTray` | トレイの「録音を停止」 |
-| `userOther` | 上の 3 つ以外の画面からの停止 |
+| `userPopup` | ポップアップの「停止」 |
+| `userOther` | そのほかの画面からの停止 |
 | `meetingEnded` | 会議の終了による自動停止 |
-| `checkStop` | 長い録音の確認で「止める」 |
+| `checkStop` | 1 時間を超えた確認で「止める」と答えた |
 | `checkUnanswered` | その確認に答えがなかった |
-| `authError` | 文字起こしの API が 401 または 403 を返した |
+| `authError` | 文字起こしの API が HTTP 401 または 403 を返して止めた |
 | `deviceLost` | マイクを開き直せなかった |
 | `appQuit` | アプリの終了 |
 
