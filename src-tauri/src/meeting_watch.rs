@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use kiroscribe_core::browser_signals::{
     list_running_processes, BrowserSignalWatcher, BrowserView, ExtensionNotices,
 };
@@ -315,8 +315,9 @@ pub(crate) struct Check<'a> {
 
 /// 会議の検出の判定の様子を、ログに書く形にする。なぜ録音を始めた・始めなかったかが後から分かるように、
 /// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
-/// マイクの使用状況の記録（開けたか、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分、
+/// マイクの使用状況の記録（開けたか、件数、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分、
 /// この起動で Start か Stop が変わった記録）、マイクの許可、入力デバイスの録音セッションを入れる。
+/// 返した値には一覧を含める。書いた行に一覧を残すかは [`CheckLog`] が決める。
 /// 窓やタブの題は入れない。
 /// 録音セッションのログは、その回に読んだ結果である。判定の理由は、読めなかったときは直前の結果に合わせる。
 /// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
@@ -443,16 +444,42 @@ fn e2e_slack_started_ms() -> Option<i64> {
 /// 判定の様子を書くかどうかを決める: ログに残る値（経過秒と、最上位の `changed` を除く）が変わったときと、
 /// 前に書いてから一定の時間（[`CHECK_HEARTBEAT_MS`]）がたったとき。
 /// `micStore.changed` が変わったときも、その時点で書く。
+/// 日付が変わったときと、「詳しい記録」を始めたときも、その時点で書く。
+/// `micStore.entries` は、この起動の最初、日付が変わってから最初、「詳しい記録」を始めた直後、
+/// 一覧の中身（経過秒を除く）が変わったときだけ残す。比べる値には、行に書かないときも一覧の中身を含める。
 #[derive(Default)]
 pub(crate) struct CheckLog {
     last_key: Option<Value>,
     last_written_ms: i64,
+    last_written_day: Option<NaiveDate>,
+    /// いまオンになっている「詳しい記録」のあいだに、一覧を書いたか
+    verbose_listed: bool,
+}
+
+fn local_day(now_ms: i64) -> NaiveDate {
+    let millis = u64::try_from(now_ms).unwrap_or(0);
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis);
+    chrono::DateTime::<Local>::from(time).date_naive()
+}
+
+fn mic_entries(value: &Value) -> Option<&Vec<Value>> {
+    value.pointer("/micStore/entries").and_then(Value::as_array)
+}
+
+fn omit_mic_entries(fields: &mut Value) {
+    if let Some(store) = fields.get_mut("micStore").and_then(Value::as_object_mut) {
+        store.remove("entries");
+    }
 }
 
 impl CheckLog {
     /// 書くなら、ログに残る形にした値を返す。
-    /// 変わったかは、書いたあとに残る値で決める。上限で落ちる欄の変化では、変わったことにしない。
+    /// 変わったかは、一覧を行に残す前の値で決める。上限で落ちる欄の変化では、変わったことにしない。
+    /// 一覧を書いた次の行で一覧が無いことだけでは、変わったことにしない。
     pub(crate) fn next(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
+        if !check.verbose {
+            self.verbose_listed = false;
+        }
         let heartbeat = if check.verbose {
             CHECK_HEARTBEAT_VERBOSE_MS
         } else {
@@ -464,13 +491,31 @@ impl CheckLog {
         let fields = kiroscribe_core::debug_log::sanitize_value(fields);
         let key = kiroscribe_core::debug_log::stable_fields(&fields);
         let changed = self.last_key.as_ref() != Some(&key);
-        if !changed && now - self.last_written_ms < heartbeat {
+        let day = local_day(now);
+        let day_changed = self.last_written_day.is_some_and(|written| written != day);
+        let verbose_start = check.verbose && !self.verbose_listed;
+        let heartbeat_due = self.last_key.is_some() && now - self.last_written_ms >= heartbeat;
+        if !changed && !day_changed && !verbose_start && !heartbeat_due {
             return None;
         }
+        let include_list = self.last_key.is_none()
+            || day_changed
+            || verbose_start
+            || self
+                .last_key
+                .as_ref()
+                .is_some_and(|previous| mic_entries(previous) != mic_entries(&key));
+        let mut fields = fields;
+        if !include_list {
+            omit_mic_entries(&mut fields);
+        }
+        fields["changed"] = json!(changed);
         self.last_key = Some(key);
         self.last_written_ms = now;
-        let mut fields = fields;
-        fields["changed"] = json!(changed);
+        self.last_written_day = Some(day);
+        if check.verbose && include_list {
+            self.verbose_listed = true;
+        }
         Some(fields)
     }
 }
@@ -722,6 +767,7 @@ pub fn export_record(app: &AppHandle) -> MeetingRecord {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
     use kiroscribe_core::meetings::MicUser;
 
     use super::*;
@@ -784,6 +830,8 @@ mod tests {
         assert_eq!(normal["app"], Value::Null);
         assert_eq!(normal["phase"], "idle");
         assert_eq!(normal["micStore"]["opened"], true);
+        assert_eq!(normal["micStore"]["entryCount"], 1);
+        assert_eq!(normal["micStore"]["total"], 1);
         let slack = &normal["micStore"]["entries"][0];
         assert_eq!(slack["name"], "slack.exe");
         assert_eq!(
@@ -865,6 +913,10 @@ mod tests {
         let first = log.next(&check(false), 1_000_000).expect("最初は書く");
         assert_eq!(first["changed"], true);
         assert!(
+            first["micStore"]["entries"].is_array(),
+            "起動の最初は一覧を書く"
+        );
+        assert!(
             log.next(&check(false), 1_002_000).is_none(),
             "様子が同じなら書かない"
         );
@@ -873,6 +925,15 @@ mod tests {
             .next(&check(false), 1_060_000)
             .expect("60 秒たったら書く");
         assert_eq!(beat["changed"], false);
+        assert!(
+            beat["micStore"].get("entries").is_none(),
+            "中身が同じ定期の行には一覧を書かない"
+        );
+        assert_eq!(
+            beat["micStore"]["entryCount"],
+            first["micStore"]["entryCount"]
+        );
+        assert_eq!(beat["verdict"], first["verdict"]);
 
         let changed = Observation::default();
         let check2 = Check {
@@ -886,10 +947,11 @@ mod tests {
             changed: &[],
             changed_total: 0,
         };
-        assert_eq!(
-            log.next(&check2, 1_062_000).unwrap()["changed"],
-            true,
-            "変わったらすぐ書く"
+        let changed_line = log.next(&check2, 1_062_000).unwrap();
+        assert_eq!(changed_line["changed"], true, "変わったらすぐ書く");
+        assert!(
+            changed_line["micStore"].get("entries").is_none(),
+            "一覧の中身が同じなら、ほかの変化では一覧を書かない"
         );
 
         let mut verbose_log = CheckLog::default();
@@ -1217,6 +1279,306 @@ mod tests {
             )
             .is_none(),
             "同じ値のあいだは行を足さない"
+        );
+    }
+
+    fn local_millis(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
+        chrono::Local
+            .with_ymd_and_hms(year, month, day, hour, min, sec)
+            .single()
+            .expect("ローカルの時刻")
+            .timestamp_millis()
+    }
+
+    /// 一覧は、起動の最初・日付の変わり目・詳しい記録の開始・中身の変化のときだけ書く。
+    /// 経過秒だけが進んでも書かない。判定の欄は、一覧の有無で変わらない。
+    // [LOG-005][LOG-010]
+    #[test]
+    fn the_mic_list_is_written_only_when_it_is_needed() {
+        fn check<'a>(
+            verbose: bool,
+            current: &'a MicStore,
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: Some(current),
+                own_exe: None,
+                tracker,
+                verbose,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+        let observation = observation();
+        let store = store();
+        let tracker = MeetingTracker::default();
+        let evening = local_millis(2026, 12, 3, 23, 59, 50);
+        let mut log = CheckLog::default();
+        let first = log
+            .next(&check(false, &store, &observation, &tracker), evening)
+            .expect("起動の最初");
+        assert!(first["micStore"]["entries"].is_array());
+        assert_eq!(first["changed"], true);
+        assert!(
+            log.next(
+                &check(false, &store, &observation, &tracker),
+                evening + 5_000
+            )
+            .is_none(),
+            "経過秒だけでは書かない"
+        );
+
+        let midnight = local_millis(2026, 12, 4, 0, 0, 10);
+        assert!(
+            midnight - evening < CHECK_HEARTBEAT_MS,
+            "定期の間隔より短いこと"
+        );
+        let dated = log
+            .next(&check(false, &store, &observation, &tracker), midnight)
+            .expect("日付が変わったら書く");
+        assert_eq!(dated["changed"], false);
+        assert!(
+            dated["micStore"]["entries"].is_array(),
+            "日付の変わり目は一覧を書く"
+        );
+        assert_eq!(dated["verdict"], first["verdict"]);
+        assert_eq!(dated["phase"], first["phase"]);
+
+        let started = log
+            .next(
+                &check(true, &store, &observation, &tracker),
+                midnight + 5_000,
+            )
+            .expect("詳しい記録を始めたら書く");
+        assert_eq!(started["changed"], false);
+        assert!(started["micStore"]["entries"].is_array());
+        assert!(
+            log.next(
+                &check(true, &store, &observation, &tracker),
+                midnight + 10_000
+            )
+            .is_none(),
+            "詳しい記録の開始のあと、中身が同じなら足さない"
+        );
+        let verbose_at = midnight + 5_000;
+        let verbose_beat = log
+            .next(
+                &check(true, &store, &observation, &tracker),
+                verbose_at + CHECK_HEARTBEAT_VERBOSE_MS,
+            )
+            .expect("詳しい記録の定期");
+        assert!(verbose_beat["micStore"].get("entries").is_none());
+
+        let after_beat = verbose_at + CHECK_HEARTBEAT_VERBOSE_MS;
+        assert!(
+            log.next(
+                &check(false, &store, &observation, &tracker),
+                after_beat + 1_000
+            )
+            .is_none(),
+            "詳しい記録を切っても、中身が同じならその場では書かない"
+        );
+        let again = log
+            .next(
+                &check(true, &store, &observation, &tracker),
+                after_beat + 2_000,
+            )
+            .expect("詳しい記録を再び始めたら書く");
+        assert!(again["micStore"]["entries"].is_array());
+
+        let mut moved = store.clone();
+        moved.entries[0].last_stop = Some(1);
+        let edited = log
+            .next(
+                &check(true, &moved, &observation, &tracker),
+                after_beat + 3_000,
+            )
+            .expect("一覧の中身が変わったら書く");
+        assert_eq!(edited["changed"], true);
+        assert!(edited["micStore"]["entries"].is_array());
+        assert_eq!(edited["micStore"]["entries"][0]["stop"], "1");
+        assert_eq!(edited["verdict"], first["verdict"]);
+    }
+
+    /// 一覧を省いても、会議の判定とその記録は変わらない。
+    // [LOG-005]
+    #[test]
+    fn omitting_the_mic_list_does_not_change_the_meeting_verdict() {
+        let observation = observation();
+        let store = store();
+        let run = |log_between: bool| {
+            let mut tracker = MeetingTracker::default();
+            let first = tracker.observe(&observation, None, 10_000);
+            if log_between {
+                let check = Check {
+                    observation: &observation,
+                    store: Some(&store),
+                    own_exe: None,
+                    tracker: &tracker,
+                    verbose: false,
+                    consent: None,
+                    capture: None,
+                    changed: &[],
+                    changed_total: 0,
+                };
+                let mut log = CheckLog::default();
+                let phase = tracker.phase();
+                let line = log.next(&check, 10_000).expect("最初は書く");
+                let full = check_fields(&check, Some(10_000));
+                assert_eq!(line["verdict"], full["verdict"]);
+                assert_eq!(line["why"], full["why"]);
+                assert_eq!(line["phase"], full["phase"]);
+                assert_eq!(line["micInUse"], full["micInUse"]);
+                assert_eq!(tracker.phase(), phase);
+            }
+            (
+                first,
+                tracker.observe(&observation, None, 12_000),
+                tracker.phase(),
+            )
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    /// 一覧を除いた 1 行は、一覧を入れた行より小さく、2 KiB を超えない。
+    // [LOG-005]
+    #[test]
+    fn a_line_without_the_mic_list_stays_small() {
+        use kiroscribe_core::browser_signals::{
+            BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+        };
+        use kiroscribe_core::debug_log::{DebugLog, Level, Source};
+        use kiroscribe_core::mic_store::{
+            capture_report, CaptureSample, ConsentToken, MicConsent, MicEntry,
+        };
+        use kiroscribe_core::slack_log::{SlackLineKind, SlackView};
+
+        let names = [
+            "slack.exe",
+            "discord.exe",
+            "zoom.exe",
+            "chrome.exe",
+            "ms-teams.exe",
+        ];
+        let mut entries: Vec<MicEntry> = (0..24)
+            .map(|index| MicEntry {
+                id: format!(
+                    r"C:\Program Files\App{index}\{}",
+                    names[index % names.len()]
+                ),
+                last_start: 134_402_000_000_000_000 + index as u64,
+                last_stop: Some(134_402_100_000_000_000),
+            })
+            .collect();
+        entries.push(MicEntry {
+            id: r"C:\Program Files\VoiceHost\voicehost.exe".into(),
+            last_start: 1,
+            last_stop: Some(2),
+        });
+        let store = MicStore {
+            opened: true,
+            entries,
+        };
+        let mut observation = Observation {
+            mic_users: vec![MicUser {
+                id: r"C:\Program Files\Discord\Discord.exe".into(),
+                in_use: true,
+            }],
+            slack: Some(SlackView::log_room(
+                SlackLineKind::Join,
+                "2026-12-04T00:00:00.000Z",
+                true,
+            )),
+            browser: Some(BrowserView {
+                processes: vec![BrowserProcessSnap {
+                    exe: "chrome.exe".into(),
+                    pid: 100,
+                    started_at: "2026-12-04T00:00:00.000Z".into(),
+                    ended: false,
+                    hello_version: Some("0.5.6".into()),
+                    tabs: vec![BrowserTabSnap {
+                        tab_id: 1,
+                        frames: vec![BrowserFrameSnap {
+                            frame_id: 0,
+                            host: "meet.google.com".into(),
+                            mic_count: 1,
+                            connection_count: 1,
+                            notified_at_ms: 1_700_000_000_000,
+                        }],
+                    }],
+                }],
+            }),
+            ..Observation::default()
+        };
+        observation.at_ms = 1_700_000_000_000;
+        let consent = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Deny,
+            hklm: ConsentToken::Absent,
+            hklm_non_packaged: ConsentToken::Unreadable,
+        };
+        let capture = capture_report(
+            &[
+                CaptureSample {
+                    process: r"C:\Program Files\Discord\Discord.exe".into(),
+                    pid: Some(9),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: "audacity.exe".into(),
+                    pid: Some(3),
+                    state: 0,
+                },
+            ],
+            false,
+            false,
+        );
+        let tracker = MeetingTracker::default();
+        let check = Check {
+            observation: &observation,
+            store: Some(&store),
+            own_exe: None,
+            tracker: &tracker,
+            verbose: true,
+            consent: Some(&consent),
+            capture: Some(&capture),
+            changed: &[],
+            changed_total: 0,
+        };
+        let mut log = CheckLog::default();
+        let now = local_millis(2026, 12, 4, 12, 0, 0);
+        let full = log.next(&check, now).expect("起動の最初は一覧がある");
+        assert!(full["micStore"]["entries"].as_array().unwrap().len() >= 24);
+        assert_eq!(full["micStore"]["entryCount"], 24);
+        assert_eq!(full["micStore"]["total"], 25);
+        let summary = log
+            .next(&check, now + CHECK_HEARTBEAT_VERBOSE_MS)
+            .expect("詳しい記録の定期");
+        assert!(summary["micStore"].get("entries").is_none());
+        assert_eq!(summary["micStore"]["entryCount"], 24);
+        assert_eq!(summary["verdict"], full["verdict"]);
+        assert_eq!(summary["phase"], full["phase"]);
+
+        let line_len = |fields: &Value| {
+            let dir = tempfile::tempdir().unwrap();
+            let written = DebugLog::open(dir.path()).unwrap();
+            written.write(Level::Info, Source::App, "meeting.check", fields.clone());
+            let text = std::fs::read_to_string(written.files()[0].clone()).unwrap();
+            text.lines().next().unwrap().len()
+        };
+        let full_bytes = line_len(&full);
+        let summary_bytes = line_len(&summary);
+        assert!(
+            summary_bytes < 2 * 1024,
+            "一覧を除いた行は {summary_bytes} バイト（一覧ありは {full_bytes} バイト）"
+        );
+        assert!(
+            full_bytes > summary_bytes + 2 * 1024,
+            "一覧が行の大半であること（要約 {summary_bytes}、一覧あり {full_bytes}）"
         );
     }
 }
