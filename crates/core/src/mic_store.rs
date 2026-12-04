@@ -90,7 +90,9 @@ pub struct MicStoreReport {
     pub opened: bool,
     /// 記録の件数（会議アプリに見えないものも含む）
     pub total: usize,
-    /// 会議アプリ・ブラウザに見える記録
+    /// 会議アプリ・ブラウザに見える記録の件数。一覧を書かない行でも残す
+    pub entry_count: usize,
+    /// 会議アプリ・ブラウザに見える記録。呼び出し側が省くことがある
     pub entries: Vec<MicEntryReport>,
     /// この起動の間に Start か Stop が変わった記録の件数（一覧を短くしたときも、切る前の数）
     #[serde(skip_serializing_if = "is_zero")]
@@ -502,9 +504,11 @@ fn report_with(
         })
         .collect();
     entries.sort_by(|a, b| (&a.name, &a.location).cmp(&(&b.name, &b.location)));
+    let entry_count = entries.len();
     MicStoreReport {
         opened: store.opened,
         total: store.entries.len(),
+        entry_count,
         entries,
         changed_total: changed_total.max(changed.len()),
         changed: changed.to_vec(),
@@ -737,6 +741,8 @@ mod tests {
             .map(|entry| entry["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["discord.exe", "slack.exe"]);
+        assert_eq!(fields["micStore"]["entryCount"], names.len());
+        assert_eq!(fields["micStore"]["total"], 3);
         assert_eq!(fields["micStore"]["changedTotal"], 2);
         assert_eq!(
             fields["micStore"]["changed"],
