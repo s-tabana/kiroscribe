@@ -187,6 +187,22 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     assert!(!h.debug_log_events("recording.error").is_empty());
     *h.fixture.api.transcription_status.lock().unwrap() = None;
 
+    *h.fixture.api.transcription_status.lock().unwrap() = Some(403);
+    let forbidden = h.note("権限が無い", "");
+    h.ok("start_recording", json!({ "noteId": forbidden }));
+    wait_until("403 で停止", || (h.recording_state() == "idle").then_some(()));
+    expect_stop(&h, "authError", &forbidden, None, &mut seen);
+    *h.fixture.api.transcription_status.lock().unwrap() = None;
+
+    let lost = h.note("マイクを失う", "");
+    h.ok("start_recording", json!({ "noteId": lost }));
+    let handle = h.app.handle().clone();
+    tauri::async_runtime::block_on(async move {
+        crate::recording::lose_microphone_for_test(&handle).await;
+    });
+    wait_until("マイクを失って停止", || (h.recording_state() == "idle").then_some(()));
+    expect_stop(&h, "deviceLost", &lost, None, &mut seen);
+
     let quitting = h.note("終了で止める", "");
     h.ok("start_recording", json!({ "noteId": quitting }));
     let handle = h.app.handle().clone();

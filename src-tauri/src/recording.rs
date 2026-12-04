@@ -90,6 +90,9 @@ struct ActiveRecording {
     stats: Arc<TranscriptionStats>,
     /// 文字起こしのあるノートで始めた録音なら、そのときに足した区切りの ID
     resumed_break: Option<i64>,
+    /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
+    #[cfg(test)]
+    sink: Arc<TauriSink>,
 }
 
 impl ActiveRecording {
@@ -531,6 +534,8 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
         note_id: note_id.clone(),
         last_speech: last_speech.clone(),
     });
+    #[cfg(test)]
+    let sink_for_test = Arc::clone(&sink);
     // 文字起こしのあるノートで始めるときは、始める位置に区切りを付ける（新しい発話は、この時刻より後に始まる）
     let resumed_break = state.db().add_break_if_resumed(&note_id, now_ms())?;
     let session = match RecordingSession::start(
@@ -578,6 +583,8 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
         check: RecordingCheck::default(),
         stats,
         resumed_break: resumed_break.map(|added| added.id),
+        #[cfg(test)]
+        sink: sink_for_test,
     };
     let status = recording.status();
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
@@ -790,6 +797,19 @@ pub async fn stop_by_user(app: &AppHandle, reason: StopReason) -> RecordingStatu
 #[tauri::command]
 pub async fn stop_recording(app: AppHandle, webview: tauri::Webview<Runtime>) -> CmdResult<RecordingStatus> {
     Ok(stop_by_user(&app, StopReason::from_label(webview.label())).await)
+}
+
+/// マイクを開き直せなかったときと同じ受け口で、録音を止める。
+#[cfg(test)]
+pub async fn lose_microphone_for_test(app: &AppHandle) {
+    let sink = {
+        let recorder = app.state::<RecorderState>();
+        let active = recorder.active.lock().await;
+        Arc::clone(&active.as_ref().expect("録音中").sink)
+    };
+    sink.on_capture_failed(
+        "自分の音声デバイスを開き直せなかったため、録音を停止しました: 開き直せません".into(),
+    );
 }
 
 #[cfg(test)]
