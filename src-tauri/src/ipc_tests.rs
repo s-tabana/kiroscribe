@@ -717,7 +717,7 @@ fn samples_keep_only_what_the_type_check_needs() {
         "state": "recording",
         "kind": "googleMeet",
         "title": "週次定例",
-        "model": "gpt-4o-transcribe",
+        "model": "gpt-transcribe",
         "createdAt": 1_800_000_000_000_i64,
         "enhancedNotes": null,
         "sources": ["me", "them"],

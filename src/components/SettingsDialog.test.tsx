@@ -87,30 +87,22 @@ describe("SettingsDialog", () => {
     expect(select).toHaveValue("claude-fable-5-2");
   });
 
-  it("[SET-008] 文字起こしのモデルも一覧から選んで保存できる", async () => {
+  it("[SET-008] 文字起こしのモデルは gpt-transcribe だけを選べる", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
 
     const select = await screen.findByLabelText("モデル");
     expect(select).toHaveValue("gpt-transcribe");
     const options = within(select).getAllByRole("option") as HTMLOptionElement[];
-    expect(options.map((option) => option.value)).toEqual([
-      "gpt-transcribe",
-      "gpt-4o-transcribe",
-      "gpt-4o-mini-transcribe",
-      "whisper-1",
+    expect(options.map((option) => [option.value, option.textContent])).toEqual([
+      ["gpt-transcribe", "gpt-transcribe（標準）"],
     ]);
 
-    await user.selectOptions(select, "gpt-4o-transcribe");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
-    await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-4o-transcribe"));
-
-    await user.selectOptions(select, "gpt-4o-mini-transcribe");
-    await user.click(screen.getByRole("button", { name: "設定を保存" }));
-    await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-4o-mini-transcribe"));
+    await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-transcribe"));
   });
 
-  it("[SET-008][SET-009] 一覧にない保存済みのモデルは、そのまま選択肢に出して保持する", async () => {
+  it("[SET-008][SET-009] 一覧にない Claude のモデルは残し、文字起こしの知らない名前は gpt-transcribe にする", async () => {
     const user = userEvent.setup();
     const { backend, saveSettings } = setup({ claudeModel: "claude-opus-4-8", transcriptionModel: "my-transcriber" });
 
@@ -120,15 +112,17 @@ describe("SettingsDialog", () => {
     expect(options).toHaveLength(5);
     expect(options[4]).toHaveValue("claude-opus-4-8");
     expect(options[4]).toHaveTextContent("claude-opus-4-8");
-    expect(screen.getByLabelText("モデル")).toHaveValue("my-transcriber");
+    const transcription = screen.getByLabelText("モデル");
+    expect(transcription).toHaveValue("gpt-transcribe");
+    expect(within(transcription).getAllByRole("option")).toHaveLength(1);
 
-    // ほかの設定を変えて保存しても、別のモデルに置き換わらない
+    // ほかの設定を変えて保存しても、Claude の知らないモデルは残る。文字起こしは gpt-transcribe のまま
     await user.type(screen.getByLabelText("議事録での自分の呼び名"), "田花");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(saveSettings).toHaveBeenCalledOnce());
     const saved = await backend.getSettings();
     expect(saved.claudeModel).toBe("claude-opus-4-8");
-    expect(saved.transcriptionModel).toBe("my-transcriber");
+    expect(saved.transcriptionModel).toBe("gpt-transcribe");
     expect(saved.myName).toBe("田花");
 
     // 一覧のモデルに選び直すと、一覧にない値は選択肢から消える

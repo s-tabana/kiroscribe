@@ -31,7 +31,7 @@ before(async () => {
 });
 after(() => server.stop());
 
-function transcribe({ key = OPENAI_KEY, file = wav(), fields = { model: "gpt-4o-transcribe", language: "ja" } } = {}) {
+function transcribe({ key = OPENAI_KEY, file = wav(), fields = { model: "gpt-transcribe", "languages[]": "ja" } } = {}) {
   const form = new FormData();
   if (file) form.set("file", new Blob([file], { type: "audio/wav" }), "audio.wav");
   for (const [name, value] of Object.entries(fields)) form.set(name, value);
@@ -77,14 +77,14 @@ function sseEvents(text) {
 
 test("文字起こし: multipart を受け取り、文字と記録を返す", async () => {
   const before = server.transcriptions.length;
-  const response = await transcribe({ fields: { model: "gpt-4o-transcribe", language: "ja", prompt: "直前の発話" } });
+  const response = await transcribe({ fields: { model: "gpt-transcribe", "languages[]": "ja", prompt: "直前の発話" } });
   assert.equal(response.status, 200);
   assert.match((await response.json()).text, /^模擬の文字起こし \d+。$/);
 
   const recorded = server.transcriptions.at(-1);
   assert.equal(server.transcriptions.length, before + 1);
   assert.equal(recorded.headers.authorization, `Bearer ${OPENAI_KEY}`);
-  assert.deepEqual(recorded.multipart.fields, { model: "gpt-4o-transcribe", language: "ja", prompt: "直前の発話" });
+  assert.deepEqual(recorded.multipart.fields, { model: "gpt-transcribe", "languages[]": "ja", prompt: "直前の発話" });
   const file = recorded.multipart.files.file;
   assert.equal(file.filename, "audio.wav");
   assert.equal(file.contentType, "audio/wav");
@@ -304,12 +304,12 @@ test("知らない宛先は 404 で、記録には残る", async () => {
 
 test("multipart の解析: 引用符つきの境界と、空のファイル", () => {
   const body = Buffer.from(
-    '--b1\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n' +
+    '--b1\r\nContent-Disposition: form-data; name="model"\r\n\r\ngpt-transcribe\r\n' +
       '--b1\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n\r\n' +
       "--b1--\r\n",
   );
   const parsed = parseMultipart(body, 'multipart/form-data; boundary="b1"');
-  assert.deepEqual(parsed.fields, { model: "whisper-1" });
+  assert.deepEqual(parsed.fields, { model: "gpt-transcribe" });
   assert.equal(parsed.files.file.data.length, 0);
   assert.equal(parseMultipart(body, "application/json"), null);
   assert.equal(describeWav(Buffer.from("short")), null);
