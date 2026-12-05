@@ -136,6 +136,7 @@ fn user_name_start(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// ローカルのパスを伏せる。利用者のフォルダの名前は `<user>`、その続きと別のドライブのパスは `<path>`。
 /// 名前に日本語や空白が入っていても、区切りが `\\` と書かれたパス（JSON などの中の文字列）でも伏せる。
+/// Windows のパスは `\` と `/` のどちらが混ざっていても続きを伏せ、`\\?\UNC\`・`\\.\UNC\` と `%名前%\` も対象にする。
 fn mask_local_paths(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -164,19 +165,16 @@ struct PathHit {
 }
 
 fn mask_path_at(text: &str, i: usize) -> Option<PathHit> {
+    let windows_user = text.as_bytes().get(i) == Some(&b'\\');
     try_drive(text, i)
-        .or_else(|| try_user_at_separator(text, i))
+        .or_else(|| try_user_at_separator(text, i, windows_user))
         .or_else(|| try_unc(text, i))
+        .or_else(|| try_env_path(text, i))
 }
 
 fn try_drive(text: &str, i: usize) -> Option<PathHit> {
     let bytes = text.as_bytes();
-    if !is_boundary(bytes, i)
-        || !bytes
-            .get(i)
-            .copied()
-            .is_some_and(|b| b.is_ascii_alphabetic())
-    {
+    if !is_boundary(bytes, i) || !bytes.get(i).copied().is_some_and(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     if bytes.get(i + 1) != Some(&b':') {
@@ -190,14 +188,13 @@ fn try_drive(text: &str, i: usize) -> Option<PathHit> {
     // すでに `<user>` にしてある名前は、もう一度 Users 以下を別のパスとして伏せない。
     if let Some(name_start) = user_name_start(bytes, sep_at) {
         if text[name_start..].starts_with("<user>") {
-            return masked_user_rest(text, name_start);
+            return masked_user_rest(text, name_start, true);
         }
     }
-    if let Some(hit) = try_user_at_separator(text, sep_at) {
+    if let Some(hit) = try_user_at_separator(text, sep_at, true) {
         return Some(hit);
     }
-    let backslash = bytes[sep_at] == b'\\';
-    let end = consume_path_body(text, after_sep, backslash);
+    let end = consume_path_body(text, after_sep, true);
     if end <= after_sep {
         return None;
     }
@@ -214,15 +211,47 @@ fn try_unc(text: &str, i: usize) -> Option<PathHit> {
     if !is_boundary(bytes, i) || bytes.get(i) != Some(&b'\\') {
         return None;
     }
+    if let Some(body) = device_unc_body(bytes, i) {
+        return unc_hit(text, i, body);
+    }
     let after = skip_separators(bytes, i);
     if after.saturating_sub(i) < 2 {
         return None;
     }
-    let end = consume_path_body(text, after, true);
-    if end <= after {
+    unc_hit(text, i, after)
+}
+
+/// `\\?\UNC\` と `\\.\UNC\`（`GetFinalPathNameByHandleW` の `VOLUME_NAME_DOS` など）の本文の位置。
+/// 区切りが続いていても読む。UNC でなければ `None`。
+fn device_unc_body(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut j = skip_separators(bytes, i);
+    if j.saturating_sub(i) < 2 {
         return None;
     }
-    let prefix = &text[i..after];
+    if !matches!(bytes.get(j), Some(b'?') | Some(b'.')) {
+        return None;
+    }
+    j += 1;
+    if !bytes.get(j).copied().is_some_and(is_separator) {
+        return None;
+    }
+    j = skip_separators(bytes, j);
+    if j + 3 > bytes.len() || !bytes[j..j + 3].eq_ignore_ascii_case(b"UNC") {
+        return None;
+    }
+    j += 3;
+    if !bytes.get(j).copied().is_some_and(is_separator) {
+        return None;
+    }
+    Some(skip_separators(bytes, j))
+}
+
+fn unc_hit(text: &str, i: usize, body: usize) -> Option<PathHit> {
+    let end = consume_path_body(text, body, true);
+    if end <= body {
+        return None;
+    }
+    let prefix = &text[i..body];
     Some(PathHit {
         start: i,
         end,
@@ -230,32 +259,95 @@ fn try_unc(text: &str, i: usize) -> Option<PathHit> {
     })
 }
 
-/// 名前がすでに `<user>` のとき。続きが未伏せなら `<path>` にし、伏せ済みなら変えない。
-/// ドライブの `Users` と、`/home`・`/Users` のどちらからも使う。
-fn masked_user_rest(text: &str, name_start: usize) -> Option<PathHit> {
+/// `%名前%` が区切りで続く、展開される前のパス。`%HOMEDRIVE%%HOMEPATH%\` のように名前が続いても、先頭から一つのパスにする。
+fn try_env_path(text: &str, i: usize) -> Option<PathHit> {
     let bytes = text.as_bytes();
-    let after_name = name_start + "<user>".len();
-    if after_name >= bytes.len() || !is_separator(bytes[after_name]) {
+    if !is_boundary(bytes, i) || bytes.get(i) != Some(&b'%') {
         return None;
     }
-    let after_seps = skip_separators(bytes, after_name);
-    if text[after_seps..].starts_with("<path>") {
+    let mut j = i;
+    let mut saw_name = false;
+    loop {
+        if bytes.get(j) != Some(&b'%') {
+            break;
+        }
+        let mut k = j + 1;
+        let Some(first) = bytes.get(k).copied() else {
+            break;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            break;
+        }
+        k += 1;
+        while bytes.get(k).copied().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            k += 1;
+        }
+        if bytes.get(k) != Some(&b'%') {
+            break;
+        }
+        j = k + 1;
+        saw_name = true;
+    }
+    if !saw_name || !bytes.get(j).copied().is_some_and(is_separator) {
         return None;
     }
-    let backslash = bytes[after_name] == b'\\';
-    let body_end = consume_path_body(text, after_seps, backslash);
-    if body_end <= after_seps {
+    let body = skip_separators(bytes, j);
+    let end = consume_path_body(text, body, true);
+    if end <= body {
         return None;
     }
     Some(PathHit {
-        start: after_seps,
-        end: body_end,
+        start: i,
+        end,
         replacement: "<path>".into(),
     })
 }
 
+/// 名前がすでに `<user>` のとき。続きが未伏せなら `<path>` にし、伏せ済みか続きが無ければ、その範囲をそのまま進める。
+/// `None` にすると走査が区切りへ戻り、二重の区切りを別のパスとして読む。
+/// ドライブの `Users` と、`/home`・`/Users` のどちらからも使う。
+fn masked_user_rest(text: &str, name_start: usize, windows: bool) -> Option<PathHit> {
+    const USER: &str = "<user>";
+    if !text[name_start..].starts_with(USER) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let after_name = name_start + USER.len();
+    if after_name >= bytes.len() || !is_separator(bytes[after_name]) {
+        return Some(PathHit {
+            start: name_start,
+            end: after_name,
+            replacement: USER.into(),
+        });
+    }
+    let after_seps = skip_separators(bytes, after_name);
+    const PATH: &str = "<path>";
+    if text[after_seps..].starts_with(PATH) {
+        let end = after_seps + PATH.len();
+        return Some(PathHit {
+            start: name_start,
+            end,
+            replacement: text[name_start..end].to_string(),
+        });
+    }
+    let body_end = consume_path_body(text, after_seps, windows);
+    if body_end <= after_seps {
+        return Some(PathHit {
+            start: name_start,
+            end: after_name,
+            replacement: USER.into(),
+        });
+    }
+    Some(PathHit {
+        start: after_seps,
+        end: body_end,
+        replacement: PATH.into(),
+    })
+}
+
 /// `at` が利用者のフォルダの区切りなら、名前を `<user>` にし、続きがあれば `<path>` にする。
-fn try_user_at_separator(text: &str, at: usize) -> Option<PathHit> {
+/// `windows` のときは、続きの区切りに `\` と `/` の両方を使う。
+fn try_user_at_separator(text: &str, at: usize, windows: bool) -> Option<PathHit> {
     let bytes = text.as_bytes();
     let name_start = user_name_start(bytes, at)?;
     if name_start >= bytes.len() {
@@ -263,10 +355,9 @@ fn try_user_at_separator(text: &str, at: usize) -> Option<PathHit> {
     }
     // ドライブ以外でも、すでに `<user>` の続きは同じように伏せる。
     if text[name_start..].starts_with("<user>") {
-        return masked_user_rest(text, name_start);
+        return masked_user_rest(text, name_start, windows);
     }
-    let backslash = bytes[name_start - 1] == b'\\';
-    let name_end = consume_user_segment(text, name_start, backslash);
+    let name_end = consume_user_segment(text, name_start);
     if name_end <= name_start {
         return None;
     }
@@ -274,7 +365,7 @@ fn try_user_at_separator(text: &str, at: usize) -> Option<PathHit> {
     let mut replacement = String::from("<user>");
     if name_end < bytes.len() && is_separator(bytes[name_end]) {
         let after_seps = skip_separators(bytes, name_end);
-        let body_end = consume_path_body(text, after_seps, backslash);
+        let body_end = consume_path_body(text, after_seps, windows);
         if body_end > after_seps {
             replacement.push_str(&text[name_end..after_seps]);
             replacement.push_str("<path>");
@@ -303,56 +394,6 @@ fn next_char(text: &str, i: usize) -> Option<(usize, char)> {
     text[i..].chars().next().map(|c| (i + c.len_utf8(), c))
 }
 
-fn is_path_terminator(c: char) -> bool {
-    matches!(
-        c,
-        '"' | '\''
-            | '\n'
-            | '\r'
-            | '\t'
-            | '('
-            | ')'
-            | '（'
-            | '）'
-            | '<'
-            | '>'
-            | '|'
-            | '?'
-            | '#'
-            | '{'
-            | '}'
-            | '['
-            | ']'
-            | ','
-            | ';'
-            | '。'
-            | '、'
-            | '，'
-            | ':'
-    )
-}
-
-/// `i` より先、パスの終わりより前に、同じ種類の区切りがあるか。`://` が先なら URL として扱わない。
-fn separator_ahead(text: &str, i: usize, backslash: bool) -> bool {
-    let mut j = i;
-    while j < text.len() {
-        if text[j..].starts_with("://") {
-            return false;
-        }
-        let Some((next, c)) = next_char(text, j) else {
-            return false;
-        };
-        if is_path_terminator(c) {
-            return false;
-        }
-        if (backslash && c == '\\') || (!backslash && c == '/') {
-            return true;
-        }
-        j = next;
-    }
-    false
-}
-
 fn skip_whitespace(text: &str, mut i: usize) -> usize {
     while let Some((next, c)) = next_char(text, i) {
         if !c.is_whitespace() {
@@ -363,16 +404,59 @@ fn skip_whitespace(text: &str, mut i: usize) -> usize {
     i
 }
 
-fn scheme_before_terminator(text: &str, i: usize) -> bool {
-    let mut j = i;
+/// ファイル名に使えない文字、または `<user>`・`<path>` を壊さないための終わり。
+fn is_hard_terminator(c: char) -> bool {
+    matches!(c, '"' | '\n' | '\r' | '\t' | '<' | '>' | '|' | '?' | ':')
+}
+
+/// フォルダ名に使えるが、区切りが続かなければパスの終わりにする文字。
+fn is_soft_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\'' | '(' | ')' | '（' | '）' | '{' | '}' | '[' | ']' | '#' | ',' | ';' | '。' | '、' | '，' | '「' | '」'
+            | '『'
+            | '』'
+    )
+}
+
+/// 利用者の名前の終わり。区切り・引用符・改行で、括弧や `#` では終わらない。
+fn ends_user_name(c: char) -> bool {
+    matches!(c, '\\' | '/' | '"' | '\'' | '\n' | '\r' | '\t')
+}
+
+fn is_path_separator(c: char, windows: bool) -> bool {
+    c == '/' || (windows && c == '\\')
+}
+
+fn looks_like_drive(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
+    is_boundary(bytes, i)
+        && bytes.get(i).copied().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.get(i + 1) == Some(&b':')
+}
+
+fn looks_like_unc(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
+    is_boundary(bytes, i) && bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'\\')
+}
+
+/// 空白の後ろに、別のパスか URL があるか。あるときは、その空白から名前に含めない。
+/// 名前の続きのあとの `\\` は、この名前の区切り（JSON では区切りが二重になる）なので、ここでは止めない。
+fn user_whitespace_should_stop(text: &str, mut j: usize) -> bool {
+    if j >= text.len() {
+        return false;
+    }
+    if text[j..].starts_with("://") || looks_like_drive(text, j) || looks_like_unc(text, j) {
+        return true;
+    }
     while j < text.len() {
-        if text[j..].starts_with("://") {
+        if text[j..].starts_with("://") || looks_like_drive(text, j) {
             return true;
         }
         let Some((next, c)) = next_char(text, j) else {
-            return false;
+            break;
         };
-        if is_path_terminator(c) {
+        if ends_user_name(c) {
             return false;
         }
         j = next;
@@ -380,76 +464,129 @@ fn scheme_before_terminator(text: &str, i: usize) -> bool {
     false
 }
 
-fn consume_until_terminator(text: &str, mut i: usize) -> usize {
-    while let Some((next, c)) = next_char(text, i) {
-        if is_path_terminator(c) {
-            break;
-        }
-        i = next;
-    }
-    i
-}
-
-/// 利用者の名前。空白は、その先に同じ種類の区切りがあるときと、終わりまで名前が続くときに含める。
-fn consume_user_segment(text: &str, start: usize, backslash: bool) -> usize {
+/// 利用者の名前。区切り・引用符・改行までを名前にする。
+/// 空白の直後が別のドライブか `\\` か URL のとき、または空白のあとにドライブ文字があるときは、その空白の前で止める。
+fn consume_user_segment(text: &str, start: usize) -> usize {
     let mut i = start;
     while i < text.len() {
         let Some((next, c)) = next_char(text, i) else {
             break;
         };
-        if is_path_terminator(c) || c == '\\' || c == '/' {
+        if ends_user_name(c) {
             break;
         }
         if c.is_whitespace() {
             let after = skip_whitespace(text, next);
-            if separator_ahead(text, after, backslash) {
-                i = after;
-                continue;
+            if user_whitespace_should_stop(text, after) {
+                break;
             }
-            if !scheme_before_terminator(text, after) {
-                return consume_until_terminator(text, after);
-            }
-            break;
         }
         i = next;
     }
     i
 }
 
-/// 区切りのあとのパス。空白は、その先に同じ種類の区切りがあるときだけ含める。
-fn consume_path_body(text: &str, start: usize, backslash: bool) -> usize {
+/// `i` より先にパスの区切りがあるか。`://` が先なら URL として扱わない。
+/// フォルダ名に使える文字は、区切りを探すあいだ飛ばす。
+fn separator_before_hard_end(text: &str, mut j: usize, windows: bool) -> bool {
+    while j < text.len() {
+        if text[j..].starts_with("://") {
+            return false;
+        }
+        let Some((next, c)) = next_char(text, j) else {
+            return false;
+        };
+        if is_hard_terminator(c) {
+            return false;
+        }
+        if is_path_separator(c, windows) {
+            return true;
+        }
+        if c == '\\' || c == '/' {
+            return false;
+        }
+        j = next;
+    }
+    false
+}
+
+/// 空白の次が、拡張子で終わるファイル名なら、その終わりを返す。
+fn filename_token_end(text: &str, start: usize) -> Option<usize> {
+    if start >= text.len() || text[start..].starts_with("://") {
+        return None;
+    }
+    let mut j = start;
+    while j < text.len() {
+        if text[j..].starts_with("://") {
+            return None;
+        }
+        let (next, c) = next_char(text, j)?;
+        if c.is_whitespace() || is_hard_terminator(c) || c == '\\' || c == '/' {
+            break;
+        }
+        j = next;
+    }
+    if j <= start {
+        return None;
+    }
+    let token = &text[start..j];
+    let (stem, ext) = token.rsplit_once('.')?;
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 16
+        || !ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(j)
+}
+
+/// 区切りのあとのパス。
+/// `windows` のときは `\` と `/` の両方を区切りにする。
+/// 括弧や `#` などは、その先に区切りがあるときだけパスの続きにする。
+/// 空白は、その先に区切りがあるときと、次が拡張子で終わるファイル名のときに含める。
+fn consume_path_body(text: &str, start: usize, windows: bool) -> usize {
     let mut i = start;
     let mut saw_segment = false;
     while i < text.len() {
         let Some((next, c)) = next_char(text, i) else {
             break;
         };
-        if is_path_terminator(c) {
+        if is_hard_terminator(c) {
             break;
         }
         if c.is_whitespace() {
             let after = skip_whitespace(text, next);
-            if separator_ahead(text, after, backslash) {
+            if separator_before_hard_end(text, after, windows) {
                 i = after;
+                continue;
+            }
+            if let Some(file_end) = filename_token_end(text, after) {
+                saw_segment = true;
+                i = file_end;
                 continue;
             }
             break;
         }
-        if c == '\\' || c == '/' {
-            if (backslash && c == '\\') || (!backslash && c == '/') {
+        if is_soft_terminator(c) {
+            if separator_before_hard_end(text, next, windows) {
                 i = next;
                 continue;
             }
             break;
         }
+        if is_path_separator(c, windows) {
+            i = next;
+            continue;
+        }
+        if c == '\\' || c == '/' {
+            break;
+        }
         saw_segment = true;
         i = next;
     }
-    if saw_segment {
-        i
-    } else {
-        start
-    }
+    if saw_segment { i } else { start }
 }
 
 /// URL のクエリ（`?` から後ろ。署名つきのダウンロードの URL などに、使い捨ての鍵が入る）を `?<query>` に置き換える。
@@ -503,6 +640,12 @@ pub fn sanitize_text(text: &str) -> String {
 pub fn sanitize_value(value: Value) -> Value {
     let mut value = value;
     shrink_to_budget(&mut value, MAX_VALUES);
+    mask_value(value)
+}
+
+/// 文字列だけを伏せる。値の数は削らない。
+/// 保存と提出の zip は、書くときに合わせた個数を、もう一度削らない。
+pub(crate) fn mask_logged_value(value: Value) -> Value {
     mask_value(value)
 }
 
@@ -1380,6 +1523,48 @@ mod tests {
         );
         let written = fs::read_to_string(&log.files()[0]).unwrap();
         assert!(!written.contains("sk-test-openai"), "{written}");
+    }
+
+    /// フォルダ名に使える文字、区切りの混在、拡張 UNC、展開前の環境変数も伏せる。
+    /// 区切りが二重の、すでに伏せた形は、もう一度通しても変わらない。
+    // [LOG-009]
+    #[test]
+    fn local_paths_keep_folder_characters_and_stay_the_same_when_masked_again() {
+        let cases = [
+            (r"D:\顧客\(株)ABC商事\案件\見積.xlsx", r"D:\<path>"),
+            (
+                r"C:\Users\taro\Documents\新しいフォルダー (2)\顧客A\見積.xlsx",
+                r"C:\Users\<user>\<path>",
+            ),
+            (r"D:\取引先\ABC（株）\見積.xlsx", r"D:\<path>"),
+            (r"D:\案件\[2024]ABC社\見積.xlsx", r"D:\<path>"),
+            (r"D:\dev\C#\顧客\x.cs", r"D:\<path>"),
+            (r"D:\顧客\ABC社 見積書.xlsx を開けません", r"D:\<path> を開けません"),
+            (r"C:\Users\taro (work)\AppData\Roaming\x", r"C:\Users\<user>\<path>"),
+            (r"C:\Users\taro#2\Documents\顧客\x", r"C:\Users\<user>\<path>"),
+            (r"\\?\UNC\server\share\顧客\a.docx", r"\\?\UNC\<path>"),
+            (r"\\.\UNC\server\share\顧客\a.docx", r"\\.\UNC\<path>"),
+            (r"\\?\C:\顧客\a.docx", r"\\?\C:\<path>"),
+            (r"C:\Users\taro と D:\顧客\案件\a.docx", r"C:\Users\<user> と D:\<path>"),
+            (r"D:\顧客/案件/a.docx", r"D:\<path>"),
+            (r"C:\Users\taro\Documents/顧客/a.docx", r"C:\Users\<user>\<path>"),
+            (r"C:/Users/taro/Documents\顧客\a.docx", r"C:/Users/<user>/<path>"),
+            (r"%USERPROFILE%\Documents\顧客\x", r"<path>"),
+            (r"%HOMEDRIVE%%HOMEPATH%\顧客\x", r"<path>"),
+            (r"「D:\顧客\案件」を読めません", r"「D:\<path>」を読めません"),
+            (r"『D:\顧客\案件』を読めません", r"『D:\<path>』を読めません"),
+            (r"C:\Program Files (x86)\App\tool.exe", r"C:\<path>"),
+            (r"\\.\pipe\foo", r"\\<path>"),
+            (r"C:\\Users\\<user>", r"C:\\Users\\<user>"),
+            (r"C:\\Users\\<user>\\<path>", r"C:\\Users\\<user>\\<path>"),
+            (r"C:\\Users\\taro\\AppData\\顧客", r"C:\\Users\\<user>\\<path>"),
+            (r"C:\\Users\\<user>\\AppData\\顧客", r"C:\\Users\\<user>\\<path>"),
+        ];
+        for (sample, expected) in cases {
+            let once = sanitize_text(sample);
+            assert_eq!(once, expected, "{sample}");
+            assert_eq!(sanitize_text(&once), once, "{sample} -> {once}");
+        }
     }
 
     /// パスを含む失敗の文を書いても、利用者名より下のフォルダ名と別のドライブのパスはログに残らない。
