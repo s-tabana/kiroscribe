@@ -187,6 +187,12 @@ fn try_drive(text: &str, i: usize) -> Option<PathHit> {
     if after_sep == sep_at {
         return None;
     }
+    // すでに `<user>` にしてある名前は、もう一度 Users 以下を別のパスとして伏せない。
+    if let Some(name_start) = user_name_start(bytes, sep_at) {
+        if text[name_start..].starts_with("<user>") {
+            return masked_user_rest(text, name_start);
+        }
+    }
     if let Some(hit) = try_user_at_separator(text, sep_at) {
         return Some(hit);
     }
@@ -221,6 +227,29 @@ fn try_unc(text: &str, i: usize) -> Option<PathHit> {
         start: i,
         end,
         replacement: format!("{prefix}<path>"),
+    })
+}
+
+/// 名前がすでに `<user>` のとき。続きが未伏せなら `<path>` にし、伏せ済みなら変えない。
+fn masked_user_rest(text: &str, name_start: usize) -> Option<PathHit> {
+    let bytes = text.as_bytes();
+    let after_name = name_start + "<user>".len();
+    if after_name >= bytes.len() || !is_separator(bytes[after_name]) {
+        return None;
+    }
+    let after_seps = skip_separators(bytes, after_name);
+    if text[after_seps..].starts_with("<path>") {
+        return None;
+    }
+    let backslash = bytes[after_name] == b'\\';
+    let body_end = consume_path_body(text, after_seps, backslash);
+    if body_end <= after_seps {
+        return None;
+    }
+    Some(PathHit {
+        start: after_seps,
+        end: body_end,
+        replacement: "<path>".into(),
     })
 }
 
@@ -1285,6 +1314,23 @@ mod tests {
             path_then_url.contains("example.com") && path_then_url.contains("?<query>"),
             "{path_then_url}"
         );
+        // もう一度伏せしても、同じ文のままになる（保存の zip で書き直すとき）
+        for sample in [
+            r"C:\Users\山田 太郎\AppData\Roaming\com.kiroscribe.app\logs",
+            r"C:\Users\taro",
+            r"C:\Users\<user>",
+            r"C:\Users\<user>\<path>",
+            r"D:\顧客\案件\file.docx",
+            r"D:\<path>",
+            r"\\server\share\顧客\a.docx",
+            r"\\<path>",
+            "/home/taro/.local/share/x",
+            "/home/<user>/<path>",
+            r"C:\Program Files\App\tool.exe",
+        ] {
+            let once = sanitize_text(sample);
+            assert_eq!(sanitize_text(&once), once, "{sample} -> {once}");
+        }
         let long = "あ".repeat(MAX_TEXT_CHARS + 50);
         let cut = sanitize_text(&long);
         assert_eq!(cut.chars().count(), MAX_TEXT_CHARS + 1);

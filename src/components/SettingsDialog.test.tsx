@@ -377,7 +377,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
     expect(screen.getByText(/会議の検出の記録（マイクを使ったアプリの名前と使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）/)).toBeInTheDocument();
     expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容と API キーは入りません。/)).toBeInTheDocument();
-    expect(screen.getByText(/ログの行のローカルのパスは、`<user>` と `<path>` に伏せてあります。/)).toBeInTheDocument();
+    expect(screen.getByText(/ログの行のローカルのパスは、「<user>」と「<path>」に伏せてあります。/)).toBeInTheDocument();
     expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
 
@@ -480,7 +480,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録、会議の検出の記録");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容と API キー");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ログの行のローカルのパスは、`<user>` と `<path>` に伏せてあります。");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ログの行のローカルのパスは、「<user>」と「<path>」に伏せてあります。");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
