@@ -11,12 +11,12 @@
 use std::io::{Cursor, Write};
 use std::path::Path;
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::debug_log::sanitize_value;
+use crate::debug_log::{mask_logged_value, sanitize_text, Level, Source};
 use crate::meeting_record::MeetingRecord;
 use crate::secrets::ApiKeyStatus;
 use crate::settings::Settings;
@@ -155,6 +155,7 @@ const TITLE_FIELDS: &[&str] = &["browserTitles", "windowTitles", "tabTitles"];
 /// 0.4.3 は、詳しい記録の `meeting.check` の `fields.browserTitles` に窓やタブの題を書いた。
 /// いまの形式は題を書かない。保存と提出はどちらも [`build_bundle`] を通るので、どちらの行からも題の欄を除く。
 /// 行の文字列は、ログに書くときと同じ伏せをもう一度通す（この版より前の行に残ったパスも含む）。
+/// 値の数は、書くときに合わせたものを、ここでは削らない。
 /// JSON として読めない行（書き込みの途中を読んだ行を含む）は、zip に入れない。
 fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -176,15 +177,52 @@ fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// いまのログの 1 行。欄の順は、書いたときと同じ（時刻、重さ、起きた場所、出来事、値）。
+/// 知らない欄がある行は、この形では読まず、JSON の値として扱う。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleLine {
+    at: String,
+    level: Level,
+    source: Source,
+    event: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    fields: Map<String, Value>,
+}
+
 /// 1 行を zip に入れる形にする。読めない行は `None`。
+/// 文字列の伏せだけを当て、値の数は削らない（書くときに合わせた個数を、zip でさらに落とさない）。
 fn prepare_log_line(line: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
     if text.is_empty() {
         return Some(Vec::new());
     }
+    if let Ok(mut line) = serde_json::from_str::<BundleLine>(text) {
+        line.at = sanitize_text(&line.at);
+        line.event = sanitize_text(&line.event);
+        strip_title_fields_map(&mut line.fields);
+        line.fields = masked_fields(line.fields);
+        return serde_json::to_vec(&line).ok();
+    }
     let mut value: Value = serde_json::from_str(text).ok()?;
     strip_title_fields(&mut value);
-    serde_json::to_vec(&sanitize_value(value)).ok()
+    serde_json::to_vec(&mask_logged_value(value)).ok()
+}
+
+fn masked_fields(fields: Map<String, Value>) -> Map<String, Value> {
+    match mask_logged_value(Value::Object(fields)) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn strip_title_fields_map(map: &mut Map<String, Value>) {
+    for key in TITLE_FIELDS {
+        map.remove(*key);
+    }
+    for child in map.values_mut() {
+        strip_title_fields(child);
+    }
 }
 
 /// オブジェクトのどこにあっても、題の欄を除く。除いた欄があれば `true`。
@@ -504,6 +542,45 @@ mod tests {
         assert!(!masked.contains("not-json"), "{masked}");
         let again = String::from_utf8(log_for_bundle(masked.as_bytes())).unwrap();
         assert_eq!(again, masked);
+    }
+
+    /// いまの形の行は、書いたときの欄の順のまま zip に入る。
+    // [LOG-011]
+    #[test]
+    fn a_current_log_line_keeps_its_field_order_in_the_bundle() {
+        let line = r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMicUse"}}"#;
+        assert_eq!(log_for_bundle(line.as_bytes()), line.as_bytes());
+    }
+
+    /// 値の数が上限に近い行を zip に通しても、配列の要素の数は変わらない。パスの文字列は伏せる。
+    // [LOG-009][LOG-011]
+    #[test]
+    fn a_line_near_the_value_cap_keeps_its_array_length_in_the_bundle() {
+        for field_count in [1020usize, 1024] {
+            // 書くときは fields だけを数える。オブジェクトと配列で 2 個使うので、要素数は field_count - 2。
+            let n = field_count - 2;
+            let mut entries = Vec::with_capacity(n);
+            entries.push(Value::String(r"D:\顧客\a.docx".into()));
+            for i in 1..n {
+                entries.push(Value::from(i));
+            }
+            let line = serde_json::json!({
+                "at": "2026-11-28T10:00:00.000+09:00",
+                "level": "info",
+                "source": "app",
+                "event": "meeting.check",
+                "fields": { "entries": entries },
+            });
+            let text = serde_json::to_string(&line).unwrap();
+            let masked = String::from_utf8(log_for_bundle(text.as_bytes())).unwrap();
+            let parsed: Value = serde_json::from_str(masked.trim()).unwrap();
+            let kept = parsed["fields"]["entries"].as_array().unwrap();
+            assert_eq!(kept.len(), n, "fields の値の数 {field_count}");
+            assert_eq!(kept[0], "D:\\<path>");
+            assert!(!masked.contains("顧客"), "{masked}");
+            let again = String::from_utf8(log_for_bundle(masked.as_bytes())).unwrap();
+            assert_eq!(again, masked);
+        }
     }
 
     #[test]
