@@ -231,6 +231,7 @@ fn try_unc(text: &str, i: usize) -> Option<PathHit> {
 }
 
 /// 名前がすでに `<user>` のとき。続きが未伏せなら `<path>` にし、伏せ済みなら変えない。
+/// ドライブの `Users` と、`/home`・`/Users` のどちらからも使う。
 fn masked_user_rest(text: &str, name_start: usize) -> Option<PathHit> {
     let bytes = text.as_bytes();
     let after_name = name_start + "<user>".len();
@@ -259,6 +260,10 @@ fn try_user_at_separator(text: &str, at: usize) -> Option<PathHit> {
     let name_start = user_name_start(bytes, at)?;
     if name_start >= bytes.len() {
         return None;
+    }
+    // ドライブ以外でも、すでに `<user>` の続きは同じように伏せる。
+    if text[name_start..].starts_with("<user>") {
+        return masked_user_rest(text, name_start);
     }
     let backslash = bytes[name_start - 1] == b'\\';
     let name_end = consume_user_segment(text, name_start, backslash);
@@ -1330,6 +1335,17 @@ mod tests {
         ] {
             let once = sanitize_text(sample);
             assert_eq!(sanitize_text(&once), once, "{sample} -> {once}");
+        }
+        // 前の版は利用者名だけを `<user>` にした。続きは、どの形でも `<path>` にする。
+        for (sample, expected) in [
+            (r"C:\Users\<user>\AppData\Roaming\kiroscribe.db", r"C:\Users\<user>\<path>"),
+            ("C:/Users/<user>/Documents/顧客", "C:/Users/<user>/<path>"),
+            ("/home/<user>/.local/share/顧客", "/home/<user>/<path>"),
+            ("/Users/<user>/Library/顧客", "/Users/<user>/<path>"),
+        ] {
+            let once = sanitize_text(sample);
+            assert_eq!(once, expected, "{sample}");
+            assert_eq!(sanitize_text(&once), once, "{sample}");
         }
         let long = "あ".repeat(MAX_TEXT_CHARS + 50);
         let cut = sanitize_text(&long);
