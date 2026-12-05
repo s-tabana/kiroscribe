@@ -15,7 +15,6 @@ crates/meeting-host/  Native Messaging のホスト（本体とは別の実行�
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
-docs/plan.md   開発の計画（予定の仕様を作る順番）
 docs/release-checklist.md  実機チェックリスト
 CHANGELOG.md   変更履歴（リリースノートの原稿）
 ```
@@ -110,7 +109,7 @@ Zen では、次の手順で入れます。
 xpi を同じコミットに含めないと、検査は失敗します。
 署名した xpi の中の版が、ソースと違うためです。
 署名は CI では行いません。
-オーナーが次を用意してから、上の 2. のスクリプトを実行します。
+リリース担当者が次を用意してから、上の 2. のスクリプトを実行します。
 
 - addons.mozilla.org のアカウントを作る。
 - API の鍵（JWT の issuer と secret）を発行する。発行の手順は Extension Workshop の「Obtain your API key」にある（確認日 2026-11-29）。https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/

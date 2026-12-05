@@ -1,6 +1,6 @@
 //! デバッグ用のログの zip を、ログの回収の入口に送る。
 //!
-//! 入口は、オーナーのアプリで共通の Cloudflare Worker。`POST <入口>/v1/logs/kiroscribe` に zip をそのまま送ると、
+//! 入口は、固定の Cloudflare Worker。`POST <入口>/v1/logs/kiroscribe` に zip をそのまま送ると、
 //! 非公開の場所に置いて、提出の番号を返す。
 //!
 //! 送り先と提出用の値は本体に埋め込んだ値（[`LOG_INTAKE_URL`]・[`LOG_INTAKE_TOKEN`]）だけを使い、

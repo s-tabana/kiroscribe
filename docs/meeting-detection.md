@@ -2,13 +2,13 @@
 
 Windows での会議の自動検出の設計です。
 会議の開始と終了を、画面の文字を読まずに、アプリとブラウザが出す信号で決めます。
-項目は [mtg.md](spec/mtg.md) に、作った順番は[開発の計画](plan.md)の「会議の検出の作り替え」にあります。
+項目は [mtg.md](spec/mtg.md) にあります。
 
 ## 方針
 
 - 画面の文字（UI Automation で読む部品の名前、窓やタブの題）は、検出に使わない。
 - 参加前の画面（Google Meet の待機画面など）も、会議中として扱う。
-- 動作の基準は、オーナーの Windows の PC とする（Zen・Brave と、Store 版の Slack）。
+- 動作の基準は、基準の Windows の PC とする（Zen・Brave と、Store 版の Slack）。
 
 ほかの PC での確認は、基準の PC で動いてから行います。
 
@@ -69,7 +69,7 @@ Slack はログとマイクのどちらから候補を作っても、同じ識�
 - `RTCPeerConnection` の接続中の数も送るが、判定には使わず、記録だけに残す。
 
 `world: MAIN` は、Chrome 111 以降と Firefox 128 以降で使えます。
-Zen は Gecko 160 のため、使えます（オーナーの PC で確認。2026-11-29）。
+Zen は Gecko 160 のため、使えます（基準の PC で確認。2026-11-29）。
 
 ### ページから isolated への受け渡し
 
@@ -145,7 +145,7 @@ Chrome は、WebRTC を使っていないページを 5 分隠すと、タイマ
 Kiroscribe を起動したときは、直近 75 秒に受け取った通知から、タブの状態を戻します。
 `hello` は接続したときにしか届かないため、時刻によらず、ブラウザのプロセスごとの最後の 1 行を戻します。
 どちらも、いま動いているプロセスの通知だけを使います。
-オーナーの PC の Zen では、待機画面を開いたときにマイクのトラックが使用中になりました。
+基準の PC の Zen では、待機画面を開いたときにマイクのトラックが使用中になりました。
 退出したときに、トラックが終わりました（2026-11-29）。
 
 ### Native Messaging のホスト
@@ -224,13 +224,13 @@ Chrome ウェブストアには、この設計では載せません。
 
 Slack のハドルは、Slack 自身のログで検出します。
 Slack の API（`users.profile.get` の `huddle_state`）は使いません。
-毎朝のハドルを、オーナーが管理していないワークスペースで行うためです。
+利用者が管理していないワークスペースのハドルも検出するためです。
 
 ### ログの場所
 
 | Slack の種類 | ログ | 確認 |
 | --- | --- | --- |
-| Microsoft Store 版 | `%LOCALAPPDATA%\Packages\91750D7E.Slack_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | オーナーの PC で確認（2026-11-28） |
+| Microsoft Store 版 | `%LOCALAPPDATA%\Packages\91750D7E.Slack_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | 基準の PC で確認（2026-11-28） |
 | MSIX 版 | `%LOCALAPPDATA%\Packages\com.tinyspeck.slackdesktop_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | 確認不可 |
 | 通常のインストーラの版 | `%APPDATA%\Slack\logs\default\webapp-console.log` | 確認不可 |
 
@@ -252,7 +252,7 @@ ID を伏せた例です。
 - `[HUDDLES]` と `sh_room_leave,` を含む行を、退出とする。
 - `huddleState` の行は記録に残すが、判定には使わない。
 
-オーナーの PC の実測（2026-11-28）で、参加と退出の行は実際の操作の時刻と合いました。
+基準の PC の実測（2026-11-28）で、参加と退出の行は実際の操作の時刻と合いました。
 ほかのハドルの招待では、参加の行は出ませんでした。
 行の先頭の時刻は、PC の時刻として読みます。
 
@@ -274,7 +274,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 ファイルの識別は、ボリュームのシリアル番号とファイルの番号です（`GetFileInformationByHandle`）。
 回ったときは、同じ識別の `webapp-console1.log` の残りを読んでから、新しいファイルを頭から読みます。
-ログは約 5MB で `webapp-console.log`・`webapp-console1.log`・`webapp-console2.log` と回ります（オーナーの PC で確認）。
+ログは約 5MB で `webapp-console.log`・`webapp-console1.log`・`webapp-console2.log` と回ります（基準の PC で確認）。
 
 ### ログの形が変わったとき
 
@@ -297,7 +297,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 | アプリ | 信号 | 根拠 |
 | --- | --- | --- |
-| Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っているか、録音セッションが Active | クラス名は、オーナーの PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
+| Zoom | zoom.exe の見えている窓（最小化を含む）に、クラス名が `ZPContentViewWndClass` か `ConfMultiTabContentWndClass` のものがある。または、zoom.exe・cpthost.exe がマイクを使っているか、録音セッションが Active | クラス名は、基準の PC で確認（2026-11-28、PR #21 の測定）。Zoom の公式の文書には無い |
 | Teams | ms-teams.exe・ms-teams_modulehost.exe・teams.exe、またはパッケージ名が `MSTeams_`・`MicrosoftTeams_` で始まるものが、マイクを使っている。または、その実行ファイルの録音セッションが Active | MTG-055、MTG-064 |
 | Discord | discord.exe・discordptb.exe・discordcanary.exe・discorddevelopment.exe が、マイクを使っているか、録音セッションが Active | MTG-055、MTG-064 |
 
@@ -333,14 +333,14 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 
 ## 実測で確かめる点
 
-| 点 | 確かめる PR |
-| --- | --- |
-| Slack の MSIX 版と通常の版の、ログの場所 | 会議 2 |
-| Brave で、読み込んだ拡張機能が再起動のあとも残るか。どのキーのホストを起動するか | 会議 3 |
-| Google Meet に、マイクをオフにして参加したときも、使用中のトラックが残るか | 会議 4 |
-| Zen で、隠したタブからも 5 秒ごとの通知が届くか | 会議 4 |
-| Slack・Discord・Teams・Zoom のブラウザ版が、`getUserMedia` で音声のトラックを取るか | 会議 4 |
-| Teams・Discord に、ミュートのまま参加したときに、マイクを使い続けるか | 会議 6 |
+| 点 |
+| --- |
+| Slack の MSIX 版と通常の版の、ログの場所 |
+| Brave で、読み込んだ拡張機能が再起動のあとも残るか。どのキーのホストを起動するか |
+| Google Meet に、マイクをオフにして参加したときも、使用中のトラックが残るか |
+| Zen で、隠したタブからも 5 秒ごとの通知が届くか |
+| Slack・Discord・Teams・Zoom のブラウザ版が、`getUserMedia` で音声のトラックを取るか |
+| Teams・Discord に、ミュートのまま参加したときに、マイクを使い続けるか |
 
 Google Meet でトラックが残らないときは、ミュートのままの参加を検出できません。
 そのときは、記録の接続中の数を見て、判定に加えるかを決めます。
