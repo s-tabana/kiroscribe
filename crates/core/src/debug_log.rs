@@ -419,9 +419,31 @@ fn is_soft_terminator(c: char) -> bool {
     )
 }
 
-/// 利用者の名前の終わり。区切り・引用符・改行で、括弧や `#` では終わらない。
+/// 利用者の名前の終わり。区切り、引用符、改行、ファイル名に使えない文字。
+/// アポストロフィ、括弧、`#`、空白では終わらない。
 fn ends_user_name(c: char) -> bool {
-    matches!(c, '\\' | '/' | '"' | '\'' | '\n' | '\r' | '\t')
+    c == '\\' || c == '/' || is_hard_terminator(c)
+}
+
+/// 句点・読点。この後ろは失敗の理由の文として残す。
+fn is_sentence_punct(c: char) -> bool {
+    matches!(c, '。' | '、' | '，')
+}
+
+/// パスをここで区切る閉じ括弧。開き括弧はフォルダ名に残す。
+fn is_closing_delimiter(c: char) -> bool {
+    matches!(c, ')' | '）' | ']' | '}' | '」' | '』')
+}
+
+fn starts_with_hiragana(text: &str, i: usize) -> bool {
+    text[i..]
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{3040}'..='\u{309F}').contains(&c))
+}
+
+fn is_folder_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2013}' | '\u{2014}')
 }
 
 fn is_path_separator(c: char, windows: bool) -> bool {
@@ -440,32 +462,26 @@ fn looks_like_unc(text: &str, i: usize) -> bool {
     is_boundary(bytes, i) && bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'\\')
 }
 
-/// 空白の後ろに、別のパスか URL があるか。あるときは、その空白から名前に含めない。
-/// 名前の続きのあとの `\\` は、この名前の区切り（JSON では区切りが二重になる）なので、ここでは止めない。
-fn user_whitespace_should_stop(text: &str, mut j: usize) -> bool {
-    if j >= text.len() {
-        return false;
-    }
-    if text[j..].starts_with("://") || looks_like_drive(text, j) || looks_like_unc(text, j) {
-        return true;
-    }
-    while j < text.len() {
-        if text[j..].starts_with("://") || looks_like_drive(text, j) {
-            return true;
-        }
-        let Some((next, c)) = next_char(text, j) else {
-            break;
-        };
-        if ends_user_name(c) {
-            return false;
-        }
-        j = next;
-    }
-    false
+fn looks_like_url(text: &str, i: usize) -> bool {
+    let rest = text[i..].as_bytes();
+    (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://"))
+        || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://"))
 }
 
-/// 利用者の名前。区切り・引用符・改行までを名前にする。
-/// 空白の直後が別のドライブか `\\` か URL のとき、または空白のあとにドライブ文字があるときは、その空白の前で止める。
+/// 空白の直後が、別のパスか URL か。
+fn starts_another_path(text: &str, i: usize) -> bool {
+    i < text.len()
+        && (looks_like_url(text, i) || looks_like_drive(text, i) || looks_like_unc(text, i))
+}
+
+/// 空白の直後が別のドライブ、`\\`、URL のときだけ、その空白の前で名前を終える。
+/// 同じ文字列の後ろにドライブがあっても、空白の直後でなければ名前の続きである。
+fn user_whitespace_should_stop(text: &str, j: usize) -> bool {
+    starts_another_path(text, j)
+}
+
+/// 利用者の名前。区切り・引用符・改行・ファイル名に使えない文字までを名前にする。
+/// 空白の直後が別のドライブ、`\\`、URL のときは、その空白の前で止める。
 fn consume_user_segment(text: &str, start: usize) -> usize {
     let mut i = start;
     while i < text.len() {
@@ -486,20 +502,53 @@ fn consume_user_segment(text: &str, start: usize) -> usize {
     i
 }
 
-/// `i` より先にパスの区切りがあるか。`://` が先なら URL として扱わない。
-/// フォルダ名に使える文字は、区切りを探すあいだ飛ばす。
-fn separator_before_hard_end(text: &str, mut j: usize, windows: bool) -> bool {
+/// `start` の直前にある区切りの種類。空白の先では、ここにある種類だけを区切りと数える。
+fn separator_kinds_before(text: &str, start: usize) -> (bool, bool) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut back = false;
+    let mut slash = false;
+    while i > 0 && is_separator(bytes[i - 1]) {
+        i -= 1;
+        match bytes[i] {
+            b'\\' => back = true,
+            b'/' => slash = true,
+            _ => {}
+        }
+    }
+    if !back && !slash {
+        (true, true)
+    } else {
+        (back, slash)
+    }
+}
+
+fn counts_as_separator(c: char, windows: bool, back: bool, slash: bool) -> bool {
+    (c == '/' && slash) || (c == '\\' && windows && back)
+}
+
+/// `j` より先に、すでに使っている種類の区切りがあるか。
+/// `://`、ファイル名に使えない文字、句点・読点が先なら区切りとしない。
+/// 閉じ括弧はフォルダ名の一部なので、その先の区切りも見る（`(株)ABC\案件`）。
+/// まだ使っていない種類の区切り（`\` のパスにある `/` など）では延ばさない。
+fn separator_before_hard_end(
+    text: &str,
+    mut j: usize,
+    windows: bool,
+    back: bool,
+    slash: bool,
+) -> bool {
     while j < text.len() {
-        if text[j..].starts_with("://") {
+        if text[j..].starts_with("://") || looks_like_url(text, j) {
             return false;
         }
         let Some((next, c)) = next_char(text, j) else {
             return false;
         };
-        if is_hard_terminator(c) {
+        if is_hard_terminator(c) || is_sentence_punct(c) {
             return false;
         }
-        if is_path_separator(c, windows) {
+        if counts_as_separator(c, windows, back, slash) {
             return true;
         }
         if c == '\\' || c == '/' {
@@ -510,43 +559,166 @@ fn separator_before_hard_end(text: &str, mut j: usize, windows: bool) -> bool {
     false
 }
 
-/// 空白の次が、拡張子で終わるファイル名なら、その終わりを返す。
+fn has_filename_extension(token: &str) -> bool {
+    let Some((stem, ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 空白の次から、拡張子で終わるファイル名の終わりを返す。
+/// 空白が続いても、拡張子の語までを含める。語末の閉じ括弧と句読点は拡張子に含めない。
+/// ひらがなで始まる語の前では止め、失敗の理由の文は含めない。
 fn filename_token_end(text: &str, start: usize) -> Option<usize> {
-    if start >= text.len() || text[start..].starts_with("://") {
+    if start >= text.len() || starts_another_path(text, start) || text[start..].starts_with("://") {
         return None;
     }
     let mut j = start;
-    while j < text.len() {
-        if text[j..].starts_with("://") {
+    loop {
+        if j >= text.len() || starts_another_path(text, j) || starts_with_hiragana(text, j) {
             return None;
         }
+        let word_start = j;
+        let mut word_end = j;
+        while word_end < text.len() && !text[word_end..].starts_with("://") {
+            let Some((next, c)) = next_char(text, word_end) else {
+                break;
+            };
+            if c.is_whitespace()
+                || is_hard_terminator(c)
+                || is_soft_terminator(c)
+                || c == '\\'
+                || c == '/'
+            {
+                break;
+            }
+            word_end = next;
+        }
+        if word_end == word_start {
+            return None;
+        }
+        if has_filename_extension(&text[word_start..word_end]) {
+            return Some(word_end);
+        }
+        let Some((next, c)) = next_char(text, word_end) else {
+            return None;
+        };
+        if !c.is_whitespace() {
+            return None;
+        }
+        j = skip_whitespace(text, next);
+    }
+}
+
+/// 空白の直後が `-` のフォルダ名なら、その名前の終わりを返す。
+/// 句点・読点・閉じ括弧・引用符・`:` の前までとする。ひらがなで始まる語の前では止める。
+fn hyphen_folder_end(text: &str, start: usize) -> Option<usize> {
+    let (after_dash, dash) = next_char(text, start)?;
+    if !is_folder_dash(dash) {
+        return None;
+    }
+    let mut j = skip_whitespace(text, after_dash);
+    if starts_another_path(text, j) || starts_with_hiragana(text, j) {
+        return None;
+    }
+    let mut end = j;
+    let mut saw_name = false;
+    while j < text.len() {
         let (next, c) = next_char(text, j)?;
-        if c.is_whitespace() || is_hard_terminator(c) || c == '\\' || c == '/' {
+        if c.is_whitespace() {
+            let after = skip_whitespace(text, next);
+            if after >= text.len()
+                || starts_with_hiragana(text, after)
+                || starts_another_path(text, after)
+                || text[after..].starts_with("://")
+            {
+                break;
+            }
+            let Some((_, n)) = next_char(text, after) else {
+                break;
+            };
+            if is_hard_terminator(n)
+                || is_sentence_punct(n)
+                || is_closing_delimiter(n)
+                || n == '\\'
+                || n == '/'
+            {
+                break;
+            }
+            j = after;
+            continue;
+        }
+        if is_hard_terminator(c)
+            || is_sentence_punct(c)
+            || is_closing_delimiter(c)
+            || c == '\\'
+            || c == '/'
+        {
             break;
+        }
+        saw_name = true;
+        end = next;
+        j = next;
+    }
+    saw_name.then_some(end)
+}
+
+/// 閉じ括弧・引用符の前まで、または空白を含まない1語が `:` の前で終わるとき、フォルダ名の続きの終わりを返す。
+/// `-` で始まる名前は [`hyphen_folder_end`] が決める。
+fn folder_tail_end(text: &str, start: usize) -> Option<usize> {
+    if let Some(end) = hyphen_folder_end(text, start) {
+        return Some(end);
+    }
+    if start >= text.len() || text[start..].starts_with("://") {
+        return None;
+    }
+    if next_char(text, start).is_some_and(|(_, c)| is_folder_dash(c)) {
+        return None;
+    }
+    let mut j = start;
+    let mut saw = false;
+    let mut saw_space = false;
+    while j < text.len() {
+        if text[j..].starts_with("://") || looks_like_url(text, j) {
+            return None;
+        }
+        if starts_another_path(text, j) {
+            return saw.then_some(j);
+        }
+        let (next, c) = next_char(text, j)?;
+        if c == ':' {
+            // `access denied:` のように空白を含む続きは、失敗の理由として残す。
+            return if saw && !saw_space { Some(j) } else { None };
+        }
+        if c == '"' || is_closing_delimiter(c) {
+            return saw.then_some(j);
+        }
+        if is_hard_terminator(c) || is_sentence_punct(c) || c == '\\' || c == '/' {
+            return None;
+        }
+        if c.is_whitespace() {
+            if saw {
+                saw_space = true;
+            }
+        } else {
+            saw = true;
         }
         j = next;
     }
-    if j <= start {
-        return None;
-    }
-    let token = &text[start..j];
-    let (stem, ext) = token.rsplit_once('.')?;
-    if stem.is_empty()
-        || ext.is_empty()
-        || ext.len() > 16
-        || !ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        || !ext.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some(j)
+    None
 }
 
 /// 区切りのあとのパス。
 /// `windows` のときは `\` と `/` の両方を区切りにする。
-/// 括弧や `#` などは、その先に区切りがあるときだけパスの続きにする。
-/// 空白は、その先に区切りがあるときと、次が拡張子で終わるファイル名のときに含める。
+/// 括弧や `#` などは、その先に、すでに使っている種類の区切りがあるときだけパスの続きにする。
+/// 空白は、その区切りがあるとき、拡張子のあるファイル名のとき、閉じ括弧・引用符・`:` の前までのフォルダ名のとき、
+/// 直後が `-` のフォルダ名のときに含める。句点・読点と、その後ろの文は含めない。
 fn consume_path_body(text: &str, start: usize, windows: bool) -> usize {
+    let (mut back, mut slash) = separator_kinds_before(text, start);
     let mut i = start;
     let mut saw_segment = false;
     while i < text.len() {
@@ -558,7 +730,7 @@ fn consume_path_body(text: &str, start: usize, windows: bool) -> usize {
         }
         if c.is_whitespace() {
             let after = skip_whitespace(text, next);
-            if separator_before_hard_end(text, after, windows) {
+            if separator_before_hard_end(text, after, windows, back, slash) {
                 i = after;
                 continue;
             }
@@ -567,16 +739,26 @@ fn consume_path_body(text: &str, start: usize, windows: bool) -> usize {
                 i = file_end;
                 continue;
             }
+            if let Some(name_end) = folder_tail_end(text, after) {
+                saw_segment = true;
+                i = name_end;
+                continue;
+            }
             break;
         }
         if is_soft_terminator(c) {
-            if separator_before_hard_end(text, next, windows) {
+            if separator_before_hard_end(text, next, windows, back, slash) {
                 i = next;
                 continue;
             }
             break;
         }
         if is_path_separator(c, windows) {
+            if c == '\\' {
+                back = true;
+            } else if c == '/' {
+                slash = true;
+            }
             i = next;
             continue;
         }
@@ -586,7 +768,11 @@ fn consume_path_body(text: &str, start: usize, windows: bool) -> usize {
         saw_segment = true;
         i = next;
     }
-    if saw_segment { i } else { start }
+    if saw_segment {
+        i
+    } else {
+        start
+    }
 }
 
 /// URL のクエリ（`?` から後ろ。署名つきのダウンロードの URL などに、使い捨ての鍵が入る）を `?<query>` に置き換える。
@@ -1545,7 +1731,7 @@ mod tests {
             (r"\\?\UNC\server\share\顧客\a.docx", r"\\?\UNC\<path>"),
             (r"\\.\UNC\server\share\顧客\a.docx", r"\\.\UNC\<path>"),
             (r"\\?\C:\顧客\a.docx", r"\\?\C:\<path>"),
-            (r"C:\Users\taro と D:\顧客\案件\a.docx", r"C:\Users\<user> と D:\<path>"),
+            (r"C:\Users\taro と D:\顧客\案件\a.docx", r"C:\Users\<user> D:\<path>"),
             (r"D:\顧客/案件/a.docx", r"D:\<path>"),
             (r"C:\Users\taro\Documents/顧客/a.docx", r"C:\Users\<user>\<path>"),
             (r"C:/Users/taro/Documents\顧客\a.docx", r"C:/Users/<user>/<path>"),
@@ -1559,6 +1745,86 @@ mod tests {
             (r"C:\\Users\\<user>\\<path>", r"C:\\Users\\<user>\\<path>"),
             (r"C:\\Users\\taro\\AppData\\顧客", r"C:\\Users\\<user>\\<path>"),
             (r"C:\\Users\\<user>\\AppData\\顧客", r"C:\\Users\\<user>\\<path>"),
+        ];
+        for (sample, expected) in cases {
+            let once = sanitize_text(sample);
+            assert_eq!(once, expected, "{sample}");
+            assert_eq!(sanitize_text(&once), once, "{sample} -> {once}");
+        }
+    }
+
+    /// 空白や記号で切れていたファイル名・フォルダ名・利用者名をマスクし、パスの後ろの文は残す。
+    /// 同じ文字列にもう一度マスクしても、結果は変わらない。
+    // [LOG-009]
+    #[test]
+    fn spaced_names_are_masked_and_the_following_sentence_stays() {
+        let cases = [
+            (
+                "「D:\\顧客\\ABC社 見積書.xlsx」を開けません",
+                "「D:\\<path>」を開けません",
+            ),
+            (
+                "D:\\顧客\\ABC社 見積書.xlsx）を開けません",
+                "D:\\<path>）を開けません",
+            ),
+            ("D:\\顧客\\ABC社 見積書.xlsx。", "D:\\<path>。"),
+            ("D:\\顧客\\ABC社 見積書.xlsx、", "D:\\<path>、"),
+            ("D:\\顧客\\ABC社 見積書.xlsx，", "D:\\<path>，"),
+            ("D:\\顧客\\ABC社 見積書.xlsx, 次", "D:\\<path>, 次"),
+            ("D:\\顧客\\ABC社 見積書.xlsx; 次", "D:\\<path>; 次"),
+            ("D:\\x 見積書.xlsx）", "D:\\<path>）"),
+            ("D:\\x 見積書.xlsx。", "D:\\<path>。"),
+            ("D:\\x 見積書.xlsx、", "D:\\<path>、"),
+            ("D:\\x 見積書.xlsx，", "D:\\<path>，"),
+            (
+                "D:\\顧客\\ABC社 第2回 見積書.xlsx を開けません",
+                "D:\\<path> を開けません",
+            ),
+            ("D:\\顧客\\ABC社 第2回 見積書.xlsx。", "D:\\<path>。"),
+            (
+                "データベース（C:\\Users\\taro\\Documents\\会議 メモ.db）を開けませんでした",
+                "データベース（C:\\Users\\<user>\\<path>）を開けませんでした",
+            ),
+            (
+                "C:\\Users\\山田 太郎 と D:\\仕事\\a.docx",
+                "C:\\Users\\<user> D:\\<path>",
+            ),
+            (
+                "C:\\Users\\やまだ たろう と D:\\仕事\\a.docx",
+                "C:\\Users\\<user> D:\\<path>",
+            ),
+            (
+                "C:\\Users\\o'brien\\Documents\\顧客\\x",
+                "C:\\Users\\<user>\\<path>",
+            ),
+            (
+                "C:\\Users\\taro\\OneDrive - 株式会社ABC",
+                "C:\\Users\\<user>\\<path>",
+            ),
+            (
+                "C:\\Users\\taro\\OneDrive - 株式会社ABC を開けません",
+                "C:\\Users\\<user>\\<path> を開けません",
+            ),
+            (
+                "（D:\\顧客\\ABC 商事）と重なります",
+                "（D:\\<path>）と重なります",
+            ),
+            ("D:\\顧客\\ABC 商事: 失敗", "D:\\<path>: 失敗"),
+            ("D:\\顧客\\a.docx を開けません", "D:\\<path> を開けません"),
+            ("D:\\顧客\\案件 を開けません。", "D:\\<path> を開けません。"),
+            (
+                "D:\\顧客\\a.docx を開けません 1/2",
+                "D:\\<path> を開けません 1/2",
+            ),
+            (
+                "D:\\顧客\\案件 を開けません。マイク/スピーカー",
+                "D:\\<path> を開けません。マイク/スピーカー",
+            ),
+            ("D:\\顧客\\a.docx access denied", "D:\\<path> access denied"),
+            (
+                "C:\\Users\\taro: アクセスが拒否されました。 (os error 5)",
+                "C:\\Users\\<user>: アクセスが拒否されました。 (os error 5)",
+            ),
         ];
         for (sample, expected) in cases {
             let once = sanitize_text(sample);
