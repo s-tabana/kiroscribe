@@ -16,6 +16,7 @@ use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::debug_log::sanitize_value;
 use crate::meeting_record::MeetingRecord;
 use crate::secrets::ApiKeyStatus;
 use crate::settings::Settings;
@@ -102,7 +103,8 @@ fn readme(environment: &Environment) -> String {
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は入っていません。\n\
-         会議の検出の記録に、窓やタブの題は入っていません。\n",
+         会議の検出の記録に、窓やタブの題とフルパスは入っていません。\n\
+         ログの行のローカルのパスは、「<user>」と「<path>」に伏せてあります。\n",
         created = environment.created_at,
         version = environment.app_version,
     )
@@ -152,7 +154,8 @@ const TITLE_FIELDS: &[&str] = &["browserTitles", "windowTitles", "tabTitles"];
 ///
 /// 0.4.3 は、詳しい記録の `meeting.check` の `fields.browserTitles` に窓やタブの題を書いた。
 /// いまの形式は題を書かない。保存と提出はどちらも [`build_bundle`] を通るので、どちらの行からも題の欄を除く。
-/// 題の欄があるのに JSON として読めない行（書き込みの途中を読んだ行を含む）は、zip に入れない。
+/// 行の文字列は、ログに書くときと同じ伏せをもう一度通す（この版より前の行に残ったパスも含む）。
+/// JSON として読めない行（書き込みの途中を読んだ行を含む）は、zip に入れない。
 fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
@@ -162,14 +165,7 @@ fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
             None => (rest, false, &[][..]),
         };
         rest = next;
-        if !line_mentions_title_field(line) {
-            out.extend_from_slice(line);
-            if newline {
-                out.push(b'\n');
-            }
-            continue;
-        }
-        let Some(redacted) = redact_title_line(line) else {
+        let Some(redacted) = prepare_log_line(line) else {
             continue;
         };
         out.extend_from_slice(&redacted);
@@ -180,22 +176,15 @@ fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 行の中に、題の欄の名前が JSON の鍵として現れるか。
-fn line_mentions_title_field(line: &[u8]) -> bool {
-    TITLE_FIELDS.iter().any(|key| {
-        let pattern = format!("\"{key}\"");
-        line.windows(pattern.len()).any(|window| window == pattern.as_bytes())
-    })
-}
-
-/// 題の欄を除いた 1 行。読めないときは `None`（zip に入れない）。欄が無ければ、バイト列をそのまま返す。
-fn redact_title_line(line: &[u8]) -> Option<Vec<u8>> {
+/// 1 行を zip に入れる形にする。読めない行は `None`。
+fn prepare_log_line(line: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
-    let mut value: Value = serde_json::from_str(text).ok()?;
-    if !strip_title_fields(&mut value) {
-        return Some(line.to_vec());
+    if text.is_empty() {
+        return Some(Vec::new());
     }
-    serde_json::to_vec(&value).ok()
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    strip_title_fields(&mut value);
+    serde_json::to_vec(&sanitize_value(value)).ok()
 }
 
 /// オブジェクトのどこにあっても、題の欄を除く。除いた欄があれば `true`。
@@ -412,11 +401,12 @@ mod tests {
         assert!(stored.contains("meet.google.com"), "{stored}");
         assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
         let readme = read(README);
-        assert!(readme.contains("API キー") && readme.contains("窓やタブの題は入っていません"), "{readme}");
+        assert!(readme.contains("API キー") && readme.contains("窓やタブの題とフルパスは入っていません"), "{readme}");
+        assert!(readme.contains("「<user>」") && readme.contains("「<path>」"), "{readme}");
     }
 
     /// 0.4.3 の meeting.check に残った窓やタブの題は、保存と提出の zip に入れない。
-    /// いまの形式の行と、題の欄が無い行はそのまま残す。ログの原本は変えない。
+    /// いまの形式の行と、題の欄が無い行は中身を残す。ログの原本は変えない。
     /// 題の欄があるのに読めない行は、zip に入れない。
     // [LOG-011][SEC-015]
     #[test]
@@ -470,8 +460,10 @@ mod tests {
             zip.by_name("logs/kiroscribe-20261128.log").unwrap().read_to_string(&mut text).unwrap();
             text
         };
-        assert!(log.contains(current), "いまの形式の行はそのまま: {log}");
-        assert!(log.contains(exact), "題の欄が無い行はそのまま: {log}");
+        let current_value: Value = serde_json::from_str(current).unwrap();
+        let kept_current = log.lines().any(|line| serde_json::from_str::<Value>(line).ok().as_ref() == Some(&current_value));
+        assert!(kept_current, "いまの形式の行の中身が残っていません: {log}");
+        assert!(log.contains(exact), "題の欄が無い行の中身が残っていません: {log}");
         assert!(log.contains("old-why") && log.contains("window-verdict") && log.contains("tab-kept"), "{log}");
         assert!(log.contains("meet.google.com"), "ホスト名は残す: {log}");
         assert!(!log.contains("partial-title-sample"), "{log}");
@@ -493,6 +485,25 @@ mod tests {
 
         let plain = br#"{"event":"recording.stopping","fields":{"reason":"meetingEnded"}}"#;
         assert_eq!(log_for_bundle(plain), plain);
+    }
+
+    /// この版より前の行に残ったローカルのパスは、zip に入れるときに伏せる。原本は変えない。
+    // [LOG-009][LOG-011][SEC-015]
+    #[test]
+    fn an_old_log_line_with_a_local_path_is_masked_in_the_bundle() {
+        let line = concat!(
+            r#"{"event":"ui.command_failed","fields":{"command":"add_search_folder","message":"追加したフォルダ（D:\\顧客\\案件）と重なります。データベース（C:\\Users\\taro\\AppData\\kiroscribe.db）を開けませんでした"}}"#,
+            "\n",
+            r#"{"event":"not-json"#,
+        );
+        let masked = String::from_utf8(log_for_bundle(line.as_bytes())).unwrap();
+        assert!(!masked.contains("顧客") && !masked.contains("案件"), "{masked}");
+        assert!(!masked.contains("taro") && !masked.contains("kiroscribe.db"), "{masked}");
+        assert!(masked.contains("<user>") && masked.contains("<path>"), "{masked}");
+        assert!(masked.contains("add_search_folder"), "{masked}");
+        assert!(!masked.contains("not-json"), "{masked}");
+        let again = String::from_utf8(log_for_bundle(masked.as_bytes())).unwrap();
+        assert_eq!(again, masked);
     }
 
     #[test]

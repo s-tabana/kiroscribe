@@ -7,7 +7,8 @@
 //!
 //! 書かないもの: API キー・文字起こし・メモ・議事録・チャットの本文・音声・AI に送った内容と返ってきた内容。
 //! 呼び出す側は、これらを値に入れない。念のため、文字列の値は [`MAX_TEXT_CHARS`] 文字で切り、
-//! API キーの形の文字列・パスの中の利用者のフォルダの名前・URL のクエリを伏せてから書く（[`sanitize_text`]）。
+//! API キーの形の文字列・ローカルのパス・URL のクエリを伏せてから書く（[`sanitize_text`]）。
+//! 利用者のフォルダの名前は `<user>`、その続きと別のドライブのパスは `<path>` になる。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -108,11 +109,6 @@ fn is_separator(b: u8) -> bool {
     matches!(b, b'\\' | b'/')
 }
 
-/// 利用者のフォルダの名前の終わり（区切り・引用符・改行）か。
-fn ends_user_name(b: u8) -> bool {
-    matches!(b, b'\\' | b'/' | b'"' | b'\'' | b'\n' | b'\r' | b'\t')
-}
-
 /// `at` の区切りから始まる「区切り + users か home + 区切り」の並びなら、利用者のフォルダの名前が始まる位置を返す。
 /// 区切りは、続けて書かれていてもよい（JSON や Rust の `{:?}` で `\\` が `\\\\` になったパスも当てる）。
 /// 大文字と小文字は区別しない。
@@ -138,25 +134,20 @@ fn user_name_start(bytes: &[u8], at: usize) -> Option<usize> {
     Some(skip_separators(after))
 }
 
-/// パスの中の利用者のフォルダの名前（`C:\Users\<名前>\`・`/home/<名前>/`・`/Users/<名前>/`）を `<user>` に置き換える。
-/// 名前に日本語などが入っていても、区切りが `\\` と書かれたパス（JSON などの中の文字列）でも伏せる。
-fn mask_user_folders(text: &str) -> String {
+/// ローカルのパスを伏せる。利用者のフォルダの名前は `<user>`、その続きと別のドライブのパスは `<path>`。
+/// 名前に日本語や空白が入っていても、区切りが `\\` と書かれたパス（JSON などの中の文字列）でも伏せる。
+fn mask_local_paths(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    // `out` に写し終えた位置。区切り・引用符は ASCII なので、どの位置も文字の境目になる
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(start) = user_name_start(bytes, i) {
-            let end = bytes[start..]
-                .iter()
-                .position(|b| ends_user_name(*b))
-                .map_or(bytes.len(), |at| start + at);
-            if end > start {
-                out.push_str(&text[copied..start]);
-                out.push_str("<user>");
-                copied = end;
-                i = end;
+        if let Some(hit) = mask_path_at(text, i) {
+            if hit.end > hit.start && hit.start >= copied {
+                out.push_str(&text[copied..hit.start]);
+                out.push_str(&hit.replacement);
+                copied = hit.end;
+                i = hit.end;
                 continue;
             }
         }
@@ -164,6 +155,301 @@ fn mask_user_folders(text: &str) -> String {
     }
     out.push_str(&text[copied..]);
     out
+}
+
+struct PathHit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn mask_path_at(text: &str, i: usize) -> Option<PathHit> {
+    try_drive(text, i)
+        .or_else(|| try_user_at_separator(text, i))
+        .or_else(|| try_unc(text, i))
+}
+
+fn try_drive(text: &str, i: usize) -> Option<PathHit> {
+    let bytes = text.as_bytes();
+    if !is_boundary(bytes, i)
+        || !bytes
+            .get(i)
+            .copied()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if bytes.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    let sep_at = i + 2;
+    let after_sep = skip_separators(bytes, sep_at);
+    if after_sep == sep_at {
+        return None;
+    }
+    // すでに `<user>` にしてある名前は、もう一度 Users 以下を別のパスとして伏せない。
+    if let Some(name_start) = user_name_start(bytes, sep_at) {
+        if text[name_start..].starts_with("<user>") {
+            return masked_user_rest(text, name_start);
+        }
+    }
+    if let Some(hit) = try_user_at_separator(text, sep_at) {
+        return Some(hit);
+    }
+    let backslash = bytes[sep_at] == b'\\';
+    let end = consume_path_body(text, after_sep, backslash);
+    if end <= after_sep {
+        return None;
+    }
+    let prefix = &text[i..after_sep];
+    Some(PathHit {
+        start: i,
+        end,
+        replacement: format!("{prefix}<path>"),
+    })
+}
+
+fn try_unc(text: &str, i: usize) -> Option<PathHit> {
+    let bytes = text.as_bytes();
+    if !is_boundary(bytes, i) || bytes.get(i) != Some(&b'\\') {
+        return None;
+    }
+    let after = skip_separators(bytes, i);
+    if after.saturating_sub(i) < 2 {
+        return None;
+    }
+    let end = consume_path_body(text, after, true);
+    if end <= after {
+        return None;
+    }
+    let prefix = &text[i..after];
+    Some(PathHit {
+        start: i,
+        end,
+        replacement: format!("{prefix}<path>"),
+    })
+}
+
+/// 名前がすでに `<user>` のとき。続きが未伏せなら `<path>` にし、伏せ済みなら変えない。
+/// ドライブの `Users` と、`/home`・`/Users` のどちらからも使う。
+fn masked_user_rest(text: &str, name_start: usize) -> Option<PathHit> {
+    let bytes = text.as_bytes();
+    let after_name = name_start + "<user>".len();
+    if after_name >= bytes.len() || !is_separator(bytes[after_name]) {
+        return None;
+    }
+    let after_seps = skip_separators(bytes, after_name);
+    if text[after_seps..].starts_with("<path>") {
+        return None;
+    }
+    let backslash = bytes[after_name] == b'\\';
+    let body_end = consume_path_body(text, after_seps, backslash);
+    if body_end <= after_seps {
+        return None;
+    }
+    Some(PathHit {
+        start: after_seps,
+        end: body_end,
+        replacement: "<path>".into(),
+    })
+}
+
+/// `at` が利用者のフォルダの区切りなら、名前を `<user>` にし、続きがあれば `<path>` にする。
+fn try_user_at_separator(text: &str, at: usize) -> Option<PathHit> {
+    let bytes = text.as_bytes();
+    let name_start = user_name_start(bytes, at)?;
+    if name_start >= bytes.len() {
+        return None;
+    }
+    // ドライブ以外でも、すでに `<user>` の続きは同じように伏せる。
+    if text[name_start..].starts_with("<user>") {
+        return masked_user_rest(text, name_start);
+    }
+    let backslash = bytes[name_start - 1] == b'\\';
+    let name_end = consume_user_segment(text, name_start, backslash);
+    if name_end <= name_start {
+        return None;
+    }
+    let mut end = name_end;
+    let mut replacement = String::from("<user>");
+    if name_end < bytes.len() && is_separator(bytes[name_end]) {
+        let after_seps = skip_separators(bytes, name_end);
+        let body_end = consume_path_body(text, after_seps, backslash);
+        if body_end > after_seps {
+            replacement.push_str(&text[name_end..after_seps]);
+            replacement.push_str("<path>");
+            end = body_end;
+        }
+    }
+    Some(PathHit {
+        start: name_start,
+        end,
+        replacement,
+    })
+}
+
+fn is_boundary(bytes: &[u8], i: usize) -> bool {
+    i == 0 || !bytes[i - 1].is_ascii_alphanumeric()
+}
+
+fn skip_separators(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_separator(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn next_char(text: &str, i: usize) -> Option<(usize, char)> {
+    text[i..].chars().next().map(|c| (i + c.len_utf8(), c))
+}
+
+fn is_path_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\''
+            | '\n'
+            | '\r'
+            | '\t'
+            | '('
+            | ')'
+            | '（'
+            | '）'
+            | '<'
+            | '>'
+            | '|'
+            | '?'
+            | '#'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ','
+            | ';'
+            | '。'
+            | '、'
+            | '，'
+            | ':'
+    )
+}
+
+/// `i` より先、パスの終わりより前に、同じ種類の区切りがあるか。`://` が先なら URL として扱わない。
+fn separator_ahead(text: &str, i: usize, backslash: bool) -> bool {
+    let mut j = i;
+    while j < text.len() {
+        if text[j..].starts_with("://") {
+            return false;
+        }
+        let Some((next, c)) = next_char(text, j) else {
+            return false;
+        };
+        if is_path_terminator(c) {
+            return false;
+        }
+        if (backslash && c == '\\') || (!backslash && c == '/') {
+            return true;
+        }
+        j = next;
+    }
+    false
+}
+
+fn skip_whitespace(text: &str, mut i: usize) -> usize {
+    while let Some((next, c)) = next_char(text, i) {
+        if !c.is_whitespace() {
+            break;
+        }
+        i = next;
+    }
+    i
+}
+
+fn scheme_before_terminator(text: &str, i: usize) -> bool {
+    let mut j = i;
+    while j < text.len() {
+        if text[j..].starts_with("://") {
+            return true;
+        }
+        let Some((next, c)) = next_char(text, j) else {
+            return false;
+        };
+        if is_path_terminator(c) {
+            return false;
+        }
+        j = next;
+    }
+    false
+}
+
+fn consume_until_terminator(text: &str, mut i: usize) -> usize {
+    while let Some((next, c)) = next_char(text, i) {
+        if is_path_terminator(c) {
+            break;
+        }
+        i = next;
+    }
+    i
+}
+
+/// 利用者の名前。空白は、その先に同じ種類の区切りがあるときと、終わりまで名前が続くときに含める。
+fn consume_user_segment(text: &str, start: usize, backslash: bool) -> usize {
+    let mut i = start;
+    while i < text.len() {
+        let Some((next, c)) = next_char(text, i) else {
+            break;
+        };
+        if is_path_terminator(c) || c == '\\' || c == '/' {
+            break;
+        }
+        if c.is_whitespace() {
+            let after = skip_whitespace(text, next);
+            if separator_ahead(text, after, backslash) {
+                i = after;
+                continue;
+            }
+            if !scheme_before_terminator(text, after) {
+                return consume_until_terminator(text, after);
+            }
+            break;
+        }
+        i = next;
+    }
+    i
+}
+
+/// 区切りのあとのパス。空白は、その先に同じ種類の区切りがあるときだけ含める。
+fn consume_path_body(text: &str, start: usize, backslash: bool) -> usize {
+    let mut i = start;
+    let mut saw_segment = false;
+    while i < text.len() {
+        let Some((next, c)) = next_char(text, i) else {
+            break;
+        };
+        if is_path_terminator(c) {
+            break;
+        }
+        if c.is_whitespace() {
+            let after = skip_whitespace(text, next);
+            if separator_ahead(text, after, backslash) {
+                i = after;
+                continue;
+            }
+            break;
+        }
+        if c == '\\' || c == '/' {
+            if (backslash && c == '\\') || (!backslash && c == '/') {
+                i = next;
+                continue;
+            }
+            break;
+        }
+        saw_segment = true;
+        i = next;
+    }
+    if saw_segment {
+        i
+    } else {
+        start
+    }
 }
 
 /// URL のクエリ（`?` から後ろ。署名つきのダウンロードの URL などに、使い捨ての鍵が入る）を `?<query>` に置き換える。
@@ -192,11 +478,10 @@ fn mask_url_queries(text: &str) -> String {
     }
 }
 
-/// API キーの形の文字列・URL のクエリ・利用者のフォルダの名前を伏せる（長さは変えない）。
-/// URL のクエリは、利用者のフォルダの名前より先に伏せる。名前は空白では終わらないため、
-/// パスの後ろに URL が続くと、名前と一緒に URL の `https:` まで置き換わり、クエリを URL として見つけられなくなる。
+/// API キーの形の文字列・URL のクエリ・ローカルのパスを伏せる（長さは切らない）。
+/// URL のクエリは、パスより先に伏せる。
 pub fn mask_text(text: &str) -> String {
-    mask_user_folders(&mask_url_queries(&redact_api_keys(text)))
+    mask_local_paths(&mask_url_queries(&redact_api_keys(text)))
 }
 
 /// ログに書く文字列を整える: [`mask_text`] で伏せ、[`MAX_TEXT_CHARS`] 文字で切る。
@@ -953,7 +1238,8 @@ mod tests {
         assert!(count_values(&kept) <= MAX_VALUES);
     }
 
-    /// API キーの形の文字列と、利用者のフォルダの名前を伏せ、長い文字列は切る。
+    /// API キーの形の文字列と、ローカルのパスを伏せ、長い文字列は切る。
+    /// 利用者の名前は `<user>`、その続きと別のドライブは `<path>`。
     // [LOG-009]
     #[test]
     fn secrets_and_user_names_are_masked_and_long_text_is_cut() {
@@ -963,29 +1249,104 @@ mod tests {
         );
         assert_eq!(
             sanitize_text(r"C:\Users\山田 太郎\AppData\Roaming\com.kiroscribe.app\logs"),
-            r"C:\Users\<user>\AppData\Roaming\com.kiroscribe.app\logs"
+            r"C:\Users\<user>\<path>"
         );
-        assert_eq!(sanitize_text("/home/taro/.local/share/x"), "/home/<user>/.local/share/x");
-        assert_eq!(sanitize_text("/Users/hanako/Library"), "/Users/<user>/Library");
+        assert_eq!(
+            sanitize_text("/home/taro/.local/share/x"),
+            "/home/<user>/<path>"
+        );
+        assert_eq!(
+            sanitize_text("/Users/hanako/Library"),
+            "/Users/<user>/<path>"
+        );
         // 小文字にすると長さが変わる文字が前にあっても伏せる
-        assert_eq!(sanitize_text(r"İ C:\USERS\taro\x"), r"İ C:\USERS\<user>\x");
+        assert_eq!(
+            sanitize_text(r"İ C:\USERS\taro\x"),
+            r"İ C:\USERS\<user>\<path>"
+        );
         // 区切りが \\ と書かれたパス（JSON や {:?} の中）も伏せる
         assert_eq!(
             sanitize_text(r#"open "C:\\Users\\山田 太郎\\AppData\\x.db": denied"#),
-            r#"open "C:\\Users\\<user>\\AppData\\x.db": denied"#
+            r#"open "C:\\Users\\<user>\\<path>": denied"#
         );
         assert_eq!(sanitize_text("C:/Users/taro"), "C:/Users/<user>");
-        assert_eq!(sanitize_text("/usersettings/x and /home/"), "/usersettings/x and /home/");
+        assert_eq!(sanitize_text(r"C:\Users\山田 太郎"), r"C:\Users\<user>");
+        assert_eq!(
+            sanitize_text("/usersettings/x and /home/"),
+            "/usersettings/x and /home/"
+        );
+        assert_eq!(sanitize_text(r"D:\顧客\案件\file.docx"), r"D:\<path>");
+        assert_eq!(sanitize_text("E:/仕事/案件"), "E:/<path>");
+        assert_eq!(sanitize_text(r"\\server\share\顧客\a.docx"), r"\\<path>");
+        assert_eq!(
+            sanitize_text(r"C:\Program Files\App\tool.exe"),
+            r"C:\<path>"
+        );
+        let startup = sanitize_text(
+            r"データベース（C:\Users\taro\AppData\Roaming\dev.kiroscribe.desktop\kiroscribe.db）を開けませんでした",
+        );
+        assert_eq!(
+            startup,
+            r"データベース（C:\Users\<user>\<path>）を開けませんでした"
+        );
+        assert!(
+            !startup.contains("taro") && !startup.contains("kiroscribe.db"),
+            "{startup}"
+        );
         // URL のクエリ（署名つきの URL の鍵など）は伏せる
         assert_eq!(
             sanitize_text("error sending request for url (https://example.com/a.zip?X-Amz-Signature=abc&x=1): timeout"),
             "error sending request for url (https://example.com/a.zip?<query>): timeout"
         );
-        // 利用者のフォルダのパスの後ろに URL が続いても、URL のクエリを伏せる
-        let path_then_url = sanitize_text(r"save C:\Users\taro failed https://example.com/a.zip?X-Amz-Signature=abc");
-        assert!(!path_then_url.contains("X-Amz-Signature") && !path_then_url.contains("taro"), "{path_then_url}");
+        // 利用者のフォルダのパスの後ろに URL が続いても、URL のホストとクエリの伏せ字は残る
+        let path_then_url = sanitize_text(
+            r"save C:\Users\taro failed https://example.com/a.zip?X-Amz-Signature=abc",
+        );
+        assert!(
+            !path_then_url.contains("X-Amz-Signature") && !path_then_url.contains("taro"),
+            "{path_then_url}"
+        );
+        assert!(
+            path_then_url.contains("example.com") && path_then_url.contains("?<query>"),
+            "{path_then_url}"
+        );
         let path_then_url = sanitize_text("/home/taro url=https://example.com/a?sig=abc");
-        assert!(!path_then_url.contains("sig=abc") && !path_then_url.contains("taro"), "{path_then_url}");
+        assert!(
+            !path_then_url.contains("sig=abc") && !path_then_url.contains("taro"),
+            "{path_then_url}"
+        );
+        assert!(
+            path_then_url.contains("example.com") && path_then_url.contains("?<query>"),
+            "{path_then_url}"
+        );
+        // もう一度伏せしても、同じ文のままになる（保存の zip で書き直すとき）
+        for sample in [
+            r"C:\Users\山田 太郎\AppData\Roaming\com.kiroscribe.app\logs",
+            r"C:\Users\taro",
+            r"C:\Users\<user>",
+            r"C:\Users\<user>\<path>",
+            r"D:\顧客\案件\file.docx",
+            r"D:\<path>",
+            r"\\server\share\顧客\a.docx",
+            r"\\<path>",
+            "/home/taro/.local/share/x",
+            "/home/<user>/<path>",
+            r"C:\Program Files\App\tool.exe",
+        ] {
+            let once = sanitize_text(sample);
+            assert_eq!(sanitize_text(&once), once, "{sample} -> {once}");
+        }
+        // 前の版は利用者名だけを `<user>` にした。続きは、どの形でも `<path>` にする。
+        for (sample, expected) in [
+            (r"C:\Users\<user>\AppData\Roaming\kiroscribe.db", r"C:\Users\<user>\<path>"),
+            ("C:/Users/<user>/Documents/顧客", "C:/Users/<user>/<path>"),
+            ("/home/<user>/.local/share/顧客", "/home/<user>/<path>"),
+            ("/Users/<user>/Library/顧客", "/Users/<user>/<path>"),
+        ] {
+            let once = sanitize_text(sample);
+            assert_eq!(once, expected, "{sample}");
+            assert_eq!(sanitize_text(&once), once, "{sample}");
+        }
         let long = "あ".repeat(MAX_TEXT_CHARS + 50);
         let cut = sanitize_text(&long);
         assert_eq!(cut.chars().count(), MAX_TEXT_CHARS + 1);
@@ -996,19 +1357,61 @@ mod tests {
             "nested": { "path": r"C:\Users\someone\x.json", "list": ["sk-live-XYZ123", 1, true] },
         }));
         let text = value.to_string();
-        assert!(!text.contains("SECRET") && !text.contains("XYZ123") && !text.contains("someone"), "{text}");
+        assert!(
+            !text.contains("SECRET") && !text.contains("XYZ123") && !text.contains("someone"),
+            "{text}"
+        );
 
         // 値の数が多すぎるときは、上限で打ち切る
-        let many = sanitize_value(Value::Array((0..MAX_VALUES + 50).map(|i| json!(i)).collect()));
+        let many = sanitize_value(Value::Array(
+            (0..MAX_VALUES + 50).map(|i| json!(i)).collect(),
+        ));
         assert!(many.as_array().unwrap().len() < MAX_VALUES);
         assert!(count_values(&many) <= MAX_VALUES);
 
         // ファイルにも、伏せた形で書く
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
-        log.write(Level::Error, Source::Ui, "ui.error", json!({ "message": "bad key sk-test-openai-123456" }));
+        log.write(
+            Level::Error,
+            Source::Ui,
+            "ui.error",
+            json!({ "message": "bad key sk-test-openai-123456" }),
+        );
         let written = fs::read_to_string(&log.files()[0]).unwrap();
         assert!(!written.contains("sk-test-openai"), "{written}");
+    }
+
+    /// パスを含む失敗の文を書いても、利用者名より下のフォルダ名と別のドライブのパスはログに残らない。
+    /// 伏せた箇所は `<user>` と `<path>` で分かる。
+    // [LOG-008][LOG-009]
+    #[test]
+    fn a_command_error_that_contains_a_local_path_is_masked_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let message = r"すでに追加してあるフォルダ（D:\顧客\案件）と重なります。データベース（C:\Users\taro\AppData\Roaming\dev.kiroscribe.desktop\kiroscribe.db）を開けませんでした";
+        log.write(
+            Level::Error,
+            Source::Ui,
+            "ui.command_failed",
+            json!({ "command": "add_search_folder", "message": message }),
+        );
+        let written = fs::read_to_string(&log.files()[0]).unwrap();
+        assert!(
+            !written.contains("顧客") && !written.contains("案件"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("taro")
+                && !written.contains("kiroscribe.db")
+                && !written.contains("AppData"),
+            "{written}"
+        );
+        assert!(
+            written.contains("<user>") && written.contains("<path>"),
+            "{written}"
+        );
+        assert!(written.contains("add_search_folder"), "{written}");
     }
 
     #[test]
