@@ -265,6 +265,8 @@ fn ipc_contract_matches_the_frontend() {
     std::fs::write(&answers, json!({ "folderPath": folder.join("人事").to_string_lossy() }).to_string()).unwrap();
     let refused = s.call("add_search_folder", json!({})).unwrap_err();
     assert!(refused.contains("中身が重なる"), "{refused}");
+    assert!(!refused.contains(&folder_path), "{refused}");
+    assert!(!refused.contains("人事"), "{refused}");
     std::fs::remove_file(&answers).unwrap();
     // 「中身を送らない」は、調べ直さず、状態と更新した時刻も変えない
     let status = s.ok("set_search_folder_no_content", json!({ "path": folder_path, "value": true }));

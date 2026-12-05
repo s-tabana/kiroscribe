@@ -102,7 +102,8 @@ fn readme(environment: &Environment) -> String {
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は入っていません。\n\
-         会議の検出の記録に、窓やタブの題は入っていません。\n",
+         会議の検出の記録に、窓やタブの題とフルパスは入っていません。\n\
+         ログの行のローカルのパスは、`<user>` と `<path>` に伏せてあります。\n",
         created = environment.created_at,
         version = environment.app_version,
     )
@@ -412,7 +413,8 @@ mod tests {
         assert!(stored.contains("meet.google.com"), "{stored}");
         assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
         let readme = read(README);
-        assert!(readme.contains("API キー") && readme.contains("窓やタブの題は入っていません"), "{readme}");
+        assert!(readme.contains("API キー") && readme.contains("窓やタブの題とフルパスは入っていません"), "{readme}");
+        assert!(readme.contains("`<user>`") && readme.contains("`<path>`"), "{readme}");
     }
 
     /// 0.4.3 の meeting.check に残った窓やタブの題は、保存と提出の zip に入れない。

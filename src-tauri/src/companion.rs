@@ -267,11 +267,10 @@ pub async fn add_search_folder(
             folders[position] = SearchFolder { no_content, ..folder };
         }
         // 同じファイルを 2 つのフォルダで数えないよう、重なるフォルダは足さない
-        Some(Overlap::Nested(existing)) => {
-            return Err(CommandError(format!(
-                "追加したフォルダ（{}）と中身が重なるため、追加できません。中のフォルダや、それを含むフォルダは、どちらか一方だけを追加してください",
-                existing.path
-            )))
+        Some(Overlap::Nested(_)) => {
+            return Err(CommandError(
+                "すでに追加してあるフォルダと中身が重なるため、追加できません。中のフォルダや、それを含むフォルダは、どちらか一方だけを追加してください。登録してあるフォルダは、一覧で確認できます".into(),
+            ))
         }
         None => folders.push(folder),
     }
