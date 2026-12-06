@@ -233,6 +233,61 @@ describe("会議検出のポップアップ", () => {
     expect(backend.popupClosed).toBe(true);
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
+
+  it("[POP-016][MTG-011] 録音前の確認を出し、「録音する」で録音を始めて録音中の表示に変える", async () => {
+    const user = userEvent.setup();
+    const backend = await meetingBackend();
+    backend.setPopup({ kind: "confirmStart", app: "Discord", requestId: 7 });
+    renderWith(backend, <MeetingPopup />);
+
+    const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
+    expect(within(popup).getByText("Discord")).toBeInTheDocument();
+    expect(within(popup).getByText("録音を始めますか？")).toBeInTheDocument();
+    expect(within(popup).getByText("答えなければ録音しません")).toBeInTheDocument();
+    expect((await backend.getRecordingStatus()).state).toBe("idle");
+
+    await user.click(within(popup).getByRole("button", { name: "録音する" }));
+    expect(backend.meetingConfirmAnswers).toEqual([{ requestId: 7, record: true }]);
+    expect(await within(popup).findByText(/自動で録音・文字起こしを始めました/)).toBeInTheDocument();
+    expect((await backend.getRecordingStatus()).state).toBe("recording");
+  });
+
+  it("[POP-016] 録音前の確認で「録音しない」または × を選ぶと録音せず、自動では閉じない", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const backend = await meetingBackend();
+      backend.setPopup({ kind: "confirmStart", app: "Discord", requestId: 9 });
+      renderWith(backend, <MeetingPopup />);
+
+      const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(backend.popupClosed).toBe(false);
+      expect((await backend.getRecordingStatus()).state).toBe("idle");
+
+      await user.click(within(popup).getByRole("button", { name: "録音しない" }));
+      expect(backend.meetingConfirmAnswers).toEqual([{ requestId: 9, record: false }]);
+      expect(backend.popupClosed).toBe(true);
+      expect((await backend.getRecordingStatus()).state).toBe("idle");
+      expect(await backend.getPopupState()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const user = userEvent.setup();
+    const backend = await meetingBackend();
+    backend.setPopup({ kind: "confirmStart", app: "Discord", requestId: 10 });
+    cleanup();
+    renderWith(backend, <MeetingPopup />);
+    await user.click(await screen.findByRole("button", { name: "閉じる" }));
+    expect(backend.popupClosed).toBe(true);
+    expect((await backend.getRecordingStatus()).state).toBe("idle");
+    // もう出していない確認への答えは録音に触れない
+    await backend.answerMeetingConfirm(10, true);
+    expect((await backend.getRecordingStatus()).state).toBe("idle");
+  });
 });
 
 describe("メイン画面との連携", () => {

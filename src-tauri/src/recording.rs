@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, LogEvent, RecordingStartOp, SafeNoteId,
-    StopReasonKind, StreamRebuildReason,
+    safe_language, safe_transcription_model, ConfirmWithdrawReason, LogEvent, RecordingStartOp,
+    SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
@@ -712,7 +712,12 @@ async fn start_inner(
 
 #[tauri::command]
 pub async fn start_recording(app: AppHandle, note_id: String) -> CmdResult<RecordingStatus> {
-    start_for_note(&app, note_id, None).await
+    let status = start_for_note(&app, note_id, None).await?;
+    crate::meeting_watch::cancel_pending_confirm(
+        &app,
+        ConfirmWithdrawReason::ManualRecordingStarted,
+    );
+    Ok(status)
 }
 
 #[tauri::command]

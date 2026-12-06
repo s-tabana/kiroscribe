@@ -1,0 +1,48 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 250000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 260000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": ["started:discord", "ended:discord"],
+  "description": "録音セッションだけを根拠にした Discord の会議では、5 分未満のミュート（4 分間の Inactive）のあいだは会議が続き、退出して 5 分後に終了する"
+}

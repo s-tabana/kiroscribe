@@ -25,6 +25,10 @@ export const called = {
   addSearchFolder: [
     [],
   ] satisfies Called<"addSearchFolder">[],
+  answerMeetingConfirm: [
+    [0,false],
+    [0,true],
+  ] satisfies Called<"answerMeetingConfirm">[],
   answerRecordingCheck: [
     ["…",0,false],
     ["…",0,true],
@@ -179,6 +183,9 @@ export const returned = {
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"addSearchFolder">[],
+  answerMeetingConfirm: [
+    null,
+  ] satisfies Returned<"answerMeetingConfirm">[],
   answerRecordingCheck: [
     null,
   ] satisfies Returned<"answerRecordingCheck">[],
@@ -227,6 +234,7 @@ export const returned = {
   getPopupState: [
     null,
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
+    {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},
     {"app":"…","kind":"recording","noteId":"…","title":"…"},
     {"app":"…","kind":"stopped","noteId":"…","title":"…"},
@@ -356,6 +364,7 @@ export const emitted = {
   ] satisfies Emitted<"onOpenNote">[],
   onPopupUpdate: [
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
+    {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},
     {"app":"…","kind":"finishing","noteId":"…","title":"…"},
     {"app":"…","kind":"recording","noteId":"…","title":"…"},

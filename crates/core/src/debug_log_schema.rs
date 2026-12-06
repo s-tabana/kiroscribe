@@ -51,6 +51,7 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "resume_recording",
     "stop_recording",
     "answer_recording_check",
+    "answer_meeting_confirm",
     "enhance_note",
     "cancel_ai",
     "list_chat_messages",
@@ -549,8 +550,31 @@ pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
     NoOpenAiKey,
+    UserDeclined,
     NoteFailed,
     StartFailed,
+}
+
+/// 録音前の確認を取り下げた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmWithdrawReason {
+    AutoRecordOff,
+    AutoRecordEnabled,
+    MeetingStarted,
+    MeetingEnded,
+    PopupClosed,
+    WindowClosed,
+    WindowDestroyed,
+    ManualRecordingStarted,
+}
+
+/// 録音前の確認への応答を捨てた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmIgnoreReason {
+    StaleRequest,
+    MeetingChanged,
 }
 
 /// 自動停止を見送った理由。
@@ -1051,12 +1075,26 @@ pub enum LogEvent {
     },
     MeetingStarted {
         app: MeetingApp,
+        capture_only: bool,
     },
     MeetingEnded {
         app: MeetingApp,
     },
     MeetingAutoRecordEnabled {
         current_meeting: Option<MeetingApp>,
+        capture_only: Option<bool>,
+    },
+    MeetingAutoRecordConfirming {
+        app: MeetingApp,
+        request_id: u64,
+    },
+    MeetingAutoRecordConfirmWithdrawn {
+        request_id: u64,
+        reason: ConfirmWithdrawReason,
+    },
+    MeetingAutoRecordConfirmIgnored {
+        request_id: u64,
+        reason: ConfirmIgnoreReason,
     },
     MeetingAutoRecordStarted {
         app: MeetingApp,
@@ -1252,6 +1290,13 @@ impl LogEvent {
             Self::MeetingStarted { .. } => "meeting.started",
             Self::MeetingEnded { .. } => "meeting.ended",
             Self::MeetingAutoRecordEnabled { .. } => "meeting.auto_record.enabled",
+            Self::MeetingAutoRecordConfirming { .. } => "meeting.auto_record.confirming",
+            Self::MeetingAutoRecordConfirmWithdrawn { .. } => {
+                "meeting.auto_record.confirm_withdrawn"
+            }
+            Self::MeetingAutoRecordConfirmIgnored { .. } => {
+                "meeting.auto_record.confirm_ignored"
+            }
             Self::MeetingAutoRecordStarted { .. } => "meeting.auto_record.started",
             Self::MeetingAutoRecordSkipped { .. } => "meeting.auto_record.skipped",
             Self::MeetingAutoStop { .. } => "meeting.auto_stop",
@@ -1659,11 +1704,31 @@ impl LogEvent {
                     fields.insert("reason".into(), json!(reason.name()));
                 }
             }
-            Self::MeetingStarted { app } | Self::MeetingEnded { app } => {
+            Self::MeetingStarted { app, capture_only } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("captureOnly".into(), json!(capture_only));
+            }
+            Self::MeetingEnded { app } => {
                 fields.insert("app".into(), json!(app));
             }
-            Self::MeetingAutoRecordEnabled { current_meeting } => {
+            Self::MeetingAutoRecordEnabled {
+                current_meeting,
+                capture_only,
+            } => {
                 fields.insert("currentMeeting".into(), json!(current_meeting));
+                fields.insert("captureOnly".into(), json!(capture_only));
+            }
+            Self::MeetingAutoRecordConfirming { app, request_id } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("requestId".into(), json!(request_id));
+            }
+            Self::MeetingAutoRecordConfirmWithdrawn { request_id, reason } => {
+                fields.insert("requestId".into(), json!(request_id));
+                fields.insert("reason".into(), json!(reason));
+            }
+            Self::MeetingAutoRecordConfirmIgnored { request_id, reason } => {
+                fields.insert("requestId".into(), json!(request_id));
+                fields.insert("reason".into(), json!(reason));
             }
             Self::MeetingAutoRecordStarted { app, note_id }
             | Self::MeetingAutoStop { app, note_id } => {
@@ -1885,6 +1950,9 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting.started"
             | "meeting.ended"
             | "meeting.auto_record.enabled"
+            | "meeting.auto_record.confirming"
+            | "meeting.auto_record.confirm_withdrawn"
+            | "meeting.auto_record.confirm_ignored"
             | "meeting.auto_record.started"
             | "meeting.auto_record.skipped"
             | "meeting.auto_stop"
@@ -2216,11 +2284,28 @@ fn validate_event_fields(
                 out.insert("reason".into(), Value::String(reason.name().into()));
             }
         }
-        "meeting.started" | "meeting.ended" => {
+        "meeting.started" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.ended" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
         }
         "meeting.auto_record.enabled" => {
             copy_opt_typed::<MeetingApp>(raw, &mut out, "currentMeeting");
+            copy_opt_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.auto_record.confirming" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_u64(raw, &mut out, "requestId");
+        }
+        "meeting.auto_record.confirm_withdrawn" => {
+            copy_u64(raw, &mut out, "requestId");
+            copy_typed::<ConfirmWithdrawReason>(raw, &mut out, "reason");
+        }
+        "meeting.auto_record.confirm_ignored" => {
+            copy_u64(raw, &mut out, "requestId");
+            copy_typed::<ConfirmIgnoreReason>(raw, &mut out, "reason");
         }
         "meeting.auto_record.started" | "meeting.auto_stop" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");

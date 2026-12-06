@@ -628,7 +628,7 @@ pub fn load_record(text: &str) -> Result<MeetingRecord, ReplayError> {
 /// 出来事の名前。例: `started:googleMeet`・`ended:zoom`
 pub fn event_name(event: MeetingEvent) -> String {
     let (kind, app) = match event {
-        MeetingEvent::Started(app) => ("started", app),
+        MeetingEvent::Started { app, .. } => ("started", app),
         MeetingEvent::Ended(app) => ("ended", app),
     };
     format!("{kind}:{}", app_token(app))
@@ -711,6 +711,7 @@ impl MeetingRecorder {
 /// 記録を、製品と同じ間隔（[`POLL_MS`]）・同じ判定（[`MeetingTracker`] の既定の待ち時間）で再生し、
 /// 確定した出来事を順に返す。記録のあいだの時刻は、直前の記録の様子が続いていたものとして扱う。
 /// 最後の記録のあとも、会議の終わりの猶予がたつまで同じ様子のまま進める。
+/// 録音セッションだけを根拠にした会議は、録音中（5 分の猶予）として再生する。
 pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
     if record.format != FORMAT {
         return Err(ReplayError::Format);
@@ -719,19 +720,17 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
         return Ok(Vec::new());
     };
     let mut tracker = MeetingTracker::default();
-    let end = record
+    let last_at = record
         .entries
         .last()
         .map(|entry| entry.at)
-        .unwrap_or(first.at)
-        + tracker.end_grace_ms
-        + POLL_MS * 2;
+        .unwrap_or(first.at);
     let own_exe = record.own_exe.as_deref();
     let mut events = Vec::new();
     let mut index = 0;
     let mut current = first.signals.to_observation(first.at)?;
     let mut now = first.at;
-    while now <= end {
+    while now <= last_at + tracker.active_end_grace_ms() + POLL_MS * 2 {
         while index + 1 < record.entries.len() && record.entries[index + 1].at <= now {
             index += 1;
             current = record.entries[index]
@@ -739,6 +738,13 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
                 .to_observation(record.entries[index].at)?;
         }
         if let Some(event) = tracker.observe(&current, own_exe, now) {
+            if let MeetingEvent::Started {
+                app,
+                capture_only: true,
+            } = event
+            {
+                tracker.set_recording_app(Some(app));
+            }
             events.push(event_name(event));
         }
         now += POLL_MS;
@@ -961,7 +967,7 @@ mod tests {
         recorder.record(0, &idle, None);
         recorder.record(2_000, &idle, None);
         recorder.record(4_000, &busy, None);
-        recorder.record(8_000, &busy, Some(MeetingEvent::Started(MeetingApp::Zoom)));
+        recorder.record(8_000, &busy, Some(MeetingEvent::started(MeetingApp::Zoom)));
         let record = recorder.export(
             "0.4.0",
             Some(r"C:\Users\someone\AppData\Local\Kiroscribe\kiroscribe.exe"),
@@ -1245,5 +1251,51 @@ mod tests {
         let expected = vec!["started:zoom".to_string(), "ended:zoom".to_string()];
         assert_eq!(replay(&record).unwrap(), expected);
         assert_eq!(replay(&record.redacted()).unwrap(), expected);
+    }
+
+    /// 録音セッションだけを根拠にした記録でも、未知のプロセス名やフルパスは正規化され、
+    /// 5 分の終了猶予を含めて伏せる前と同じに再生できる。
+    // [MTG-058][MTG-059][MTG-064]
+    #[test]
+    fn capture_only_record_normalizes_unknown_sessions_and_replays_with_five_minute_grace() {
+        let with_sessions = |state: &str| Observation {
+            mic_users: vec![MicUser {
+                id: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                in_use: false,
+            }],
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: true,
+                sessions: vec![
+                    CaptureSnap {
+                        name: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                        state: state.into(),
+                    },
+                    CaptureSnap {
+                        name: r"C:\Users\山田 太郎\Tools\corp-internal-audio.exe".into(),
+                        state: "active".into(),
+                    },
+                ],
+            }),
+            ..Observation::default()
+        };
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &with_sessions("active"), None);
+        recorder.record(10_000, &with_sessions("inactive"), None);
+        recorder.record(250_000, &with_sessions("active"), None);
+        recorder.record(260_000, &with_sessions("inactive"), None);
+
+        let record = recorder.export("0.5.0", Some("kiroscribe.exe"));
+        let redacted = record.redacted();
+        let json = serde_json::to_string(&redacted).unwrap();
+        assert!(!json.contains("山田"), "{json}");
+        assert!(!json.contains("corp-internal-audio"), "{json}");
+        assert!(json.contains("discord.exe"), "{json}");
+        assert!(json.contains("\"other\""), "{json}");
+
+        let expected = vec!["started:discord".to_string(), "ended:discord".to_string()];
+        assert_eq!(replay(&record).unwrap(), expected);
+        assert_eq!(replay(&redacted).unwrap(), expected);
     }
 }

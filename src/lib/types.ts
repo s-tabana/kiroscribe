@@ -216,6 +216,8 @@ export type PopupPayload =
   | { kind: "finishing"; app: string; noteId: string; title: string }
   | { kind: "stopped"; app: string; noteId: string; title: string }
   | { kind: "error"; app: string; message: string }
+  /** 録音セッションだけを根拠に会議を検出したとき、録音を始めるかを聞いている */
+  | { kind: "confirmStart"; app: string; requestId: number }
   /** 長い録音で、会議が終わったかを聞いている。deadline は、答えがなければ止める時刻（UNIX ミリ秒） */
   | { kind: "confirmEnd"; app: string; noteId: string; title: string; deadline: number }
   /** 会議が終わったかの確認に答えがなかったので、録音を止めた */
