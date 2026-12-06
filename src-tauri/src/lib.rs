@@ -20,6 +20,7 @@ mod startup;
 mod state;
 mod update;
 
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, LogEvent, RestartKind};
 use kiroscribe_core::time::now_ms;
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -65,11 +66,11 @@ pub fn run() {
             log_started(app.handle(), autostart);
             let startup::Opened { db, settings, secrets } = match startup::open_data(&data_dir) {
                 Ok(opened) => opened,
-                Err(reason) => {
-                    debug::error(app.handle(), "app.start_failed", serde_json::json!({ "reason": reason }));
+                Err(failure) => {
+                    debug::record(app.handle(), failure.to_log_event());
                     // 空のデータベースでは始めない。理由を知らせて、ダイアログが閉じられたら終了する
                     // （メインウィンドウは出さない。トレイや会議の検出も始めない）
-                    startup::report_failure(app.handle(), &reason);
+                    startup::report_failure(app.handle(), &failure.user_message);
                     return Ok(());
                 }
             };
@@ -80,7 +81,11 @@ pub fn run() {
             let restart = update::take_restart(&db, &version, now_ms());
             let search_folders = db.load_search_folders().unwrap_or_default();
             if let Some(restart) = restart {
-                debug::info(app.handle(), "app.restarted_after_update", serde_json::json!({ "kind": format!("{restart:?}") }));
+                let kind = match restart {
+                    update::Restart::Manual => RestartKind::Manual,
+                    update::Restart::Auto => RestartKind::Auto,
+                };
+                debug::record(app.handle(), LogEvent::AppRestartedAfterUpdate { kind });
             }
             app.manage(UpdateState::new(settings.auto_update, update::auto_skip_version(&db)));
             app.manage(AppState::new(db, secrets));
@@ -120,11 +125,17 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == POPUP_LABEL {
-                    meeting_watch::cancel_pending_confirm(window.app_handle(), "windowClosed");
+                    meeting_watch::cancel_pending_confirm(
+                        window.app_handle(),
+                        ConfirmWithdrawReason::WindowClosed,
+                    );
                 }
             }
             WindowEvent::Destroyed if window.label() == POPUP_LABEL => {
-                meeting_watch::cancel_pending_confirm(window.app_handle(), "windowDestroyed");
+                meeting_watch::cancel_pending_confirm(
+                    window.app_handle(),
+                    ConfirmWithdrawReason::WindowDestroyed,
+                );
             }
             _ => {}
         });
@@ -144,23 +155,22 @@ pub fn run() {
 
 /// 起動したことを、アプリと OS のバージョンと一緒に、デバッグ用のログに書く。
 fn log_started(app: &runtime::AppHandle, autostart: bool) {
-    debug::info(
+    debug::record(
         app,
-        "app.started",
-        serde_json::json!({
-            "appVersion": app.package_info().version.to_string(),
-            "os": kiroscribe_core::debug_bundle::os_description(),
-            "osBuild": kiroscribe_core::debug_bundle::windows_build(),
-            "arch": std::env::consts::ARCH,
-            "autostart": autostart,
-        }),
+        LogEvent::AppStarted {
+            app_version: app.package_info().version.to_string(),
+            os: kiroscribe_core::debug_bundle::os_description(),
+            os_build: kiroscribe_core::debug_bundle::windows_build(),
+            arch: std::env::consts::ARCH,
+            autostart,
+        },
     );
 }
 
 /// アプリ全体の出来事。終了するときに、デバッグ用のログに書く。
 fn on_run_event(app: &runtime::AppHandle, event: &RunEvent) {
     if let RunEvent::Exit = event {
-        debug::info(app, "app.exit", serde_json::json!({}));
+        debug::record(app, LogEvent::AppExit);
         companion::shutdown(app);
     }
 }

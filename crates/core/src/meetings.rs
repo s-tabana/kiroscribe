@@ -256,6 +256,71 @@ where
     })
 }
 
+/// パッケージ名（小文字）の先頭と、ログ・記録に残す固定の正規化名。
+const CANONICAL_PACKAGES: &[(&str, &str)] = &[
+    ("91750d7e.slack_", "91750d7e.slack_package"),
+    ("com.tinyspeck.slackdesktop_", "com.tinyspeck.slackdesktop_package"),
+    ("msteams_", "msteams_package"),
+    ("microsoftteams_", "microsoftteams_package"),
+];
+
+/// ログや会議検出の記録に残す、既知のアプリ名または `"other"`。
+/// 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名と、既知のストアアプリのパッケージ区分だけを残し、
+/// それ以外の名前は `"other"` にまとめる。
+pub fn safe_app_name(id: &str) -> &'static str {
+    let lower = id.to_lowercase();
+    if !lower.contains(['\\', '/']) && !lower.ends_with(".exe") {
+        for &(prefix, canonical) in CANONICAL_PACKAGES {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    return canonical;
+                }
+            }
+        }
+    }
+    match exe_name(&lower).as_str() {
+        "slack.exe" => "slack.exe",
+        "zoom.exe" => "zoom.exe",
+        "cpthost.exe" => "cpthost.exe",
+        "ms-teams.exe" => "ms-teams.exe",
+        "ms-teams_modulehost.exe" => "ms-teams_modulehost.exe",
+        "teams.exe" => "teams.exe",
+        "discord.exe" => "discord.exe",
+        "discordptb.exe" => "discordptb.exe",
+        "discordcanary.exe" => "discordcanary.exe",
+        "discorddevelopment.exe" => "discorddevelopment.exe",
+        "chrome.exe" => "chrome.exe",
+        "msedge.exe" => "msedge.exe",
+        "firefox.exe" => "firefox.exe",
+        "brave.exe" => "brave.exe",
+        "vivaldi.exe" => "vivaldi.exe",
+        "opera.exe" => "opera.exe",
+        "arc.exe" => "arc.exe",
+        "zen.exe" => "zen.exe",
+        "msedgewebview2.exe" => "msedgewebview2.exe",
+        "ms-teamsupdate.exe" => "ms-teamsupdate.exe",
+        "msteams_autostarter.exe" => "msteams_autostarter.exe",
+        "zcscpthost.exe" => "zcscpthost.exe",
+        "update.exe" => "update.exe",
+        "webexmta.exe" => "webexmta.exe",
+        "webex.exe" => "webex.exe",
+        "skype.exe" => "skype.exe",
+        "kiroscribe.exe" => "kiroscribe.exe",
+        "kiroscribe" => "kiroscribe",
+        "self" => "self",
+        _ => "other",
+    }
+}
+
+/// 自分自身の実行ファイル名を、記録に残す安全な固定名へ変換する。
+pub fn safe_own_exe(id: &str) -> &'static str {
+    match exe_name(id).as_str() {
+        "kiroscribe.exe" => "kiroscribe.exe",
+        "kiroscribe" => "kiroscribe",
+        _ => "self",
+    }
+}
+
 /// 対象のサイトのホスト名から、会議のサービスを返す。
 pub fn service_of_host(host: &str) -> Option<MeetingApp> {
     match host {
@@ -265,6 +330,7 @@ pub fn service_of_host(host: &str) -> Option<MeetingApp> {
         "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft" => {
             Some(MeetingApp::Teams)
         }
+        crate::browser_signals::ZOOM_SUBDOMAIN_HOST => Some(MeetingApp::Zoom),
         host if crate::browser_signals::is_target_host(host) && host.ends_with(".zoom.us") => {
             Some(MeetingApp::Zoom)
         }
@@ -697,14 +763,10 @@ pub struct Diagnosis {
     pub app: Option<MeetingApp>,
 }
 
-/// 記録やログに残すアプリの名前: パスなら実行ファイルの名前だけ（利用者の名前を含むフルパスは残さない）、
-/// パッケージ名ならそのまま。
+/// 記録やログに残すアプリの名前: 既知の会議アプリ・ブラウザ・診断対象・既知パッケージは固定の正規化名、
+/// それ以外は `"other"` を返す（フルパスや未知のアプリ名は残さない）。
 pub fn app_name(id: &str) -> String {
-    if id.contains(['\\', '/']) {
-        exe_name(id)
-    } else {
-        id.to_string()
-    }
+    safe_app_name(id).to_string()
 }
 
 /// 判定の様子を調べる（判定そのものは [`detect`] と同じ）。
@@ -1462,7 +1524,7 @@ mod tests {
         );
         assert_eq!(
             (other.verdict, other.mic_in_use.clone()),
-            (Verdict::NoMeetingApp, vec!["audacity.exe".to_string()])
+            (Verdict::NoMeetingApp, vec!["other".to_string()])
         );
 
         let tabs = Observation {
@@ -1504,7 +1566,7 @@ mod tests {
         );
         assert_eq!(
             slack_mic.mic_in_use,
-            vec!["com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()]
+            vec!["com.tinyspeck.slackdesktop_package".to_string()]
         );
 
         let mut fallback = Observation {

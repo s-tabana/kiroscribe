@@ -14,12 +14,68 @@ use crate::audio::chunker::{Chunk, Chunker, ChunkerConfig};
 use crate::audio::dsp::{rms, Resampler};
 use crate::audio::wav::encode_wav_mono_i16;
 use crate::audio::TARGET_SAMPLE_RATE;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::error::CoreError;
+use crate::error::{CoreError, ErrorDiagnostic, ErrorKind, ServiceName};
 use crate::retry::{retry_async, RetryPolicy};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
+
+/// 録音中の問題の分類（ログに記録する値。画面向けの自由文は含めない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordingErrorKind {
+    TranscriptSaveFailed,
+    TranscriptionFailed,
+    AuthError,
+    MicFallback,
+    LoopbackSkipped,
+    MicLost,
+    Other,
+}
+
+/// 録音中の問題の構造化された診断情報。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingErrorReport {
+    pub kind: RecordingErrorKind,
+    pub speaker: Option<Speaker>,
+    pub cause: Option<ErrorKind>,
+    pub service: Option<ServiceName>,
+    pub status: Option<u16>,
+    pub sqlite_code: Option<i32>,
+    pub os_error: Option<i32>,
+}
+
+impl RecordingErrorReport {
+    pub const fn new(kind: RecordingErrorKind) -> Self {
+        Self {
+            kind,
+            speaker: None,
+            cause: None,
+            service: None,
+            status: None,
+            sqlite_code: None,
+            os_error: None,
+        }
+    }
+
+    pub const fn from_diagnostic(
+        kind: RecordingErrorKind,
+        speaker: Option<Speaker>,
+        diag: ErrorDiagnostic,
+    ) -> Self {
+        Self {
+            kind,
+            speaker,
+            cause: Some(diag.kind),
+            service: diag.service,
+            status: diag.status,
+            sqlite_code: diag.sqlite_code,
+            os_error: diag.os_error,
+        }
+    }
+}
 
 /// 録音の結果を受け取る側（アプリでは DB 保存と画面への通知）。
 pub trait RecorderSink: Send + Sync {
@@ -30,10 +86,18 @@ pub trait RecorderSink: Send + Sync {
     fn on_level(&self, speaker: Speaker, level: f32);
     /// 録音は続けられるが知らせるべき問題。
     fn on_error(&self, message: String);
+    /// 構造化された診断情報付きの問題通知。既定では [`Self::on_error`] に渡す。
+    fn on_error_reported(&self, message: String, _report: RecordingErrorReport) {
+        self.on_error(message);
+    }
     /// API キーの誤り（HTTP 401・403）で、文字起こしを続けられなくなった。録音 1 回につき 1 回だけ呼ばれる。
     /// 既定では、ほかの問題と同じように知らせるだけ（録音を止めるのは、受け取る側の役目）。
     fn on_auth_error(&self, message: String) {
         self.on_error(message);
+    }
+    /// 構造化された診断情報付きの認証エラー通知。既定では [`Self::on_auth_error`] に渡す。
+    fn on_auth_error_reported(&self, message: String, _report: RecordingErrorReport) {
+        self.on_auth_error(message);
     }
     /// ストリームを作り直した結果。`restored` が false のときは、その音源を開き直せなかった。
     /// `reason` は `streamInvalidated`、`deviceUnavailable`、`defaultDeviceChanged`、`streamError`。
@@ -41,6 +105,10 @@ pub trait RecorderSink: Send + Sync {
     /// マイクを開き直せなかった。録音を止めるのは、受け取る側の役目。既定では知らせるだけ。
     fn on_capture_failed(&self, message: String) {
         self.on_error(message);
+    }
+    /// 構造化された診断情報付きのマイク喪失通知。既定では [`Self::on_capture_failed`] に渡す。
+    fn on_capture_failed_reported(&self, message: String, _report: RecordingErrorReport) {
+        self.on_capture_failed(message);
     }
     /// 相手の声を開き直せず、マイクだけで続けるとき。画面の音源から外すのは、受け取る側の役目。
     fn on_source_lost(&self, _speaker: Speaker) {}
@@ -323,18 +391,34 @@ pub async fn run_transcription_worker_shared(
                 // キーが無効なら以降も失敗するので、一度だけ知らせて残りは送らない
                 // （もう一方の音源が先に知らせていたら、重ねて知らせない）
                 if !auth_failed.swap(true, Ordering::SeqCst) {
-                    sink.on_auth_error(format!(
-                        "文字起こしを停止しました。API キーを確認してください（{err}）"
-                    ));
+                    let report = RecordingErrorReport::from_diagnostic(
+                        RecordingErrorKind::AuthError,
+                        Some(job.speaker),
+                        err.diagnostic(),
+                    );
+                    sink.on_auth_error_reported(
+                        format!(
+                            "文字起こしを停止しました。API キーを確認してください（{err}）"
+                        ),
+                        report,
+                    );
                 }
             }
             Err(err) => {
                 previous_chunk = None;
-                sink.on_error(format!(
-                    "{}の発話（{}〜）を文字起こしできませんでした: {err}",
-                    job.speaker.label(),
-                    clock_label(job.started_at)
-                ));
+                let report = RecordingErrorReport::from_diagnostic(
+                    RecordingErrorKind::TranscriptionFailed,
+                    Some(job.speaker),
+                    err.diagnostic(),
+                );
+                sink.on_error_reported(
+                    format!(
+                        "{}の発話（{}〜）を文字起こしできませんでした: {err}",
+                        job.speaker.label(),
+                        clock_label(job.started_at)
+                    ),
+                    report,
+                );
             }
         }
     }

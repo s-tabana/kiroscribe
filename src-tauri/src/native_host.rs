@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kiroscribe_meeting_host::HostCleanup;
+use kiroscribe_core::debug_log::{DeferredHostEntry, HostFailureKind, HostOp, LogEvent};
+use kiroscribe_meeting_host::{HostCleanup, HostError};
 use tauri::Manager;
 
 use crate::debug;
@@ -23,7 +24,13 @@ pub fn register_on_startup(app: &AppHandle) {
     let local = match app.path().local_data_dir() {
         Ok(local) => local,
         Err(_) => {
-            debug::error(app, "meeting_host.register_failed", serde_json::json!({ "reason": "ローカルのアプリデータの場所が分かりません" }));
+            debug::record(
+                app,
+                LogEvent::MeetingHostRegisterFailed {
+                    op: HostOp::LocateLocalDataDir,
+                    kind: HostFailureKind::NotFound,
+                },
+            );
             return;
         }
     };
@@ -34,9 +41,9 @@ pub fn register_on_startup(app: &AppHandle) {
                 spawn_cleanup_retry(app.clone(), version, local, cleanup);
             }
         }
-        Err(err) => {
-            debug::error(app, "meeting_host.register_failed", serde_json::json!({ "reason": err }));
-            eprintln!("会議の検出のホストを登録できませんでした: {err}");
+        Err((op, kind, detail)) => {
+            debug::record(app, LogEvent::MeetingHostRegisterFailed { op, kind });
+            eprintln!("会議の検出のホストを登録できませんでした: {detail}");
         }
     }
 }
@@ -52,10 +59,30 @@ fn enabled() -> bool {
     }
 }
 
-fn try_register(app: &AppHandle, version: &str, local: &std::path::Path) -> Result<HostCleanup, String> {
-    let resource = app.path().resource_dir().map_err(|_| "同梱のホストの場所が分かりません")?;
-    let bundled = resource.join("browser-host").join(kiroscribe_meeting_host::HOST_EXE_NAME);
-    kiroscribe_meeting_host::install_bundled_host(&bundled, version, local).map_err(|err| err.to_string())
+fn host_error_codes(err: &HostError) -> (HostOp, HostFailureKind) {
+    let (op, kind) = err.log_codes();
+    (HostOp::from_code(op), HostFailureKind::from_code(kind))
+}
+
+fn try_register(
+    app: &AppHandle,
+    version: &str,
+    local: &std::path::Path,
+) -> Result<HostCleanup, (HostOp, HostFailureKind, String)> {
+    let resource = app.path().resource_dir().map_err(|_| {
+        (
+            HostOp::LocateResourceDir,
+            HostFailureKind::NotFound,
+            "同梱のホストの場所が分かりません".to_string(),
+        )
+    })?;
+    let bundled = resource
+        .join("browser-host")
+        .join(kiroscribe_meeting_host::HOST_EXE_NAME);
+    kiroscribe_meeting_host::install_bundled_host(&bundled, version, local).map_err(|err| {
+        let (op, kind) = host_error_codes(&err);
+        (op, kind, err.to_string())
+    })
 }
 
 fn spawn_cleanup_retry(app: AppHandle, version: String, local: PathBuf, mut previous: HostCleanup) {
@@ -72,7 +99,15 @@ fn spawn_cleanup_retry(app: AppHandle, version: String, local: PathBuf, mut prev
                     previous = cleanup;
                 }
                 Err(err) => {
-                    debug::error(&app, "meeting_host.cleanup_failed", serde_json::json!({ "reason": err.to_string() }));
+                    let (op, kind) = host_error_codes(&err);
+                    debug::record(
+                        &app,
+                        LogEvent::MeetingHostCleanupFailed {
+                            version: None,
+                            op: Some(op),
+                            kind,
+                        },
+                    );
                     break;
                 }
             }
@@ -86,17 +121,32 @@ fn log_cleanup(app: &AppHandle, previous: &HostCleanup, cleanup: &HostCleanup) {
         return;
     }
     if !cleanup.removed.is_empty() {
-        debug::info(app, "meeting_host.cleanup_removed", serde_json::json!({ "versions": cleanup.removed }));
+        debug::record(
+            app,
+            LogEvent::MeetingHostCleanupRemoved {
+                versions: cleanup.removed.clone(),
+            },
+        );
     }
     if !cleanup.deferred.is_empty() {
-        let versions: Vec<_> = cleanup
+        let versions: Vec<DeferredHostEntry> = cleanup
             .deferred
             .iter()
-            .map(|item| serde_json::json!({ "version": item.version, "kind": item.kind }))
+            .map(|item| DeferredHostEntry {
+                version: item.version.clone(),
+                kind: HostFailureKind::from_code(item.kind),
+            })
             .collect();
-        debug::info(app, "meeting_host.cleanup_deferred", serde_json::json!({ "versions": versions }));
+        debug::record(app, LogEvent::MeetingHostCleanupDeferred { versions });
     }
     for item in &cleanup.failed {
-        debug::error(app, "meeting_host.cleanup_failed", serde_json::json!({ "version": item.version, "kind": item.kind }));
+        debug::record(
+            app,
+            LogEvent::MeetingHostCleanupFailed {
+                version: Some(item.version.clone()),
+                op: None,
+                kind: HostFailureKind::from_code(item.kind),
+            },
+        );
     }
 }

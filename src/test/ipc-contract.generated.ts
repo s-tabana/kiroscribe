@@ -172,7 +172,7 @@ export const called = {
     ["…",{"title":"…","userNotes":"…"}],
   ] satisfies Called<"updateNote">[],
   writeDebugLog: [
-    ["error","…",{"command":"x","message":"y"}],
+    ["error","…",{"command":"…","kind":"commandError"}],
   ] satisfies Called<"writeDebugLog">[],
 };
 

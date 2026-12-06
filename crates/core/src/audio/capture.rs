@@ -44,7 +44,7 @@ pub const MSG_MIC_ACCESS_DENIED: &str = "マイクを使う許可がありませ
 pub(crate) const MIC_FALLBACK_NOTICE: &str =
     "選択したマイクが見つからないため、既定のマイクで録音します";
 
-const MSG_MIC_MISSING: &str = "マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください";
+pub(crate) const MSG_MIC_MISSING: &str = "マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください";
 
 /// 音声デバイスのエラーが「アクセスが拒否された」（E_ACCESSDENIED。プライバシー設定でマイクが許可されていない）か。
 /// 文は Windows の言語で変わるので、番号（10 進・16 進）と、英語・日本語の文のどれかで見分ける

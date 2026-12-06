@@ -63,19 +63,38 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     tauri.save.mockReset();
   });
 
-  it("[LOG-008] 本体のコマンドが失敗したら、コマンドの名前と理由をデバッグ用のログに書いてから、失敗を返す", async () => {
+  it("[LOG-008][LOG-009] 本体のコマンドが失敗したら、コマンド名と固定のエラー分類だけをデバッグ用のログに書き、画面には元の失敗を返す", async () => {
     tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === "start_recording") throw "マイクが見つかりません";
+      if (command === "start_recording") throw "マイクが見つかりません: C:\\Users\\taro\\device";
       return undefined;
     });
 
-    await expect(createTauriBackend().startRecording("note-1")).rejects.toBe("マイクが見つかりません");
+    await expect(createTauriBackend().startRecording("note-1")).rejects.toBe(
+      "マイクが見つかりません: C:\\Users\\taro\\device",
+    );
 
-    // 引数（ノートの ID など）は書かない
+    // 引数（ノート ID）と自由記述のエラー本文（ローカルパスを含む場合がある）は書かない
     expect(tauri.invoke).toHaveBeenLastCalledWith("write_debug_log", {
       level: "error",
       event: "ui.command_failed",
-      fields: { command: "start_recording", message: "マイクが見つかりません" },
+      fields: { command: "start_recording", kind: "audio" },
+    });
+  });
+
+  it("[LOG-008][LOG-009] パスを含むフォルダエラーも固定のエラー分類だけを記録し、元の文面をログに送らない", async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === "add_search_folder") {
+        throw "追加したフォルダ（D:\\顧客\\株式会社 ABC）と重なります";
+      }
+      return undefined;
+    });
+
+    await expect(createTauriBackend().addSearchFolder()).rejects.toContain("株式会社 ABC");
+
+    expect(tauri.invoke).toHaveBeenLastCalledWith("write_debug_log", {
+      level: "error",
+      event: "ui.command_failed",
+      fields: { command: "add_search_folder", kind: "invalidInput" },
     });
   });
 

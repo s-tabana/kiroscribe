@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::meetings::{app_name, desktop_app, exe_name, MeetingApp, BROWSERS};
+use crate::meetings::{app_name, desktop_app, exe_name, safe_app_name, MeetingApp, BROWSERS};
 
 /// 記録 1 件の生の値。時刻は Windows の FILETIME（1601-01-01 からの 100 ナノ秒単位）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +321,17 @@ pub fn session_state_name(state: i32) -> &'static str {
     }
 }
 
+/// 録音セッションのプロセス名を、既知のアプリ名・`system`・`unknown`・`other` に正規化する。
+pub fn safe_capture_name(name: &str) -> &'static str {
+    if name.eq_ignore_ascii_case("system") {
+        "system"
+    } else if name.eq_ignore_ascii_case("unknown") {
+        "unknown"
+    } else {
+        safe_app_name(name)
+    }
+}
+
 pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
@@ -329,7 +340,7 @@ pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
             if name.is_empty() {
                 "unknown".to_string()
             } else {
-                name
+                safe_app_name(&name).to_string()
             }
         }
         None => "unknown".to_string(),
@@ -563,7 +574,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "com.tinyspeck.slackdesktop_8yrtsj140pw4g",
+                "com.tinyspeck.slackdesktop_package",
                 "msedgewebview2.exe",
                 "slack.exe"
             ]
@@ -748,7 +759,7 @@ mod tests {
             fields["micStore"]["changed"],
             json!([
                 { "name": "discord.exe", "location": "ProgramFiles", "start": "50", "stop": "0" },
-                { "name": "voicehost.exe", "location": "AppDataLocal", "start": "30", "stop": "40" },
+                { "name": "other", "location": "AppDataLocal", "start": "30", "stop": "40" },
             ])
         );
         assert_eq!(

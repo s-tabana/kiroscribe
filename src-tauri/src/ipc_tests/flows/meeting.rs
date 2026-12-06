@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use kiroscribe_core::debug_log::ConfirmWithdrawReason;
 use kiroscribe_core::meetings::{
     CaptureSignal, CaptureSnap, MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation,
     CAPTURE_ONLY_END_GRACE_MS, DEFAULT_END_GRACE_MS,
@@ -600,7 +601,7 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
 
     // 4. OS 側からポップアップが閉じられた場合 → 20 秒で終了 → 5 分以内に再び確認が出る
     let os_closed_id = start_capture_only(&mut tracker, &mut t);
-    crate::meeting_watch::cancel_pending_confirm(h.app.handle(), "windowClosed");
+    crate::meeting_watch::cancel_pending_confirm(h.app.handle(), ConfirmWithdrawReason::WindowClosed);
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
@@ -674,10 +675,24 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     assert_eq!(h.popup(), Value::Null);
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
+    assert!(h
+        .debug_log_events("meeting.started")
+        .iter()
+        .any(|line| line["v"] == 2
+            && line["fields"]["app"] == "discord"
+            && line["fields"]["captureOnly"] == true));
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirming")
+        .iter()
+        .any(|line| line["v"] == 2
+            && line["fields"]["app"] == "discord"
+            && line["fields"]["requestId"] == declined_id));
     assert!(
         h.debug_log_events("meeting.auto_record.skipped")
             .iter()
-            .any(|line| line["fields"]["reason"] == "userDeclined")
+            .any(|line| line["v"] == 2
+                && line["fields"]["reason"] == "userDeclined"
+                && line["fields"].get("detail").is_none())
     );
     // 同じ会議が続いている間に別の設定を保存しても、確認は出し直さない
     h.save_settings(|settings| settings.my_name = "佐藤".into());
@@ -698,16 +713,26 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     h.ok("close_popup", json!({}));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
+        .debug_log_events("meeting.auto_record.enabled")
+        .iter()
+        .any(|line| line["v"] == 2
+            && line["fields"]["currentMeeting"] == "discord"
+            && line["fields"]["captureOnly"] == true));
+    assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
         .iter()
-        .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "popupClosed"));
+        .any(|line| line["v"] == 2
+            && line["fields"]["requestId"] == closed_id
+            && line["fields"]["reason"] == "popupClosed"));
     h.ok("answer_meeting_confirm", json!({ "requestId": closed_id, "record": true }));
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_ignored")
         .iter()
-        .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "staleRequest"));
+        .any(|line| line["v"] == 2
+            && line["fields"]["requestId"] == closed_id
+            && line["fields"]["reason"] == "staleRequest"));
 
     // トレイのメニューでオフ→オンにしたときも同じ確認が出る。さらにオフにすると確認を取り下げる
     crate::background::toggle_auto_record(h.app.handle()).unwrap();

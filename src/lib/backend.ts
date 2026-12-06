@@ -149,8 +149,8 @@ export interface Backend {
   /** 「詳しい記録」を切り替える（オンにすると 24 時間） */
   setDebugVerbose(enabled: boolean): Promise<DebugLogStatus>;
   /**
-   * 画面の出来事をデバッグ用のログに書く。event に「ui.」が付いていなければ、本体が付ける。
-   * fields には、本文（メモ・文字起こし・議事録・チャット）や API キーを入れない（本体でも、キーの形の文字列は伏せる）。
+   * 画面の出来事をデバッグ用のログに書く。本体は許可リストで検証した出来事と欄だけを残す。
+   * 自由記述のエラー文・本文・ローカルのパス・利用者名・API キーは渡さない。
    * 書けなくても reject しない
    */
   writeDebugLog(level: "info" | "error", event: string, fields?: Record<string, unknown>): Promise<void>;
@@ -213,16 +213,85 @@ function subscribe<T>(event: string, cb: (payload: T) => void, onReady?: () => v
   };
 }
 
+/** `ui.command_failed` に書く固定のエラー分類（自由記述のエラー文はログへ送らない）。 */
+export type UiCommandErrorKind =
+  | "notFound"
+  | "missingApiKey"
+  | "authError"
+  | "rateLimit"
+  | "apiError"
+  | "network"
+  | "timeout"
+  | "database"
+  | "secretStore"
+  | "audio"
+  | "busy"
+  | "cancelled"
+  | "refused"
+  | "invalidInput"
+  | "io"
+  | "commandError"
+  | "error"
+  | "unknown";
+
+/** 本体のコマンドが返したエラーを固定の分類名に変換する（元の文面はログに出さない）。 */
+export function classifyCommandError(err: unknown): UiCommandErrorKind {
+  if (typeof err === "string") {
+    if (err.includes("API キーが設定されていません")) return "missingApiKey";
+    if (err.includes("API キー") && (err.includes("正しくありません") || err.includes("権限"))) return "authError";
+    if (err.includes("回数上限") || err.includes("429")) return "rateLimit";
+    if (err.includes("タイムアウト") || err.includes("時間切れ")) return "timeout";
+    if (err.includes("インターネット") || err.includes("接続") || err.includes("送り先につながりませんでした")) return "network";
+    if (err.includes("中止")) return "cancelled";
+    if (
+      err.includes("録音中") ||
+      err.includes("作成中") ||
+      err.includes("仕上げています") ||
+      err.includes("実行中") ||
+      err.includes("提出しています")
+    ) {
+      return "busy";
+    }
+    if (err.includes("データベース")) return "database";
+    if (err.includes("資格情報") || err.includes("保存先")) return "secretStore";
+    if (err.includes("マイク") || err.includes("音声") || err.includes("録音していません")) return "audio";
+    if (err.includes("見つかりません")) return "notFound";
+    if (
+      err.includes("重なります") ||
+      err.includes("受け付けられません") ||
+      err.includes("拡張子") ||
+      err.includes("選べません") ||
+      err.includes("使えません") ||
+      err.includes("入力してください") ||
+      err.includes("だけです")
+    ) {
+      return "invalidInput";
+    }
+    if (
+      err.includes("保存できませんでした") ||
+      err.includes("開けませんでした") ||
+      err.includes("読めませんでした") ||
+      err.includes("アクセスが拒否")
+    ) {
+      return "io";
+    }
+    if (err.includes("受付先") || err.includes("サーバー") || err.includes("API")) return "apiError";
+    return "commandError";
+  }
+  if (err instanceof Error) return "error";
+  return "unknown";
+}
+
 /**
- * 本体のコマンドを呼ぶ。失敗したら、どのコマンドがなぜ失敗したかをデバッグ用のログに書いてから、失敗を返す
- * （ログに書くのはコマンドの名前と、失敗の理由の文だけ。引数は書かない）。
+ * 本体のコマンドを呼ぶ。失敗したら、どのコマンドがどの分類で失敗したかをデバッグ用のログに書いてから、失敗を返す
+ * （ログに書くのはコマンドの名前と固定のエラー分類だけ。引数とエラー文の本文は書かない）。
  */
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return await tauriInvoke<T>(command, args);
   } catch (err) {
     if (command !== "write_debug_log") {
-      const fields = { command, message: errorMessage(err) };
+      const fields = { command, kind: classifyCommandError(err) };
       void tauriInvoke("write_debug_log", { level: "error", event: "ui.command_failed", fields }).catch(() => undefined);
     }
     throw err;

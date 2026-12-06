@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::chat::ChatMessage;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
+use kiroscribe_core::debug_log::{safe_claude_model, AiTaskKind, LogEvent, SafeNoteId};
+use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::notes::Note;
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
@@ -15,7 +17,6 @@ use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::transcript::{Segment, TranscriptBreak};
 use serde::Serialize;
-use serde_json::json;
 use tauri::{Emitter, State};
 
 use crate::error::{CmdResult, CommandError};
@@ -134,30 +135,57 @@ fn emitter(app: &AppHandle, event: &'static str, note_id: &str) -> impl FnMut(&s
     }
 }
 
+struct AiFailure {
+    command: CommandError,
+    diagnostic: ErrorDiagnostic,
+}
+
+impl From<CoreError> for AiFailure {
+    fn from(err: CoreError) -> Self {
+        let diagnostic = ErrorDiagnostic::from_core(&err);
+        Self {
+            command: err.into(),
+            diagnostic,
+        }
+    }
+}
+
 /// AI の処理の始まりを書き、終わったら成否と時間を書く（送った内容と、返ってきた内容は書かない）。
-fn log_started(app: &AppHandle, kind: &str, note_id: &str, model: &str) -> std::time::Instant {
-    crate::debug::info(app, "ai.started", json!({ "kind": kind, "noteId": note_id, "model": model }));
+fn log_started(app: &AppHandle, kind: AiTaskKind, note_id: &str, model: &str) -> std::time::Instant {
+    crate::debug::record(
+        app,
+        LogEvent::AiStarted {
+            kind,
+            note_id: SafeNoteId::from_raw(note_id),
+            model: safe_claude_model(model),
+        },
+    );
     std::time::Instant::now()
 }
 
 fn log_finished<T>(
     app: &AppHandle,
-    kind: &str,
+    kind: AiTaskKind,
     note_id: &str,
     started: std::time::Instant,
     cancelled: bool,
-    result: &CmdResult<T>,
+    result: &Result<T, AiFailure>,
 ) {
     let ms = started.elapsed().as_millis() as i64;
+    let note_id = SafeNoteId::from_raw(note_id);
     match result {
-        Ok(_) => crate::debug::info(app, "ai.finished", json!({ "kind": kind, "noteId": note_id, "ms": ms })),
+        Ok(_) => crate::debug::record(app, LogEvent::AiFinished { kind, note_id, ms }),
         Err(_) if cancelled => {
-            crate::debug::info(app, "ai.cancelled", json!({ "kind": kind, "noteId": note_id, "ms": ms }))
+            crate::debug::record(app, LogEvent::AiCancelled { kind, note_id, ms })
         }
-        Err(err) => crate::debug::error(
+        Err(err) => crate::debug::record(
             app,
-            "ai.failed",
-            json!({ "kind": kind, "noteId": note_id, "ms": ms, "reason": err.0 }),
+            LogEvent::AiFailed {
+                kind,
+                note_id,
+                ms,
+                diagnostic: err.diagnostic,
+            },
         ),
     }
 }
@@ -172,10 +200,17 @@ pub async fn enhance_note(
 ) -> CmdResult<Note> {
     let guard = ai.begin(format!("enhance:{note_id}"), "このノートの議事録を作成中です")?;
     let loaded = load(&state, &note_id)?;
-    let started = log_started(&app, "enhance", &note_id, &loaded.settings.claude_model);
+    let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
     let result = enhance(&app, &state, &guard, &loaded, &note_id).await;
-    log_finished(&app, "enhance", &note_id, started, guard.cancel.load(Ordering::SeqCst), &result);
-    result
+    log_finished(
+        &app,
+        AiTaskKind::Enhance,
+        &note_id,
+        started,
+        guard.cancel.load(Ordering::SeqCst),
+        &result,
+    );
+    result.map_err(|err| err.command)
 }
 
 async fn enhance(
@@ -184,7 +219,7 @@ async fn enhance(
     guard: &RunGuard<'_>,
     loaded: &Loaded,
     note_id: &str,
-) -> CmdResult<Note> {
+) -> Result<Note, AiFailure> {
     let request = MessageRequest {
         system: ENHANCE_SYSTEM_PROMPT.to_string(),
         messages: vec![Turn {
@@ -202,9 +237,12 @@ async fn enhance(
 
     let (title, body) = split_title(&result.text);
     if body.is_empty() {
-        return Err(CommandError(
-            "議事録を作成できませんでした（応答が空でした）。もう一度お試しください".into(),
-        ));
+        return Err(AiFailure {
+            command: CommandError(
+                "議事録を作成できませんでした（応答が空でした）。もう一度お試しください".into(),
+            ),
+            diagnostic: ErrorDiagnostic::only(ErrorKind::EmptyResponse),
+        });
     }
     let note = state
         .db()
@@ -280,15 +318,22 @@ pub async fn send_chat_message(
         let question = db.add_chat_message(&note_id, Role::User, &content)?;
         (question, db.list_chat_messages(&note_id)?)
     };
-    let started = log_started(&app, "chat", &note_id, &loaded.settings.claude_model);
+    let started = log_started(&app, AiTaskKind::Chat, &note_id, &loaded.settings.claude_model);
     let answered = answer_question(&app, &state, &guard, &loaded, &note_id, &history).await;
-    log_finished(&app, "chat", &note_id, started, guard.cancel.load(Ordering::SeqCst), &answered);
+    log_finished(
+        &app,
+        AiTaskKind::Chat,
+        &note_id,
+        started,
+        guard.cancel.load(Ordering::SeqCst),
+        &answered,
+    );
     if answered.is_err() {
         // 回答をもらえなかった質問（失敗・中止・空の回答）は、履歴に残さない。
         // 画面は質問を入力欄に戻すので、残すと、送り直したときに同じ質問が 2 つ並ぶ
         let _ = state.db().delete_chat_message(question.id);
     }
-    answered
+    answered.map_err(|err| err.command)
 }
 
 /// 履歴の会話を AI に送り、回答を履歴に保存して返す。
@@ -299,7 +344,7 @@ async fn answer_question(
     loaded: &Loaded,
     note_id: &str,
     history: &[ChatMessage],
-) -> CmdResult<ChatMessage> {
+) -> Result<ChatMessage, AiFailure> {
     let request = MessageRequest {
         system: chat_system_prompt(&context(loaded)),
         messages: recent_turns(history),
@@ -313,7 +358,10 @@ async fn answer_question(
         .await?;
     let answer = result.text.trim();
     if answer.is_empty() {
-        return Err(CommandError("回答が空でした。もう一度お試しください".into()));
+        return Err(AiFailure {
+            command: CommandError("回答が空でした。もう一度お試しください".into()),
+            diagnostic: ErrorDiagnostic::only(ErrorKind::EmptyResponse),
+        });
     }
     Ok(state.db().add_chat_message(note_id, Role::Assistant, answer)?)
 }

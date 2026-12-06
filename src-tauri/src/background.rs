@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use kiroscribe_core::debug_log::ConfirmWithdrawReason;
 use kiroscribe_core::settings::Settings;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -331,7 +332,7 @@ pub fn get_popup_state(background: State<'_, BackgroundState>) -> Option<PopupPa
 
 #[tauri::command]
 pub fn close_popup(app: AppHandle) {
-    crate::meeting_watch::cancel_pending_confirm(&app, "popupClosed");
+    crate::meeting_watch::cancel_pending_confirm(&app, ConfirmWithdrawReason::PopupClosed);
     close_popup_window(&app);
 }
 

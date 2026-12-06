@@ -6,21 +6,26 @@ use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use kiroscribe_core::browser_signals::{
-    list_running_processes, BrowserSignalWatcher, BrowserView, ExtensionNotices,
+    list_running_processes, BrowserSignalWatcher, ExtensionNotices,
 };
+use kiroscribe_core::debug_log::{
+    AutoRecordSkipReason, AutoStopSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, LogEvent,
+    MeetingCheckFields, MeetingCheckPayload, SafeNoteId, SlackLogFields,
+};
+use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
     diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal, MeetingApp,
     MeetingEvent, MeetingTracker, Observation,
 };
-use kiroscribe_core::mic_store::{self, CaptureReport, ChangedMic, MicConsent, MicStore};
+use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
 use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
-use kiroscribe_core::slack_log::{self, SlackWatcher};
+use kiroscribe_core::slack_log::{self, SlackMode, SlackWatcher};
 use kiroscribe_core::time::now_ms;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::oneshot;
@@ -28,7 +33,7 @@ use tokio::sync::oneshot;
 use crate::background::{show_popup, withdraw_confirm_start, BackgroundState, PopupPayload};
 use crate::error::CmdResult;
 use crate::meeting_signals::bundled_extension_version;
-use crate::recording::{start_for_note, stop_now, RecorderState, StopReason};
+use crate::recording::{start_for_note_detailed, stop_now, RecorderState, StopReason};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
 
@@ -128,7 +133,9 @@ fn enqueue(app: &AppHandle, job: Job) {
                 match job {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
-                    Job::AutoRecordDisabled => cancel_pending_confirm(&app, "autoRecordOff"),
+                    Job::AutoRecordDisabled => {
+                        cancel_pending_confirm(&app, ConfirmWithdrawReason::AutoRecordOff)
+                    }
                     Job::AnswerConfirm {
                         request_id,
                         record,
@@ -168,7 +175,7 @@ pub fn settings_changed(app: &AppHandle, was_enabled: bool, settings: &Settings)
 }
 
 /// 答えを待っている録音前の確認を取り下げ、ポップアップを閉じる。
-pub fn cancel_pending_confirm(app: &AppHandle, reason: &str) {
+pub fn cancel_pending_confirm(app: &AppHandle, reason: ConfirmWithdrawReason) {
     let Some(state) = app.try_state::<MeetingState>() else {
         return;
     };
@@ -261,17 +268,21 @@ pub fn spawn(app: AppHandle) {
                             slack_exe_started_ms(),
                         );
                         if let Some(reason) = update.switched_to_microphone {
-                            crate::debug::info(
+                            crate::debug::record(
                                 &app,
-                                "meeting.slack.switched",
-                                json!({ "mode": "microphone", "reason": reason.name() }),
+                                LogEvent::MeetingSlackSwitched {
+                                    mode: SlackMode::Microphone,
+                                    reason: Some(reason),
+                                },
                             );
                         }
                         if update.returned_to_log {
-                            crate::debug::info(
+                            crate::debug::record(
                                 &app,
-                                "meeting.slack.switched",
-                                json!({ "mode": "log" }),
+                                LogEvent::MeetingSlackSwitched {
+                                    mode: SlackMode::Log,
+                                    reason: None,
+                                },
                             );
                         }
                         observation.slack = Some(update.view);
@@ -320,8 +331,8 @@ pub fn spawn(app: AppHandle) {
                             changed: &changed,
                             changed_total,
                         };
-                        if let Some(fields) = check_log.next(&check, now) {
-                            crate::debug::info(&app, "meeting.check", fields);
+                        if let Some(payload) = check_log.next(&check, now) {
+                            crate::debug::record(&app, LogEvent::MeetingCheck(payload));
                         }
                         event
                     }
@@ -379,10 +390,6 @@ fn publishes_observed_signals() -> bool {
     }
 }
 
-fn app_value(app: Option<MeetingApp>) -> Value {
-    serde_json::to_value(app).unwrap_or(Value::Null)
-}
-
 /// 判定の様子を変わらなくても書き直す間隔（ふだん・「詳しい記録」のとき）。
 /// 記録の時刻が止まったまま会議が始まったとき（様子が変わらない）にも、その間の様子が残るようにする。
 const CHECK_HEARTBEAT_MS: i64 = 60_000;
@@ -405,53 +412,48 @@ pub(crate) struct Check<'a> {
     pub changed_total: usize,
 }
 
-/// 会議の検出の判定の様子を、ログに書く形にする。なぜ録音を始めた・始めなかったかが後から分かるように、
-/// マイクを使っているアプリの名前、拡張機能の通知、判定とその理由、開始・終了の確定の段階、
-/// マイクの使用状況の記録（開けたか、件数、会議アプリに見える記録ごとの Stop の値・名前の分類・置き場所の区分、
-/// この起動で Start か Stop が変わった記録）、マイクの許可、入力デバイスの録音セッションを入れる。
-/// 返した値には一覧を含める。書いた行に一覧を残すかは [`CheckLog`] が決める。
-/// 窓やタブの題は入れない。
-/// 録音セッションのログは、その回に読んだ結果である。判定の理由は、読めなかったときは直前の結果に合わせる。
-/// `now` を渡すと、調べるたびに変わる値（Stop からの経過秒、開始の確定を待ち始めてからのミリ秒）も入れる。
-pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
+/// 会議の検出の判定の様子を、型付きの [`MeetingCheckPayload`] にする。
+/// 窓やタブの題、未知のアプリ名・ブラウザ名、Zoom の個別サブドメインは入れない。
+pub(crate) fn check_payload(check: &Check<'_>, now: Option<i64>) -> MeetingCheckPayload {
     let judged = check.tracker.judged(check.observation);
     let diagnosis = diagnose(judged.as_ref(), check.own_exe);
     let phase = check.tracker.phase();
-    let usage = mic_store::usage_fields(mic_store::UsageLog {
+    let confirming_ms = match (now, check.tracker.confirming_since()) {
+        (Some(now), Some(since)) => Some(now - since),
+        _ => None,
+    };
+    let slack = check.observation.slack.as_ref().map(|slack| SlackLogFields {
+        mode: slack.mode_name(),
+        reason: slack.reason_name(),
+        line_kind: slack.last_line.as_ref().map(|line| line.kind.name()),
+        line_at: slack.last_line.as_ref().and_then(|line| line.at_text.clone()),
+        huddle_state: slack.huddle_state.clone(),
+        room: slack.room.as_ref().map(|line| line.kind.name()),
+        slack_running_before_join: slack.slack_running_before_join,
+    });
+    MeetingCheckFields {
+        mic_in_use: diagnosis.mic_in_use,
+        verdict: diagnosis.verdict,
+        app: diagnosis.app,
+        phase: phase.name(),
+        phase_app: phase.app(),
+        confirming_ms,
         store: check.store,
         now_ms: now,
-        changed: check.changed,
+        changed_mics: check.changed,
         changed_total: check.changed_total,
         consent: check.consent,
         capture: check.capture,
-    });
-    let mut fields = json!({
-        "micInUse": diagnosis.mic_in_use,
-        "verdict": diagnosis.verdict,
-        "why": diagnosis.verdict.describe(),
-        "app": app_value(diagnosis.app),
-        "phase": phase.name(),
-        "phaseApp": app_value(phase.app()),
-    });
-    if let Some(object) = usage.as_object() {
-        for (key, value) in object {
-            fields[key.as_str()] = value.clone();
-        }
+        browser: check.observation.browser.as_ref(),
+        slack,
+        changed: false,
     }
-    if let (Some(now), Some(since)) = (now, check.tracker.confirming_since()) {
-        fields["confirmingMs"] = json!(now - since);
-    }
-    fields["browser"] = browser_fields(check.observation.browser.as_ref());
-    fields["slack"] = slack_fields(check.observation);
-    fields
+    .prepare()
 }
 
-/// 拡張機能の通知。ホスト名、マイクの数、接続中の数、プロセスとタブとフレームの番号だけ。題と URL のパスは入れない。
-fn browser_fields(browser: Option<&BrowserView>) -> Value {
-    let Some(browser) = browser else {
-        return Value::Null;
-    };
-    json!(browser)
+#[cfg(test)]
+pub(crate) fn check_fields(check: &Check<'_>, now: Option<i64>) -> Value {
+    check_payload(check, now).as_value()
 }
 
 fn mic_exe_names(observation: &Observation) -> Vec<String> {
@@ -483,22 +485,6 @@ fn extension_notice_allowed(app: &AppHandle) -> bool {
         return false;
     }
     !app.state::<BackgroundState>().confirming_meeting()
-}
-
-/// Slack のログの様子。行の本文、チームやチャンネルの ID、フルパスは入れない。
-fn slack_fields(observation: &Observation) -> Value {
-    let Some(slack) = observation.slack.as_ref() else {
-        return Value::Null;
-    };
-    json!({
-        "mode": slack.mode_name(),
-        "reason": slack.reason_name(),
-        "lineKind": slack.last_line.as_ref().map(|line| line.kind.name()),
-        "lineAt": slack.last_line.as_ref().and_then(|line| line.at_text.clone()),
-        "huddleState": slack.huddle_state,
-        "room": slack.room.as_ref().map(|line| line.kind.name()),
-        "slackRunningBeforeJoin": slack.slack_running_before_join,
-    })
 }
 
 /// E2E の作業フォルダがあるときは、その中のログだけを読む。配布するビルドには、この分岐は入らない。
@@ -558,17 +544,11 @@ fn mic_entries(value: &Value) -> Option<&Vec<Value>> {
     value.pointer("/micStore/entries").and_then(Value::as_array)
 }
 
-fn omit_mic_entries(fields: &mut Value) {
-    if let Some(store) = fields.get_mut("micStore").and_then(Value::as_object_mut) {
-        store.remove("entries");
-    }
-}
-
 impl CheckLog {
-    /// 書くなら、ログに残る形にした値を返す。
+    /// 書くなら、ログに残る形にした [`MeetingCheckPayload`] を返す。
     /// 変わったかは、一覧を行に残す前の値で決める。上限で落ちる欄の変化では、変わったことにしない。
     /// 一覧を書いた次の行で一覧が無いことだけでは、変わったことにしない。
-    pub(crate) fn next(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
+    pub(crate) fn next(&mut self, check: &Check<'_>, now: i64) -> Option<MeetingCheckPayload> {
         if !check.verbose {
             self.verbose_listed = false;
         }
@@ -577,11 +557,8 @@ impl CheckLog {
         } else {
             CHECK_HEARTBEAT_MS
         };
-        let mut fields = check_fields(check, Some(now));
-        // `changed` は比べる前から入れる。あるときと無いときで、ほかの欄の残り方が変わらないようにする。
-        fields["changed"] = json!(false);
-        let fields = kiroscribe_core::debug_log::sanitize_value(fields);
-        let key = kiroscribe_core::debug_log::stable_fields(&fields);
+        let mut payload = check_payload(check, Some(now));
+        let key = kiroscribe_core::debug_log::stable_fields(&payload.as_value());
         let changed = self.last_key.as_ref() != Some(&key);
         let day = local_day(now);
         let day_changed = self.last_written_day.is_some_and(|written| written != day);
@@ -597,18 +574,22 @@ impl CheckLog {
                 .last_key
                 .as_ref()
                 .is_some_and(|previous| mic_entries(previous) != mic_entries(&key));
-        let mut fields = fields;
         if !include_list {
-            omit_mic_entries(&mut fields);
+            payload.omit_mic_entries();
         }
-        fields["changed"] = json!(changed);
+        payload.set_changed(changed);
         self.last_key = Some(key);
         self.last_written_ms = now;
         self.last_written_day = Some(day);
         if check.verbose && include_list {
             self.verbose_listed = true;
         }
-        Some(fields)
+        Some(payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_value(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
+        self.next(check, now).map(|payload| payload.as_value())
     }
 }
 
@@ -618,41 +599,49 @@ fn log_event(app: &AppHandle, event: MeetingEvent) {
         MeetingEvent::Started {
             app: meeting,
             capture_only,
-        } => crate::debug::info(
+        } => crate::debug::record(
             app,
-            "meeting.started",
-            json!({ "app": meeting, "captureOnly": capture_only }),
+            LogEvent::MeetingStarted {
+                app: meeting,
+                capture_only,
+            },
         ),
         MeetingEvent::Ended(meeting) => {
-            crate::debug::info(app, "meeting.ended", json!({ "app": meeting }))
+            crate::debug::record(app, LogEvent::MeetingEnded { app: meeting })
         }
     }
 }
 
 /// 会議の開始を受けて、自動で録音を始めなかった理由を書く。
-fn log_skipped(app: &AppHandle, meeting: MeetingApp, reason: &str, message: Option<&str>) {
-    crate::debug::info(
+fn log_skipped(
+    app: &AppHandle,
+    meeting: MeetingApp,
+    reason: AutoRecordSkipReason,
+    diagnostic: Option<ErrorDiagnostic>,
+) {
+    crate::debug::record(
         app,
-        "meeting.auto_record.skipped",
-        json!({ "app": meeting, "reason": reason, "message": message }),
+        LogEvent::MeetingAutoRecordSkipped {
+            app: meeting,
+            reason,
+            diagnostic,
+        },
     );
 }
 
 /// 録音前の確認を取り下げたことを書く（確認の ID と理由だけ）。
-fn log_confirm_withdrawn(app: &AppHandle, request_id: u64, reason: &str) {
-    crate::debug::info(
+fn log_confirm_withdrawn(app: &AppHandle, request_id: u64, reason: ConfirmWithdrawReason) {
+    crate::debug::record(
         app,
-        "meeting.auto_record.confirm_withdrawn",
-        json!({ "requestId": request_id, "reason": reason }),
+        LogEvent::MeetingAutoRecordConfirmWithdrawn { request_id, reason },
     );
 }
 
 /// もう出していない確認や、会議が変わったあとの答えを捨てたことを書く（確認の ID と理由だけ）。
-fn log_confirm_ignored(app: &AppHandle, request_id: u64, reason: &str) {
-    crate::debug::info(
+fn log_confirm_ignored(app: &AppHandle, request_id: u64, reason: ConfirmIgnoreReason) {
+    crate::debug::record(
         app,
-        "meeting.auto_record.confirm_ignored",
-        json!({ "requestId": request_id, "reason": reason }),
+        LogEvent::MeetingAutoRecordConfirmIgnored { request_id, reason },
     );
 }
 
@@ -674,10 +663,15 @@ pub fn note_title(meeting: MeetingApp) -> String {
     )
 }
 
-fn create_meeting_note(app: &AppHandle, meeting: MeetingApp) -> Result<Note, String> {
+fn create_meeting_note(
+    app: &AppHandle,
+    meeting: MeetingApp,
+) -> Result<Note, (String, ErrorDiagnostic)> {
     let state = app.state::<AppState>();
     let db = state.db();
-    let note = db.create_note().map_err(|e| e.to_string())?;
+    let note = db
+        .create_note()
+        .map_err(|e| (e.to_string(), ErrorDiagnostic::from_core(&e)))?;
     db.update_note(
         &note.id,
         &NotePatch {
@@ -685,7 +679,7 @@ fn create_meeting_note(app: &AppHandle, meeting: MeetingApp) -> Result<Note, Str
             ..Default::default()
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| (e.to_string(), ErrorDiagnostic::from_core(&e)))
 }
 
 /// 確定した会議の開始・終了を処理する。
@@ -701,7 +695,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 capture_only,
             };
             *app.state::<MeetingState>().current.lock().unwrap() = Some(current);
-            cancel_pending_confirm(app, "meetingStarted");
+            cancel_pending_confirm(app, ConfirmWithdrawReason::MeetingStarted);
             on_started(app, current).await;
         }
         MeetingEvent::Ended(meeting) => {
@@ -722,7 +716,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 }
             };
             if let Some(pending) = cleared {
-                log_confirm_withdrawn(app, pending.id, "meetingEnded");
+                log_confirm_withdrawn(app, pending.id, ConfirmWithdrawReason::MeetingEnded);
                 withdraw_confirm_start(app, pending.id);
             }
             on_ended(app, meeting).await;
@@ -735,16 +729,15 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
 /// または確認で「録音しない」を選んだあとに、続いている会議を勝手に録音し直すことはしない。
 async fn on_auto_record_enabled(app: &AppHandle) {
     let current = *app.state::<MeetingState>().current.lock().unwrap();
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "meeting.auto_record.enabled",
-        json!({
-            "currentMeeting": current.map(|meeting| meeting.app),
-            "captureOnly": current.map(|meeting| meeting.capture_only),
-        }),
+        LogEvent::MeetingAutoRecordEnabled {
+            current_meeting: current.map(|meeting| meeting.app),
+            capture_only: current.map(|meeting| meeting.capture_only),
+        },
     );
     if let Some(meeting) = current {
-        cancel_pending_confirm(app, "autoRecordEnabled");
+        cancel_pending_confirm(app, ConfirmWithdrawReason::AutoRecordEnabled);
         on_started(app, meeting).await;
     }
 }
@@ -758,31 +751,16 @@ async fn on_started(app: &AppHandle, current: CurrentMeeting) {
         .map(|s| s.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
-        log_skipped(
-            app,
-            meeting,
-            "autoRecordOff",
-            Some("設定の「会議の自動検出」がオフ"),
-        );
+        log_skipped(app, meeting, AutoRecordSkipReason::AutoRecordOff, None);
         return;
     }
     // 手動で録音中なら何もしない
     if app.state::<RecorderState>().busy_note_id().await.is_some() {
-        log_skipped(
-            app,
-            meeting,
-            "alreadyRecording",
-            Some("ほかの録音（または仕上げ）の最中"),
-        );
+        log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
         return;
     }
     if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
-        log_skipped(
-            app,
-            meeting,
-            "noOpenAiKey",
-            Some("OpenAI の API キーが未設定"),
-        );
+        log_skipped(app, meeting, AutoRecordSkipReason::NoOpenAiKey, None);
         show_popup(
             app,
             PopupPayload::Error {
@@ -812,10 +790,12 @@ fn ask_start_confirmation(app: &AppHandle, meeting: MeetingApp) {
         id: request_id,
         app: meeting,
     });
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "meeting.auto_record.confirming",
-        json!({ "app": meeting, "requestId": request_id }),
+        LogEvent::MeetingAutoRecordConfirming {
+            app: meeting,
+            request_id,
+        },
     );
     show_popup(
         app,
@@ -837,21 +817,16 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         }
     };
     let Some(pending) = pending else {
-        log_confirm_ignored(app, request_id, "staleRequest");
+        log_confirm_ignored(app, request_id, ConfirmIgnoreReason::StaleRequest);
         return;
     };
     if !record {
-        log_skipped(
-            app,
-            pending.app,
-            "userDeclined",
-            Some("利用者が録音しないと答えた"),
-        );
+        log_skipped(app, pending.app, AutoRecordSkipReason::UserDeclined, None);
         withdraw_confirm_start(app, request_id);
         return;
     }
     if app.state::<MeetingState>().current_meeting() != Some(pending.app) {
-        log_confirm_ignored(app, request_id, "meetingChanged");
+        log_confirm_ignored(app, request_id, ConfirmIgnoreReason::MeetingChanged);
         withdraw_confirm_start(app, request_id);
         return;
     }
@@ -862,12 +837,7 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         .map(|s| s.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
-        log_skipped(
-            app,
-            pending.app,
-            "autoRecordOff",
-            Some("設定の「会議の自動検出」がオフ"),
-        );
+        log_skipped(app, pending.app, AutoRecordSkipReason::AutoRecordOff, None);
         withdraw_confirm_start(app, request_id);
         return;
     }
@@ -875,19 +845,14 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         log_skipped(
             app,
             pending.app,
-            "alreadyRecording",
-            Some("ほかの録音（または仕上げ）の最中"),
+            AutoRecordSkipReason::AlreadyRecording,
+            None,
         );
         withdraw_confirm_start(app, request_id);
         return;
     }
     if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
-        log_skipped(
-            app,
-            pending.app,
-            "noOpenAiKey",
-            Some("OpenAI の API キーが未設定"),
-        );
+        log_skipped(app, pending.app, AutoRecordSkipReason::NoOpenAiKey, None);
         show_popup(
             app,
             PopupPayload::Error {
@@ -905,8 +870,13 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
     let state = app.state::<AppState>();
     let note = match create_meeting_note(app, meeting) {
         Ok(note) => note,
-        Err(message) => {
-            log_skipped(app, meeting, "noteFailed", Some(&message));
+        Err((message, diagnostic)) => {
+            log_skipped(
+                app,
+                meeting,
+                AutoRecordSkipReason::NoteFailed,
+                Some(diagnostic),
+            );
             show_popup(
                 app,
                 PopupPayload::Error {
@@ -918,12 +888,14 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
         }
     };
 
-    match start_for_note(app, note.id.clone(), Some(meeting)).await {
+    match start_for_note_detailed(app, note.id.clone(), Some(meeting)).await {
         Ok(_) => {
-            crate::debug::info(
+            crate::debug::record(
                 app,
-                "meeting.auto_record.started",
-                json!({ "app": meeting, "noteId": note.id }),
+                LogEvent::MeetingAutoRecordStarted {
+                    app: meeting,
+                    note_id: SafeNoteId::from_raw(&note.id),
+                },
             );
             // 画面の一覧には、録音を始められてから加える
             let _ = app.emit(EVENT_NOTE_CREATED, &note);
@@ -936,8 +908,13 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
                 },
             );
         }
-        Err(err) => {
-            log_skipped(app, meeting, "startFailed", Some(&err.0));
+        Err(failure) => {
+            log_skipped(
+                app,
+                meeting,
+                AutoRecordSkipReason::StartFailed,
+                Some(failure.diagnostic),
+            );
             // 録音できなかった会議の、タイトルだけの空のノートは残さない
             match state.db().delete_note(&note.id) {
                 // 作ってから消すまでに、過去のノートの索引に入っていても、検索から外して消す
@@ -954,7 +931,7 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
                 app,
                 PopupPayload::Error {
                     app: meeting.label().into(),
-                    message: err.0,
+                    message: failure.command.0,
                 },
             );
         }
@@ -964,25 +941,33 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
 async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
     // 自動で始めた録音が続いているときだけ止める（手動で止めた・手動の録音は触らない）
     let Some((note_id, auto)) = app.state::<RecorderState>().auto_recording().await else {
-        crate::debug::info(
+        crate::debug::record(
             app,
-            "meeting.auto_stop.skipped",
-            json!({ "app": meeting, "reason": "noAutoRecording" }),
+            LogEvent::MeetingAutoStopSkipped {
+                app: meeting,
+                reason: AutoStopSkipReason::NoAutoRecording,
+                recording: None,
+            },
         );
         return;
     };
     if auto != meeting {
-        crate::debug::info(
+        crate::debug::record(
             app,
-            "meeting.auto_stop.skipped",
-            json!({ "app": meeting, "reason": "otherMeeting", "recording": auto }),
+            LogEvent::MeetingAutoStopSkipped {
+                app: meeting,
+                reason: AutoStopSkipReason::OtherMeeting,
+                recording: Some(auto),
+            },
         );
         return;
     }
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "meeting.auto_stop",
-        json!({ "app": meeting, "noteId": note_id }),
+        LogEvent::MeetingAutoStop {
+            app: meeting,
+            note_id: SafeNoteId::from_raw(&note_id),
+        },
     );
     let title = app
         .state::<AppState>()
@@ -1024,7 +1009,10 @@ pub fn export_record(app: &AppHandle) -> MeetingRecord {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use kiroscribe_core::browser_signals::BrowserView;
     use kiroscribe_core::meetings::MicUser;
+    use kiroscribe_core::mic_store;
+    use serde_json::json;
 
     use super::*;
 
@@ -1166,19 +1154,19 @@ mod tests {
             changed_total: 0,
         };
         let mut log = CheckLog::default();
-        let first = log.next(&check(false), 1_000_000).expect("最初は書く");
+        let first = log.next_value(&check(false), 1_000_000).expect("最初は書く");
         assert_eq!(first["changed"], true);
         assert!(
             first["micStore"]["entries"].is_array(),
             "起動の最初は一覧を書く"
         );
         assert!(
-            log.next(&check(false), 1_002_000).is_none(),
+            log.next_value(&check(false), 1_002_000).is_none(),
             "様子が同じなら書かない"
         );
-        assert!(log.next(&check(false), 1_059_999).is_none());
+        assert!(log.next_value(&check(false), 1_059_999).is_none());
         let beat = log
-            .next(&check(false), 1_060_000)
+            .next_value(&check(false), 1_060_000)
             .expect("60 秒たったら書く");
         assert_eq!(beat["changed"], false);
         assert!(
@@ -1203,7 +1191,7 @@ mod tests {
             changed: &[],
             changed_total: 0,
         };
-        let changed_line = log.next(&check2, 1_062_000).unwrap();
+        let changed_line = log.next_value(&check2, 1_062_000).unwrap();
         assert_eq!(changed_line["changed"], true, "変わったらすぐ書く");
         assert!(
             changed_line["micStore"].get("entries").is_none(),
@@ -1211,10 +1199,10 @@ mod tests {
         );
 
         let mut verbose_log = CheckLog::default();
-        verbose_log.next(&check(true), 0);
-        assert!(verbose_log.next(&check(true), 14_999).is_none());
+        verbose_log.next_value(&check(true), 0);
+        assert!(verbose_log.next_value(&check(true), 14_999).is_none());
         assert!(
-            verbose_log.next(&check(true), 15_000).is_some(),
+            verbose_log.next_value(&check(true), 15_000).is_some(),
             "詳しい記録のときは 15 秒ごと"
         );
     }
@@ -1224,7 +1212,7 @@ mod tests {
     // [LOG-005][LOG-009]
     #[test]
     fn a_check_with_many_entries_keeps_the_verdict_in_the_log_file() {
-        use kiroscribe_core::debug_log::{DebugLog, Level, Source};
+        use kiroscribe_core::debug_log::DebugLog;
         use kiroscribe_core::mic_store::MicEntry;
 
         let names = [
@@ -1278,17 +1266,18 @@ mod tests {
                 changed: &[],
                 changed_total: 0,
             };
-            let fields = check_fields(
+            let payload = check_payload(
                 &check,
                 Some(kiroscribe_core::mic_store::filetime_to_unix_ms(
                     134_402_160_000_000_000,
                 )),
             );
+            let fields = payload.as_value();
             assert!(
                 fields["micStore"]["entries"].as_array().unwrap().len() >= 10,
                 "{fields}"
             );
-            log.write(Level::Info, Source::App, "meeting.check", fields);
+            log.record(LogEvent::MeetingCheck(payload));
         }
 
         let text = std::fs::read_to_string(&log.files()[0]).unwrap();
@@ -1391,7 +1380,8 @@ mod tests {
         assert_eq!(fields["micStore"], usage["micStore"]);
         assert_eq!(fields["micConsent"], usage["micConsent"]);
         assert_eq!(fields["captureSessions"], usage["captureSessions"]);
-        assert_eq!(fields["micStore"]["changed"][0]["name"], "voicehost.exe");
+        assert_eq!(fields["micStore"]["changed"][0]["name"], "other");
+        assert!(!fields.to_string().contains("voicehost"));
         assert_eq!(
             fields["captureSessions"]["sessions"][0]["name"],
             "discord.exe"
@@ -1400,9 +1390,9 @@ mod tests {
         assert!(!fields.to_string().contains("山田"));
 
         let mut log = CheckLog::default();
-        assert!(log.next(&check, 0).is_some());
+        assert!(log.next_value(&check, 0).is_some());
         assert!(
-            log.next(&check, 1_000).is_none(),
+            log.next_value(&check, 1_000).is_none(),
             "同じ許可とセッションでは行を足さない"
         );
         let capture_off = capture_report(
@@ -1419,7 +1409,7 @@ mod tests {
             ..check
         };
         assert_eq!(
-            log.next(&changed_capture, 2_000).unwrap()["changed"],
+            log.next_value(&changed_capture, 2_000).unwrap()["changed"],
             true,
             "セッションの状態が変わったときは書く"
         );
@@ -1475,7 +1465,7 @@ mod tests {
         let tracker = MeetingTracker::default();
         let mut log = CheckLog::default();
         let first = log
-            .next(
+            .next_value(
                 &check(&observation, &tracker, &baseline, &changed0, total0),
                 1_000,
             )
@@ -1484,7 +1474,7 @@ mod tests {
         assert_eq!(first["verdict"], "noMeetingTab");
         assert!(first["micStore"].get("changed").is_none());
         assert!(
-            log.next(
+            log.next_value(
                 &check(&observation, &tracker, &baseline, &changed0, total0),
                 3_000,
             )
@@ -1496,16 +1486,16 @@ mod tests {
         let (total1, changed1) = changes.changed_entries(&once);
         assert_eq!(total1, 1);
         let opened = log
-            .next(
+            .next_value(
                 &check(&observation, &tracker, &once, &changed1, total1),
                 5_000,
             )
             .expect("最初の変化は書く");
         assert_eq!(opened["changed"], true);
-        assert_eq!(opened["micStore"]["changed"][0]["name"], "voicehost.exe");
+        assert_eq!(opened["micStore"]["changed"][0]["name"], "other");
         assert_eq!(opened["micStore"]["changed"][0]["start"], "30");
         assert!(
-            log.next(
+            log.next_value(
                 &check(&observation, &tracker, &once, &changed1, total1),
                 7_000,
             )
@@ -1517,7 +1507,7 @@ mod tests {
         let (total2, changed2) = changes.changed_entries(&twice);
         assert_eq!(total2, 1, "2 回目も件数は 1 のまま");
         let again = log
-            .next(
+            .next_value(
                 &check(&observation, &tracker, &twice, &changed2, total2),
                 9_000,
             )
@@ -1529,7 +1519,7 @@ mod tests {
         assert_eq!(again["verdict"], first["verdict"]);
         assert_eq!(again["micInUse"], first["micInUse"]);
         assert!(
-            log.next(
+            log.next_value(
                 &check(&observation, &tracker, &twice, &changed2, total2),
                 11_000,
             )
@@ -1575,12 +1565,12 @@ mod tests {
         let evening = local_millis(2026, 12, 3, 23, 59, 50);
         let mut log = CheckLog::default();
         let first = log
-            .next(&check(false, &store, &observation, &tracker), evening)
+            .next_value(&check(false, &store, &observation, &tracker), evening)
             .expect("起動の最初");
         assert!(first["micStore"]["entries"].is_array());
         assert_eq!(first["changed"], true);
         assert!(
-            log.next(
+            log.next_value(
                 &check(false, &store, &observation, &tracker),
                 evening + 5_000
             )
@@ -1594,7 +1584,7 @@ mod tests {
             "定期の間隔より短いこと"
         );
         let dated = log
-            .next(&check(false, &store, &observation, &tracker), midnight)
+            .next_value(&check(false, &store, &observation, &tracker), midnight)
             .expect("日付が変わったら書く");
         assert_eq!(dated["changed"], false);
         assert!(
@@ -1605,7 +1595,7 @@ mod tests {
         assert_eq!(dated["phase"], first["phase"]);
 
         let started = log
-            .next(
+            .next_value(
                 &check(true, &store, &observation, &tracker),
                 midnight + 5_000,
             )
@@ -1613,7 +1603,7 @@ mod tests {
         assert_eq!(started["changed"], false);
         assert!(started["micStore"]["entries"].is_array());
         assert!(
-            log.next(
+            log.next_value(
                 &check(true, &store, &observation, &tracker),
                 midnight + 10_000
             )
@@ -1622,7 +1612,7 @@ mod tests {
         );
         let verbose_at = midnight + 5_000;
         let verbose_beat = log
-            .next(
+            .next_value(
                 &check(true, &store, &observation, &tracker),
                 verbose_at + CHECK_HEARTBEAT_VERBOSE_MS,
             )
@@ -1631,7 +1621,7 @@ mod tests {
 
         let after_beat = verbose_at + CHECK_HEARTBEAT_VERBOSE_MS;
         assert!(
-            log.next(
+            log.next_value(
                 &check(false, &store, &observation, &tracker),
                 after_beat + 1_000
             )
@@ -1639,7 +1629,7 @@ mod tests {
             "詳しい記録を切っても、中身が同じならその場では書かない"
         );
         let again = log
-            .next(
+            .next_value(
                 &check(true, &store, &observation, &tracker),
                 after_beat + 2_000,
             )
@@ -1649,7 +1639,7 @@ mod tests {
         let mut moved = store.clone();
         moved.entries[0].last_stop = Some(1);
         let edited = log
-            .next(
+            .next_value(
                 &check(true, &moved, &observation, &tracker),
                 after_beat + 3_000,
             )
@@ -1683,7 +1673,7 @@ mod tests {
                 };
                 let mut log = CheckLog::default();
                 let phase = tracker.phase();
-                let line = log.next(&check, 10_000).expect("最初は書く");
+                let line = log.next_value(&check, 10_000).expect("最初は書く");
                 let full = check_fields(&check, Some(10_000));
                 assert_eq!(line["verdict"], full["verdict"]);
                 assert_eq!(line["why"], full["why"]);
@@ -1707,7 +1697,7 @@ mod tests {
         use kiroscribe_core::browser_signals::{
             BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
         };
-        use kiroscribe_core::debug_log::{DebugLog, Level, Source};
+        use kiroscribe_core::debug_log::DebugLog;
         use kiroscribe_core::mic_store::{
             capture_report, CaptureSample, ConsentToken, MicConsent, MicEntry,
         };
@@ -1807,27 +1797,29 @@ mod tests {
         };
         let mut log = CheckLog::default();
         let now = local_millis(2026, 12, 4, 12, 0, 0);
-        let full = log.next(&check, now).expect("起動の最初は一覧がある");
+        let full_payload = log.next(&check, now).expect("起動の最初は一覧がある");
+        let full = full_payload.as_value();
         assert!(full["micStore"]["entries"].as_array().unwrap().len() >= 24);
         assert_eq!(full["micStore"]["entryCount"], 24);
         assert_eq!(full["micStore"]["total"], 25);
-        let summary = log
+        let summary_payload = log
             .next(&check, now + CHECK_HEARTBEAT_VERBOSE_MS)
             .expect("詳しい記録の定期");
+        let summary = summary_payload.as_value();
         assert!(summary["micStore"].get("entries").is_none());
         assert_eq!(summary["micStore"]["entryCount"], 24);
         assert_eq!(summary["verdict"], full["verdict"]);
         assert_eq!(summary["phase"], full["phase"]);
 
-        let line_len = |fields: &Value| {
+        let line_len = |payload: &MeetingCheckPayload| {
             let dir = tempfile::tempdir().unwrap();
             let written = DebugLog::open(dir.path()).unwrap();
-            written.write(Level::Info, Source::App, "meeting.check", fields.clone());
+            written.record(LogEvent::MeetingCheck(payload.clone()));
             let text = std::fs::read_to_string(written.files()[0].clone()).unwrap();
             text.lines().next().unwrap().len()
         };
-        let full_bytes = line_len(&full);
-        let summary_bytes = line_len(&summary);
+        let full_bytes = line_len(&full_payload);
+        let summary_bytes = line_len(&summary_payload);
         assert!(
             summary_bytes < 2 * 1024,
             "一覧を除いた行は {summary_bytes} バイト（一覧ありは {full_bytes} バイト）"
@@ -1893,7 +1885,7 @@ mod tests {
         let start = 1_700_000_000_000;
         let first_obs = meeting(start);
         let first = log
-            .next(&check(&first_obs, &tracker), start)
+            .next_value(&check(&first_obs, &tracker), start)
             .expect("起動の最初");
         assert_eq!(first["changed"], true);
         assert_eq!(
@@ -1904,14 +1896,14 @@ mod tests {
         let later = start + 5_000;
         let later_obs = meeting(later);
         assert!(
-            log.next(&check(&later_obs, &tracker), later).is_none(),
+            log.next_value(&check(&later_obs, &tracker), later).is_none(),
             "通知の時刻だけでは書かない"
         );
 
         let beat_at = start + CHECK_HEARTBEAT_MS;
         let beat_obs = meeting(beat_at);
         let beat = log
-            .next(&check(&beat_obs, &tracker), beat_at)
+            .next_value(&check(&beat_obs, &tracker), beat_at)
             .expect("60 秒の定期");
         assert_eq!(beat["changed"], false);
         assert_eq!(
@@ -1923,7 +1915,7 @@ mod tests {
         moved.browser.as_mut().unwrap().processes[0].tabs[0].frames[0].host =
             "teams.microsoft.com".into();
         let edited = log
-            .next(&check(&moved, &tracker), beat_at + 1_000)
+            .next_value(&check(&moved, &tracker), beat_at + 1_000)
             .expect("ホストが変わったら書く");
         assert_eq!(edited["changed"], true);
     }
