@@ -10,7 +10,7 @@ use std::time::Duration;
 use cpal::{Error as CpalError, ErrorKind};
 
 use crate::error::{CoreError, Result};
-use crate::recorder::{AudioFrame, RecorderSink};
+use crate::recorder::{AudioFrame, RecorderSink, RecordingErrorKind, RecordingErrorReport};
 use crate::transcript::Speaker;
 
 /// ストリームを作り直す理由。`recording.stream_rebuilt` の `reason` に書く。
@@ -177,7 +177,13 @@ pub(crate) fn serve_with<B: CaptureBackend>(
         }
     };
     if let Some(notice) = mic.fallback_notice.clone() {
-        sink.on_error(notice);
+        sink.on_error_reported(
+            notice,
+            RecordingErrorReport {
+                speaker: Some(Speaker::Me),
+                ..RecordingErrorReport::new(RecordingErrorKind::MicFallback)
+            },
+        );
     }
     let mut announced_fallback = mic.fallback_notice.is_some();
     let mut sources = vec![source_of(Speaker::Me, &mic.opened, mic_rx)];
@@ -190,7 +196,14 @@ pub(crate) fn serve_with<B: CaptureBackend>(
                 sources.push(source_of(Speaker::Them, &opened, rx));
                 live.push(live_of(Speaker::Them, tx, opened));
             }
-            Err(err) => sink.on_error(loopback_skipped_message(&err.to_string())),
+            Err(err) => sink.on_error_reported(
+                loopback_skipped_message(&err.to_string()),
+                RecordingErrorReport::from_diagnostic(
+                    RecordingErrorKind::LoopbackSkipped,
+                    Some(Speaker::Them),
+                    err.diagnostic(),
+                ),
+            ),
         }
     }
 
@@ -213,7 +226,13 @@ pub(crate) fn serve_with<B: CaptureBackend>(
             RebuildResult::Restored { fallback_notice } => {
                 if let Some(notice) = fallback_notice {
                     if !announced_fallback {
-                        sink.on_error(notice);
+                        sink.on_error_reported(
+                            notice,
+                            RecordingErrorReport {
+                                speaker: Some(Speaker::Me),
+                                ..RecordingErrorReport::new(RecordingErrorKind::MicFallback)
+                            },
+                        );
                         announced_fallback = true;
                     }
                 }
@@ -224,11 +243,25 @@ pub(crate) fn serve_with<B: CaptureBackend>(
                 if speaker == Speaker::Me {
                     drop(live);
                     sink.on_stream_rebuilt(speaker, reason.as_str(), false);
-                    sink.on_capture_failed(mic_lost_message(&err.to_string()));
+                    sink.on_capture_failed_reported(
+                        mic_lost_message(&err.to_string()),
+                        RecordingErrorReport::from_diagnostic(
+                            RecordingErrorKind::MicLost,
+                            Some(Speaker::Me),
+                            err.diagnostic(),
+                        ),
+                    );
                     return;
                 }
                 sink.on_level(Speaker::Them, 0.0);
-                sink.on_error(loopback_skipped_message(&err.to_string()));
+                sink.on_error_reported(
+                    loopback_skipped_message(&err.to_string()),
+                    RecordingErrorReport::from_diagnostic(
+                        RecordingErrorKind::LoopbackSkipped,
+                        Some(Speaker::Them),
+                        err.diagnostic(),
+                    ),
+                );
                 sink.on_stream_rebuilt(speaker, reason.as_str(), false);
                 sink.on_source_lost(Speaker::Them);
             }

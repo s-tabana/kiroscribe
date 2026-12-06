@@ -206,22 +206,106 @@ fn effective_mic(frame: &BrowserFrameSnap, at_ms: i64) -> u64 {
     }
 }
 
+/// Zoom のサブドメインをログと記録に残すときの固定値（組織名のサブドメインを残さない）。
+pub const ZOOM_SUBDOMAIN_HOST: &str = "*.zoom.us";
+
 /// タブのサイト。最上位のフレーム（フレーム番号 0）のホスト名を優先する。
 fn tab_host(tab: &BrowserTabSnap, at_ms: i64) -> Option<String> {
     if let Some(top) = tab.frames.iter().find(|frame| frame.frame_id == 0) {
-        if is_target_host(&top.host) {
+        if is_recorded_target_host(&top.host) {
             return Some(top.host.clone());
         }
     }
     let mut hosts: Vec<&str> = tab
         .frames
         .iter()
-        .filter(|frame| effective_mic(frame, at_ms) > 0 && is_target_host(&frame.host))
+        .filter(|frame| effective_mic(frame, at_ms) > 0 && is_recorded_target_host(&frame.host))
         .map(|frame| frame.host.as_str())
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
     (hosts.len() == 1).then(|| hosts[0].to_string())
+}
+
+/// 記録や再生で受け入れる会議サイトのホスト名（Zoom のサブドメインの固定表現 [`ZOOM_SUBDOMAIN_HOST`] を含む）。
+pub fn is_recorded_target_host(host: &str) -> bool {
+    host == ZOOM_SUBDOMAIN_HOST || is_target_host(host)
+}
+
+/// 会議サイトのホスト名を、ログと記録に残す安全な固定値へ変換する。
+/// Zoom のサブドメインは [`ZOOM_SUBDOMAIN_HOST`] にまとめ、既知外の値は `"other"` にする。
+pub fn safe_host(host: &str) -> &'static str {
+    match host {
+        "meet.google.com" => "meet.google.com",
+        "app.slack.com" => "app.slack.com",
+        "discord.com" => "discord.com",
+        "teams.microsoft.com" => "teams.microsoft.com",
+        "teams.live.com" => "teams.live.com",
+        "teams.cloud.microsoft" => "teams.cloud.microsoft",
+        ZOOM_SUBDOMAIN_HOST => ZOOM_SUBDOMAIN_HOST,
+        other if is_zoom_subdomain(other) => ZOOM_SUBDOMAIN_HOST,
+        _ => "other",
+    }
+}
+
+/// ブラウザの実行ファイル名を、既知のブラウザ名または `"other"` に変換する。
+pub fn safe_browser_exe(name: &str) -> &'static str {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    for &(exe, _) in NOTICE_BROWSERS {
+        if base.eq_ignore_ascii_case(exe) {
+            return exe;
+        }
+    }
+    "other"
+}
+
+/// 拡張機能の通知のスナップショットから、既知以外のブラウザ名・Zoom サブドメイン・不正な版を取り除く。
+pub fn sanitize_browser_view(view: &BrowserView) -> BrowserView {
+    BrowserView {
+        processes: view
+            .processes
+            .iter()
+            .map(|process| BrowserProcessSnap {
+                exe: safe_browser_exe(&process.exe).to_string(),
+                pid: process.pid,
+                started_at: if parse_time(&process.started_at).is_some() {
+                    process.started_at.clone()
+                } else {
+                    String::new()
+                },
+                ended: process.ended,
+                hello_version: process
+                    .hello_version
+                    .as_deref()
+                    .filter(|version| is_safe_extension_version(version))
+                    .map(str::to_string),
+                tabs: process
+                    .tabs
+                    .iter()
+                    .map(|tab| BrowserTabSnap {
+                        tab_id: tab.tab_id,
+                        frames: tab
+                            .frames
+                            .iter()
+                            .map(|frame| BrowserFrameSnap {
+                                frame_id: frame.frame_id,
+                                host: safe_host(&frame.host).to_string(),
+                                mic_count: frame.mic_count,
+                                connection_count: frame.connection_count,
+                                notified_at_ms: frame.notified_at_ms,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn is_safe_extension_version(version: &str) -> bool {
+    valid_version(version)
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && !version.to_ascii_lowercase().starts_with("sk-")
 }
 
 /// 対象のサイトのホスト名か。`zoom.us` そのものは対象にしない。

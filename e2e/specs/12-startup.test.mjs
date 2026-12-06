@@ -48,9 +48,21 @@ test("[DAT-007][LOG-003] データベースを開けないときは、理由を�
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  assert.ok(events.some((e) => e.event === "app.started" && e.fields.appVersion), log);
+  assert.ok(events.some((e) => e.v === 2 && e.event === "app.started" && e.fields.appVersion), log);
   const failed = events.find((e) => e.event === "app.start_failed");
-  assert.ok(failed && failed.level === "error" && failed.fields.reason.includes("データベース"), log);
+  assert.ok(
+    failed &&
+      failed.v === 2 &&
+      failed.level === "error" &&
+      failed.fields.op === "dbOpen" &&
+      failed.fields.target === "database" &&
+      failed.fields.file === "kiroscribe.db" &&
+      failed.fields.kind === "notADatabase" &&
+      typeof failed.fields.sqliteCode === "number" &&
+      failed.fields.reason === undefined,
+    log,
+  );
+  assert.ok(!log.includes(dbFile) && !log.includes(ctx.work.dataDir), `ログにローカルパスが入っている: ${log}`);
 
   // 原因を取り除けば、次の起動はふつうに始まる
   fs.rmSync(dbFile);
