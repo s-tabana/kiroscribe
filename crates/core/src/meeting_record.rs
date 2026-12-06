@@ -1324,6 +1324,16 @@ mod tests {
                     pid: Some(23),
                     state: 1,
                 },
+                CaptureSample {
+                    process: r"D:\Program Files\Vendor\second-drive-audio.exe".into(),
+                    pid: Some(24),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\WindowsApps\x\root-winapps-audio.exe".into(),
+                    pid: Some(25),
+                    state: 1,
+                },
             ],
             false,
         );
@@ -1342,8 +1352,20 @@ mod tests {
                     in_use: true,
                 },
                 MicUser {
+                    id: "DevSample.MeetApp_9x8y7z6w5v4u3".into(),
+                    in_use: true,
+                },
+                MicUser {
                     id: "MSTeams_8wekyb3d8bbwe".into(),
                     in_use: false,
+                },
+                MicUser {
+                    id: r"D:\Program Files\Vendor\second-drive-mic.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:\WindowsApps\x\root-winapps-mic.exe".into(),
+                    in_use: true,
                 },
                 MicUser {
                     id: r"C:\Users\山田 太郎\Tools\private-mic.exe".into(),
@@ -1377,6 +1399,7 @@ mod tests {
             users,
             vec![
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
                 "helper_1-2.exe",
                 "msteams_package",
                 "newmeet.exe",
@@ -1399,6 +1422,11 @@ mod tests {
             "山田",
             "private-mic",
             "private-audio",
+            "second-drive-mic",
+            "second-drive-audio",
+            "root-winapps-mic",
+            "root-winapps-audio",
+            "9x8y7z6w5v4u3",
             "日本語アプリ",
             "会議 録音",
             "Program Files",

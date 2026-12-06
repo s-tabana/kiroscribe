@@ -103,8 +103,13 @@ fn readme(environment: &Environment) -> String {
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
          - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（既知の会議アプリ・ブラウザの区分、Program Files・Program Files (x86)・WindowsApps 配下のアプリやストアアプリのパッケージのうち ASCII の英数字と . _ - だけの名前、マイク使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。それ以外のアプリ名・未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
-         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
+         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）\n\
+         \n\
+         ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
+         - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
+         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけの実行ファイル名\n\
+         - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
          窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。\n\
@@ -776,6 +781,21 @@ mod tests {
                     last_stop: Some(0),
                 },
                 MicEntry {
+                    id: "DevSample.MeetApp_9x8y7z6w5v4u3".into(),
+                    last_start: 125,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"D:\Program Files\Vendor\second-drive.exe".into(),
+                    last_start: 126,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\WindowsApps\x\root-winapps.exe".into(),
+                    last_start: 127,
+                    last_stop: Some(0),
+                },
+                MicEntry {
                     id: r"C:\Users\山田 太郎\Tools\secret-tool.exe".into(),
                     last_start: 130,
                     last_stop: Some(0),
@@ -804,6 +824,16 @@ mod tests {
             CaptureSample {
                 process: r"C:\Users\山田 太郎\Tools\secret-capture.exe".into(),
                 pid: Some(42),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"D:\Program Files\Vendor\second-drive-capture.exe".into(),
+                pid: Some(43),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"C:\WindowsApps\x\root-winapps-capture.exe".into(),
+                pid: Some(44),
                 state: 1,
             },
         ];
@@ -888,9 +918,12 @@ mod tests {
             .read_to_string(&mut readme_text)
             .unwrap();
 
-        // README に新しいアプリ名の範囲が記載されている
+        // README にアプリ名の範囲と logs/ の記載がある
         assert!(
-            readme_text.contains("Program Files・Program Files (x86)・WindowsApps"),
+            readme_text.contains(r"Program Files・Program Files (x86)・Program Files\WindowsApps")
+                && readme_text.contains("publisher")
+                && readme_text.contains("update.exe")
+                && readme_text.contains("logs/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕"),
             "{readme_text}"
         );
 
@@ -899,6 +932,7 @@ mod tests {
             line["fields"]["micInUse"],
             serde_json::json!([
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
                 "newmeet.exe",
                 "other",
                 "teams-next.exe",
@@ -914,7 +948,10 @@ mod tests {
             changed_names,
             vec![
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
                 "newmeet.exe",
+                "other",
+                "other",
                 "other",
                 "other",
                 "teams-next.exe",
@@ -939,7 +976,10 @@ mod tests {
             record_users,
             vec![
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
                 "newmeet.exe",
+                "other",
+                "other",
                 "other",
                 "other",
                 "teams-next.exe",
@@ -953,12 +993,15 @@ mod tests {
             .collect();
         assert_eq!(record_sessions, vec!["other", "winmeet.exe"]);
 
-        // フルパス・利用者名・対象外アプリ名はログにも meeting-detection.json にも入らない
+        // フルパス・利用者名・対象外アプリ名・自己署名 MSIX の発行元 ID はログにも meeting-detection.json にも入らない
         let combined = format!("{zipped_log}\n{record_text}");
         for forbidden in [
             "山田",
             "secret-tool",
             "secret-capture",
+            "second-drive",
+            "root-winapps",
+            "9x8y7z6w5v4u3",
             "会議 アプリ",
             "Program Files",
             "WindowsApps",
@@ -968,24 +1011,29 @@ mod tests {
             assert!(!combined.contains(forbidden), "{forbidden} が残っています: {combined}");
         }
 
-        // 冪等性と、改ざんされた v: 2 行（UserFolder に未知アプリ名・フルパス混入）の除外
+        // 冪等性と、改ざんされた v: 2 行（UserFolder に未知アプリ名・フルパス混入・自己署名の発行元 ID）の除外
         assert_eq!(
             String::from_utf8(log_for_bundle(zipped_log.as_bytes())).unwrap(),
             zipped_log
         );
-        let tampered_v2 = r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"micInUse":["C:\\Users\\taro\\secret.exe","日本語.exe","newmeet.exe"],"micStore":{"opened":true,"total":2,"entryCount":0,"changed":[{"name":"secret-user-app.exe","location":"UserFolder","start":"1","stop":"0"},{"name":"ok-app.exe","location":"ProgramFiles","start":"2","stop":"0"}]},"captureSessions":{"opened":true,"total":1,"sessions":[{"name":"C:\\Users\\taro\\secret.exe","state":"active","count":1}]}}}"#;
+        let tampered_v2 = r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"micInUse":["C:\\Users\\taro\\secret.exe","日本語.exe","newmeet.exe","DevSample.MeetApp_9x8y7z6w5v4u3"],"micStore":{"opened":true,"total":3,"entryCount":0,"changed":[{"name":"secret-user-app.exe","location":"UserFolder","start":"1","stop":"0"},{"name":"ok-app.exe","location":"ProgramFiles","start":"2","stop":"0"},{"name":"DevSample.MeetApp_9x8y7z6w5v4u3","location":"package","start":"3","stop":"0"}]},"captureSessions":{"opened":true,"total":1,"sessions":[{"name":"C:\\Users\\taro\\secret.exe","state":"active","count":1}]}}}"#;
         let sanitized_v2 = String::from_utf8(log_for_bundle(tampered_v2.as_bytes())).unwrap();
         let parsed: Value = serde_json::from_str(sanitized_v2.trim()).unwrap();
         assert_eq!(
             parsed["fields"]["micInUse"],
-            serde_json::json!(["other", "other", "newmeet.exe"])
+            serde_json::json!(["other", "other", "newmeet.exe", "devsample.meetapp_publisher"])
         );
         assert_eq!(parsed["fields"]["micStore"]["changed"][0]["name"], "other");
         assert_eq!(parsed["fields"]["micStore"]["changed"][1]["name"], "ok-app.exe");
+        assert_eq!(
+            parsed["fields"]["micStore"]["changed"][2]["name"],
+            "devsample.meetapp_publisher"
+        );
         assert_eq!(parsed["fields"]["captureSessions"]["sessions"][0]["name"], "other");
         assert!(
             !sanitized_v2.contains("taro")
                 && !sanitized_v2.contains("secret-user-app")
+                && !sanitized_v2.contains("9x8y7z6w5v4u3")
                 && !sanitized_v2.contains("日本語"),
             "{sanitized_v2}"
         );
