@@ -128,17 +128,21 @@ function sseEvent(res, data) {
 /**
  * Messages API のストリーミングの応答を書く。
  * reply: { chunks: string[], delayMs?, stopReason?, errorAfter?: { type, message }, before?: Promise, hold?: Promise,
- *          silent?: boolean, tail?: string[] }
+ *          silent?: boolean, tail?: string[], beforeFinish?: Promise }
  * - errorAfter: chunks を送ったあと、ストリームの途中でエラーのイベントを送る
  * - before: 最初の文字（chunks）を送る前に、この Promise が終わるまで待つ（文字が届く前の表示を確かめるため）
  * - hold: chunks を送ったあと、この Promise が終わるまで応答を進めずに待つ。
  *   途中までの表示や、中止の操作を、時間に頼らずに確かめるために使う
- * - silent: 待っているあいだ（before・hold）、ping も送らない（何も届かない時間を作る）。
+ * - silent: 待っているあいだは ping も送らない（何も届かない時間を作る）。
  *   指定しなければ、本物の API と同じように ping を送り続ける
  * - tail: hold が終わったあとに送る残りの文字
+ * - beforeFinish: 全文を送ったあと、ストリームを終える前にこの Promise を待つ
  */
 async function streamMessage(res, model, reply) {
-  const { chunks = [], delayMs = 0, stopReason = "end_turn", errorAfter = null, before = null, hold = null, silent = false, tail = [] } = reply;
+  const {
+    chunks = [], delayMs = 0, stopReason = "end_turn", errorAfter = null,
+    before = null, hold = null, silent = false, tail = [], beforeFinish = null,
+  } = reply;
   /** gate が終わるまで待つ（相手が接続を切ったら、そこでやめる） */
   const waitFor = async (gate) => {
     let released = false;
@@ -179,6 +183,7 @@ async function streamMessage(res, model, reply) {
       sseEvent(res, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
     }
   }
+  if (beforeFinish) await waitFor(beforeFinish);
   if (res.destroyed) return;
   if (errorAfter) {
     sseEvent(res, anthropicError(errorAfter.type, errorAfter.message));
