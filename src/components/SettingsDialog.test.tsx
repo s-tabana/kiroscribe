@@ -375,7 +375,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    expect(screen.getByText(/会議の検出の記録（既知の会議アプリ・ブラウザの区分、マイク使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか/)).toBeInTheDocument();
+    expect(screen.getByText(/会議の検出の記録（既知の会議アプリ・ブラウザの区分、Program Files・Program Files \(x86\)・WindowsApps 配下のアプリやストアアプリのパッケージのうち ASCII の英数字と \. _ - だけの名前、マイク使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか/)).toBeInTheDocument();
     expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。/)).toBeInTheDocument();
     expect(screen.getByText(/旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。/)).toBeInTheDocument();
     expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
@@ -478,7 +478,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
 
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（処理の成否・時間・エラー分類コード）、会議の検出の記録");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（処理の成否・時間・エラー分類コード）、会議の検出の記録（既知の会議アプリ・ブラウザの区分、Program Files・Program Files (x86)・WindowsApps 配下のアプリやストアアプリのパッケージのうち ASCII の英数字と . _ - だけの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");

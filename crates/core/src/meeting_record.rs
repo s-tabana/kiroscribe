@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserView};
 use crate::meetings::{
-    meeting_candidates, safe_app_name, safe_own_exe, CaptureSignal, CaptureSnap, MeetingApp,
-    MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker, MicUser, Observation,
-    SignalSource,
+    meeting_candidates, safe_app_name, safe_own_exe, safe_recorded_app_name, CaptureSignal,
+    CaptureSnap, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
+    MicUser, Observation, SignalSource,
 };
-use crate::mic_store::{safe_capture_name, MicStore};
+use crate::mic_store::{safe_recorded_capture_name, MicStore};
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
 
 /// 書き出すファイルの形式の名前。
@@ -261,7 +261,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|snap| RecordedCaptureSession {
-                    name: safe_capture_name(&snap.name).to_string(),
+                    name: safe_recorded_capture_name(&snap.name),
                     state: sanitize_session_state(&snap.state).to_string(),
                 })
                 .collect(),
@@ -276,7 +276,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|row| RecordedCaptureSession {
-                    name: safe_capture_name(&row.name).to_string(),
+                    name: safe_recorded_capture_name(&row.name),
                     state: sanitize_session_state(&row.state).to_string(),
                 })
                 .collect(),
@@ -351,7 +351,7 @@ impl RecordedSignals {
                 .users
                 .iter()
                 .map(|user| RecordedMicUser {
-                    app: safe_app_name(&user.app).to_string(),
+                    app: safe_recorded_app_name(&user.app),
                     in_use: user.in_use,
                     start: user
                         .start
@@ -422,7 +422,7 @@ impl RecordedSignals {
 }
 
 fn app_name(id: &str) -> String {
-    safe_app_name(id).to_string()
+    safe_app_name(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,7 +554,7 @@ fn sanitize_candidate_identity(identity: &str) -> String {
 }
 
 impl MeetingRecord {
-    /// 外に出す形にする。既知の会議アプリ・ブラウザの区分だけを残し、未知の名前や Zoom サブドメインを正規化する。
+    /// 外に出す形にする。許可対象のアプリ名・ブラウザ区分だけを残し、対象外の名前や Zoom サブドメインを正規化する。
     pub fn redacted(&self) -> Self {
         let app_version = if crate::debug_log::is_safe_version(&self.app_version) {
             self.app_version.clone()
@@ -1297,5 +1297,116 @@ mod tests {
         let expected = vec!["started:discord".to_string(), "ended:discord".to_string()];
         assert_eq!(replay(&record).unwrap(), expected);
         assert_eq!(replay(&redacted).unwrap(), expected);
+    }
+
+    /// インストール先の ASCII 名とストアアプリのパッケージ名は meeting-detection.json の
+    /// microphone.users と captureSessions.sessions に残り、redacted() を通しても維持される。
+    /// 利用者のフォルダ配下や空白・日本語を含む名前、フルパスは残らない。
+    // [MTG-058][MTG-059][LOG-009]
+    #[test]
+    fn installed_app_names_and_store_packages_survive_recording_and_redaction() {
+        use crate::mic_store::CaptureSample;
+
+        let capture = CaptureSignal::from_samples(
+            &[
+                CaptureSample {
+                    process: r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.0.0.0_x64__8wekyb3d8bbwe\app\NewMeet.exe".into(),
+                    pid: Some(21),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\Tools\private-audio.exe".into(),
+                    pid: Some(22),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\Vendor\会議 録音.exe".into(),
+                    pid: Some(23),
+                    state: 1,
+                },
+            ],
+            false,
+        );
+        let obs = Observation {
+            mic_users: vec![
+                MicUser {
+                    id: r"C:\Program Files\NewMeet\NewMeet.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:#Program Files (x86)#Vendor#Helper_1-2.exe".into(),
+                    in_use: false,
+                },
+                MicUser {
+                    id: "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: "MSTeams_8wekyb3d8bbwe".into(),
+                    in_use: false,
+                },
+                MicUser {
+                    id: r"C:\Users\山田 太郎\Tools\private-mic.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:\Program Files\Vendor\日本語アプリ.exe".into(),
+                    in_use: true,
+                },
+            ],
+            capture: Some(capture),
+            ..Observation::default()
+        };
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &obs, None);
+        let record = recorder.export("0.5.7", Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe"));
+        let redacted = record.redacted();
+        assert_eq!(redacted, record, "redacted() で許可済みのアプリ名が失われない");
+
+        let users: Vec<&str> = redacted.entries[0]
+            .signals
+            .microphone
+            .as_ref()
+            .unwrap()
+            .users
+            .iter()
+            .map(|u| u.app.as_str())
+            .collect();
+        assert_eq!(
+            users,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "helper_1-2.exe",
+                "msteams_package",
+                "newmeet.exe",
+                "other",
+            ]
+        );
+        let sessions: Vec<&str> = redacted.entries[0]
+            .signals
+            .capture_sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(sessions, vec!["newmeet.exe", "other"]);
+
+        let json = serde_json::to_string(&redacted).unwrap();
+        for forbidden in [
+            "山田",
+            "private-mic",
+            "private-audio",
+            "日本語アプリ",
+            "会議 録音",
+            "Program Files",
+            "WindowsApps",
+            "C:\\",
+            "C:#",
+        ] {
+            assert!(!json.contains(forbidden), "{forbidden} が記録に残っています: {json}");
+        }
     }
 }

@@ -103,7 +103,7 @@ fn readme(environment: &Environment) -> String {
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
          - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（既知の会議アプリ・ブラウザの区分、マイク使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のアプリ名・ブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（既知の会議アプリ・ブラウザの区分、Program Files・Program Files (x86)・WindowsApps 配下のアプリやストアアプリのパッケージのうち ASCII の英数字と . _ - だけの名前、マイク使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。それ以外のアプリ名・未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
@@ -127,7 +127,7 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
     };
     add(&mut zip, README.into(), readme(input.environment).as_bytes())?;
     add(&mut zip, ENVIRONMENT.into(), &serde_json::to_vec_pretty(input.environment)?)?;
-    // 保存も提出も、ここを通る。既知の区分だけを残し、窓やタブの題・パスは入れない。
+    // 保存も提出も、ここを通る。許可対象のアプリ名・区分だけを残し、窓やタブの題・パスは入れない。
     add(
         &mut zip,
         MEETING_RECORD.into(),
@@ -744,6 +744,250 @@ mod tests {
         assert_eq!(
             checked_lines[2]["fields"],
             serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+    }
+
+    /// インストール先の ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
+    /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
+    /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
+    // [LOG-005][LOG-009][LOG-011][MTG-058][MTG-059]
+    #[test]
+    fn installed_app_names_survive_v2_log_and_bundle_without_leaking_user_paths() {
+        use crate::debug_log::{DebugLog, LogEvent, MeetingCheckFields};
+        use crate::meetings::{diagnose, CaptureSignal};
+        use crate::mic_store::{capture_report, CaptureSample, MicChanges, MicEntry, MicStore};
+
+        let store = MicStore {
+            opened: true,
+            entries: vec![
+                MicEntry {
+                    id: r"C:\Program Files\NewMeet\NewMeet.exe".into(),
+                    last_start: 100,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:#Program Files (x86)#TeamsNext#teams-next.exe".into(),
+                    last_start: 110,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g".into(),
+                    last_start: 120,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\Users\山田 太郎\Tools\secret-tool.exe".into(),
+                    last_start: 130,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\Program Files\Vendor\会議 アプリ.exe".into(),
+                    last_start: 140,
+                    last_stop: Some(0),
+                },
+            ],
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        changes.observe(&store);
+        let (changed_total, changed) = changes.changed_entries(&store);
+
+        let samples = vec![
+            CaptureSample {
+                process: r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.0.0.0_x64__8wekyb3d8bbwe\app\WinMeet.exe".into(),
+                pid: Some(41),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"C:\Users\山田 太郎\Tools\secret-capture.exe".into(),
+                pid: Some(42),
+                state: 1,
+            },
+        ];
+        let capture = capture_report(&samples, false, false);
+        let obs = Observation {
+            mic_users: store
+                .entries
+                .iter()
+                .map(|entry| MicUser {
+                    id: entry.id.clone(),
+                    in_use: entry.in_use(),
+                })
+                .collect(),
+            capture: Some(CaptureSignal::from_samples(&samples, false)),
+            ..Observation::default()
+        };
+        let diag = diagnose(&obs, None);
+        let payload = MeetingCheckFields {
+            mic_in_use: diag.mic_in_use,
+            verdict: diag.verdict,
+            app: diag.app,
+            phase: "idle",
+            phase_app: None,
+            confirming_ms: None,
+            store: Some(&store),
+            now_ms: None,
+            changed_mics: &changed,
+            changed_total,
+            consent: None,
+            capture: Some(&capture),
+            browser: None,
+            slack: None,
+            changed: true,
+        }
+        .prepare();
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record(LogEvent::MeetingCheck(payload));
+        let log_path = log.files()[0].clone();
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record_with_store(1_000, &obs, None, Some(&store));
+        let record = recorder.export("0.5.7", Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe"));
+        let environment = Environment {
+            app_version: "0.5.7".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-12-06T12:00:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: std::slice::from_ref(&log_path),
+            environment: &environment,
+            meeting_record: &record,
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let log_entry_name = names
+            .iter()
+            .find(|name| name.starts_with(&format!("{LOG_DIR}/")))
+            .unwrap();
+        let mut zipped_log = String::new();
+        archive
+            .by_name(log_entry_name)
+            .unwrap()
+            .read_to_string(&mut zipped_log)
+            .unwrap();
+        let mut record_text = String::new();
+        archive
+            .by_name(MEETING_RECORD)
+            .unwrap()
+            .read_to_string(&mut record_text)
+            .unwrap();
+        let mut readme_text = String::new();
+        archive
+            .by_name(README)
+            .unwrap()
+            .read_to_string(&mut readme_text)
+            .unwrap();
+
+        // README に新しいアプリ名の範囲が記載されている
+        assert!(
+            readme_text.contains("Program Files・Program Files (x86)・WindowsApps"),
+            "{readme_text}"
+        );
+
+        let line: Value = serde_json::from_str(zipped_log.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            line["fields"]["micInUse"],
+            serde_json::json!([
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "newmeet.exe",
+                "other",
+                "teams-next.exe",
+            ])
+        );
+        let changed_names: Vec<&str> = line["fields"]["micStore"]["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            changed_names,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "newmeet.exe",
+                "other",
+                "other",
+                "teams-next.exe",
+            ]
+        );
+        let session_names: Vec<&str> = line["fields"]["captureSessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(session_names, vec!["other", "winmeet.exe"]);
+
+        let stored: Value = serde_json::from_str(&record_text).unwrap();
+        let record_users: Vec<&str> = stored["entries"][0]["signals"]["microphone"]["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["app"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            record_users,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "newmeet.exe",
+                "other",
+                "other",
+                "teams-next.exe",
+            ]
+        );
+        let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(record_sessions, vec!["other", "winmeet.exe"]);
+
+        // フルパス・利用者名・対象外アプリ名はログにも meeting-detection.json にも入らない
+        let combined = format!("{zipped_log}\n{record_text}");
+        for forbidden in [
+            "山田",
+            "secret-tool",
+            "secret-capture",
+            "会議 アプリ",
+            "Program Files",
+            "WindowsApps",
+            r"C:\",
+            "C:#",
+        ] {
+            assert!(!combined.contains(forbidden), "{forbidden} が残っています: {combined}");
+        }
+
+        // 冪等性と、改ざんされた v: 2 行（UserFolder に未知アプリ名・フルパス混入）の除外
+        assert_eq!(
+            String::from_utf8(log_for_bundle(zipped_log.as_bytes())).unwrap(),
+            zipped_log
+        );
+        let tampered_v2 = r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"micInUse":["C:\\Users\\taro\\secret.exe","日本語.exe","newmeet.exe"],"micStore":{"opened":true,"total":2,"entryCount":0,"changed":[{"name":"secret-user-app.exe","location":"UserFolder","start":"1","stop":"0"},{"name":"ok-app.exe","location":"ProgramFiles","start":"2","stop":"0"}]},"captureSessions":{"opened":true,"total":1,"sessions":[{"name":"C:\\Users\\taro\\secret.exe","state":"active","count":1}]}}}"#;
+        let sanitized_v2 = String::from_utf8(log_for_bundle(tampered_v2.as_bytes())).unwrap();
+        let parsed: Value = serde_json::from_str(sanitized_v2.trim()).unwrap();
+        assert_eq!(
+            parsed["fields"]["micInUse"],
+            serde_json::json!(["other", "other", "newmeet.exe"])
+        );
+        assert_eq!(parsed["fields"]["micStore"]["changed"][0]["name"], "other");
+        assert_eq!(parsed["fields"]["micStore"]["changed"][1]["name"], "ok-app.exe");
+        assert_eq!(parsed["fields"]["captureSessions"]["sessions"][0]["name"], "other");
+        assert!(
+            !sanitized_v2.contains("taro")
+                && !sanitized_v2.contains("secret-user-app")
+                && !sanitized_v2.contains("日本語"),
+            "{sanitized_v2}"
         );
     }
 

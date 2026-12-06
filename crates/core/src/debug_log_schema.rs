@@ -12,9 +12,10 @@ use crate::debug_log::{
 };
 use crate::error::{ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
-use crate::meetings::{safe_app_name, MeetingApp, Verdict};
+use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
 use crate::mic_store::{
-    safe_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore, UsageLog,
+    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
+    UsageLog,
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
@@ -774,12 +775,12 @@ impl MeetingCheckPayload {
 }
 
 impl MeetingCheckFields<'_> {
-    /// 構造化された `meeting.check` の値を組み立て、既知の区分への正規化と値数の上限（1,024）を適用する。
+    /// 構造化された `meeting.check` の値を組み立て、アプリ名の正規化と値数の上限（1,024）を適用する。
     pub fn to_raw_value(&self) -> Value {
-        let mic_in_use: Vec<&'static str> = self
+        let mic_in_use: Vec<String> = self
             .mic_in_use
             .iter()
-            .map(|name| safe_app_name(name))
+            .map(|name| safe_recorded_app_name(name))
             .collect();
         let usage = crate::mic_store::usage_fields(UsageLog {
             store: self.store,
@@ -2266,7 +2267,7 @@ fn validate_event_fields(
             copy_typed::<HostFailureKind>(raw, &mut out, "kind");
         }
         "meeting.check" => {
-            validate_meeting_check_fields(raw, &mut out);
+            validate_meeting_check_fields(raw, &mut out, legacy);
         }
         "meeting.slack.switched" => {
             if let Some(mode) = raw
@@ -2360,12 +2361,23 @@ fn validate_event_fields(
     out
 }
 
-fn validate_meeting_check_fields(raw: &Map<String, Value>, out: &mut Map<String, Value>) {
+fn validate_meeting_check_fields(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    legacy: bool,
+) {
     if let Some(items) = raw.get("micInUse").and_then(Value::as_array) {
         let safe: Vec<Value> = items
             .iter()
             .filter_map(Value::as_str)
-            .map(|name| Value::String(safe_app_name(name).into()))
+            .map(|name| {
+                let normalized = if legacy {
+                    safe_app_name(name)
+                } else {
+                    safe_recorded_app_name(name)
+                };
+                Value::String(normalized)
+            })
             .collect();
         out.insert("micInUse".into(), Value::Array(safe));
     }
@@ -2395,7 +2407,7 @@ fn validate_meeting_check_fields(raw: &Map<String, Value>, out: &mut Map<String,
         Some(Value::Object(store)) => {
             out.insert(
                 "micStore".into(),
-                Value::Object(validate_mic_store(store)),
+                Value::Object(validate_mic_store(store, legacy)),
             );
         }
         _ => {}
@@ -2424,7 +2436,7 @@ fn validate_meeting_check_fields(raw: &Map<String, Value>, out: &mut Map<String,
         Some(Value::Object(capture)) => {
             out.insert(
                 "captureSessions".into(),
-                Value::Object(validate_capture_sessions(capture)),
+                Value::Object(validate_capture_sessions(capture, legacy)),
             );
         }
         _ => {}
@@ -2452,7 +2464,7 @@ fn validate_meeting_check_fields(raw: &Map<String, Value>, out: &mut Map<String,
     }
 }
 
-fn validate_mic_store(raw: &Map<String, Value>) -> Map<String, Value> {
+fn validate_mic_store(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
     let mut out = Map::new();
     copy_bool(raw, &mut out, "opened");
     copy_u64(raw, &mut out, "total");
@@ -2461,7 +2473,7 @@ fn validate_mic_store(raw: &Map<String, Value>) -> Map<String, Value> {
         let safe: Vec<Value> = entries
             .iter()
             .filter_map(Value::as_object)
-            .map(|row| Value::Object(validate_mic_entry(row)))
+            .map(|row| Value::Object(validate_mic_entry(row, legacy)))
             .collect();
         out.insert("entries".into(), Value::Array(safe));
     }
@@ -2470,17 +2482,37 @@ fn validate_mic_store(raw: &Map<String, Value>) -> Map<String, Value> {
         let safe: Vec<Value> = changed
             .iter()
             .filter_map(Value::as_object)
-            .map(|row| Value::Object(validate_changed_mic(row)))
+            .map(|row| Value::Object(validate_changed_mic(row, legacy)))
             .collect();
         out.insert("changed".into(), Value::Array(safe));
     }
     out
 }
 
-fn validate_mic_entry(raw: &Map<String, Value>) -> Map<String, Value> {
+/// `location` を持つ `micStore` の記録行で、アプリ名を検証する。
+/// 新形式（`v: 2`）では、インストール先（Program Files・Program Files (x86)・WindowsApps）の行だけ
+/// ASCII 制約の単体名を許可し、それ以外の置き場所と旧形式は [`safe_app_name`] で絞る。
+fn validate_located_app_name(name: &str, location: Option<&str>, legacy: bool) -> String {
+    if !legacy
+        && matches!(
+            location,
+            Some("ProgramFiles" | "ProgramFilesX86" | "WindowsApps")
+        )
+    {
+        safe_recorded_app_name(name)
+    } else {
+        safe_app_name(name)
+    }
+}
+
+fn validate_mic_entry(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
     let mut out = Map::new();
+    let location = raw.get("location").and_then(Value::as_str);
     if let Some(name) = raw.get("name").and_then(Value::as_str) {
-        out.insert("name".into(), Value::String(safe_app_name(name).into()));
+        out.insert(
+            "name".into(),
+            Value::String(validate_located_app_name(name, location, legacy)),
+        );
     }
     if let Some(kind) = raw.get("nameKind").and_then(Value::as_str) {
         if matches!(kind, "exe" | "package" | "other") {
@@ -2498,10 +2530,14 @@ fn validate_mic_entry(raw: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-fn validate_changed_mic(raw: &Map<String, Value>) -> Map<String, Value> {
+fn validate_changed_mic(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
     let mut out = Map::new();
+    let location = raw.get("location").and_then(Value::as_str);
     if let Some(name) = raw.get("name").and_then(Value::as_str) {
-        out.insert("name".into(), Value::String(safe_app_name(name).into()));
+        out.insert(
+            "name".into(),
+            Value::String(validate_located_app_name(name, location, legacy)),
+        );
     }
     copy_location(raw, &mut out, "location");
     copy_digits_str(raw, &mut out, "start", false);
@@ -2509,7 +2545,7 @@ fn validate_changed_mic(raw: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-fn validate_capture_sessions(raw: &Map<String, Value>) -> Map<String, Value> {
+fn validate_capture_sessions(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
     let mut out = Map::new();
     copy_bool(raw, &mut out, "opened");
     if let Some(err) = raw.get("error").and_then(Value::as_str) {
@@ -2527,7 +2563,12 @@ fn validate_capture_sessions(raw: &Map<String, Value>) -> Map<String, Value> {
             .map(|row| {
                 let mut entry = Map::new();
                 if let Some(name) = row.get("name").and_then(Value::as_str) {
-                    entry.insert("name".into(), Value::String(safe_capture_name(name).into()));
+                    let normalized = if legacy {
+                        safe_capture_name(name)
+                    } else {
+                        safe_recorded_capture_name(name)
+                    };
+                    entry.insert("name".into(), Value::String(normalized));
                 }
                 if let Some(state) = row.get("state").and_then(Value::as_str) {
                     if matches!(state, "active" | "inactive" | "expired" | "other") {

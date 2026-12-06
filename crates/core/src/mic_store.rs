@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::meetings::{app_name, desktop_app, exe_name, safe_app_name, MeetingApp, BROWSERS};
+use crate::meetings::{
+    app_name, desktop_app, exe_name, install_location, normalize_path_separators, safe_app_name,
+    safe_recorded_app_name, MeetingApp, BROWSERS,
+};
 
 /// 記録 1 件の生の値。時刻は Windows の FILETIME（1601-01-01 からの 100 ナノ秒単位）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,14 +324,25 @@ pub fn session_state_name(state: i32) -> &'static str {
     }
 }
 
-/// 録音セッションのプロセス名を、既知のアプリ名・`system`・`unknown`・`other` に正規化する。
-pub fn safe_capture_name(name: &str) -> &'static str {
+/// 録音セッションのプロセス名を、許可対象のアプリ名・`system`・`unknown`・`other` に正規化する。
+pub fn safe_capture_name(name: &str) -> String {
     if name.eq_ignore_ascii_case("system") {
-        "system"
+        "system".to_string()
     } else if name.eq_ignore_ascii_case("unknown") {
-        "unknown"
+        "unknown".to_string()
     } else {
         safe_app_name(name)
+    }
+}
+
+/// 発生源で置き場所を検証済みの録音セッション名（`v: 2` のログ行や `MeetingRecord`）を再検証する。
+pub fn safe_recorded_capture_name(name: &str) -> String {
+    if name.eq_ignore_ascii_case("system") {
+        "system".to_string()
+    } else if name.eq_ignore_ascii_case("unknown") {
+        "unknown".to_string()
+    } else {
+        safe_recorded_app_name(name)
     }
 }
 
@@ -336,11 +350,10 @@ pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
         Some(_) => {
-            let name = exe_name(&sample.process);
-            if name.is_empty() {
+            if exe_name(&sample.process).trim().is_empty() {
                 "unknown".to_string()
             } else {
-                safe_app_name(&name).to_string()
+                safe_app_name(&sample.process)
             }
         }
         None => "unknown".to_string(),
@@ -422,7 +435,8 @@ pub fn usage_fields(log: UsageLog<'_>) -> Value {
 
 /// 名前の分類。
 pub fn name_kind(id: &str) -> &'static str {
-    let lower = id.to_lowercase();
+    let normalized = normalize_path_separators(id);
+    let lower = normalized.to_lowercase();
     if lower.contains(['\\', '/']) {
         if lower.ends_with(".exe") {
             "exe"
@@ -441,7 +455,8 @@ pub fn name_kind(id: &str) -> &'static str {
 
 /// 置き場所の区分（利用者の名前を含まない）。
 pub fn location(id: &str) -> &'static str {
-    let lower = id.to_lowercase().replace('/', "\\");
+    let normalized = normalize_path_separators(id);
+    let lower = normalized.to_lowercase().replace('/', "\\");
     if !lower.contains('\\') {
         return if name_kind(id) == "package" {
             "package"
@@ -449,13 +464,10 @@ pub fn location(id: &str) -> &'static str {
             "unknown"
         };
     }
-    if lower.contains("\\windowsapps\\") {
-        "WindowsApps"
-    } else if lower.contains("\\program files (x86)\\") {
-        "ProgramFilesX86"
-    } else if lower.contains("\\program files\\") {
-        "ProgramFiles"
-    } else if lower.contains("\\appdata\\local\\") {
+    if let Some(installed) = install_location(id) {
+        return installed;
+    }
+    if lower.contains("\\appdata\\local\\") {
         "AppDataLocal"
     } else if lower.contains("\\appdata\\roaming\\") {
         "AppDataRoaming"
@@ -823,5 +835,128 @@ mod tests {
         let partial_json = serde_json::to_value(&partial).unwrap();
         assert_eq!(partial_json["incomplete"], true);
         assert!(partial_json.get("truncated").is_none());
+    }
+
+    /// 録音セッションと ConsentStore の変化・一覧で、インストール先の ASCII 名とストアアプリのパッケージ名を残し、
+    /// 利用者のフォルダ配下や空白・日本語を含む名前は `other` にまとめる。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn installed_apps_and_store_packages_are_kept_in_mic_store_and_capture_sessions() {
+        let capture = capture_report(
+            &[
+                CaptureSample {
+                    process: r"C:\Program Files\NewMeet\NewMeet.exe".into(),
+                    pid: Some(11),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files (x86)\Vendor\Meet-Helper_2.exe".into(),
+                    pid: Some(12),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe\app\MeetProc.exe".into(),
+                    pid: Some(13),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\Apps\PrivateTool.exe".into(),
+                    pid: Some(14),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\Vendor\会議 アプリ.exe".into(),
+                    pid: Some(15),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: "audacity.exe".into(),
+                    pid: Some(16),
+                    state: 0,
+                },
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(&capture.sessions).unwrap(),
+            json!([
+                { "name": "meet-helper_2.exe", "state": "active", "count": 1 },
+                { "name": "meetproc.exe", "state": "active", "count": 1 },
+                { "name": "newmeet.exe", "state": "active", "count": 1 },
+                { "name": "other", "state": "inactive", "count": 3 },
+            ])
+        );
+        let capture_text = serde_json::to_string(&capture).unwrap();
+        for forbidden in ["山田", "PrivateTool", "会議", "audacity", "Program Files", "WindowsApps"] {
+            assert!(!capture_text.contains(forbidden), "{capture_text}");
+        }
+
+        let current = MicStore {
+            opened: true,
+            entries: vec![
+                entry(r"C:#Program Files#TeamsNext#teams-next.exe", 10, Some(0)),
+                entry("com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g", 20, Some(0)),
+                entry(r"C:\Users\山田 太郎\Program Files\spoof-teams.exe", 30, Some(0)),
+                entry(r"C:\Program Files\Vendor\会議 teams.exe", 40, Some(0)),
+            ],
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        changes.observe(&current);
+        let (changed_total, changed) = changes.changed_entries(&current);
+        assert_eq!(changed_total, 4);
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap(),
+            json!([
+                {
+                    "name": "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                    "location": "package",
+                    "start": "20",
+                    "stop": "0",
+                },
+                {
+                    "name": "other",
+                    "location": "ProgramFiles",
+                    "start": "40",
+                    "stop": "0",
+                },
+                {
+                    "name": "other",
+                    "location": "UserFolder",
+                    "start": "30",
+                    "stop": "0",
+                },
+                {
+                    "name": "teams-next.exe",
+                    "location": "ProgramFiles",
+                    "start": "10",
+                    "stop": "0",
+                },
+            ])
+        );
+
+        let reported = report(&current, None);
+        let entry_names: Vec<(&str, &str)> = reported
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.location))
+            .collect();
+        assert_eq!(
+            entry_names,
+            vec![
+                ("com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g", "package"),
+                ("other", "ProgramFiles"),
+                ("other", "UserFolder"),
+                ("teams-next.exe", "ProgramFiles"),
+            ]
+        );
+        let report_text = serde_json::to_string(&reported).unwrap();
+        for forbidden in ["山田", "spoof-teams", "会議", r"C:\", "C:#"] {
+            assert!(!report_text.contains(forbidden), "{report_text}");
+        }
     }
 }
