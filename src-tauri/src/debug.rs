@@ -7,7 +7,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Local};
 use kiroscribe_core::debug_bundle::{self, BundleInput, Environment, SafeSettings};
-use kiroscribe_core::debug_log::{self, format_ms, DebugLog, Level, Source, VERBOSE_MS};
+use kiroscribe_core::debug_log::{self, format_ms, DebugLog, LogEvent, VERBOSE_MS};
 use kiroscribe_core::secrets::api_key_status;
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::Database;
@@ -69,30 +69,17 @@ fn forget_expired(app: &AppHandle, log: &DebugLog) {
     });
 }
 
-/// ログに書き、「詳しい記録」の期限が過ぎていたら、保存した期限も消す。
-fn write_log(app: &AppHandle, log: &DebugLog, level: Level, source: Source, event: &str, fields: Value) {
-    log.write(level, source, event, fields);
+/// 型付きの出来事をログに書き、「詳しい記録」の期限が過ぎていたら、保存した期限も消す。
+fn record_log(app: &AppHandle, log: &DebugLog, event: LogEvent) {
+    log.record(event);
     forget_expired(app, log);
 }
 
-/// 出来事を書く（ログを用意していなければ、何もしない）。
-pub fn write(app: &AppHandle, level: Level, event: &str, fields: Value) {
+/// 型付きの出来事を書く（ログを用意していなければ、何もしない）。
+pub fn record(app: &AppHandle, event: LogEvent) {
     if let Some(log) = app.try_state::<DebugLog>() {
-        write_log(app, &log, level, Source::App, event, fields);
+        record_log(app, &log, event);
     }
-}
-
-pub fn info(app: &AppHandle, event: &str, fields: Value) {
-    write(app, Level::Info, event, fields);
-}
-
-pub fn error(app: &AppHandle, event: &str, fields: Value) {
-    write(app, Level::Error, event, fields);
-}
-
-/// 「詳しい記録」がオンのときだけ書く出来事。
-pub fn detail(app: &AppHandle, event: &str, fields: Value) {
-    write(app, Level::Detail, event, fields);
 }
 
 /// 「詳しい記録」がオンか。
@@ -135,29 +122,22 @@ pub fn set_debug_verbose(app: AppHandle, state: State<'_, AppState>, enabled: bo
         }
     }
     log.set_verbose_until(until);
-    let event = if enabled { "log.verbose.started" } else { "log.verbose.stopped" };
-    write_log(&app, &log, Level::Info, Source::App, event, serde_json::json!({ "until": until.map(format_ms) }));
+    let event = if enabled {
+        LogEvent::LogVerboseStarted { until_ms: until }
+    } else {
+        LogEvent::LogVerboseStopped
+    };
+    record_log(&app, &log, event);
     Ok(status(&app))
 }
 
-/// 画面の出来事の名前: 「ui.」を付け（付いていなければ）、使えない名前なら `ui.invalid-event-name` にする。
-fn ui_event_name(event: &str) -> String {
-    let event = if event.starts_with("ui.") { event.to_string() } else { format!("ui.{event}") };
-    if debug_log::valid_event_name(&event) {
-        event
-    } else {
-        "ui.invalid-event-name".into()
-    }
-}
-
-/// 画面の出来事を書く。`level` は "info" か "error"。出来事の名前には、画面のものと分かるよう「ui.」を付ける。
+/// 画面の出来事を書く。許可リスト（[`LogEvent::from_ui_ipc`]）で検証した定義済みの出来事と欄だけを残す。
 #[tauri::command]
 pub fn write_debug_log(app: AppHandle, level: String, event: String, fields: Option<Value>) {
     let Some(log) = app.try_state::<DebugLog>() else {
         return;
     };
-    let level = if level == "error" { Level::Error } else { Level::Info };
-    write_log(&app, &log, level, Source::Ui, &ui_event_name(&event), fields.unwrap_or(Value::Null));
+    record_log(&app, &log, LogEvent::from_ui_ipc(&level, &event, fields));
 }
 
 /// 書き出す環境の情報。
@@ -205,7 +185,7 @@ pub fn save_debug_bundle(app: AppHandle, path: String) -> CmdResult<usize> {
     if !is_zip {
         return Err(CommandError("保存できるのは .zip ファイルだけです".into()));
     }
-    info(&app, "log.bundle.saving", serde_json::json!({}));
+    record(&app, LogEvent::LogBundleSaving);
     let (bytes, names) =
         build_bundle(&app).map_err(|e| CommandError(format!("デバッグ用のログをまとめられませんでした: {e}")))?;
     std::fs::write(&path, bytes).map_err(|e| CommandError(format!("ファイルを保存できませんでした: {e}")))?;

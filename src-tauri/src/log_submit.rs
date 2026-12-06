@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use kiroscribe_core::debug_log::LogEvent;
 use kiroscribe_core::log_submit::{self, Progress, Submission};
 use serde::Serialize;
-use serde_json::json;
 use tauri::{Emitter, State};
 
 use crate::debug;
@@ -39,7 +39,7 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
         .map_err(|e| CommandError(format!("デバッグ用のログをまとめられませんでした: {e}")))?
         .map_err(|e| CommandError(format!("デバッグ用のログをまとめられませんでした: {e}")))?;
     let size = zip.len();
-    debug::info(&app, "log.submit.start", json!({ "bytes": size }));
+    debug::record(&app, LogEvent::LogSubmitStart { bytes: size });
 
     let emitter = app.clone();
     let progress: Progress = Arc::new(move |sent, total| {
@@ -50,7 +50,7 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
         });
     });
     let version = app.package_info().version.to_string();
-    let result = log_submit::submit_logs(
+    let result = log_submit::submit_logs_detailed(
         &log_submit::client(),
         &intake,
         &version,
@@ -59,9 +59,27 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
         progress,
     )
     .await;
-    match &result {
-        Ok(submission) => debug::info(&app, "log.submit.done", json!({ "id": submission.id, "bytes": size })),
-        Err(err) => debug::error(&app, "log.submit.failed", json!({ "message": err.to_string() })),
+    match result {
+        Ok(submission) => {
+            debug::record(
+                &app,
+                LogEvent::LogSubmitDone {
+                    id: submission.id.clone(),
+                    bytes: size,
+                },
+            );
+            Ok(submission)
+        }
+        Err(err) => {
+            debug::record(
+                &app,
+                LogEvent::LogSubmitFailed {
+                    kind: err.kind,
+                    status: err.status,
+                    os_error: err.os_error,
+                },
+            );
+            Err(err.error.into())
+        }
     }
-    Ok(result?)
 }

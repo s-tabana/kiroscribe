@@ -114,8 +114,14 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
     // データフォルダを作れない（同じ名前のファイルがある）ので、コピーに失敗する
     std::fs::write(&data_dir, "フォルダではない").unwrap();
 
-    let reason = open_data(&data_dir).err().expect("起動を止める");
-    assert!(reason.starts_with("以前のアプリ（Kiroku）のデータを引き継げませんでした: "), "{reason}");
+    let failure = open_data(&data_dir).err().expect("起動を止める");
+    assert!(
+        failure
+            .user_message
+            .starts_with("以前のアプリ（Kiroku）のデータを引き継げませんでした: "),
+        "{}",
+        failure.user_message
+    );
     assert!(data_dir.is_file(), "失敗したのに、何かを作り直している");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "中途半端なファイルを残している");
 
@@ -131,26 +137,52 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
         let _ = std::fs::remove_file(data_dir.join(sidecar));
     }
     std::fs::write(&db_path, "データベースではない内容").unwrap();
-    let reason = open_data(&data_dir).err().expect("起動を止める");
-    assert!(reason.starts_with("データベース（"), "{reason}");
-    assert!(reason.contains("を開けませんでした: "), "{reason}");
+    let failure = open_data(&data_dir).err().expect("起動を止める");
+    assert!(failure.user_message.starts_with("データベース（"), "{}", failure.user_message);
+    assert!(failure.user_message.contains("を開けませんでした: "), "{}", failure.user_message);
     assert_eq!(std::fs::read(&db_path).unwrap(), "データベースではない内容".as_bytes());
 }
 
 /// 起動時の失敗は、理由と、データを変えていないことを、利用者に知らせる文にする。
-// [DAT-007]
+/// 同じ失敗のログ出力には、パスや SQLite の自由記述エラー本文を入れず、操作・対象・固定ファイル名・コードだけを書く。
+// [DAT-007][LOG-003][LOG-009]
 #[test]
 fn a_startup_failure_is_explained_to_the_user() {
-    let root = root("explained");
+    let root = root("explained-山田太郎");
     let data_dir = current(&root);
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::write(data_dir.join(DB_FILE), "データベースではない内容").unwrap();
-    let reason = open_data(&data_dir).err().expect("起動を止める");
+    let failure = open_data(&data_dir).err().expect("起動を止める");
 
-    let message = crate::startup::failure_message(&reason);
+    // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-007）
+    let message = crate::startup::failure_message(&failure.user_message);
     assert!(message.starts_with("Kiroscribe を起動できませんでした。"), "{message}");
-    assert!(message.contains(&reason), "理由が入っていない: {message}");
-    assert!(message.contains(&data_dir.join(DB_FILE).display().to_string()), "どのファイルかが分からない: {message}");
+    assert!(message.contains(&failure.user_message), "理由が入っていない: {message}");
+    assert!(
+        message.contains(&data_dir.join(DB_FILE).display().to_string()),
+        "どのファイルかが分からない: {message}"
+    );
     assert!(message.contains("データは変更していません"), "{message}");
     assert_eq!(crate::startup::FAILURE_TITLE, "Kiroscribe");
+
+    // 同じ失敗をデバッグログへ書くと、パスや利用者名を含まず構造化されたコードだけが残る（LOG-003・LOG-009）
+    let log_dir = root.join("logs");
+    let log = kiroscribe_core::debug_log::DebugLog::open(&log_dir).unwrap();
+    log.record(failure.to_log_event());
+    let written = std::fs::read_to_string(&log.files()[0]).unwrap();
+    let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+    assert_eq!(line["v"], 2);
+    assert_eq!(line["event"], "app.start_failed");
+    assert_eq!(line["level"], "error");
+    assert_eq!(line["fields"]["op"], "dbOpen");
+    assert_eq!(line["fields"]["target"], "database");
+    assert_eq!(line["fields"]["file"], "kiroscribe.db");
+    assert_eq!(line["fields"]["kind"], "notADatabase");
+    assert!(line["fields"]["sqliteCode"].as_i64().is_some(), "{line}");
+    assert!(line["fields"].get("reason").is_none(), "{line}");
+    assert!(!written.contains("山田太郎"), "{written}");
+    assert!(
+        !written.contains(&data_dir.display().to_string()),
+        "ログにデータフォルダのパスが入っている: {written}"
+    );
 }

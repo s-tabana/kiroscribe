@@ -36,6 +36,8 @@ pub(super) struct ClaudeReply {
     /// 200 ならストリーミングで `chunks` を返す。それ以外は HTTP のエラー
     pub status: u16,
     pub chunks: Vec<String>,
+    /// エラー応答に返す `error.message`（`None` のときは既定の文）
+    pub error_message: Option<String>,
     /// 応答を返し始めるまでの時間（作成中の状態を保つために使う）
     pub delay: Duration,
 }
@@ -45,6 +47,7 @@ impl ClaudeReply {
         Self {
             status: 200,
             chunks: chunks.iter().map(|chunk| chunk.to_string()).collect(),
+            error_message: None,
             delay: Duration::ZERO,
         }
     }
@@ -53,6 +56,16 @@ impl ClaudeReply {
         Self {
             status,
             chunks: Vec::new(),
+            error_message: None,
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub fn status_with_message(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            chunks: Vec::new(),
+            error_message: Some(message.to_string()),
             delay: Duration::ZERO,
         }
     }
@@ -157,9 +170,9 @@ impl Respond for Claude {
         let response = match reply.status {
             200 => claude_stream(&reply.chunks),
             401 => ResponseTemplate::new(401)
-                .set_body_json(json!({ "type": "error", "error": { "type": "authentication_error", "message": "invalid x-api-key" } })),
+                .set_body_json(json!({ "type": "error", "error": { "type": "authentication_error", "message": reply.error_message.as_deref().unwrap_or("invalid x-api-key") } })),
             status => ResponseTemplate::new(status)
-                .set_body_json(json!({ "type": "error", "error": { "type": "api_error", "message": "Internal server error" } })),
+                .set_body_json(json!({ "type": "error", "error": { "type": "api_error", "message": reply.error_message.as_deref().unwrap_or("Internal server error") } })),
         };
         response.set_delay(reply.delay)
     }

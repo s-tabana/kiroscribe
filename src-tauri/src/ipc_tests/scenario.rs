@@ -423,7 +423,7 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(off["verboseUntil"], Value::Null);
     let written = s.ok(
         "write_debug_log",
-        json!({ "level": "error", "event": "ui.command_failed", "fields": { "command": "x", "message": "y" } }),
+        json!({ "level": "error", "event": "ui.command_failed", "fields": { "command": "start_recording", "kind": "commandError" } }),
     );
     assert_eq!(written, Value::Null);
     let bundle_path = fixture.dir.join("デバッグ用のログ.zip");

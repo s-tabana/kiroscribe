@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use kiroscribe_core::debug_log::{LogEvent, RecordingCheckAction, SafeNoteId};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recording_check::CheckAction;
 use kiroscribe_core::time::now_ms;
@@ -59,15 +60,14 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
     let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, now_ms, on_step).await else {
         return;
     };
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "recording.check",
-        serde_json::json!({
-            "noteId": step.note_id,
-            "auto": step.auto,
-            "action": format!("{:?}", step.action),
-            "meetingDetected": meeting_detected,
-        }),
+        LogEvent::RecordingCheck {
+            note_id: SafeNoteId::from_raw(&step.note_id),
+            auto: step.auto,
+            action: RecordingCheckAction::from(step.action),
+            meeting_detected,
+        },
     );
     if let Some(taken) = taken {
         finish_stop(app, taken, StopReason::CheckUnanswered).await;
@@ -115,13 +115,25 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
     let recorder = app.state::<RecorderState>();
     let answer = if keep {
         let withdraw = |auto: Option<MeetingApp>| withdraw_confirm_end(&app, &note_id, auto.map(MeetingApp::label));
-        crate::debug::info(&app, "recording.check.answered", serde_json::json!({ "noteId": note_id, "keep": true }));
+        crate::debug::record(
+            &app,
+            LogEvent::RecordingCheckAnswered {
+                note_id: SafeNoteId::from_raw(&note_id),
+                keep: true,
+            },
+        );
         match recorder.keep(&note_id, deadline, now_ms(), withdraw).await {
             Answer::Applied(()) => return Ok(()),
             Answer::Stale { note_busy } => note_busy,
         }
     } else {
-        crate::debug::info(&app, "recording.check.answered", serde_json::json!({ "noteId": note_id, "keep": false }));
+        crate::debug::record(
+            &app,
+            LogEvent::RecordingCheckAnswered {
+                note_id: SafeNoteId::from_raw(&note_id),
+                keep: false,
+            },
+        );
         match recorder.take_for_answer(&note_id, deadline).await {
             Answer::Applied(taken) => {
                 let stopped = finish_stop(&app, taken, StopReason::CheckStop).await;
