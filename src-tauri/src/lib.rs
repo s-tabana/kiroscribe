@@ -120,11 +120,11 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == POPUP_LABEL {
-                    meeting_watch::cancel_pending_confirm(window.app_handle());
+                    meeting_watch::cancel_pending_confirm(window.app_handle(), "windowClosed");
                 }
             }
             WindowEvent::Destroyed if window.label() == POPUP_LABEL => {
-                meeting_watch::cancel_pending_confirm(window.app_handle());
+                meeting_watch::cancel_pending_confirm(window.app_handle(), "windowDestroyed");
             }
             _ => {}
         });
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(
             tracker.capture_only_end_grace_ms,
             kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS,
-            "録音セッションだけを根拠にした会議の終了の猶予"
+            "録音セッションだけを根拠にした会議を録音しているときの終了の猶予"
         );
         assert_eq!(kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS, 5 * 60 * 1_000);
         let retry = kiroscribe_core::retry::RetryPolicy::default();

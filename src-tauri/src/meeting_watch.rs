@@ -128,7 +128,7 @@ fn enqueue(app: &AppHandle, job: Job) {
                 match job {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
-                    Job::AutoRecordDisabled => cancel_pending_confirm(&app),
+                    Job::AutoRecordDisabled => cancel_pending_confirm(&app, "autoRecordOff"),
                     Job::AnswerConfirm {
                         request_id,
                         record,
@@ -168,7 +168,7 @@ pub fn settings_changed(app: &AppHandle, was_enabled: bool, settings: &Settings)
 }
 
 /// 答えを待っている録音前の確認を取り下げ、ポップアップを閉じる。
-pub fn cancel_pending_confirm(app: &AppHandle) {
+pub fn cancel_pending_confirm(app: &AppHandle, reason: &str) {
     let Some(state) = app.try_state::<MeetingState>() else {
         return;
     };
@@ -178,8 +178,22 @@ pub fn cancel_pending_confirm(app: &AppHandle) {
         .unwrap_or_else(|err| err.into_inner())
         .take();
     if let Some(pending) = cleared {
+        log_confirm_withdrawn(app, pending.id, reason);
         withdraw_confirm_start(app, pending.id);
     }
+}
+
+/// 自動検出でいま録音中の会議アプリを `tracker` へ伝える。
+/// 録音セッションだけを根拠にした会議の 5 分の終了猶予は、「録音する」で録音している間だけ当てはめる。
+/// 録音していない間（未回答・拒否・閉じる・取り下げ・停止後）は通常の 20 秒の猶予にする。
+pub(crate) fn sync_recording_grace(app: &AppHandle, tracker: &mut MeetingTracker) {
+    let recording_app = match app.try_state::<RecorderState>() {
+        Some(recorder) => {
+            tauri::async_runtime::block_on(recorder.auto_recording()).map(|(_, meeting)| meeting)
+        }
+        None => None,
+    };
+    tracker.set_recording_app(recording_app);
 }
 
 /// 録音前の確認に答える。`request_id` は確認の識別番号、`record` が真なら録音を始め、偽なら録音せず閉じる。
@@ -234,7 +248,10 @@ pub fn spawn(app: AppHandle) {
                     bool,
                 )> = None;
                 let event = match simulated {
-                    Some((detected, continuing)) => tracker.tick(detected, continuing, now_ms()),
+                    Some((detected, continuing)) => {
+                        sync_recording_grace(&app, &mut tracker);
+                        tracker.tick(detected, continuing, now_ms())
+                    }
                     None => {
                         let now = now_ms();
                         let (mut observation, store) = observe_detailed();
@@ -273,6 +290,7 @@ pub fn spawn(app: AppHandle) {
                         observation.at_ms = now;
                         let reading = current_reading();
                         observation.capture = reading.as_ref().map(|(signal, _)| signal.clone());
+                        sync_recording_grace(&app, &mut tracker);
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
                         // 読めなかった回は、直前に読めたセッションで画面を出す。
                         let shown = tracker.judged(&observation);
@@ -620,6 +638,24 @@ fn log_skipped(app: &AppHandle, meeting: MeetingApp, reason: &str, message: Opti
     );
 }
 
+/// 録音前の確認を取り下げたことを書く（確認の ID と理由だけ）。
+fn log_confirm_withdrawn(app: &AppHandle, request_id: u64, reason: &str) {
+    crate::debug::info(
+        app,
+        "meeting.auto_record.confirm_withdrawn",
+        json!({ "requestId": request_id, "reason": reason }),
+    );
+}
+
+/// もう出していない確認や、会議が変わったあとの答えを捨てたことを書く（確認の ID と理由だけ）。
+fn log_confirm_ignored(app: &AppHandle, request_id: u64, reason: &str) {
+    crate::debug::info(
+        app,
+        "meeting.auto_record.confirm_ignored",
+        json!({ "requestId": request_id, "reason": reason }),
+    );
+}
+
 /// 検出を調べる間隔。
 pub(crate) fn poll_interval() -> Duration {
     #[cfg(feature = "e2e")]
@@ -665,7 +701,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 capture_only,
             };
             *app.state::<MeetingState>().current.lock().unwrap() = Some(current);
-            cancel_pending_confirm(app);
+            cancel_pending_confirm(app, "meetingStarted");
             on_started(app, current).await;
         }
         MeetingEvent::Ended(meeting) => {
@@ -686,6 +722,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 }
             };
             if let Some(pending) = cleared {
+                log_confirm_withdrawn(app, pending.id, "meetingEnded");
                 withdraw_confirm_start(app, pending.id);
             }
             on_ended(app, meeting).await;
@@ -707,7 +744,7 @@ async fn on_auto_record_enabled(app: &AppHandle) {
         }),
     );
     if let Some(meeting) = current {
-        cancel_pending_confirm(app);
+        cancel_pending_confirm(app, "autoRecordEnabled");
         on_started(app, meeting).await;
     }
 }
@@ -800,6 +837,7 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         }
     };
     let Some(pending) = pending else {
+        log_confirm_ignored(app, request_id, "staleRequest");
         return;
     };
     if !record {
@@ -813,6 +851,7 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         return;
     }
     if app.state::<MeetingState>().current_meeting() != Some(pending.app) {
+        log_confirm_ignored(app, request_id, "meetingChanged");
         withdraw_confirm_start(app, request_id);
         return;
     }

@@ -332,6 +332,34 @@ fn discord_capture_observation(state: &str) -> Observation {
     }
 }
 
+fn discord_mic_observation() -> Observation {
+    Observation {
+        mic_users: vec![MicUser {
+            id: "discord.exe".into(),
+            in_use: true,
+        }],
+        capture: Some(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![CaptureSnap {
+                name: "discord.exe".into(),
+                state: "active".into(),
+            }],
+        }),
+        ..Observation::default()
+    }
+}
+
+fn observe_meeting(
+    h: &Harness,
+    tracker: &mut MeetingTracker,
+    observation: &Observation,
+    now: i64,
+) -> Option<MeetingEvent> {
+    crate::meeting_watch::sync_recording_grace(h.app.handle(), tracker);
+    tracker.observe(observation, None, now)
+}
+
 /// 録音セッションだけを根拠にした Discord の一連の流れ:
 /// 参加 → 確認 → 録音開始、5 分未満のミュート → 録音が続く、退出 → 5 分後に録音停止。
 // [MTG-008][MTG-011][MTG-016][MTG-064][POP-016]
@@ -343,14 +371,13 @@ fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_fi
     let inactive = discord_capture_observation("inactive");
 
     // 通話の外（Inactive）では何も起きない
-    assert_eq!(tracker.observe(&inactive, None, 0), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &inactive, 0), None);
     assert_eq!(h.popup(), Value::Null);
     assert!(note_ids(&h).is_empty());
 
     // 参加: 4 秒続けて Active になると開始が確定するが、録音は始めず確認のポップアップだけ出す
-    assert_eq!(tracker.observe(&active, None, 10_000), None);
-    let started = tracker
-        .observe(&active, None, 14_000)
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, 10_000), None);
+    let started = observe_meeting(&h, &mut tracker, &active, 14_000)
         .expect("4 秒後に開始が確定する");
     assert_eq!(started, MeetingEvent::started_capture_only(MeetingApp::Discord));
     h.meeting(started);
@@ -383,33 +410,50 @@ fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_fi
     );
     assert_eq!(note_ids(&h).len(), 1);
 
-    // ミュート（5 分未満: 4 分 58 秒間 Inactive）→ 20 秒を過ぎても録音が続く
-    assert_eq!(tracker.observe(&active, None, 20_000), None);
-    assert_eq!(tracker.observe(&inactive, None, 20_000 + DEFAULT_END_GRACE_MS), None);
+    // ミュート（5 分未満: 4 分 58 秒間 Inactive）→ 録音中は 20 秒を過ぎても録音が続く
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, 20_000), None);
     assert_eq!(
-        tracker.observe(&inactive, None, 20_000 + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+        observe_meeting(&h, &mut tracker, &inactive, 20_000 + DEFAULT_END_GRACE_MS),
+        None
+    );
+    assert_eq!(
+        observe_meeting(
+            &h,
+            &mut tracker,
+            &inactive,
+            20_000 + CAPTURE_ONLY_END_GRACE_MS - 2_000
+        ),
         None
     );
     assert_eq!(h.recording_state(), "recording", "5 分未満のミュートで録音が止まった");
 
     // ミュート解除で Active に戻る → 引き続き録音中
     let resumed_at = 20_000 + CAPTURE_ONLY_END_GRACE_MS - 1_000;
-    assert_eq!(tracker.observe(&active, None, resumed_at), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, resumed_at), None);
     assert_eq!(h.recording_state(), "recording");
 
     // 退出: 5 分未満は録音が続き、5 分後に終了が確定して録音が止まる
     assert_eq!(
-        tracker.observe(&inactive, None, resumed_at + DEFAULT_END_GRACE_MS),
+        observe_meeting(&h, &mut tracker, &inactive, resumed_at + DEFAULT_END_GRACE_MS),
         None
     );
     assert_eq!(
-        tracker.observe(&inactive, None, resumed_at + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+        observe_meeting(
+            &h,
+            &mut tracker,
+            &inactive,
+            resumed_at + CAPTURE_ONLY_END_GRACE_MS - 2_000
+        ),
         None
     );
     assert_eq!(h.recording_state(), "recording");
-    let ended = tracker
-        .observe(&inactive, None, resumed_at + CAPTURE_ONLY_END_GRACE_MS)
-        .expect("5 分後に終了が確定する");
+    let ended = observe_meeting(
+        &h,
+        &mut tracker,
+        &inactive,
+        resumed_at + CAPTURE_ONLY_END_GRACE_MS,
+    )
+    .expect("5 分後に終了が確定する");
     assert_eq!(ended, MeetingEvent::Ended(MeetingApp::Discord));
     h.meeting(ended);
 
@@ -426,8 +470,9 @@ fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_fi
 }
 
 /// 通話の外の入力の確認（マイクテスト）で 4 秒以上 Active になっても、確認が出るだけで答えなければ録音しない。
-/// 5 分後に終了が確定すると確認を取り下げ、その後に遅れて答えが届いても録音しない。
-// [MTG-011][MTG-064][POP-016]
+/// 録音していないあいだの猶予は 20 秒であり、終了時に確認を取り下げてログに書く。
+/// その後に遅れて答えが届いても録音せず、5 分以内に再び Active になれば新しい会議として確認を出す。
+// [MTG-008][MTG-011][MTG-064][POP-016][LOG-005]
 #[test]
 fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
     let h = Harness::new();
@@ -435,8 +480,8 @@ fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
     let active = discord_capture_observation("active");
     let inactive = discord_capture_observation("inactive");
 
-    assert_eq!(tracker.observe(&active, None, 0), None);
-    let started = tracker.observe(&active, None, 4_000).expect("4 秒で検出");
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, 0), None);
+    let started = observe_meeting(&h, &mut tracker, &active, 4_000).expect("4 秒で検出");
     assert_eq!(started, MeetingEvent::started_capture_only(MeetingApp::Discord));
     h.meeting(started);
 
@@ -446,25 +491,28 @@ fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
 
-    // 入力の確認を止めたあと答えずに待つ: 録音せず、5 分後に確認を取り下げる
-    assert_eq!(tracker.observe(&active, None, 8_000), None);
+    // 入力の確認を止めたあと答えずに待つ: 録音せず、20 秒後に終了して確認を取り下げる
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, 8_000), None);
     assert_eq!(
-        tracker.observe(&inactive, None, 8_000 + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+        observe_meeting(&h, &mut tracker, &inactive, 8_000 + DEFAULT_END_GRACE_MS - 2_000),
         None
     );
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
     assert_eq!(h.request_count(), 0);
 
-    let ended = tracker
-        .observe(&inactive, None, 8_000 + CAPTURE_ONLY_END_GRACE_MS)
-        .expect("5 分後に終了");
+    let ended = observe_meeting(&h, &mut tracker, &inactive, 8_000 + DEFAULT_END_GRACE_MS)
+        .expect("録音していないあいだは 20 秒で終了する");
     h.meeting(ended);
     assert_eq!(h.popup(), Value::Null, "会議の終了で確認のポップアップを取り下げる");
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == request_id && line["fields"]["reason"] == "meetingEnded"));
 
-    // 取り下げたあとに遅れて「録音する」が届いても、録音しない
+    // 取り下げたあとに遅れて「録音する」が届いても、録音せず捨てたことをログに書く
     assert_eq!(
         h.ok("answer_meeting_confirm", json!({ "requestId": request_id, "record": true })),
         Value::Null
@@ -472,6 +520,144 @@ fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
     assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_ignored")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == request_id && line["fields"]["reason"] == "staleRequest"));
+
+    // 5 分以内に再び Active になれば、新しい会議として確認を出す
+    let rejoined_at = 8_000 + DEFAULT_END_GRACE_MS + 10_000;
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, rejoined_at), None);
+    let restarted = observe_meeting(&h, &mut tracker, &active, rejoined_at + 4_000)
+        .expect("再び Active になれば新しい会議として検出する");
+    h.meeting(restarted);
+    assert_eq!(h.popup()["kind"], "confirmStart");
+    assert_ne!(h.popup()["requestId"].as_u64().unwrap(), request_id);
+}
+
+/// 録音していない capture_only の会議は、拒否・×・OS によるウィンドウ閉鎖・取り下げ（自動検出オフ・手動録音・開始失敗）・
+/// 手動停止のいずれの経路でも 20 秒で終わり、5 分以内に始まった次の通話を取り込まずに確認を出す。
+/// 断ったあとに 20 秒たってから ConsentStore の根拠がある会議が始まれば自動で録音する。
+// [MTG-008][MTG-011][MTG-019][MTG-064][POP-016][LOG-005]
+#[test]
+fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_call() {
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    let active = discord_capture_observation("active");
+    let inactive = discord_capture_observation("inactive");
+    let with_mic = discord_mic_observation();
+    let mut t = 0_i64;
+
+    let start_capture_only = |tracker: &mut MeetingTracker, t: &mut i64| -> u64 {
+        assert_eq!(observe_meeting(&h, tracker, &active, *t), None);
+        *t += 4_000;
+        let started = observe_meeting(&h, tracker, &active, *t).expect("4 秒後に開始が確定する");
+        assert_eq!(started, MeetingEvent::started_capture_only(MeetingApp::Discord));
+        h.meeting(started);
+        let popup = h.popup();
+        assert_eq!(popup["kind"], "confirmStart");
+        popup["requestId"].as_u64().unwrap()
+    };
+    let end_in_twenty_seconds = |tracker: &mut MeetingTracker, t: &mut i64| {
+        *t += DEFAULT_END_GRACE_MS - 2_000;
+        assert_eq!(observe_meeting(&h, tracker, &inactive, *t), None);
+        *t += 2_000;
+        let ended = observe_meeting(&h, tracker, &inactive, *t).expect("20 秒後に終了が確定する");
+        assert_eq!(ended, MeetingEvent::Ended(MeetingApp::Discord));
+        h.meeting(ended);
+        *t += 10_000;
+    };
+
+    // 1. 「録音しない」で拒否 → 20 秒で終了 → 5 分以内に通話に入ると再び確認が出て録音できる
+    let declined_id = start_capture_only(&mut tracker, &mut t);
+    h.ok("answer_meeting_confirm", json!({ "requestId": declined_id, "record": false }));
+    assert_eq!(h.popup(), Value::Null);
+    end_in_twenty_seconds(&mut tracker, &mut t);
+
+    let accepted_id = start_capture_only(&mut tracker, &mut t);
+    assert_ne!(accepted_id, declined_id);
+    h.ok("answer_meeting_confirm", json!({ "requestId": accepted_id, "record": true }));
+    assert_eq!(h.recording_state(), "recording");
+
+    // 2. 録音を手動で止めたあと: 同じ通話が続く間は再確認せず、抜けて 20 秒で終了する
+    h.ok("stop_recording", json!({}));
+    assert_eq!(h.recording_state(), "idle");
+    t += 4_000;
+    assert_eq!(observe_meeting(&h, &mut tracker, &active, t), None);
+    assert_eq!(h.popup()["kind"], "stopped");
+    end_in_twenty_seconds(&mut tracker, &mut t);
+    h.ok("close_popup", json!({}));
+
+    // 3. ×（close_popup）で閉じる → 20 秒で終了 → 5 分以内に再び確認が出る
+    let closed_id = start_capture_only(&mut tracker, &mut t);
+    h.ok("close_popup", json!({}));
+    assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "popupClosed"));
+    end_in_twenty_seconds(&mut tracker, &mut t);
+
+    // 4. OS 側からポップアップが閉じられた場合 → 20 秒で終了 → 5 分以内に再び確認が出る
+    let os_closed_id = start_capture_only(&mut tracker, &mut t);
+    crate::meeting_watch::cancel_pending_confirm(h.app.handle(), "windowClosed");
+    assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == os_closed_id && line["fields"]["reason"] == "windowClosed"));
+    end_in_twenty_seconds(&mut tracker, &mut t);
+
+    // 5. 自動検出オフで取り下げ → 20 秒で終了 → オンに戻しても誤った確認は出ず、次の通話で確認が出る
+    let disabled_id = start_capture_only(&mut tracker, &mut t);
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    wait_until("オフで確認を取り下げる", || (h.popup() == Value::Null).then_some(()));
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == disabled_id && line["fields"]["reason"] == "autoRecordOff"));
+    end_in_twenty_seconds(&mut tracker, &mut t);
+    h.save_settings(|settings| settings.auto_record_meetings = true);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(h.popup(), Value::Null, "終了済みの会議に確認を出し直している");
+
+    // 6. 手動録音開始で取り下げ → 手動録音中でも 20 秒で終了し、手動録音は止めない
+    let manual_id = start_capture_only(&mut tracker, &mut t);
+    let manual = h.note("手動の録音", "");
+    h.ok("start_recording", json!({ "noteId": manual }));
+    assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == manual_id && line["fields"]["reason"] == "manualRecordingStarted"));
+    end_in_twenty_seconds(&mut tracker, &mut t);
+    assert_eq!(h.ok("get_recording_status", json!({}))["noteId"], manual.as_str());
+    h.ok("stop_recording", json!({}));
+
+    // 7. 「録音する」の開始失敗 → 20 秒で終了 → 復旧後の次の通話で確認が出る
+    let failed_id = start_capture_only(&mut tracker, &mut t);
+    let reason = "マイクが見つかりません";
+    std::fs::write(h.fixture.file("mic-error.txt"), reason).unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": failed_id, "record": true }));
+    assert_eq!(h.popup()["kind"], "error");
+    assert_eq!(h.recording_state(), "idle");
+    std::fs::remove_file(h.fixture.file("mic-error.txt")).unwrap();
+    end_in_twenty_seconds(&mut tracker, &mut t);
+
+    // 8. 断ったあとに 20 秒たってから ConsentStore の根拠がある会議が始まれば自動で録音し、20 秒で終わる
+    let before_mic_id = start_capture_only(&mut tracker, &mut t);
+    h.ok("answer_meeting_confirm", json!({ "requestId": before_mic_id, "record": false }));
+    end_in_twenty_seconds(&mut tracker, &mut t);
+
+    assert_eq!(observe_meeting(&h, &mut tracker, &with_mic, t), None);
+    t += 4_000;
+    let started = observe_meeting(&h, &mut tracker, &with_mic, t).expect("4 秒後に開始が確定する");
+    assert_eq!(started, MeetingEvent::started(MeetingApp::Discord));
+    h.meeting(started);
+    assert_eq!(h.popup()["kind"], "recording");
+    assert_eq!(h.recording_state(), "recording");
+    end_in_twenty_seconds(&mut tracker, &mut t);
+    assert_eq!(h.recording_state(), "idle");
 }
 
 /// 録音前の確認で「録音しない」や × を選んだとき、設定をオフにしたとき、手動の録音が始まったときは、
@@ -511,9 +697,17 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     // ×（close_popup）で閉じると確認を取り下げ、その後の「録音する」は効かない
     h.ok("close_popup", json!({}));
     assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "popupClosed"));
     h.ok("answer_meeting_confirm", json!({ "requestId": closed_id, "record": true }));
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_ignored")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "staleRequest"));
 
     // トレイのメニューでオフ→オンにしたときも同じ確認が出る。さらにオフにすると確認を取り下げる
     crate::background::toggle_auto_record(h.app.handle()).unwrap();
@@ -525,6 +719,10 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     let disabled_id = confirm["requestId"].as_u64().unwrap();
     crate::background::toggle_auto_record(h.app.handle()).unwrap();
     wait_until("オフで確認を取り下げる", || (h.popup() == Value::Null).then_some(()));
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == disabled_id && line["fields"]["reason"] == "autoRecordOff"));
     h.ok("answer_meeting_confirm", json!({ "requestId": disabled_id, "record": true }));
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
@@ -537,6 +735,11 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     let manual = h.note("手動の録音", "");
     h.ok("start_recording", json!({ "noteId": manual }));
     assert_eq!(h.popup(), Value::Null);
+    assert!(h
+        .debug_log_events("meeting.auto_record.confirm_withdrawn")
+        .iter()
+        .any(|line| line["fields"]["requestId"] == manual_race_id
+            && line["fields"]["reason"] == "manualRecordingStarted"));
     h.ok("answer_meeting_confirm", json!({ "requestId": manual_race_id, "record": true }));
     assert_eq!(h.ok("get_recording_status", json!({}))["noteId"], manual.as_str());
     assert_eq!(note_ids(&h), std::slice::from_ref(&manual));

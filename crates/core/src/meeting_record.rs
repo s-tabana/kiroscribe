@@ -504,6 +504,7 @@ impl MeetingRecorder {
 /// 記録を、製品と同じ間隔（[`POLL_MS`]）・同じ判定（[`MeetingTracker`] の既定の待ち時間）で再生し、
 /// 確定した出来事を順に返す。記録のあいだの時刻は、直前の記録の様子が続いていたものとして扱う。
 /// 最後の記録のあとも、会議の終わりの猶予がたつまで同じ様子のまま進める。
+/// 録音セッションだけを根拠にした会議は、録音中（5 分の猶予）として再生する。
 pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
     if record.format != FORMAT {
         return Err(ReplayError::Format);
@@ -530,6 +531,13 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
                 .to_observation(record.entries[index].at)?;
         }
         if let Some(event) = tracker.observe(&current, own_exe, now) {
+            if let MeetingEvent::Started {
+                app,
+                capture_only: true,
+            } = event
+            {
+                tracker.set_recording_app(Some(app));
+            }
             events.push(event_name(event));
         }
         now += POLL_MS;
