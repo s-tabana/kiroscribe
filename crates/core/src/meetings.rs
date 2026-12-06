@@ -17,6 +17,7 @@
 //! 判定（[`detect`]）と開始・終了の確定（[`MeetingTracker`]）は OS に依存しないのでテストできる。
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -345,53 +346,312 @@ fn known_exe_name(lower: &str) -> Option<&'static str> {
     }
 }
 
-/// Windows のドライブまたはボリュームのルート表記を外し、ルート直下の相対パスを返す。
+/// 許可するインストール先（`Program Files`・`Program Files (x86)`）のルート 1 件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallRoot {
+    /// ドライブ文字（ASCII 小文字、例: `b'c'`）
+    drive: u8,
+    /// ドライブに対応する NT デバイスパス（ASCII 小文字・末尾の `\` なし、例: `\device\harddiskvolume3`）
+    device_volume: Option<String>,
+    /// ルート直下からの相対パス（ASCII 小文字・前後 `\` なし、例: `program files`）
+    rel_path: String,
+}
+
+impl InstallRoot {
+    fn new(drive: u8, device_volume: Option<String>, rel_path: &str) -> Option<Self> {
+        if !drive.is_ascii_alphabetic() {
+            return None;
+        }
+        let rel = rel_path
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let rel = rel.trim_matches('\\');
+        if rel.is_empty()
+            || rel
+                .split('\\')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let device_volume = device_volume.and_then(|vol| normalize_device_volume(&vol));
+        Some(Self {
+            drive: drive.to_ascii_lowercase(),
+            device_volume,
+            rel_path: rel.to_string(),
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    fn from_path(raw: &str, device_volume: Option<String>) -> Option<Self> {
+        let lower = raw.replace('/', "\\").to_ascii_lowercase();
+        let (drive, rest) = strip_drive_root(&lower)?;
+        Self::new(drive, device_volume, rest)
+    }
+
+    /// `path_lower` がこのルートのドライブまたは対応する NT デバイスパス上にあるなら、
+    /// ルート直下からの相対パスを返す。
+    fn strip_volume<'a>(&self, path_lower: &'a str) -> Option<&'a str> {
+        if let Some((drive, rest)) = strip_drive_root(path_lower) {
+            return (drive == self.drive).then_some(rest);
+        }
+        if let Some(device) = self.device_volume.as_deref() {
+            if let Some(after_device) = path_lower.strip_prefix(device) {
+                if let Some(rest) = after_device.strip_prefix('\\') {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
+
+    /// `path_lower` がこのルート（さらに `subpath` があればその配下）の下にあるなら、
+    /// その配下の相対パスを返す。
+    fn strip_under<'a>(&self, path_lower: &'a str, subpath: Option<&str>) -> Option<&'a str> {
+        let after_vol = self.strip_volume(path_lower)?;
+        let after_root = after_vol.strip_prefix(&self.rel_path)?.strip_prefix('\\')?;
+        match subpath {
+            Some(sub) => after_root.strip_prefix(sub)?.strip_prefix('\\'),
+            None => Some(after_root),
+        }
+    }
+}
+
+/// 許可するインストール先（`FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallRoots {
+    program_files: Option<InstallRoot>,
+    program_files_x86: Option<InstallRoot>,
+}
+
+impl InstallRoots {
+    #[cfg(any(not(windows), test))]
+    fn default_for_drive(drive: u8, device_volume: Option<&str>) -> Self {
+        Self {
+            program_files: InstallRoot::new(
+                drive,
+                device_volume.map(str::to_string),
+                "program files",
+            ),
+            program_files_x86: InstallRoot::new(
+                drive,
+                device_volume.map(str::to_string),
+                "program files (x86)",
+            ),
+        }
+    }
+}
+
+fn normalize_device_volume(raw: &str) -> Option<String> {
+    let lower = raw.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('\\');
+    (trimmed.starts_with(r"\device\") && trimmed.len() > r"\device\".len())
+        .then(|| trimmed.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn parse_system_drive(value: &str) -> Option<u8> {
+    let bytes = value.trim().as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_lowercase())
+    } else if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        Some(bytes[0].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Windows のドライブ表記（`X:\`・`\\?\X:\`・`\\.\X:\`）を外し、ドライブ文字（小文字）と相対パスを返す。
 /// UNC パス（`\\server\...`・`\\?\UNC\...`）や相対パスは対象にしない。
-fn strip_windows_root(path_lower: &str) -> Option<&str> {
+fn strip_drive_root(path_lower: &str) -> Option<(u8, &str)> {
     let rest = path_lower
         .strip_prefix(r"\\?\")
         .or_else(|| path_lower.strip_prefix(r"\\.\"))
         .unwrap_or(path_lower);
     let bytes = rest.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        return Some(&rest[3..]);
+        Some((bytes[0], &rest[3..]))
+    } else {
+        None
     }
-    if let Some(after_vol) = rest.strip_prefix(r"\device\harddiskvolume") {
-        let digits_len = after_vol.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits_len > 0 {
-            if let Some(after_slash) = after_vol[digits_len..].strip_prefix('\\') {
-                return Some(after_slash);
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<String> {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
             }
         }
     }
-    None
+
+    struct CoTaskMemGuard(*mut u16);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0 as *const std::ffi::c_void) };
+            }
+        }
+    }
+
+    let hr_com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+    let _com = if hr_com == 0 || hr_com == 1 {
+        ComGuard(true)
+    } else if hr_com == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return None;
+    };
+
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw) };
+    let _mem = CoTaskMemGuard(raw);
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(raw, len)))
+    }
 }
 
-/// パスが Program Files・Program Files (x86)・WindowsApps のいずれかの配下にあれば、その区分名を返す。
-/// 相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
-pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+#[cfg(windows)]
+fn query_dos_device_volume(drive: u8) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let name = [drive.to_ascii_uppercase() as u16, b':' as u16, 0];
+    let mut buf = [0u16; 1024];
+    let len = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let n = (len as usize).min(buf.len());
+    let end = buf[..n].iter().position(|&unit| unit == 0).unwrap_or(n);
+    let target = String::from_utf16_lossy(&buf[..end]);
+    normalize_device_volume(&target)
+}
+
+#[cfg(windows)]
+fn install_root_from_known_folder(folder_id: &windows_sys::core::GUID) -> Option<InstallRoot> {
+    let raw = known_folder_path(folder_id)?;
+    let mut root = InstallRoot::from_path(&raw, None)?;
+    root.device_volume = query_dos_device_volume(root.drive);
+    Some(root)
+}
+
+#[cfg(windows)]
+fn detect_install_roots() -> InstallRoots {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+
+    let fallback_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|value| parse_system_drive(&value))
+        .unwrap_or(b'c');
+    let program_files = install_root_from_known_folder(&FOLDERID_ProgramFiles).or_else(|| {
+        let vol = query_dos_device_volume(fallback_drive);
+        InstallRoot::new(fallback_drive, vol, "program files")
+    });
+    let program_files_x86 =
+        install_root_from_known_folder(&FOLDERID_ProgramFilesX86).or_else(|| {
+            let vol = query_dos_device_volume(fallback_drive);
+            InstallRoot::new(fallback_drive, vol, "program files (x86)")
+        });
+    InstallRoots {
+        program_files,
+        program_files_x86,
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_install_roots() -> InstallRoots {
+    InstallRoots::default_for_drive(b'c', None)
+}
+
+fn current_install_roots() -> &'static InstallRoots {
+    static ROOTS: OnceLock<InstallRoots> = OnceLock::new();
+    ROOTS.get_or_init(detect_install_roots)
+}
+
+fn is_valid_install_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.ends_with('\\')
+        && !rel
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// 指定したインストール先ルートの配下（`Program Files\WindowsApps`・`Program Files (x86)`・`Program Files`）
+/// にパスがあれば、その区分名を返す。ドライブ直下の `X:\WindowsApps\` や対象外ドライブ、
+/// 相対パス・UNC パス・`..` や `.` を含むパス・末尾が区切り文字のパスは対象にしない。
+fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str> {
     let normalized = normalize_path_separators(id);
     if !normalized.contains(['\\', '/']) {
         return None;
     }
     let lower = normalized.replace('/', "\\").to_ascii_lowercase();
-    let after_root = strip_windows_root(&lower)?;
-    let (loc, rel) = if let Some(rel) = after_root.strip_prefix("program files\\windowsapps\\") {
-        ("WindowsApps", rel)
-    } else if let Some(rel) = after_root.strip_prefix("windowsapps\\") {
-        ("WindowsApps", rel)
-    } else if let Some(rel) = after_root.strip_prefix("program files (x86)\\") {
-        ("ProgramFilesX86", rel)
-    } else if let Some(rel) = after_root.strip_prefix("program files\\") {
-        ("ProgramFiles", rel)
-    } else {
-        return None;
-    };
-    if rel.is_empty() || rel.ends_with('\\') || rel.split('\\').any(|seg| seg == "..") {
-        return None;
+    if let Some(pf) = roots.program_files.as_ref() {
+        if let Some(rel) = pf.strip_under(&lower, Some("windowsapps")) {
+            return is_valid_install_rel(rel).then_some("WindowsApps");
+        }
     }
-    Some(loc)
+    let x86_distinct = match (roots.program_files_x86.as_ref(), roots.program_files.as_ref()) {
+        (Some(x86), Some(pf)) => x86 != pf,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if x86_distinct {
+        if let Some(x86) = roots.program_files_x86.as_ref() {
+            if let Some(rel) = x86.strip_under(&lower, None) {
+                return is_valid_install_rel(rel).then_some("ProgramFilesX86");
+            }
+        }
+    }
+    if let Some(pf) = roots.program_files.as_ref() {
+        if let Some(rel) = pf.strip_under(&lower, None) {
+            return is_valid_install_rel(rel).then_some("ProgramFiles");
+        }
+    }
+    None
 }
+
+/// パスがシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
+/// Program Files・Program Files (x86)・Program Files\WindowsApps 配下にあれば、その区分名を返す。
+/// ドライブ直下の `X:\WindowsApps\` や別ドライブ、相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
+pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+    install_location_with(id, current_install_roots())
+}
+
+/// 発行元 ID をそのまま残してよい既知の Store / MSIX 発行元 ID（小文字）。
+const KNOWN_STORE_PUBLISHER_IDS: &[&str] = &[
+    // Microsoft Corporation（Teams・Edge・Microsoft 製ストアアプリ）
+    "8wekyb3d8bbwe",
+    // Microsoft Windows（Windows 同梱のストアアプリ・システム部品）
+    "cw5n1h2txyewy",
+    // Skype（Microsoft Store 版 Skype）
+    "kzf8qxf38zg5c",
+    // Slack（Microsoft Store 版）
+    "8she8kybcnzg4",
+    // Slack（MSIX 版）
+    "8yrtsj140pw4g",
+];
+
+/// 既知外の発行元 ID を置き換える固定の語。
+const STORE_PUBLISHER_PLACEHOLDER: &str = "publisher";
 
 /// Store / MSIX のパッケージ名部分（`Identity/@Name`）の書式に合うか。
 fn is_store_identity_name(name: &str) -> bool {
@@ -410,6 +670,18 @@ fn is_store_publisher_id(id: &str) -> bool {
     id.len() == 13 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// 発行元 ID が既知であればそのまま返し、既知外の 13 文字の発行元 ID は固定の語へ置き換える。
+/// 正規化済みの固定の語 `"publisher"` も冪等に受け入れる。
+fn normalize_store_publisher_id(pub_id: &str) -> Option<&str> {
+    if pub_id == STORE_PUBLISHER_PLACEHOLDER || KNOWN_STORE_PUBLISHER_IDS.contains(&pub_id) {
+        Some(pub_id)
+    } else if is_store_publisher_id(pub_id) {
+        Some(STORE_PUBLISHER_PLACEHOLDER)
+    } else {
+        None
+    }
+}
+
 /// Store / MSIX のパッケージバージョン（4 節の十進数）の書式に合うか。
 fn is_store_package_version(version: &str) -> bool {
     let mut count = 0;
@@ -422,37 +694,38 @@ fn is_store_package_version(version: &str) -> bool {
     count == 4
 }
 
-/// 文字列（小文字）が Windows Store / MSIX のパッケージファミリ名またはパッケージ完全名か。
-pub(crate) fn is_store_package_name(lower: &str) -> bool {
+/// 文字列（小文字）が Windows Store / MSIX のパッケージファミリ名またはパッケージ完全名であれば、
+/// 既知の発行元 ID 以外を固定の語 `publisher` に置き換えた名前を返す。
+fn normalize_store_package_name(lower: &str) -> Option<String> {
     if !is_safe_app_chars(lower) || lower.ends_with(".exe") {
-        return false;
+        return None;
     }
     let parts: Vec<&str> = lower.split('_').collect();
     match parts.as_slice() {
-        // パッケージファミリ名: <Name>_<PublisherId>
-        [name, pub_id] => is_store_identity_name(name) && is_store_publisher_id(pub_id),
+        // パッケージファミリ名: <Name>_<PublisherId>（または正規化済みの <Name>_publisher）
+        [name, pub_id] if is_store_identity_name(name) => {
+            let normalized_pub = normalize_store_publisher_id(pub_id)?;
+            Some(format!("{name}_{normalized_pub}"))
+        }
         // パッケージ完全名: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>
-        [name, version, arch, resource, pub_id] => {
-            is_store_identity_name(name)
+        [name, version, arch, resource, pub_id]
+            if is_store_identity_name(name)
                 && is_store_package_version(version)
                 && matches!(*arch, "x86" | "x64" | "arm" | "arm64" | "neutral")
                 && resource
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                && is_store_publisher_id(pub_id)
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) =>
+        {
+            let normalized_pub = normalize_store_publisher_id(pub_id)?;
+            Some(format!(
+                "{name}_{version}_{arch}_{resource}_{normalized_pub}"
+            ))
         }
-        _ => false,
+        _ => None,
     }
 }
 
-/// ログや会議検出の記録に残すアプリ名、または `"other"`。
-///
-/// - 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名、および既知ストアアプリの正規化名は、置き場所によらず残す
-/// - それ以外のアプリは、次の両方を満たす場合だけ実行ファイル名（小文字）またはストアアプリのパッケージ名（小文字）を残す
-///   - 置き場所が Program Files・Program Files (x86)・WindowsApps のいずれかの配下にある、またはストアアプリのパッケージ名である
-///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成されている
-/// - それ以外は `"other"` にまとめ、フルパス・利用者名・利用者のフォルダ配下のアプリ名は残さない
-pub fn safe_app_name(id: &str) -> String {
+fn safe_app_name_with(id: &str, roots: &InstallRoots) -> String {
     let normalized = normalize_path_separators(id);
     if !normalized.contains(['\\', '/']) {
         let lower = normalized.to_ascii_lowercase();
@@ -468,8 +741,8 @@ pub fn safe_app_name(id: &str) -> String {
         if let Some(known) = known_exe_name(&lower) {
             return known.to_string();
         }
-        if is_store_package_name(&lower) {
-            return lower;
+        if let Some(pkg) = normalize_store_package_name(&lower) {
+            return pkg;
         }
         return "other".to_string();
     }
@@ -481,10 +754,23 @@ pub fn safe_app_name(id: &str) -> String {
     if let Some(known) = known_exe_name(&base) {
         return known.to_string();
     }
-    if install_location(&normalized).is_some() && is_safe_app_chars(&base) {
+    if install_location_with(&normalized, roots).is_some() && is_safe_app_chars(&base) {
         return base;
     }
     "other".to_string()
+}
+
+/// ログや会議検出の記録に残すアプリ名、または `"other"`。
+///
+/// - 既知の会議アプリ・ブラウザ・診断用の既知プロセス・Kiroscribe 自身の実行ファイル名、および既知ストアアプリの正規化名は、置き場所によらず残す
+/// - それ以外のアプリは、次の両方を満たす場合だけ実行ファイル名（小文字）またはストアアプリのパッケージ名（小文字）を残す
+///   - 置き場所がシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
+///     `Program Files`・`Program Files (x86)`・`Program Files\WindowsApps` 配下にある、またはストアアプリのパッケージ名である
+///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成されている
+/// - ストアアプリのパッケージ名のうち、既知の発行元 ID 以外は固定の語 `publisher` に置き換える
+/// - それ以外は `"other"` にまとめ、フルパス・利用者名・利用者のフォルダ配下のアプリ名は残さない
+pub fn safe_app_name(id: &str) -> String {
+    safe_app_name_with(id, current_install_roots())
 }
 
 /// 発生源で置き場所を検証済みのアプリ名（`v: 2` のログ行や `MeetingRecord`）を再検証する。
@@ -960,8 +1246,9 @@ pub struct Diagnosis {
 }
 
 /// 記録やログに残すアプリの名前。
-/// 既知の会議アプリ・ブラウザ・診断対象・既知パッケージのほか、
-/// Program Files・Program Files (x86)・WindowsApps 配下またはストアアプリのパッケージで
+/// 既知の会議アプリ・ブラウザ・診断用の既知プロセス・Kiroscribe 自身・既知パッケージのほか、
+/// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下、
+/// またはストアアプリのパッケージ（既知の発行元 ID 以外は `publisher` に置換）で
 /// ASCII 英数字と `.` `_` `-` だけの名前を残し、それ以外は `"other"` を返す。
 pub fn app_name(id: &str) -> String {
     safe_app_name(id)
@@ -2824,12 +3111,15 @@ mod tests {
         );
     }
 
-    /// インストール先（Program Files・Program Files (x86)・WindowsApps）の ASCII 名とストアアプリのパッケージ名だけを残し、
-    /// 利用者のフォルダ配下や非 ASCII・空白・記号を含む名前・不正なパスは `other` にまとめる。
+    /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の ASCII 名と
+    /// ストアアプリのパッケージ名（既知の発行元 ID 以外は `publisher` へ置換）だけを残し、
+    /// 別ドライブ・ドライブ直下の WindowsApps・利用者のフォルダ配下・非 ASCII/空白/記号を含む名前・不正なパスは `other` にまとめる。
     // [LOG-005][LOG-009][MTG-058]
     #[test]
     fn safe_app_name_keeps_installed_ascii_and_store_packages_only() {
-        // 残すもの: Program Files / Program Files (x86) / WindowsApps の配下で ASCII 英数字と . _ - だけ
+        let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));
+
+        // 残すもの: システムドライブの Program Files / Program Files (x86) / Program Files\WindowsApps の配下で ASCII 英数字と . _ - だけ
         for (input, expected) in [
             (r"C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (
@@ -2838,10 +3128,6 @@ mod tests {
             ),
             (
                 r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\app\MeetProc.exe",
-                "meetproc.exe",
-            ),
-            (
-                r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
                 "meetproc.exe",
             ),
             // パスの書式の違い（/ 区切り、ConsentStore の # 区切り、\\?\・\\.\・\Device\HarddiskVolume）
@@ -2856,16 +3142,40 @@ mod tests {
                 r"##?#C:#Program Files#NewMeet#NewMeet.exe",
                 "newmeet.exe",
             ),
+            (
+                r"##.#C:#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
             (r"\\?\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (r"\\.\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (
                 r"\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
                 "newmeet.exe",
             ),
-            // 既知アプリは利用者のフォルダ配下や # 区切りでも残す
             (
-                r"C:#Users#山田 太郎#AppData#Local#slack#slack.exe",
+                r"\Device\HarddiskVolume3\Program Files (x86)\Vendor\App-1_0.exe",
+                "app-1_0.exe",
+            ),
+            (
+                r"\Device\HarddiskVolume3\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe\App.exe",
+                "app.exe",
+            ),
+            (
+                r"#Device#HarddiskVolume3#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
+            // 既知アプリ・診断用の既知プロセスは利用者のフォルダや別ドライブでも残す
+            (
+                r"C:#Users#sample-user#AppData#Local#slack#slack.exe",
                 "slack.exe",
+            ),
+            (
+                r"D:\Program Files\Slack\slack.exe",
+                "slack.exe",
+            ),
+            (
+                r"C:\Users\sample-user\AppData\Local\Vendor\Update.exe",
+                "update.exe",
             ),
             // 既知ストアアプリとその正規化名
             ("91750D7E.Slack_8she8kybcnzg4", "91750d7e.slack_package"),
@@ -2879,13 +3189,26 @@ mod tests {
                 "com.tinyspeck.slackdesktop_package",
             ),
             ("MSTeams_8wekyb3d8bbwe", "msteams_package"),
+            ("MSTeams_9x8y7z6w5v4u3", "msteams_package"),
             ("msteams_package", "msteams_package"),
             ("MicrosoftTeams_8wekyb3d8bbwe", "microsoftteams_package"),
             ("microsoftteams_package", "microsoftteams_package"),
-            // 未知のストアアプリのパッケージ名（PFN とパッケージ完全名）
+            // 既知の発行元 ID を持つストアアプリのパッケージ名（発行元 ID ごと残す）
+            (
+                "Microsoft.Windows.VoiceRecorder_8wekyb3d8bbwe",
+                "microsoft.windows.voicerecorder_8wekyb3d8bbwe",
+            ),
+            (
+                "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                "microsoftwindows.client.cbs_cw5n1h2txyewy",
+            ),
             (
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+            ),
+            (
+                "91750D7E.SlackBeta_8she8kybcnzg4",
+                "91750d7e.slackbeta_8she8kybcnzg4",
             ),
             (
                 "Microsoft.SkypeApp_kzf8qxf38zg5c",
@@ -2895,19 +3218,73 @@ mod tests {
                 "Vendor.NewMeet_1.2.3.4_x64__8wekyb3d8bbwe",
                 "vendor.newmeet_1.2.3.4_x64__8wekyb3d8bbwe",
             ),
+            // 自己署名など既知外の発行元 ID を持つ MSIX は、発行元 ID を固定の語 publisher に置き換える
+            (
+                "DevSample.MeetApp_9x8y7z6w5v4u3",
+                "devsample.meetapp_publisher",
+            ),
+            (
+                "devsample.meetapp_publisher",
+                "devsample.meetapp_publisher",
+            ),
+            (
+                "DevSample.MeetApp_1.0.0.0_x64__9x8y7z6w5v4u3",
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+            ),
+            (
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+            ),
         ] {
-            assert_eq!(safe_app_name(input), expected, "{input}");
+            assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
+            if !input.to_ascii_lowercase().contains("harddiskvolume") {
+                assert_eq!(safe_app_name(input), expected, "current roots: {input}");
+            }
         }
 
-        // other にまとめるもの: 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
+        // 自己署名 MSIX の発行元 ID は safe_recorded_app_name でも残らない
+        assert_eq!(
+            safe_recorded_app_name("DevSample.MeetApp_9x8y7z6w5v4u3"),
+            "devsample.meetapp_publisher"
+        );
+        assert_eq!(
+            safe_recorded_app_name("devsample.meetapp_publisher"),
+            "devsample.meetapp_publisher"
+        );
+
+        // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・
+        // 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
         for rejected in [
-            r"C:\Users\山田 太郎\Apps\PrivateMeet.exe",
-            r"C:\Users\taro\AppData\Local\Programs\NewMeet\newmeet.exe",
-            r"C:\Users\taro\AppData\Roaming\NewMeet\newmeet.exe",
-            r"C:#Users#山田 太郎#AppData#Local#Secret#secret.exe",
-            r"C:\Users\taro\Program Files\spoof.exe",
-            r"C:\Users\taro\WindowsApps\spoof.exe",
-            r"C:\Program Files\..\Users\taro\secret.exe",
+            r"D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"D:/Program Files/AcmeCustomer/custom-tool.exe",
+            r"D:#Program Files#AcmeCustomer#custom-tool.exe",
+            r"\\?\D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"\\.\D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"##?#D:#Program Files#AcmeCustomer#custom-tool.exe",
+            r"D:\Program Files (x86)\Vendor\custom-tool.exe",
+            r"D:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"C:\WindowsApps\x\custom-tool.exe",
+            r"C:#WindowsApps#x#custom-tool.exe",
+            r"\\?\C:\WindowsApps\x\custom-tool.exe",
+            r"C:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"D:\WindowsApps\x\custom-tool.exe",
+            r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"\Device\HarddiskVolume3\WindowsApps\x\custom-tool.exe",
+            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
+            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
+            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+            r"\\?\\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+            r"\??\C:\Program Files\NewMeet\NewMeet.exe",
+            r"C:\Users\sample-user\Apps\PrivateMeet.exe",
+            r"C:\Users\sample-user\AppData\Local\Programs\NewMeet\newmeet.exe",
+            r"C:\Users\sample-user\AppData\Roaming\NewMeet\newmeet.exe",
+            r"C:#Users#sample-user#AppData#Local#Secret#secret.exe",
+            r"C:\Users\sample-user\Program Files\spoof.exe",
+            r"C:\Users\sample-user\WindowsApps\spoof.exe",
+            r"C:\Program Files\..\Users\sample-user\secret.exe",
+            r"C:\Program Files\.\NewMeet\NewMeet.exe",
+            r"C:\Program Files\\NewMeet\NewMeet.exe",
             r"\\server\share\Program Files\secret.exe",
             r"\\?\UNC\server\share\Program Files\secret.exe",
             r"D:\Tools\secret.exe",
@@ -2929,16 +3306,87 @@ mod tests {
             "Slack_",
             "",
         ] {
-            assert_eq!(safe_app_name(rejected), "other", "{rejected}");
+            assert_eq!(safe_app_name_with(rejected, &roots), "other", "{rejected}");
+            assert_eq!(safe_app_name(rejected), "other", "current roots: {rejected}");
         }
 
-        // diagnose の mic_in_use にも同じ規則が反映され、フルパスや利用者名は残らない
+        // システムドライブが C: 以外の環境（例: E:）でも、指定ルートと対応ボリュームだけを許可する
+        let custom_roots = InstallRoots {
+            program_files: InstallRoot::from_path(
+                r"E:\Program Files",
+                Some(r"\Device\HarddiskVolume7".into()),
+            ),
+            program_files_x86: InstallRoot::from_path(
+                r"E:\Program Files (x86)",
+                Some(r"\Device\HarddiskVolume7".into()),
+            ),
+        };
+        assert_eq!(
+            safe_app_name_with(r"E:\Program Files\NewMeet\NewMeet.exe", &custom_roots),
+            "newmeet.exe"
+        );
+        assert_eq!(
+            safe_app_name_with(
+                r"\Device\HarddiskVolume7\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe\App.exe",
+                &custom_roots
+            ),
+            "app.exe"
+        );
+        assert_eq!(
+            safe_app_name_with(r"C:\Program Files\NewMeet\NewMeet.exe", &custom_roots),
+            "other"
+        );
+        assert_eq!(
+            safe_app_name_with(
+                r"\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+                &custom_roots
+            ),
+            "other"
+        );
+        assert_eq!(parse_system_drive("C:"), Some(b'c'));
+        assert_eq!(parse_system_drive(r"E:\"), Some(b'e'));
+        assert_eq!(parse_system_drive("invalid"), None);
+
+        // Windows 実環境では既知フォルダと NT デバイスパスが一致するボリュームだけを許可する
+        #[cfg(windows)]
+        {
+            let detected = current_install_roots();
+            let pf = detected
+                .program_files
+                .as_ref()
+                .expect("FOLDERID_ProgramFiles が解決できる");
+            let drive = (pf.drive as char).to_ascii_uppercase();
+            assert_eq!(
+                safe_app_name(&format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path)),
+                "newmeet.exe"
+            );
+            let vol = pf
+                .device_volume
+                .as_deref()
+                .expect("システムドライブの NT デバイスパスが解決できる");
+            assert_eq!(
+                safe_app_name(&format!(r"{vol}\{}\NewMeet\NewMeet.exe", pf.rel_path)),
+                "newmeet.exe"
+            );
+            assert_eq!(
+                safe_app_name(&format!(
+                    r"{vol}999\{}\NewMeet\NewMeet.exe",
+                    pf.rel_path
+                )),
+                "other"
+            );
+        }
+
+        // diagnose の mic_in_use にも同じ規則が反映され、フルパス・利用者名・自己署名の発行元 ID は残らない
         let diag = diagnose(
             &Observation {
                 mic_users: vec![
                     mic(r"C:\Program Files\NewMeet\NewMeet.exe", true),
                     mic("Vendor.NewMeet_8wekyb3d8bbwe", true),
-                    mic(r"C:\Users\山田 太郎\Apps\PrivateTool.exe", true),
+                    mic("DevSample.MeetApp_9x8y7z6w5v4u3", true),
+                    mic(r"D:\Program Files\AcmeCustomer\custom-tool.exe", true),
+                    mic(r"C:\WindowsApps\x\local-tool.exe", true),
+                    mic(r"C:\Users\sample-user\Apps\PrivateTool.exe", true),
                     mic(r"C:\Program Files\Vendor\会議 アプリ.exe", true),
                 ],
                 ..Observation::default()
@@ -2949,6 +3397,7 @@ mod tests {
         assert_eq!(
             diag.mic_in_use,
             vec![
+                "devsample.meetapp_publisher".to_string(),
                 "newmeet.exe".to_string(),
                 "other".to_string(),
                 "vendor.newmeet_8wekyb3d8bbwe".to_string(),

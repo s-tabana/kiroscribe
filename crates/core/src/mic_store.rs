@@ -658,6 +658,8 @@ mod tests {
         assert_eq!(location(r"C:\Windows\System32\svchost.exe"), "Windows");
         assert_eq!(location(r"C:\Users\x\Desktop\tool.exe"), "UserFolder");
         assert_eq!(location(r"D:\tools\tool.exe"), "other");
+        assert_eq!(location(r"D:\Program Files\Vendor\tool.exe"), "other");
+        assert_eq!(location(r"C:\WindowsApps\x\tool.exe"), "other");
         assert_eq!(location("MSTeams_8wekyb3d8bbwe"), "package");
         assert_eq!(name_kind("slack.exe"), "exe");
         assert_eq!(name_kind(r"C:\x\runner"), "other");
@@ -874,6 +876,16 @@ mod tests {
                     pid: Some(16),
                     state: 0,
                 },
+                CaptureSample {
+                    process: r"D:\Program Files\AcmeCustomer\custom-tool.exe".into(),
+                    pid: Some(17),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: r"C:\WindowsApps\x\local-tool.exe".into(),
+                    pid: Some(18),
+                    state: 0,
+                },
             ],
             false,
             false,
@@ -884,11 +896,20 @@ mod tests {
                 { "name": "meet-helper_2.exe", "state": "active", "count": 1 },
                 { "name": "meetproc.exe", "state": "active", "count": 1 },
                 { "name": "newmeet.exe", "state": "active", "count": 1 },
-                { "name": "other", "state": "inactive", "count": 3 },
+                { "name": "other", "state": "inactive", "count": 5 },
             ])
         );
         let capture_text = serde_json::to_string(&capture).unwrap();
-        for forbidden in ["山田", "PrivateTool", "会議", "audacity", "Program Files", "WindowsApps"] {
+        for forbidden in [
+            "山田",
+            "PrivateTool",
+            "会議",
+            "audacity",
+            "custom-tool",
+            "local-tool",
+            "Program Files",
+            "WindowsApps",
+        ] {
             assert!(!capture_text.contains(forbidden), "{capture_text}");
         }
 
@@ -897,8 +918,11 @@ mod tests {
             entries: vec![
                 entry(r"C:#Program Files#TeamsNext#teams-next.exe", 10, Some(0)),
                 entry("com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g", 20, Some(0)),
+                entry("DevSample.MeetApp_9x8y7z6w5v4u3", 25, Some(0)),
                 entry(r"C:\Users\山田 太郎\Program Files\spoof-teams.exe", 30, Some(0)),
                 entry(r"C:\Program Files\Vendor\会議 teams.exe", 40, Some(0)),
+                entry(r"D:\Program Files\Vendor\second-teams.exe", 50, Some(0)),
+                entry(r"C:\WindowsApps\x\root-teams.exe", 60, Some(0)),
             ],
         };
         let mut changes = MicChanges::default();
@@ -908,7 +932,7 @@ mod tests {
         });
         changes.observe(&current);
         let (changed_total, changed) = changes.changed_entries(&current);
-        assert_eq!(changed_total, 4);
+        assert_eq!(changed_total, 7);
         assert_eq!(
             serde_json::to_value(&changed).unwrap(),
             json!([
@@ -916,6 +940,12 @@ mod tests {
                     "name": "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
                     "location": "package",
                     "start": "20",
+                    "stop": "0",
+                },
+                {
+                    "name": "devsample.meetapp_publisher",
+                    "location": "package",
+                    "start": "25",
                     "stop": "0",
                 },
                 {
@@ -928,6 +958,18 @@ mod tests {
                     "name": "other",
                     "location": "UserFolder",
                     "start": "30",
+                    "stop": "0",
+                },
+                {
+                    "name": "other",
+                    "location": "other",
+                    "start": "50",
+                    "stop": "0",
+                },
+                {
+                    "name": "other",
+                    "location": "other",
+                    "start": "60",
                     "stop": "0",
                 },
                 {
@@ -949,13 +991,25 @@ mod tests {
             entry_names,
             vec![
                 ("com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g", "package"),
+                ("devsample.meetapp_publisher", "package"),
                 ("other", "ProgramFiles"),
                 ("other", "UserFolder"),
+                ("other", "other"),
+                ("other", "other"),
                 ("teams-next.exe", "ProgramFiles"),
             ]
         );
         let report_text = serde_json::to_string(&reported).unwrap();
-        for forbidden in ["山田", "spoof-teams", "会議", r"C:\", "C:#"] {
+        for forbidden in [
+            "山田",
+            "spoof-teams",
+            "second-teams",
+            "root-teams",
+            "9x8y7z6w5v4u3",
+            "会議",
+            r"C:\",
+            "C:#",
+        ] {
             assert!(!report_text.contains(forbidden), "{report_text}");
         }
     }
