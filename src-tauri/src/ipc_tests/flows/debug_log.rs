@@ -68,9 +68,13 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert!(finished.iter().all(|line| line["fields"]["ms"].as_i64().is_some()));
     let failed = h.debug_log_events("ai.failed");
     assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
     assert_eq!(failed[0]["fields"]["kind"], "chat");
-    assert!(!failed[0]["fields"]["reason"].as_str().unwrap().is_empty());
+    assert_eq!(failed[0]["fields"]["errorKind"], "api");
+    assert_eq!(failed[0]["fields"]["service"], "anthropic");
+    assert_eq!(failed[0]["fields"]["status"], 500);
+    assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
 
     let text = h.debug_log_text();
     // 失敗したときの表示には、伏せるべき値もログの中身も出さず、何が入っていたかの名前だけを出す
@@ -125,7 +129,7 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
 
     // 自動で始めた録音をメイン画面から止める。会議アプリは残り、理由は利用者の停止。
     // 同じ会議が続いていても、録音は始め直さない。
-    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     let meet = h.popup()["noteId"].as_str().unwrap().to_string();
     h.ok("stop_recording", json!({}));
     expect_stop(&h, "userMain", &meet, Some("googleMeet"), &mut seen);
@@ -138,7 +142,7 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
         "noAutoRecording"
     );
 
-    h.meeting(MeetingEvent::Started(MeetingApp::Teams));
+    h.meeting(MeetingEvent::started(MeetingApp::Teams));
     let teams = h.popup()["noteId"].as_str().unwrap().to_string();
     h.meeting(MeetingEvent::Ended(MeetingApp::Teams));
     expect_stop(&h, "meetingEnded", &teams, Some("teams"), &mut seen);
@@ -273,8 +277,12 @@ fn a_failed_transcription_is_logged_with_the_reason() {
     let note = h.note("", "");
     h.ok("start_recording", json!({ "noteId": note }));
     let failed = wait_until("文字起こしの失敗のログ", || h.debug_log_events("transcription.failed").into_iter().next());
+    assert_eq!(failed["v"], 2);
     assert_eq!(failed["level"], "error");
-    assert!(failed["fields"]["reason"].as_str().unwrap().contains("500"), "{failed}");
+    assert_eq!(failed["fields"]["kind"], "api");
+    assert_eq!(failed["fields"]["service"], "openai");
+    assert_eq!(failed["fields"]["status"], 500);
+    assert!(failed["fields"].get("reason").is_none(), "{failed}");
     h.ok("stop_recording", json!({}));
     assert!(!h.debug_log_text().contains(OPENAI_KEY));
 }
@@ -284,10 +292,10 @@ fn a_failed_transcription_is_logged_with_the_reason() {
 #[test]
 fn meeting_events_and_why_recording_did_not_start_are_logged() {
     let h = Harness::without_keys();
-    h.meeting(MeetingEvent::Started(MeetingApp::SlackHuddle));
+    h.meeting(MeetingEvent::started(MeetingApp::SlackHuddle));
     h.meeting(MeetingEvent::Ended(MeetingApp::SlackHuddle));
     h.save_settings(|s| s.auto_record_meetings = false);
-    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
 
     let started: Vec<Value> = h.debug_log_events("meeting.started").iter().map(|l| l["fields"]["app"].clone()).collect();
@@ -322,26 +330,54 @@ fn update_checks_are_logged() {
     assert!(h.call("check_for_update", json!({})).is_err());
     let failed = h.debug_log_events("update.check_failed");
     assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
-    assert!(!failed[0]["fields"]["reason"].as_str().unwrap().is_empty());
+    assert!(failed[0]["fields"]["kind"].as_str().is_some(), "{}", failed[0]);
+    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
 }
 
-/// 画面の出来事は、画面のものと分かる名前（ui.）で書く。値の中の API キーは伏せる。
+/// 画面の出来事は、許可リストで検証した定義済みの出来事と欄だけを書く。自由記述の文や未知の欄は除外する。
 // [LOG-008][LOG-009]
 #[test]
 fn ui_events_are_logged_with_their_source() {
     let h = Harness::new();
     h.ok(
         "write_debug_log",
-        json!({ "level": "error", "event": "command_failed", "fields": { "command": "set_api_key", "message": "bad sk-live-ABCDEF123456" } }),
+        json!({
+            "level": "error",
+            "event": "command_failed",
+            "fields": {
+                "command": "set_api_key",
+                "kind": "authError",
+                "message": "bad sk-live-ABCDEF123456 C:\\Users\\taro\\secret.db",
+                "extra": "drop-unknown-field"
+            }
+        }),
     );
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.loaded", "fields": { "view": "main" } }));
+    h.ok(
+        "write_debug_log",
+        json!({
+            "level": "info",
+            "event": "ui.loaded",
+            "fields": { "view": "main", "secret": "drop-me" }
+        }),
+    );
     let failed = h.debug_log_events("ui.command_failed");
     assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["v"], 2);
     assert_eq!((&failed[0]["level"], &failed[0]["source"]), (&json!("error"), &json!("ui")));
     assert_eq!(failed[0]["fields"]["command"], "set_api_key");
-    assert!(!h.debug_log_text().contains("ABCDEF123456"));
-    assert_eq!(h.debug_log_events("ui.loaded")[0]["source"], "ui");
+    assert_eq!(failed[0]["fields"]["kind"], "authError");
+    assert!(failed[0]["fields"].get("message").is_none(), "{}", failed[0]);
+    assert!(failed[0]["fields"].get("extra").is_none(), "{}", failed[0]);
+    let text = h.debug_log_text();
+    for forbidden in ["ABCDEF123456", "taro", "secret.db", "drop-unknown-field", "drop-me"] {
+        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
+    let loaded = h.debug_log_events("ui.loaded");
+    assert_eq!(loaded[0]["source"], "ui");
+    assert_eq!(loaded[0]["fields"], json!({ "view": "main" }));
 }
 
 /// 書き出した zip には、ログ・会議の検出の記録・環境の情報が入り、API キーと本文は入らない。
@@ -494,9 +530,9 @@ fn an_invalid_ui_event_name_keeps_the_ui_prefix() {
     assert!(h.debug_log_events("invalid-event-name").is_empty());
 }
 
-/// 手動の更新の失敗は、段階（ダウンロード・インストール）ごとに、種類と理由を書く。
-/// 録音中で見送ったときは、決まった理由を書く。
-// [LOG-004]
+/// 手動の更新の失敗は、段階（ダウンロード・インストール）ごとに、構造化された分類と原因を書く。
+/// 録音中で見送ったときは、固定の理由を書く。
+// [LOG-004][LOG-009]
 #[test]
 fn manual_update_failures_are_logged_by_stage() {
     let h = Harness::new();
@@ -504,9 +540,11 @@ fn manual_update_failures_are_logged_by_stage() {
     assert!(h.call("install_update", json!({})).is_err());
     let failed = h.debug_log_events("update.download_failed");
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
+    assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
     assert_eq!((&failed[0]["fields"]["auto"], &failed[0]["fields"]["kind"]), (&json!(false), &json!("signature")));
-    assert!(!failed[0]["fields"]["reason"].as_str().unwrap().is_empty());
+    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
     assert!(h.debug_log_events("update.install_failed").is_empty(), "インストールの段階には進んでいない");
     drop(h);
 
@@ -522,7 +560,7 @@ fn manual_update_failures_are_logged_by_stage() {
     assert!(installing.join().unwrap().is_err());
     let postponed = h.debug_log_events("update.install_postponed");
     assert_eq!(postponed.len(), 1);
-    assert_eq!(postponed[0]["fields"]["reason"], "録音を停止してから更新してください");
+    assert_eq!(postponed[0]["fields"]["reason"], "recording");
     h.ok("stop_recording", json!({}));
 
     assert!(h.call("install_update", json!({})).is_err());
@@ -530,6 +568,250 @@ fn manual_update_failures_are_logged_by_stage() {
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
     assert_eq!(failed[0]["fields"]["auto"], false);
     assert_ne!(failed[0]["fields"]["kind"], "signature", "署名の確認は通っている");
-    assert!(!failed[0]["fields"]["reason"].as_str().unwrap().is_empty());
+    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
     assert!(h.debug_log_events("update.download_failed").is_empty());
+}
+
+/// 更新プラグインの `Error::Io`（`tempfile::PathError` の `{:?}` パスを含む場合）と `PreviousAppNotRestored` は、
+/// ログにパスを一切出さず、分類・IO 種類・OS エラー番号だけを書く。
+// [LOG-004][LOG-009]
+#[test]
+fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
+    let h = Harness::new();
+    let missing_dir = h
+        .fixture
+        .dir
+        .join("Users")
+        .join("山田 太郎")
+        .join("OneDrive - さくら商事")
+        .join("missing");
+    let temp_err = tempfile::tempdir_in(&missing_dir).unwrap_err();
+    assert!(
+        temp_err.to_string().contains("山田 太郎") || format!("{temp_err:?}").contains("山田 太郎"),
+        "前提: エラー自体にはパスが含まれる"
+    );
+    let updater_io = tauri_plugin_updater::Error::Io(temp_err);
+    crate::update::log_failure(
+        h.app.handle(),
+        crate::update::UpdateFailureStage::Install,
+        Some(true),
+        &updater_io,
+    );
+
+    let restore_err = tauri_plugin_updater::Error::PreviousAppNotRestored(
+        std::path::PathBuf::from(r"C:\Users\山田 太郎\AppData\Local\Kiroscribe\old.exe"),
+    );
+    crate::update::log_failure(
+        h.app.handle(),
+        crate::update::UpdateFailureStage::Install,
+        Some(false),
+        &restore_err,
+    );
+
+    let failed = h.debug_log_events("update.install_failed");
+    assert_eq!(failed.len(), 2, "{}", h.debug_log_text());
+    assert_eq!(failed[0]["fields"]["kind"], "other");
+    assert_eq!(failed[0]["fields"]["cause"], "io");
+    assert!(failed[0]["fields"]["ioKind"].as_str().is_some(), "{}", failed[0]);
+    assert_eq!(failed[1]["fields"]["kind"], "other");
+    assert_eq!(failed[1]["fields"]["cause"], "previousAppNotRestored");
+    let text = h.debug_log_text();
+    for forbidden in ["山田", "さくら商事", "OneDrive", "AppData", "old.exe"] {
+        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
+}
+
+/// ノート ID にパスや利用者名を渡してコマンドを呼んでも、ログには `"invalid"` と構造化分類だけが残る。
+// [LOG-006][LOG-008][LOG-009]
+#[test]
+fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
+    let h = Harness::new();
+    let bad_id = r"C:\Users\山田 太郎\OneDrive - さくら商事\secret.db";
+    let err = h.call("start_recording", json!({ "noteId": bad_id })).unwrap_err();
+    assert!(!err.is_empty());
+    h.ok(
+        "answer_recording_check",
+        json!({ "noteId": bad_id, "deadline": 1, "keep": true }),
+    );
+    h.ok(
+        "write_debug_log",
+        json!({
+            "level": "error",
+            "event": "ui.error",
+            "fields": {
+                "view": "main",
+                "kind": "TypeError",
+                "file": r"C:\Users\山田 太郎\src\main.tsx",
+                "line": 12,
+                "message": bad_id
+            }
+        }),
+    );
+
+    let start_failed = h.debug_log_events("recording.start_failed");
+    assert_eq!(start_failed.len(), 1);
+    assert_eq!(start_failed[0]["fields"]["noteId"], "invalid");
+    assert_eq!(start_failed[0]["fields"]["op"], "loadNote");
+    assert_eq!(start_failed[0]["fields"]["kind"], "noteNotFound");
+
+    let answered = h.debug_log_events("recording.check.answered");
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0]["fields"]["noteId"], "invalid");
+
+    let ui_err = h.debug_log_events("ui.error");
+    assert_eq!(ui_err.len(), 1);
+    assert_eq!(ui_err[0]["fields"]["kind"], "typeError");
+    assert!(ui_err[0]["fields"].get("file").is_none());
+    assert!(ui_err[0]["fields"].get("line").is_none());
+    assert!(ui_err[0]["fields"].get("message").is_none());
+
+    let text = h.debug_log_text();
+    for forbidden in ["山田", "さくら商事", "OneDrive", "secret.db", "main.tsx"] {
+        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
+}
+
+/// 保存と提出の ZIP 出力は、新旧混在・部分マスク済み・0.4.3 の題・不完全な JSON・未知欄・値上限付近の行を
+/// 原本を変えずに検証・抽出し、画面と ZIP の説明文が旧版の自由記述省略を一致して案内する。
+// [LOG-009][LOG-011][SEC-015]
+#[test]
+fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutating_originals() {
+    let h = Harness::new();
+    let log_dir = h.app.state::<DebugLog>().dir().to_path_buf();
+    let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+    let mixed_name = kiroscribe_core::debug_log::file_name(yesterday);
+    let mixed_path = log_dir.join(&mixed_name);
+    let near_cap_apps: Vec<Value> = (0..1020).map(|_| json!("slack.exe")).collect();
+    let near_cap_v2 = serde_json::to_string(&json!({
+        "v": 2,
+        "at": "2026-11-28T10:05:00.000+09:00",
+        "level": "info",
+        "source": "app",
+        "event": "meeting.check",
+        "fields": { "micInUse": near_cap_apps }
+    }))
+    .unwrap();
+    let mixed_content = [
+        r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"error","source":"ui","event":"ui.command_failed","fields":{"command":"add_search_folder","message":"D:\\<path> 見積書.xlsx）を開けません C:\\Users\\<user>'brien\\x"}}"#,
+        r#"{"at":"2026-11-28T10:01:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMeetingTab","browserTitles":["秘密の会議タイトル"],"phase":"idle"}}"#,
+        r#"{"at":"2026-11-28T10:02:00.000+09:00","level":"info","source":"app","event":"custom.unknown","fields":{"secret":"drop-me"}}"#,
+        r#"{"at":"2026-11-28T10:03:00.000+09:00","level":"info","source":"app","event":"broken-json"#,
+        &near_cap_v2,
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&mixed_path, &mixed_content).unwrap();
+
+    let saved_zip_path = h.fixture.dir.join("mixed-bundle.zip");
+    let _ = std::fs::remove_file(&saved_zip_path);
+    h.ok("save_debug_bundle", json!({ "path": saved_zip_path }));
+    h.ok("submit_debug_logs", json!({ "requestId": "mixed-check" }));
+
+    // 原本は一切書き換えない
+    assert_eq!(std::fs::read_to_string(&mixed_path).unwrap(), mixed_content);
+
+    let submitted_bytes = h.requests("/logs/v1/logs/kiroscribe").pop().unwrap().body;
+    let saved_bytes = std::fs::read(&saved_zip_path).unwrap();
+
+    for bytes in [saved_bytes, submitted_bytes] {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut readme = String::new();
+        zip.by_name("README.txt").unwrap().read_to_string(&mut readme).unwrap();
+        assert!(readme.contains("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"), "{readme}");
+
+        let mut mixed_out = String::new();
+        zip.by_name(&format!("logs/{mixed_name}"))
+            .unwrap()
+            .read_to_string(&mut mixed_out)
+            .unwrap();
+        for forbidden in [
+            "見積書",
+            "'brien",
+            "秘密の会議タイトル",
+            "browserTitles",
+            "custom.unknown",
+            "drop-me",
+            "broken-json",
+        ] {
+            assert!(!mixed_out.contains(forbidden), "{forbidden} が ZIP に残っています: {mixed_out}");
+        }
+        let parsed: Vec<Value> = mixed_out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3, "{mixed_out}");
+        assert_eq!(parsed[0]["event"], "ui.command_failed");
+        assert_eq!(parsed[0]["fields"]["command"], "add_search_folder");
+        assert!(parsed[0]["fields"].get("message").is_none());
+        assert_eq!(parsed[1]["event"], "meeting.check");
+        assert_eq!(parsed[1]["fields"]["verdict"], "noMeetingTab");
+        assert_eq!(parsed[2]["v"], 2);
+        assert_eq!(parsed[2]["fields"]["micInUse"].as_array().unwrap().len(), 1020);
+    }
+
+    // 画面（SettingsDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
+    let settings_tsx = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src/components/SettingsDialog.tsx"),
+    )
+    .unwrap();
+    assert!(
+        settings_tsx.contains("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"),
+        "SettingsDialog.tsx と README.txt の旧版ログ説明が食い違っています"
+    );
+}
+
+/// `KNOWN_UI_COMMANDS` が `src-tauri/src/lib.rs` の登録コマンド一覧と一致していることを確かめる。
+// [LOG-008][IPC-001]
+#[test]
+fn known_ui_commands_matches_registered_tauri_commands() {
+    let lib_rs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .unwrap();
+    let start = lib_rs.find("tauri::generate_handler![").expect("generate_handler");
+    let body = &lib_rs[start..];
+    let end = body.find(']').expect("generate_handler end");
+    let registered: std::collections::BTreeSet<&str> = body[..end]
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches(',');
+            trimmed.rsplit_once("::").map(|(_, name)| name)
+        })
+        .collect();
+    let allowed: std::collections::BTreeSet<&str> =
+        kiroscribe_core::debug_log::KNOWN_UI_COMMANDS.iter().copied().collect();
+    assert_eq!(allowed, registered, "KNOWN_UI_COMMANDS と generate_handler! の差分があります");
+}
+
+/// 外部 API のエラー応答にローカルパスや API キー断片が含まれていても、
+/// ログにはサービス名・分類・HTTP ステータスだけを残し、応答本文を残さない。
+// [LOG-007][LOG-009][SEC-014]
+#[test]
+fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
+    let h = Harness::new();
+    let note = h.note("API エラー試験", "- メモ");
+    *h.fixture.api.claude.lock().unwrap() = super::super::fixture::ClaudeReply::status_with_message(
+        400,
+        r"invalid request for C:\Users\山田 太郎\OneDrive - さくら商事\secret.db with sk-ant-secret999999",
+    );
+    let err = h.call("enhance_note", json!({ "noteId": note })).unwrap_err();
+    assert!(!err.contains("sk-ant-secret999999"), "画面のエラーでも API キーはマスク処理する: {err}");
+
+    let failed = h.debug_log_events("ai.failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["fields"]["kind"], "enhance");
+    assert_eq!(failed[0]["fields"]["errorKind"], "api");
+    assert_eq!(failed[0]["fields"]["service"], "anthropic");
+    assert_eq!(failed[0]["fields"]["status"], 400);
+    assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
+
+    let text = h.debug_log_text();
+    for forbidden in ["山田", "さくら商事", "OneDrive", "secret.db", "sk-ant-secret"] {
+        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
 }

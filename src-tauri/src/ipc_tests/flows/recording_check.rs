@@ -149,7 +149,7 @@ fn a_meeting_that_is_no_longer_detected_is_asked_about() {
     let note = h.note("手動で録音した会議", "");
     h.ok("start_recording", json!({ "noteId": note }));
     // 手動で録音している間に、会議を検出した（手動の録音なので、会議の開始・終了では何もしない）
-    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     h.check_at(now_ms());
 
     // 会議が続いていて、いま話している: 1 時間を超えても聞かない
@@ -171,7 +171,7 @@ fn a_meeting_that_is_no_longer_detected_is_asked_about() {
 #[test]
 fn keeping_an_automatic_recording_returns_the_popup_to_recording() {
     let h = Harness::new();
-    h.meeting(MeetingEvent::Started(MeetingApp::Zoom));
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
     let recording = h.popup();
     assert_eq!(recording["kind"], "recording");
     let note = recording["noteId"].as_str().unwrap().to_string();
@@ -228,7 +228,7 @@ fn the_tray_stops_any_recording() {
     wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
     assert_eq!(h.popup(), Value::Null, "手動の録音なのに、ポップアップを出している");
 
-    h.meeting(MeetingEvent::Started(MeetingApp::Teams));
+    h.meeting(MeetingEvent::started(MeetingApp::Teams));
     assert_eq!(h.recording_state(), "recording");
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
     wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
@@ -329,7 +329,7 @@ fn speech_coming_back_withdraws_the_question() {
 
     // 自動で始めた録音で、利用者がポップアップを閉じていた
     let h = Harness::new();
-    h.meeting(MeetingEvent::Started(MeetingApp::Zoom));
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
     let recording = h.popup();
     let start = now_ms();
     h.check_at(start + 61 * MIN);

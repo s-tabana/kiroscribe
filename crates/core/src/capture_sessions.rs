@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
-use crate::meetings::windows_observer::process_exe;
+use crate::meetings::windows_observer::process_image_path;
 use crate::mic_store::{capture_report, capture_unavailable, CaptureReport, CaptureSample};
 
 /// 有効な入力デバイスを読む上限。
@@ -308,7 +308,7 @@ fn read_session(
     let control = query_control2(&session);
     let (process, pid) = match control.as_ref().and_then(process_id) {
         Some(0) => (String::new(), Some(0)),
-        Some(pid) => (process_exe(pid, names), Some(pid)),
+        Some(pid) => (process_image_path(pid, names), Some(pid)),
         None => (String::new(), None),
     };
     Some(CaptureSample {

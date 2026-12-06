@@ -1,12 +1,12 @@
-//! デバッグ用のログの書き出し: ログのファイル・会議の検出の記録・環境の情報を、1 つの zip にまとめる。
+//! デバッグ用のログの書き出し: ログのファイル・会議の検出の記録・環境の情報を、1 つの ZIP にまとめる。
 //!
-//! 設定画面の「デバッグ用のログを保存…」から呼ぶ。後で「提出」から送るときも、[`build_bundle`] の結果をそのまま使う。
+//! 設定画面の「デバッグ用のログを保存…」から呼ぶ。「提出」から送るときも、[`build_bundle`] の結果をそのまま使う。
 //!
-//! zip の中身:
+//! ZIP の中身:
 //! - `README.txt` … 中身の説明
 //! - `environment.json` … アプリと OS のバージョン、秘密でない設定（[`Environment`]）
 //! - `meeting-detection.json` … 会議の検出の記録（[`crate::meeting_record::MeetingRecord`]）
-//! - `logs/kiroscribe-<年月日>.log` … デバッグ用のログ（[`crate::debug_log`]）。0.4.3 が書いた窓やタブの題は除く
+//! - `logs/kiroscribe-<年月日>.log` … デバッグ用のログ（[`crate::debug_log`]）。新形式（`v: 2`）は欄を検証し、旧形式（版なし）は検証できた欄だけを取り出す
 
 use std::io::{Cursor, Write};
 use std::path::Path;
@@ -16,18 +16,23 @@ use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::debug_log::{
+    extract_legacy_line, safe_claude_model, safe_language, safe_transcription_model,
+    validate_v2_line, BundleLineV2,
+};
 use crate::meeting_record::MeetingRecord;
 use crate::secrets::ApiKeyStatus;
 use crate::settings::Settings;
 
-/// zip の中の名前。
+/// ZIP の中の名前。
 pub const README: &str = "README.txt";
 pub const ENVIRONMENT: &str = "environment.json";
 pub const MEETING_RECORD: &str = "meeting-detection.json";
 pub const LOG_DIR: &str = "logs";
 
 /// 書き出す設定（秘密でないものだけ）。API キーは、設定済みかどうかだけ。
-/// 自分の呼び名とマイクの ID（デバイスの名前を含む）は入れず、決めてあるかどうかだけを入れる。
+/// 自分の呼び名とマイクの ID（デバイスの名前を含む）は入れず、設定済みかどうかだけを入れる。
+/// 言語・文字起こしモデル・Claude モデルは既知の値だけを残し、既知外の値は `"other"` に置き換える。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeSettings {
@@ -49,9 +54,9 @@ pub struct SafeSettings {
 impl SafeSettings {
     pub fn new(settings: &Settings, keys: Option<&ApiKeyStatus>) -> Self {
         Self {
-            language: settings.language.clone(),
-            transcription_model: settings.transcription_model.clone(),
-            claude_model: settings.claude_model.clone(),
+            language: safe_language(&settings.language).to_string(),
+            transcription_model: safe_transcription_model(&settings.transcription_model).to_string(),
+            claude_model: safe_claude_model(&settings.claude_model).to_string(),
             input_device_selected: settings.input_device_id.is_some(),
             capture_system_audio: settings.capture_system_audio,
             my_name_set: !settings.my_name.is_empty(),
@@ -97,18 +102,24 @@ fn readme(environment: &Environment) -> String {
          \n\
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
-         - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キーは設定済みかどうかだけ）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（マイクを使ったアプリの名前と使用の開始・終了の時刻、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか）\n\
-         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否と時間、エラー）\n\
+         - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
+         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）\n\
          \n\
-         API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は入っていません。\n\
-         会議の検出の記録に、窓やタブの題は入っていません。\n",
+         ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
+         - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
+         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけの実行ファイル名\n\
+         - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
+         \n\
+         API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
+         窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。\n\
+         旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n",
         created = environment.created_at,
         version = environment.app_version,
     )
 }
 
-/// zip の中身を作る（ファイルには書かない）。zip に入れた名前の一覧も返す。
+/// ZIP の中身を作る（ファイルには書かない）。ZIP に入れた名前の一覧も返す。
 pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<String>)> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -121,14 +132,18 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
     };
     add(&mut zip, README.into(), readme(input.environment).as_bytes())?;
     add(&mut zip, ENVIRONMENT.into(), &serde_json::to_vec_pretty(input.environment)?)?;
-    // 保存も提出も、ここを通る。記録には窓やタブの題を入れない。
-    add(&mut zip, MEETING_RECORD.into(), &serde_json::to_vec_pretty(&input.meeting_record.redacted())?)?;
+    // 保存も提出も、ここを通る。許可対象のアプリ名・区分だけを残し、窓やタブの題・パスは入れない。
+    add(
+        &mut zip,
+        MEETING_RECORD.into(),
+        &serde_json::to_vec_pretty(&input.meeting_record.redacted())?,
+    )?;
     for path in input.log_files {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
         // 書いている途中のファイルでも、読めた分だけ入れる（読めなければ飛ばす）。
-        // 保存も提出もここを通る。原本は変えず、0.4.3 が残した窓やタブの題は zip に入れない。
+        // 原本は変えず、行ごとに新形式の検証または旧形式の安全欄抽出を行う。
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
@@ -138,21 +153,18 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
     Ok((cursor.into_inner(), names))
 }
 
-/// zip を `out` に保存する。zip に入れた名前の一覧を返す。
+/// ZIP を `out` に保存する。ZIP に入れた名前の一覧を返す。
 pub fn write_bundle(out: &Path, input: &BundleInput<'_>) -> std::io::Result<Vec<String>> {
     let (bytes, names) = build_bundle(input)?;
     std::fs::write(out, bytes)?;
     Ok(names)
 }
 
-/// 窓やタブの題を書く欄。0.4.3 の `meeting.check` は `browserTitles`。同種の欄も同じように除く。
-const TITLE_FIELDS: &[&str] = &["browserTitles", "windowTitles", "tabTitles"];
-
-/// zip に入れるログ。原本は変えない。
+/// ZIP に入れるログ。原本は変えない。
 ///
-/// 0.4.3 は、詳しい記録の `meeting.check` の `fields.browserTitles` に窓やタブの題を書いた。
-/// いまの形式は題を書かない。保存と提出はどちらも [`build_bundle`] を通るので、どちらの行からも題の欄を除く。
-/// 題の欄があるのに JSON として読めない行（書き込みの途中を読んだ行を含む）は、zip に入れない。
+/// - 新形式（`v: 2`）の行は、既知イベントの定義済み欄だけを検証して残し、値数の上限（1,024）は再適用しない
+/// - 旧形式（`v` なし）の行は、既知イベントの確認できた欄だけを取り出し、自由記述の理由や題の欄を除く
+/// - 未知の版・未知イベント・JSON として読めない行（書き込み途中を含む）は ZIP に入れない
 fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
@@ -162,17 +174,10 @@ fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
             None => (rest, false, &[][..]),
         };
         rest = next;
-        if !line_mentions_title_field(line) {
-            out.extend_from_slice(line);
-            if newline {
-                out.push(b'\n');
-            }
-            continue;
-        }
-        let Some(redacted) = redact_title_line(line) else {
+        let Some(prepared) = prepare_log_line(line) else {
             continue;
         };
-        out.extend_from_slice(&redacted);
+        out.extend_from_slice(&prepared);
         if newline {
             out.push(b'\n');
         }
@@ -180,46 +185,19 @@ fn log_for_bundle(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 行の中に、題の欄の名前が JSON の鍵として現れるか。
-fn line_mentions_title_field(line: &[u8]) -> bool {
-    TITLE_FIELDS.iter().any(|key| {
-        let pattern = format!("\"{key}\"");
-        line.windows(pattern.len()).any(|window| window == pattern.as_bytes())
-    })
-}
-
-/// 題の欄を除いた 1 行。読めないときは `None`（zip に入れない）。欄が無ければ、バイト列をそのまま返す。
-fn redact_title_line(line: &[u8]) -> Option<Vec<u8>> {
+/// 1 行を ZIP に入れる形にする。除外する行や読めない行は `None`。
+fn prepare_log_line(line: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
-    let mut value: Value = serde_json::from_str(text).ok()?;
-    if !strip_title_fields(&mut value) {
-        return Some(line.to_vec());
+    if text.is_empty() {
+        return Some(Vec::new());
     }
-    serde_json::to_vec(&value).ok()
-}
-
-/// オブジェクトのどこにあっても、題の欄を除く。除いた欄があれば `true`。
-fn strip_title_fields(value: &mut Value) -> bool {
-    match value {
-        Value::Array(items) => {
-            let mut removed = false;
-            for item in items {
-                removed |= strip_title_fields(item);
-            }
-            removed
-        }
-        Value::Object(map) => {
-            let mut removed = false;
-            for key in TITLE_FIELDS {
-                removed |= map.remove(*key).is_some();
-            }
-            for child in map.values_mut() {
-                removed |= strip_title_fields(child);
-            }
-            removed
-        }
-        _ => false,
+    if let Ok(v2) = serde_json::from_str::<BundleLineV2>(text) {
+        let validated = validate_v2_line(v2)?;
+        return serde_json::to_vec(&validated).ok();
     }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let legacy = extract_legacy_line(value)?;
+    serde_json::to_vec(&legacy).ok()
 }
 
 /// OS の名前とバージョン（例: 「Windows 11 Pro 24H2 (build 26100.2314)」「Ubuntu 24.04.1 LTS」）。
@@ -290,7 +268,9 @@ fn windows_version() -> Option<String> {
     };
     let display = if display.is_empty() { String::new() } else { format!(" {display}") };
     // ビルド番号を読めないときは、「(build .0)」のような値を書かない
-    let build = build_number(&build, ubr).map(|build| format!(" (build {build})")).unwrap_or_default();
+    let build = build_number(&build, ubr)
+        .map(|build| format!(" (build {build})"))
+        .unwrap_or_default();
     Some(format!("{product}{display}{build}"))
 }
 
@@ -299,6 +279,9 @@ mod tests {
     use std::io::Read;
 
     use super::*;
+    use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+    use crate::meeting_record::MeetingRecorder;
+    use crate::meetings::{MicUser, Observation};
 
     /// Windows のビルド番号を読めないとき（空のとき）は、空の文字列でなく「なし」にする。
     // [LOG-003]
@@ -308,9 +291,6 @@ mod tests {
         assert_eq!(build_number("", 0), None);
         assert_eq!(build_number("  ", 5), None);
     }
-    use crate::meeting_record::MeetingRecorder;
-    use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
-    use crate::meetings::{MicUser, Observation};
 
     fn settings() -> Settings {
         Settings {
@@ -320,7 +300,32 @@ mod tests {
         }
     }
 
-    /// zip には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
+    /// SafeSettings は既知外の言語・モデル名を "other" に置き換え、秘密・個人情報を入れない。
+    // [LOG-009][LOG-011][SET-014]
+    #[test]
+    fn safe_settings_normalizes_unknown_language_and_models_to_other() {
+        let raw = Settings {
+            language: r"C:\Users\taro\lang".into(),
+            transcription_model: "custom-model-secret".into(),
+            claude_model: "sk-ant-custom-model".into(),
+            my_name: "山田 太郎".into(),
+            input_device_id: Some("USB Mic (山田)".into()),
+            ..Settings::default()
+        };
+        let safe = SafeSettings::new(&raw, None);
+        assert_eq!(safe.language, "other");
+        assert_eq!(safe.transcription_model, "other");
+        assert_eq!(safe.claude_model, "other");
+        assert!(safe.my_name_set);
+        assert!(safe.input_device_selected);
+
+        let known = SafeSettings::new(&Settings::default(), None);
+        assert_eq!(known.language, "ja");
+        assert_eq!(known.transcription_model, "gpt-transcribe");
+        assert_eq!(known.claude_model, "claude-opus-5-5");
+    }
+
+    /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
     /// 設定は秘密でないものだけで、API キーは設定済みかどうか、呼び名とマイクは決めてあるかどうかだけ。
     // [LOG-011][MTG-059]
     #[test]
@@ -328,15 +333,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log_a = dir.path().join("kiroscribe-20261126.log");
         let log_b = dir.path().join("kiroscribe-20261127.log");
-        std::fs::write(&log_a, "{\"event\":\"app.started\"}\n").unwrap();
-        std::fs::write(&log_b, "{\"event\":\"app.exit\"}\n").unwrap();
+        let v2_start = r#"{"v":2,"at":"2026-11-26T10:00:00.000+09:00","level":"info","source":"app","event":"app.started","fields":{"appVersion":"0.5.0","os":"Windows 11","osBuild":null,"arch":"x86_64","autostart":false}}"#;
+        let v2_exit = r#"{"v":2,"at":"2026-11-27T10:00:00.000+09:00","level":"info","source":"app","event":"app.exit"}"#;
+        std::fs::write(&log_a, format!("{v2_start}\n")).unwrap();
+        std::fs::write(&log_b, format!("{v2_exit}\n")).unwrap();
         let keys = ApiKeyStatus {
             openai: true,
             anthropic: false,
             storage: String::new(),
         };
         let environment = Environment {
-            app_version: "0.4.1".into(),
+            app_version: "0.5.0".into(),
             os: os_description(),
             os_build: windows_build(),
             arch: std::env::consts::ARCH.into(),
@@ -346,14 +353,17 @@ mod tests {
         };
         let mut recorder = MeetingRecorder::default();
         let meeting = Observation {
-            mic_users: vec![MicUser { id: "chrome.exe".into(), in_use: true }],
+            mic_users: vec![MicUser {
+                id: "chrome.exe".into(),
+                in_use: true,
+            }],
             browser: Some(BrowserView {
                 processes: vec![BrowserProcessSnap {
                     exe: "chrome.exe".into(),
                     pid: 7,
                     started_at: "2026-11-29T00:00:00.000Z".into(),
                     ended: false,
-                    hello_version: Some("0.4.3".into()),
+                    hello_version: Some("0.5.0".into()),
                     tabs: vec![BrowserTabSnap {
                         tab_id: 3,
                         frames: vec![BrowserFrameSnap {
@@ -369,7 +379,7 @@ mod tests {
             ..Observation::default()
         };
         recorder.record(0, &meeting, None);
-        let record = recorder.export("0.4.1", None);
+        let record = recorder.export("0.5.0", None);
         let out = dir.path().join("debug.zip");
         let names = write_bundle(
             &out,
@@ -397,39 +407,50 @@ mod tests {
             zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
             text
         };
-        let env: serde_json::Value = serde_json::from_str(&read(ENVIRONMENT)).unwrap();
-        assert_eq!(env["appVersion"], "0.4.1");
+        let env: Value = serde_json::from_str(&read(ENVIRONMENT)).unwrap();
+        assert_eq!(env["appVersion"], "0.5.0");
         assert_eq!(env["settings"]["openaiKeyConfigured"], true);
         assert_eq!(env["settings"]["anthropicKeyConfigured"], false);
         assert_eq!(env["settings"]["myNameSet"], true);
         assert_eq!(env["settings"]["inputDeviceSelected"], true);
         let env_text = env.to_string();
-        assert!(!env_text.contains("山田") && !env_text.contains("Realtek"), "{env_text}");
+        assert!(
+            !env_text.contains("山田") && !env_text.contains("Realtek"),
+            "{env_text}"
+        );
         let record: MeetingRecord = serde_json::from_str(&read(MEETING_RECORD)).unwrap();
-        assert_eq!(record.format, crate::meeting_record::FORMAT, "回帰テストの材料と同じ形");
+        assert_eq!(
+            record.format,
+            crate::meeting_record::FORMAT,
+            "回帰テストの材料と同じ形"
+        );
         let stored = serde_json::to_string(&record).unwrap();
         assert!(!stored.contains("windowTitles"), "{stored}");
         assert!(stored.contains("meet.google.com"), "{stored}");
-        assert_eq!(read("logs/kiroscribe-20261127.log"), "{\"event\":\"app.exit\"}\n");
+        assert_eq!(read("logs/kiroscribe-20261127.log"), format!("{v2_exit}\n"));
         let readme = read(README);
-        assert!(readme.contains("API キー") && readme.contains("窓やタブの題は入っていません"), "{readme}");
+        assert!(
+            readme.contains("API キー")
+                && readme.contains("ローカルのパス")
+                && readme.contains("旧版で記録されたログ"),
+            "{readme}"
+        );
     }
 
-    /// 0.4.3 の meeting.check に残った窓やタブの題は、保存と提出の zip に入れない。
-    /// いまの形式の行と、題の欄が無い行はそのまま残す。ログの原本は変えない。
-    /// 題の欄があるのに読めない行は、zip に入れない。
+    /// 0.4.3 の meeting.check に残った窓やタブの題・未知イベント・未知欄・読めない行は ZIP に入れない。
+    /// 新形式（v: 2）と旧形式（版なし）が混在したログも 1 行ごとに処理し、原本は変えない。
     // [LOG-011][SEC-015]
     #[test]
-    fn old_log_titles_stay_out_of_the_saved_and_submitted_bundle() {
+    fn old_log_titles_and_unknown_events_stay_out_of_the_saved_and_submitted_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("kiroscribe-20261128.log");
-        let old = r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMeetingTab","why":"old-why","browserTitles":["chrome.exe: yamada-title-sample"],"phase":"idle"}}"#;
-        let current = r#"{"event":"meeting.check","fields":{"verdict":"current-verdict","browser":{"processes":[{"host":"meet.google.com"}]}}}"#;
-        let exact = r#"{"event":"app.exit","marker":"keep-exact"}"#;
-        let windows = r#"{"event":"meeting.check","fields":{"windowTitles":["window-title-sample"],"verdict":"window-verdict"}}"#;
-        let tabs = r#"{"event":"note","fields":{"extra":{"tabTitles":["tab-title-sample"]},"kept":"tab-kept"}}"#;
+        let old = r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMeetingTab","why":"ブラウザはマイクを使っているが、会議のタブがない","browserTitles":["chrome.exe: yamada-title-sample"],"phase":"idle"}}"#;
+        let current_v2 = r#"{"v":2,"at":"2026-11-28T10:01:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"browserTab","browser":{"processes":[{"exe":"chrome.exe","pid":1,"startedAt":"2026-11-28T00:00:00.000Z","tabs":[{"tabId":1,"frames":[{"frameId":0,"host":"meet.google.com","micCount":1,"connectionCount":0,"notifiedAtMs":0}]}]}]}}}"#;
+        let legacy_exit = r#"{"at":"2026-11-28T10:02:00.000+09:00","level":"info","source":"app","event":"app.exit","marker":"drop-unknown-top-level"}"#;
+        let windows = r#"{"event":"meeting.check","fields":{"windowTitles":["window-title-sample"],"verdict":"noMicUse"}}"#;
+        let unknown_event = r#"{"event":"unknown.custom","fields":{"tabTitles":["tab-title-sample"],"kept":"drop-unknown-event"}}"#;
         let partial = r#"{"event":"meeting.check","fields":{"browserTitles":["partial-title-sample""#;
-        let original = format!("{old}\n{current}\n{exact}\n{windows}\n{tabs}\n{partial}");
+        let original = format!("{old}\n{current_v2}\n{legacy_exit}\n{windows}\n{unknown_event}\n{partial}");
         std::fs::write(&log_path, &original).unwrap();
         let environment = Environment {
             app_version: "0.5.0".into(),
@@ -448,11 +469,19 @@ mod tests {
         };
         // 提出は build_bundle のバイト列を送り、保存は write_bundle が同じバイト列を書く。
         let (submitted, _) = build_bundle(&input).unwrap();
-        assert_eq!(std::fs::read(&log_path).unwrap(), original.as_bytes(), "原本は変えない");
+        assert_eq!(
+            std::fs::read(&log_path).unwrap(),
+            original.as_bytes(),
+            "原本は変えない"
+        );
         let out = dir.path().join("debug.zip");
         write_bundle(&out, &input).unwrap();
-        assert_eq!(std::fs::read(&log_path).unwrap(), original.as_bytes(), "保存のあとも原本は変えない");
-        assert_eq!(std::fs::read(&out).unwrap(), submitted, "保存と提出は同じ zip");
+        assert_eq!(
+            std::fs::read(&log_path).unwrap(),
+            original.as_bytes(),
+            "保存のあとも原本は変えない"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), submitted, "保存と提出は同じ ZIP");
 
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let mut stored = String::new();
@@ -462,31 +491,49 @@ mod tests {
             file.read_to_string(&mut text).unwrap();
             stored.push_str(&text);
         }
-        for marker in ["yamada-title-sample", "window-title-sample", "tab-title-sample", "partial-title-sample", "browserTitles", "windowTitles", "tabTitles"] {
-            assert!(!stored.contains(marker), "題が zip に残っています: {stored}");
+        for marker in [
+            "yamada-title-sample",
+            "window-title-sample",
+            "tab-title-sample",
+            "partial-title-sample",
+            "browserTitles",
+            "windowTitles",
+            "tabTitles",
+            "drop-unknown-top-level",
+            "drop-unknown-event",
+            "unknown.custom",
+        ] {
+            assert!(!stored.contains(marker), "除外対象が ZIP に残っています: {stored}");
         }
         let log = {
             let mut text = String::new();
-            zip.by_name("logs/kiroscribe-20261128.log").unwrap().read_to_string(&mut text).unwrap();
+            zip.by_name("logs/kiroscribe-20261128.log")
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
             text
         };
-        assert!(log.contains(current), "いまの形式の行はそのまま: {log}");
-        assert!(log.contains(exact), "題の欄が無い行はそのまま: {log}");
-        assert!(log.contains("old-why") && log.contains("window-verdict") && log.contains("tab-kept"), "{log}");
+        assert!(log.contains("\"verdict\":\"noMeetingTab\""), "{log}");
+        assert!(log.contains("\"phase\":\"idle\""), "{log}");
+        assert!(log.contains("\"v\":2"), "{log}");
         assert!(log.contains("meet.google.com"), "ホスト名は残す: {log}");
-        assert!(!log.contains("partial-title-sample"), "{log}");
+        assert!(log.contains("\"event\":\"app.exit\""), "{log}");
+        assert!(log.contains("\"verdict\":\"noMicUse\""), "{log}");
     }
 
-    /// 題の欄を除く処理は、保存と提出のどちらも通る。停止の理由は、その処理のあとも残る。
+    /// 停止の理由は、ZIP の検証・旧形式抽出のあとも残る。
     // [LOG-006]
     #[test]
     fn a_stopping_reason_stays_in_the_bundle_when_titles_are_removed() {
-        let with_title = br#"{"event":"recording.stopping","fields":{"noteId":"n1","auto":"googleMeet","elapsedMs":12000,"reason":"userMain","browserTitles":["secret-title"]}}"#;
-        let kept = String::from_utf8(log_for_bundle(with_title)).unwrap();
+        let note_id = "11111111-1111-4111-8111-111111111111";
+        let with_title = format!(
+            r#"{{"event":"recording.stopping","fields":{{"noteId":"{note_id}","auto":"googleMeet","elapsedMs":12000,"reason":"userMain","browserTitles":["secret-title"]}}}}"#
+        );
+        let kept = String::from_utf8(log_for_bundle(with_title.as_bytes())).unwrap();
         let value: Value = serde_json::from_str(kept.trim()).unwrap();
         assert_eq!(value["event"], "recording.stopping");
         assert_eq!(value["fields"]["reason"], "userMain");
-        assert_eq!(value["fields"]["noteId"], "n1");
+        assert_eq!(value["fields"]["noteId"], note_id);
         assert_eq!(value["fields"]["elapsedMs"], 12000);
         assert!(value["fields"].get("browserTitles").is_none(), "{value}");
         assert!(!kept.contains("secret-title"), "{kept}");
@@ -495,12 +542,512 @@ mod tests {
         assert_eq!(log_for_bundle(plain), plain);
     }
 
+    /// 旧版のログに残ったローカルパスや部分マスク済みの断片は
+    /// 自由記述の欄ごと除外し、検証できた欄だけを取り出す。2 回通しても結果は変わらない。
+    // [LOG-009][LOG-011][SEC-015]
+    #[test]
+    fn old_log_lines_with_raw_or_partial_masked_paths_omit_free_text_and_stay_idempotent() {
+        let lines = [
+            // 旧版の ui.command_failed（自由記述 message にパスを含む）
+            r#"{"at":"2026-11-28T10:00:00.000+09:00","level":"error","source":"ui","event":"ui.command_failed","fields":{"command":"add_search_folder","message":"追加したフォルダ（D:\\顧客\\案件）と重なります。データベース（C:\\Users\\taro\\AppData\\kiroscribe.db）を開けませんでした"}}"#,
+            // 部分マスクされた利用者名・ファイル名・フォルダ名が残った旧行
+            r#"{"at":"2026-11-28T10:01:00.000+09:00","level":"error","source":"app","event":"app.start_failed","fields":{"reason":"C:\\Users\\<user>'brien\\Documents\\x を開けません"}}"#,
+            r#"{"at":"2026-11-28T10:02:00.000+09:00","level":"error","source":"app","event":"ai.failed","fields":{"kind":"enhance","noteId":"11111111-1111-4111-8111-111111111111","ms":420,"reason":"D:\\<path> 見積書.xlsx）を開けません"}}"#,
+            r#"{"at":"2026-11-28T10:03:00.000+09:00","level":"error","source":"app","event":"transcription.failed","fields":{"noteId":"11111111-1111-4111-8111-111111111111","ms":120,"bytes":8000,"reason":"D:\\<path> 商事 を開けません"}}"#,
+            // 二重エスケープされたデバイス UNC パスや URL クエリを含む旧行
+            r#"{"at":"2026-11-28T10:04:00.000+09:00","level":"error","source":"app","event":"update.download_failed","fields":{"current":"0.5.0","auto":true,"kind":"network","reason":"\\\\?\\UNC\\server\\share\\file https://dl.example.com/a?sig=secret"}}"#,
+            // 旧版の meeting.check に未知アプリ名・Zoom サブドメインが残っている場合
+            r#"{"at":"2026-11-28T10:05:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"micInUse":["corp-secret-tool.exe","zoom.exe"],"verdict":"desktopApp","browser":{"processes":[{"exe":"custom-browser.exe","pid":3,"startedAt":"2026-11-28T00:00:00.000Z","tabs":[{"tabId":1,"frames":[{"frameId":0,"host":"sakura-shoji.zoom.us","micCount":1,"connectionCount":0,"notifiedAtMs":10}]}]}]}}}"#,
+            // 未知の版番号・壊れた JSON
+            r#"{"v":99,"at":"2026-11-28T10:06:00.000+09:00","level":"info","source":"app","event":"app.exit"}"#,
+            r#"{"event":"not-json"#,
+        ]
+        .join("\n");
+
+        let bundled = String::from_utf8(log_for_bundle(lines.as_bytes())).unwrap();
+        for forbidden in [
+            "顧客",
+            "案件",
+            "taro",
+            "kiroscribe.db",
+            "'brien",
+            "見積書",
+            "商事",
+            "server",
+            "secret",
+            "corp-secret-tool",
+            "custom-browser",
+            "sakura-shoji",
+            "not-json",
+            "\"v\":99",
+            "?<query>",
+        ] {
+            assert!(
+                !bundled.contains(forbidden),
+                "旧行の危険な断片 {forbidden:?} が ZIP に残っています: {bundled}"
+            );
+        }
+
+        // 確認できた安全な欄は残る。
+        assert!(bundled.contains("\"command\":\"add_search_folder\""), "{bundled}");
+        assert!(bundled.contains("\"ms\":420"), "{bundled}");
+        assert!(bundled.contains("\"bytes\":8000"), "{bundled}");
+        assert!(bundled.contains("\"kind\":\"network\""), "{bundled}");
+        assert!(bundled.contains("*.zoom.us"), "{bundled}");
+        assert!(bundled.contains("\"other\""), "{bundled}");
+
+        // 冪等性: ZIP 出力をもう一度通しても変わらない。
+        let again = String::from_utf8(log_for_bundle(bundled.as_bytes())).unwrap();
+        assert_eq!(again, bundled);
+    }
+
+    /// 新形式（v: 2）の行は、書いたときの欄の順（v・at・level・source・event・fields）のまま ZIP に入る。
+    // [LOG-011]
+    #[test]
+    fn a_current_log_line_keeps_its_field_order_in_the_bundle() {
+        let line = r#"{"v":2,"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMicUse"}}"#;
+        assert_eq!(log_for_bundle(line.as_bytes()), line.as_bytes());
+    }
+
+    /// 値の数が上限に近い新形式（v: 2）の行を ZIP に通しても、配列の要素の数は変わらない。
+    // [LOG-009][LOG-011]
+    #[test]
+    fn a_line_near_the_value_cap_keeps_its_array_length_in_the_bundle() {
+        for field_count in [1020usize, 1024] {
+            // 書くときは fields だけを数える。fields オブジェクトと micInUse 配列で 2 個使うので、要素数は field_count - 2。
+            let n = field_count - 2;
+            let mut apps = Vec::with_capacity(n);
+            apps.push(Value::String("slack.exe".into()));
+            for _ in 1..n {
+                apps.push(Value::String("zoom.exe".into()));
+            }
+            let line = serde_json::json!({
+                "v": 2,
+                "at": "2026-11-28T10:00:00.000+09:00",
+                "level": "info",
+                "source": "app",
+                "event": "meeting.check",
+                "fields": { "micInUse": apps },
+            });
+            let text = serde_json::to_string(&line).unwrap();
+            let bundled = String::from_utf8(log_for_bundle(text.as_bytes())).unwrap();
+            let parsed: Value = serde_json::from_str(bundled.trim()).unwrap();
+            let kept = parsed["fields"]["micInUse"].as_array().unwrap();
+            assert_eq!(kept.len(), n, "fields の値の数 {field_count}");
+            assert_eq!(kept[0], "slack.exe");
+            let again = String::from_utf8(log_for_bundle(bundled.as_bytes())).unwrap();
+            assert_eq!(again, bundled);
+        }
+    }
+
+    /// 録音前の確認と capture_only 会議に関する新形式（v: 2）のログ行は、
+    /// 定義済みの欄だけを残して ZIP の検証を通り、未知の欄や不正な理由は除外される。
+    // [LOG-005][LOG-009][LOG-011]
+    #[test]
+    fn capture_only_and_confirm_v2_events_survive_bundle_validation() {
+        use crate::debug_log::{
+            AutoRecordSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, DebugLog, LogEvent,
+            LINE_VERSION,
+        };
+        use crate::meetings::MeetingApp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record(LogEvent::MeetingStarted {
+            app: MeetingApp::Discord,
+            capture_only: true,
+        });
+        log.record(LogEvent::MeetingAutoRecordEnabled {
+            current_meeting: Some(MeetingApp::Discord),
+            capture_only: Some(true),
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirming {
+            app: MeetingApp::Discord,
+            request_id: 7,
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
+            request_id: 7,
+            reason: ConfirmWithdrawReason::MeetingEnded,
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirmIgnored {
+            request_id: 7,
+            reason: ConfirmIgnoreReason::StaleRequest,
+        });
+        log.record(LogEvent::MeetingAutoRecordSkipped {
+            app: MeetingApp::Discord,
+            reason: AutoRecordSkipReason::UserDeclined,
+            diagnostic: None,
+        });
+
+        let raw = std::fs::read(&log.files()[0]).unwrap();
+        let bundled = String::from_utf8(log_for_bundle(&raw)).unwrap();
+        let parsed: Vec<Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 6, "{bundled}");
+        assert!(parsed.iter().all(|line| line["v"] == LINE_VERSION));
+        assert_eq!(parsed[0]["event"], "meeting.started");
+        assert_eq!(
+            parsed[0]["fields"],
+            serde_json::json!({ "app": "discord", "captureOnly": true })
+        );
+        assert_eq!(parsed[1]["event"], "meeting.auto_record.enabled");
+        assert_eq!(
+            parsed[1]["fields"],
+            serde_json::json!({ "currentMeeting": "discord", "captureOnly": true })
+        );
+        assert_eq!(parsed[2]["event"], "meeting.auto_record.confirming");
+        assert_eq!(
+            parsed[2]["fields"],
+            serde_json::json!({ "app": "discord", "requestId": 7 })
+        );
+        assert_eq!(parsed[3]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(
+            parsed[3]["fields"],
+            serde_json::json!({ "requestId": 7, "reason": "meetingEnded" })
+        );
+        assert_eq!(parsed[4]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(
+            parsed[4]["fields"],
+            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+        );
+        assert_eq!(parsed[5]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            parsed[5]["fields"],
+            serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+
+        let tampered = [
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.auto_record.confirm_withdrawn","fields":{"requestId":9,"reason":"windowClosed","detail":"C:\\Users\\taro\\secret.db"}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"info","source":"app","event":"meeting.auto_record.confirm_ignored","fields":{"requestId":9,"reason":"freeTextReason"}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:02.000+09:00","level":"info","source":"app","event":"meeting.auto_record.skipped","fields":{"app":"discord","reason":"userDeclined","detail":"利用者が録音しないと答えた"}}"#,
+        ]
+        .join("\n");
+        let checked = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        assert!(
+            !checked.contains("taro") && !checked.contains("secret.db"),
+            "{checked}"
+        );
+        assert!(
+            !checked.contains("freeTextReason") && !checked.contains("利用者が"),
+            "{checked}"
+        );
+        let checked_lines: Vec<Value> = checked
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(checked_lines.len(), 3, "{checked}");
+        assert_eq!(
+            checked_lines[0]["fields"],
+            serde_json::json!({ "requestId": 9, "reason": "windowClosed" })
+        );
+        assert_eq!(
+            checked_lines[1]["fields"],
+            serde_json::json!({ "requestId": 9 })
+        );
+        assert_eq!(
+            checked_lines[2]["fields"],
+            serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+    }
+
+    /// インストール先の ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
+    /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
+    /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
+    // [LOG-005][LOG-009][LOG-011][MTG-058][MTG-059]
+    #[test]
+    fn installed_app_names_survive_v2_log_and_bundle_without_leaking_user_paths() {
+        use crate::debug_log::{DebugLog, LogEvent, MeetingCheckFields};
+        use crate::meetings::{diagnose, CaptureSignal};
+        use crate::mic_store::{capture_report, CaptureSample, MicChanges, MicEntry, MicStore};
+
+        let store = MicStore {
+            opened: true,
+            entries: vec![
+                MicEntry {
+                    id: r"C:\Program Files\NewMeet\NewMeet.exe".into(),
+                    last_start: 100,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:#Program Files (x86)#TeamsNext#teams-next.exe".into(),
+                    last_start: 110,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g".into(),
+                    last_start: 120,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: "DevSample.MeetApp_9x8y7z6w5v4u3".into(),
+                    last_start: 125,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"D:\Program Files\Vendor\second-drive.exe".into(),
+                    last_start: 126,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\WindowsApps\x\root-winapps.exe".into(),
+                    last_start: 127,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\Users\山田 太郎\Tools\secret-tool.exe".into(),
+                    last_start: 130,
+                    last_stop: Some(0),
+                },
+                MicEntry {
+                    id: r"C:\Program Files\Vendor\会議 アプリ.exe".into(),
+                    last_start: 140,
+                    last_stop: Some(0),
+                },
+            ],
+        };
+        let mut changes = MicChanges::default();
+        changes.observe(&MicStore {
+            opened: true,
+            entries: vec![],
+        });
+        changes.observe(&store);
+        let (changed_total, changed) = changes.changed_entries(&store);
+
+        let samples = vec![
+            CaptureSample {
+                process: r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.0.0.0_x64__8wekyb3d8bbwe\app\WinMeet.exe".into(),
+                pid: Some(41),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"C:\Users\山田 太郎\Tools\secret-capture.exe".into(),
+                pid: Some(42),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"D:\Program Files\Vendor\second-drive-capture.exe".into(),
+                pid: Some(43),
+                state: 1,
+            },
+            CaptureSample {
+                process: r"C:\WindowsApps\x\root-winapps-capture.exe".into(),
+                pid: Some(44),
+                state: 1,
+            },
+        ];
+        let capture = capture_report(&samples, false, false);
+        let obs = Observation {
+            mic_users: store
+                .entries
+                .iter()
+                .map(|entry| MicUser {
+                    id: entry.id.clone(),
+                    in_use: entry.in_use(),
+                })
+                .collect(),
+            capture: Some(CaptureSignal::from_samples(&samples, false)),
+            ..Observation::default()
+        };
+        let diag = diagnose(&obs, None);
+        let payload = MeetingCheckFields {
+            mic_in_use: diag.mic_in_use,
+            verdict: diag.verdict,
+            app: diag.app,
+            phase: "idle",
+            phase_app: None,
+            confirming_ms: None,
+            store: Some(&store),
+            now_ms: None,
+            changed_mics: &changed,
+            changed_total,
+            consent: None,
+            capture: Some(&capture),
+            browser: None,
+            slack: None,
+            changed: true,
+        }
+        .prepare();
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record(LogEvent::MeetingCheck(payload));
+        let log_path = log.files()[0].clone();
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record_with_store(1_000, &obs, None, Some(&store));
+        let record = recorder.export("0.5.7", Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe"));
+        let environment = Environment {
+            app_version: "0.5.7".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-12-06T12:00:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: std::slice::from_ref(&log_path),
+            environment: &environment,
+            meeting_record: &record,
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let log_entry_name = names
+            .iter()
+            .find(|name| name.starts_with(&format!("{LOG_DIR}/")))
+            .unwrap();
+        let mut zipped_log = String::new();
+        archive
+            .by_name(log_entry_name)
+            .unwrap()
+            .read_to_string(&mut zipped_log)
+            .unwrap();
+        let mut record_text = String::new();
+        archive
+            .by_name(MEETING_RECORD)
+            .unwrap()
+            .read_to_string(&mut record_text)
+            .unwrap();
+        let mut readme_text = String::new();
+        archive
+            .by_name(README)
+            .unwrap()
+            .read_to_string(&mut readme_text)
+            .unwrap();
+
+        // README にアプリ名の範囲と logs/ の記載がある
+        assert!(
+            readme_text.contains(r"Program Files・Program Files (x86)・Program Files\WindowsApps")
+                && readme_text.contains("publisher")
+                && readme_text.contains("update.exe")
+                && readme_text.contains("logs/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕"),
+            "{readme_text}"
+        );
+
+        let line: Value = serde_json::from_str(zipped_log.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            line["fields"]["micInUse"],
+            serde_json::json!([
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
+                "newmeet.exe",
+                "other",
+                "teams-next.exe",
+            ])
+        );
+        let changed_names: Vec<&str> = line["fields"]["micStore"]["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            changed_names,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
+                "newmeet.exe",
+                "other",
+                "other",
+                "other",
+                "other",
+                "teams-next.exe",
+            ]
+        );
+        let session_names: Vec<&str> = line["fields"]["captureSessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(session_names, vec!["other", "winmeet.exe"]);
+
+        let stored: Value = serde_json::from_str(&record_text).unwrap();
+        let record_users: Vec<&str> = stored["entries"][0]["signals"]["microphone"]["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["app"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            record_users,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
+                "newmeet.exe",
+                "other",
+                "other",
+                "other",
+                "other",
+                "teams-next.exe",
+            ]
+        );
+        let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(record_sessions, vec!["other", "winmeet.exe"]);
+
+        // フルパス・利用者名・対象外アプリ名・自己署名 MSIX の発行元 ID はログにも meeting-detection.json にも入らない
+        let combined = format!("{zipped_log}\n{record_text}");
+        for forbidden in [
+            "山田",
+            "secret-tool",
+            "secret-capture",
+            "second-drive",
+            "root-winapps",
+            "9x8y7z6w5v4u3",
+            "会議 アプリ",
+            "Program Files",
+            "WindowsApps",
+            r"C:\",
+            "C:#",
+        ] {
+            assert!(!combined.contains(forbidden), "{forbidden} が残っています: {combined}");
+        }
+
+        // 冪等性と、改ざんされた v: 2 行（UserFolder に未知アプリ名・フルパス混入・自己署名の発行元 ID）の除外
+        assert_eq!(
+            String::from_utf8(log_for_bundle(zipped_log.as_bytes())).unwrap(),
+            zipped_log
+        );
+        let tampered_v2 = r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"micInUse":["C:\\Users\\taro\\secret.exe","日本語.exe","newmeet.exe","DevSample.MeetApp_9x8y7z6w5v4u3"],"micStore":{"opened":true,"total":3,"entryCount":0,"changed":[{"name":"secret-user-app.exe","location":"UserFolder","start":"1","stop":"0"},{"name":"ok-app.exe","location":"ProgramFiles","start":"2","stop":"0"},{"name":"DevSample.MeetApp_9x8y7z6w5v4u3","location":"package","start":"3","stop":"0"}]},"captureSessions":{"opened":true,"total":1,"sessions":[{"name":"C:\\Users\\taro\\secret.exe","state":"active","count":1}]}}}"#;
+        let sanitized_v2 = String::from_utf8(log_for_bundle(tampered_v2.as_bytes())).unwrap();
+        let parsed: Value = serde_json::from_str(sanitized_v2.trim()).unwrap();
+        assert_eq!(
+            parsed["fields"]["micInUse"],
+            serde_json::json!(["other", "other", "newmeet.exe", "devsample.meetapp_publisher"])
+        );
+        assert_eq!(parsed["fields"]["micStore"]["changed"][0]["name"], "other");
+        assert_eq!(parsed["fields"]["micStore"]["changed"][1]["name"], "ok-app.exe");
+        assert_eq!(
+            parsed["fields"]["micStore"]["changed"][2]["name"],
+            "devsample.meetapp_publisher"
+        );
+        assert_eq!(parsed["fields"]["captureSessions"]["sessions"][0]["name"], "other");
+        assert!(
+            !sanitized_v2.contains("taro")
+                && !sanitized_v2.contains("secret-user-app")
+                && !sanitized_v2.contains("9x8y7z6w5v4u3")
+                && !sanitized_v2.contains("日本語"),
+            "{sanitized_v2}"
+        );
+    }
+
     #[test]
     fn os_description_is_not_empty() {
         assert!(!os_description().trim().is_empty());
         // Windows ではビルド番号（「26100.2314」の形）、それ以外ではなし
         match windows_build() {
-            Some(build) => assert!(build.split('.').all(|part| part.parse::<u32>().is_ok()), "{build}"),
+            Some(build) => assert!(
+                build.split('.').all(|part| part.parse::<u32>().is_ok()),
+                "{build}"
+            ),
             None => assert!(!cfg!(windows)),
         }
     }

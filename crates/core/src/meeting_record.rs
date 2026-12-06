@@ -15,12 +15,13 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::browser_signals::BrowserView;
+use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserView};
 use crate::meetings::{
-    exe_name, meeting_candidates, CaptureSignal, CaptureSnap, MeetingApp, MeetingCandidate,
-    MeetingEvent, MeetingIdentity, MeetingTracker, MicUser, Observation, SignalSource,
+    meeting_candidates, safe_app_name, safe_own_exe, safe_recorded_app_name, CaptureSignal,
+    CaptureSnap, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
+    MicUser, Observation, SignalSource,
 };
-use crate::mic_store::MicStore;
+use crate::mic_store::{safe_recorded_capture_name, MicStore};
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
 
 /// 書き出すファイルの形式の名前。
@@ -88,13 +89,47 @@ pub struct RecordedSlack {
     pub huddle_state: Option<String>,
 }
 
+fn sanitize_session_state(state: &str) -> &'static str {
+    match state {
+        "active" => "active",
+        "inactive" => "inactive",
+        "expired" => "expired",
+        _ => "other",
+    }
+}
+
+fn sanitize_slack_timestamp(text: &str) -> Option<String> {
+    let valid_bracket = text.len() == 24
+        && text.starts_with('[')
+        && text.ends_with(']')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'[' | b']' | b'/' | b',' | b' ' | b':'));
+    if valid_bracket || chrono::DateTime::parse_from_rfc3339(text).is_ok() {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_slack_huddle_state(state: &str) -> Option<String> {
+    let valid = !state.is_empty()
+        && state.len() <= 64
+        && state.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid.then(|| state.to_string())
+}
+
 impl RecordedSlack {
     fn from_view(view: &SlackView) -> Self {
         Self {
             mode: view.mode_name().to_string(),
             reason: view.reason_name().map(str::to_string),
             room: view.room.as_ref().map(|line| line.kind.name().to_string()),
-            room_at: view.room.as_ref().and_then(|line| line.at_text.clone()),
+            room_at: view
+                .room
+                .as_ref()
+                .and_then(|line| line.at_text.as_deref())
+                .and_then(sanitize_slack_timestamp),
             slack_running_before_join: view.slack_running_before_join,
             line_kind: view
                 .last_line
@@ -103,8 +138,42 @@ impl RecordedSlack {
             line_at: view
                 .last_line
                 .as_ref()
-                .and_then(|line| line.at_text.clone()),
-            huddle_state: view.huddle_state.clone(),
+                .and_then(|line| line.at_text.as_deref())
+                .and_then(sanitize_slack_timestamp),
+            huddle_state: view
+                .huddle_state
+                .as_deref()
+                .and_then(sanitize_slack_huddle_state),
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        Self {
+            mode: SlackMode::parse(&self.mode)
+                .map(|mode| mode.name().to_string())
+                .unwrap_or_else(|| "log".to_string()),
+            reason: self
+                .reason
+                .as_deref()
+                .and_then(SlackFallbackReason::parse)
+                .map(|reason| reason.name().to_string()),
+            room: self
+                .room
+                .as_deref()
+                .and_then(SlackLineKind::parse)
+                .map(|kind| kind.name().to_string()),
+            room_at: self.room_at.as_deref().and_then(sanitize_slack_timestamp),
+            slack_running_before_join: self.slack_running_before_join,
+            line_kind: self
+                .line_kind
+                .as_deref()
+                .and_then(SlackLineKind::parse)
+                .map(|kind| kind.name().to_string()),
+            line_at: self.line_at.as_deref().and_then(sanitize_slack_timestamp),
+            huddle_state: self
+                .huddle_state
+                .as_deref()
+                .and_then(sanitize_slack_huddle_state),
         }
     }
 
@@ -192,8 +261,23 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|snap| RecordedCaptureSession {
-                    name: snap.name.clone(),
-                    state: snap.state.clone(),
+                    name: safe_recorded_capture_name(&snap.name),
+                    state: sanitize_session_state(&snap.state).to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        Self {
+            opened: self.opened,
+            complete: self.complete,
+            sessions: self
+                .sessions
+                .iter()
+                .map(|row| RecordedCaptureSession {
+                    name: safe_recorded_capture_name(&row.name),
+                    state: sanitize_session_state(&row.state).to_string(),
                 })
                 .collect(),
         }
@@ -251,13 +335,53 @@ impl RecordedSignals {
         users.dedup();
         Self {
             microphone: Some(RecordedMicrophone { users }),
-            browser: observation.browser.clone(),
+            browser: observation.browser.as_ref().map(sanitize_browser_view),
             slack: observation.slack.as_ref().map(RecordedSlack::from_view),
             zoom_meeting_window: observation.zoom_meeting_window,
             capture_sessions: observation
                 .capture
                 .as_ref()
                 .map(RecordedCapture::from_signal),
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        let microphone = self.microphone.as_ref().map(|mic| {
+            let mut users: Vec<RecordedMicUser> = mic
+                .users
+                .iter()
+                .map(|user| RecordedMicUser {
+                    app: safe_recorded_app_name(&user.app),
+                    in_use: user.in_use,
+                    start: user
+                        .start
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+                        .map(str::to_string),
+                    stop: user
+                        .stop
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+                        .map(str::to_string),
+                })
+                .collect();
+            users.sort_by(|left, right| {
+                (&left.app, left.in_use, &left.start, &left.stop).cmp(&(
+                    &right.app,
+                    right.in_use,
+                    &right.start,
+                    &right.stop,
+                ))
+            });
+            users.dedup();
+            RecordedMicrophone { users }
+        });
+        Self {
+            microphone,
+            browser: self.browser.as_ref().map(sanitize_browser_view),
+            slack: self.slack.as_ref().map(RecordedSlack::redacted),
+            zoom_meeting_window: self.zoom_meeting_window,
+            capture_sessions: self.capture_sessions.as_ref().map(RecordedCapture::redacted),
         }
     }
 
@@ -298,11 +422,7 @@ impl RecordedSignals {
 }
 
 fn app_name(id: &str) -> String {
-    if id.contains(['\\', '/']) {
-        exe_name(id)
-    } else {
-        id.to_string()
-    }
+    safe_app_name(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,8 +461,8 @@ fn recorded_candidate(candidate: MeetingCandidate, observation: &Observation) ->
                                 == Some(tab.started_ms)
                     })
                 })
-                .map(|process| process.exe.as_str())
-                .unwrap_or("");
+                .map(|process| safe_browser_exe(&process.exe))
+                .unwrap_or("other");
             format!("tab:{exe}:{}:{}:{}", tab.pid, tab.started_ms, tab.tab_id)
         }
     };
@@ -392,10 +512,97 @@ pub struct MeetingRecord {
     pub description: String,
 }
 
+fn is_known_service_token(token: &str) -> bool {
+    matches!(
+        token,
+        "googleMeet" | "slackHuddle" | "zoom" | "teams" | "discord"
+    )
+}
+
+fn is_known_source_token(token: &str) -> bool {
+    matches!(
+        token,
+        "microphone" | "capture" | "browser" | "slackLog" | "zoomWindow"
+    )
+}
+
+fn is_known_event_token(token: &str) -> bool {
+    let Some((kind, app)) = token.split_once(':') else {
+        return false;
+    };
+    matches!(kind, "started" | "ended") && is_known_service_token(app)
+}
+
+fn sanitize_candidate_identity(identity: &str) -> String {
+    if is_known_service_token(identity) {
+        return identity.to_string();
+    }
+    if let Some(rest) = identity.strip_prefix("tab:") {
+        let mut parts = rest.splitn(4, ':');
+        if let (Some(exe), Some(pid), Some(started), Some(tab_id)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if pid.parse::<u32>().is_ok()
+                && started.parse::<i64>().is_ok()
+                && tab_id.parse::<u64>().is_ok()
+            {
+                return format!("tab:{}:{pid}:{started}:{tab_id}", safe_browser_exe(exe));
+            }
+        }
+    }
+    "other".to_string()
+}
+
 impl MeetingRecord {
-    /// 外に出す形にする。記録には窓やタブの題を残さないので、中身はそのまま。
+    /// 外に出す形にする。許可対象のアプリ名・ブラウザ区分だけを残し、対象外の名前や Zoom サブドメインを正規化する。
     pub fn redacted(&self) -> Self {
-        self.clone()
+        let app_version = if crate::debug_log::is_safe_version(&self.app_version) {
+            self.app_version.clone()
+        } else {
+            "unknown".to_string()
+        };
+        Self {
+            format: FORMAT.to_string(),
+            app_version,
+            own_exe: self.own_exe.as_deref().map(safe_own_exe).map(str::to_string),
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| RecordEntry {
+                    at: entry.at,
+                    signals: entry.signals.redacted(),
+                    candidates: entry
+                        .candidates
+                        .iter()
+                        .map(|candidate| RecordedCandidate {
+                            service: if is_known_service_token(&candidate.service) {
+                                candidate.service.clone()
+                            } else {
+                                "other".to_string()
+                            },
+                            source: if is_known_source_token(&candidate.source) {
+                                candidate.source.clone()
+                            } else {
+                                "other".to_string()
+                            },
+                            identity: sanitize_candidate_identity(&candidate.identity),
+                        })
+                        .collect(),
+                    event: entry
+                        .event
+                        .as_deref()
+                        .filter(|ev| is_known_event_token(ev))
+                        .map(str::to_string),
+                })
+                .collect(),
+            expected: self
+                .expected
+                .iter()
+                .filter(|ev| is_known_event_token(ev))
+                .cloned()
+                .collect(),
+            description: String::new(),
+        }
     }
 }
 
@@ -421,7 +628,7 @@ pub fn load_record(text: &str) -> Result<MeetingRecord, ReplayError> {
 /// 出来事の名前。例: `started:googleMeet`・`ended:zoom`
 pub fn event_name(event: MeetingEvent) -> String {
     let (kind, app) = match event {
-        MeetingEvent::Started(app) => ("started", app),
+        MeetingEvent::Started { app, .. } => ("started", app),
         MeetingEvent::Ended(app) => ("ended", app),
     };
     format!("{kind}:{}", app_token(app))
@@ -488,12 +695,12 @@ impl MeetingRecorder {
         self.entries.is_empty()
     }
 
-    /// 書き出す中身。`own_exe` は自分自身の実行ファイルのパス（名前だけを残す）。
+    /// 書き出す中身。`own_exe` は自分自身の実行ファイルのパス（安全な固定名だけを残す）。
     pub fn export(&self, app_version: &str, own_exe: Option<&str>) -> MeetingRecord {
         MeetingRecord {
             format: FORMAT.to_string(),
             app_version: app_version.to_string(),
-            own_exe: own_exe.map(exe_name),
+            own_exe: own_exe.map(safe_own_exe).map(str::to_string),
             entries: self.entries.iter().cloned().collect(),
             expected: Vec::new(),
             description: String::new(),
@@ -504,6 +711,7 @@ impl MeetingRecorder {
 /// 記録を、製品と同じ間隔（[`POLL_MS`]）・同じ判定（[`MeetingTracker`] の既定の待ち時間）で再生し、
 /// 確定した出来事を順に返す。記録のあいだの時刻は、直前の記録の様子が続いていたものとして扱う。
 /// 最後の記録のあとも、会議の終わりの猶予がたつまで同じ様子のまま進める。
+/// 録音セッションだけを根拠にした会議は、録音中（5 分の猶予）として再生する。
 pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
     if record.format != FORMAT {
         return Err(ReplayError::Format);
@@ -512,19 +720,17 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
         return Ok(Vec::new());
     };
     let mut tracker = MeetingTracker::default();
-    let end = record
+    let last_at = record
         .entries
         .last()
         .map(|entry| entry.at)
-        .unwrap_or(first.at)
-        + tracker.end_grace_ms
-        + POLL_MS * 2;
+        .unwrap_or(first.at);
     let own_exe = record.own_exe.as_deref();
     let mut events = Vec::new();
     let mut index = 0;
     let mut current = first.signals.to_observation(first.at)?;
     let mut now = first.at;
-    while now <= end {
+    while now <= last_at + tracker.active_end_grace_ms() + POLL_MS * 2 {
         while index + 1 < record.entries.len() && record.entries[index + 1].at <= now {
             index += 1;
             current = record.entries[index]
@@ -532,6 +738,13 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
                 .to_observation(record.entries[index].at)?;
         }
         if let Some(event) = tracker.observe(&current, own_exe, now) {
+            if let MeetingEvent::Started {
+                app,
+                capture_only: true,
+            } = event
+            {
+                tracker.set_recording_app(Some(app));
+            }
             events.push(event_name(event));
         }
         now += POLL_MS;
@@ -628,14 +841,14 @@ mod tests {
             recorded.microphone.unwrap().users,
             vec![
                 RecordedMicUser {
-                    app: "MSTeams_8wekyb3d8bbwe".into(),
-                    in_use: false,
+                    app: "chrome.exe".into(),
+                    in_use: true,
                     start: None,
                     stop: None,
                 },
                 RecordedMicUser {
-                    app: "chrome.exe".into(),
-                    in_use: true,
+                    app: "msteams_package".into(),
+                    in_use: false,
                     start: None,
                     stop: None,
                 },
@@ -754,7 +967,7 @@ mod tests {
         recorder.record(0, &idle, None);
         recorder.record(2_000, &idle, None);
         recorder.record(4_000, &busy, None);
-        recorder.record(8_000, &busy, Some(MeetingEvent::Started(MeetingApp::Zoom)));
+        recorder.record(8_000, &busy, Some(MeetingEvent::started(MeetingApp::Zoom)));
         let record = recorder.export(
             "0.4.0",
             Some(r"C:\Users\someone\AppData\Local\Kiroscribe\kiroscribe.exe"),
@@ -1007,5 +1220,221 @@ mod tests {
                 .unwrap();
         assert!(old.microphone.as_ref().unwrap().users[0].start.is_none());
         assert_eq!(old.to_observation(0).unwrap().mic_users[0].in_use, true);
+    }
+
+    /// 未知のアプリ名・ブラウザ名は other、Zoom サブドメインは *.zoom.us に正規化され、再生結果が変わらない。
+    // [LOG-009][MTG-058][MTG-059]
+    #[test]
+    fn unknown_names_and_zoom_subdomains_are_normalized_and_replay_identically() {
+        let mut recorder = MeetingRecorder::default();
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let internal = r"C:\Users\山田太郎\Tools\corp-internal-recorder.exe";
+        let quiet = observation(&[(chrome, false), (internal, true)], &[]);
+        let zoom_tab = with_tab(
+            observation(&[(chrome, true), (internal, true)], &[]),
+            "sakura-shoji.zoom.us",
+            1,
+            10_000,
+        );
+        recorder.record(0, &quiet, None);
+        recorder.record(10_000, &zoom_tab, None);
+        recorder.record(40_000, &quiet, None);
+
+        let record = recorder.export("0.5.0", Some("kiroscribe.exe"));
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("sakura-shoji"), "{json}");
+        assert!(!json.contains("corp-internal-recorder"), "{json}");
+        assert!(!json.contains("山田"), "{json}");
+        assert!(json.contains("*.zoom.us"), "{json}");
+        assert!(json.contains("\"other\""), "{json}");
+
+        let expected = vec!["started:zoom".to_string(), "ended:zoom".to_string()];
+        assert_eq!(replay(&record).unwrap(), expected);
+        assert_eq!(replay(&record.redacted()).unwrap(), expected);
+    }
+
+    /// 録音セッションだけを根拠にした記録でも、未知のプロセス名やフルパスは正規化され、
+    /// 5 分の終了猶予を含めて伏せる前と同じに再生できる。
+    // [MTG-058][MTG-059][MTG-064]
+    #[test]
+    fn capture_only_record_normalizes_unknown_sessions_and_replays_with_five_minute_grace() {
+        let with_sessions = |state: &str| Observation {
+            mic_users: vec![MicUser {
+                id: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                in_use: false,
+            }],
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: true,
+                sessions: vec![
+                    CaptureSnap {
+                        name: r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe".into(),
+                        state: state.into(),
+                    },
+                    CaptureSnap {
+                        name: r"C:\Users\山田 太郎\Tools\corp-internal-audio.exe".into(),
+                        state: "active".into(),
+                    },
+                ],
+            }),
+            ..Observation::default()
+        };
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &with_sessions("active"), None);
+        recorder.record(10_000, &with_sessions("inactive"), None);
+        recorder.record(250_000, &with_sessions("active"), None);
+        recorder.record(260_000, &with_sessions("inactive"), None);
+
+        let record = recorder.export("0.5.0", Some("kiroscribe.exe"));
+        let redacted = record.redacted();
+        let json = serde_json::to_string(&redacted).unwrap();
+        assert!(!json.contains("山田"), "{json}");
+        assert!(!json.contains("corp-internal-audio"), "{json}");
+        assert!(json.contains("discord.exe"), "{json}");
+        assert!(json.contains("\"other\""), "{json}");
+
+        let expected = vec!["started:discord".to_string(), "ended:discord".to_string()];
+        assert_eq!(replay(&record).unwrap(), expected);
+        assert_eq!(replay(&redacted).unwrap(), expected);
+    }
+
+    /// インストール先の ASCII 名とストアアプリのパッケージ名は meeting-detection.json の
+    /// microphone.users と captureSessions.sessions に残り、redacted() を通しても維持される。
+    /// 利用者のフォルダ配下や空白・日本語を含む名前、フルパスは残らない。
+    // [MTG-058][MTG-059][LOG-009]
+    #[test]
+    fn installed_app_names_and_store_packages_survive_recording_and_redaction() {
+        use crate::mic_store::CaptureSample;
+
+        let capture = CaptureSignal::from_samples(
+            &[
+                CaptureSample {
+                    process: r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.0.0.0_x64__8wekyb3d8bbwe\app\NewMeet.exe".into(),
+                    pid: Some(21),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Users\山田 太郎\Tools\private-audio.exe".into(),
+                    pid: Some(22),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\Vendor\会議 録音.exe".into(),
+                    pid: Some(23),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"D:\Program Files\Vendor\second-drive-audio.exe".into(),
+                    pid: Some(24),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\WindowsApps\x\root-winapps-audio.exe".into(),
+                    pid: Some(25),
+                    state: 1,
+                },
+            ],
+            false,
+        );
+        let obs = Observation {
+            mic_users: vec![
+                MicUser {
+                    id: r"C:\Program Files\NewMeet\NewMeet.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:#Program Files (x86)#Vendor#Helper_1-2.exe".into(),
+                    in_use: false,
+                },
+                MicUser {
+                    id: "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: "DevSample.MeetApp_9x8y7z6w5v4u3".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: "MSTeams_8wekyb3d8bbwe".into(),
+                    in_use: false,
+                },
+                MicUser {
+                    id: r"D:\Program Files\Vendor\second-drive-mic.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:\WindowsApps\x\root-winapps-mic.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:\Users\山田 太郎\Tools\private-mic.exe".into(),
+                    in_use: true,
+                },
+                MicUser {
+                    id: r"C:\Program Files\Vendor\日本語アプリ.exe".into(),
+                    in_use: true,
+                },
+            ],
+            capture: Some(capture),
+            ..Observation::default()
+        };
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &obs, None);
+        let record = recorder.export("0.5.7", Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe"));
+        let redacted = record.redacted();
+        assert_eq!(redacted, record, "redacted() で許可済みのアプリ名が失われない");
+
+        let users: Vec<&str> = redacted.entries[0]
+            .signals
+            .microphone
+            .as_ref()
+            .unwrap()
+            .users
+            .iter()
+            .map(|u| u.app.as_str())
+            .collect();
+        assert_eq!(
+            users,
+            vec![
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "devsample.meetapp_publisher",
+                "helper_1-2.exe",
+                "msteams_package",
+                "newmeet.exe",
+                "other",
+            ]
+        );
+        let sessions: Vec<&str> = redacted.entries[0]
+            .signals
+            .capture_sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(sessions, vec!["newmeet.exe", "other"]);
+
+        let json = serde_json::to_string(&redacted).unwrap();
+        for forbidden in [
+            "山田",
+            "private-mic",
+            "private-audio",
+            "second-drive-mic",
+            "second-drive-audio",
+            "root-winapps-mic",
+            "root-winapps-audio",
+            "9x8y7z6w5v4u3",
+            "日本語アプリ",
+            "会議 録音",
+            "Program Files",
+            "WindowsApps",
+            "C:\\",
+            "C:#",
+        ] {
+            assert!(!json.contains(forbidden), "{forbidden} が記録に残っています: {json}");
+        }
     }
 }

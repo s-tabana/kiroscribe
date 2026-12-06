@@ -10,6 +10,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use kiroscribe_core::debug_log::{
+    AutoDecisionReason, LogEvent, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason,
+};
+use kiroscribe_core::error::{extract_os_error, IoErrorKind};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::Database;
@@ -464,14 +468,16 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<UpdateStatus> {
     let found = match found {
         Ok(found) => found,
         Err(err) => {
-            log_failure(app, "update.check_failed", None, &err);
+            log_failure(app, UpdateFailureStage::Check, None, &err);
             return Err(err);
         }
     };
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "update.checked",
-        serde_json::json!({ "current": current, "available": found.as_ref().map(|update| update.version.clone()) }),
+        LogEvent::UpdateChecked {
+            current,
+            available: found.as_ref().map(|update| update.version.clone()),
+        },
     );
     let status = state
         .lock()
@@ -604,23 +610,23 @@ fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<
         return;
     }
     *last = Some((decision.reason, version_key));
-    crate::debug::info(
+    let reason = AutoDecisionReason::parse(decision.reason).unwrap_or(AutoDecisionReason::AutoOff);
+    crate::debug::record(
         app,
-        "update.auto_decision",
-        serde_json::json!({
-            "install": decision.install,
-            "reason": decision.reason,
-            "auto": input.auto_update,
-            "downloaded": input.downloaded,
-            "downloading": input.downloading,
-            "recording": input.recording,
-            "aiBusy": input.ai_busy,
-            "windowKnown": input.window_visible.is_some(),
-            "windowVisible": input.window_visible,
-            "popupOpen": input.popup_open,
-            "versionSkipped": input.version_skipped,
-            "version": version,
-        }),
+        LogEvent::UpdateAutoDecision {
+            install: decision.install,
+            reason,
+            auto: input.auto_update,
+            downloaded: input.downloaded,
+            downloading: input.downloading,
+            recording: input.recording,
+            ai_busy: input.ai_busy,
+            window_known: input.window_visible.is_some(),
+            window_visible: input.window_visible,
+            popup_open: input.popup_open,
+            version_skipped: input.version_skipped,
+            version: version.map(str::to_string),
+        },
     );
 }
 
@@ -640,7 +646,7 @@ async fn auto_update_step(app: &AppHandle) {
             Ok(package) => state.lock().finish_background_download(package),
             Err(err) => {
                 eprintln!("更新をダウンロードできませんでした: {err}");
-                log_failure(app, "update.download_failed", Some(true), &err);
+                log_failure(app, UpdateFailureStage::Download, Some(true), &err);
                 state.lock().fail_auto()
             }
         };
@@ -658,17 +664,20 @@ async fn auto_update_step(app: &AppHandle) {
     };
     emit_status(app, &state.lock().status());
     let current_version = app.package_info().version.to_string();
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "update.installing",
-        serde_json::json!({ "auto": true, "from": current_version, "to": update.version }),
+        LogEvent::UpdateInstalling {
+            auto: true,
+            from: current_version.clone(),
+            to: update.version.clone(),
+        },
     );
     mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
         clear_restart_markers(&app.state::<AppState>().db());
         eprintln!("更新を自動でインストールできませんでした: {err}");
-        log_failure(app, "update.install_failed", Some(true), &err);
+        log_failure(app, UpdateFailureStage::Install, Some(true), &err);
         let status = state.lock().fail_auto();
         emit_status(app, &status);
         let (input, version) = auto_install_input(app).await;
@@ -815,12 +824,18 @@ fn take_notice(db: &Database, current_version: &str) -> Option<String> {
 }
 
 /// 更新してよい状態か。更新はアプリを終了させるので、録音中と AI の生成中は始めない。
-async fn ensure_can_update(app: &AppHandle) -> CmdResult<()> {
+async fn ensure_can_update(app: &AppHandle) -> Result<(), (UpdatePostponeReason, CommandError)> {
     if app.state::<RecorderState>().busy_note_id().await.is_some() {
-        return Err(CommandError(MSG_RECORDING.into()));
+        return Err((
+            UpdatePostponeReason::Recording,
+            CommandError(MSG_RECORDING.into()),
+        ));
     }
     if app.state::<AiState>().is_busy() {
-        return Err(CommandError(MSG_AI_BUSY.into()));
+        return Err((
+            UpdatePostponeReason::AiBusy,
+            CommandError(MSG_AI_BUSY.into()),
+        ));
     }
     Ok(())
 }
@@ -848,15 +863,20 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     let package = match package {
         Some(package) => package,
         None => download(app, update).await.map_err(|err| {
-            log_failure(app, "update.download_failed", Some(false), &err);
+            log_failure(app, UpdateFailureStage::Download, Some(false), &err);
             CommandError(install_error_message(&err))
         })?,
     };
 
     // ダウンロード中に会議を検出して録音が始まっていたら、その録音を止めない
-    if let Err(err) = ensure_can_update(app).await {
-        // 理由は、決まった文（録音中・AI の処理中）
-        crate::debug::info(app, "update.install_postponed", serde_json::json!({ "auto": false, "reason": err.0 }));
+    if let Err((reason, err)) = ensure_can_update(app).await {
+        crate::debug::record(
+            app,
+            LogEvent::UpdateInstallPostponed {
+                auto: false,
+                reason,
+            },
+        );
         return Err(err);
     }
 
@@ -867,42 +887,149 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     update.install(package.as_slice()).map_err(|err| {
         clear_restart_markers(&app.state::<AppState>().db());
         state.lock().discard_package();
-        log_failure(app, "update.install_failed", Some(false), &err);
+        log_failure(app, UpdateFailureStage::Install, Some(false), &err);
         CommandError(install_error_message(&err))
     })
 }
 
-/// 失敗の種類（ログで、画面に出した文とは別に、どの種類の失敗かを見分けるため）。
-fn failure_kind(err: &tauri_plugin_updater::Error) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateFailureStage {
+    Check,
+    Download,
+    Install,
+}
+
+/// プラグインのエラーから、ログ用の固定分類・ステータスコード・IO 分類・OS エラー番号を取り出す。
+/// エラー文（URL のクエリや `tempfile::PathError`・`PreviousAppNotRestored` のローカルパスを含む場合がある）は参照しない。
+pub(crate) fn classify_updater_error(
+    err: &tauri_plugin_updater::Error,
+) -> (
+    UpdateFailureKind,
+    UpdateFailureCause,
+    Option<u16>,
+    Option<IoErrorKind>,
+    Option<i32>,
+) {
     use tauri_plugin_updater::Error;
-    match err {
-        Error::Reqwest(_) | Error::Network(_) => "network",
+    let kind = match err {
+        Error::Reqwest(_) | Error::Network(_) => UpdateFailureKind::Network,
         Error::Minisign(_)
         | Error::Base64(_)
         | Error::SignatureUtf8(_)
         | Error::SignedVersionMismatch { .. }
-        | Error::MissingSignedVersion => "signature",
-        Error::ReleaseNotFound => "releaseNotFound",
-        Error::TargetNotFound(_) | Error::TargetsNotFound(_) | Error::UnsupportedOs | Error::UnsupportedArch => {
-            "unsupportedTarget"
+        | Error::MissingSignedVersion => UpdateFailureKind::Signature,
+        Error::ReleaseNotFound => UpdateFailureKind::ReleaseNotFound,
+        Error::TargetNotFound(_)
+        | Error::TargetsNotFound(_)
+        | Error::UnsupportedOs
+        | Error::UnsupportedArch => UpdateFailureKind::UnsupportedTarget,
+        _ => UpdateFailureKind::Other,
+    };
+    let (cause, status, io_kind, os_error) = match err {
+        Error::Reqwest(req) => {
+            let status = req.status().map(|s| s.as_u16());
+            let cause = if req.is_timeout() {
+                UpdateFailureCause::Timeout
+            } else if req.is_connect() {
+                UpdateFailureCause::Connect
+            } else if status.is_some() {
+                UpdateFailureCause::HttpStatus
+            } else {
+                UpdateFailureCause::Network
+            };
+            (cause, status, None, extract_os_error(req))
         }
-        _ => "other",
-    }
+        Error::Network(_) => (UpdateFailureCause::Network, None, None, None),
+        Error::Minisign(_) => (UpdateFailureCause::Minisign, None, None, None),
+        Error::Base64(_) => (UpdateFailureCause::Base64, None, None, None),
+        Error::SignatureUtf8(_) => (UpdateFailureCause::SignatureUtf8, None, None, None),
+        Error::SignedVersionMismatch { .. } => {
+            (UpdateFailureCause::SignedVersionMismatch, None, None, None)
+        }
+        Error::MissingSignedVersion => (UpdateFailureCause::MissingSignedVersion, None, None, None),
+        Error::ReleaseNotFound => (UpdateFailureCause::ReleaseNotFound, None, None, None),
+        Error::TargetNotFound(_) | Error::TargetsNotFound(_) => {
+            (UpdateFailureCause::TargetNotFound, None, None, None)
+        }
+        Error::UnsupportedOs => (UpdateFailureCause::UnsupportedOs, None, None, None),
+        Error::UnsupportedArch => (UpdateFailureCause::UnsupportedArch, None, None, None),
+        Error::Io(io_err) => (
+            UpdateFailureCause::Io,
+            None,
+            Some(IoErrorKind::from_std(io_err.kind())),
+            extract_os_error(io_err),
+        ),
+        Error::Semver(_) => (UpdateFailureCause::Semver, None, None, None),
+        Error::Serialization(_) => (UpdateFailureCause::Serialization, None, None, None),
+        Error::UrlParse(_) => (UpdateFailureCause::UrlParse, None, None, None),
+        Error::EmptyEndpoints => (UpdateFailureCause::EmptyEndpoints, None, None, None),
+        Error::FailedToDetermineExtractPath => (UpdateFailureCause::ExtractPath, None, None, None),
+        Error::TempDirNotOnSameMountPoint => {
+            (UpdateFailureCause::TempDirMountPoint, None, None, None)
+        }
+        Error::PreviousAppNotRestored(_) => {
+            (UpdateFailureCause::PreviousAppNotRestored, None, None, None)
+        }
+        Error::BinaryNotFoundInArchive => {
+            (UpdateFailureCause::BinaryNotFoundInArchive, None, None, None)
+        }
+        Error::TempDirNotFound => (UpdateFailureCause::TempDirNotFound, None, None, None),
+        Error::AuthenticationFailed => (UpdateFailureCause::AuthenticationFailed, None, None, None),
+        Error::DebInstallFailed => (UpdateFailureCause::DebInstallFailed, None, None, None),
+        Error::PackageInstallFailed => (UpdateFailureCause::PackageInstallFailed, None, None, None),
+        Error::InvalidUpdaterFormat => (UpdateFailureCause::InvalidUpdaterFormat, None, None, None),
+        Error::Http(_) | Error::InvalidHeaderValue(_) | Error::InvalidHeaderName(_) => {
+            (UpdateFailureCause::HttpHeader, None, None, None)
+        }
+        Error::FormatDate => (UpdateFailureCause::FormatDate, None, None, None),
+        Error::InsecureTransportProtocol => {
+            (UpdateFailureCause::InsecureTransport, None, None, None)
+        }
+        Error::Tauri(_) => (UpdateFailureCause::Tauri, None, None, None),
+        _ => (UpdateFailureCause::Other, None, None, None),
+    };
+    (kind, cause, status, io_kind, os_error)
 }
 
-/// 更新の確認・ダウンロード・インストールの失敗を、段階（出来事の名前）・種類・理由と一緒に書く。
-/// 理由はプラグインのエラーの文。ダウンロードの URL のクエリ（署名つきの URL の鍵）は、ログに書くときに伏せる。
+/// 更新の確認・ダウンロード・インストールの失敗を、構造化された分類・コードだけで書く。
 /// `auto` は、自動の更新か（確認の失敗では `None`）。
-fn log_failure(app: &AppHandle, event: &str, auto: Option<bool>, err: &tauri_plugin_updater::Error) {
-    let mut fields = serde_json::json!({
-        "current": app.package_info().version.to_string(),
-        "kind": failure_kind(err),
-        "reason": err.to_string(),
-    });
-    if let Some(auto) = auto {
-        fields["auto"] = auto.into();
-    }
-    crate::debug::error(app, event, fields);
+pub(crate) fn log_failure(
+    app: &AppHandle,
+    stage: UpdateFailureStage,
+    auto: Option<bool>,
+    err: &tauri_plugin_updater::Error,
+) {
+    let current = app.package_info().version.to_string();
+    let (kind, cause, status, io_kind, os_error) = classify_updater_error(err);
+    let event = match stage {
+        UpdateFailureStage::Check => LogEvent::UpdateCheckFailed {
+            current,
+            kind,
+            cause,
+            status,
+            io_kind,
+            os_error,
+        },
+        UpdateFailureStage::Download => LogEvent::UpdateDownloadFailed {
+            current,
+            auto: auto.unwrap_or(false),
+            kind,
+            cause,
+            status,
+            io_kind,
+            os_error,
+        },
+        UpdateFailureStage::Install => LogEvent::UpdateInstallFailed {
+            current,
+            auto: auto.unwrap_or(false),
+            kind,
+            cause,
+            status,
+            io_kind,
+            os_error,
+        },
+    };
+    crate::debug::record(app, event);
 }
 
 #[tauri::command]
@@ -940,16 +1067,19 @@ pub async fn check_for_update(app: AppHandle) -> CmdResult<UpdateStatus> {
 /// Windows ではインストーラを起動した時点でこのアプリが終了し、インストール後に起動し直される。
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> CmdResult<()> {
-    ensure_can_update(&app).await?;
+    ensure_can_update(&app).await.map_err(|(_, err)| err)?;
     let updates = app.state::<UpdateState>();
     let (mut update, package) = updates.lock().begin_install().map_err(CommandError)?;
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
-    crate::debug::info(
+    crate::debug::record(
         &app,
-        "update.installing",
-        serde_json::json!({ "auto": false, "from": app.package_info().version.to_string(), "to": update.version }),
+        LogEvent::UpdateInstalling {
+            auto: false,
+            from: app.package_info().version.to_string(),
+            to: update.version.clone(),
+        },
     );
     // 失敗は、段階ごとに download_and_install の中で書く
     if let Err(err) = download_and_install(&app, &update, package).await {

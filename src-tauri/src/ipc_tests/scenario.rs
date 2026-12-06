@@ -265,6 +265,8 @@ fn ipc_contract_matches_the_frontend() {
     std::fs::write(&answers, json!({ "folderPath": folder.join("人事").to_string_lossy() }).to_string()).unwrap();
     let refused = s.call("add_search_folder", json!({})).unwrap_err();
     assert!(refused.contains("中身が重なる"), "{refused}");
+    assert!(!refused.contains(&folder_path), "{refused}");
+    assert!(!refused.contains("人事"), "{refused}");
     std::fs::remove_file(&answers).unwrap();
     // 「中身を送らない」は、調べ直さず、状態と更新した時刻も変えない
     let status = s.ok("set_search_folder_no_content", json!({ "path": folder_path, "value": true }));
@@ -421,7 +423,7 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(off["verboseUntil"], Value::Null);
     let written = s.ok(
         "write_debug_log",
-        json!({ "level": "error", "event": "ui.command_failed", "fields": { "command": "x", "message": "y" } }),
+        json!({ "level": "error", "event": "ui.command_failed", "fields": { "command": "start_recording", "kind": "commandError" } }),
     );
     assert_eq!(written, Value::Null);
     let bundle_path = fixture.dir.join("デバッグ用のログ.zip");
@@ -486,6 +488,44 @@ fn ipc_contract_matches_the_frontend() {
     );
     assert_eq!(s.ok("open_settings_from_popup", json!({})), Value::Null);
     assert_eq!(events_named(&events, "open-settings").len(), 1);
+    assert_eq!(s.ok("close_popup", json!({})), Value::Null);
+
+    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
+    let meeting_handle = s.window.app_handle().clone();
+    let meeting_event = |event: kiroscribe_core::meetings::MeetingEvent| {
+        let handle = meeting_handle.clone();
+        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
+    };
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::started_capture_only(
+        kiroscribe_core::meetings::MeetingApp::Discord,
+    ));
+    let confirm = s.wait_for_popup("confirmStart");
+    assert_eq!(confirm["app"], "Discord");
+    let declined_id = confirm["requestId"].as_u64().unwrap();
+    assert_eq!(
+        s.ok("answer_meeting_confirm", json!({ "requestId": declined_id, "record": false })),
+        Value::Null
+    );
+    assert_eq!(s.ok("get_popup_state", json!({})), Value::Null);
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::Ended(
+        kiroscribe_core::meetings::MeetingApp::Discord,
+    ));
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::started_capture_only(
+        kiroscribe_core::meetings::MeetingApp::Discord,
+    ));
+    let confirm = s.wait_for_popup("confirmStart");
+    let accepted_id = confirm["requestId"].as_u64().unwrap();
+    assert_eq!(
+        s.ok("answer_meeting_confirm", json!({ "requestId": accepted_id, "record": true })),
+        Value::Null
+    );
+    let recording_popup = s.wait_for_popup("recording");
+    let discord_note = recording_popup["noteId"].as_str().unwrap().to_string();
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::Ended(
+        kiroscribe_core::meetings::MeetingApp::Discord,
+    ));
+    assert_eq!(s.wait_for_popup("stopped")["noteId"], discord_note.as_str());
+    assert_eq!(s.ok("delete_note", json!({ "id": discord_note })), Value::Null);
     assert_eq!(s.ok("close_popup", json!({})), Value::Null);
 
     // ---- 長い録音で、会議が終わったかを聞く [REC-025][REC-026] ----

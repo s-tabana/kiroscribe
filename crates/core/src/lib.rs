@@ -11,6 +11,7 @@ pub mod companion;
 pub mod db;
 pub mod debug_bundle;
 pub mod debug_log;
+mod debug_log_schema;
 #[cfg(feature = "e2e")]
 pub mod e2e;
 pub mod error;

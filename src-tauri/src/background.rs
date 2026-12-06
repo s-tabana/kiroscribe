@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use kiroscribe_core::debug_log::ConfirmWithdrawReason;
 use kiroscribe_core::settings::Settings;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -48,6 +49,9 @@ pub enum PopupPayload {
     /// 自動で録音できなかった
     #[serde(rename_all = "camelCase")]
     Error { app: String, message: String },
+    /// 録音セッションだけを根拠に会議を検出したとき、録音を始めるかを聞いている
+    #[serde(rename_all = "camelCase")]
+    ConfirmStart { app: String, request_id: u64 },
     /// 長い録音で、会議が終わったかを聞いている（`deadline` は、答えがなければ止める時刻。UNIX ミリ秒）
     #[serde(rename_all = "camelCase")]
     ConfirmEnd { app: String, note_id: String, title: String, deadline: i64 },
@@ -57,11 +61,11 @@ pub enum PopupPayload {
 }
 
 impl BackgroundState {
-    /// 会議が終わったかの確認（POP-014）を出している。
-    pub fn confirming_meeting_end(&self) -> bool {
+    /// 会議が終わったかの確認（POP-014）または録音前の確認（POP-016）を出している。
+    pub fn confirming_meeting(&self) -> bool {
         matches!(
             self.popup.lock().unwrap().as_ref(),
-            Some(PopupPayload::ConfirmEnd { .. })
+            Some(PopupPayload::ConfirmEnd { .. } | PopupPayload::ConfirmStart { .. })
         )
     }
 }
@@ -301,6 +305,20 @@ pub fn withdraw_confirm_end(app: &AppHandle, note_id: &str, auto: Option<&str>) 
     }
 }
 
+/// ポップアップが `request_id` の録音前の確認を出していたら、取り下げてポップアップを閉じる。
+pub fn withdraw_confirm_start(app: &AppHandle, request_id: u64) {
+    let replaced = replace_popup(app, |shown| match shown {
+        PopupPayload::ConfirmStart {
+            request_id: shown_id,
+            ..
+        } if *shown_id == request_id => Some(None),
+        _ => None,
+    });
+    if matches!(replaced, Some(None)) {
+        close_popup_window(app);
+    }
+}
+
 pub fn close_popup_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         let _ = window.close();
@@ -314,6 +332,7 @@ pub fn get_popup_state(background: State<'_, BackgroundState>) -> Option<PopupPa
 
 #[tauri::command]
 pub fn close_popup(app: AppHandle) {
+    crate::meeting_watch::cancel_pending_confirm(&app, ConfirmWithdrawReason::PopupClosed);
     close_popup_window(&app);
 }
 

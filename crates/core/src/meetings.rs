@@ -17,6 +17,7 @@
 //! 判定（[`detect`]）と開始・終了の確定（[`MeetingTracker`]）は OS に依存しないのでテストできる。
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +133,12 @@ impl CaptureSignal {
 /// 短い失敗では会議を終わらせず、失敗が続くときに直前の Active を使い続けて録音が止まらなくなることを防ぐ。
 pub const CAPTURE_HOLD_MS: i64 = 60_000;
 
+/// 会議が見えなくなってから終了を確定するまでの通常の猶予（20 秒）。
+pub const DEFAULT_END_GRACE_MS: i64 = 20_000;
+
+/// 録音セッションだけを根拠にした会議を録音しているときに、見えなくなってから終了を確定するまでの猶予（5 分）。
+pub const CAPTURE_ONLY_END_GRACE_MS: i64 = 5 * 60 * 1_000;
+
 /// `active` をいちばん強い状態にする。
 fn capture_state_rank(state: &str) -> u8 {
     match state {
@@ -181,9 +188,41 @@ pub(crate) const BROWSERS: &[&str] = &[
     "zen.exe",
 ];
 
+/// ConsentStore の NonPackaged キー形式（パスの `\` を `#` に置き換えた書式）か。
+fn is_consent_store_hash_path(id: &str) -> bool {
+    if id.contains(['\\', '/']) {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    bytes.first() == Some(&b'#')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'#')
+}
+
+/// ConsentStore の `#` 区切りパスを `\` 区切りへ正規化する。
+pub(crate) fn normalize_path_separators(id: &str) -> Cow<'_, str> {
+    if is_consent_store_hash_path(id) {
+        Cow::Owned(id.replace('#', "\\"))
+    } else {
+        Cow::Borrowed(id)
+    }
+}
+
+/// 文字列がパス区切り（`\`・`/`、または ConsentStore の `#` パス）を含むか。
+fn has_path_structure(id: &str) -> bool {
+    id.contains(['\\', '/']) || is_consent_store_hash_path(id)
+}
+
 /// パスの最後の要素（実行ファイル名）を小文字で返す。
 pub fn exe_name(id: &str) -> String {
-    id.rsplit(['\\', '/']).next().unwrap_or(id).to_lowercase()
+    let normalized = normalize_path_separators(id);
+    normalized
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(normalized.as_ref())
+        .to_lowercase()
 }
 
 /// パッケージ名（小文字）の先頭と、その会議アプリ。ストアアプリ・MSIX のアプリは、パッケージ名で記録される。
@@ -250,6 +289,520 @@ where
     })
 }
 
+/// パッケージ名（小文字）の先頭と、ログ・記録に残す固定の正規化名。
+const CANONICAL_PACKAGES: &[(&str, &str)] = &[
+    ("91750d7e.slack_", "91750d7e.slack_package"),
+    ("com.tinyspeck.slackdesktop_", "com.tinyspeck.slackdesktop_package"),
+    ("msteams_", "msteams_package"),
+    ("microsoftteams_", "microsoftteams_package"),
+];
+
+/// ログ・記録に残すアプリ名の最大文字数（NTFS のファイル名要素の上限）。
+const MAX_APP_NAME_LEN: usize = 255;
+
+/// 名前が ASCII の英数字と `.` `_` `-` だけで構成され、空や `.` のみでないか。
+fn is_safe_app_chars(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_APP_NAME_LEN
+        && !name.bytes().all(|b| b == b'.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名。
+fn known_exe_name(lower: &str) -> Option<&'static str> {
+    match lower {
+        "slack.exe" => Some("slack.exe"),
+        "zoom.exe" => Some("zoom.exe"),
+        "cpthost.exe" => Some("cpthost.exe"),
+        "ms-teams.exe" => Some("ms-teams.exe"),
+        "ms-teams_modulehost.exe" => Some("ms-teams_modulehost.exe"),
+        "teams.exe" => Some("teams.exe"),
+        "discord.exe" => Some("discord.exe"),
+        "discordptb.exe" => Some("discordptb.exe"),
+        "discordcanary.exe" => Some("discordcanary.exe"),
+        "discorddevelopment.exe" => Some("discorddevelopment.exe"),
+        "chrome.exe" => Some("chrome.exe"),
+        "msedge.exe" => Some("msedge.exe"),
+        "firefox.exe" => Some("firefox.exe"),
+        "brave.exe" => Some("brave.exe"),
+        "vivaldi.exe" => Some("vivaldi.exe"),
+        "opera.exe" => Some("opera.exe"),
+        "arc.exe" => Some("arc.exe"),
+        "zen.exe" => Some("zen.exe"),
+        "msedgewebview2.exe" => Some("msedgewebview2.exe"),
+        "ms-teamsupdate.exe" => Some("ms-teamsupdate.exe"),
+        "msteams_autostarter.exe" => Some("msteams_autostarter.exe"),
+        "zcscpthost.exe" => Some("zcscpthost.exe"),
+        "update.exe" => Some("update.exe"),
+        "webexmta.exe" => Some("webexmta.exe"),
+        "webex.exe" => Some("webex.exe"),
+        "skype.exe" => Some("skype.exe"),
+        "kiroscribe.exe" => Some("kiroscribe.exe"),
+        "kiroscribe" => Some("kiroscribe"),
+        "self" => Some("self"),
+        _ => None,
+    }
+}
+
+/// 許可するインストール先（`Program Files`・`Program Files (x86)`）のルート 1 件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallRoot {
+    /// ドライブ文字（ASCII 小文字、例: `b'c'`）
+    drive: u8,
+    /// ドライブに対応する NT デバイスパス（ASCII 小文字・末尾の `\` なし、例: `\device\harddiskvolume3`）
+    device_volume: Option<String>,
+    /// ルート直下からの相対パス（ASCII 小文字・前後 `\` なし、例: `program files`）
+    rel_path: String,
+}
+
+impl InstallRoot {
+    fn new(drive: u8, device_volume: Option<String>, rel_path: &str) -> Option<Self> {
+        if !drive.is_ascii_alphabetic() {
+            return None;
+        }
+        let rel = rel_path
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let rel = rel.trim_matches('\\');
+        if rel.is_empty()
+            || rel
+                .split('\\')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let device_volume = device_volume.and_then(|vol| normalize_device_volume(&vol));
+        Some(Self {
+            drive: drive.to_ascii_lowercase(),
+            device_volume,
+            rel_path: rel.to_string(),
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    fn from_path(raw: &str, device_volume: Option<String>) -> Option<Self> {
+        let lower = raw.replace('/', "\\").to_ascii_lowercase();
+        let (drive, rest) = strip_drive_root(&lower)?;
+        Self::new(drive, device_volume, rest)
+    }
+
+    /// `path_lower` がこのルートのドライブまたは対応する NT デバイスパス上にあるなら、
+    /// ルート直下からの相対パスを返す。
+    fn strip_volume<'a>(&self, path_lower: &'a str) -> Option<&'a str> {
+        if let Some((drive, rest)) = strip_drive_root(path_lower) {
+            return (drive == self.drive).then_some(rest);
+        }
+        if let Some(device) = self.device_volume.as_deref() {
+            if let Some(after_device) = path_lower.strip_prefix(device) {
+                if let Some(rest) = after_device.strip_prefix('\\') {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
+
+    /// `path_lower` がこのルート（さらに `subpath` があればその配下）の下にあるなら、
+    /// その配下の相対パスを返す。
+    fn strip_under<'a>(&self, path_lower: &'a str, subpath: Option<&str>) -> Option<&'a str> {
+        let after_vol = self.strip_volume(path_lower)?;
+        let after_root = after_vol.strip_prefix(&self.rel_path)?.strip_prefix('\\')?;
+        match subpath {
+            Some(sub) => after_root.strip_prefix(sub)?.strip_prefix('\\'),
+            None => Some(after_root),
+        }
+    }
+}
+
+/// 許可するインストール先（`FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallRoots {
+    program_files: Option<InstallRoot>,
+    program_files_x86: Option<InstallRoot>,
+}
+
+impl InstallRoots {
+    #[cfg(any(not(windows), test))]
+    fn default_for_drive(drive: u8, device_volume: Option<&str>) -> Self {
+        Self {
+            program_files: InstallRoot::new(
+                drive,
+                device_volume.map(str::to_string),
+                "program files",
+            ),
+            program_files_x86: InstallRoot::new(
+                drive,
+                device_volume.map(str::to_string),
+                "program files (x86)",
+            ),
+        }
+    }
+}
+
+fn normalize_device_volume(raw: &str) -> Option<String> {
+    let lower = raw.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('\\');
+    (trimmed.starts_with(r"\device\") && trimmed.len() > r"\device\".len())
+        .then(|| trimmed.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn parse_system_drive(value: &str) -> Option<u8> {
+    let bytes = value.trim().as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_lowercase())
+    } else if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        Some(bytes[0].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Windows のドライブ表記（`X:\`・`\\?\X:\`・`\\.\X:\`）を外し、ドライブ文字（小文字）と相対パスを返す。
+/// UNC パス（`\\server\...`・`\\?\UNC\...`）や相対パスは対象にしない。
+fn strip_drive_root(path_lower: &str) -> Option<(u8, &str)> {
+    let rest = path_lower
+        .strip_prefix(r"\\?\")
+        .or_else(|| path_lower.strip_prefix(r"\\.\"))
+        .unwrap_or(path_lower);
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some((bytes[0], &rest[3..]))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<String> {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct CoTaskMemGuard(*mut u16);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0 as *const std::ffi::c_void) };
+            }
+        }
+    }
+
+    let hr_com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+    let _com = if hr_com == 0 || hr_com == 1 {
+        ComGuard(true)
+    } else if hr_com == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return None;
+    };
+
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw) };
+    let _mem = CoTaskMemGuard(raw);
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(raw, len)))
+    }
+}
+
+#[cfg(windows)]
+fn query_dos_device_volume(drive: u8) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let name = [drive.to_ascii_uppercase() as u16, b':' as u16, 0];
+    let mut buf = [0u16; 1024];
+    let len = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let n = (len as usize).min(buf.len());
+    let end = buf[..n].iter().position(|&unit| unit == 0).unwrap_or(n);
+    let target = String::from_utf16_lossy(&buf[..end]);
+    normalize_device_volume(&target)
+}
+
+#[cfg(windows)]
+fn install_root_from_known_folder(folder_id: &windows_sys::core::GUID) -> Option<InstallRoot> {
+    let raw = known_folder_path(folder_id)?;
+    let mut root = InstallRoot::from_path(&raw, None)?;
+    root.device_volume = query_dos_device_volume(root.drive);
+    Some(root)
+}
+
+#[cfg(windows)]
+fn detect_install_roots() -> InstallRoots {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+
+    let fallback_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|value| parse_system_drive(&value))
+        .unwrap_or(b'c');
+    let program_files = install_root_from_known_folder(&FOLDERID_ProgramFiles).or_else(|| {
+        let vol = query_dos_device_volume(fallback_drive);
+        InstallRoot::new(fallback_drive, vol, "program files")
+    });
+    let program_files_x86 =
+        install_root_from_known_folder(&FOLDERID_ProgramFilesX86).or_else(|| {
+            let vol = query_dos_device_volume(fallback_drive);
+            InstallRoot::new(fallback_drive, vol, "program files (x86)")
+        });
+    InstallRoots {
+        program_files,
+        program_files_x86,
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_install_roots() -> InstallRoots {
+    InstallRoots::default_for_drive(b'c', None)
+}
+
+fn current_install_roots() -> &'static InstallRoots {
+    static ROOTS: OnceLock<InstallRoots> = OnceLock::new();
+    ROOTS.get_or_init(detect_install_roots)
+}
+
+fn is_valid_install_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.ends_with('\\')
+        && !rel
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// 指定したインストール先ルートの配下（`Program Files\WindowsApps`・`Program Files (x86)`・`Program Files`）
+/// にパスがあれば、その区分名を返す。ドライブ直下の `X:\WindowsApps\` や対象外ドライブ、
+/// 相対パス・UNC パス・`..` や `.` を含むパス・末尾が区切り文字のパスは対象にしない。
+fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str> {
+    let normalized = normalize_path_separators(id);
+    if !normalized.contains(['\\', '/']) {
+        return None;
+    }
+    let lower = normalized.replace('/', "\\").to_ascii_lowercase();
+    if let Some(pf) = roots.program_files.as_ref() {
+        if let Some(rel) = pf.strip_under(&lower, Some("windowsapps")) {
+            return is_valid_install_rel(rel).then_some("WindowsApps");
+        }
+    }
+    let x86_distinct = match (roots.program_files_x86.as_ref(), roots.program_files.as_ref()) {
+        (Some(x86), Some(pf)) => x86 != pf,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if x86_distinct {
+        if let Some(x86) = roots.program_files_x86.as_ref() {
+            if let Some(rel) = x86.strip_under(&lower, None) {
+                return is_valid_install_rel(rel).then_some("ProgramFilesX86");
+            }
+        }
+    }
+    if let Some(pf) = roots.program_files.as_ref() {
+        if let Some(rel) = pf.strip_under(&lower, None) {
+            return is_valid_install_rel(rel).then_some("ProgramFiles");
+        }
+    }
+    None
+}
+
+/// パスがシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
+/// Program Files・Program Files (x86)・Program Files\WindowsApps 配下にあれば、その区分名を返す。
+/// ドライブ直下の `X:\WindowsApps\` や別ドライブ、相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
+pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+    install_location_with(id, current_install_roots())
+}
+
+/// 発行元 ID をそのまま残してよい既知の Store / MSIX 発行元 ID（小文字）。
+const KNOWN_STORE_PUBLISHER_IDS: &[&str] = &[
+    // Microsoft Corporation（Teams・Edge・Microsoft 製ストアアプリ）
+    "8wekyb3d8bbwe",
+    // Microsoft Windows（Windows 同梱のストアアプリ・システム部品）
+    "cw5n1h2txyewy",
+    // Skype（Microsoft Store 版 Skype）
+    "kzf8qxf38zg5c",
+    // Slack（Microsoft Store 版）
+    "8she8kybcnzg4",
+    // Slack（MSIX 版）
+    "8yrtsj140pw4g",
+];
+
+/// 既知外の発行元 ID を置き換える固定の語。
+const STORE_PUBLISHER_PLACEHOLDER: &str = "publisher";
+
+/// Store / MSIX のパッケージ名部分（`Identity/@Name`）の書式に合うか。
+fn is_store_identity_name(name: &str) -> bool {
+    name.len() >= 3
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+/// Store / MSIX の発行元 ID（13 文字の ASCII 英数字）の書式に合うか。
+fn is_store_publisher_id(id: &str) -> bool {
+    id.len() == 13 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// 発行元 ID が既知であればそのまま返し、既知外の 13 文字の発行元 ID は固定の語へ置き換える。
+/// 正規化済みの固定の語 `"publisher"` も冪等に受け入れる。
+fn normalize_store_publisher_id(pub_id: &str) -> Option<&str> {
+    if pub_id == STORE_PUBLISHER_PLACEHOLDER || KNOWN_STORE_PUBLISHER_IDS.contains(&pub_id) {
+        Some(pub_id)
+    } else if is_store_publisher_id(pub_id) {
+        Some(STORE_PUBLISHER_PLACEHOLDER)
+    } else {
+        None
+    }
+}
+
+/// Store / MSIX のパッケージバージョン（4 節の十進数）の書式に合うか。
+fn is_store_package_version(version: &str) -> bool {
+    let mut count = 0;
+    for part in version.split('.') {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+/// 文字列（小文字）が Windows Store / MSIX のパッケージファミリ名またはパッケージ完全名であれば、
+/// 既知の発行元 ID 以外を固定の語 `publisher` に置き換えた名前を返す。
+fn normalize_store_package_name(lower: &str) -> Option<String> {
+    if !is_safe_app_chars(lower) || lower.ends_with(".exe") {
+        return None;
+    }
+    let parts: Vec<&str> = lower.split('_').collect();
+    match parts.as_slice() {
+        // パッケージファミリ名: <Name>_<PublisherId>（または正規化済みの <Name>_publisher）
+        [name, pub_id] if is_store_identity_name(name) => {
+            let normalized_pub = normalize_store_publisher_id(pub_id)?;
+            Some(format!("{name}_{normalized_pub}"))
+        }
+        // パッケージ完全名: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>
+        [name, version, arch, resource, pub_id]
+            if is_store_identity_name(name)
+                && is_store_package_version(version)
+                && matches!(*arch, "x86" | "x64" | "arm" | "arm64" | "neutral")
+                && resource
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) =>
+        {
+            let normalized_pub = normalize_store_publisher_id(pub_id)?;
+            Some(format!(
+                "{name}_{version}_{arch}_{resource}_{normalized_pub}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn safe_app_name_with(id: &str, roots: &InstallRoots) -> String {
+    let normalized = normalize_path_separators(id);
+    if !normalized.contains(['\\', '/']) {
+        let lower = normalized.to_ascii_lowercase();
+        if !lower.ends_with(".exe") && is_safe_app_chars(&lower) {
+            for &(prefix, canonical) in CANONICAL_PACKAGES {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    if !rest.is_empty() {
+                        return canonical.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(known) = known_exe_name(&lower) {
+            return known.to_string();
+        }
+        if let Some(pkg) = normalize_store_package_name(&lower) {
+            return pkg;
+        }
+        return "other".to_string();
+    }
+    let base = normalized
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(known) = known_exe_name(&base) {
+        return known.to_string();
+    }
+    if install_location_with(&normalized, roots).is_some() && is_safe_app_chars(&base) {
+        return base;
+    }
+    "other".to_string()
+}
+
+/// ログや会議検出の記録に残すアプリ名、または `"other"`。
+///
+/// - 既知の会議アプリ・ブラウザ・診断用の既知プロセス・Kiroscribe 自身の実行ファイル名、および既知ストアアプリの正規化名は、置き場所によらず残す
+/// - それ以外のアプリは、次の両方を満たす場合だけ実行ファイル名（小文字）またはストアアプリのパッケージ名（小文字）を残す
+///   - 置き場所がシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
+///     `Program Files`・`Program Files (x86)`・`Program Files\WindowsApps` 配下にある、またはストアアプリのパッケージ名である
+///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成されている
+/// - ストアアプリのパッケージ名のうち、既知の発行元 ID 以外は固定の語 `publisher` に置き換える
+/// - それ以外は `"other"` にまとめ、フルパス・利用者名・利用者のフォルダ配下のアプリ名は残さない
+pub fn safe_app_name(id: &str) -> String {
+    safe_app_name_with(id, current_install_roots())
+}
+
+/// 発生源で置き場所を検証済みのアプリ名（`v: 2` のログ行や `MeetingRecord`）を再検証する。
+///
+/// パス区切りを含む場合は [`safe_app_name`] で置き場所から判定し直す。
+/// 単体名の場合は既知アプリ・既知ストアアプリの正規化名・ストアアプリのパッケージ名、
+/// または ASCII の英数字と `.` `_` `-` だけで構成された名前だけを小文字で残す。
+pub fn safe_recorded_app_name(name: &str) -> String {
+    if has_path_structure(name) {
+        return safe_app_name(name);
+    }
+    let normalized = safe_app_name(name);
+    if normalized != "other" {
+        return normalized;
+    }
+    let lower = name.to_ascii_lowercase();
+    if is_safe_app_chars(&lower) {
+        lower
+    } else {
+        "other".to_string()
+    }
+}
+
+/// 自分自身の実行ファイル名を、記録に残す安全な固定名へ変換する。
+pub fn safe_own_exe(id: &str) -> &'static str {
+    match exe_name(id).as_str() {
+        "kiroscribe.exe" => "kiroscribe.exe",
+        "kiroscribe" => "kiroscribe",
+        _ => "self",
+    }
+}
+
 /// 対象のサイトのホスト名から、会議のサービスを返す。
 pub fn service_of_host(host: &str) -> Option<MeetingApp> {
     match host {
@@ -259,6 +812,7 @@ pub fn service_of_host(host: &str) -> Option<MeetingApp> {
         "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft" => {
             Some(MeetingApp::Teams)
         }
+        crate::browser_signals::ZOOM_SUBDOMAIN_HOST => Some(MeetingApp::Zoom),
         host if crate::browser_signals::is_target_host(host) && host.ends_with(".zoom.us") => {
             Some(MeetingApp::Zoom)
         }
@@ -275,12 +829,15 @@ pub struct TabKey {
 }
 
 /// 検出した会議。`via_browser` なら拡張機能の通知で見たタブの会議。
+/// `capture_only` は、入力デバイスの録音セッションだけを根拠にした検出であることを表す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Detection {
     pub app: MeetingApp,
     pub via_browser: bool,
     /// ブラウザの会議なら、そのタブ。
     pub tab: Option<TabKey>,
+    /// 録音セッションだけを根拠にした検出か。
+    pub capture_only: bool,
 }
 
 impl Detection {
@@ -290,6 +847,17 @@ impl Detection {
             app,
             via_browser: false,
             tab: None,
+            capture_only: false,
+        }
+    }
+
+    /// 入力デバイスの録音セッションだけを根拠にしたデスクトップの会議アプリでの会議。
+    pub fn capture_only(app: MeetingApp) -> Self {
+        Self {
+            app,
+            via_browser: false,
+            tab: None,
+            capture_only: true,
         }
     }
 
@@ -299,6 +867,7 @@ impl Detection {
             app,
             via_browser: true,
             tab: Some(tab),
+            capture_only: false,
         }
     }
 }
@@ -365,7 +934,11 @@ impl MeetingCandidate {
         match self.identity {
             MeetingIdentity::Desktop(app) => {
                 debug_assert_eq!(app, self.service);
-                Detection::desktop(self.service)
+                if self.source == SignalSource::Capture {
+                    Detection::capture_only(self.service)
+                } else {
+                    Detection::desktop(self.service)
+                }
             }
             MeetingIdentity::Tab(tab) => Detection::in_browser(self.service, tab),
         }
@@ -519,9 +1092,25 @@ pub fn choose_candidate(candidates: &[MeetingCandidate]) -> Option<MeetingCandid
         })
 }
 
+/// 選んだ候補が、録音セッションだけを根拠にしているか。
+/// 同じサービスに録音セッション以外の候補（ConsentStore、Zoom の会議の窓、拡張機能の通知など）があるときは偽。
+fn is_capture_only(chosen: MeetingCandidate, candidates: &[MeetingCandidate]) -> bool {
+    chosen.source == SignalSource::Capture
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.service == chosen.service && candidate.source != SignalSource::Capture)
+}
+
+fn detect_from_candidates(candidates: &[MeetingCandidate]) -> Option<Detection> {
+    let chosen = choose_candidate(candidates)?;
+    let mut detection = chosen.to_detection();
+    detection.capture_only = is_capture_only(chosen, candidates);
+    Some(detection)
+}
+
 /// いま会議が始まっているかどうか。`own_exe` は自分自身（録音中の Kiroscribe）を除外するためのパス。
 pub fn detect(observation: &Observation, own_exe: Option<&str>) -> Option<Detection> {
-    choose_candidate(&meeting_candidates(observation, own_exe)).map(MeetingCandidate::to_detection)
+    detect_from_candidates(&meeting_candidates(observation, own_exe))
 }
 
 /// 同じサービスの候補で、始まった会議を続けてよいか。
@@ -535,17 +1124,26 @@ pub fn same_service_continues(meeting: &Detection, candidates: &[MeetingCandidat
         || choose_candidate(candidates).is_some_and(|candidate| candidate.service == meeting.app)
 }
 
+/// 始まった会議を、録音セッション以外の候補で続けられるか。
+fn non_capture_continues(meeting: &Detection, candidates: &[MeetingCandidate]) -> bool {
+    let own_desktop = !meeting.via_browser
+        && candidates.iter().any(|candidate| {
+            candidate.source != SignalSource::Capture
+                && matches!(candidate.identity, MeetingIdentity::Desktop(identity) if identity == meeting.app)
+        });
+    own_desktop
+        || choose_candidate(candidates).is_some_and(|candidate| {
+            candidate.source != SignalSource::Capture && candidate.service == meeting.app
+        })
+}
+
 fn desktop_candidate(candidates: &[MeetingCandidate], app: MeetingApp) -> bool {
     candidates
         .iter()
         .any(|candidate| matches!(candidate.identity, MeetingIdentity::Desktop(identity) if identity == app))
 }
 
-/// 始まった会議が続いているか。
-/// ブラウザの会議は、始めたタブの候補（同じサービス）がある間。
-/// デスクトップの会議は、そのアプリの候補（マイクの使用、録音セッション、Slack のログ、Zoom の会議の窓）がある間。
-pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
-    let found = meeting_candidates(observation, own_exe);
+fn still_active_in_candidates(found: &[MeetingCandidate], meeting: &Detection) -> bool {
     if meeting.via_browser {
         let Some(tab) = meeting.tab else {
             return false;
@@ -555,8 +1153,15 @@ pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Opt
                 && matches!(candidate.identity, MeetingIdentity::Tab(key) if key == tab)
         })
     } else {
-        desktop_candidate(&found, meeting.app)
+        desktop_candidate(found, meeting.app)
     }
+}
+
+/// 始まった会議が続いているか。
+/// ブラウザの会議は、始めたタブの候補（同じサービス）がある間。
+/// デスクトップの会議は、そのアプリの候補（マイクの使用、録音セッション、Slack のログ、Zoom の会議の窓）がある間。
+pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Option<&str>) -> bool {
+    still_active_in_candidates(&meeting_candidates(observation, own_exe), meeting)
 }
 
 /// 会議の開始・終了を確定するまでの段階（[`MeetingTracker::phase`]）。
@@ -640,14 +1245,13 @@ pub struct Diagnosis {
     pub app: Option<MeetingApp>,
 }
 
-/// 記録やログに残すアプリの名前: パスなら実行ファイルの名前だけ（利用者の名前を含むフルパスは残さない）、
-/// パッケージ名ならそのまま。
+/// 記録やログに残すアプリの名前。
+/// 既知の会議アプリ・ブラウザ・診断用の既知プロセス・Kiroscribe 自身・既知パッケージのほか、
+/// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下、
+/// またはストアアプリのパッケージ（既知の発行元 ID 以外は `publisher` に置換）で
+/// ASCII 英数字と `.` `_` `-` だけの名前を残し、それ以外は `"other"` を返す。
 pub fn app_name(id: &str) -> String {
-    if id.contains(['\\', '/']) {
-        exe_name(id)
-    } else {
-        id.to_string()
-    }
+    safe_app_name(id)
 }
 
 /// 判定の様子を調べる（判定そのものは [`detect`] と同じ）。
@@ -685,22 +1289,48 @@ pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeetingEvent {
-    Started(MeetingApp),
+    /// 会議の開始を確定した。`capture_only` が真のときは、録音セッションだけを根拠にしている。
+    Started {
+        app: MeetingApp,
+        capture_only: bool,
+    },
     Ended(MeetingApp),
+}
+
+impl MeetingEvent {
+    /// 通常の根拠で開始を確定した会議。
+    pub fn started(app: MeetingApp) -> Self {
+        Self::Started {
+            app,
+            capture_only: false,
+        }
+    }
+
+    /// 録音セッションだけを根拠に開始を確定した会議。
+    pub fn started_capture_only(app: MeetingApp) -> Self {
+        Self::Started {
+            app,
+            capture_only: true,
+        }
+    }
 }
 
 /// 検出結果の揺れを吸収して、会議の開始・終了を確定させる。
 ///
 /// - 開始: 同じ会議が `start_confirm_ms` 続いたら（一瞬マイクを使っただけでは反応しない）
-/// - 終了: 会議が見えなくなってから `end_grace_ms` たったら（タブの切り替えや一時的な中断では終わらせない）
-/// - 切り替え: 会議が見えなくなって `end_grace_ms` たたないうちに、別のアプリの会議が `start_confirm_ms` 続いたら、
+/// - 終了: 会議が見えなくなってから `end_grace_ms` たったら（録音セッションだけを根拠にした会議を
+///   録音している間は `capture_only_end_grace_ms`）
+/// - 切り替え: 終了の猶予がたたないうちに、別のアプリの会議が `start_confirm_ms` 続いたら、
 ///   前の会議の終了を知らせ、次の回に新しい会議の開始を知らせる（別の会議を、前の会議の続きにしない）
 #[derive(Debug, Clone)]
 pub struct MeetingTracker {
     pub start_confirm_ms: i64,
     pub end_grace_ms: i64,
+    pub capture_only_end_grace_ms: i64,
     candidate: Option<(Detection, i64)>,
     active: Option<Detection>,
+    /// 自動検出でいま録音中の会議アプリ（録音セッションだけを根拠にした会議の 5 分の猶予を当てはめる対象）。
+    recording_app: Option<MeetingApp>,
     last_seen_ms: i64,
     /// 最後に調べた時刻
     last_tick_ms: i64,
@@ -717,9 +1347,11 @@ impl Default for MeetingTracker {
     fn default() -> Self {
         Self {
             start_confirm_ms: 4_000,
-            end_grace_ms: 20_000,
+            end_grace_ms: DEFAULT_END_GRACE_MS,
+            capture_only_end_grace_ms: CAPTURE_ONLY_END_GRACE_MS,
             candidate: None,
             active: None,
+            recording_app: None,
             last_seen_ms: 0,
             last_tick_ms: 0,
             last_capture: None,
@@ -735,6 +1367,26 @@ impl MeetingTracker {
         self.active
     }
 
+    /// 自動検出（録音前の確認で「録音する」を選んだ場合を含む）でいま録音中の会議アプリを設定する。
+    /// 録音セッションだけを根拠にした会議の 5 分の終了猶予は、この会議を録音している間だけ当てはめる。
+    pub fn set_recording_app(&mut self, app: Option<MeetingApp>) {
+        self.recording_app = app;
+    }
+
+    fn grace_for(&self, active: Detection) -> i64 {
+        if active.capture_only && self.recording_app == Some(active.app) {
+            self.capture_only_end_grace_ms
+        } else {
+            self.end_grace_ms
+        }
+    }
+
+    /// 進行中の会議に当てはまる終了の猶予（進行中がなければ通常の猶予）。
+    pub fn active_end_grace_ms(&self) -> i64 {
+        self.active
+            .map_or(self.end_grace_ms, |active| self.grace_for(active))
+    }
+
     /// `detected` はいま検出した会議、`continuing` は進行中の会議がまだ続いているか。
     /// 観測から呼ぶときは、[`still_active`] と [`same_service_continues`] のどちらが真でも真にする。
     pub fn tick(
@@ -748,6 +1400,14 @@ impl MeetingTracker {
             // 進行中の会議が続いている（同じアプリの会議がまた見えたときも、続きとみなす）。
             // その間に別の会議が見えても、新しい会議の開始にはしない
             if continuing || detected.is_some_and(|detection| detection.app == active.app) {
+                if active.capture_only
+                    && detected
+                        .is_some_and(|detection| detection.app == active.app && !detection.capture_only)
+                {
+                    if let Some(current) = self.active.as_mut() {
+                        current.capture_only = false;
+                    }
+                }
                 self.last_seen_ms = now_ms;
                 self.candidate = None;
                 return None;
@@ -758,14 +1418,20 @@ impl MeetingTracker {
                 (Some(detection), Some((candidate, since))) if candidate.app == detection.app => {
                     if now_ms - since >= self.start_confirm_ms {
                         self.active = None;
+                        if self.recording_app == Some(active.app) {
+                            self.recording_app = None;
+                        }
                         return Some(MeetingEvent::Ended(active.app));
                     }
                 }
                 (Some(detection), _) => self.candidate = Some((detection, now_ms)),
                 (None, _) => self.candidate = None,
             }
-            if now_ms - self.last_seen_ms >= self.end_grace_ms {
+            if now_ms - self.last_seen_ms >= self.grace_for(active) {
                 self.active = None;
+                if self.recording_app == Some(active.app) {
+                    self.recording_app = None;
+                }
                 return Some(MeetingEvent::Ended(active.app));
             }
             return None;
@@ -778,7 +1444,10 @@ impl MeetingTracker {
                         self.active = Some(detection);
                         self.last_seen_ms = now_ms;
                         self.candidate = None;
-                        return Some(MeetingEvent::Started(detection.app));
+                        return Some(MeetingEvent::Started {
+                            app: detection.app,
+                            capture_only: detection.capture_only,
+                        });
                     }
                     None
                 }
@@ -836,10 +1505,15 @@ impl MeetingTracker {
             &owned
         };
         let found = meeting_candidates(observation, own_exe);
-        let detected = choose_candidate(&found).map(MeetingCandidate::to_detection);
+        let detected = detect_from_candidates(&found);
         let continuing = self.active.is_some_and(|active| {
-            still_active(observation, &active, own_exe) || same_service_continues(&active, &found)
+            still_active_in_candidates(&found, &active) || same_service_continues(&active, &found)
         });
+        if let Some(active) = self.active.as_mut() {
+            if active.capture_only && non_capture_continues(active, &found) {
+                active.capture_only = false;
+            }
+        }
         self.tick(detected, continuing, now_ms)
     }
 
@@ -974,14 +1648,15 @@ pub mod windows_observer {
             .collect()
     }
 
-    pub(crate) fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
+    /// プロセスの実行ファイルのフルパスを返す（ログには直接書かず、呼び出し側で [`super::safe_app_name`] を通す）。
+    pub(crate) fn process_image_path(pid: u32, cache: &mut HashMap<u32, String>) -> String {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        if let Some(name) = cache.get(&pid) {
-            return name.clone();
+        if let Some(path) = cache.get(&pid) {
+            return path.clone();
         }
         struct Opened(HANDLE);
         impl Drop for Opened {
@@ -991,7 +1666,7 @@ pub mod windows_observer {
                 }
             }
         }
-        let mut name = String::new();
+        let mut path = String::new();
         unsafe {
             let opened = Opened(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
             if !opened.0.is_null() {
@@ -1005,12 +1680,16 @@ pub mod windows_observer {
                 ) != 0
                 {
                     let n = (size as usize).min(buf.len());
-                    name = exe_name(&String::from_utf16_lossy(&buf[..n]));
+                    path = String::from_utf16_lossy(&buf[..n]);
                 }
             }
         }
-        cache.insert(pid, name.clone());
-        name
+        cache.insert(pid, path.clone());
+        path
+    }
+
+    pub(crate) fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
+        exe_name(&process_image_path(pid, cache))
     }
 
     struct ListedWindow {
@@ -1335,7 +2014,7 @@ mod tests {
         );
         assert_eq!(
             (other.verdict, other.mic_in_use.clone()),
-            (Verdict::NoMeetingApp, vec!["audacity.exe".to_string()])
+            (Verdict::NoMeetingApp, vec!["other".to_string()])
         );
 
         let tabs = Observation {
@@ -1377,7 +2056,7 @@ mod tests {
         );
         assert_eq!(
             slack_mic.mic_in_use,
-            vec!["com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()]
+            vec!["com.tinyspeck.slackdesktop_package".to_string()]
         );
 
         let mut fallback = Observation {
@@ -1620,7 +2299,7 @@ mod tests {
         assert_eq!(t.observe(&in_meet, None, 0), None);
         assert_eq!(
             t.observe(&in_meet, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+            Some(MeetingEvent::started(MeetingApp::GoogleMeet))
         );
         assert_eq!(t.observe(&in_meet, None, 10_000), None);
         assert_eq!(t.observe(&left, None, 12_000), None);
@@ -1639,7 +2318,7 @@ mod tests {
         assert_eq!(t.tick(meet, false, 2_000), None);
         assert_eq!(
             t.tick(meet, false, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+            Some(MeetingEvent::started(MeetingApp::GoogleMeet))
         );
         assert_eq!(app(t.active()), Some(MeetingApp::GoogleMeet));
         assert_eq!(t.tick(meet, true, 6_000), None, "開始は一度だけ");
@@ -1655,7 +2334,7 @@ mod tests {
         assert_eq!(t.tick(slack, false, 4_000), None, "途切れたら数え直す");
         assert_eq!(
             t.tick(slack, false, 8_000),
-            Some(MeetingEvent::Started(MeetingApp::SlackHuddle))
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
         );
     }
 
@@ -1787,7 +2466,7 @@ mod tests {
         assert_eq!(tracker.observe(&window_only, None, 0), None);
         assert_eq!(
             tracker.observe(&window_only, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Zoom))
+            Some(MeetingEvent::started(MeetingApp::Zoom))
         );
 
         let mut with_slack = window_only.clone();
@@ -1848,11 +2527,14 @@ mod tests {
     }
 
     /// ConsentStore が使用中を示さなくても、Active の録音セッションで会議を始める。
-    /// Inactive のまま残るセッションでは始めない。Active でなくなれば、20 秒後に終わる。
-    /// 20 秒より短い Inactive では終わらない。
+    /// Inactive のまま残るセッションでは始めない。録音セッションだけを根拠にした会議は、
+    /// 録音していないあいだは 20 秒で終わり、録音中だけ 5 分の終了猶予を使う（5 分未満のミュートでは終わらない）。
     // [MTG-064][MTG-007][MTG-008][MTG-055]
     #[test]
     fn an_active_capture_session_starts_a_meeting_without_consent_store() {
+        assert_eq!(DEFAULT_END_GRACE_MS, 20_000);
+        assert_eq!(CAPTURE_ONLY_END_GRACE_MS, 300_000);
+
         let stale = Observation {
             mic_users: vec![mic("discord.exe", false)],
             ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
@@ -1867,8 +2549,8 @@ mod tests {
         };
         assert_eq!(
             detect(&active, None),
-            found(MeetingApp::Discord, false),
-            "ConsentStore が使用中でなくても Active なら会議"
+            Some(Detection::capture_only(MeetingApp::Discord)),
+            "ConsentStore が使用中でなくても Active なら録音セッションだけの会議"
         );
         assert_eq!(
             diagnose(&active, None).verdict.describe(),
@@ -1877,28 +2559,226 @@ mod tests {
         assert_eq!(tracker.observe(&active, None, 10_000), None);
         assert_eq!(
             tracker.observe(&active, None, 14_000),
-            Some(MeetingEvent::Started(MeetingApp::Discord))
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
         );
 
         let quiet = Observation {
             mic_users: vec![mic("discord.exe", false)],
             ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
         };
+        // 録音していないあいだ（未回答・拒否・閉じる・取り下げ）は、通常の 20 秒で終わる
         assert_eq!(
-            tracker.observe(&quiet, None, 16_000),
+            tracker.observe(&quiet, None, 14_000 + DEFAULT_END_GRACE_MS - 2_000),
             None,
-            "短い Inactive では終わらない"
+            "20 秒未満では終わらない"
         );
         assert_eq!(
-            tracker.observe(&active, None, 20_000),
-            None,
-            "Active に戻れば続く"
-        );
-        assert_eq!(tracker.observe(&quiet, None, 22_000), None);
-        assert_eq!(
-            tracker.observe(&quiet, None, 42_000),
+            tracker.observe(&quiet, None, 14_000 + DEFAULT_END_GRACE_MS),
             Some(MeetingEvent::Ended(MeetingApp::Discord)),
-            "Active でなくなってから 20 秒で終わる"
+            "録音していないあいだは 20 秒で終わる"
+        );
+
+        // 5 分以内に再び Active になれば、新しい会議として開始が確定する
+        let rejoined_at = 14_000 + DEFAULT_END_GRACE_MS + 6_000;
+        assert_eq!(tracker.observe(&active, None, rejoined_at), None);
+        assert_eq!(
+            tracker.observe(&active, None, rejoined_at + 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord)),
+            "20 秒の終了後に再び Active になれば新しい会議にする"
+        );
+
+        // 別のアプリを録音中でも、Discord の猶予は 5 分へ延ばさない
+        let started_at = rejoined_at + 4_000;
+        tracker.set_recording_app(Some(MeetingApp::Zoom));
+        assert_eq!(
+            tracker.observe(&quiet, None, started_at + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Discord)),
+            "別アプリの録音中は 20 秒で終わる"
+        );
+
+        // Discord を録音中のあいだだけ、5 分の猶予を使う
+        let call_start = started_at + DEFAULT_END_GRACE_MS + 6_000;
+        assert_eq!(tracker.observe(&active, None, call_start), None);
+        assert_eq!(
+            tracker.observe(&active, None, call_start + 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
+        let recorded_at = call_start + 4_000;
+        assert_eq!(
+            tracker.observe(&quiet, None, recorded_at + DEFAULT_END_GRACE_MS),
+            None,
+            "録音中は 20 秒では終わらない"
+        );
+        assert_eq!(
+            tracker.observe(&quiet, None, recorded_at + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            None,
+            "録音中は 5 分未満の Inactive（ミュート）では終わらない"
+        );
+        assert_eq!(
+            tracker.observe(&active, None, recorded_at + CAPTURE_ONLY_END_GRACE_MS - 1_000),
+            None,
+            "5 分以内に Active に戻れば続く"
+        );
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
+
+        let last_active = recorded_at + CAPTURE_ONLY_END_GRACE_MS - 1_000;
+        assert_eq!(tracker.observe(&quiet, None, last_active + 2_000), None);
+        assert_eq!(
+            tracker.observe(&quiet, None, last_active + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            None,
+            "5 分未満では終わらない"
+        );
+        assert_eq!(
+            tracker.observe(&quiet, None, last_active + CAPTURE_ONLY_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Discord)),
+            "録音中は Active でなくなってから 5 分で終わる"
+        );
+
+        // 録音を止めたあとは、再び 20 秒の猶予に戻る
+        let after_stop = last_active + CAPTURE_ONLY_END_GRACE_MS + 6_000;
+        assert_eq!(tracker.observe(&active, None, after_stop), None);
+        assert_eq!(
+            tracker.observe(&active, None, after_stop + 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
+        let muted_at = after_stop + 4_000;
+        assert_eq!(
+            tracker.observe(&quiet, None, muted_at + DEFAULT_END_GRACE_MS + 10_000),
+            None,
+            "録音中は 20 秒を超えても続く"
+        );
+        tracker.set_recording_app(None);
+        assert_eq!(
+            tracker.observe(&quiet, None, muted_at + DEFAULT_END_GRACE_MS + 12_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord)),
+            "録音を止めたあとは 20 秒の猶予に戻る"
+        );
+    }
+
+    /// 録音セッション以外の根拠（ConsentStore、Zoom の会議の窓、Slack のログ）がある会議は、
+    /// 録音中であっても終了の猶予を 20 秒のままにする。
+    /// 録音セッションだけの会議でも、終了の猶予のあいだに別のアプリの会議が始まれば 4 秒で切り替わる。
+    // [MTG-008][MTG-010][MTG-064]
+    #[test]
+    fn non_capture_only_meetings_keep_the_twenty_second_grace() {
+        // Discord でも ConsentStore が使用中なら、録音中でも通常の 20 秒の猶予
+        let discord_mic = Observation {
+            mic_users: vec![mic("discord.exe", true)],
+            ..with_capture(opened(vec![snap("discord.exe", "active")]))
+        };
+        assert_eq!(
+            detect(&discord_mic, None),
+            Some(Detection::desktop(MeetingApp::Discord))
+        );
+        let mut tracker = MeetingTracker::default();
+        tracker.observe(&discord_mic, None, 0);
+        assert_eq!(
+            tracker.observe(&discord_mic, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::Discord))
+        );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
+        // ConsentStore が先に切れて録音セッションだけ 1 回残っても、5 分の猶予へは変えない
+        let capture_tail = Observation {
+            mic_users: vec![mic("discord.exe", false)],
+            ..with_capture(opened(vec![snap("discord.exe", "active")]))
+        };
+        assert_eq!(tracker.observe(&capture_tail, None, 6_000), None);
+        assert!(!tracker.active().unwrap().capture_only);
+        let quiet = Observation {
+            mic_users: vec![mic("discord.exe", false)],
+            ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
+        };
+        assert_eq!(tracker.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS - 2_000), None);
+        assert_eq!(
+            tracker.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+
+        // 録音セッションだけで始まり録音中でも、途中で ConsentStore が加われば 20 秒の猶予に戻る
+        let mut upgraded = MeetingTracker::default();
+        upgraded.observe(&capture_tail, None, 0);
+        assert_eq!(
+            upgraded.observe(&capture_tail, None, 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        upgraded.set_recording_app(Some(MeetingApp::Discord));
+        assert_eq!(upgraded.observe(&discord_mic, None, 6_000), None);
+        assert!(!upgraded.active().unwrap().capture_only);
+        assert_eq!(
+            upgraded.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+
+        // Zoom で会議の窓と録音セッションの両方があるときは、録音セッションだけとはみなさない
+        let zoom_both = Observation {
+            zoom_meeting_window: true,
+            ..with_capture(opened(vec![snap("zoom.exe", "active")]))
+        };
+        assert_eq!(
+            detect(&zoom_both, None),
+            Some(Detection::desktop(MeetingApp::Zoom))
+        );
+        let mut zoom = MeetingTracker::default();
+        zoom.observe(&zoom_both, None, 0);
+        assert_eq!(
+            zoom.observe(&zoom_both, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::Zoom))
+        );
+        zoom.set_recording_app(Some(MeetingApp::Zoom));
+        let empty = with_capture(opened(vec![]));
+        assert_eq!(
+            zoom.observe(&empty, None, 4_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
+
+        // Slack のログの会議も通常の 20 秒の猶予
+        let slack_join = Observation {
+            slack: Some(crate::slack_log::SlackView::log_room(
+                crate::slack_log::SlackLineKind::Join,
+                "[11/28/26, 13:22:33:760]",
+                true,
+            )),
+            ..Observation::default()
+        };
+        let slack_leave = Observation {
+            slack: Some(crate::slack_log::SlackView::log_room(
+                crate::slack_log::SlackLineKind::Leave,
+                "[11/28/26, 13:40:26:408]",
+                true,
+            )),
+            ..Observation::default()
+        };
+        let mut slack = MeetingTracker::default();
+        slack.observe(&slack_join, None, 0);
+        assert_eq!(
+            slack.observe(&slack_join, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+        );
+        slack.set_recording_app(Some(MeetingApp::SlackHuddle));
+        assert_eq!(
+            slack.observe(&slack_leave, None, 4_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
+
+        // 録音セッションだけの Discord が終了待ちのあいだに Slack が始まれば、5 分を待たずに切り替わる
+        let discord_capture = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let mut switched = MeetingTracker::default();
+        switched.observe(&discord_capture, None, 0);
+        assert_eq!(
+            switched.observe(&discord_capture, None, 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        switched.set_recording_app(Some(MeetingApp::Discord));
+        assert_eq!(switched.observe(&slack_join, None, 10_000), None);
+        assert_eq!(
+            switched.observe(&slack_join, None, 14_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+        assert_eq!(
+            switched.observe(&slack_join, None, 16_000),
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
         );
     }
 
@@ -1920,8 +2800,9 @@ mod tests {
         tracker.observe(&active, None, 0);
         assert_eq!(
             tracker.observe(&active, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Teams))
+            Some(MeetingEvent::started_capture_only(MeetingApp::Teams))
         );
+        tracker.set_recording_app(Some(MeetingApp::Teams));
         assert_eq!(tracker.observe(&failed, None, 6_000), None);
         assert_eq!(
             tracker.phase(),
@@ -1952,13 +2833,18 @@ mod tests {
         let gone = with_capture(opened(vec![]));
         assert_eq!(tracker.observe(&gone, None, 34_000), None);
         assert_eq!(
-            tracker.observe(&gone, None, 54_000),
+            tracker.observe(&gone, None, 32_000 + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&gone, None, 32_000 + CAPTURE_ONLY_END_GRACE_MS),
             Some(MeetingEvent::Ended(MeetingApp::Teams))
         );
     }
 
     /// 読み取りの失敗を 60 秒を超えて続けると、直前の Active は使わない。
-    /// そのあと 20 秒で会議は終わる。失敗の瞬間は、会議が無いことにはしない。
+    /// 録音セッションだけを根拠にした会議は、録音中ならそのあと 5 分、録音していなければ 20 秒で終わる。
+    /// 失敗の瞬間は、会議が無いことにはしない。
     // [MTG-064][MTG-008]
     #[test]
     fn a_capture_hold_expires_after_sixty_seconds() {
@@ -1969,8 +2855,9 @@ mod tests {
         tracker.observe(&active, None, 0);
         assert_eq!(
             tracker.observe(&active, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Discord))
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
         );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
         let at_limit = 4_000 + CAPTURE_HOLD_MS;
         assert_eq!(tracker.observe(&failed, None, at_limit), None);
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Discord));
@@ -1979,7 +2866,27 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Discord));
         assert!(tracker.judged(&failed).capture.is_none(), "期限のあとは分からない");
         assert_eq!(
-            tracker.observe(&failed, None, expired + 20_000),
+            tracker.observe(&failed, None, at_limit + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&failed, None, at_limit + CAPTURE_ONLY_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+
+        let mut unrecorded = MeetingTracker::default();
+        unrecorded.observe(&active, None, 0);
+        assert_eq!(
+            unrecorded.observe(&active, None, 4_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        assert_eq!(unrecorded.observe(&failed, None, at_limit), None);
+        assert_eq!(
+            unrecorded.observe(&failed, None, at_limit + DEFAULT_END_GRACE_MS - 2_000),
+            None
+        );
+        assert_eq!(
+            unrecorded.observe(&failed, None, at_limit + DEFAULT_END_GRACE_MS),
             Some(MeetingEvent::Ended(MeetingApp::Discord))
         );
     }
@@ -2021,7 +2928,7 @@ mod tests {
         fresh.observe(&with_capture(partial.clone()), None, 0);
         assert_eq!(
             fresh.observe(&with_capture(partial), None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Discord)),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord)),
             "読み残しでも Active なら始められる"
         );
     }
@@ -2041,8 +2948,9 @@ mod tests {
         tracker.observe(&active, None, 0);
         assert_eq!(
             tracker.observe(&active, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Discord))
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
         );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
         let during = 4_000 + CAPTURE_HOLD_MS;
         assert_eq!(
             tracker.observe(&with_capture(partial.clone()), None, during),
@@ -2064,13 +2972,17 @@ mod tests {
             "60 秒を過ぎた読み残しでは直前の Active を使わず、終了の猶予に入る"
         );
         assert_eq!(
-            tracker.observe(&with_capture(partial), None, expired + 20_000),
+            tracker.observe(&with_capture(partial.clone()), None, during + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&with_capture(partial), None, during + CAPTURE_ONLY_END_GRACE_MS),
             Some(MeetingEvent::Ended(MeetingApp::Discord))
         );
     }
 
     /// 4 秒続く前に Active でなくなれば、会議にしない。
-    /// 4 秒続けば、設定の音声入力の確認でも会議にする。
+    /// 4 秒続けば、設定の音声入力の確認でも録音セッションだけの会議として検出する。
     // [MTG-064][MTG-007]
     #[test]
     fn a_short_capture_is_not_a_meeting_and_four_seconds_is() {
@@ -2086,8 +2998,8 @@ mod tests {
         assert_eq!(held.observe(&active, None, 0), None);
         assert_eq!(
             held.observe(&active, None, 4_000),
-            Some(MeetingEvent::Started(MeetingApp::Discord)),
-            "4 秒続けば会議にする"
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord)),
+            "4 秒続けば録音セッションだけの会議にする"
         );
     }
 
@@ -2101,21 +3013,21 @@ mod tests {
                 &with_capture(opened(vec![snap("zoom.exe", "active")])),
                 None
             ),
-            found(MeetingApp::Zoom, false)
+            Some(Detection::capture_only(MeetingApp::Zoom))
         );
         assert_eq!(
             detect(
                 &with_capture(opened(vec![snap("cpthost.exe", "active")])),
                 None
             ),
-            found(MeetingApp::Zoom, false)
+            Some(Detection::capture_only(MeetingApp::Zoom))
         );
         assert_eq!(
             detect(
                 &with_capture(opened(vec![snap("discordptb.exe", "active")])),
                 None
             ),
-            found(MeetingApp::Discord, false)
+            Some(Detection::capture_only(MeetingApp::Discord))
         );
         assert_eq!(
             detect(
@@ -2155,7 +3067,7 @@ mod tests {
                 ])),
                 Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe")
             ),
-            found(MeetingApp::Discord, false),
+            Some(Detection::capture_only(MeetingApp::Discord)),
             "自分自身を除いても、Discord の Active は会議にする"
         );
 
@@ -2193,5 +3105,303 @@ mod tests {
         assert_eq!(exe_name(r"C:\A\Slack.EXE"), "slack.exe");
         assert_eq!(exe_name("/usr/bin/zoom"), "zoom");
         assert_eq!(exe_name("MSTeams_8wekyb3d8bbwe"), "msteams_8wekyb3d8bbwe");
+        assert_eq!(
+            exe_name(r"C:#Program Files#Google#Chrome#Application#Chrome.EXE"),
+            "chrome.exe"
+        );
+    }
+
+    /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の ASCII 名と
+    /// ストアアプリのパッケージ名（既知の発行元 ID 以外は `publisher` へ置換）だけを残し、
+    /// 別ドライブ・ドライブ直下の WindowsApps・利用者のフォルダ配下・非 ASCII/空白/記号を含む名前・不正なパスは `other` にまとめる。
+    // [LOG-005][LOG-009][MTG-058]
+    #[test]
+    fn safe_app_name_keeps_installed_ascii_and_store_packages_only() {
+        let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));
+
+        // 残すもの: システムドライブの Program Files / Program Files (x86) / Program Files\WindowsApps の配下で ASCII 英数字と . _ - だけ
+        for (input, expected) in [
+            (r"C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (
+                r"C:\Program Files (x86)\Vendor\Meet_Helper-2.1.exe",
+                "meet_helper-2.1.exe",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\app\MeetProc.exe",
+                "meetproc.exe",
+            ),
+            // パスの書式の違い（/ 区切り、ConsentStore の # 区切り、\\?\・\\.\・\Device\HarddiskVolume）
+            ("C:/Program Files/NewMeet/NewMeet.exe", "newmeet.exe"),
+            (r"C:#Program Files#NewMeet#NewMeet.exe", "newmeet.exe"),
+            (r"C:#Program Files (x86)#Vendor#App-1_0.exe", "app-1_0.exe"),
+            (
+                r"C:#Program Files#WindowsApps#Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe#App.exe",
+                "app.exe",
+            ),
+            (
+                r"##?#C:#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
+            (
+                r"##.#C:#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
+            (r"\\?\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (r"\\.\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (
+                r"\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+                "newmeet.exe",
+            ),
+            (
+                r"\Device\HarddiskVolume3\Program Files (x86)\Vendor\App-1_0.exe",
+                "app-1_0.exe",
+            ),
+            (
+                r"\Device\HarddiskVolume3\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe\App.exe",
+                "app.exe",
+            ),
+            (
+                r"#Device#HarddiskVolume3#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
+            // 既知アプリ・診断用の既知プロセスは利用者のフォルダや別ドライブでも残す
+            (
+                r"C:#Users#sample-user#AppData#Local#slack#slack.exe",
+                "slack.exe",
+            ),
+            (
+                r"D:\Program Files\Slack\slack.exe",
+                "slack.exe",
+            ),
+            (
+                r"C:\Users\sample-user\AppData\Local\Vendor\Update.exe",
+                "update.exe",
+            ),
+            // 既知ストアアプリとその正規化名
+            ("91750D7E.Slack_8she8kybcnzg4", "91750d7e.slack_package"),
+            ("91750d7e.slack_package", "91750d7e.slack_package"),
+            (
+                "com.tinyspeck.slackdesktop_8yrtsj140pw4g",
+                "com.tinyspeck.slackdesktop_package",
+            ),
+            (
+                "com.tinyspeck.slackdesktop_package",
+                "com.tinyspeck.slackdesktop_package",
+            ),
+            ("MSTeams_8wekyb3d8bbwe", "msteams_package"),
+            ("MSTeams_9x8y7z6w5v4u3", "msteams_package"),
+            ("msteams_package", "msteams_package"),
+            ("MicrosoftTeams_8wekyb3d8bbwe", "microsoftteams_package"),
+            ("microsoftteams_package", "microsoftteams_package"),
+            // 既知の発行元 ID を持つストアアプリのパッケージ名（発行元 ID ごと残す）
+            (
+                "Microsoft.Windows.VoiceRecorder_8wekyb3d8bbwe",
+                "microsoft.windows.voicerecorder_8wekyb3d8bbwe",
+            ),
+            (
+                "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                "microsoftwindows.client.cbs_cw5n1h2txyewy",
+            ),
+            (
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+            ),
+            (
+                "91750D7E.SlackBeta_8she8kybcnzg4",
+                "91750d7e.slackbeta_8she8kybcnzg4",
+            ),
+            (
+                "Microsoft.SkypeApp_kzf8qxf38zg5c",
+                "microsoft.skypeapp_kzf8qxf38zg5c",
+            ),
+            (
+                "Vendor.NewMeet_1.2.3.4_x64__8wekyb3d8bbwe",
+                "vendor.newmeet_1.2.3.4_x64__8wekyb3d8bbwe",
+            ),
+            // 自己署名など既知外の発行元 ID を持つ MSIX は、発行元 ID を固定の語 publisher に置き換える
+            (
+                "DevSample.MeetApp_9x8y7z6w5v4u3",
+                "devsample.meetapp_publisher",
+            ),
+            (
+                "devsample.meetapp_publisher",
+                "devsample.meetapp_publisher",
+            ),
+            (
+                "DevSample.MeetApp_1.0.0.0_x64__9x8y7z6w5v4u3",
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+            ),
+            (
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+                "devsample.meetapp_1.0.0.0_x64__publisher",
+            ),
+        ] {
+            assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
+            if !input.to_ascii_lowercase().contains("harddiskvolume") {
+                assert_eq!(safe_app_name(input), expected, "current roots: {input}");
+            }
+        }
+
+        // 自己署名 MSIX の発行元 ID は safe_recorded_app_name でも残らない
+        assert_eq!(
+            safe_recorded_app_name("DevSample.MeetApp_9x8y7z6w5v4u3"),
+            "devsample.meetapp_publisher"
+        );
+        assert_eq!(
+            safe_recorded_app_name("devsample.meetapp_publisher"),
+            "devsample.meetapp_publisher"
+        );
+
+        // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・
+        // 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
+        for rejected in [
+            r"D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"D:/Program Files/AcmeCustomer/custom-tool.exe",
+            r"D:#Program Files#AcmeCustomer#custom-tool.exe",
+            r"\\?\D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"\\.\D:\Program Files\AcmeCustomer\custom-tool.exe",
+            r"##?#D:#Program Files#AcmeCustomer#custom-tool.exe",
+            r"D:\Program Files (x86)\Vendor\custom-tool.exe",
+            r"D:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"C:\WindowsApps\x\custom-tool.exe",
+            r"C:#WindowsApps#x#custom-tool.exe",
+            r"\\?\C:\WindowsApps\x\custom-tool.exe",
+            r"C:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"D:\WindowsApps\x\custom-tool.exe",
+            r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"\Device\HarddiskVolume3\WindowsApps\x\custom-tool.exe",
+            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
+            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
+            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+            r"\\?\\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+            r"\??\C:\Program Files\NewMeet\NewMeet.exe",
+            r"C:\Users\sample-user\Apps\PrivateMeet.exe",
+            r"C:\Users\sample-user\AppData\Local\Programs\NewMeet\newmeet.exe",
+            r"C:\Users\sample-user\AppData\Roaming\NewMeet\newmeet.exe",
+            r"C:#Users#sample-user#AppData#Local#Secret#secret.exe",
+            r"C:\Users\sample-user\Program Files\spoof.exe",
+            r"C:\Users\sample-user\WindowsApps\spoof.exe",
+            r"C:\Program Files\..\Users\sample-user\secret.exe",
+            r"C:\Program Files\.\NewMeet\NewMeet.exe",
+            r"C:\Program Files\\NewMeet\NewMeet.exe",
+            r"\\server\share\Program Files\secret.exe",
+            r"\\?\UNC\server\share\Program Files\secret.exe",
+            r"D:\Tools\secret.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"Program Files\Vendor\relative.exe",
+            r"C:\Program FilesOther\Vendor\app.exe",
+            r"C:\Program Files\Vendor\My App.exe",
+            r"C:\Program Files\Vendor\会議アプリ.exe",
+            r"C:\Program Files\Vendor\app(1).exe",
+            r"C:\Program Files\Vendor\foo#bar.exe",
+            r"C:\Program Files\Vendor\",
+            r"C:\Program Files\Vendor\..",
+            r"C:\Program Files\Vendor\.",
+            "My App_8wekyb3d8bbwe",
+            "日本語.App_8wekyb3d8bbwe",
+            "MSTeams_秘密",
+            "audacity.exe",
+            "corp_secret_tool",
+            "Slack_",
+            "",
+        ] {
+            assert_eq!(safe_app_name_with(rejected, &roots), "other", "{rejected}");
+            assert_eq!(safe_app_name(rejected), "other", "current roots: {rejected}");
+        }
+
+        // システムドライブが C: 以外の環境（例: E:）でも、指定ルートと対応ボリュームだけを許可する
+        let custom_roots = InstallRoots {
+            program_files: InstallRoot::from_path(
+                r"E:\Program Files",
+                Some(r"\Device\HarddiskVolume7".into()),
+            ),
+            program_files_x86: InstallRoot::from_path(
+                r"E:\Program Files (x86)",
+                Some(r"\Device\HarddiskVolume7".into()),
+            ),
+        };
+        assert_eq!(
+            safe_app_name_with(r"E:\Program Files\NewMeet\NewMeet.exe", &custom_roots),
+            "newmeet.exe"
+        );
+        assert_eq!(
+            safe_app_name_with(
+                r"\Device\HarddiskVolume7\Program Files\WindowsApps\Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe\App.exe",
+                &custom_roots
+            ),
+            "app.exe"
+        );
+        assert_eq!(
+            safe_app_name_with(r"C:\Program Files\NewMeet\NewMeet.exe", &custom_roots),
+            "other"
+        );
+        assert_eq!(
+            safe_app_name_with(
+                r"\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+                &custom_roots
+            ),
+            "other"
+        );
+        assert_eq!(parse_system_drive("C:"), Some(b'c'));
+        assert_eq!(parse_system_drive(r"E:\"), Some(b'e'));
+        assert_eq!(parse_system_drive("invalid"), None);
+
+        // Windows 実環境では既知フォルダと NT デバイスパスが一致するボリュームだけを許可する
+        #[cfg(windows)]
+        {
+            let detected = current_install_roots();
+            let pf = detected
+                .program_files
+                .as_ref()
+                .expect("FOLDERID_ProgramFiles が解決できる");
+            let drive = (pf.drive as char).to_ascii_uppercase();
+            assert_eq!(
+                safe_app_name(&format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path)),
+                "newmeet.exe"
+            );
+            let vol = pf
+                .device_volume
+                .as_deref()
+                .expect("システムドライブの NT デバイスパスが解決できる");
+            assert_eq!(
+                safe_app_name(&format!(r"{vol}\{}\NewMeet\NewMeet.exe", pf.rel_path)),
+                "newmeet.exe"
+            );
+            assert_eq!(
+                safe_app_name(&format!(
+                    r"{vol}999\{}\NewMeet\NewMeet.exe",
+                    pf.rel_path
+                )),
+                "other"
+            );
+        }
+
+        // diagnose の mic_in_use にも同じ規則が反映され、フルパス・利用者名・自己署名の発行元 ID は残らない
+        let diag = diagnose(
+            &Observation {
+                mic_users: vec![
+                    mic(r"C:\Program Files\NewMeet\NewMeet.exe", true),
+                    mic("Vendor.NewMeet_8wekyb3d8bbwe", true),
+                    mic("DevSample.MeetApp_9x8y7z6w5v4u3", true),
+                    mic(r"D:\Program Files\AcmeCustomer\custom-tool.exe", true),
+                    mic(r"C:\WindowsApps\x\local-tool.exe", true),
+                    mic(r"C:\Users\sample-user\Apps\PrivateTool.exe", true),
+                    mic(r"C:\Program Files\Vendor\会議 アプリ.exe", true),
+                ],
+                ..Observation::default()
+            },
+            None,
+        );
+        assert_eq!(diag.verdict, Verdict::NoMeetingApp);
+        assert_eq!(
+            diag.mic_in_use,
+            vec![
+                "devsample.meetapp_publisher".to_string(),
+                "newmeet.exe".to_string(),
+                "other".to_string(),
+                "vendor.newmeet_8wekyb3d8bbwe".to_string(),
+            ]
+        );
     }
 }

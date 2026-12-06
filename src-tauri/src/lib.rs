@@ -20,11 +20,12 @@ mod startup;
 mod state;
 mod update;
 
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, LogEvent, RestartKind};
 use kiroscribe_core::time::now_ms;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::ai::AiState;
-use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL};
+use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL, POPUP_LABEL};
 use crate::meeting_watch::MeetingState;
 use crate::recording::RecorderState;
 use crate::runtime::Runtime;
@@ -65,11 +66,11 @@ pub fn run() {
             log_started(app.handle(), autostart);
             let startup::Opened { db, settings, secrets } = match startup::open_data(&data_dir) {
                 Ok(opened) => opened,
-                Err(reason) => {
-                    debug::error(app.handle(), "app.start_failed", serde_json::json!({ "reason": reason }));
+                Err(failure) => {
+                    debug::record(app.handle(), failure.to_log_event());
                     // 空のデータベースでは始めない。理由を知らせて、ダイアログが閉じられたら終了する
                     // （メインウィンドウは出さない。トレイや会議の検出も始めない）
-                    startup::report_failure(app.handle(), &reason);
+                    startup::report_failure(app.handle(), &failure.user_message);
                     return Ok(());
                 }
             };
@@ -80,7 +81,11 @@ pub fn run() {
             let restart = update::take_restart(&db, &version, now_ms());
             let search_folders = db.load_search_folders().unwrap_or_default();
             if let Some(restart) = restart {
-                debug::info(app.handle(), "app.restarted_after_update", serde_json::json!({ "kind": format!("{restart:?}") }));
+                let kind = match restart {
+                    update::Restart::Manual => RestartKind::Manual,
+                    update::Restart::Auto => RestartKind::Auto,
+                };
+                debug::record(app.handle(), LogEvent::AppRestartedAfterUpdate { kind });
             }
             app.manage(UpdateState::new(settings.auto_update, update::auto_skip_version(&db)));
             app.manage(AppState::new(db, secrets));
@@ -111,15 +116,28 @@ pub fn run() {
             e2e::log_setup_done(&version, show);
             Ok(())
         })
-        // メインウィンドウを閉じてもトレイに残す（会議の検出と録音を続けるため）
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        // メインウィンドウを閉じてもトレイに残す（会議の検出と録音を続けるため）。
+        // ポップアップが OS 側から閉じられたときも、録音前の確認を取り下げる。
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let quitting = window.state::<BackgroundState>().is_quitting();
                 if window.label() == MAIN_LABEL && !quitting {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == POPUP_LABEL {
+                    meeting_watch::cancel_pending_confirm(
+                        window.app_handle(),
+                        ConfirmWithdrawReason::WindowClosed,
+                    );
                 }
             }
+            WindowEvent::Destroyed if window.label() == POPUP_LABEL => {
+                meeting_watch::cancel_pending_confirm(
+                    window.app_handle(),
+                    ConfirmWithdrawReason::WindowDestroyed,
+                );
+            }
+            _ => {}
         });
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
@@ -137,23 +155,22 @@ pub fn run() {
 
 /// 起動したことを、アプリと OS のバージョンと一緒に、デバッグ用のログに書く。
 fn log_started(app: &runtime::AppHandle, autostart: bool) {
-    debug::info(
+    debug::record(
         app,
-        "app.started",
-        serde_json::json!({
-            "appVersion": app.package_info().version.to_string(),
-            "os": kiroscribe_core::debug_bundle::os_description(),
-            "osBuild": kiroscribe_core::debug_bundle::windows_build(),
-            "arch": std::env::consts::ARCH,
-            "autostart": autostart,
-        }),
+        LogEvent::AppStarted {
+            app_version: app.package_info().version.to_string(),
+            os: kiroscribe_core::debug_bundle::os_description(),
+            os_build: kiroscribe_core::debug_bundle::windows_build(),
+            arch: std::env::consts::ARCH,
+            autostart,
+        },
     );
 }
 
 /// アプリ全体の出来事。終了するときに、デバッグ用のログに書く。
 fn on_run_event(app: &runtime::AppHandle, event: &RunEvent) {
     if let RunEvent::Exit = event {
-        debug::info(app, "app.exit", serde_json::json!({}));
+        debug::record(app, LogEvent::AppExit);
         companion::shutdown(app);
     }
 }
@@ -188,6 +205,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             recording::resume_recording,
             recording::stop_recording,
             recording_check::answer_recording_check,
+            meeting_watch::answer_meeting_confirm,
             ai::enhance_note,
             ai::cancel_ai,
             ai::list_chat_messages,
@@ -266,6 +284,12 @@ mod tests {
         let tracker = kiroscribe_core::meetings::MeetingTracker::default();
         assert_eq!(tracker.start_confirm_ms, 4_000, "会議の開始を確定するまで");
         assert_eq!(tracker.end_grace_ms, 20_000, "会議が見えなくなってから録音を止めるまで");
+        assert_eq!(
+            tracker.capture_only_end_grace_ms,
+            kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS,
+            "録音セッションだけを根拠にした会議を録音しているときの終了の猶予"
+        );
+        assert_eq!(kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS, 5 * 60 * 1_000);
         let retry = kiroscribe_core::retry::RetryPolicy::default();
         assert_eq!(retry.max_attempts, 4);
         assert_eq!((retry.base_delay, retry.max_delay), (Duration::from_secs(1), Duration::from_secs(8)));

@@ -1,6 +1,6 @@
 //! デバッグ用のログの zip を、ログの回収の入口に送る。
 //!
-//! 入口は、オーナーのアプリで共通の Cloudflare Worker。`POST <入口>/v1/logs/kiroscribe` に zip をそのまま送ると、
+//! 入口は、固定の Cloudflare Worker。`POST <入口>/v1/logs/kiroscribe` に zip をそのまま送ると、
 //! 非公開の場所に置いて、提出の番号を返す。
 //!
 //! 送り先と提出用の値は本体に埋め込んだ値（[`LOG_INTAKE_URL`]・[`LOG_INTAKE_TOKEN`]）だけを使い、
@@ -17,7 +17,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::error::{CoreError, Result};
+use crate::error::{extract_os_error, CoreError, Result};
 
 /// 入口に登録してあるアプリの ID
 pub const APP_ID: &str = "kiroscribe";
@@ -180,6 +180,33 @@ pub fn client_id(db: &Database) -> Result<String> {
     Ok(id)
 }
 
+/// ログ提出の失敗の分類（ログに残す値。回収先の応答文や通信の詳細文は含めない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubmitFailureKind {
+    TooLarge,
+    Timeout,
+    Connect,
+    Network,
+    HttpRejected,
+    InvalidResponse,
+}
+
+/// ログ提出の失敗。利用者向けの文と、ログに記録する分類・番号を分けて持つ。
+#[derive(Debug)]
+pub struct SubmitError {
+    pub kind: SubmitFailureKind,
+    pub status: Option<u16>,
+    pub os_error: Option<i32>,
+    pub error: CoreError,
+}
+
+impl From<SubmitError> for CoreError {
+    fn from(value: SubmitError) -> Self {
+        value.error
+    }
+}
+
 /// zip を送り、入口が返した提出の番号を返す。`progress` には、送った分を本文の区切りごとに知らせる。
 pub async fn submit_logs(
     client: &reqwest::Client,
@@ -189,11 +216,30 @@ pub async fn submit_logs(
     zip: Vec<u8>,
     progress: Progress,
 ) -> Result<Submission> {
+    submit_logs_detailed(client, intake, app_version, client_id, zip, progress)
+        .await
+        .map_err(CoreError::from)
+}
+
+/// [`submit_logs`] と同じ。失敗時は、利用者向けの文とは別に、ログ用の分類と番号も返す。
+pub async fn submit_logs_detailed(
+    client: &reqwest::Client,
+    intake: &Intake,
+    app_version: &str,
+    client_id: &str,
+    zip: Vec<u8>,
+    progress: Progress,
+) -> std::result::Result<Submission, SubmitError> {
     if zip.len() > MAX_LOG_BYTES {
-        return Err(CoreError::Other(format!(
-            "ログが大きすぎるため送れません（{} MB。上限は 20 MB）。「デバッグ用のログを保存…」で保存して、別の方法で渡してください",
-            zip.len().div_ceil(1024 * 1024)
-        )));
+        return Err(SubmitError {
+            kind: SubmitFailureKind::TooLarge,
+            status: None,
+            os_error: None,
+            error: CoreError::Other(format!(
+                "ログが大きすぎるため送れません（{} MB。上限は 20 MB）。「デバッグ用のログを保存…」で保存して、別の方法で渡してください",
+                zip.len().div_ceil(1024 * 1024)
+            )),
+        });
     }
     let total = zip.len() as u64;
     let zip = Arc::new(zip);
@@ -214,7 +260,7 @@ pub async fn submit_logs(
         .body(reqwest::Body::wrap_stream(chunks))
         .send()
         .await
-        .map_err(send_error)?;
+        .map_err(send_error_detailed)?;
 
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
@@ -222,15 +268,44 @@ pub async fn submit_logs(
         return serde_json::from_str::<Submission>(&body)
             .ok()
             .filter(|submission| is_submission_id(&submission.id))
-            .ok_or_else(|| CoreError::Other("ログは送りましたが、送り先の応答を読めませんでした".into()));
+            .ok_or_else(|| SubmitError {
+                kind: SubmitFailureKind::InvalidResponse,
+                status: Some(status.as_u16()),
+                os_error: None,
+                error: CoreError::Other("ログは送りましたが、送り先の応答を読めませんでした".into()),
+            });
     }
     let message = serde_json::from_str::<Rejected>(&body).map(|r| r.message).unwrap_or_default();
-    Err(CoreError::Other(rejection_message(status.as_u16(), &message)))
+    Err(SubmitError {
+        kind: SubmitFailureKind::HttpRejected,
+        status: Some(status.as_u16()),
+        os_error: None,
+        error: CoreError::Other(rejection_message(status.as_u16(), &message)),
+    })
 }
 
 /// 提出の番号の形（入口が返すのは `KS-20261127-7F3A` のような英数字とハイフン）
-fn is_submission_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+pub fn is_submission_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.to_ascii_lowercase().starts_with("sk-")
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn send_error_detailed(err: reqwest::Error) -> SubmitError {
+    let kind = if err.is_timeout() {
+        SubmitFailureKind::Timeout
+    } else if err.is_connect() {
+        SubmitFailureKind::Connect
+    } else {
+        SubmitFailureKind::Network
+    };
+    let os_error = extract_os_error(&err);
+    SubmitError {
+        kind,
+        status: err.status().map(|s| s.as_u16()),
+        os_error,
+        error: send_error(err),
+    }
 }
 
 fn send_error(err: reqwest::Error) -> CoreError {

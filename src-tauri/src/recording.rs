@@ -4,8 +4,15 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
+use kiroscribe_core::debug_log::{
+    safe_language, safe_transcription_model, ConfirmWithdrawReason, LogEvent, RecordingStartOp,
+    SafeNoteId, StopReasonKind, StreamRebuildReason,
+};
+use kiroscribe_core::error::{ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
-use kiroscribe_core::recorder::{RecorderSink, TranscriptObservation};
+use kiroscribe_core::recorder::{
+    RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
+};
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
 use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
@@ -13,7 +20,6 @@ use kiroscribe_core::time::now_ms;
 use kiroscribe_core::transcribe::{BoxFuture, OpenAiTranscriber, Transcribe};
 use kiroscribe_core::transcript::{Segment, Speaker, TranscriptBreak};
 use serde::Serialize;
-use serde_json::json;
 use tauri::{Emitter, Manager, State};
 
 use crate::background::{popup_recording_stopped, recording_changed, show_popup, PopupPayload, MAIN_LABEL, POPUP_LABEL};
@@ -295,7 +301,14 @@ impl Transcribe for LoggedTranscriber {
         Box::pin(async move {
             let bytes = wav.len();
             let started = std::time::Instant::now();
-            crate::debug::detail(&self.app, "transcription.started", json!({ "noteId": self.note_id, "bytes": bytes }));
+            let note_id = SafeNoteId::from_raw(&self.note_id);
+            crate::debug::record(
+                &self.app,
+                LogEvent::TranscriptionStarted {
+                    note_id: note_id.clone(),
+                    bytes,
+                },
+            );
             let result = self.inner.transcribe(wav, prompt).await;
             let ms = started.elapsed().as_millis() as i64;
             self.stats.total_ms.fetch_add(ms, Ordering::SeqCst);
@@ -303,18 +316,25 @@ impl Transcribe for LoggedTranscriber {
             match &result {
                 Ok(text) => {
                     self.stats.ok.fetch_add(1, Ordering::SeqCst);
-                    crate::debug::detail(
+                    crate::debug::record(
                         &self.app,
-                        "transcription.finished",
-                        json!({ "noteId": self.note_id, "ms": ms, "chars": text.chars().count() }),
+                        LogEvent::TranscriptionFinished {
+                            note_id,
+                            ms,
+                            chars: text.chars().count(),
+                        },
                     );
                 }
                 Err(err) => {
                     self.stats.failed.fetch_add(1, Ordering::SeqCst);
-                    crate::debug::error(
+                    crate::debug::record(
                         &self.app,
-                        "transcription.failed",
-                        json!({ "noteId": self.note_id, "ms": ms, "bytes": bytes, "reason": err.to_string() }),
+                        LogEvent::TranscriptionFailed {
+                            note_id,
+                            ms,
+                            bytes,
+                            diagnostic: ErrorDiagnostic::from_core(err),
+                        },
                     );
                 }
             }
@@ -332,9 +352,18 @@ struct TauriSink {
 
 impl RecorderSink for TauriSink {
     fn on_transcript_observed(&self, observation: TranscriptObservation) {
-        let mut fields = observation.log_fields();
-        fields.insert("noteId".into(), json!(self.note_id));
-        crate::debug::detail(&self.app, "transcription.result", serde_json::Value::Object(fields));
+        crate::debug::record(
+            &self.app,
+            LogEvent::TranscriptionResult {
+                note_id: SafeNoteId::from_raw(&self.note_id),
+                speaker: observation.speaker,
+                started_at: observation.started_at,
+                ended_at: observation.ended_at,
+                chars: observation.chars,
+                prompt_chars: observation.prompt_chars,
+                dropped: observation.dropped,
+            },
+        );
     }
 
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String) {
@@ -346,7 +375,14 @@ impl RecorderSink for TauriSink {
             Ok(segment) => {
                 let _ = self.app.emit(EVENT_SEGMENT, segment);
             }
-            Err(err) => self.on_error(format!("文字起こしを保存できませんでした: {err}")),
+            Err(err) => {
+                let report = RecordingErrorReport::from_diagnostic(
+                    RecordingErrorKind::TranscriptSaveFailed,
+                    Some(speaker),
+                    ErrorDiagnostic::from_core(&err),
+                );
+                self.on_error_reported(format!("文字起こしを保存できませんでした: {err}"), report);
+            }
         }
     }
 
@@ -359,7 +395,17 @@ impl RecorderSink for TauriSink {
     }
 
     fn on_error(&self, message: String) {
-        crate::debug::error(&self.app, "recording.error", json!({ "noteId": self.note_id, "message": message }));
+        self.on_error_reported(message, RecordingErrorReport::new(RecordingErrorKind::Other));
+    }
+
+    fn on_error_reported(&self, message: String, report: RecordingErrorReport) {
+        crate::debug::record(
+            &self.app,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw(&self.note_id),
+                report,
+            },
+        );
         let _ = self.app.emit(
             EVENT_ERROR,
             ErrorEvent {
@@ -370,15 +416,15 @@ impl RecorderSink for TauriSink {
     }
 
     fn on_stream_rebuilt(&self, speaker: Speaker, reason: &str, restored: bool) {
-        crate::debug::info(
+        let reason = StreamRebuildReason::parse(reason).unwrap_or(StreamRebuildReason::StreamError);
+        crate::debug::record(
             &self.app,
-            "recording.stream_rebuilt",
-            json!({
-                "noteId": self.note_id,
-                "speaker": speaker.as_str(),
-                "reason": reason,
-                "ok": restored,
-            }),
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw(&self.note_id),
+                speaker,
+                reason,
+                ok: restored,
+            },
         );
     }
 
@@ -405,10 +451,17 @@ impl RecorderSink for TauriSink {
         });
     }
 
-    /// マイクを開き直せないときは、録音を止める。知らせは `on_error` で 1 回出す。
+    /// マイクを開き直せないときは、録音を止める。知らせは `on_error_reported` で 1 回出す。
     /// 停止は別のタスクに任せる（この呼び出しは取り込みスレッドから来る。ここで待つと停止と待ち合う）。
     fn on_capture_failed(&self, message: String) {
-        self.on_error(message);
+        self.on_capture_failed_reported(
+            message,
+            RecordingErrorReport::new(RecordingErrorKind::MicLost),
+        );
+    }
+
+    fn on_capture_failed_reported(&self, message: String, report: RecordingErrorReport) {
+        self.on_error_reported(message, report);
         let app = self.app.clone();
         let note_id = self.note_id.clone();
         tauri::async_runtime::spawn(async move {
@@ -423,7 +476,14 @@ impl RecorderSink for TauriSink {
     /// API キーの誤りでは、このあとの発話も文字起こしできないので、録音そのものを止める
     /// （「録音中」のまま、何も記録されない時間が続かないように）。知らせは、ここで 1 回だけ出す。
     fn on_auth_error(&self, message: String) {
-        self.on_error(message.clone());
+        self.on_auth_error_reported(
+            message,
+            RecordingErrorReport::new(RecordingErrorKind::AuthError),
+        );
+    }
+
+    fn on_auth_error_reported(&self, message: String, report: RecordingErrorReport) {
+        self.on_error_reported(message.clone(), report);
         let app = self.app.clone();
         let note_id = self.note_id.clone();
         // ここは文字起こしの処理の中なので、止めるのは別のタスクに任せる（停止は、この処理が終わるのを待つ）
@@ -478,24 +538,49 @@ pub async fn get_recording_status(recorder: State<'_, RecorderState>) -> CmdResu
     Ok(recorder.status().await)
 }
 
+/// 録音開始に失敗したときの、利用者向けエラーと構造化された診断情報。
+pub(crate) struct StartFailure {
+    pub command: CommandError,
+    pub op: RecordingStartOp,
+    pub diagnostic: ErrorDiagnostic,
+}
+
 /// 録音を始める（画面からの操作と、会議の自動検出の両方から呼ばれる）。
 pub async fn start_for_note(
     app: &AppHandle,
     note_id: String,
     auto: Option<MeetingApp>,
 ) -> CmdResult<RecordingStatus> {
+    start_for_note_detailed(app, note_id, auto)
+        .await
+        .map_err(|failure| failure.command)
+}
+
+pub(crate) async fn start_for_note_detailed(
+    app: &AppHandle,
+    note_id: String,
+    auto: Option<MeetingApp>,
+) -> Result<RecordingStatus, StartFailure> {
     let result = start_inner(app, note_id.clone(), auto).await;
-    if let Err(err) = &result {
-        crate::debug::error(
+    if let Err(failure) = &result {
+        crate::debug::record(
             app,
-            "recording.start_failed",
-            json!({ "noteId": note_id, "auto": auto, "reason": err.0 }),
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw(&note_id),
+                auto,
+                op: failure.op,
+                diagnostic: failure.diagnostic,
+            },
         );
     }
     result
 }
 
-async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>) -> CmdResult<RecordingStatus> {
+async fn start_inner(
+    app: &AppHandle,
+    note_id: String,
+    auto: Option<MeetingApp>,
+) -> Result<RecordingStatus, StartFailure> {
     let state = app.state::<AppState>();
     let recorder = app.state::<RecorderState>();
     let mut active = recorder.active.lock().await;
@@ -503,23 +588,44 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
         if current.note_id == note_id {
             return Ok(current.status());
         }
-        return Err(CommandError(
-            "別のノートで録音中です。先にそちらの録音を停止してください".into(),
-        ));
+        return Err(StartFailure {
+            command: CommandError(
+                "別のノートで録音中です。先にそちらの録音を停止してください".into(),
+            ),
+            op: RecordingStartOp::CheckState,
+            diagnostic: ErrorDiagnostic::only(ErrorKind::AlreadyRecording),
+        });
     }
     if recorder.finishing.lock().unwrap().is_some() {
-        return Err(CommandError(
-            "前の録音の文字起こしを仕上げています。少し待ってから開始してください".into(),
-        ));
+        return Err(StartFailure {
+            command: CommandError(
+                "前の録音の文字起こしを仕上げています。少し待ってから開始してください".into(),
+            ),
+            op: RecordingStartOp::CheckState,
+            diagnostic: ErrorDiagnostic::only(ErrorKind::Finishing),
+        });
     }
 
     let (settings, api_key) = {
         let db = state.db();
-        db.get_note(&note_id)?;
-        (
-            db.load_settings()?,
-            require_api_key(state.secrets.as_ref(), Provider::OpenAi)?,
-        )
+        db.get_note(&note_id).map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadNote,
+        })?;
+        let settings = db.load_settings().map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?;
+        let api_key = require_api_key(state.secrets.as_ref(), Provider::OpenAi).map_err(|err| {
+            StartFailure {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+                command: err.into(),
+                op: RecordingStartOp::LoadApiKey,
+            }
+        })?;
+        (settings, api_key)
     };
     let stats = Arc::new(TranscriptionStats::default());
     let transcriber = Arc::new(LoggedTranscriber {
@@ -537,7 +643,14 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
     #[cfg(test)]
     let sink_for_test = Arc::clone(&sink);
     // 文字起こしのあるノートで始めるときは、始める位置に区切りを付ける（新しい発話は、この時刻より後に始まる）
-    let resumed_break = state.db().add_break_if_resumed(&note_id, now_ms())?;
+    let resumed_break = state
+        .db()
+        .add_break_if_resumed(&note_id, now_ms())
+        .map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::AddBreak,
+        })?;
     let session = match RecordingSession::start(
         SessionOptions {
             mic_device_id: settings.input_device_id.clone(),
@@ -553,25 +666,28 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
             if let Some(added) = &resumed_break {
                 let _ = state.db().remove_break_if_empty(added.id);
             }
-            return Err(err.into());
+            return Err(StartFailure {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+                command: err.into(),
+                op: RecordingStartOp::StartSession,
+            });
         }
     };
     if let Some(added) = &resumed_break {
         let _ = app.emit(EVENT_BREAK, added);
     }
 
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "recording.started",
-        json!({
-            "noteId": note_id,
-            "auto": auto,
-            "micSelected": settings.input_device_id.is_some(),
-            "systemAudio": settings.capture_system_audio,
-            "sources": session.sources(),
-            "transcriptionModel": settings.transcription_model,
-            "language": settings.language,
-        }),
+        LogEvent::RecordingStarted {
+            note_id: SafeNoteId::from_raw(&note_id),
+            auto,
+            mic_selected: settings.input_device_id.is_some(),
+            system_audio: settings.capture_system_audio,
+            sources: session.sources().to_vec(),
+            transcription_model: safe_transcription_model(&settings.transcription_model),
+            language: safe_language(&settings.language),
+        },
     );
     let recording = ActiveRecording {
         note_id,
@@ -596,7 +712,12 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
 
 #[tauri::command]
 pub async fn start_recording(app: AppHandle, note_id: String) -> CmdResult<RecordingStatus> {
-    start_for_note(&app, note_id, None).await
+    let status = start_for_note(&app, note_id, None).await?;
+    crate::meeting_watch::cancel_pending_confirm(
+        &app,
+        ConfirmWithdrawReason::ManualRecordingStarted,
+    );
+    Ok(status)
 }
 
 #[tauri::command]
@@ -612,7 +733,12 @@ pub async fn pause_recording(
         recording.elapsed_before_ms += now_ms() - since;
     }
     recording.session.pause();
-    crate::debug::info(&app, "recording.paused", json!({ "noteId": recording.note_id }));
+    crate::debug::record(
+        &app,
+        LogEvent::RecordingPaused {
+            note_id: SafeNoteId::from_raw(&recording.note_id),
+        },
+    );
     let status = recording.status();
     emit_status(&app, &status);
     Ok(status)
@@ -634,7 +760,12 @@ pub async fn resume_recording(
         recording.last_speech.fetch_max(now, Ordering::SeqCst);
     }
     recording.session.resume();
-    crate::debug::info(&app, "recording.resumed", json!({ "noteId": recording.note_id }));
+    crate::debug::record(
+        &app,
+        LogEvent::RecordingResumed {
+            note_id: SafeNoteId::from_raw(&recording.note_id),
+        },
+    );
     let status = recording.status();
     emit_status(&app, &status);
     Ok(status)
@@ -669,6 +800,7 @@ pub(crate) enum StopReason {
 }
 
 impl StopReason {
+    #[cfg(test)]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::UserMain => "userMain",
@@ -683,6 +815,23 @@ impl StopReason {
             Self::AppQuit => "appQuit",
             #[cfg(test)]
             Self::TestHarness => "testHarness",
+        }
+    }
+
+    pub(crate) const fn to_log_kind(self) -> StopReasonKind {
+        match self {
+            Self::UserMain => StopReasonKind::UserMain,
+            Self::UserTray => StopReasonKind::UserTray,
+            Self::UserPopup => StopReasonKind::UserPopup,
+            Self::UserOther => StopReasonKind::UserOther,
+            Self::MeetingEnded => StopReasonKind::MeetingEnded,
+            Self::CheckStop => StopReasonKind::CheckStop,
+            Self::CheckUnanswered => StopReasonKind::CheckUnanswered,
+            Self::AuthError => StopReasonKind::AuthError,
+            Self::DeviceLost => StopReasonKind::DeviceLost,
+            Self::AppQuit => StopReasonKind::AppQuit,
+            #[cfg(test)]
+            Self::TestHarness => StopReasonKind::TestHarness,
         }
     }
 
@@ -737,30 +886,28 @@ pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording, reason: 
         auto: recording.auto,
     };
     let elapsed_ms = recording.elapsed_ms(now_ms());
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "recording.stopping",
-        json!({
-            "noteId": recording.note_id,
-            "auto": recording.auto,
-            "elapsedMs": elapsed_ms,
-            "reason": reason.as_str(),
-        }),
+        LogEvent::RecordingStopping {
+            note_id: SafeNoteId::from_raw(&recording.note_id),
+            auto: recording.auto,
+            elapsed_ms,
+            reason: reason.to_log_kind(),
+        },
     );
     let finishing_since = std::time::Instant::now();
     let stats = recording.stats.clone();
     recording.session.stop().await;
-    crate::debug::info(
+    crate::debug::record(
         app,
-        "recording.stopped",
-        json!({
-            "noteId": stopped.note_id,
-            "finishMs": finishing_since.elapsed().as_millis() as i64,
-            "transcribed": stats.ok.load(Ordering::SeqCst),
-            "transcriptionFailed": stats.failed.load(Ordering::SeqCst),
-            "transcriptionTotalMs": stats.total_ms.load(Ordering::SeqCst),
-            "transcriptionMaxMs": stats.max_ms.load(Ordering::SeqCst),
-        }),
+        LogEvent::RecordingStopped {
+            note_id: SafeNoteId::from_raw(&stopped.note_id),
+            finish_ms: finishing_since.elapsed().as_millis() as i64,
+            transcribed: stats.ok.load(Ordering::SeqCst),
+            transcription_failed: stats.failed.load(Ordering::SeqCst),
+            transcription_total_ms: stats.total_ms.load(Ordering::SeqCst),
+            transcription_max_ms: stats.max_ms.load(Ordering::SeqCst),
+        },
     );
     // 何も話さないまま止めた回の区切りは残さない
     if let Some(break_id) = recording.resumed_break {

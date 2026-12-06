@@ -1,0 +1,2915 @@
+//! デバッグ用のログの型付きイベント定義と、書き出し・ZIP 出力で共通の検証規則。
+//!
+//! 任意の文字列や任意の JSON 値を直接ログへ永続化せず、定義したイベントと欄だけを受け付ける。
+//! ZIP 出力では、新形式（`v: 2`）の欄を検証し、旧形式（版なし）からは検証できた欄だけを取り出す。
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view, BrowserView};
+use crate::debug_log::{
+    format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
+};
+use crate::error::{ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+use crate::log_submit::{is_submission_id, SubmitFailureKind};
+use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
+use crate::mic_store::{
+    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
+    UsageLog,
+};
+use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
+use crate::recording_check::{CheckAction, EndSign};
+use crate::settings::DEFAULT_TRANSCRIPTION_MODEL;
+use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackMode};
+use crate::transcribe::TranscriptDrop;
+use crate::transcript::Speaker;
+
+/// 画面（WebView）から呼び出せる定義済みコマンド名の一覧（IPC-001 と一致させる）。
+pub const KNOWN_UI_COMMANDS: &[&str] = &[
+    "list_notes",
+    "search_notes",
+    "create_note",
+    "get_note",
+    "update_note",
+    "delete_note",
+    "get_settings",
+    "save_settings",
+    "get_api_key_status",
+    "set_api_key",
+    "export_markdown",
+    "get_search_index_status",
+    "add_search_folder",
+    "remove_search_folder",
+    "set_search_folder_no_content",
+    "rebuild_search_index",
+    "save_markdown",
+    "list_audio_devices",
+    "list_segments",
+    "list_transcript_breaks",
+    "get_recording_status",
+    "start_recording",
+    "pause_recording",
+    "resume_recording",
+    "stop_recording",
+    "answer_recording_check",
+    "answer_meeting_confirm",
+    "enhance_note",
+    "cancel_ai",
+    "list_chat_messages",
+    "clear_chat_messages",
+    "send_chat_message",
+    "get_popup_state",
+    "close_popup",
+    "open_note_from_popup",
+    "open_settings_from_popup",
+    "get_meeting_signal_status",
+    "open_meeting_extension",
+    "get_debug_log_status",
+    "set_debug_verbose",
+    "write_debug_log",
+    "save_debug_bundle",
+    "submit_debug_logs",
+    "get_guide",
+    "get_release_notes",
+    "open_external",
+    "get_app_version",
+    "get_update_status",
+    "check_for_update",
+    "install_update",
+    "take_update_notice",
+];
+
+/// ログ・`SafeSettings` に残す言語の分類。既知外の値は `"other"` にする。
+pub fn safe_language(value: &str) -> &'static str {
+    match value.trim() {
+        "ja" => "ja",
+        "en" => "en",
+        "auto" => "auto",
+        _ => "other",
+    }
+}
+
+/// ログ・`SafeSettings` に残す文字起こしモデルの分類。既知外の値は `"other"` にする。
+pub fn safe_transcription_model(value: &str) -> &'static str {
+    match value.trim() {
+        DEFAULT_TRANSCRIPTION_MODEL => DEFAULT_TRANSCRIPTION_MODEL,
+        _ => "other",
+    }
+}
+
+/// ログ・`SafeSettings` に残す Claude モデルの分類。既知外の値は `"other"` にする。
+pub fn safe_claude_model(value: &str) -> &'static str {
+    match value.trim() {
+        "claude-opus-5-5" => "claude-opus-5-5",
+        "claude-sonnet-5-5" => "claude-sonnet-5-5",
+        "claude-haiku-5-5" => "claude-haiku-5-5",
+        "claude-fable-5-2" => "claude-fable-5-2",
+        _ => "other",
+    }
+}
+
+/// ノート ID（UUID）の検証済み値。不正な文字列は `"invalid"` に置き換える。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeNoteId(String);
+
+impl SafeNoteId {
+    pub fn from_raw(raw: &str) -> Self {
+        match parse_safe_note_id(raw) {
+            Some(valid) => Self(valid),
+            None => Self("invalid".to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// UUID 形式のノート ID なら正規化済みの小文字ハイフン表現を返す。
+pub fn parse_safe_note_id(raw: &str) -> Option<String> {
+    if raw == "invalid" {
+        return Some("invalid".to_string());
+    }
+    uuid::Uuid::parse_str(raw)
+        .ok()
+        .map(|id| id.hyphenated().to_string())
+}
+
+/// バージョン文字列の検証（先頭が数字で `.` を含み、ASCII 英数字・`.`・`-`・`+` のみ、32 文字まで）。
+pub fn is_safe_version(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_digit() || !value.contains('.') {
+        return false;
+    }
+    if value.to_ascii_lowercase().starts_with("sk-") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+pub fn sanitize_version(raw: &str) -> String {
+    if is_safe_version(raw) {
+        raw.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// OS ビルド番号（例: `26100.2314`）の検証。
+pub fn is_safe_os_build(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_digit()
+        && bytes[bytes.len() - 1].is_ascii_digit()
+        && bytes.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+}
+
+/// CPU アーキテクチャ名の検証。
+pub fn is_safe_arch(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 16
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// OS 説明文字列（`HKLM` や `/etc/os-release` 由来）の検証・整形。
+/// パス記号やドライブ表記を含む値は `"other"` に置き換える。
+pub fn sanitize_os_description(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return "other".to_string();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let suspicious = cleaned.contains('\\')
+        || cleaned.contains('%')
+        || cleaned.contains("://")
+        || lower.contains(":/")
+        || lower.contains("/users/")
+        || lower.contains("/home/");
+    if suspicious {
+        return "other".to_string();
+    }
+    let masked = sanitize_text(&cleaned);
+    if masked.chars().count() > 100 {
+        let mut cut: String = masked.chars().take(100).collect();
+        cut.push('…');
+        cut
+    } else {
+        masked
+    }
+}
+
+/// アプリ配布物アセット名（`assets/index-abc123.js` または `index-abc123.js`）の検証。
+/// 許可する先頭 `assets/` 以外のパス区切り、空白、非 ASCII、クエリ、フラグメント、親参照、API キー接頭辞は受け付けない。
+pub fn is_safe_bundle_asset(name: &str) -> bool {
+    let base = name.strip_prefix("assets/").unwrap_or(name);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "js" | "mjs" | "cjs") {
+        return false;
+    }
+    if stem.is_empty() || stem.len() > 64 {
+        return false;
+    }
+    if stem.to_ascii_lowercase().starts_with("sk-") {
+        return false;
+    }
+    stem.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// RFC 3339 形式の時刻文字列か。
+pub fn is_safe_rfc3339(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+}
+
+/// 起動失敗の操作段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupOp {
+    LegacyMigrate,
+    DbOpen,
+    SettingsLoad,
+    SecretStoreOpen,
+}
+
+/// 起動失敗の対象種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupTarget {
+    LegacyDatabase,
+    Database,
+    Settings,
+    SecretStore,
+}
+
+/// ログに残してよい、アプリが定めた固定ファイル名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppFixedFile {
+    #[serde(rename = "kiroscribe.db")]
+    KiroscribeDb,
+    #[serde(rename = "kiroku.db")]
+    KirokuDb,
+}
+
+/// 更新による再起動の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestartKind {
+    Manual,
+    Auto,
+}
+
+/// 更新失敗の大分類（LOG-004 の 5 区分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateFailureKind {
+    Network,
+    Signature,
+    ReleaseNotFound,
+    UnsupportedTarget,
+    Other,
+}
+
+/// 更新失敗の詳細分類（プラグインのエラー型から変換し、エラー文は記録しない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateFailureCause {
+    Timeout,
+    Connect,
+    HttpStatus,
+    Network,
+    Minisign,
+    Base64,
+    SignatureUtf8,
+    SignedVersionMismatch,
+    MissingSignedVersion,
+    ReleaseNotFound,
+    TargetNotFound,
+    UnsupportedOs,
+    UnsupportedArch,
+    Io,
+    Semver,
+    Serialization,
+    UrlParse,
+    EmptyEndpoints,
+    ExtractPath,
+    TempDirMountPoint,
+    PreviousAppNotRestored,
+    BinaryNotFoundInArchive,
+    TempDirNotFound,
+    AuthenticationFailed,
+    DebInstallFailed,
+    PackageInstallFailed,
+    InvalidUpdaterFormat,
+    HttpHeader,
+    FormatDate,
+    InsecureTransport,
+    ArchiveExtract,
+    Tauri,
+    Other,
+}
+
+/// 手動更新を見送った理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePostponeReason {
+    Recording,
+    AiBusy,
+}
+
+/// 自動更新の判断理由（LOG-004）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoDecisionReason {
+    AutoOff,
+    VersionSkipped,
+    WaitingAfterFailure,
+    Downloading,
+    NotDownloaded,
+    Recording,
+    AiBusy,
+    WindowUnknown,
+    WindowVisible,
+    PopupOpen,
+    Ready,
+}
+
+impl AutoDecisionReason {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "autoOff" => Some(Self::AutoOff),
+            "versionSkipped" => Some(Self::VersionSkipped),
+            "waitingAfterFailure" => Some(Self::WaitingAfterFailure),
+            "downloading" => Some(Self::Downloading),
+            "notDownloaded" => Some(Self::NotDownloaded),
+            "recording" => Some(Self::Recording),
+            "aiBusy" => Some(Self::AiBusy),
+            "windowUnknown" => Some(Self::WindowUnknown),
+            "windowVisible" => Some(Self::WindowVisible),
+            "popupOpen" => Some(Self::PopupOpen),
+            "ready" => Some(Self::Ready),
+            _ => None,
+        }
+    }
+}
+
+/// 録音開始の失敗段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordingStartOp {
+    CheckState,
+    LoadNote,
+    LoadSettings,
+    LoadApiKey,
+    AddBreak,
+    StartSession,
+}
+
+/// 録音を止めた理由（LOG-006）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopReasonKind {
+    UserMain,
+    UserTray,
+    UserPopup,
+    UserOther,
+    MeetingEnded,
+    CheckStop,
+    CheckUnanswered,
+    AuthError,
+    DeviceLost,
+    AppQuit,
+    TestHarness,
+}
+
+/// ストリーム作り直しの理由（LOG-006）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StreamRebuildReason {
+    StreamInvalidated,
+    DeviceUnavailable,
+    DefaultDeviceChanged,
+    StreamError,
+}
+
+impl StreamRebuildReason {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "streamInvalidated" => Some(Self::StreamInvalidated),
+            "deviceUnavailable" => Some(Self::DeviceUnavailable),
+            "defaultDeviceChanged" => Some(Self::DefaultDeviceChanged),
+            "streamError" => Some(Self::StreamError),
+            _ => None,
+        }
+    }
+}
+
+/// 長い録音の確認のアクション。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordingCheckAction {
+    AskMeetingGone,
+    AskSilence,
+    StopMeetingGone,
+    StopSilence,
+    Withdraw,
+}
+
+impl From<CheckAction> for RecordingCheckAction {
+    fn from(action: CheckAction) -> Self {
+        match action {
+            CheckAction::Ask(EndSign::MeetingGone) => Self::AskMeetingGone,
+            CheckAction::Ask(EndSign::Silence) => Self::AskSilence,
+            CheckAction::Stop(EndSign::MeetingGone) => Self::StopMeetingGone,
+            CheckAction::Stop(EndSign::Silence) => Self::StopSilence,
+            CheckAction::Withdraw => Self::Withdraw,
+        }
+    }
+}
+
+/// AI 処理の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiTaskKind {
+    Enhance,
+    Chat,
+}
+
+/// Native Messaging ホストの操作種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostOp {
+    LocateLocalDataDir,
+    LocateResourceDir,
+    ValidateVersion,
+    LocateBundledHost,
+    LocateHostDir,
+    BuildManifest,
+    CreateHostDir,
+    ReadHostDir,
+    CopyHost,
+    ReadBundledHost,
+    ReadHost,
+    CreateManifestDir,
+    WriteManifest,
+    RemoveManifest,
+    RemoveOldHost,
+    RemoveTemp,
+    ReadRegistry,
+    CreateRegistryKey,
+    WriteRegistry,
+    RemoveRegistry,
+    HostIo,
+    Host,
+}
+
+impl HostOp {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "locateLocalDataDir" => Self::LocateLocalDataDir,
+            "locateResourceDir" => Self::LocateResourceDir,
+            "validateVersion" => Self::ValidateVersion,
+            "locateBundledHost" => Self::LocateBundledHost,
+            "locateHostDir" => Self::LocateHostDir,
+            "buildManifest" => Self::BuildManifest,
+            "createHostDir" => Self::CreateHostDir,
+            "readHostDir" => Self::ReadHostDir,
+            "copyHost" => Self::CopyHost,
+            "readBundledHost" => Self::ReadBundledHost,
+            "readHost" => Self::ReadHost,
+            "createManifestDir" => Self::CreateManifestDir,
+            "writeManifest" => Self::WriteManifest,
+            "removeManifest" => Self::RemoveManifest,
+            "removeOldHost" => Self::RemoveOldHost,
+            "removeTemp" => Self::RemoveTemp,
+            "readRegistry" => Self::ReadRegistry,
+            "createRegistryKey" => Self::CreateRegistryKey,
+            "writeRegistry" => Self::WriteRegistry,
+            "removeRegistry" => Self::RemoveRegistry,
+            "hostIo" => Self::HostIo,
+            _ => Self::Host,
+        }
+    }
+}
+
+/// Native Messaging ホスト登録・削除の失敗分類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostFailureKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    InvalidInput,
+    InvalidData,
+    Busy,
+    IoError,
+    Other,
+}
+
+impl HostFailureKind {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "notFound" => Self::NotFound,
+            "permissionDenied" => Self::PermissionDenied,
+            "alreadyExists" => Self::AlreadyExists,
+            "invalidInput" => Self::InvalidInput,
+            "invalidData" => Self::InvalidData,
+            "busy" => Self::Busy,
+            "ioError" => Self::IoError,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// 削除を見送ったホストのバージョンと分類。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredHostEntry {
+    pub version: String,
+    pub kind: HostFailureKind,
+}
+
+/// 自動録音を見送った理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoRecordSkipReason {
+    AutoRecordOff,
+    AlreadyRecording,
+    NoOpenAiKey,
+    UserDeclined,
+    NoteFailed,
+    StartFailed,
+}
+
+/// 録音前の確認を取り下げた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmWithdrawReason {
+    AutoRecordOff,
+    AutoRecordEnabled,
+    MeetingStarted,
+    MeetingEnded,
+    PopupClosed,
+    WindowClosed,
+    WindowDestroyed,
+    ManualRecordingStarted,
+}
+
+/// 録音前の確認への応答を捨てた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmIgnoreReason {
+    StaleRequest,
+    MeetingChanged,
+}
+
+/// 自動停止を見送った理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoStopSkipReason {
+    NoAutoRecording,
+    OtherMeeting,
+}
+
+/// 画面の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiView {
+    Main,
+    Popup,
+    Other,
+}
+
+impl UiView {
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw {
+            Some("main") => Self::Main,
+            Some("popup") => Self::Popup,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// 画面コマンド失敗の固定分類（`ui.command_failed` の `kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiCommandErrorKind {
+    NotFound,
+    MissingApiKey,
+    AuthError,
+    RateLimit,
+    ApiError,
+    Network,
+    Timeout,
+    Database,
+    SecretStore,
+    Audio,
+    Busy,
+    Cancelled,
+    Refused,
+    InvalidInput,
+    Io,
+    PermissionDenied,
+    Signature,
+    ReleaseNotFound,
+    UnsupportedTarget,
+    TooLarge,
+    NotConfigured,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+    UriError,
+    DomException,
+    AbortError,
+    Error,
+    CommandError,
+    Unknown,
+}
+
+impl UiCommandErrorKind {
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw {
+            Some("notFound") => Self::NotFound,
+            Some("missingApiKey") => Self::MissingApiKey,
+            Some("authError") => Self::AuthError,
+            Some("rateLimit") => Self::RateLimit,
+            Some("apiError") => Self::ApiError,
+            Some("network") => Self::Network,
+            Some("timeout") => Self::Timeout,
+            Some("database") => Self::Database,
+            Some("secretStore") => Self::SecretStore,
+            Some("audio") => Self::Audio,
+            Some("busy") => Self::Busy,
+            Some("cancelled") => Self::Cancelled,
+            Some("refused") => Self::Refused,
+            Some("invalidInput") => Self::InvalidInput,
+            Some("io") => Self::Io,
+            Some("permissionDenied") => Self::PermissionDenied,
+            Some("signature") => Self::Signature,
+            Some("releaseNotFound") => Self::ReleaseNotFound,
+            Some("unsupportedTarget") => Self::UnsupportedTarget,
+            Some("tooLarge") => Self::TooLarge,
+            Some("notConfigured") => Self::NotConfigured,
+            Some("typeError") => Self::TypeError,
+            Some("rangeError") => Self::RangeError,
+            Some("syntaxError") => Self::SyntaxError,
+            Some("referenceError") => Self::ReferenceError,
+            Some("uriError") => Self::UriError,
+            Some("domException") => Self::DomException,
+            Some("abortError") => Self::AbortError,
+            Some("error") => Self::Error,
+            Some("unknown") => Self::Unknown,
+            _ => Self::CommandError,
+        }
+    }
+}
+
+/// 画面の捕捉されなかったエラーの固定分類（`ui.error` / `ui.unhandled_rejection` の `kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiErrorKind {
+    TypeError,
+    ReferenceError,
+    RangeError,
+    SyntaxError,
+    UriError,
+    DomException,
+    AbortError,
+    Error,
+    String,
+    Unknown,
+}
+
+impl UiErrorKind {
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw {
+            Some("typeError") | Some("TypeError") => Self::TypeError,
+            Some("referenceError") | Some("ReferenceError") => Self::ReferenceError,
+            Some("rangeError") | Some("RangeError") => Self::RangeError,
+            Some("syntaxError") | Some("SyntaxError") => Self::SyntaxError,
+            Some("uriError") | Some("URIError") => Self::UriError,
+            Some("domException") | Some("DOMException") => Self::DomException,
+            Some("abortError") | Some("AbortError") => Self::AbortError,
+            Some("error") | Some("Error") => Self::Error,
+            Some("string") => Self::String,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// `meeting.check` の Slack 欄。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlackLogFields {
+    pub mode: &'static str,
+    pub reason: Option<&'static str>,
+    pub line_kind: Option<&'static str>,
+    pub line_at: Option<String>,
+    pub huddle_state: Option<String>,
+    pub room: Option<&'static str>,
+    pub slack_running_before_join: bool,
+}
+
+/// `meeting.check` を組み立てるための型付き入力。
+pub struct MeetingCheckFields<'a> {
+    pub mic_in_use: Vec<String>,
+    pub verdict: Verdict,
+    pub app: Option<MeetingApp>,
+    pub phase: &'static str,
+    pub phase_app: Option<MeetingApp>,
+    pub confirming_ms: Option<i64>,
+    pub store: Option<&'a MicStore>,
+    pub now_ms: Option<i64>,
+    pub changed_mics: &'a [ChangedMic],
+    pub changed_total: usize,
+    pub consent: Option<&'a MicConsent>,
+    pub capture: Option<&'a CaptureReport>,
+    pub browser: Option<&'a BrowserView>,
+    pub slack: Option<SlackLogFields>,
+    pub changed: bool,
+}
+
+/// 検証・値上限の適用が終わった `meeting.check` のペイロード。
+/// 任意の `serde_json::Value` からは直接構築できず、[`MeetingCheckFields::prepare`] からのみ生成する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeetingCheckPayload {
+    fields: Map<String, Value>,
+}
+
+impl MeetingCheckPayload {
+    pub fn as_value(&self) -> Value {
+        Value::Object(self.fields.clone())
+    }
+
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// `micStore.entries` を省いた形にする（一覧を書かない定期行用）。
+    pub fn omit_mic_entries(&mut self) {
+        if let Some(store) = self.fields.get_mut("micStore").and_then(Value::as_object_mut) {
+            store.remove("entries");
+        }
+    }
+
+    /// 最上位の `changed` を更新する。
+    pub fn set_changed(&mut self, changed: bool) {
+        self.fields.insert("changed".into(), Value::Bool(changed));
+    }
+}
+
+impl MeetingCheckFields<'_> {
+    /// 構造化された `meeting.check` の値を組み立て、アプリ名の正規化と値数の上限（1,024）を適用する。
+    pub fn to_raw_value(&self) -> Value {
+        let mic_in_use: Vec<String> = self
+            .mic_in_use
+            .iter()
+            .map(|name| safe_recorded_app_name(name))
+            .collect();
+        let usage = crate::mic_store::usage_fields(UsageLog {
+            store: self.store,
+            now_ms: self.now_ms,
+            changed: self.changed_mics,
+            changed_total: self.changed_total,
+            consent: self.consent,
+            capture: self.capture,
+        });
+        let browser = self.browser.map(sanitize_browser_view);
+        let phase = if matches!(self.phase, "idle" | "confirming" | "active" | "fading") {
+            self.phase
+        } else {
+            "idle"
+        };
+        let mut fields = json!({
+            "micInUse": mic_in_use,
+            "verdict": self.verdict,
+            "why": self.verdict.describe(),
+            "app": self.app,
+            "phase": phase,
+            "phaseApp": self.phase_app,
+            "changed": self.changed,
+        });
+        if let Some(object) = usage.as_object() {
+            for (key, value) in object {
+                fields[key.as_str()] = value.clone();
+            }
+        }
+        if let Some(ms) = self.confirming_ms {
+            fields["confirmingMs"] = json!(ms);
+        }
+        fields["browser"] = match browser {
+            Some(view) => serde_json::to_value(view).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        fields["slack"] = match &self.slack {
+            Some(slack) => {
+                let safe = SlackLogFields {
+                    mode: slack.mode,
+                    reason: slack.reason,
+                    line_kind: slack.line_kind,
+                    line_at: slack
+                        .line_at
+                        .as_deref()
+                        .filter(|s| is_safe_slack_timestamp(s))
+                        .map(str::to_string),
+                    huddle_state: slack
+                        .huddle_state
+                        .as_deref()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        })
+                        .map(str::to_string),
+                    room: slack.room,
+                    slack_running_before_join: slack.slack_running_before_join,
+                };
+                serde_json::to_value(safe).unwrap_or(Value::Null)
+            }
+            None => Value::Null,
+        };
+        fields
+    }
+
+    /// 値数の上限（1,024）と文字列整形を適用し、[`MeetingCheckPayload`] を返す。
+    pub fn prepare(&self) -> MeetingCheckPayload {
+        let mut value = self.to_raw_value();
+        shrink_to_budget(&mut value, MAX_VALUES);
+        let fields = match value {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        MeetingCheckPayload { fields }
+    }
+}
+
+/// ログに記録するすべてのイベントの型付き定義。
+/// 任意の `String` や `serde_json::Value` を直接受け取らず、各イベントの定義済み欄だけを保持する。
+#[derive(Debug, Clone)]
+pub enum LogEvent {
+    AppStarted {
+        app_version: String,
+        os: String,
+        os_build: Option<String>,
+        arch: &'static str,
+        autostart: bool,
+    },
+    AppStartFailed {
+        op: StartupOp,
+        target: StartupTarget,
+        file: Option<AppFixedFile>,
+        diagnostic: ErrorDiagnostic,
+    },
+    AppRestartedAfterUpdate {
+        kind: RestartKind,
+    },
+    AppExit,
+    LogFileFull,
+    LogVerboseStarted {
+        until_ms: Option<i64>,
+    },
+    LogVerboseStopped,
+    LogVerboseEnded {
+        until_ms: i64,
+    },
+    LogBundleSaving,
+    LogSubmitStart {
+        bytes: usize,
+    },
+    LogSubmitDone {
+        id: String,
+        bytes: usize,
+    },
+    LogSubmitFailed {
+        kind: SubmitFailureKind,
+        status: Option<u16>,
+        os_error: Option<i32>,
+    },
+    UpdateChecked {
+        current: String,
+        available: Option<String>,
+    },
+    UpdateAutoDecision {
+        install: bool,
+        reason: AutoDecisionReason,
+        auto: bool,
+        downloaded: bool,
+        downloading: bool,
+        recording: bool,
+        ai_busy: bool,
+        window_known: bool,
+        window_visible: Option<bool>,
+        popup_open: bool,
+        version_skipped: bool,
+        version: Option<String>,
+    },
+    UpdateInstalling {
+        auto: bool,
+        from: String,
+        to: String,
+    },
+    UpdateInstallPostponed {
+        auto: bool,
+        reason: UpdatePostponeReason,
+    },
+    UpdateCheckFailed {
+        current: String,
+        kind: UpdateFailureKind,
+        cause: UpdateFailureCause,
+        status: Option<u16>,
+        io_kind: Option<IoErrorKind>,
+        os_error: Option<i32>,
+    },
+    UpdateDownloadFailed {
+        current: String,
+        auto: bool,
+        kind: UpdateFailureKind,
+        cause: UpdateFailureCause,
+        status: Option<u16>,
+        io_kind: Option<IoErrorKind>,
+        os_error: Option<i32>,
+    },
+    UpdateInstallFailed {
+        current: String,
+        auto: bool,
+        kind: UpdateFailureKind,
+        cause: UpdateFailureCause,
+        status: Option<u16>,
+        io_kind: Option<IoErrorKind>,
+        os_error: Option<i32>,
+    },
+    RecordingStarted {
+        note_id: SafeNoteId,
+        auto: Option<MeetingApp>,
+        mic_selected: bool,
+        system_audio: bool,
+        sources: Vec<Speaker>,
+        transcription_model: &'static str,
+        language: &'static str,
+    },
+    RecordingStartFailed {
+        note_id: SafeNoteId,
+        auto: Option<MeetingApp>,
+        op: RecordingStartOp,
+        diagnostic: ErrorDiagnostic,
+    },
+    RecordingPaused {
+        note_id: SafeNoteId,
+    },
+    RecordingResumed {
+        note_id: SafeNoteId,
+    },
+    RecordingStopping {
+        note_id: SafeNoteId,
+        auto: Option<MeetingApp>,
+        elapsed_ms: i64,
+        reason: StopReasonKind,
+    },
+    RecordingStopped {
+        note_id: SafeNoteId,
+        finish_ms: i64,
+        transcribed: i64,
+        transcription_failed: i64,
+        transcription_total_ms: i64,
+        transcription_max_ms: i64,
+    },
+    RecordingStreamRebuilt {
+        note_id: SafeNoteId,
+        speaker: Speaker,
+        reason: StreamRebuildReason,
+        ok: bool,
+    },
+    RecordingError {
+        note_id: SafeNoteId,
+        report: RecordingErrorReport,
+    },
+    RecordingCheck {
+        note_id: SafeNoteId,
+        auto: Option<MeetingApp>,
+        action: RecordingCheckAction,
+        meeting_detected: bool,
+    },
+    RecordingCheckAnswered {
+        note_id: SafeNoteId,
+        keep: bool,
+    },
+    TranscriptionStarted {
+        note_id: SafeNoteId,
+        bytes: usize,
+    },
+    TranscriptionFinished {
+        note_id: SafeNoteId,
+        ms: i64,
+        chars: usize,
+    },
+    TranscriptionFailed {
+        note_id: SafeNoteId,
+        ms: i64,
+        bytes: usize,
+        diagnostic: ErrorDiagnostic,
+    },
+    TranscriptionResult {
+        note_id: SafeNoteId,
+        speaker: Speaker,
+        started_at: i64,
+        ended_at: i64,
+        chars: usize,
+        prompt_chars: usize,
+        dropped: Option<TranscriptDrop>,
+    },
+    AiStarted {
+        kind: AiTaskKind,
+        note_id: SafeNoteId,
+        model: &'static str,
+    },
+    AiFinished {
+        kind: AiTaskKind,
+        note_id: SafeNoteId,
+        ms: i64,
+    },
+    AiCancelled {
+        kind: AiTaskKind,
+        note_id: SafeNoteId,
+        ms: i64,
+    },
+    AiFailed {
+        kind: AiTaskKind,
+        note_id: SafeNoteId,
+        ms: i64,
+        diagnostic: ErrorDiagnostic,
+    },
+    MeetingHostRegisterFailed {
+        op: HostOp,
+        kind: HostFailureKind,
+    },
+    MeetingHostCleanupRemoved {
+        versions: Vec<String>,
+    },
+    MeetingHostCleanupDeferred {
+        versions: Vec<DeferredHostEntry>,
+    },
+    MeetingHostCleanupFailed {
+        version: Option<String>,
+        op: Option<HostOp>,
+        kind: HostFailureKind,
+    },
+    MeetingCheck(MeetingCheckPayload),
+    MeetingSlackSwitched {
+        mode: SlackMode,
+        reason: Option<SlackFallbackReason>,
+    },
+    MeetingStarted {
+        app: MeetingApp,
+        capture_only: bool,
+    },
+    MeetingEnded {
+        app: MeetingApp,
+    },
+    MeetingAutoRecordEnabled {
+        current_meeting: Option<MeetingApp>,
+        capture_only: Option<bool>,
+    },
+    MeetingAutoRecordConfirming {
+        app: MeetingApp,
+        request_id: u64,
+    },
+    MeetingAutoRecordConfirmWithdrawn {
+        request_id: u64,
+        reason: ConfirmWithdrawReason,
+    },
+    MeetingAutoRecordConfirmIgnored {
+        request_id: u64,
+        reason: ConfirmIgnoreReason,
+    },
+    MeetingAutoRecordStarted {
+        app: MeetingApp,
+        note_id: SafeNoteId,
+    },
+    MeetingAutoRecordSkipped {
+        app: MeetingApp,
+        reason: AutoRecordSkipReason,
+        diagnostic: Option<ErrorDiagnostic>,
+    },
+    MeetingAutoStop {
+        app: MeetingApp,
+        note_id: SafeNoteId,
+    },
+    MeetingAutoStopSkipped {
+        app: MeetingApp,
+        reason: AutoStopSkipReason,
+        recording: Option<MeetingApp>,
+    },
+    UiLoaded {
+        view: UiView,
+    },
+    UiCommandFailed {
+        command: &'static str,
+        kind: UiCommandErrorKind,
+    },
+    UiError {
+        view: UiView,
+        kind: UiErrorKind,
+        file: Option<String>,
+        line: Option<u32>,
+    },
+    UiUnhandledRejection {
+        view: UiView,
+        kind: UiErrorKind,
+    },
+    UiInvalidEventName {
+        level: Level,
+    },
+}
+
+fn known_ui_command(raw: Option<&str>) -> &'static str {
+    let Some(name) = raw else {
+        return "other";
+    };
+    KNOWN_UI_COMMANDS
+        .iter()
+        .copied()
+        .find(|&known| known == name)
+        .unwrap_or("other")
+}
+
+impl LogEvent {
+    /// IPC（画面）から届いた入力を、許可リストで検証して [`LogEvent`] に変換する。
+    /// 定義外のイベント名・欄・自由記述はここで除外する。
+    pub fn from_ui_ipc(level: &str, event: &str, fields: Option<Value>) -> Self {
+        let level = if level == "error" {
+            Level::Error
+        } else {
+            Level::Info
+        };
+        let normalized = if event.starts_with("ui.") {
+            event.to_string()
+        } else {
+            format!("ui.{event}")
+        };
+        let map = fields.as_ref().and_then(Value::as_object);
+        match normalized.as_str() {
+            "ui.loaded" => Self::UiLoaded {
+                view: UiView::from_raw(map.and_then(|m| m.get("view")).and_then(Value::as_str)),
+            },
+            "ui.command_failed" => Self::UiCommandFailed {
+                command: known_ui_command(
+                    map.and_then(|m| m.get("command")).and_then(Value::as_str),
+                ),
+                kind: UiCommandErrorKind::from_raw(
+                    map.and_then(|m| m.get("kind")).and_then(Value::as_str),
+                ),
+            },
+            "ui.error" => {
+                let file = map
+                    .and_then(|m| m.get("file"))
+                    .and_then(Value::as_str)
+                    .filter(|name| is_safe_bundle_asset(name))
+                    .map(str::to_string);
+                let line = if file.is_some() {
+                    map.and_then(|m| m.get("line"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                } else {
+                    None
+                };
+                Self::UiError {
+                    view: UiView::from_raw(map.and_then(|m| m.get("view")).and_then(Value::as_str)),
+                    kind: UiErrorKind::from_raw(
+                        map.and_then(|m| m.get("kind")).and_then(Value::as_str),
+                    ),
+                    file,
+                    line,
+                }
+            }
+            "ui.unhandled_rejection" => Self::UiUnhandledRejection {
+                view: UiView::from_raw(map.and_then(|m| m.get("view")).and_then(Value::as_str)),
+                kind: UiErrorKind::from_raw(
+                    map.and_then(|m| m.get("kind")).and_then(Value::as_str),
+                ),
+            },
+            _ => Self::UiInvalidEventName { level },
+        }
+    }
+
+    pub fn level(&self) -> Level {
+        match self {
+            Self::AppStartFailed { .. }
+            | Self::LogSubmitFailed { .. }
+            | Self::UpdateCheckFailed { .. }
+            | Self::UpdateDownloadFailed { .. }
+            | Self::UpdateInstallFailed { .. }
+            | Self::RecordingStartFailed { .. }
+            | Self::RecordingError { .. }
+            | Self::TranscriptionFailed { .. }
+            | Self::AiFailed { .. }
+            | Self::MeetingHostRegisterFailed { .. }
+            | Self::MeetingHostCleanupFailed { .. }
+            | Self::UiCommandFailed { .. }
+            | Self::UiError { .. }
+            | Self::UiUnhandledRejection { .. } => Level::Error,
+            Self::TranscriptionStarted { .. }
+            | Self::TranscriptionFinished { .. }
+            | Self::TranscriptionResult { .. } => Level::Detail,
+            Self::UiInvalidEventName { level } => *level,
+            _ => Level::Info,
+        }
+    }
+
+    pub fn source(&self) -> Source {
+        match self {
+            Self::UiLoaded { .. }
+            | Self::UiCommandFailed { .. }
+            | Self::UiError { .. }
+            | Self::UiUnhandledRejection { .. }
+            | Self::UiInvalidEventName { .. } => Source::Ui,
+            _ => Source::App,
+        }
+    }
+
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::AppStarted { .. } => "app.started",
+            Self::AppStartFailed { .. } => "app.start_failed",
+            Self::AppRestartedAfterUpdate { .. } => "app.restarted_after_update",
+            Self::AppExit => "app.exit",
+            Self::LogFileFull => "log.file.full",
+            Self::LogVerboseStarted { .. } => "log.verbose.started",
+            Self::LogVerboseStopped => "log.verbose.stopped",
+            Self::LogVerboseEnded { .. } => "log.verbose.ended",
+            Self::LogBundleSaving => "log.bundle.saving",
+            Self::LogSubmitStart { .. } => "log.submit.start",
+            Self::LogSubmitDone { .. } => "log.submit.done",
+            Self::LogSubmitFailed { .. } => "log.submit.failed",
+            Self::UpdateChecked { .. } => "update.checked",
+            Self::UpdateAutoDecision { .. } => "update.auto_decision",
+            Self::UpdateInstalling { .. } => "update.installing",
+            Self::UpdateInstallPostponed { .. } => "update.install_postponed",
+            Self::UpdateCheckFailed { .. } => "update.check_failed",
+            Self::UpdateDownloadFailed { .. } => "update.download_failed",
+            Self::UpdateInstallFailed { .. } => "update.install_failed",
+            Self::RecordingStarted { .. } => "recording.started",
+            Self::RecordingStartFailed { .. } => "recording.start_failed",
+            Self::RecordingPaused { .. } => "recording.paused",
+            Self::RecordingResumed { .. } => "recording.resumed",
+            Self::RecordingStopping { .. } => "recording.stopping",
+            Self::RecordingStopped { .. } => "recording.stopped",
+            Self::RecordingStreamRebuilt { .. } => "recording.stream_rebuilt",
+            Self::RecordingError { .. } => "recording.error",
+            Self::RecordingCheck { .. } => "recording.check",
+            Self::RecordingCheckAnswered { .. } => "recording.check.answered",
+            Self::TranscriptionStarted { .. } => "transcription.started",
+            Self::TranscriptionFinished { .. } => "transcription.finished",
+            Self::TranscriptionFailed { .. } => "transcription.failed",
+            Self::TranscriptionResult { .. } => "transcription.result",
+            Self::AiStarted { .. } => "ai.started",
+            Self::AiFinished { .. } => "ai.finished",
+            Self::AiCancelled { .. } => "ai.cancelled",
+            Self::AiFailed { .. } => "ai.failed",
+            Self::MeetingHostRegisterFailed { .. } => "meeting_host.register_failed",
+            Self::MeetingHostCleanupRemoved { .. } => "meeting_host.cleanup_removed",
+            Self::MeetingHostCleanupDeferred { .. } => "meeting_host.cleanup_deferred",
+            Self::MeetingHostCleanupFailed { .. } => "meeting_host.cleanup_failed",
+            Self::MeetingCheck(_) => "meeting.check",
+            Self::MeetingSlackSwitched { .. } => "meeting.slack.switched",
+            Self::MeetingStarted { .. } => "meeting.started",
+            Self::MeetingEnded { .. } => "meeting.ended",
+            Self::MeetingAutoRecordEnabled { .. } => "meeting.auto_record.enabled",
+            Self::MeetingAutoRecordConfirming { .. } => "meeting.auto_record.confirming",
+            Self::MeetingAutoRecordConfirmWithdrawn { .. } => {
+                "meeting.auto_record.confirm_withdrawn"
+            }
+            Self::MeetingAutoRecordConfirmIgnored { .. } => {
+                "meeting.auto_record.confirm_ignored"
+            }
+            Self::MeetingAutoRecordStarted { .. } => "meeting.auto_record.started",
+            Self::MeetingAutoRecordSkipped { .. } => "meeting.auto_record.skipped",
+            Self::MeetingAutoStop { .. } => "meeting.auto_stop",
+            Self::MeetingAutoStopSkipped { .. } => "meeting.auto_stop.skipped",
+            Self::UiLoaded { .. } => "ui.loaded",
+            Self::UiCommandFailed { .. } => "ui.command_failed",
+            Self::UiError { .. } => "ui.error",
+            Self::UiUnhandledRejection { .. } => "ui.unhandled_rejection",
+            Self::UiInvalidEventName { .. } => "ui.invalid-event-name",
+        }
+    }
+
+    pub(crate) fn into_line(self, at: String) -> Line {
+        let level = self.level();
+        let source = self.source();
+        let event = self.event_name().to_string();
+        let fields = self.into_fields();
+        Line {
+            v: LINE_VERSION,
+            at,
+            level,
+            source,
+            event,
+            fields,
+        }
+    }
+
+    fn into_fields(self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        match self {
+            Self::AppStarted {
+                app_version,
+                os,
+                os_build,
+                arch,
+                autostart,
+            } => {
+                fields.insert("appVersion".into(), json!(sanitize_version(&app_version)));
+                fields.insert("os".into(), json!(sanitize_os_description(&os)));
+                let build = os_build.filter(|b| is_safe_os_build(b));
+                fields.insert("osBuild".into(), json!(build));
+                fields.insert(
+                    "arch".into(),
+                    json!(if is_safe_arch(arch) { arch } else { "other" }),
+                );
+                fields.insert("autostart".into(), json!(autostart));
+            }
+            Self::AppStartFailed {
+                op,
+                target,
+                file,
+                diagnostic,
+            } => {
+                fields.insert("op".into(), json!(op));
+                fields.insert("target".into(), json!(target));
+                if let Some(file) = file {
+                    fields.insert("file".into(), json!(file));
+                }
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
+            Self::AppRestartedAfterUpdate { kind } => {
+                fields.insert("kind".into(), json!(kind));
+            }
+            Self::AppExit | Self::LogFileFull | Self::LogBundleSaving => {}
+            Self::LogVerboseStarted { until_ms } => {
+                fields.insert("until".into(), json!(until_ms.map(format_ms)));
+            }
+            Self::LogVerboseStopped => {
+                fields.insert("until".into(), Value::Null);
+            }
+            Self::LogVerboseEnded { until_ms } => {
+                fields.insert("until".into(), json!(format_ms(until_ms)));
+            }
+            Self::LogSubmitStart { bytes } => {
+                fields.insert("bytes".into(), json!(bytes));
+            }
+            Self::LogSubmitDone { id, bytes } => {
+                let id = if is_submission_id(&id) {
+                    id
+                } else {
+                    "invalid".to_string()
+                };
+                fields.insert("id".into(), json!(id));
+                fields.insert("bytes".into(), json!(bytes));
+            }
+            Self::LogSubmitFailed {
+                kind,
+                status,
+                os_error,
+            } => {
+                fields.insert("op".into(), json!("submit"));
+                fields.insert("kind".into(), json!(kind));
+                if let Some(status) = status {
+                    fields.insert("status".into(), json!(status));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::UpdateChecked { current, available } => {
+                fields.insert("current".into(), json!(sanitize_version(&current)));
+                fields.insert(
+                    "available".into(),
+                    json!(available.as_deref().map(sanitize_version)),
+                );
+            }
+            Self::UpdateAutoDecision {
+                install,
+                reason,
+                auto,
+                downloaded,
+                downloading,
+                recording,
+                ai_busy,
+                window_known,
+                window_visible,
+                popup_open,
+                version_skipped,
+                version,
+            } => {
+                fields.insert("install".into(), json!(install));
+                fields.insert("reason".into(), json!(reason));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("downloaded".into(), json!(downloaded));
+                fields.insert("downloading".into(), json!(downloading));
+                fields.insert("recording".into(), json!(recording));
+                fields.insert("aiBusy".into(), json!(ai_busy));
+                fields.insert("windowKnown".into(), json!(window_known));
+                fields.insert("windowVisible".into(), json!(window_visible));
+                fields.insert("popupOpen".into(), json!(popup_open));
+                fields.insert("versionSkipped".into(), json!(version_skipped));
+                fields.insert(
+                    "version".into(),
+                    json!(version.as_deref().map(sanitize_version)),
+                );
+            }
+            Self::UpdateInstalling { auto, from, to } => {
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("from".into(), json!(sanitize_version(&from)));
+                fields.insert("to".into(), json!(sanitize_version(&to)));
+            }
+            Self::UpdateInstallPostponed { auto, reason } => {
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("reason".into(), json!(reason));
+            }
+            Self::UpdateCheckFailed {
+                current,
+                kind,
+                cause,
+                status,
+                io_kind,
+                os_error,
+            } => {
+                fields.insert("current".into(), json!(sanitize_version(&current)));
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("cause".into(), json!(cause));
+                if let Some(status) = status {
+                    fields.insert("status".into(), json!(status));
+                }
+                if let Some(io_kind) = io_kind {
+                    fields.insert("ioKind".into(), json!(io_kind));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::UpdateDownloadFailed {
+                current,
+                auto,
+                kind,
+                cause,
+                status,
+                io_kind,
+                os_error,
+            }
+            | Self::UpdateInstallFailed {
+                current,
+                auto,
+                kind,
+                cause,
+                status,
+                io_kind,
+                os_error,
+            } => {
+                fields.insert("current".into(), json!(sanitize_version(&current)));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("cause".into(), json!(cause));
+                if let Some(status) = status {
+                    fields.insert("status".into(), json!(status));
+                }
+                if let Some(io_kind) = io_kind {
+                    fields.insert("ioKind".into(), json!(io_kind));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::RecordingStarted {
+                note_id,
+                auto,
+                mic_selected,
+                system_audio,
+                sources,
+                transcription_model,
+                language,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("micSelected".into(), json!(mic_selected));
+                fields.insert("systemAudio".into(), json!(system_audio));
+                fields.insert("sources".into(), json!(sources));
+                fields.insert(
+                    "transcriptionModel".into(),
+                    json!(safe_transcription_model(transcription_model)),
+                );
+                fields.insert("language".into(), json!(safe_language(language)));
+            }
+            Self::RecordingStartFailed {
+                note_id,
+                auto,
+                op,
+                diagnostic,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("op".into(), json!(op));
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
+            Self::RecordingPaused { note_id } | Self::RecordingResumed { note_id } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+            }
+            Self::RecordingStopping {
+                note_id,
+                auto,
+                elapsed_ms,
+                reason,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("elapsedMs".into(), json!(elapsed_ms));
+                fields.insert("reason".into(), json!(reason));
+            }
+            Self::RecordingStopped {
+                note_id,
+                finish_ms,
+                transcribed,
+                transcription_failed,
+                transcription_total_ms,
+                transcription_max_ms,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("finishMs".into(), json!(finish_ms));
+                fields.insert("transcribed".into(), json!(transcribed));
+                fields.insert("transcriptionFailed".into(), json!(transcription_failed));
+                fields.insert("transcriptionTotalMs".into(), json!(transcription_total_ms));
+                fields.insert("transcriptionMaxMs".into(), json!(transcription_max_ms));
+            }
+            Self::RecordingStreamRebuilt {
+                note_id,
+                speaker,
+                reason,
+                ok,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("speaker".into(), json!(speaker.as_str()));
+                fields.insert("reason".into(), json!(reason));
+                fields.insert("ok".into(), json!(ok));
+            }
+            Self::RecordingError { note_id, report } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("kind".into(), json!(report.kind));
+                if let Some(speaker) = report.speaker {
+                    fields.insert("speaker".into(), json!(speaker.as_str()));
+                }
+                if let Some(cause) = report.cause {
+                    fields.insert("cause".into(), json!(cause));
+                }
+                if let Some(service) = report.service {
+                    fields.insert("service".into(), json!(service));
+                }
+                if let Some(status) = report.status {
+                    fields.insert("status".into(), json!(status));
+                }
+                if let Some(code) = report.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
+                if let Some(code) = report.os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::RecordingCheck {
+                note_id,
+                auto,
+                action,
+                meeting_detected,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("auto".into(), json!(auto));
+                fields.insert("action".into(), json!(action));
+                fields.insert("meetingDetected".into(), json!(meeting_detected));
+            }
+            Self::RecordingCheckAnswered { note_id, keep } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("keep".into(), json!(keep));
+            }
+            Self::TranscriptionStarted { note_id, bytes } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("bytes".into(), json!(bytes));
+            }
+            Self::TranscriptionFinished { note_id, ms, chars } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("ms".into(), json!(ms));
+                fields.insert("chars".into(), json!(chars));
+            }
+            Self::TranscriptionFailed {
+                note_id,
+                ms,
+                bytes,
+                diagnostic,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("ms".into(), json!(ms));
+                fields.insert("bytes".into(), json!(bytes));
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
+            Self::TranscriptionResult {
+                note_id,
+                speaker,
+                started_at,
+                ended_at,
+                chars,
+                prompt_chars,
+                dropped,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("speaker".into(), json!(speaker.as_str()));
+                fields.insert("startedAt".into(), json!(started_at));
+                fields.insert("endedAt".into(), json!(ended_at));
+                fields.insert("chars".into(), json!(chars));
+                fields.insert("promptChars".into(), json!(prompt_chars));
+                fields.insert(
+                    "dropped".into(),
+                    dropped
+                        .map(|reason| Value::String(reason.as_str().into()))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            Self::AiStarted {
+                kind,
+                note_id,
+                model,
+            } => {
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("model".into(), json!(safe_claude_model(model)));
+            }
+            Self::AiFinished { kind, note_id, ms } | Self::AiCancelled { kind, note_id, ms } => {
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("ms".into(), json!(ms));
+            }
+            Self::AiFailed {
+                kind,
+                note_id,
+                ms,
+                diagnostic,
+            } => {
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("ms".into(), json!(ms));
+                insert_diagnostic(&mut fields, "errorKind", diagnostic);
+            }
+            Self::MeetingHostRegisterFailed { op, kind } => {
+                fields.insert("op".into(), json!(op));
+                fields.insert("kind".into(), json!(kind));
+            }
+            Self::MeetingHostCleanupRemoved { versions } => {
+                let safe: Vec<String> = versions
+                    .into_iter()
+                    .filter(|v| is_safe_version(v))
+                    .collect();
+                fields.insert("versions".into(), json!(safe));
+            }
+            Self::MeetingHostCleanupDeferred { versions } => {
+                let safe: Vec<DeferredHostEntry> = versions
+                    .into_iter()
+                    .filter(|item| is_safe_version(&item.version))
+                    .collect();
+                fields.insert("versions".into(), json!(safe));
+            }
+            Self::MeetingHostCleanupFailed { version, op, kind } => {
+                if let Some(version) = version.filter(|v| is_safe_version(v)) {
+                    fields.insert("version".into(), json!(version));
+                }
+                if let Some(op) = op {
+                    fields.insert("op".into(), json!(op));
+                }
+                fields.insert("kind".into(), json!(kind));
+            }
+            Self::MeetingCheck(payload) => return payload.fields,
+            Self::MeetingSlackSwitched { mode, reason } => {
+                fields.insert("mode".into(), json!(mode.name()));
+                if let Some(reason) = reason {
+                    fields.insert("reason".into(), json!(reason.name()));
+                }
+            }
+            Self::MeetingStarted { app, capture_only } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("captureOnly".into(), json!(capture_only));
+            }
+            Self::MeetingEnded { app } => {
+                fields.insert("app".into(), json!(app));
+            }
+            Self::MeetingAutoRecordEnabled {
+                current_meeting,
+                capture_only,
+            } => {
+                fields.insert("currentMeeting".into(), json!(current_meeting));
+                fields.insert("captureOnly".into(), json!(capture_only));
+            }
+            Self::MeetingAutoRecordConfirming { app, request_id } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("requestId".into(), json!(request_id));
+            }
+            Self::MeetingAutoRecordConfirmWithdrawn { request_id, reason } => {
+                fields.insert("requestId".into(), json!(request_id));
+                fields.insert("reason".into(), json!(reason));
+            }
+            Self::MeetingAutoRecordConfirmIgnored { request_id, reason } => {
+                fields.insert("requestId".into(), json!(request_id));
+                fields.insert("reason".into(), json!(reason));
+            }
+            Self::MeetingAutoRecordStarted { app, note_id }
+            | Self::MeetingAutoStop { app, note_id } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+            }
+            Self::MeetingAutoRecordSkipped {
+                app,
+                reason,
+                diagnostic,
+            } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("reason".into(), json!(reason));
+                if let Some(diag) = diagnostic {
+                    insert_diagnostic(&mut fields, "errorKind", diag);
+                }
+            }
+            Self::MeetingAutoStopSkipped {
+                app,
+                reason,
+                recording,
+            } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("reason".into(), json!(reason));
+                if let Some(recording) = recording {
+                    fields.insert("recording".into(), json!(recording));
+                }
+            }
+            Self::UiLoaded { view } => {
+                fields.insert("view".into(), json!(view));
+            }
+            Self::UiCommandFailed { command, kind } => {
+                fields.insert("command".into(), json!(command));
+                fields.insert("kind".into(), json!(kind));
+            }
+            Self::UiError {
+                view,
+                kind,
+                file,
+                line,
+            } => {
+                fields.insert("view".into(), json!(view));
+                fields.insert("kind".into(), json!(kind));
+                if let Some(file) = file.filter(|name| is_safe_bundle_asset(name)) {
+                    fields.insert("file".into(), json!(file));
+                    if let Some(line) = line.filter(|&n| n > 0) {
+                        fields.insert("line".into(), json!(line));
+                    }
+                }
+            }
+            Self::UiUnhandledRejection { view, kind } => {
+                fields.insert("view".into(), json!(view));
+                fields.insert("kind".into(), json!(kind));
+            }
+            Self::UiInvalidEventName { .. } => {}
+        }
+        fields
+    }
+}
+
+fn insert_diagnostic(fields: &mut Map<String, Value>, kind_key: &str, diag: ErrorDiagnostic) {
+    fields.insert(kind_key.into(), json!(diag.kind));
+    if let Some(service) = diag.service {
+        fields.insert("service".into(), json!(service));
+    }
+    if let Some(status) = diag.status {
+        fields.insert("status".into(), json!(status));
+    }
+    if let Some(code) = diag.sqlite_code {
+        fields.insert("sqliteCode".into(), json!(code));
+    }
+    if let Some(io_kind) = diag.io_kind {
+        fields.insert("ioKind".into(), json!(io_kind));
+    }
+    if let Some(code) = diag.os_error {
+        fields.insert("osError".into(), json!(code));
+    }
+}
+
+// =============================================================================
+// ZIP 出力時の検証（新形式 v:2）と旧形式（版なし）からの安全欄抽出
+// =============================================================================
+
+/// ZIP 出力時の新形式の 1 行。欄の順序（v・at・level・source・event・fields）を保つ。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BundleLineV2 {
+    pub v: u8,
+    pub at: String,
+    pub level: Level,
+    pub source: Source,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
+}
+
+/// ZIP 出力時の旧形式（版なし）の 1 行。確認できたメタデータと安全な欄だけを残す。
+#[derive(Debug, Serialize)]
+pub(crate) struct LegacyBundleLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
+}
+
+/// 新形式（`v: 2`）の行を検証する。値の上限（1,024）は再適用しない。
+/// 未知のイベント・不正な版・不正な時刻は `None` を返して除く。
+pub(crate) fn validate_v2_line(line: BundleLineV2) -> Option<BundleLineV2> {
+    if line.v != LINE_VERSION || !is_safe_rfc3339(&line.at) {
+        return None;
+    }
+    if !is_known_event(&line.event) {
+        return None;
+    }
+    let fields = validate_event_fields(&line.event, &line.fields, false);
+    Some(BundleLineV2 {
+        v: line.v,
+        at: line.at,
+        level: line.level,
+        source: line.source,
+        event: line.event,
+        fields,
+    })
+}
+
+/// 旧形式（版なし）の行から、既知イベントの確認できる欄だけを取り出す。
+/// 未知イベント・読めない行・不正なメタデータ・自由記述の理由や題は除く。
+pub(crate) fn extract_legacy_line(value: Value) -> Option<LegacyBundleLine> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    if map.contains_key("v") {
+        return None;
+    }
+    let event = map.get("event")?.as_str()?;
+    if !is_known_event(event) {
+        return None;
+    }
+    let at = match map.get("at") {
+        None => None,
+        Some(Value::String(s)) if is_safe_rfc3339(s) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let level = match map.get("level") {
+        None => None,
+        Some(v) => Some(serde_json::from_value::<Level>(v.clone()).ok()?),
+    };
+    let source = match map.get("source") {
+        None => None,
+        Some(v) => Some(serde_json::from_value::<Source>(v.clone()).ok()?),
+    };
+    let raw_fields = match map.get("fields") {
+        None => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(Value::Null) => Map::new(),
+        Some(_) => return None,
+    };
+    let fields = validate_event_fields(event, &raw_fields, true);
+    Some(LegacyBundleLine {
+        at,
+        level,
+        source,
+        event: event.to_string(),
+        fields,
+    })
+}
+
+pub(crate) fn is_known_event(event: &str) -> bool {
+    matches!(
+        event,
+        "app.started"
+            | "app.start_failed"
+            | "app.restarted_after_update"
+            | "app.exit"
+            | "log.file.full"
+            | "log.verbose.started"
+            | "log.verbose.stopped"
+            | "log.verbose.ended"
+            | "log.bundle.saving"
+            | "log.submit.start"
+            | "log.submit.done"
+            | "log.submit.failed"
+            | "update.checked"
+            | "update.auto_decision"
+            | "update.installing"
+            | "update.install_postponed"
+            | "update.check_failed"
+            | "update.download_failed"
+            | "update.install_failed"
+            | "recording.started"
+            | "recording.start_failed"
+            | "recording.paused"
+            | "recording.resumed"
+            | "recording.stopping"
+            | "recording.stopped"
+            | "recording.stream_rebuilt"
+            | "recording.error"
+            | "recording.check"
+            | "recording.check.answered"
+            | "transcription.started"
+            | "transcription.finished"
+            | "transcription.failed"
+            | "transcription.result"
+            | "ai.started"
+            | "ai.finished"
+            | "ai.cancelled"
+            | "ai.failed"
+            | "meeting_host.register_failed"
+            | "meeting_host.cleanup_removed"
+            | "meeting_host.cleanup_deferred"
+            | "meeting_host.cleanup_failed"
+            | "meeting.check"
+            | "meeting.slack.switched"
+            | "meeting.started"
+            | "meeting.ended"
+            | "meeting.auto_record.enabled"
+            | "meeting.auto_record.confirming"
+            | "meeting.auto_record.confirm_withdrawn"
+            | "meeting.auto_record.confirm_ignored"
+            | "meeting.auto_record.started"
+            | "meeting.auto_record.skipped"
+            | "meeting.auto_stop"
+            | "meeting.auto_stop.skipped"
+            | "ui.loaded"
+            | "ui.command_failed"
+            | "ui.error"
+            | "ui.unhandled_rejection"
+            | "ui.invalid-event-name"
+    )
+}
+
+fn validate_event_fields(
+    event: &str,
+    raw: &Map<String, Value>,
+    legacy: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    match event {
+        "app.started" => {
+            copy_version(raw, &mut out, "appVersion", false);
+            if let Some(os) = raw.get("os").and_then(Value::as_str) {
+                out.insert("os".into(), Value::String(sanitize_os_description(os)));
+            }
+            copy_opt_os_build(raw, &mut out, "osBuild");
+            if let Some(arch) = raw.get("arch").and_then(Value::as_str) {
+                if is_safe_arch(arch) {
+                    out.insert("arch".into(), Value::String(arch.to_string()));
+                }
+            }
+            copy_bool(raw, &mut out, "autostart");
+        }
+        "app.start_failed" => {
+            copy_typed::<StartupOp>(raw, &mut out, "op");
+            copy_typed::<StartupTarget>(raw, &mut out, "target");
+            copy_typed::<AppFixedFile>(raw, &mut out, "file");
+            copy_diagnostic(raw, &mut out, "kind");
+        }
+        "app.restarted_after_update" => {
+            if let Some(kind) = raw.get("kind").and_then(Value::as_str) {
+                let normalized = match kind {
+                    "manual" | "Manual" => Some(RestartKind::Manual),
+                    "auto" | "Auto" => Some(RestartKind::Auto),
+                    _ => None,
+                };
+                if let Some(kind) = normalized {
+                    out.insert("kind".into(), json!(kind));
+                }
+            }
+        }
+        "app.exit" | "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
+        "log.verbose.started" | "log.verbose.stopped" | "log.verbose.ended" => {
+            copy_opt_rfc3339(raw, &mut out, "until");
+        }
+        "log.submit.start" => {
+            copy_u64(raw, &mut out, "bytes");
+        }
+        "log.submit.done" => {
+            if let Some(id) = raw.get("id").and_then(Value::as_str) {
+                if is_submission_id(id) || id == "invalid" {
+                    out.insert("id".into(), Value::String(id.to_string()));
+                }
+            }
+            copy_u64(raw, &mut out, "bytes");
+        }
+        "log.submit.failed" => {
+            if raw.get("op").and_then(Value::as_str) == Some("submit") {
+                out.insert("op".into(), Value::String("submit".into()));
+            }
+            copy_typed::<SubmitFailureKind>(raw, &mut out, "kind");
+            copy_u16(raw, &mut out, "status");
+            copy_i32(raw, &mut out, "osError");
+        }
+        "update.checked" => {
+            copy_version(raw, &mut out, "current", false);
+            copy_version(raw, &mut out, "available", true);
+        }
+        "update.auto_decision" => {
+            copy_bool(raw, &mut out, "install");
+            copy_typed::<AutoDecisionReason>(raw, &mut out, "reason");
+            copy_bool(raw, &mut out, "auto");
+            copy_bool(raw, &mut out, "downloaded");
+            copy_bool(raw, &mut out, "downloading");
+            copy_bool(raw, &mut out, "recording");
+            copy_bool(raw, &mut out, "aiBusy");
+            copy_bool(raw, &mut out, "windowKnown");
+            copy_opt_bool(raw, &mut out, "windowVisible");
+            copy_bool(raw, &mut out, "popupOpen");
+            copy_bool(raw, &mut out, "versionSkipped");
+            copy_version(raw, &mut out, "version", true);
+        }
+        "update.installing" => {
+            copy_bool(raw, &mut out, "auto");
+            copy_version(raw, &mut out, "from", false);
+            copy_version(raw, &mut out, "to", false);
+        }
+        "update.install_postponed" => {
+            copy_bool(raw, &mut out, "auto");
+            if let Some(reason) = raw.get("reason").and_then(Value::as_str) {
+                let mapped = match reason {
+                    "recording" => Some(UpdatePostponeReason::Recording),
+                    "aiBusy" => Some(UpdatePostponeReason::AiBusy),
+                    "録音を停止してから更新してください" if legacy => {
+                        Some(UpdatePostponeReason::Recording)
+                    }
+                    "AI が議事録や回答を作成しています。終わってから更新してください"
+                        if legacy =>
+                    {
+                        Some(UpdatePostponeReason::AiBusy)
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = mapped {
+                    out.insert("reason".into(), json!(reason));
+                }
+            }
+        }
+        "update.check_failed" | "update.download_failed" | "update.install_failed" => {
+            copy_version(raw, &mut out, "current", false);
+            if event != "update.check_failed" {
+                copy_bool(raw, &mut out, "auto");
+            }
+            copy_typed::<UpdateFailureKind>(raw, &mut out, "kind");
+            copy_typed::<UpdateFailureCause>(raw, &mut out, "cause");
+            copy_u16(raw, &mut out, "status");
+            copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
+            copy_i32(raw, &mut out, "osError");
+        }
+        "recording.started" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_opt_typed::<MeetingApp>(raw, &mut out, "auto");
+            copy_bool(raw, &mut out, "micSelected");
+            copy_bool(raw, &mut out, "systemAudio");
+            if let Some(items) = raw.get("sources").and_then(Value::as_array) {
+                let sources: Vec<Value> = items
+                    .iter()
+                    .filter_map(|v| serde_json::from_value::<Speaker>(v.clone()).ok())
+                    .map(|s| json!(s))
+                    .collect();
+                out.insert("sources".into(), Value::Array(sources));
+            }
+            if let Some(model) = raw.get("transcriptionModel").and_then(Value::as_str) {
+                out.insert(
+                    "transcriptionModel".into(),
+                    Value::String(safe_transcription_model(model).into()),
+                );
+            }
+            if let Some(lang) = raw.get("language").and_then(Value::as_str) {
+                out.insert("language".into(), Value::String(safe_language(lang).into()));
+            }
+        }
+        "recording.start_failed" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_opt_typed::<MeetingApp>(raw, &mut out, "auto");
+            copy_typed::<RecordingStartOp>(raw, &mut out, "op");
+            copy_diagnostic(raw, &mut out, "kind");
+        }
+        "recording.paused" | "recording.resumed" => {
+            copy_note_id(raw, &mut out, "noteId");
+        }
+        "recording.stopping" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_opt_typed::<MeetingApp>(raw, &mut out, "auto");
+            copy_i64(raw, &mut out, "elapsedMs");
+            copy_typed::<StopReasonKind>(raw, &mut out, "reason");
+        }
+        "recording.stopped" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_i64(raw, &mut out, "finishMs");
+            copy_i64(raw, &mut out, "transcribed");
+            copy_i64(raw, &mut out, "transcriptionFailed");
+            copy_i64(raw, &mut out, "transcriptionTotalMs");
+            copy_i64(raw, &mut out, "transcriptionMaxMs");
+        }
+        "recording.stream_rebuilt" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_speaker_str(raw, &mut out, "speaker");
+            copy_typed::<StreamRebuildReason>(raw, &mut out, "reason");
+            copy_bool(raw, &mut out, "ok");
+        }
+        "recording.error" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_typed::<RecordingErrorKind>(raw, &mut out, "kind");
+            copy_speaker_str(raw, &mut out, "speaker");
+            copy_typed::<ErrorKind>(raw, &mut out, "cause");
+            copy_typed::<ServiceName>(raw, &mut out, "service");
+            copy_u16(raw, &mut out, "status");
+            copy_i32(raw, &mut out, "sqliteCode");
+            copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
+            copy_i32(raw, &mut out, "osError");
+        }
+        "recording.check" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_opt_typed::<MeetingApp>(raw, &mut out, "auto");
+            if let Some(action) = raw.get("action").and_then(Value::as_str) {
+                let mapped = match action {
+                    "askMeetingGone" | "Ask(MeetingGone)" => {
+                        Some(RecordingCheckAction::AskMeetingGone)
+                    }
+                    "askSilence" | "Ask(Silence)" => Some(RecordingCheckAction::AskSilence),
+                    "stopMeetingGone" | "Stop(MeetingGone)" => {
+                        Some(RecordingCheckAction::StopMeetingGone)
+                    }
+                    "stopSilence" | "Stop(Silence)" => Some(RecordingCheckAction::StopSilence),
+                    "withdraw" | "Withdraw" => Some(RecordingCheckAction::Withdraw),
+                    _ => None,
+                };
+                if let Some(action) = mapped {
+                    out.insert("action".into(), json!(action));
+                }
+            }
+            copy_bool(raw, &mut out, "meetingDetected");
+        }
+        "recording.check.answered" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_bool(raw, &mut out, "keep");
+        }
+        "transcription.started" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_u64(raw, &mut out, "bytes");
+        }
+        "transcription.finished" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_i64(raw, &mut out, "ms");
+            copy_u64(raw, &mut out, "chars");
+        }
+        "transcription.failed" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_i64(raw, &mut out, "ms");
+            copy_u64(raw, &mut out, "bytes");
+            copy_diagnostic(raw, &mut out, "kind");
+        }
+        "transcription.result" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_speaker_str(raw, &mut out, "speaker");
+            copy_i64(raw, &mut out, "startedAt");
+            copy_i64(raw, &mut out, "endedAt");
+            copy_u64(raw, &mut out, "chars");
+            copy_u64(raw, &mut out, "promptChars");
+            match raw.get("dropped") {
+                Some(Value::Null) => {
+                    out.insert("dropped".into(), Value::Null);
+                }
+                Some(Value::String(s))
+                    if matches!(
+                        s.as_str(),
+                        "empty" | "punctuation" | "hallucination" | "unexpectedScript" | "repeat"
+                    ) =>
+                {
+                    out.insert("dropped".into(), Value::String(s.clone()));
+                }
+                _ => {}
+            }
+        }
+        "ai.started" => {
+            copy_typed::<AiTaskKind>(raw, &mut out, "kind");
+            copy_note_id(raw, &mut out, "noteId");
+            if let Some(model) = raw.get("model").and_then(Value::as_str) {
+                out.insert("model".into(), Value::String(safe_claude_model(model).into()));
+            }
+        }
+        "ai.finished" | "ai.cancelled" => {
+            copy_typed::<AiTaskKind>(raw, &mut out, "kind");
+            copy_note_id(raw, &mut out, "noteId");
+            copy_i64(raw, &mut out, "ms");
+        }
+        "ai.failed" => {
+            copy_typed::<AiTaskKind>(raw, &mut out, "kind");
+            copy_note_id(raw, &mut out, "noteId");
+            copy_i64(raw, &mut out, "ms");
+            copy_diagnostic(raw, &mut out, "errorKind");
+        }
+        "meeting_host.register_failed" => {
+            copy_typed::<HostOp>(raw, &mut out, "op");
+            copy_typed::<HostFailureKind>(raw, &mut out, "kind");
+        }
+        "meeting_host.cleanup_removed" => {
+            if let Some(items) = raw.get("versions").and_then(Value::as_array) {
+                let versions: Vec<Value> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|v| is_safe_version(v))
+                    .map(|v| Value::String(v.to_string()))
+                    .collect();
+                out.insert("versions".into(), Value::Array(versions));
+            }
+        }
+        "meeting_host.cleanup_deferred" => {
+            if let Some(items) = raw.get("versions").and_then(Value::as_array) {
+                let versions: Vec<Value> = items
+                    .iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let version = obj.get("version")?.as_str()?;
+                        if !is_safe_version(version) {
+                            return None;
+                        }
+                        let kind = serde_json::from_value::<HostFailureKind>(
+                            obj.get("kind")?.clone(),
+                        )
+                        .ok()?;
+                        Some(json!({ "version": version, "kind": kind }))
+                    })
+                    .collect();
+                out.insert("versions".into(), Value::Array(versions));
+            }
+        }
+        "meeting_host.cleanup_failed" => {
+            copy_version(raw, &mut out, "version", false);
+            copy_typed::<HostOp>(raw, &mut out, "op");
+            copy_typed::<HostFailureKind>(raw, &mut out, "kind");
+        }
+        "meeting.check" => {
+            validate_meeting_check_fields(raw, &mut out, legacy);
+        }
+        "meeting.slack.switched" => {
+            if let Some(mode) = raw
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(SlackMode::parse)
+            {
+                out.insert("mode".into(), Value::String(mode.name().into()));
+            }
+            if let Some(reason) = raw
+                .get("reason")
+                .and_then(Value::as_str)
+                .and_then(SlackFallbackReason::parse)
+            {
+                out.insert("reason".into(), Value::String(reason.name().into()));
+            }
+        }
+        "meeting.started" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.ended" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+        }
+        "meeting.auto_record.enabled" => {
+            copy_opt_typed::<MeetingApp>(raw, &mut out, "currentMeeting");
+            copy_opt_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.auto_record.confirming" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_u64(raw, &mut out, "requestId");
+        }
+        "meeting.auto_record.confirm_withdrawn" => {
+            copy_u64(raw, &mut out, "requestId");
+            copy_typed::<ConfirmWithdrawReason>(raw, &mut out, "reason");
+        }
+        "meeting.auto_record.confirm_ignored" => {
+            copy_u64(raw, &mut out, "requestId");
+            copy_typed::<ConfirmIgnoreReason>(raw, &mut out, "reason");
+        }
+        "meeting.auto_record.started" | "meeting.auto_stop" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_note_id(raw, &mut out, "noteId");
+        }
+        "meeting.auto_record.skipped" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_typed::<AutoRecordSkipReason>(raw, &mut out, "reason");
+            copy_diagnostic(raw, &mut out, "errorKind");
+        }
+        "meeting.auto_stop.skipped" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_typed::<AutoStopSkipReason>(raw, &mut out, "reason");
+            copy_typed::<MeetingApp>(raw, &mut out, "recording");
+        }
+        "ui.loaded" => {
+            copy_typed::<UiView>(raw, &mut out, "view");
+        }
+        "ui.command_failed" => {
+            if let Some(cmd) = raw.get("command").and_then(Value::as_str) {
+                if KNOWN_UI_COMMANDS.contains(&cmd) || cmd == "other" {
+                    out.insert("command".into(), Value::String(cmd.to_string()));
+                }
+            }
+            copy_typed::<UiCommandErrorKind>(raw, &mut out, "kind");
+        }
+        "ui.error" => {
+            copy_typed::<UiView>(raw, &mut out, "view");
+            copy_typed::<UiErrorKind>(raw, &mut out, "kind");
+            if let Some(file) = raw
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|name| is_safe_bundle_asset(name))
+            {
+                out.insert("file".into(), Value::String(file.to_string()));
+                if let Some(line) = raw
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                {
+                    out.insert("line".into(), json!(line));
+                }
+            }
+        }
+        "ui.unhandled_rejection" => {
+            copy_typed::<UiView>(raw, &mut out, "view");
+            copy_typed::<UiErrorKind>(raw, &mut out, "kind");
+        }
+        _ => {}
+    }
+    out
+}
+
+fn validate_meeting_check_fields(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    legacy: bool,
+) {
+    if let Some(items) = raw.get("micInUse").and_then(Value::as_array) {
+        let safe: Vec<Value> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|name| {
+                let normalized = if legacy {
+                    safe_app_name(name)
+                } else {
+                    safe_recorded_app_name(name)
+                };
+                Value::String(normalized)
+            })
+            .collect();
+        out.insert("micInUse".into(), Value::Array(safe));
+    }
+    if let Some(verdict) = raw.get("verdict").and_then(Value::as_str) {
+        if let Some(parsed) = parse_verdict(verdict) {
+            out.insert("verdict".into(), json!(parsed));
+            if let Some(why) = raw.get("why").and_then(Value::as_str) {
+                if why == parsed.describe() {
+                    out.insert("why".into(), Value::String(why.to_string()));
+                }
+            }
+        }
+    }
+    copy_opt_typed::<MeetingApp>(raw, out, "app");
+    if let Some(phase) = raw.get("phase").and_then(Value::as_str) {
+        if matches!(phase, "idle" | "confirming" | "active" | "fading") {
+            out.insert("phase".into(), Value::String(phase.to_string()));
+        }
+    }
+    copy_opt_typed::<MeetingApp>(raw, out, "phaseApp");
+    copy_i64(raw, out, "confirmingMs");
+    copy_bool(raw, out, "changed");
+    match raw.get("micStore") {
+        Some(Value::Null) => {
+            out.insert("micStore".into(), Value::Null);
+        }
+        Some(Value::Object(store)) => {
+            out.insert(
+                "micStore".into(),
+                Value::Object(validate_mic_store(store, legacy)),
+            );
+        }
+        _ => {}
+    }
+    match raw.get("micConsent") {
+        Some(Value::Null) => {
+            out.insert("micConsent".into(), Value::Null);
+        }
+        Some(Value::Object(consent)) => {
+            let mut safe = Map::new();
+            for key in ["hkcu", "hkcuNonPackaged", "hklm", "hklmNonPackaged"] {
+                if let Some(val) = consent.get(key).and_then(Value::as_str) {
+                    if matches!(val, "Allow" | "Deny" | "absent" | "unreadable" | "other") {
+                        safe.insert(key.into(), Value::String(val.to_string()));
+                    }
+                }
+            }
+            out.insert("micConsent".into(), Value::Object(safe));
+        }
+        _ => {}
+    }
+    match raw.get("captureSessions") {
+        Some(Value::Null) => {
+            out.insert("captureSessions".into(), Value::Null);
+        }
+        Some(Value::Object(capture)) => {
+            out.insert(
+                "captureSessions".into(),
+                Value::Object(validate_capture_sessions(capture, legacy)),
+            );
+        }
+        _ => {}
+    }
+    match raw.get("browser") {
+        Some(Value::Null) => {
+            out.insert("browser".into(), Value::Null);
+        }
+        Some(Value::Object(browser)) => {
+            out.insert(
+                "browser".into(),
+                Value::Object(validate_browser_object(browser)),
+            );
+        }
+        _ => {}
+    }
+    match raw.get("slack") {
+        Some(Value::Null) => {
+            out.insert("slack".into(), Value::Null);
+        }
+        Some(Value::Object(slack)) => {
+            out.insert("slack".into(), Value::Object(validate_slack_object(slack)));
+        }
+        _ => {}
+    }
+}
+
+fn validate_mic_store(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    copy_bool(raw, &mut out, "opened");
+    copy_u64(raw, &mut out, "total");
+    copy_u64(raw, &mut out, "entryCount");
+    if let Some(entries) = raw.get("entries").and_then(Value::as_array) {
+        let safe: Vec<Value> = entries
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|row| Value::Object(validate_mic_entry(row, legacy)))
+            .collect();
+        out.insert("entries".into(), Value::Array(safe));
+    }
+    copy_u64(raw, &mut out, "changedTotal");
+    if let Some(changed) = raw.get("changed").and_then(Value::as_array) {
+        let safe: Vec<Value> = changed
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|row| Value::Object(validate_changed_mic(row, legacy)))
+            .collect();
+        out.insert("changed".into(), Value::Array(safe));
+    }
+    out
+}
+
+/// `location` を持つ `micStore` の記録行で、アプリ名を検証する。
+/// 新形式（`v: 2`）では、インストール先（Program Files・Program Files (x86)・WindowsApps）の行だけ
+/// ASCII 制約の単体名を許可し、それ以外の置き場所と旧形式は [`safe_app_name`] で絞る。
+fn validate_located_app_name(name: &str, location: Option<&str>, legacy: bool) -> String {
+    if !legacy
+        && matches!(
+            location,
+            Some("ProgramFiles" | "ProgramFilesX86" | "WindowsApps")
+        )
+    {
+        safe_recorded_app_name(name)
+    } else {
+        safe_app_name(name)
+    }
+}
+
+fn validate_mic_entry(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    let location = raw.get("location").and_then(Value::as_str);
+    if let Some(name) = raw.get("name").and_then(Value::as_str) {
+        out.insert(
+            "name".into(),
+            Value::String(validate_located_app_name(name, location, legacy)),
+        );
+    }
+    if let Some(kind) = raw.get("nameKind").and_then(Value::as_str) {
+        if matches!(kind, "exe" | "package" | "other") {
+            out.insert("nameKind".into(), Value::String(kind.to_string()));
+        }
+    }
+    copy_location(raw, &mut out, "location");
+    copy_opt_typed::<MeetingApp>(raw, &mut out, "app");
+    copy_bool(raw, &mut out, "browser");
+    copy_bool(raw, &mut out, "inUse");
+    copy_digits_str(raw, &mut out, "start", false);
+    copy_digits_str(raw, &mut out, "stop", true);
+    copy_i64(raw, &mut out, "sinceStartSec");
+    copy_i64(raw, &mut out, "sinceStopSec");
+    out
+}
+
+fn validate_changed_mic(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    let location = raw.get("location").and_then(Value::as_str);
+    if let Some(name) = raw.get("name").and_then(Value::as_str) {
+        out.insert(
+            "name".into(),
+            Value::String(validate_located_app_name(name, location, legacy)),
+        );
+    }
+    copy_location(raw, &mut out, "location");
+    copy_digits_str(raw, &mut out, "start", false);
+    copy_digits_str(raw, &mut out, "stop", true);
+    out
+}
+
+fn validate_capture_sessions(raw: &Map<String, Value>, legacy: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    copy_bool(raw, &mut out, "opened");
+    if let Some(err) = raw.get("error").and_then(Value::as_str) {
+        if matches!(err, "com" | "endpoints" | "other") {
+            out.insert("error".into(), Value::String(err.to_string()));
+        }
+    }
+    copy_u64(raw, &mut out, "total");
+    copy_bool(raw, &mut out, "truncated");
+    copy_bool(raw, &mut out, "incomplete");
+    if let Some(sessions) = raw.get("sessions").and_then(Value::as_array) {
+        let safe: Vec<Value> = sessions
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|row| {
+                let mut entry = Map::new();
+                if let Some(name) = row.get("name").and_then(Value::as_str) {
+                    let normalized = if legacy {
+                        safe_capture_name(name)
+                    } else {
+                        safe_recorded_capture_name(name)
+                    };
+                    entry.insert("name".into(), Value::String(normalized));
+                }
+                if let Some(state) = row.get("state").and_then(Value::as_str) {
+                    if matches!(state, "active" | "inactive" | "expired" | "other") {
+                        entry.insert("state".into(), Value::String(state.to_string()));
+                    }
+                }
+                copy_u64(row, &mut entry, "count");
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("sessions".into(), Value::Array(safe));
+    }
+    out
+}
+
+fn validate_browser_object(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(processes) = raw.get("processes").and_then(Value::as_array) {
+        let safe: Vec<Value> = processes
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|proc_map| {
+                let mut proc_out = Map::new();
+                if let Some(exe) = proc_map.get("exe").and_then(Value::as_str) {
+                    proc_out.insert("exe".into(), Value::String(safe_browser_exe(exe).into()));
+                }
+                copy_u64(proc_map, &mut proc_out, "pid");
+                if let Some(started) = proc_map.get("startedAt").and_then(Value::as_str) {
+                    if is_safe_rfc3339(started) {
+                        proc_out.insert("startedAt".into(), Value::String(started.to_string()));
+                    }
+                }
+                copy_bool(proc_map, &mut proc_out, "ended");
+                copy_version(proc_map, &mut proc_out, "helloVersion", false);
+                if let Some(tabs) = proc_map.get("tabs").and_then(Value::as_array) {
+                    let safe_tabs: Vec<Value> = tabs
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .map(|tab_map| {
+                            let mut tab_out = Map::new();
+                            copy_u64(tab_map, &mut tab_out, "tabId");
+                            if let Some(frames) = tab_map.get("frames").and_then(Value::as_array) {
+                                let safe_frames: Vec<Value> = frames
+                                    .iter()
+                                    .filter_map(Value::as_object)
+                                    .map(|frame_map| {
+                                        let mut frame_out = Map::new();
+                                        copy_u64(frame_map, &mut frame_out, "frameId");
+                                        if let Some(host) =
+                                            frame_map.get("host").and_then(Value::as_str)
+                                        {
+                                            frame_out.insert(
+                                                "host".into(),
+                                                Value::String(safe_host(host).into()),
+                                            );
+                                        }
+                                        copy_u64(frame_map, &mut frame_out, "micCount");
+                                        copy_u64(frame_map, &mut frame_out, "connectionCount");
+                                        copy_i64(frame_map, &mut frame_out, "notifiedAtMs");
+                                        Value::Object(frame_out)
+                                    })
+                                    .collect();
+                                tab_out.insert("frames".into(), Value::Array(safe_frames));
+                            }
+                            Value::Object(tab_out)
+                        })
+                        .collect();
+                    proc_out.insert("tabs".into(), Value::Array(safe_tabs));
+                }
+                Value::Object(proc_out)
+            })
+            .collect();
+        out.insert("processes".into(), Value::Array(safe));
+    }
+    out
+}
+
+fn validate_slack_object(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(mode) = raw
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(SlackMode::parse)
+    {
+        out.insert("mode".into(), Value::String(mode.name().into()));
+    }
+    match raw.get("reason") {
+        Some(Value::Null) => {
+            out.insert("reason".into(), Value::Null);
+        }
+        Some(Value::String(s)) => {
+            if let Some(reason) = SlackFallbackReason::parse(s) {
+                out.insert("reason".into(), Value::String(reason.name().into()));
+            }
+        }
+        _ => {}
+    }
+    for key in ["lineKind", "room"] {
+        match raw.get(key) {
+            Some(Value::Null) => {
+                out.insert(key.into(), Value::Null);
+            }
+            Some(Value::String(s)) => {
+                if let Some(kind) = SlackLineKind::parse(s) {
+                    out.insert(key.into(), Value::String(kind.name().into()));
+                }
+            }
+            _ => {}
+        }
+    }
+    match raw.get("lineAt") {
+        Some(Value::Null) => {
+            out.insert("lineAt".into(), Value::Null);
+        }
+        Some(Value::String(s)) if is_safe_slack_timestamp(s) => {
+            out.insert("lineAt".into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+    match raw.get("huddleState") {
+        Some(Value::Null) => {
+            out.insert("huddleState".into(), Value::Null);
+        }
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            out.insert("huddleState".into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+    copy_bool(raw, &mut out, "slackRunningBeforeJoin");
+    out
+}
+
+fn is_safe_slack_timestamp(text: &str) -> bool {
+    let bracket = text.len() == 24
+        && text.starts_with('[')
+        && text.ends_with(']')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'[' | b']' | b'/' | b',' | b' ' | b':'));
+    bracket || is_safe_rfc3339(text)
+}
+
+fn parse_verdict(raw: &str) -> Option<Verdict> {
+    match raw {
+        "noMicUse" => Some(Verdict::NoMicUse),
+        "noMeetingApp" => Some(Verdict::NoMeetingApp),
+        "noMeetingTab" => Some(Verdict::NoMeetingTab),
+        "desktopApp" => Some(Verdict::DesktopApp),
+        "zoomWindow" => Some(Verdict::ZoomWindow),
+        "browserTab" => Some(Verdict::BrowserTab),
+        "slackLog" => Some(Verdict::SlackLog),
+        "captureSession" => Some(Verdict::CaptureSession),
+        _ => None,
+    }
+}
+
+fn copy_diagnostic(raw: &Map<String, Value>, out: &mut Map<String, Value>, kind_key: &str) {
+    copy_typed::<ErrorKind>(raw, out, kind_key);
+    copy_typed::<ServiceName>(raw, out, "service");
+    copy_u16(raw, out, "status");
+    copy_i32(raw, out, "sqliteCode");
+    copy_typed::<IoErrorKind>(raw, out, "ioKind");
+    copy_i32(raw, out, "osError");
+}
+
+fn copy_typed<T: for<'de> Deserialize<'de> + Serialize>(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+) {
+    if let Some(val) = raw.get(key) {
+        if let Ok(parsed) = serde_json::from_value::<T>(val.clone()) {
+            out.insert(key.into(), json!(parsed));
+        }
+    }
+}
+
+fn copy_opt_typed<T: for<'de> Deserialize<'de> + Serialize>(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+) {
+    match raw.get(key) {
+        Some(Value::Null) => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(val) => {
+            if let Ok(parsed) = serde_json::from_value::<T>(val.clone()) {
+                out.insert(key.into(), json!(parsed));
+            }
+        }
+        None => {}
+    }
+}
+
+fn copy_bool(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_bool) {
+        out.insert(key.into(), Value::Bool(val));
+    }
+}
+
+fn copy_opt_bool(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    match raw.get(key) {
+        Some(Value::Null) => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(Value::Bool(val)) => {
+            out.insert(key.into(), Value::Bool(*val));
+        }
+        _ => {}
+    }
+}
+
+fn copy_i64(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_i64) {
+        out.insert(key.into(), json!(val));
+    }
+}
+
+fn copy_u64(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_u64) {
+        out.insert(key.into(), json!(val));
+    }
+}
+
+fn copy_u16(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+    {
+        out.insert(key.into(), json!(val));
+    }
+}
+
+fn copy_i32(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw
+        .get(key)
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+    {
+        out.insert(key.into(), json!(val));
+    }
+}
+
+fn copy_version(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+    allow_null: bool,
+) {
+    match raw.get(key) {
+        Some(Value::Null) if allow_null => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(Value::String(s)) if is_safe_version(s) || s == "unknown" => {
+            out.insert(key.into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+}
+
+fn copy_opt_os_build(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    match raw.get(key) {
+        Some(Value::Null) => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(Value::String(s)) if is_safe_os_build(s) => {
+            out.insert(key.into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+}
+
+fn copy_opt_rfc3339(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    match raw.get(key) {
+        Some(Value::Null) => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(Value::String(s)) if is_safe_rfc3339(s) => {
+            out.insert(key.into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+}
+
+fn copy_note_id(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_str) {
+        if let Some(valid) = parse_safe_note_id(val) {
+            out.insert(key.into(), Value::String(valid));
+        }
+    }
+}
+
+fn copy_speaker_str(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_str) {
+        if matches!(val, "me" | "them") {
+            out.insert(key.into(), Value::String(val.to_string()));
+        }
+    }
+}
+
+fn copy_location(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw.get(key).and_then(Value::as_str) {
+        if matches!(
+            val,
+            "WindowsApps"
+                | "ProgramFilesX86"
+                | "ProgramFiles"
+                | "AppDataLocal"
+                | "AppDataRoaming"
+                | "Windows"
+                | "UserFolder"
+                | "package"
+                | "unknown"
+                | "other"
+        ) {
+            out.insert(key.into(), Value::String(val.to_string()));
+        }
+    }
+}
+
+fn copy_digits_str(
+    raw: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+    allow_null: bool,
+) {
+    match raw.get(key) {
+        Some(Value::Null) if allow_null => {
+            out.insert(key.into(), Value::Null);
+        }
+        Some(Value::String(s))
+            if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            out.insert(key.into(), Value::String(s.clone()));
+        }
+        _ => {}
+    }
+}

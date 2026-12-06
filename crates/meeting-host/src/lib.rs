@@ -44,6 +44,46 @@ impl HostError {
     pub fn message(text: &'static str) -> Self {
         Self::Message(text)
     }
+
+    /// ログに記録するための、操作と失敗種類の固定名。エラー文やパスは含めない。
+    pub fn log_codes(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Message(text) => match *text {
+                "ホストの版の名前が使えません" => ("validateVersion", "invalidInput"),
+                "同梱のホストがありません" => ("locateBundledHost", "notFound"),
+                "ホストの置き場所が分かりません" => ("locateHostDir", "notFound"),
+                "マニフェストを作れませんでした" => ("buildManifest", "invalidData"),
+                _ => ("host", "other"),
+            },
+            Self::Failed { what, kind } => {
+                let op = match *what {
+                    "ホストのフォルダを作れませんでした" => "createHostDir",
+                    "ホストのフォルダを読めませんでした" => "readHostDir",
+                    "ホストを写せませんでした" => "copyHost",
+                    "同梱のホストを読めませんでした" => "readBundledHost",
+                    "ホストを読めませんでした" => "readHost",
+                    "マニフェストのフォルダを作れませんでした" => "createManifestDir",
+                    "マニフェストを書けませんでした" => "writeManifest",
+                    "マニフェストを消せませんでした" => "removeManifest",
+                    "古い版のホストを消せませんでした" => "removeOldHost",
+                    "一時ファイルを消せませんでした" => "removeTemp",
+                    "登録を読めませんでした" => "readRegistry",
+                    "登録先を作れませんでした" => "createRegistryKey",
+                    "登録を書けませんでした" => "writeRegistry",
+                    "登録を消せませんでした" => "removeRegistry",
+                    _ => "hostIo",
+                };
+                let code = match *kind {
+                    "見つからない" => "notFound",
+                    "権限がない" => "permissionDenied",
+                    "すでにある" => "alreadyExists",
+                    "形式が違う" => "invalidData",
+                    _ => "ioError",
+                };
+                (op, code)
+            }
+        }
+    }
 }
 
 fn failed(what: &'static str, err: std::io::Error) -> HostError {

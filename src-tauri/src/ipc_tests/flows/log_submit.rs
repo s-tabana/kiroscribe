@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::super::fixture::{wait_until, Harness, ANTHROPIC_KEY, LOG_SUBMISSION_ID, OPENAI_KEY};
 
@@ -72,8 +72,8 @@ fn concurrent_submission_does_not_send_or_emit_progress() {
     assert_eq!(h.requests("/logs/v1/logs/kiroscribe").len(), 2);
 }
 
-/// 入口が断ったら、入口の説明を添えた文を返し、ログにも書く。
-// [SET-018][IPC-006]
+/// 入口が断ったら、画面向けには入口の説明を添えた文を返し、ログには分類と HTTP ステータスだけを書く。
+// [SET-018][IPC-006][LOG-009]
 #[test]
 fn rejection_from_the_intake_becomes_the_message() {
     let h = Harness::new();
@@ -82,8 +82,12 @@ fn rejection_from_the_intake_becomes_the_message() {
     assert_eq!(err, "ログを送れませんでした: 提出が多すぎます。1 時間ほど待ってから送ってください（HTTP 429）");
     let failed = h.debug_log_events("log.submit.failed");
     assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
-    assert_eq!(failed[0]["fields"]["message"], Value::String(err));
+    assert_eq!(failed[0]["fields"]["op"], "submit");
+    assert_eq!(failed[0]["fields"]["kind"], "httpRejected");
+    assert_eq!(failed[0]["fields"]["status"], 429);
+    assert!(failed[0]["fields"].get("message").is_none(), "{}", failed[0]);
 }
 
 /// 入口がリダイレクトを返しても、ほかの場所には送らない。
