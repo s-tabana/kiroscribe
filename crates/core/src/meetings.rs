@@ -187,9 +187,41 @@ pub(crate) const BROWSERS: &[&str] = &[
     "zen.exe",
 ];
 
+/// ConsentStore の NonPackaged キー形式（パスの `\` を `#` に置き換えた書式）か。
+fn is_consent_store_hash_path(id: &str) -> bool {
+    if id.contains(['\\', '/']) {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    bytes.first() == Some(&b'#')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'#')
+}
+
+/// ConsentStore の `#` 区切りパスを `\` 区切りへ正規化する。
+pub(crate) fn normalize_path_separators(id: &str) -> Cow<'_, str> {
+    if is_consent_store_hash_path(id) {
+        Cow::Owned(id.replace('#', "\\"))
+    } else {
+        Cow::Borrowed(id)
+    }
+}
+
+/// 文字列がパス区切り（`\`・`/`、または ConsentStore の `#` パス）を含むか。
+fn has_path_structure(id: &str) -> bool {
+    id.contains(['\\', '/']) || is_consent_store_hash_path(id)
+}
+
 /// パスの最後の要素（実行ファイル名）を小文字で返す。
 pub fn exe_name(id: &str) -> String {
-    id.rsplit(['\\', '/']).next().unwrap_or(id).to_lowercase()
+    let normalized = normalize_path_separators(id);
+    normalized
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(normalized.as_ref())
+        .to_lowercase()
 }
 
 /// パッケージ名（小文字）の先頭と、その会議アプリ。ストアアプリ・MSIX のアプリは、パッケージ名で記録される。
@@ -264,51 +296,215 @@ const CANONICAL_PACKAGES: &[(&str, &str)] = &[
     ("microsoftteams_", "microsoftteams_package"),
 ];
 
-/// ログや会議検出の記録に残す、既知のアプリ名または `"other"`。
-/// 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名と、既知のストアアプリのパッケージ区分だけを残し、
-/// それ以外の名前は `"other"` にまとめる。
-pub fn safe_app_name(id: &str) -> &'static str {
-    let lower = id.to_lowercase();
-    if !lower.contains(['\\', '/']) && !lower.ends_with(".exe") {
-        for &(prefix, canonical) in CANONICAL_PACKAGES {
-            if let Some(rest) = lower.strip_prefix(prefix) {
-                if !rest.is_empty() {
-                    return canonical;
-                }
+/// ログ・記録に残すアプリ名の最大文字数（NTFS のファイル名要素の上限）。
+const MAX_APP_NAME_LEN: usize = 255;
+
+/// 名前が ASCII の英数字と `.` `_` `-` だけで構成され、空や `.` のみでないか。
+fn is_safe_app_chars(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_APP_NAME_LEN
+        && !name.bytes().all(|b| b == b'.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名。
+fn known_exe_name(lower: &str) -> Option<&'static str> {
+    match lower {
+        "slack.exe" => Some("slack.exe"),
+        "zoom.exe" => Some("zoom.exe"),
+        "cpthost.exe" => Some("cpthost.exe"),
+        "ms-teams.exe" => Some("ms-teams.exe"),
+        "ms-teams_modulehost.exe" => Some("ms-teams_modulehost.exe"),
+        "teams.exe" => Some("teams.exe"),
+        "discord.exe" => Some("discord.exe"),
+        "discordptb.exe" => Some("discordptb.exe"),
+        "discordcanary.exe" => Some("discordcanary.exe"),
+        "discorddevelopment.exe" => Some("discorddevelopment.exe"),
+        "chrome.exe" => Some("chrome.exe"),
+        "msedge.exe" => Some("msedge.exe"),
+        "firefox.exe" => Some("firefox.exe"),
+        "brave.exe" => Some("brave.exe"),
+        "vivaldi.exe" => Some("vivaldi.exe"),
+        "opera.exe" => Some("opera.exe"),
+        "arc.exe" => Some("arc.exe"),
+        "zen.exe" => Some("zen.exe"),
+        "msedgewebview2.exe" => Some("msedgewebview2.exe"),
+        "ms-teamsupdate.exe" => Some("ms-teamsupdate.exe"),
+        "msteams_autostarter.exe" => Some("msteams_autostarter.exe"),
+        "zcscpthost.exe" => Some("zcscpthost.exe"),
+        "update.exe" => Some("update.exe"),
+        "webexmta.exe" => Some("webexmta.exe"),
+        "webex.exe" => Some("webex.exe"),
+        "skype.exe" => Some("skype.exe"),
+        "kiroscribe.exe" => Some("kiroscribe.exe"),
+        "kiroscribe" => Some("kiroscribe"),
+        "self" => Some("self"),
+        _ => None,
+    }
+}
+
+/// Windows のドライブまたはボリュームのルート表記を外し、ルート直下の相対パスを返す。
+/// UNC パス（`\\server\...`・`\\?\UNC\...`）や相対パスは対象にしない。
+fn strip_windows_root(path_lower: &str) -> Option<&str> {
+    let rest = path_lower
+        .strip_prefix(r"\\?\")
+        .or_else(|| path_lower.strip_prefix(r"\\.\"))
+        .unwrap_or(path_lower);
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(&rest[3..]);
+    }
+    if let Some(after_vol) = rest.strip_prefix(r"\device\harddiskvolume") {
+        let digits_len = after_vol.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Some(after_slash) = after_vol[digits_len..].strip_prefix('\\') {
+                return Some(after_slash);
             }
         }
     }
-    match exe_name(&lower).as_str() {
-        "slack.exe" => "slack.exe",
-        "zoom.exe" => "zoom.exe",
-        "cpthost.exe" => "cpthost.exe",
-        "ms-teams.exe" => "ms-teams.exe",
-        "ms-teams_modulehost.exe" => "ms-teams_modulehost.exe",
-        "teams.exe" => "teams.exe",
-        "discord.exe" => "discord.exe",
-        "discordptb.exe" => "discordptb.exe",
-        "discordcanary.exe" => "discordcanary.exe",
-        "discorddevelopment.exe" => "discorddevelopment.exe",
-        "chrome.exe" => "chrome.exe",
-        "msedge.exe" => "msedge.exe",
-        "firefox.exe" => "firefox.exe",
-        "brave.exe" => "brave.exe",
-        "vivaldi.exe" => "vivaldi.exe",
-        "opera.exe" => "opera.exe",
-        "arc.exe" => "arc.exe",
-        "zen.exe" => "zen.exe",
-        "msedgewebview2.exe" => "msedgewebview2.exe",
-        "ms-teamsupdate.exe" => "ms-teamsupdate.exe",
-        "msteams_autostarter.exe" => "msteams_autostarter.exe",
-        "zcscpthost.exe" => "zcscpthost.exe",
-        "update.exe" => "update.exe",
-        "webexmta.exe" => "webexmta.exe",
-        "webex.exe" => "webex.exe",
-        "skype.exe" => "skype.exe",
-        "kiroscribe.exe" => "kiroscribe.exe",
-        "kiroscribe" => "kiroscribe",
-        "self" => "self",
-        _ => "other",
+    None
+}
+
+/// パスが Program Files・Program Files (x86)・WindowsApps のいずれかの配下にあれば、その区分名を返す。
+/// 相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
+pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+    let normalized = normalize_path_separators(id);
+    if !normalized.contains(['\\', '/']) {
+        return None;
+    }
+    let lower = normalized.replace('/', "\\").to_ascii_lowercase();
+    let after_root = strip_windows_root(&lower)?;
+    let (loc, rel) = if let Some(rel) = after_root.strip_prefix("program files\\windowsapps\\") {
+        ("WindowsApps", rel)
+    } else if let Some(rel) = after_root.strip_prefix("windowsapps\\") {
+        ("WindowsApps", rel)
+    } else if let Some(rel) = after_root.strip_prefix("program files (x86)\\") {
+        ("ProgramFilesX86", rel)
+    } else if let Some(rel) = after_root.strip_prefix("program files\\") {
+        ("ProgramFiles", rel)
+    } else {
+        return None;
+    };
+    if rel.is_empty() || rel.ends_with('\\') || rel.split('\\').any(|seg| seg == "..") {
+        return None;
+    }
+    Some(loc)
+}
+
+/// Store / MSIX のパッケージ名部分（`Identity/@Name`）の書式に合うか。
+fn is_store_identity_name(name: &str) -> bool {
+    name.len() >= 3
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+/// Store / MSIX の発行元 ID（13 文字の ASCII 英数字）の書式に合うか。
+fn is_store_publisher_id(id: &str) -> bool {
+    id.len() == 13 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Store / MSIX のパッケージバージョン（4 節の十進数）の書式に合うか。
+fn is_store_package_version(version: &str) -> bool {
+    let mut count = 0;
+    for part in version.split('.') {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+/// 文字列（小文字）が Windows Store / MSIX のパッケージファミリ名またはパッケージ完全名か。
+pub(crate) fn is_store_package_name(lower: &str) -> bool {
+    if !is_safe_app_chars(lower) || lower.ends_with(".exe") {
+        return false;
+    }
+    let parts: Vec<&str> = lower.split('_').collect();
+    match parts.as_slice() {
+        // パッケージファミリ名: <Name>_<PublisherId>
+        [name, pub_id] => is_store_identity_name(name) && is_store_publisher_id(pub_id),
+        // パッケージ完全名: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>
+        [name, version, arch, resource, pub_id] => {
+            is_store_identity_name(name)
+                && is_store_package_version(version)
+                && matches!(*arch, "x86" | "x64" | "arm" | "arm64" | "neutral")
+                && resource
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && is_store_publisher_id(pub_id)
+        }
+        _ => false,
+    }
+}
+
+/// ログや会議検出の記録に残すアプリ名、または `"other"`。
+///
+/// - 既知の会議アプリ・ブラウザ・診断対象・自分自身の実行ファイル名、および既知ストアアプリの正規化名は、置き場所によらず残す
+/// - それ以外のアプリは、次の両方を満たす場合だけ実行ファイル名（小文字）またはストアアプリのパッケージ名（小文字）を残す
+///   - 置き場所が Program Files・Program Files (x86)・WindowsApps のいずれかの配下にある、またはストアアプリのパッケージ名である
+///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成されている
+/// - それ以外は `"other"` にまとめ、フルパス・利用者名・利用者のフォルダ配下のアプリ名は残さない
+pub fn safe_app_name(id: &str) -> String {
+    let normalized = normalize_path_separators(id);
+    if !normalized.contains(['\\', '/']) {
+        let lower = normalized.to_ascii_lowercase();
+        if !lower.ends_with(".exe") && is_safe_app_chars(&lower) {
+            for &(prefix, canonical) in CANONICAL_PACKAGES {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    if !rest.is_empty() {
+                        return canonical.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(known) = known_exe_name(&lower) {
+            return known.to_string();
+        }
+        if is_store_package_name(&lower) {
+            return lower;
+        }
+        return "other".to_string();
+    }
+    let base = normalized
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(known) = known_exe_name(&base) {
+        return known.to_string();
+    }
+    if install_location(&normalized).is_some() && is_safe_app_chars(&base) {
+        return base;
+    }
+    "other".to_string()
+}
+
+/// 発生源で置き場所を検証済みのアプリ名（`v: 2` のログ行や `MeetingRecord`）を再検証する。
+///
+/// パス区切りを含む場合は [`safe_app_name`] で置き場所から判定し直す。
+/// 単体名の場合は既知アプリ・既知ストアアプリの正規化名・ストアアプリのパッケージ名、
+/// または ASCII の英数字と `.` `_` `-` だけで構成された名前だけを小文字で残す。
+pub fn safe_recorded_app_name(name: &str) -> String {
+    if has_path_structure(name) {
+        return safe_app_name(name);
+    }
+    let normalized = safe_app_name(name);
+    if normalized != "other" {
+        return normalized;
+    }
+    let lower = name.to_ascii_lowercase();
+    if is_safe_app_chars(&lower) {
+        lower
+    } else {
+        "other".to_string()
     }
 }
 
@@ -763,10 +959,12 @@ pub struct Diagnosis {
     pub app: Option<MeetingApp>,
 }
 
-/// 記録やログに残すアプリの名前: 既知の会議アプリ・ブラウザ・診断対象・既知パッケージは固定の正規化名、
-/// それ以外は `"other"` を返す（フルパスや未知のアプリ名は残さない）。
+/// 記録やログに残すアプリの名前。
+/// 既知の会議アプリ・ブラウザ・診断対象・既知パッケージのほか、
+/// Program Files・Program Files (x86)・WindowsApps 配下またはストアアプリのパッケージで
+/// ASCII 英数字と `.` `_` `-` だけの名前を残し、それ以外は `"other"` を返す。
 pub fn app_name(id: &str) -> String {
-    safe_app_name(id).to_string()
+    safe_app_name(id)
 }
 
 /// 判定の様子を調べる（判定そのものは [`detect`] と同じ）。
@@ -1163,14 +1361,15 @@ pub mod windows_observer {
             .collect()
     }
 
-    pub(crate) fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
+    /// プロセスの実行ファイルのフルパスを返す（ログには直接書かず、呼び出し側で [`super::safe_app_name`] を通す）。
+    pub(crate) fn process_image_path(pid: u32, cache: &mut HashMap<u32, String>) -> String {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        if let Some(name) = cache.get(&pid) {
-            return name.clone();
+        if let Some(path) = cache.get(&pid) {
+            return path.clone();
         }
         struct Opened(HANDLE);
         impl Drop for Opened {
@@ -1180,7 +1379,7 @@ pub mod windows_observer {
                 }
             }
         }
-        let mut name = String::new();
+        let mut path = String::new();
         unsafe {
             let opened = Opened(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
             if !opened.0.is_null() {
@@ -1194,12 +1393,16 @@ pub mod windows_observer {
                 ) != 0
                 {
                     let n = (size as usize).min(buf.len());
-                    name = exe_name(&String::from_utf16_lossy(&buf[..n]));
+                    path = String::from_utf16_lossy(&buf[..n]);
                 }
             }
         }
-        cache.insert(pid, name.clone());
-        name
+        cache.insert(pid, path.clone());
+        path
+    }
+
+    pub(crate) fn process_exe(pid: u32, cache: &mut HashMap<u32, String>) -> String {
+        exe_name(&process_image_path(pid, cache))
     }
 
     struct ListedWindow {
@@ -2615,5 +2818,141 @@ mod tests {
         assert_eq!(exe_name(r"C:\A\Slack.EXE"), "slack.exe");
         assert_eq!(exe_name("/usr/bin/zoom"), "zoom");
         assert_eq!(exe_name("MSTeams_8wekyb3d8bbwe"), "msteams_8wekyb3d8bbwe");
+        assert_eq!(
+            exe_name(r"C:#Program Files#Google#Chrome#Application#Chrome.EXE"),
+            "chrome.exe"
+        );
+    }
+
+    /// インストール先（Program Files・Program Files (x86)・WindowsApps）の ASCII 名とストアアプリのパッケージ名だけを残し、
+    /// 利用者のフォルダ配下や非 ASCII・空白・記号を含む名前・不正なパスは `other` にまとめる。
+    // [LOG-005][LOG-009][MTG-058]
+    #[test]
+    fn safe_app_name_keeps_installed_ascii_and_store_packages_only() {
+        // 残すもの: Program Files / Program Files (x86) / WindowsApps の配下で ASCII 英数字と . _ - だけ
+        for (input, expected) in [
+            (r"C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (
+                r"C:\Program Files (x86)\Vendor\Meet_Helper-2.1.exe",
+                "meet_helper-2.1.exe",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\app\MeetProc.exe",
+                "meetproc.exe",
+            ),
+            (
+                r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+                "meetproc.exe",
+            ),
+            // パスの書式の違い（/ 区切り、ConsentStore の # 区切り、\\?\・\\.\・\Device\HarddiskVolume）
+            ("C:/Program Files/NewMeet/NewMeet.exe", "newmeet.exe"),
+            (r"C:#Program Files#NewMeet#NewMeet.exe", "newmeet.exe"),
+            (r"C:#Program Files (x86)#Vendor#App-1_0.exe", "app-1_0.exe"),
+            (
+                r"C:#Program Files#WindowsApps#Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe#App.exe",
+                "app.exe",
+            ),
+            (
+                r"##?#C:#Program Files#NewMeet#NewMeet.exe",
+                "newmeet.exe",
+            ),
+            (r"\\?\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (r"\\.\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
+            (
+                r"\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
+                "newmeet.exe",
+            ),
+            // 既知アプリは利用者のフォルダ配下や # 区切りでも残す
+            (
+                r"C:#Users#山田 太郎#AppData#Local#slack#slack.exe",
+                "slack.exe",
+            ),
+            // 既知ストアアプリとその正規化名
+            ("91750D7E.Slack_8she8kybcnzg4", "91750d7e.slack_package"),
+            ("91750d7e.slack_package", "91750d7e.slack_package"),
+            (
+                "com.tinyspeck.slackdesktop_8yrtsj140pw4g",
+                "com.tinyspeck.slackdesktop_package",
+            ),
+            (
+                "com.tinyspeck.slackdesktop_package",
+                "com.tinyspeck.slackdesktop_package",
+            ),
+            ("MSTeams_8wekyb3d8bbwe", "msteams_package"),
+            ("msteams_package", "msteams_package"),
+            ("MicrosoftTeams_8wekyb3d8bbwe", "microsoftteams_package"),
+            ("microsoftteams_package", "microsoftteams_package"),
+            // 未知のストアアプリのパッケージ名（PFN とパッケージ完全名）
+            (
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+                "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
+            ),
+            (
+                "Microsoft.SkypeApp_kzf8qxf38zg5c",
+                "microsoft.skypeapp_kzf8qxf38zg5c",
+            ),
+            (
+                "Vendor.NewMeet_1.2.3.4_x64__8wekyb3d8bbwe",
+                "vendor.newmeet_1.2.3.4_x64__8wekyb3d8bbwe",
+            ),
+        ] {
+            assert_eq!(safe_app_name(input), expected, "{input}");
+        }
+
+        // other にまとめるもの: 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
+        for rejected in [
+            r"C:\Users\山田 太郎\Apps\PrivateMeet.exe",
+            r"C:\Users\taro\AppData\Local\Programs\NewMeet\newmeet.exe",
+            r"C:\Users\taro\AppData\Roaming\NewMeet\newmeet.exe",
+            r"C:#Users#山田 太郎#AppData#Local#Secret#secret.exe",
+            r"C:\Users\taro\Program Files\spoof.exe",
+            r"C:\Users\taro\WindowsApps\spoof.exe",
+            r"C:\Program Files\..\Users\taro\secret.exe",
+            r"\\server\share\Program Files\secret.exe",
+            r"\\?\UNC\server\share\Program Files\secret.exe",
+            r"D:\Tools\secret.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"Program Files\Vendor\relative.exe",
+            r"C:\Program FilesOther\Vendor\app.exe",
+            r"C:\Program Files\Vendor\My App.exe",
+            r"C:\Program Files\Vendor\会議アプリ.exe",
+            r"C:\Program Files\Vendor\app(1).exe",
+            r"C:\Program Files\Vendor\foo#bar.exe",
+            r"C:\Program Files\Vendor\",
+            r"C:\Program Files\Vendor\..",
+            r"C:\Program Files\Vendor\.",
+            "My App_8wekyb3d8bbwe",
+            "日本語.App_8wekyb3d8bbwe",
+            "MSTeams_秘密",
+            "audacity.exe",
+            "corp_secret_tool",
+            "Slack_",
+            "",
+        ] {
+            assert_eq!(safe_app_name(rejected), "other", "{rejected}");
+        }
+
+        // diagnose の mic_in_use にも同じ規則が反映され、フルパスや利用者名は残らない
+        let diag = diagnose(
+            &Observation {
+                mic_users: vec![
+                    mic(r"C:\Program Files\NewMeet\NewMeet.exe", true),
+                    mic("Vendor.NewMeet_8wekyb3d8bbwe", true),
+                    mic(r"C:\Users\山田 太郎\Apps\PrivateTool.exe", true),
+                    mic(r"C:\Program Files\Vendor\会議 アプリ.exe", true),
+                ],
+                ..Observation::default()
+            },
+            None,
+        );
+        assert_eq!(diag.verdict, Verdict::NoMeetingApp);
+        assert_eq!(
+            diag.mic_in_use,
+            vec![
+                "newmeet.exe".to_string(),
+                "other".to_string(),
+                "vendor.newmeet_8wekyb3d8bbwe".to_string(),
+            ]
+        );
     }
 }

@@ -413,7 +413,7 @@ pub(crate) struct Check<'a> {
 }
 
 /// 会議の検出の判定の様子を、型付きの [`MeetingCheckPayload`] にする。
-/// 窓やタブの題、未知のアプリ名・ブラウザ名、Zoom の個別サブドメインは入れない。
+/// 窓やタブの題、対象外のアプリ名・未知のブラウザ名、Zoom の個別サブドメインは入れない。
 pub(crate) fn check_payload(check: &Check<'_>, now: Option<i64>) -> MeetingCheckPayload {
     let judged = check.tracker.judged(check.observation);
     let diagnosis = diagnose(judged.as_ref(), check.own_exe);
@@ -1492,7 +1492,7 @@ mod tests {
             )
             .expect("最初の変化は書く");
         assert_eq!(opened["changed"], true);
-        assert_eq!(opened["micStore"]["changed"][0]["name"], "other");
+        assert_eq!(opened["micStore"]["changed"][0]["name"], "voicehost.exe");
         assert_eq!(opened["micStore"]["changed"][0]["start"], "30");
         assert!(
             log.next_value(
