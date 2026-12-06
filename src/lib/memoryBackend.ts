@@ -81,6 +81,8 @@ export interface MemoryBackend extends Backend {
   readonly popupClosed: boolean;
   /** 会議が終わったかの確認への答え（テスト用） */
   readonly recordingCheckAnswers: { noteId: string; deadline: number; keep: boolean }[];
+  /** 録音前の確認への答え（テスト用） */
+  readonly meetingConfirmAnswers: { requestId: number; record: boolean }[];
   /** 最後にコピー・保存した内容（テスト用） */
   readonly lastCopied: string | null;
   readonly lastSaved: { fileName: string; markdown: string } | null;
@@ -293,6 +295,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let popup: PopupPayload | null = null;
   let popupClosed = false;
   const recordingCheckAnswers: { noteId: string; deadline: number; keep: boolean }[] = [];
+  const meetingConfirmAnswers: { requestId: number; record: boolean }[] = [];
   let lastSaved: { fileName: string; markdown: string } | null = null;
   let verboseUntil: number | null = null;
   const debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[] = [];
@@ -767,6 +770,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {
+      if (popup?.kind === "confirmStart") popup = null;
       popupClosed = true;
     },
     async openNoteFromPopup(noteId, enhance) {
@@ -799,6 +803,23 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     get recordingCheckAnswers() {
       return recordingCheckAnswers;
+    },
+    async answerMeetingConfirm(requestId, record) {
+      meetingConfirmAnswers.push({ requestId, record });
+      const shown = popup;
+      // 本体と同じく、いま出している確認への答えだけを受け付ける
+      if (shown?.kind !== "confirmStart" || shown.requestId !== requestId) return;
+      if (!record) {
+        popup = null;
+        popupClosed = true;
+        return;
+      }
+      const note = this.simulateMeetingNote(`${shown.app} 11/20 15:04`);
+      await this.startRecording(note.id);
+      this.setPopup({ kind: "recording", app: shown.app, noteId: note.id, title: note.title });
+    },
+    get meetingConfirmAnswers() {
+      return meetingConfirmAnswers;
     },
     simulateMeetingNote(title) {
       const t = now();

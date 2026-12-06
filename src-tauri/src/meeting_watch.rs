@@ -1,5 +1,6 @@
 //! 会議の自動検出 → ノート作成と自動録音 → 会議が終わったら自動停止。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -22,8 +23,10 @@ use kiroscribe_core::time::now_ms;
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::oneshot;
 
-use crate::background::{show_popup, BackgroundState, PopupPayload};
+use crate::background::{show_popup, withdraw_confirm_start, BackgroundState, PopupPayload};
+use crate::error::CmdResult;
 use crate::meeting_signals::bundled_extension_version;
 use crate::recording::{start_for_note, stop_now, RecorderState, StopReason};
 use crate::runtime::AppHandle;
@@ -33,11 +36,30 @@ pub const EVENT_NOTE_CREATED: &str = "note-created";
 pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// いま続いている会議（開始を確定してから、終了を確定するまで）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentMeeting {
+    pub app: MeetingApp,
+    /// 録音セッションだけを根拠にした検出か（録音前の確認が要る）。
+    pub capture_only: bool,
+}
+
+/// 録音前の確認で、利用者の答えを待っている会議。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingStart {
+    id: u64,
+    app: MeetingApp,
+}
+
 /// 会議の検出の状態。
 #[derive(Default)]
 pub struct MeetingState {
     /// いま続いている会議（自動検出がオフのあいだに始まったものも含む）
-    current: Mutex<Option<MeetingApp>>,
+    current: Mutex<Option<CurrentMeeting>>,
+    /// 録音前の確認で答えを待っている会議
+    pending_start: Mutex<Option<PendingStart>>,
+    /// 録音前の確認の識別番号（1 から増やす）
+    next_confirm_id: AtomicU64,
     /// 処理を 1 つずつ順に進めるための列
     queue: Mutex<Option<UnboundedSender<Job>>>,
     /// 検出の記録（メモリーの中だけ。利用者が「デバッグ用のログを保存」で書き出す）
@@ -49,7 +71,7 @@ pub struct MeetingState {
 impl MeetingState {
     /// いま続いている会議（開始を確定してから、終了を確定するまで）。
     pub fn current_meeting(&self) -> Option<MeetingApp> {
-        *self.current.lock().unwrap()
+        self.current.lock().unwrap().map(|meeting| meeting.app)
     }
 
     /// 設定の画面が読む、信号の源ごとの状態。
@@ -81,6 +103,14 @@ enum Job {
     Event(MeetingEvent),
     /// 設定の「会議の自動検出」がオフからオンに変わった
     AutoRecordEnabled,
+    /// 設定の「会議の自動検出」がオンからオフに変わった
+    AutoRecordDisabled,
+    /// 録音前の確認に利用者が答えた
+    AnswerConfirm {
+        request_id: u64,
+        record: bool,
+        done: oneshot::Sender<()>,
+    },
     /// 拡張機能が無いブラウザへの知らせ（見出し、本文）
     ExtensionNotice(String, String),
 }
@@ -98,6 +128,15 @@ fn enqueue(app: &AppHandle, job: Job) {
                 match job {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
+                    Job::AutoRecordDisabled => cancel_pending_confirm(&app),
+                    Job::AnswerConfirm {
+                        request_id,
+                        record,
+                        done,
+                    } => {
+                        on_answer_confirm(&app, request_id, record).await;
+                        let _ = done.send(());
+                    }
                     Job::ExtensionNotice(label, message) => show_popup(
                         &app,
                         PopupPayload::Error {
@@ -118,11 +157,46 @@ pub fn submit(app: &AppHandle, event: MeetingEvent) {
     enqueue(app, Job::Event(event));
 }
 
-/// 設定が保存された。「会議の自動検出」がオフからオンに変わったら、いま続いている会議の録音を始める。
+/// 設定が保存された。「会議の自動検出」がオフからオンに変わったら、いま続いている会議を処理する。
+/// オンからオフに変わったら、答えを待っている録音前の確認を取り下げる。
 pub fn settings_changed(app: &AppHandle, was_enabled: bool, settings: &Settings) {
     if !was_enabled && settings.auto_record_meetings {
         enqueue(app, Job::AutoRecordEnabled);
+    } else if was_enabled && !settings.auto_record_meetings {
+        enqueue(app, Job::AutoRecordDisabled);
     }
+}
+
+/// 答えを待っている録音前の確認を取り下げ、ポップアップを閉じる。
+pub fn cancel_pending_confirm(app: &AppHandle) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    let cleared = state
+        .pending_start
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    if let Some(pending) = cleared {
+        withdraw_confirm_start(app, pending.id);
+    }
+}
+
+/// 録音前の確認に答える。`request_id` は確認の識別番号、`record` が真なら録音を始め、偽なら録音せず閉じる。
+/// もう出していない確認への答えは、録音にもポップアップにも触れない。
+#[tauri::command]
+pub async fn answer_meeting_confirm(app: AppHandle, request_id: u64, record: bool) -> CmdResult<()> {
+    let (done, wait) = oneshot::channel();
+    enqueue(
+        &app,
+        Job::AnswerConfirm {
+            request_id,
+            record,
+            done,
+        },
+    );
+    let _ = wait.await;
+    Ok(())
 }
 
 /// 検出を続けるスレッドを起動する。
@@ -390,7 +464,7 @@ fn extension_notice_allowed(app: &AppHandle) -> bool {
     if busy.is_some() {
         return false;
     }
-    !app.state::<BackgroundState>().confirming_meeting_end()
+    !app.state::<BackgroundState>().confirming_meeting()
 }
 
 /// Slack のログの様子。行の本文、チームやチャンネルの ID、フルパスは入れない。
@@ -523,9 +597,14 @@ impl CheckLog {
 /// 確定した会議の開始・終了を書く。
 fn log_event(app: &AppHandle, event: MeetingEvent) {
     match event {
-        MeetingEvent::Started(meeting) => {
-            crate::debug::info(app, "meeting.started", json!({ "app": meeting }))
-        }
+        MeetingEvent::Started {
+            app: meeting,
+            capture_only,
+        } => crate::debug::info(
+            app,
+            "meeting.started",
+            json!({ "app": meeting, "captureOnly": capture_only }),
+        ),
         MeetingEvent::Ended(meeting) => {
             crate::debug::info(app, "meeting.ended", json!({ "app": meeting }))
         }
@@ -577,39 +656,64 @@ fn create_meeting_note(app: &AppHandle, meeting: MeetingApp) -> Result<Note, Str
 pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
     log_event(app, event);
     match event {
-        MeetingEvent::Started(meeting) => {
-            *app.state::<MeetingState>().current.lock().unwrap() = Some(meeting);
-            on_started(app, meeting).await;
+        MeetingEvent::Started {
+            app: meeting,
+            capture_only,
+        } => {
+            let current = CurrentMeeting {
+                app: meeting,
+                capture_only,
+            };
+            *app.state::<MeetingState>().current.lock().unwrap() = Some(current);
+            cancel_pending_confirm(app);
+            on_started(app, current).await;
         }
         MeetingEvent::Ended(meeting) => {
             {
                 let state = app.state::<MeetingState>();
                 let mut current = state.current.lock().unwrap();
-                if *current == Some(meeting) {
+                if current.is_some_and(|active| active.app == meeting) {
                     *current = None;
                 }
+            }
+            let cleared = {
+                let state = app.state::<MeetingState>();
+                let mut pending = state.pending_start.lock().unwrap();
+                if pending.is_some_and(|item| item.app == meeting) {
+                    pending.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = cleared {
+                withdraw_confirm_start(app, pending.id);
             }
             on_ended(app, meeting).await;
         }
     }
 }
 
-/// 「会議の自動検出」をオンにした時点で会議中なら、その会議の録音を始める。
-/// 録音を始めるのは、会議の開始を検出したときと、このときだけ。利用者が録音を止めたあとに、
-/// 続いている会議を勝手に録音し直すことはしない。
+/// 「会議の自動検出」をオンにした時点で会議中なら、その会議の録音を始める（録音セッションだけを根拠にした会議なら確認を出す）。
+/// 録音を始める・確認を出すのは、会議の開始を検出したときと、このときだけ。利用者が録音を止めたあと、
+/// または確認で「録音しない」を選んだあとに、続いている会議を勝手に録音し直すことはしない。
 async fn on_auto_record_enabled(app: &AppHandle) {
     let current = *app.state::<MeetingState>().current.lock().unwrap();
     crate::debug::info(
         app,
         "meeting.auto_record.enabled",
-        json!({ "currentMeeting": current }),
+        json!({
+            "currentMeeting": current.map(|meeting| meeting.app),
+            "captureOnly": current.map(|meeting| meeting.capture_only),
+        }),
     );
     if let Some(meeting) = current {
+        cancel_pending_confirm(app);
         on_started(app, meeting).await;
     }
 }
 
-async fn on_started(app: &AppHandle, meeting: MeetingApp) {
+async fn on_started(app: &AppHandle, current: CurrentMeeting) {
+    let meeting = current.app;
     let state = app.state::<AppState>();
     let enabled = state
         .db()
@@ -653,6 +757,113 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
         return;
     }
 
+    if current.capture_only {
+        ask_start_confirmation(app, meeting);
+        return;
+    }
+
+    start_meeting_recording(app, meeting, None).await;
+}
+
+fn ask_start_confirmation(app: &AppHandle, meeting: MeetingApp) {
+    let meeting_state = app.state::<MeetingState>();
+    let request_id = meeting_state
+        .next_confirm_id
+        .fetch_add(1, Ordering::SeqCst)
+        .saturating_add(1);
+    *meeting_state.pending_start.lock().unwrap() = Some(PendingStart {
+        id: request_id,
+        app: meeting,
+    });
+    crate::debug::info(
+        app,
+        "meeting.auto_record.confirming",
+        json!({ "app": meeting, "requestId": request_id }),
+    );
+    show_popup(
+        app,
+        PopupPayload::ConfirmStart {
+            app: meeting.label().into(),
+            request_id,
+        },
+    );
+}
+
+async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
+    let pending = {
+        let state = app.state::<MeetingState>();
+        let mut slot = state.pending_start.lock().unwrap();
+        if slot.is_some_and(|item| item.id == request_id) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    if !record {
+        log_skipped(
+            app,
+            pending.app,
+            "userDeclined",
+            Some("利用者が録音しないと答えた"),
+        );
+        withdraw_confirm_start(app, request_id);
+        return;
+    }
+    if app.state::<MeetingState>().current_meeting() != Some(pending.app) {
+        withdraw_confirm_start(app, request_id);
+        return;
+    }
+    let state = app.state::<AppState>();
+    let enabled = state
+        .db()
+        .load_settings()
+        .map(|s| s.auto_record_meetings)
+        .unwrap_or(false);
+    if !enabled {
+        log_skipped(
+            app,
+            pending.app,
+            "autoRecordOff",
+            Some("設定の「会議の自動検出」がオフ"),
+        );
+        withdraw_confirm_start(app, request_id);
+        return;
+    }
+    if app.state::<RecorderState>().busy_note_id().await.is_some() {
+        log_skipped(
+            app,
+            pending.app,
+            "alreadyRecording",
+            Some("ほかの録音（または仕上げ）の最中"),
+        );
+        withdraw_confirm_start(app, request_id);
+        return;
+    }
+    if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
+        log_skipped(
+            app,
+            pending.app,
+            "noOpenAiKey",
+            Some("OpenAI の API キーが未設定"),
+        );
+        show_popup(
+            app,
+            PopupPayload::Error {
+                app: pending.app.label().into(),
+                message: "OpenAI の API キーが設定されていないため、自動で録音できませんでした"
+                    .into(),
+            },
+        );
+        return;
+    }
+    start_meeting_recording(app, pending.app, Some(request_id)).await;
+}
+
+async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_id: Option<u64>) {
+    let state = app.state::<AppState>();
     let note = match create_meeting_note(app, meeting) {
         Ok(note) => note,
         Err(message) => {
@@ -693,6 +904,12 @@ async fn on_started(app: &AppHandle, meeting: MeetingApp) {
                 // 作ってから消すまでに、過去のノートの索引に入っていても、検索から外して消す
                 Ok(()) => crate::companion::note_deleted(app, &note.id),
                 Err(delete_err) => eprintln!("空のノートを消せませんでした: {delete_err}"),
+            }
+            if app.state::<RecorderState>().busy_note_id().await.is_some() {
+                if let Some(request_id) = confirm_id {
+                    withdraw_confirm_start(app, request_id);
+                }
+                return;
             }
             show_popup(
                 app,

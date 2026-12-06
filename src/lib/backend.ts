@@ -127,6 +127,12 @@ export interface Backend {
    * deadline は、答える確認の止める時刻（どの確認への答えかを表す。もう出していない確認への答えは、録音に触れない）
    */
   answerRecordingCheck(noteId: string, deadline: number, keep: boolean): Promise<void>;
+  /**
+   * 録音セッションだけを根拠に会議を検出したときの、録音前の確認に答える。
+   * record が true なら録音を始め、false なら録音せずポップアップを閉じる。
+   * requestId は確認の識別番号（もう出していない確認への答えは、録音に触れない）
+   */
+  answerMeetingConfirm(requestId: number, record: boolean): Promise<void>;
   /** 信号の源ごとの状態（ブラウザの拡張機能、Slack、Zoom の会議の窓、マイクの使用） */
   getMeetingSignalStatus(): Promise<MeetingSignalStatus>;
   /** 状態が変わったとき。番号（revision）が小さい知らせは、画面が捨てる */
@@ -292,6 +298,7 @@ export function createTauriBackend(): Backend {
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),
     openSettingsFromPopup: () => invoke("open_settings_from_popup"),
     answerRecordingCheck: (noteId, deadline, keep) => invoke("answer_recording_check", { noteId, deadline, keep }),
+    answerMeetingConfirm: (requestId, record) => invoke("answer_meeting_confirm", { requestId, record }),
     getMeetingSignalStatus: () => invoke("get_meeting_signal_status"),
     onMeetingSignalStatus: (cb, onReady) => subscribe("meeting-signal-status", cb, onReady),
     openMeetingExtension: () => invoke("open_meeting_extension"),

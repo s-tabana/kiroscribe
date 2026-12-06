@@ -421,7 +421,7 @@ pub fn load_record(text: &str) -> Result<MeetingRecord, ReplayError> {
 /// 出来事の名前。例: `started:googleMeet`・`ended:zoom`
 pub fn event_name(event: MeetingEvent) -> String {
     let (kind, app) = match event {
-        MeetingEvent::Started(app) => ("started", app),
+        MeetingEvent::Started { app, .. } => ("started", app),
         MeetingEvent::Ended(app) => ("ended", app),
     };
     format!("{kind}:{}", app_token(app))
@@ -512,19 +512,17 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
         return Ok(Vec::new());
     };
     let mut tracker = MeetingTracker::default();
-    let end = record
+    let last_at = record
         .entries
         .last()
         .map(|entry| entry.at)
-        .unwrap_or(first.at)
-        + tracker.end_grace_ms
-        + POLL_MS * 2;
+        .unwrap_or(first.at);
     let own_exe = record.own_exe.as_deref();
     let mut events = Vec::new();
     let mut index = 0;
     let mut current = first.signals.to_observation(first.at)?;
     let mut now = first.at;
-    while now <= end {
+    while now <= last_at + tracker.active_end_grace_ms() + POLL_MS * 2 {
         while index + 1 < record.entries.len() && record.entries[index + 1].at <= now {
             index += 1;
             current = record.entries[index]
@@ -754,7 +752,7 @@ mod tests {
         recorder.record(0, &idle, None);
         recorder.record(2_000, &idle, None);
         recorder.record(4_000, &busy, None);
-        recorder.record(8_000, &busy, Some(MeetingEvent::Started(MeetingApp::Zoom)));
+        recorder.record(8_000, &busy, Some(MeetingEvent::started(MeetingApp::Zoom)));
         let record = recorder.export(
             "0.4.0",
             Some(r"C:\Users\someone\AppData\Local\Kiroscribe\kiroscribe.exe"),

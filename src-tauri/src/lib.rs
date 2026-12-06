@@ -24,7 +24,7 @@ use kiroscribe_core::time::now_ms;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::ai::AiState;
-use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL};
+use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL, POPUP_LABEL};
 use crate::meeting_watch::MeetingState;
 use crate::recording::RecorderState;
 use crate::runtime::Runtime;
@@ -111,15 +111,22 @@ pub fn run() {
             e2e::log_setup_done(&version, show);
             Ok(())
         })
-        // メインウィンドウを閉じてもトレイに残す（会議の検出と録音を続けるため）
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        // メインウィンドウを閉じてもトレイに残す（会議の検出と録音を続けるため）。
+        // ポップアップが OS 側から閉じられたときも、録音前の確認を取り下げる。
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let quitting = window.state::<BackgroundState>().is_quitting();
                 if window.label() == MAIN_LABEL && !quitting {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == POPUP_LABEL {
+                    meeting_watch::cancel_pending_confirm(window.app_handle());
                 }
             }
+            WindowEvent::Destroyed if window.label() == POPUP_LABEL => {
+                meeting_watch::cancel_pending_confirm(window.app_handle());
+            }
+            _ => {}
         });
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
@@ -188,6 +195,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             recording::resume_recording,
             recording::stop_recording,
             recording_check::answer_recording_check,
+            meeting_watch::answer_meeting_confirm,
             ai::enhance_note,
             ai::cancel_ai,
             ai::list_chat_messages,
@@ -266,6 +274,12 @@ mod tests {
         let tracker = kiroscribe_core::meetings::MeetingTracker::default();
         assert_eq!(tracker.start_confirm_ms, 4_000, "会議の開始を確定するまで");
         assert_eq!(tracker.end_grace_ms, 20_000, "会議が見えなくなってから録音を止めるまで");
+        assert_eq!(
+            tracker.capture_only_end_grace_ms,
+            kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS,
+            "録音セッションだけを根拠にした会議の終了の猶予"
+        );
+        assert_eq!(kiroscribe_core::meetings::CAPTURE_ONLY_END_GRACE_MS, 5 * 60 * 1_000);
         let retry = kiroscribe_core::retry::RetryPolicy::default();
         assert_eq!(retry.max_attempts, 4);
         assert_eq!((retry.base_delay, retry.max_delay), (Duration::from_secs(1), Duration::from_secs(8)));

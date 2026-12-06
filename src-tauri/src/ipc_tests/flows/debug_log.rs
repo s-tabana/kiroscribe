@@ -125,7 +125,7 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
 
     // 自動で始めた録音をメイン画面から止める。会議アプリは残り、理由は利用者の停止。
     // 同じ会議が続いていても、録音は始め直さない。
-    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     let meet = h.popup()["noteId"].as_str().unwrap().to_string();
     h.ok("stop_recording", json!({}));
     expect_stop(&h, "userMain", &meet, Some("googleMeet"), &mut seen);
@@ -138,7 +138,7 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
         "noAutoRecording"
     );
 
-    h.meeting(MeetingEvent::Started(MeetingApp::Teams));
+    h.meeting(MeetingEvent::started(MeetingApp::Teams));
     let teams = h.popup()["noteId"].as_str().unwrap().to_string();
     h.meeting(MeetingEvent::Ended(MeetingApp::Teams));
     expect_stop(&h, "meetingEnded", &teams, Some("teams"), &mut seen);
@@ -284,10 +284,10 @@ fn a_failed_transcription_is_logged_with_the_reason() {
 #[test]
 fn meeting_events_and_why_recording_did_not_start_are_logged() {
     let h = Harness::without_keys();
-    h.meeting(MeetingEvent::Started(MeetingApp::SlackHuddle));
+    h.meeting(MeetingEvent::started(MeetingApp::SlackHuddle));
     h.meeting(MeetingEvent::Ended(MeetingApp::SlackHuddle));
     h.save_settings(|s| s.auto_record_meetings = false);
-    h.meeting(MeetingEvent::Started(MeetingApp::GoogleMeet));
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
 
     let started: Vec<Value> = h.debug_log_events("meeting.started").iter().map(|l| l["fields"]["app"].clone()).collect();

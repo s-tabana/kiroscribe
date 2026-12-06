@@ -596,7 +596,9 @@ async fn start_inner(app: &AppHandle, note_id: String, auto: Option<MeetingApp>)
 
 #[tauri::command]
 pub async fn start_recording(app: AppHandle, note_id: String) -> CmdResult<RecordingStatus> {
-    start_for_note(&app, note_id, None).await
+    let status = start_for_note(&app, note_id, None).await?;
+    crate::meeting_watch::cancel_pending_confirm(&app);
+    Ok(status)
 }
 
 #[tauri::command]

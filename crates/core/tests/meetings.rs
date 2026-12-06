@@ -271,7 +271,7 @@ fn another_meeting_detected_while_one_continues_does_not_start_a_new_one() {
     assert_eq!(tracker.tick(meet, false, 0), None);
     assert_eq!(
         tracker.tick(meet, true, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+        Some(MeetingEvent::started(MeetingApp::GoogleMeet))
     );
 
     // 会議が続いている間に別の会議が検出されても、開始にはしない
@@ -294,7 +294,7 @@ fn a_meeting_in_another_app_right_after_one_ends_is_a_new_meeting() {
     tracker.tick(meet, false, 0);
     assert_eq!(
         tracker.tick(meet, true, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+        Some(MeetingEvent::started(MeetingApp::GoogleMeet))
     );
 
     // Meet を抜けて、6 秒後（終了が確定する 20 秒より前）に Zoom の会議に入る
@@ -313,7 +313,7 @@ fn a_meeting_in_another_app_right_after_one_ends_is_a_new_meeting() {
     assert_eq!(tracker.active(), None);
     assert_eq!(
         tracker.tick(zoom, false, 22_000),
-        Some(MeetingEvent::Started(MeetingApp::Zoom))
+        Some(MeetingEvent::started(MeetingApp::Zoom))
     );
     assert_eq!(tracker.active().map(|d| d.app), Some(MeetingApp::Zoom));
     assert_eq!(tracker.tick(zoom, true, 24_000), None, "開始は 1 回だけ");
@@ -336,7 +336,7 @@ fn the_previous_meeting_continues_if_it_comes_back_before_the_switch_is_confirme
     tracker.tick(slack, false, 0);
     assert_eq!(
         tracker.tick(slack, true, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::SlackHuddle))
+        Some(MeetingEvent::started(MeetingApp::SlackHuddle))
     );
 
     // ハドルが一瞬途切れて Teams が見えたが、2 秒後にはハドルが戻った
@@ -355,7 +355,7 @@ fn the_previous_meeting_continues_if_it_comes_back_before_the_switch_is_confirme
     );
     assert_eq!(
         tracker.tick(teams, false, 16_000),
-        Some(MeetingEvent::Started(MeetingApp::Teams))
+        Some(MeetingEvent::started(MeetingApp::Teams))
     );
 
     // 別のアプリの会議が続かないまま 20 秒たてば、前の会議はふつうに終わる。そのあとの会議は、4 秒続いてから始まる
@@ -371,7 +371,7 @@ fn the_previous_meeting_continues_if_it_comes_back_before_the_switch_is_confirme
     );
     assert_eq!(
         tracker.tick(teams, false, 26_000),
-        Some(MeetingEvent::Started(MeetingApp::Teams))
+        Some(MeetingEvent::started(MeetingApp::Teams))
     );
 }
 
@@ -554,7 +554,7 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     assert_eq!(tracker.observe(&both, None, 0), None);
     assert_eq!(
         tracker.observe(&both, None, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::SlackHuddle)),
+        Some(MeetingEvent::started(MeetingApp::SlackHuddle)),
         "優先で選んだサービスが 4 秒続くと開始する"
     );
 }
@@ -568,7 +568,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     tracker.observe(&zoom_mic, None, 0);
     assert_eq!(
         tracker.observe(&zoom_mic, None, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::Zoom))
+        Some(MeetingEvent::started(MeetingApp::Zoom))
     );
     let active = tracker.active().unwrap();
     assert!(same_service_continues(
@@ -625,7 +625,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     desktop_slack.observe(&slack_mic, None, 0);
     assert_eq!(
         desktop_slack.observe(&slack_mic, None, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::SlackHuddle))
+        Some(MeetingEvent::started(MeetingApp::SlackHuddle))
     );
     assert!(!same_service_continues(
         &desktop_slack.active().unwrap(),
@@ -638,7 +638,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     );
     assert_eq!(
         desktop_slack.observe(&zoom_and_huddle, None, 12_000),
-        Some(MeetingEvent::Started(MeetingApp::Zoom))
+        Some(MeetingEvent::started(MeetingApp::Zoom))
     );
 
     let huddle = on_site(observation(vec![mic(CHROME)], vec![]), "app.slack.com", 4);
@@ -646,7 +646,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
     browser_slack.observe(&huddle, None, 0);
     assert_eq!(
         browser_slack.observe(&huddle, None, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::SlackHuddle))
+        Some(MeetingEvent::started(MeetingApp::SlackHuddle))
     );
     let zoom_and_slack_mic = slack_fallback(observation(vec![mic(ZOOM), mic(SLACK)], vec![]));
     assert!(
@@ -673,7 +673,7 @@ fn a_different_service_on_the_same_tab_does_not_continue_the_meeting_by_itself()
     tracker.observe(&meet, None, 0);
     assert_eq!(
         tracker.observe(&meet, None, 4_000),
-        Some(MeetingEvent::Started(MeetingApp::GoogleMeet))
+        Some(MeetingEvent::started(MeetingApp::GoogleMeet))
     );
     let active = tracker.active().unwrap();
     let zoom_candidates = meeting_candidates(&zoom_tab, None);

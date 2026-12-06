@@ -68,7 +68,14 @@ export function MeetingPopup() {
   // 停止の表示にするのは、仕上げ（保存）が終わってから
   const sawRecording = useRef<string | null>(null);
   useEffect(() => {
-    if (!payload || payload.kind === "error" || payload.kind === "stopped" || payload.kind === "stoppedUnanswered") return;
+    if (
+      !payload ||
+      payload.kind === "error" ||
+      payload.kind === "stopped" ||
+      payload.kind === "stoppedUnanswered" ||
+      payload.kind === "confirmStart"
+    )
+      return;
     const mine = status.noteId === payload.noteId;
     const ended = !mine || status.state === "idle";
     if (payload.kind === "recording" || payload.kind === "confirmEnd") {
@@ -134,6 +141,20 @@ export function MeetingPopup() {
     }
   };
 
+  /** 録音前の確認に答える（record なら録音を始める） */
+  const answerStart = async (record: boolean) => {
+    if (payload.kind !== "confirmStart") return;
+    const asked = payload;
+    setBusy(true);
+    try {
+      await backend.answerMeetingConfirm(asked.requestId, record);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const recordingThis = (noteId: string) => status.noteId === noteId && status.state !== "idle";
 
   return (
@@ -148,11 +169,33 @@ export function MeetingPopup() {
           className="icon-button"
           onClick={() => void backend.closePopup()}
           aria-label="閉じる"
-          title="閉じる（録音は続きます）"
+          title={payload.kind === "recording" || payload.kind === "confirmEnd" ? "閉じる（録音は続きます）" : "閉じる"}
         >
           <CloseIcon size={14} />
         </button>
       </header>
+
+      {payload.kind === "confirmStart" && (
+        <>
+          <p className="popup-message">
+            <strong>録音を始めますか？</strong>
+            <span>答えなければ録音しません</span>
+          </p>
+          <div className="popup-actions">
+            <button type="button" className="button" onClick={() => void answerStart(false)} disabled={busy}>
+              録音しない
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => void answerStart(true)}
+              disabled={busy}
+            >
+              録音する
+            </button>
+          </div>
+        </>
+      )}
 
       {payload.kind === "recording" && (
         <>
