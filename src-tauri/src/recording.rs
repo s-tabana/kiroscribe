@@ -888,6 +888,9 @@ pub async fn stop_active(app: &AppHandle, only_note: Option<&str>, reason: StopR
 pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording, reason: StopReason) -> Stopped {
     let recorder = app.state::<RecorderState>();
     let TakenRecording(recording) = taken;
+    if let Some(meeting) = recording.auto {
+        crate::meeting_watch::on_auto_recording_stopped(app, meeting, reason);
+    }
     emit_status(app, &recorder.status().await);
 
     let stopped = Stopped {

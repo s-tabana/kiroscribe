@@ -179,7 +179,7 @@ export function MeetingPopup() {
         <>
           <p className="popup-message">
             <strong>録音を始めますか？</strong>
-            <span>答えなければ録音しません</span>
+            <span>会議と確かめられるまでは録音しません</span>
           </p>
           <div className="popup-actions">
             <button type="button" className="button" onClick={() => void answerStart(false)} disabled={busy}>

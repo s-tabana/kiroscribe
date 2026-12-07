@@ -427,6 +427,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
     app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
+    crate::meeting_watch::shutdown(app);
     stop_now(app, StopReason::AppQuit).await;
 }
 

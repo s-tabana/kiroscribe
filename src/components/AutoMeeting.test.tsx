@@ -243,7 +243,7 @@ describe("会議検出のポップアップ", () => {
     const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
     expect(within(popup).getByText("Discord")).toBeInTheDocument();
     expect(within(popup).getByText("録音を始めますか？")).toBeInTheDocument();
-    expect(within(popup).getByText("答えなければ録音しません")).toBeInTheDocument();
+    expect(within(popup).getByText("会議と確かめられるまでは録音しません")).toBeInTheDocument();
     expect((await backend.getRecordingStatus()).state).toBe("idle");
 
     await user.click(within(popup).getByRole("button", { name: "録音する" }));

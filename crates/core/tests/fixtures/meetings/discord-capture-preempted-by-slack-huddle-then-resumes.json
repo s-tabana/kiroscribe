@@ -1,0 +1,73 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 13:22:33:760]",
+          "slackRunningBeforeJoin": true
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 13:23:03:760]",
+          "slackRunningBeforeJoin": true
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 60000,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 13:23:03:760]",
+          "slackRunningBeforeJoin": true
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": [
+    "started:discord",
+    "ended:discord",
+    "started:slackHuddle",
+    "ended:slackHuddle",
+    "started:discord",
+    "ended:discord"
+  ],
+  "description": "録音していない録音セッションだけの Discord が Slack ハドルへ切り替わったあと、Slack ハドルが終わっても Discord の録音セッションが Active のままなら、再び Discord の開始が確定し、非 Active になってから終了する"
+}
