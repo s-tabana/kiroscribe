@@ -9,7 +9,6 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { classifyCommandError, commandErrorKindByPrefix, createTauriBackend, errorMessage } from "./backend";
 
@@ -234,7 +233,9 @@ const NOT_SHOWN_TO_THE_SCREEN = new Set([
   "相棒: ",
 ]);
 
-const ROOT = join(fileURLToPath(new URL("../..", import.meta.url)));
+// vitest は jsdom で動かす。import.meta.url は file にならないことがある。
+// テストはリポジトリのルートで起動する。パスは path.join でつなぐ。
+const ROOT = process.cwd();
 
 function readRustString(source: string, start: number): { value: string; end: number } | undefined {
   if (source[start] !== '"') return undefined;
@@ -499,7 +500,15 @@ function rustFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-/** 本体が画面に返す固定の文の先頭。 */
+/**
+ * 本体が画面に返す固定の文の先頭。
+ * 集める場所は、呼び出しと、名前を書いた関数と型だけである。
+ * 呼び出しは、CommandError、CoreError::Other、CoreError::http_with である。
+ * ほかに、ai.begin の作業中の文、user_message の format!、autostart.rs の error、map_err(CommandError) の定数も見る。
+ * 関数は、check_error_message、install_error_message、reqwest_summary、rejection_message、send_error、api_display である。
+ * 型は、#[error] の文と、OpenInstallError の Display である。
+ * 名前のない補助の関数や、別の型の Display が画面へ返す文は、このテストでは見つからない。
+ */
 function fixedCommandHeads(): string[] {
   const files = [...rustFiles(join(ROOT, "src-tauri/src")), ...rustFiles(join(ROOT, "crates/core/src"))];
   const stripped = files.map((file) => ({ file, source: productionRust(readFileSync(file, "utf8")) }));
@@ -562,7 +571,10 @@ function fixedCommandHeads(): string[] {
 
 describe("本体の固定の文と分類の一覧", () => {
   it("[LOG-008] 画面に返す固定の文は、先頭が一覧にある", () => {
-    const uncovered = [...new Set(fixedCommandHeads().filter((head) => commandErrorKindByPrefix(head) === undefined))];
+    const heads = fixedCommandHeads();
+    // ソースを1件も読めないと、未分類が空のまま通る。
+    expect(heads).toContain("回答を作成中です");
+    const uncovered = [...new Set(heads.filter((head) => commandErrorKindByPrefix(head) === undefined))];
     expect(uncovered).toEqual([]);
   });
 });

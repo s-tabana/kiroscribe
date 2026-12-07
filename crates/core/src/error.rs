@@ -733,8 +733,7 @@ mod tests {
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(
-            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（")
-                || shown.starts_with("通信に失敗しました（"),
+            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
             "{shown}"
         );
         assert_eq!(core.diagnostic().kind, ErrorKind::Dns, "{shown}");
