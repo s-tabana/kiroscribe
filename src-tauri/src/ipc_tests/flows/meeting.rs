@@ -81,13 +81,14 @@ fn nothing_happens_while_automatic_recording_is_off() {
 
     // 会議の途中でオフにしても、自動で始めて続いている録音は、会議の終了で止まる
     h.save_settings(|settings| settings.auto_record_meetings = true);
-    h.meeting(MeetingEvent::started(MeetingApp::Discord));
+    h.submit_meeting(MeetingEvent::started(MeetingApp::Discord));
+    wait_until("会議の録音の開始", || (h.popup()["kind"] == "recording").then_some(()));
     assert_eq!(h.recording_state(), "recording");
     h.save_settings(|settings| settings.auto_record_meetings = false);
     assert_eq!(h.recording_state(), "recording", "オフにしただけでは止めない");
-    h.meeting(MeetingEvent::Ended(MeetingApp::Discord));
+    h.submit_meeting(MeetingEvent::Ended(MeetingApp::Discord));
+    wait_until("会議の録音の停止", || (h.popup()["kind"] == "stopped").then_some(()));
     assert_eq!(h.recording_state(), "idle");
-    assert_eq!(h.popup()["kind"], "stopped");
 }
 
 /// すでに録音しているときは、会議の開始を検出しても何もしない。手動の録音は、会議が終わっても止めない。
@@ -619,7 +620,8 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
         .any(|line| line["fields"]["requestId"] == disabled_id && line["fields"]["reason"] == "autoRecordOff"));
     end_in_twenty_seconds(&mut tracker, &mut t);
     h.save_settings(|settings| settings.auto_record_meetings = true);
-    std::thread::sleep(Duration::from_millis(200));
+    // 設定変更を処理したあとも、取り下げた確認への答えは効かない。
+    h.ok("answer_meeting_confirm", json!({ "requestId": disabled_id, "record": true }));
     assert_eq!(h.popup(), Value::Null, "終了済みの会議に確認を出し直している");
 
     // 6. 手動録音開始で取り下げ → 手動録音中でも 20 秒で終了し、手動録音は止めない
@@ -661,11 +663,11 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
     assert_eq!(h.recording_state(), "idle");
 }
 
-/// 録音前の確認で「録音しない」や × を選んだとき、設定をオフにしたとき、手動の録音が始まったときは、
+/// 録音前の確認で「録音しない」や × を選んだとき、設定をオフにしたときは、
 /// 録音せず確認を片づける。自動検出をオフからオンにしたときも、録音セッションだけの会議なら確認を出す。
 // [MTG-011][MTG-019][POP-016][LOG-005]
 #[test]
-fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording() {
+fn capture_only_confirmation_handles_decline_close_and_toggle() {
     let h = Harness::new();
 
     // 「録音しない」: 録音せず、ポップアップを閉じ、理由をログに書く
@@ -752,20 +754,36 @@ fn capture_only_confirmation_handles_decline_close_toggle_and_manual_recording()
     assert_eq!(h.recording_state(), "idle");
     assert!(note_ids(&h).is_empty());
     h.meeting(MeetingEvent::Ended(MeetingApp::Discord));
+}
 
-    // 手動の録音が始まると確認を取り下げ、手動の録音を邪魔しない
-    h.save_settings(|settings| settings.auto_record_meetings = true);
-    h.meeting(MeetingEvent::started_capture_only(MeetingApp::Discord));
-    let manual_race_id = h.popup()["requestId"].as_u64().unwrap();
+/// 会議がないときに自動検出をオンにし、次の会議で出た確認を手動録音の開始で取り下げる。
+// [MTG-019][POP-016][LOG-005]
+#[test]
+fn manual_recording_withdraws_confirmation_after_enabling_automatic_recording() {
+    let h = Harness::new();
     let manual = h.note("手動の録音", "");
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    h.save_settings(|settings| settings.auto_record_meetings = true);
+    // 設定変更と会議の検出を同じ列に入れ、実際のアプリと同じ順序で処理する。
+    h.submit_meeting(MeetingEvent::started_capture_only(MeetingApp::Discord));
+    let confirm = wait_until("録音前の確認", || {
+        let popup = h.popup();
+        (popup["kind"] == "confirmStart").then_some(popup)
+    });
+    let request_id = confirm["requestId"].as_u64().unwrap();
+    let enabled = h.debug_log_events("meeting.auto_record.enabled");
+    assert_eq!(enabled.len(), 1);
+    assert!(enabled[0]["fields"]["currentMeeting"].is_null(), "オンにした時点では会議が始まっていない");
+    assert_eq!(h.debug_log_events("meeting.auto_record.confirming").len(), 1);
+
     h.ok("start_recording", json!({ "noteId": manual }));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
         .iter()
-        .any(|line| line["fields"]["requestId"] == manual_race_id
+        .any(|line| line["fields"]["requestId"] == request_id
             && line["fields"]["reason"] == "manualRecordingStarted"));
-    h.ok("answer_meeting_confirm", json!({ "requestId": manual_race_id, "record": true }));
+    h.ok("answer_meeting_confirm", json!({ "requestId": request_id, "record": true }));
     assert_eq!(h.ok("get_recording_status", json!({}))["noteId"], manual.as_str());
     assert_eq!(note_ids(&h), std::slice::from_ref(&manual));
     h.ok("stop_recording", json!({}));

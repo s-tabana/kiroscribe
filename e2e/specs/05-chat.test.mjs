@@ -7,6 +7,7 @@ import { createNote, dismissToast, sel, toastText } from "../lib/ui.mjs";
 import { Key } from "../lib/webdriver.mjs";
 
 const chatInput = 'textarea[aria-label="AI への質問"]';
+const sendButton = 'button[aria-label="送信"]';
 const openChat = (session) => session.click('xpath://*[@aria-label="録音"]//button[contains(normalize-space(.), "AI チャット")]');
 
 /** チャットのパネルに出ているメッセージ: [{ from: "user" | "assistant", text }] */
@@ -20,14 +21,15 @@ async function chatMessages(session) {
 }
 
 test("[CHT-003][CHT-008][NOTE-019] AI チャットで質問すると回答がストリーミングで表示され、履歴が残る", async (ctx) => {
-  // 文字が届く前と、前半を送ったところで止めておき、途中の表示を確かめてから残りを送る
   const before = createGate();
   const gate = createGate();
+  const finish = createGate();
   ctx.server.anthropic.reply = () => ({
     before: before.promise,
     chunks: ["リリースは ", "12/5 に"],
     hold: gate.promise,
     tail: ["決まりました。"],
+    beforeFinish: finish.promise,
   });
   let session = await ctx.launch();
   await createNote(session, { title: "週次定例", memo: "- リリースは 12/5" });
@@ -35,7 +37,7 @@ test("[CHT-003][CHT-008][NOTE-019] AI チャットで質問すると回答がス
   await openChat(session);
   await session.waitForText('aside[aria-label="AI チャット"]', "このノートのメモ・文字起こし・議事録をもとに、AI が答えます。");
   await (await session.$(chatInput)).type("決まったことは？");
-  await session.click('button[aria-label="送信"]');
+  await session.click(sendButton);
 
   // 送った直後: 入力欄が空になり、質問と「考えています…」が出る
   await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "考えています…", {
@@ -50,10 +52,14 @@ test("[CHT-003][CHT-008][NOTE-019] AI チャットで質問すると回答がス
   });
   assert.equal((await chatMessages(session))[0].text, "決まったことは？");
   gate.open();
-  // 完了
+  // 全文が表示されても、ストリームが終わるまでは次の質問を送れない
   await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "リリースは 12/5 に決まりました。", {
     message: "回答が最後まで表示される",
   });
+  assert.equal(await session.exists(sendButton), false, "回答の受信中は送信ボタンを表示しない");
+  finish.open();
+  // 回答が履歴に切り替わり、送信ボタンが戻るまで待つ
+  await session.$(sendButton);
   assert.deepEqual(await chatMessages(session), [
     { from: "user", text: "決まったことは？" },
     { from: "assistant", text: "リリースは 12/5 に決まりました。" },
@@ -66,10 +72,14 @@ test("[CHT-003][CHT-008][NOTE-019] AI チャットで質問すると回答がス
 
   // 2 つ目の質問（Enter で送信）には、それまでの会話が付く
   ctx.server.anthropic.reply = () => ({ chunks: ["田中さんです。"] });
-  await (await session.$(chatInput)).type(`担当は？${Key.Enter}`);
+  const input = await session.$(chatInput);
+  await input.type("担当は？");
+  await session.$(`${sendButton}:enabled`);
+  await input.type(Key.Enter);
   await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "田中さんです。", {
     message: "2 つ目の回答が表示される",
   });
+  await session.$(sendButton);
   assert.equal((await chatMessages(session)).length, 4);
   assert.deepEqual(ctx.server.messages[1].json.messages, [
     { role: "user", content: "決まったことは？" },
@@ -96,7 +106,7 @@ test("[CHT-005][ERR-002] AI チャットの API がエラーを返したら、�
   await createNote(session, { title: "週次定例", memo: "- メモ" });
   await openChat(session);
   await (await session.$(chatInput)).type("決まったことは？");
-  await session.click('button[aria-label="送信"]');
+  await session.click(sendButton);
 
   await toastText(session, "Anthropic の API キーが正しくないか、権限がありません（HTTP 401");
   await session.waitUntil(async () => (await (await session.$(chatInput)).value()) === "決まったことは？", {
@@ -108,10 +118,11 @@ test("[CHT-005][ERR-002] AI チャットの API がエラーを返したら、�
 
   // 直ったら、同じ質問をそのまま送り直せる
   ctx.server.anthropic.reply = () => ({ chunks: ["回答です。"] });
-  await session.click('button[aria-label="送信"]');
+  await session.click(sendButton);
   await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "回答です。", {
     message: "回答が表示される",
   });
+  await session.$(sendButton);
   assert.equal(await session.exists(sel.toast), false);
   // 送り直しても、同じ質問が 2 つ並ばない。AI にも、質問は 1 回だけ渡す
   assert.deepEqual(await chatMessages(session), [
@@ -134,14 +145,14 @@ test("[CHT-006] 回答の作成は途中で中止でき、中止した質問と�
     await createNote(session, { title: "週次定例", memo: "- メモ" });
     await openChat(session);
     await (await session.$(chatInput)).type("決まったことは？");
-    await session.click('button[aria-label="送信"]');
+    await session.click(sendButton);
     await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "書きかけの", {
       message: "回答が途中まで表示される",
     });
 
     await session.click('xpath://aside[@aria-label="AI チャット"]//button[normalize-space(.)="中止"]');
     // すぐに送信できる状態に戻り、質問は入力欄に戻る。エラーとしては知らせない
-    await session.$('button[aria-label="送信"]', { timeout: 3_000 });
+    await session.$(sendButton, { timeout: 3_000 });
     assert.equal(await (await session.$(chatInput)).value(), "決まったことは？");
     assert.equal(await session.exists(sel.toast), false, "中止はエラーとして知らせない");
     assert.deepEqual(await chatMessages(session), [], "中止した質問や、書きかけの回答が残っている");
@@ -158,7 +169,7 @@ test("[CHT-014] 回答の作成中にパネルを閉じて開き直しても、�
     await createNote(session, { title: "週次定例", memo: "- メモ" });
     await openChat(session);
     await (await session.$(chatInput)).type("決まったことは？");
-    await session.click('button[aria-label="送信"]');
+    await session.click(sendButton);
     await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "リリースは", {
       message: "回答が途中まで表示される",
     });
@@ -176,14 +187,14 @@ test("[CHT-014] 回答の作成中にパネルを閉じて開き直しても、�
       { message: "開き直すと、作成中の表示に戻る" },
     );
     await session.$('xpath://aside[@aria-label="AI チャット"]//button[normalize-space(.)="中止"]');
-    assert.equal(await session.exists('button[aria-label="送信"]'), false);
+    assert.equal(await session.exists(sendButton), false);
 
     // 終わると、そのまま回答に切り替わる
     gate.open();
     await session.waitUntil(async () => (await chatMessages(session)).at(-1)?.text === "リリースは 12/5 です。", {
       message: "回答が最後まで表示される",
     });
-    await session.$('button[aria-label="送信"]');
+    await session.$(sendButton);
     assert.equal((await chatMessages(session)).length, 2);
     assert.equal(ctx.server.messages.length, 1, "開き直したときに、送り直していない");
   } finally {
