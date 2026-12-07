@@ -70,8 +70,10 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
         },
     );
     if let Some(taken) = taken {
-        finish_stop(app, taken, StopReason::CheckUnanswered).await;
-        stopped_unanswered(app, &step);
+        finish_stop(app, taken, StopReason::CheckUnanswered, |_| {
+            stopped_unanswered(app, &step);
+        })
+        .await;
     }
 }
 
@@ -136,9 +138,11 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
         );
         match recorder.take_for_answer(&note_id, deadline).await {
             Answer::Applied(taken) => {
-                let stopped = finish_stop(&app, taken, StopReason::CheckStop).await;
-                // 保存が終わってから、ポップアップを停止の表示にする
-                popup_recording_stopped(&app, &stopped.note_id);
+                finish_stop(&app, taken, StopReason::CheckStop, |stopped| {
+                    // 保存が終わってから、ポップアップを停止の表示にする
+                    popup_recording_stopped(&app, &stopped.note_id);
+                })
+                .await;
                 return Ok(());
             }
             Answer::Stale { note_busy } => note_busy,
