@@ -1585,6 +1585,9 @@ impl LogEvent {
                 if let Some(code) = report.sqlite_code {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
+                if let Some(io_kind) = report.io_kind {
+                    fields.insert("ioKind".into(), json!(io_kind));
+                }
                 if let Some(code) = report.os_error {
                     fields.insert("osError".into(), json!(code));
                 }

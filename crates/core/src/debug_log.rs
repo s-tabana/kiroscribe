@@ -1535,4 +1535,38 @@ mod tests {
         assert!(!written.contains("taro"), "{written}");
         assert!(!written.contains("device"), "{written}");
     }
+
+    /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn recording_error_keeps_the_io_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            r"C:\Users\taro\kiroscribe.db",
+        ));
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\kiroscribe.db"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::TranscriptSaveFailed,
+                    None,
+                    ErrorDiagnostic::from_core(&err),
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "recording.error");
+        assert_eq!(line["fields"]["kind"], "transcriptSaveFailed");
+        assert_eq!(line["fields"]["cause"], "io");
+        assert_eq!(line["fields"]["ioKind"], "permissionDenied");
+        assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("reason").is_none(), "{line}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("kiroscribe.db"), "{written}");
+    }
 }
