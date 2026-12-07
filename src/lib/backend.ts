@@ -230,6 +230,12 @@ export type UiCommandErrorKind =
   | "refused"
   | "invalidInput"
   | "io"
+  | "permissionDenied"
+  | "signature"
+  | "releaseNotFound"
+  | "unsupportedTarget"
+  | "tooLarge"
+  | "notConfigured"
   | "commandError"
   | "error"
   | "unknown";
@@ -250,9 +256,12 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["前の録音の文字起こしを仕上げています。", "busy"],
   ["別のノートで録音中です。", "busy"],
   ["録音中のノートは削除できません。", "busy"],
+  ["このノートの議事録を作成中です", "busy"],
+  ["回答を作成中です", "busy"],
   ["デバッグ用のログを提出しています。", "busy"],
   ["応答がなくタイムアウトしました", "timeout"],
   ["ログを送れませんでした。応答がなく時間切れになりました", "timeout"],
+  ["ログを送れませんでした。", "network"],
   ["接続できませんでした。", "network"],
   ["通信に失敗しました", "network"],
   ["ログを送れませんでした。送り先につながりませんでした。", "network"],
@@ -264,14 +273,20 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["Anthropic の API キーが正しくないか、権限がありません", "authError"],
   ["OpenAI の利用上限に達しました", "rateLimit"],
   ["Anthropic の利用上限に達しました", "rateLimit"],
-  ["ログを送れませんでした: 提出が多すぎます。", "rateLimit"],
   ["ログの提出が続いたため、送り先が受け付けませんでした。", "rateLimit"],
   ["中止しました", "cancelled"],
   ["データベースエラー:", "database"],
   ["ノートのデータベースを開けません", "database"],
+  ["以前のアプリ（Kiroku）のデータを引き継げませんでした:", "database"],
+  ["データベース（", "database"],
+  ["設定を読み込めませんでした:", "database"],
   ["資格情報ストアのエラー:", "secretStore"],
   ["API キーの保存先を開けませんでした:", "secretStore"],
   ["ノートが見つかりません:", "notFound"],
+  ["このフォルダは一覧にありません", "notFound"],
+  ["公開されているリリースがありません", "notFound"],
+  ["Chromium 系に読み込む拡張機能のフォルダがありません", "notFound"],
+  ["Firefox 系に入れる署名済みの拡張機能がありません", "notFound"],
   ["すでに追加してあるフォルダと中身が重なるため", "invalidInput"],
   ["フォルダを選んでください", "invalidInput"],
   ["フォルダを選べませんでした:", "invalidInput"],
@@ -279,6 +294,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["保存できるのは .md / .markdown / .txt ファイルだけです", "invalidInput"],
   ["保存できるのは .zip ファイルだけです", "invalidInput"],
   ["質問を入力してください", "invalidInput"],
+  ["メモも文字起こしもないため、議事録を作れません。", "invalidInput"],
   ["このリンクは開けません（https:// で始まるリンクだけを開けます）", "invalidInput"],
   ["ファイルを保存できませんでした:", "io"],
   ["入出力エラー:", "io"],
@@ -288,6 +304,12 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["自動起動の登録先を開けません:", "io"],
   ["自動起動に登録できません:", "io"],
   ["自動起動の登録を消せません:", "io"],
+  ["拡張機能を入れるフォルダを開けませんでした", "io"],
+  ["ダウンロードしたファイルの署名を確認できなかったため、更新を中止しました", "signature"],
+  ["更新の情報を取得できませんでした。", "releaseNotFound"],
+  ["このパソコンの環境向けの更新は配布されていません", "unsupportedTarget"],
+  ["ログが大きすぎるため", "tooLarge"],
+  ["ログの送り先がまだ設定されていないため、", "notConfigured"],
   ["OpenAI がエラーを返しました（HTTP ", "apiError"],
   ["Anthropic がエラーを返しました（HTTP ", "apiError"],
   ["GitHub から取得できませんでした（HTTP ", "apiError"],
@@ -295,11 +317,15 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["ログを送れませんでした: ", "apiError"],
   ["議事録を作成できませんでした（応答が空でした）。", "apiError"],
   ["回答が空でした。", "apiError"],
+  ["使い方の内容が空でした", "apiError"],
   ["Claude がこの内容への回答を控えました。", "refused"],
   ["更新を確認できませんでした:", "commandError"],
   ["更新をインストールできませんでした:", "commandError"],
   ["デバッグ用のログをまとめられませんでした:", "commandError"],
   ["デバッグ用のログを書けない状態です", "commandError"],
+  ["新しいバージョンは見つかっていません。先に更新を確認してください", "commandError"],
+  ["会議の相棒がオフのときは、索引を作り直せません", "commandError"],
+  ["データの変換に失敗しました:", "commandError"],
 ];
 
 function kindByFixedPrefix(message: string): UiCommandErrorKind | undefined {
@@ -312,14 +338,24 @@ function kindByFixedPrefix(message: string): UiCommandErrorKind | undefined {
   return matched?.kind;
 }
 
+/**
+ * ログの提出で、入口の説明の前後をアプリの固定の文が囲み、末尾がアプリの付ける「（HTTP 429）」のとき。
+ * 入口の説明そのものは見ない。
+ */
+function isLogSubmitRateLimit(message: string): boolean {
+  return message.startsWith("ログを送れませんでした: ") && message.endsWith("（HTTP 429）");
+}
+
+/** 固定の文の先頭に一致した分類。一致しなければ undefined。 */
+export function commandErrorKindByPrefix(message: string): UiCommandErrorKind | undefined {
+  if (isLogSubmitRateLimit(message)) return "rateLimit";
+  return kindByFixedPrefix(message);
+}
+
 /** 本体のコマンドが返したエラーを固定の分類名に変換する（元の文面はログに出さない）。 */
 export function classifyCommandError(err: unknown): UiCommandErrorKind {
   if (typeof err === "string") {
-    const byPrefix = kindByFixedPrefix(err);
-    if (byPrefix !== undefined) return byPrefix;
-    if (err.includes("（HTTP 429）") || err.includes("（HTTP 429:")) return "rateLimit";
-    if (err.includes("（HTTP 401") || err.includes("（HTTP 403")) return "authError";
-    return "commandError";
+    return commandErrorKindByPrefix(err) ?? "commandError";
   }
   if (err instanceof Error) return "error";
   return "unknown";

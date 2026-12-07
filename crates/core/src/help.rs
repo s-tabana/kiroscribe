@@ -516,7 +516,7 @@ mod tests {
         resolve_guide(&db, "0.2.0", Ok("0.2.0 のころの使い方".into()), 1_000);
         resolve_releases(&db, "0.2.0", Ok(parse_changelog("## 0.2.0\n\n- 旧")), 1_000);
         fn offline<T>() -> Result<T> {
-            Err(CoreError::http("オフライン"))
+            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None))
         }
 
         assert_eq!(resolve_guide(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
@@ -530,7 +530,12 @@ mod tests {
     fn broken_cache_is_ignored() {
         let db = Database::open_in_memory().unwrap();
         db.set_value(GUIDE_CACHE_KEY, "{壊れた JSON").unwrap();
-        let guide = resolve_guide(&db, VERSION, Err(CoreError::http("オフライン")), 1_000);
+        let guide = resolve_guide(
+            &db,
+            VERSION,
+            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None)),
+            1_000,
+        );
         assert_eq!(guide.source, ContentSource::Bundled);
     }
 

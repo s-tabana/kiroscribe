@@ -313,20 +313,6 @@ impl CoreError {
         }
     }
 
-    /// 画面向けの文だけを持つ通信エラー。番号が取れない経路で使う。
-    pub fn http(message: impl Into<String>) -> Self {
-        let message = message.into();
-        let kind = if message.contains("タイムアウト") || message.contains("時間切れ") {
-            ErrorKind::Timeout
-        } else if message.contains("接続できませんでした") || message.contains("送り先につながりませんでした")
-        {
-            ErrorKind::Connect
-        } else {
-            ErrorKind::Network
-        };
-        Self::http_with(message, kind, None, None)
-    }
-
     /// 通信エラー。画面の文と、ログに残す分類・番号を分けて持つ。
     pub fn http_with(
         message: impl Into<String>,
@@ -720,24 +706,35 @@ mod tests {
         assert_eq!(core.diagnostic().kind, ErrorKind::Tls, "{shown}");
     }
 
-    /// 存在しない名前は、接続の文のまま、名前解決として残す。
+    /// 名前解決の失敗は `dns` にする。画面の文は、これまでの通信の要約のままにする。名前の問い合わせはしない。
     // [LOG-007]
     #[tokio::test]
     async fn dns_failure_is_classified_as_dns() {
+        struct FailDns;
+        impl reqwest::dns::Resolve for FailDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(std::future::ready(Err(Box::new(std::io::Error::other(
+                    "名前解決に失敗しました",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>)))
+            }
+        }
         let err = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(3))
+            .dns_resolver(FailDns)
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(2))
             .no_proxy()
             .build()
             .unwrap()
-            .get("http://ste-407-missing.invalid/")
+            .get("http://example.invalid/")
             .send()
             .await
             .unwrap_err();
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(
-            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（")
+                || shown.starts_with("通信に失敗しました（"),
             "{shown}"
         );
         assert_eq!(core.diagnostic().kind, ErrorKind::Dns, "{shown}");

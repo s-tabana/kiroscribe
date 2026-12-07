@@ -17,7 +17,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::error::{classify_reqwest, extract_os_error, reqwest_detail, CoreError, Result};
+use crate::error::{classify_reqwest, reqwest_detail, CoreError, ErrorKind, Result};
 
 /// 入口に登録してあるアプリの ID
 pub const APP_ID: &str = "kiroscribe";
@@ -186,6 +186,10 @@ pub fn client_id(db: &Database) -> Result<String> {
 pub enum SubmitFailureKind {
     TooLarge,
     Timeout,
+    /// 名前解決に失敗した。
+    Dns,
+    /// TLS のハンドシェイクに失敗した。
+    Tls,
     Connect,
     Network,
     HttpRejected,
@@ -291,18 +295,21 @@ pub fn is_submission_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+fn submit_failure_kind(kind: ErrorKind) -> SubmitFailureKind {
+    match kind {
+        ErrorKind::Timeout => SubmitFailureKind::Timeout,
+        ErrorKind::Dns => SubmitFailureKind::Dns,
+        ErrorKind::Tls => SubmitFailureKind::Tls,
+        ErrorKind::Connect => SubmitFailureKind::Connect,
+        _ => SubmitFailureKind::Network,
+    }
+}
+
 fn send_error_detailed(err: reqwest::Error) -> SubmitError {
-    let kind = if err.is_timeout() {
-        SubmitFailureKind::Timeout
-    } else if err.is_connect() {
-        SubmitFailureKind::Connect
-    } else {
-        SubmitFailureKind::Network
-    };
-    let os_error = extract_os_error(&err);
+    let (kind, os_error, status) = classify_reqwest(&err);
     SubmitError {
-        kind,
-        status: err.status().map(|s| s.as_u16()),
+        kind: submit_failure_kind(kind),
+        status,
         os_error,
         error: send_error(err),
     }
@@ -352,6 +359,40 @@ pub fn rejection_message(status: u16, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 名前解決の失敗は `dns` にする。名前の問い合わせはしない。
+    // [LOG-007]
+    #[tokio::test]
+    async fn dns_failure_is_dns() {
+        struct FailDns;
+        impl reqwest::dns::Resolve for FailDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(std::future::ready(Err(Box::new(std::io::Error::other(
+                    "名前解決に失敗しました",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>)))
+            }
+        }
+        let err = reqwest::Client::builder()
+            .dns_resolver(FailDns)
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("http://example.invalid/")
+            .send()
+            .await
+            .unwrap_err();
+        let shown = err.to_string();
+        let failed = send_error_detailed(err);
+        assert_eq!(failed.kind, SubmitFailureKind::Dns, "{shown}");
+        assert!(
+            failed.error.to_string().starts_with("ログを送れませんでした。"),
+            "{}",
+            failed.error
+        );
+    }
 
     // [SET-018]
     #[test]
