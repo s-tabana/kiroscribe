@@ -994,6 +994,8 @@ pub enum LogEvent {
         speaker: Speaker,
         reason: StreamRebuildReason,
         ok: bool,
+        audio_error_kind: Option<AudioErrorKind>,
+        os_error: Option<i32>,
     },
     RecordingError {
         note_id: SafeNoteId,
@@ -1561,11 +1563,19 @@ impl LogEvent {
                 speaker,
                 reason,
                 ok,
+                audio_error_kind,
+                os_error,
             } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
                 fields.insert("speaker".into(), json!(speaker.as_str()));
                 fields.insert("reason".into(), json!(reason));
                 fields.insert("ok".into(), json!(ok));
+                if let Some(kind) = audio_error_kind {
+                    fields.insert("audioErrorKind".into(), json!(kind));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
             }
             Self::RecordingError { note_id, report } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
@@ -2148,6 +2158,8 @@ fn validate_event_fields(
             copy_speaker_str(raw, &mut out, "speaker");
             copy_typed::<StreamRebuildReason>(raw, &mut out, "reason");
             copy_bool(raw, &mut out, "ok");
+            copy_typed::<AudioErrorKind>(raw, &mut out, "audioErrorKind");
+            copy_i32(raw, &mut out, "osError");
         }
         "recording.error" => {
             copy_note_id(raw, &mut out, "noteId");

@@ -17,7 +17,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamC
 use super::dsp::Resampler;
 use super::supervisor::{
     self, CaptureBackend, CaptureRequest, CaptureTiming, MicOpened, Opened as Supervised,
-    RebuildReason,
+    StreamFault,
 };
 use crate::error::{AudioErrorKind, AudioOp, CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink};
@@ -59,6 +59,16 @@ fn cpal_error_kind(kind: cpal::ErrorKind) -> AudioErrorKind {
         K::Other => AudioErrorKind::Other,
         _ => AudioErrorKind::Other,
     }
+}
+
+/// 作り直す異常だけを返す。理由に畳む前に、cpal の種類と取れた OS の番号を残す。
+fn stream_fault(err: &cpal::Error) -> Option<StreamFault> {
+    let reason = supervisor::classify_cpal(err)?;
+    Some(StreamFault {
+        reason,
+        audio_error_kind: Some(cpal_error_kind(err.kind())),
+        os_error: cpal_os_error(err),
+    })
 }
 
 /// 文末の ` (os error N)` の N だけを返す。途中の番号や、後ろに文が続くものは取らない。
@@ -420,7 +430,7 @@ fn build_stream(
     config: SupportedStreamConfig,
     frames: Sender<AudioFrame>,
     speaker: Speaker,
-    fault_tx: Sender<RebuildReason>,
+    fault_tx: Sender<StreamFault>,
     pipeline_rate: u32,
 ) -> std::result::Result<cpal::Stream, cpal::Error> {
     let format = config.sample_format();
@@ -484,7 +494,7 @@ fn build_typed<T>(
     config: StreamConfig,
     frames: Sender<AudioFrame>,
     _speaker: Speaker,
-    fault_tx: Sender<RebuildReason>,
+    fault_tx: Sender<StreamFault>,
     device_rate: u32,
     pipeline_rate: u32,
 ) -> std::result::Result<cpal::Stream, cpal::Error>
@@ -508,8 +518,8 @@ where
             });
         },
         move |err: cpal::Error| {
-            if let Some(reason) = supervisor::classify_cpal(&err) {
-                let _ = fault_tx.send(reason);
+            if let Some(fault) = stream_fault(&err) {
+                let _ = fault_tx.send(fault);
             }
         },
         None,
@@ -709,6 +719,46 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 作り直しの理由に畳む前に、cpal の種類と文末の OS の番号を残す。
+    /// 文末が番号でないときと、`Error::new` のときは種類だけを残す。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn a_classified_stream_error_keeps_its_kind_and_a_trailing_os_error() {
+        let busy = cpal::Error::with_message(
+            cpal::ErrorKind::DeviceBusy,
+            r"C:\Users\taro\mic is in use. (os error -2004885494)",
+        );
+        let fault = stream_fault(&busy).expect("DeviceBusy は作り直す");
+        assert_eq!(fault.reason, supervisor::RebuildReason::StreamError);
+        assert_eq!(fault.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
+        assert_eq!(fault.os_error, Some(-2004885494));
+        assert!(!format!("{fault:?}").contains("taro"));
+
+        let bare = cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable);
+        let fault = stream_fault(&bare).expect("装置が無いときは作り直す");
+        assert_eq!(fault.reason, supervisor::RebuildReason::DeviceUnavailable);
+        assert_eq!(
+            fault.audio_error_kind,
+            Some(AudioErrorKind::DeviceNotAvailable)
+        );
+        assert_eq!(fault.os_error, None);
+
+        let buried = cpal::Error::with_message(
+            cpal::ErrorKind::UnsupportedConfig,
+            r"C:\Users\taro (os error 5) - not at end",
+        );
+        let fault = stream_fault(&buried).expect("形式が合わないときは作り直す");
+        assert_eq!(fault.reason, supervisor::RebuildReason::StreamError);
+        assert_eq!(
+            fault.audio_error_kind,
+            Some(AudioErrorKind::UnsupportedConfig)
+        );
+        assert_eq!(fault.os_error, None);
+        assert!(!format!("{fault:?}").contains("taro"));
+
+        assert!(stream_fault(&cpal::Error::new(cpal::ErrorKind::Xrun)).is_none());
     }
 
     /// 作り直した装置のレートが違っても、録音を始めたときのレートへ戻してから渡す。

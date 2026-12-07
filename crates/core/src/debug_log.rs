@@ -1594,6 +1594,56 @@ mod tests {
         assert!(!written.contains("os error"), "{written}");
     }
 
+    /// ストリームの作り直しは、畳む前の cpal の種類と OS の番号を残し、装置のパスは残さない。
+    /// 既定の装置が変わったときは、cpal のエラーが無いのでこの二つを書かない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn a_stream_rebuild_keeps_the_cpal_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\mic"),
+                speaker: crate::transcript::Speaker::Me,
+                reason: StreamRebuildReason::StreamError,
+                ok: true,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004885494),
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw("note"),
+                speaker: crate::transcript::Speaker::Them,
+                reason: StreamRebuildReason::DefaultDeviceChanged,
+                ok: true,
+                audio_error_kind: None,
+                os_error: None,
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.stream_rebuilt");
+        assert_eq!(lines[0]["fields"]["speaker"], "me");
+        assert_eq!(lines[0]["fields"]["reason"], "streamError");
+        assert_eq!(lines[0]["fields"]["ok"], true);
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["noteId"], "invalid");
+        assert_eq!(lines[1]["fields"]["reason"], "defaultDeviceChanged");
+        assert!(lines[1]["fields"].get("audioErrorKind").is_none(), "{written}");
+        assert!(lines[1]["fields"].get("osError").is_none(), "{written}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
+    }
+
     /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
     // [LOG-006][LOG-009]
     #[test]

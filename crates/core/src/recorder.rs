@@ -112,7 +112,17 @@ pub trait RecorderSink: Send + Sync {
     }
     /// ストリームを作り直した結果。`restored` が false のときは、その音源を開き直せなかった。
     /// `reason` は `streamInvalidated`、`deviceUnavailable`、`defaultDeviceChanged`、`streamError`。
-    fn on_stream_rebuilt(&self, _speaker: Speaker, _reason: &str, _restored: bool) {}
+    /// cpal の異常から作り直したときは、その種類と取れた OS の番号を渡す。
+    /// 既定の装置が変わったときは、どちらも無い。
+    fn on_stream_rebuilt(
+        &self,
+        _speaker: Speaker,
+        _reason: &str,
+        _restored: bool,
+        _audio_error_kind: Option<AudioErrorKind>,
+        _os_error: Option<i32>,
+    ) {
+    }
     /// マイクを開き直せなかった。録音を止めるのは、受け取る側の役目。既定では知らせるだけ。
     fn on_capture_failed(&self, message: String) {
         self.on_error(message);
