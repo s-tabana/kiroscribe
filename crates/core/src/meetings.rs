@@ -1005,6 +1005,14 @@ fn capture_candidates(observation: &Observation, own_exe: Option<&str>) -> Vec<M
     found
 }
 
+/// 録音セッションが Active なデスクトップ会議アプリの一覧（自分自身と Slack は除く）。
+pub fn active_capture_apps(observation: &Observation, own_exe: Option<&str>) -> Vec<MeetingApp> {
+    capture_candidates(observation, own_exe)
+        .into_iter()
+        .map(|candidate| candidate.service)
+        .collect()
+}
+
 /// Slack のログがハドルへの参加を示しているとき、その候補。
 fn slack_log_candidate(slack: Option<&SlackView>) -> Option<MeetingCandidate> {
     slack
@@ -1335,6 +1343,8 @@ impl MeetingEvent {
 ///   録音している間は `capture_only_end_grace_ms`）
 /// - 切り替え: 終了の猶予がたたないうちに、別のアプリの会議が `start_confirm_ms` 続いたら、
 ///   前の会議の終了を知らせ、次の回に新しい会議の開始を知らせる（別の会議を、前の会議の続きにしない）
+/// - 未録音の `capture_only` からの切り替え: 録音していない録音セッションだけの会議が続いている間に、
+///   別のアプリの録音セッション以外の候補が `start_confirm_ms` 続いたら、前の会議を終えて切り替える（MTG-010）
 #[derive(Debug, Clone)]
 pub struct MeetingTracker {
     pub start_confirm_ms: i64,
@@ -3435,6 +3445,19 @@ mod tests {
             ),
             Some(Detection::capture_only(MeetingApp::Discord)),
             "自分自身を除いても、Discord の Active は会議にする"
+        );
+        assert_eq!(
+            active_capture_apps(
+                &with_capture(opened(vec![
+                    snap("discord.exe", "active"),
+                    snap("slack.exe", "active"),
+                    snap("kiroscribe.exe", "active"),
+                    snap("ms-teams.exe", "inactive"),
+                    snap("zoom.exe", "active"),
+                ])),
+                Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe")
+            ),
+            vec![MeetingApp::Discord, MeetingApp::Zoom]
         );
 
         let both = Observation {

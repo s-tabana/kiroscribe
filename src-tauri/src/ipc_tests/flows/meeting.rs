@@ -360,7 +360,16 @@ fn observe_meeting(
     now: i64,
 ) -> Option<MeetingEvent> {
     crate::meeting_watch::sync_recording_grace(h.app.handle(), tracker);
-    tracker.observe(observation, None, now)
+    let event = tracker.observe(observation, None, now);
+    let shown = tracker.judged(observation);
+    crate::meeting_watch::sync_capture_sessions(
+        h.app.handle(),
+        shown.as_ref(),
+        None,
+        now,
+        tracker.end_grace_ms,
+    );
+    event
 }
 
 /// 録音セッションだけを根拠にした Discord の一連の流れ:
@@ -857,6 +866,13 @@ fn recorded_capture_only_replays_match_declined_and_accepted_behavior() {
         let recording_app = crate::meeting_watch::sync_recording_grace(h.app.handle(), &mut tracker);
         let event = tracker.observe(obs, None, now);
         let shown = tracker.judged(obs);
+        crate::meeting_watch::sync_capture_sessions(
+            h.app.handle(),
+            shown.as_ref(),
+            None,
+            now,
+            tracker.end_grace_ms,
+        );
         recorder.record_parts(now, obs, shown.as_ref(), event, None, recording_app);
         if let Some(ev) = event {
             h.meeting(ev);
@@ -1284,4 +1300,412 @@ fn browser_meeting_preempts_unrecorded_capture_only_discord_but_not_recorded_one
     }
     assert_eq!(h.recording_state(), "recording");
     assert_eq!(h.popup()["app"], "Discord");
+}
+
+fn slack_with_discord_capture(kind: kiroscribe_core::slack_log::SlackLineKind, state: &str) -> Observation {
+    Observation {
+        slack: Some(kiroscribe_core::slack_log::SlackView::log_room(
+            kind,
+            "[11/28/26, 13:22:33:760]",
+            true,
+        )),
+        ..discord_capture_observation(state)
+    }
+}
+
+/// 録音セッションだけの Discord で確認を断った・閉じた・録音を止めたあと、
+/// Slack ハドルへ切り替わって Slack が終わっても Discord が Active のままなら、確認を出し直さない。
+/// 切り替え前の確認が未回答だった場合と、Discord が 20 秒以上 Active でなくなったあとの新しい通話では確認を出す。
+// [MTG-010][MTG-019][MTG-064][POP-016][LOG-005]
+#[test]
+fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption() {
+    use kiroscribe_core::slack_log::SlackLineKind;
+
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    let discord_active = discord_capture_observation("active");
+    let discord_inactive = discord_capture_observation("inactive");
+    let slack_join_discord_active = slack_with_discord_capture(SlackLineKind::Join, "active");
+    let slack_leave_discord_active = slack_with_discord_capture(SlackLineKind::Leave, "active");
+    let mut t = 0_i64;
+
+    let start_discord = |tracker: &mut MeetingTracker, t: &mut i64| -> u64 {
+        assert_eq!(observe_meeting(&h, tracker, &discord_active, *t), None);
+        *t += 4_000;
+        let started = observe_meeting(&h, tracker, &discord_active, *t).expect("Discord 開始");
+        assert_eq!(started, MeetingEvent::started_capture_only(MeetingApp::Discord));
+        h.meeting(started);
+        assert_eq!(h.popup()["kind"], "confirmStart");
+        h.popup()["requestId"].as_u64().unwrap()
+    };
+    let run_slack_while_discord_active = |tracker: &mut MeetingTracker, t: &mut i64| {
+        *t += 6_000;
+        assert_eq!(observe_meeting(&h, tracker, &slack_join_discord_active, *t), None);
+        *t += 4_000;
+        let ended_discord = observe_meeting(&h, tracker, &slack_join_discord_active, *t)
+            .expect("4 秒で未録音の Discord を終える");
+        assert_eq!(ended_discord, MeetingEvent::Ended(MeetingApp::Discord));
+        h.meeting(ended_discord);
+
+        *t += 2_000;
+        let started_slack = observe_meeting(&h, tracker, &slack_join_discord_active, *t)
+            .expect("次の回に Slack ハドルが始まる");
+        assert_eq!(started_slack, MeetingEvent::started(MeetingApp::SlackHuddle));
+        h.meeting(started_slack);
+        assert_eq!(h.recording_state(), "recording");
+        assert_eq!(h.popup()["app"], "Slack ハドル");
+
+        *t += 20_000;
+        assert_eq!(observe_meeting(&h, tracker, &slack_leave_discord_active, *t), None);
+        *t += 4_000;
+        let ended_slack = observe_meeting(&h, tracker, &slack_leave_discord_active, *t)
+            .expect("4 秒で Slack ハドルが終わる");
+        assert_eq!(ended_slack, MeetingEvent::Ended(MeetingApp::SlackHuddle));
+        h.meeting(ended_slack);
+        assert_eq!(h.recording_state(), "idle");
+        assert_eq!(h.popup()["kind"], "stopped");
+
+        *t += 2_000;
+        let resumed_discord = observe_meeting(&h, tracker, &slack_leave_discord_active, *t)
+            .expect("Discord が Active のままなので再び開始イベントが出る");
+        assert_eq!(resumed_discord, MeetingEvent::started_capture_only(MeetingApp::Discord));
+        h.meeting(resumed_discord);
+    };
+    let end_discord = |tracker: &mut MeetingTracker, t: &mut i64| {
+        *t += DEFAULT_END_GRACE_MS;
+        let ended = observe_meeting(&h, tracker, &discord_inactive, *t).expect("20 秒で Discord 終了");
+        assert_eq!(ended, MeetingEvent::Ended(MeetingApp::Discord));
+        h.meeting(ended);
+        h.ok("close_popup", json!({}));
+        *t += 4_000;
+    };
+
+    // 1. 「録音しない」で断ったあと: Slack ハドルを 2 回挟んでも Discord の確認を出し直さない
+    let declined_id = start_discord(&mut tracker, &mut t);
+    h.ok("answer_meeting_confirm", json!({ "requestId": declined_id, "record": false }));
+    assert_eq!(h.popup(), Value::Null);
+    let declined_logs_before = h
+        .debug_log_events("meeting.auto_record.skipped")
+        .iter()
+        .filter(|line| line["fields"]["reason"] == "userDeclined")
+        .count();
+
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "stopped", "断った Discord の確認を出し直している");
+    assert_eq!(h.recording_state(), "idle");
+    assert_eq!(
+        h.app.state::<crate::meeting_watch::MeetingState>().current_meeting(),
+        Some(MeetingApp::Discord)
+    );
+    let declined_logs_after = h
+        .debug_log_events("meeting.auto_record.skipped")
+        .iter()
+        .filter(|line| line["fields"]["reason"] == "userDeclined")
+        .count();
+    assert_eq!(declined_logs_after, declined_logs_before + 1);
+
+    // 2 回目の Slack ハドルを挟んでも出し直さない
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "stopped", "2 回目のハドル後に確認を出し直している");
+    assert_eq!(h.recording_state(), "idle");
+
+    // 20 秒以上 Active でなくなれば抑止が片づき、次の通話では確認が出る
+    end_discord(&mut tracker, &mut t);
+
+    // 2. ×（close_popup）で閉じたあと: Slack ハドルが終わっても確認を出し直さない
+    let _closed_id = start_discord(&mut tracker, &mut t);
+    h.ok("close_popup", json!({}));
+    assert_eq!(h.popup(), Value::Null);
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "stopped", "× で閉じた Discord の確認を出し直している");
+    end_discord(&mut tracker, &mut t);
+
+    // 3. OS 側でポップアップを閉じたあと: Slack ハドルが終わっても確認を出し直さない
+    let _os_closed_id = start_discord(&mut tracker, &mut t);
+    crate::meeting_watch::cancel_pending_confirm(h.app.handle(), ConfirmWithdrawReason::WindowClosed);
+    assert_eq!(h.popup(), Value::Null);
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "stopped", "OS で閉じた Discord の確認を出し直している");
+    end_discord(&mut tracker, &mut t);
+
+    // 4. 「録音する」で録音して手動で止めたあと: Slack ハドルが終わっても確認を出し直さない
+    let accepted_id = start_discord(&mut tracker, &mut t);
+    h.ok("answer_meeting_confirm", json!({ "requestId": accepted_id, "record": true }));
+    assert_eq!(h.recording_state(), "recording");
+    h.ok("stop_recording", json!({}));
+    assert_eq!(h.recording_state(), "idle");
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "stopped", "手動停止した Discord の確認を出し直している");
+    end_discord(&mut tracker, &mut t);
+
+    // 5. 切り替え前の確認が未回答だった場合: Slack ハドル終了後に確認を出し直す
+    let unanswered_id = start_discord(&mut tracker, &mut t);
+    run_slack_while_discord_active(&mut tracker, &mut t);
+    assert_eq!(h.popup()["kind"], "confirmStart", "未回答の確認は出し直すこと");
+    assert_eq!(h.popup()["app"], "Discord");
+    assert_ne!(h.popup()["requestId"].as_u64().unwrap(), unanswered_id);
+}
+
+/// 終了の猶予中の切り替え、別アプリの会議中の 20 秒以上の不在と読み取り失敗の 60 秒維持、
+/// 自動検出のオフ→オン、別アプリへの非干渉、終了処理での片づけを確かめる。
+// [MTG-010][MTG-019][MTG-064][POP-016]
+#[test]
+fn capture_only_suppression_handles_grace_switch_session_end_toggle_and_quit() {
+    use kiroscribe_core::slack_log::SlackLineKind;
+
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    let discord_active = discord_capture_observation("active");
+    let discord_inactive = discord_capture_observation("inactive");
+    let slack_join_discord_active = slack_with_discord_capture(SlackLineKind::Join, "active");
+    let slack_join_discord_inactive = slack_with_discord_capture(SlackLineKind::Join, "inactive");
+    let slack_leave_discord_active = slack_with_discord_capture(SlackLineKind::Leave, "active");
+    let slack_join_capture_failed = Observation {
+        slack: Some(kiroscribe_core::slack_log::SlackView::log_room(
+            SlackLineKind::Join,
+            "[11/28/26, 13:22:33:760]",
+            true,
+        )),
+        capture: Some(CaptureSignal::failed()),
+        ..Observation::default()
+    };
+    let teams_active_discord_inactive = Observation {
+        mic_users: vec![MicUser {
+            id: "discord.exe".into(),
+            in_use: false,
+        }],
+        capture: Some(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![
+                CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "inactive".into(),
+                },
+                CaptureSnap {
+                    name: "ms-teams.exe".into(),
+                    state: "active".into(),
+                },
+            ],
+        }),
+        ..Observation::default()
+    };
+
+    // 1. 終了の猶予中の切り替えで、20 秒未満で Discord が Active に戻れば抑止を維持する
+    assert_eq!(observe_meeting(&h, &mut tracker, &discord_active, 0), None);
+    let started = observe_meeting(&h, &mut tracker, &discord_active, 4_000).expect("Discord 開始");
+    h.meeting(started);
+    let declined_id = h.popup()["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": declined_id, "record": false }));
+
+    // Discord が一時的に非 Active（4_000 が最後の Active）→ 猶予中に Slack ハドルへ切り替え
+    assert_eq!(observe_meeting(&h, &mut tracker, &discord_inactive, 6_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_inactive, 8_000), None);
+    let ended_discord = observe_meeting(&h, &mut tracker, &slack_join_discord_inactive, 12_000)
+        .expect("猶予中の切り替えで Discord 終了");
+    assert_eq!(ended_discord, MeetingEvent::Ended(MeetingApp::Discord));
+    h.meeting(ended_discord);
+    let started_slack = observe_meeting(&h, &mut tracker, &slack_join_discord_inactive, 14_000)
+        .expect("Slack ハドル開始");
+    h.meeting(started_slack);
+
+    // 最後の Active（4_000）から 14 秒後に Discord が Active に戻る（20 秒未満）
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_active, 18_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 24_000), None);
+    let ended_slack = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 28_000)
+        .expect("Slack ハドル終了");
+    h.meeting(ended_slack);
+    let resumed = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 30_000)
+        .expect("Discord 再開");
+    h.meeting(resumed);
+    assert_eq!(h.popup()["kind"], "stopped", "20 秒未満の復帰では確認を出し直さない");
+
+    // 2. Slack ハドル中に Discord が 20 秒以上非 Active になってから再び Active になれば確認を出す
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_active, 32_000), None);
+    let ended_discord = observe_meeting(&h, &mut tracker, &slack_join_discord_active, 36_000)
+        .expect("Discord 終了");
+    h.meeting(ended_discord);
+    let started_slack = observe_meeting(&h, &mut tracker, &slack_join_discord_active, 38_000)
+        .expect("Slack ハドル開始");
+    h.meeting(started_slack);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_inactive, 40_000), None);
+    assert_eq!(
+        observe_meeting(
+            &h,
+            &mut tracker,
+            &slack_join_discord_inactive,
+            38_000 + DEFAULT_END_GRACE_MS
+        ),
+        None
+    );
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_active, 62_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 70_000), None);
+    let ended_slack = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 74_000)
+        .expect("Slack ハドル終了");
+    h.meeting(ended_slack);
+    let new_discord = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 76_000)
+        .expect("新しい Discord 開始");
+    h.meeting(new_discord);
+    assert_eq!(h.popup()["kind"], "confirmStart", "20 秒以上途切れた後の通話では確認を出す");
+    let new_id = h.popup()["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": new_id, "record": false }));
+
+    // 3. 録音セッション読み取り失敗の 60 秒維持のあいだは、20 秒を過ぎても抑止を消さない
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_active, 80_000), None);
+    let ended_discord = observe_meeting(&h, &mut tracker, &slack_join_discord_active, 84_000)
+        .expect("Discord 終了");
+    h.meeting(ended_discord);
+    let started_slack = observe_meeting(&h, &mut tracker, &slack_join_discord_active, 86_000)
+        .expect("Slack ハドル開始");
+    h.meeting(started_slack);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_capture_failed, 90_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_capture_failed, 116_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_join_discord_active, 120_000), None);
+    assert_eq!(observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 130_000), None);
+    let ended_slack = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 134_000)
+        .expect("Slack ハドル終了");
+    h.meeting(ended_slack);
+    let resumed = observe_meeting(&h, &mut tracker, &slack_leave_discord_active, 136_000)
+        .expect("Discord 再開");
+    h.meeting(resumed);
+    assert_eq!(h.popup()["kind"], "stopped", "読み取り失敗の 60 秒維持中は抑止を消さない");
+
+    // 4. 自動検出をオフ→オンにすると抑止が片づき、継続中の Discord に確認が出る（設定画面とトレイの両方）
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    h.save_settings(|settings| settings.auto_record_meetings = true);
+    let confirm = wait_until("設定のオフ→オンで確認が出る", || {
+        let popup = h.popup();
+        (popup["kind"] == "confirmStart").then_some(popup)
+    });
+    assert_eq!(confirm["app"], "Discord");
+    let id = confirm["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": id, "record": false }));
+
+    crate::background::toggle_auto_record(h.app.handle()).unwrap();
+    crate::background::toggle_auto_record(h.app.handle()).unwrap();
+    let confirm = wait_until("トレイのオフ→オンで確認が出る", || {
+        let popup = h.popup();
+        (popup["kind"] == "confirmStart").then_some(popup)
+    });
+    assert_eq!(confirm["app"], "Discord");
+    let id = confirm["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": id, "record": false }));
+
+    // 5. Discord の抑止は別のアプリ（Teams）の確認を抑えず、終了処理（prepare_quit）で片づく
+    assert_eq!(
+        observe_meeting(&h, &mut tracker, &teams_active_discord_inactive, 140_000),
+        None
+    );
+    let ended_discord = observe_meeting(&h, &mut tracker, &teams_active_discord_inactive, 144_000)
+        .expect("Teams への切り替えで Discord 終了");
+    assert_eq!(ended_discord, MeetingEvent::Ended(MeetingApp::Discord));
+    h.meeting(ended_discord);
+    let started_teams = observe_meeting(&h, &mut tracker, &teams_active_discord_inactive, 146_000)
+        .expect("Teams 開始");
+    assert_eq!(started_teams, MeetingEvent::started_capture_only(MeetingApp::Teams));
+    h.meeting(started_teams);
+    assert_eq!(h.popup()["kind"], "confirmStart");
+    assert_eq!(h.popup()["app"], "Teams");
+    let teams_id = h.popup()["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": teams_id, "record": false }));
+
+    let state = h.app.state::<crate::meeting_watch::MeetingState>();
+    assert!(state.is_capture_confirm_suppressed(MeetingApp::Teams));
+    tauri::async_runtime::block_on(crate::background::prepare_quit(h.app.handle()));
+    assert!(!state.is_capture_confirm_suppressed(MeetingApp::Teams));
+    assert!(!state.is_capture_confirm_suppressed(MeetingApp::Discord));
+}
+
+/// 前の録音の仕上げ中に Discord が非 Active になって 20 秒経過しても、
+/// 先に積まれた Discord 再開で一瞬だけ確認が出ることなく、順序どおりに抑止を片づける。
+// [MTG-010][MTG-019][POP-016]
+#[test]
+fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
+    use kiroscribe_core::slack_log::SlackLineKind;
+
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    let discord_active = discord_capture_observation("active");
+    let discord_inactive = discord_capture_observation("inactive");
+    let slack_join_discord_active = slack_with_discord_capture(SlackLineKind::Join, "active");
+    let slack_leave_discord_active = slack_with_discord_capture(SlackLineKind::Leave, "active");
+
+    let step_queued = |tracker: &mut MeetingTracker, obs: &Observation, now: i64| -> Option<MeetingEvent> {
+        crate::meeting_watch::sync_recording_grace(h.app.handle(), tracker);
+        let event = tracker.observe(obs, None, now);
+        let shown = tracker.judged(obs);
+        crate::meeting_watch::sync_capture_sessions_queued(
+            h.app.handle(),
+            shown.as_ref(),
+            None,
+            now,
+            tracker.end_grace_ms,
+        );
+        if let Some(ev) = event {
+            h.submit_meeting(ev);
+        }
+        event
+    };
+
+    assert_eq!(step_queued(&mut tracker, &discord_active, 0), None);
+    assert_eq!(
+        step_queued(&mut tracker, &discord_active, 4_000),
+        Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+    );
+    let confirm = wait_until("Discord 確認", || {
+        let popup = h.popup();
+        (popup["kind"] == "confirmStart").then_some(popup)
+    });
+    let confirm_id = confirm["requestId"].as_u64().unwrap();
+    h.ok(
+        "answer_meeting_confirm",
+        json!({ "requestId": confirm_id, "record": false }),
+    );
+
+    assert_eq!(step_queued(&mut tracker, &slack_join_discord_active, 10_000), None);
+    assert_eq!(
+        step_queued(&mut tracker, &slack_join_discord_active, 14_000),
+        Some(MeetingEvent::Ended(MeetingApp::Discord))
+    );
+    assert_eq!(
+        step_queued(&mut tracker, &slack_join_discord_active, 16_000),
+        Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+    );
+    wait_until("Slack ハドル録音開始", || {
+        (h.recording_state() == "recording" && h.popup()["app"] == "Slack ハドル").then_some(())
+    });
+    let slack_note = h.popup()["noteId"].as_str().unwrap().to_string();
+    wait_until("Slack 文字起こし", || (!h.segments(&slack_note).is_empty()).then_some(()));
+
+    // Slack の録音停止（仕上げ）を遅らせた状態で、Discord 再開と 20 秒後の終了を連続でキューへ積む
+    h.clear_events();
+    *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(800);
+    assert_eq!(step_queued(&mut tracker, &slack_leave_discord_active, 40_000), None);
+    assert_eq!(
+        step_queued(&mut tracker, &slack_leave_discord_active, 44_000),
+        Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+    );
+    assert_eq!(
+        step_queued(&mut tracker, &slack_leave_discord_active, 46_000),
+        Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+    );
+    assert_eq!(step_queued(&mut tracker, &discord_inactive, 48_000), None);
+    assert_eq!(
+        step_queued(&mut tracker, &discord_inactive, 46_000 + DEFAULT_END_GRACE_MS),
+        Some(MeetingEvent::Ended(MeetingApp::Discord))
+    );
+
+    let state = h.app.state::<crate::meeting_watch::MeetingState>();
+    wait_until("キューの処理完了と抑止の片づけ", || {
+        (h.recording_state() == "idle"
+            && state.current_meeting().is_none()
+            && !state.is_capture_confirm_suppressed(MeetingApp::Discord))
+        .then_some(())
+    });
+    *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+    assert!(
+        !popup_kinds(&h).contains(&json!("confirmStart")),
+        "仕上げ待ちのあいだに確認ポップアップが一瞬でも出ていないこと: {:?}",
+        popup_kinds(&h)
+    );
 }

@@ -1,5 +1,6 @@
 //! 会議の自動検出 → ノート作成と自動録音 → 会議が終わったら自動停止。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,8 +17,8 @@ use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal, MeetingApp,
-    MeetingEvent, MeetingTracker, Observation,
+    active_capture_apps, diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal,
+    MeetingApp, MeetingEvent, MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -56,6 +57,114 @@ struct PendingStart {
     app: MeetingApp,
 }
 
+/// 継続中とみなしている録音セッション（終了の猶予未満の非 Active は継続とみなす）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveCapture {
+    session_id: u64,
+    last_active_ms: i64,
+    /// 直前の観測で Active でなかったか（時刻が飛んだときに Active の継続と不在を区別する）。
+    was_inactive: bool,
+}
+
+/// 確認を断った・閉じた・録音を止めた録音セッションだけの会議について、
+/// その録音セッションが終了の猶予以上 Active でなくなるまで、別アプリへの切り替え後に確認を出し直さないための状態。
+#[derive(Default)]
+struct CaptureSuppression {
+    /// `observe` 経由の観測を受けたことがあるか（`handle` だけを直接呼ぶ経路と区別する）。
+    observing: bool,
+    next_session_id: u64,
+    live: HashMap<MeetingApp, LiveCapture>,
+    /// 確認を抑止しているアプリと、その対象となる録音セッションの識別番号。
+    /// `None` は `observe` を通らない経路だけで使う。
+    suppressed: HashMap<MeetingApp, Option<u64>>,
+}
+
+impl CaptureSuppression {
+    /// 判定に使った録音セッションで継続中のセッションを更新し、
+    /// 抑止中で終了の猶予以上 Active でなくなった組を返す。
+    fn observe(
+        &mut self,
+        active_apps: &[MeetingApp],
+        now: i64,
+        end_grace_ms: i64,
+    ) -> Vec<(MeetingApp, u64)> {
+        self.observing = true;
+        let mut expired = Vec::new();
+        let suppressed = &self.suppressed;
+        self.live.retain(|&app, entry| {
+            let is_active = active_apps.contains(&app);
+            if (!is_active || entry.was_inactive)
+                && now.saturating_sub(entry.last_active_ms) >= end_grace_ms
+            {
+                if suppressed.get(&app) == Some(&Some(entry.session_id)) {
+                    expired.push((app, entry.session_id));
+                }
+                return false;
+            }
+            if is_active {
+                entry.last_active_ms = now;
+                entry.was_inactive = false;
+            } else {
+                entry.was_inactive = true;
+            }
+            true
+        });
+        for &app in active_apps {
+            if !self.live.contains_key(&app) {
+                self.next_session_id = self.next_session_id.saturating_add(1);
+                self.live.insert(
+                    app,
+                    LiveCapture {
+                        session_id: self.next_session_id,
+                        last_active_ms: now,
+                        was_inactive: false,
+                    },
+                );
+            }
+        }
+        expired
+    }
+
+    fn suppress(&mut self, app: MeetingApp, allow_without_observe: bool) {
+        if self.observing {
+            if let Some(entry) = self.live.get(&app) {
+                self.suppressed.insert(app, Some(entry.session_id));
+            }
+        } else if allow_without_observe {
+            self.suppressed.insert(app, None);
+        }
+    }
+
+    fn is_suppressed(&self, app: MeetingApp) -> bool {
+        self.suppressed.contains_key(&app)
+    }
+
+    fn expire(&mut self, app: MeetingApp, session_id: u64) {
+        if self.suppressed.get(&app) == Some(&Some(session_id)) {
+            self.suppressed.remove(&app);
+        }
+    }
+
+    fn clear_unobserved(&mut self, app: MeetingApp) {
+        if self.suppressed.get(&app) == Some(&None) {
+            self.suppressed.remove(&app);
+        }
+    }
+
+    fn clear_for(&mut self, app: MeetingApp) {
+        self.suppressed.remove(&app);
+    }
+
+    fn clear_suppressed(&mut self) {
+        self.suppressed.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.suppressed.clear();
+        self.live.clear();
+    }
+}
+
 /// 会議の検出の状態。
 #[derive(Default)]
 pub struct MeetingState {
@@ -63,6 +172,8 @@ pub struct MeetingState {
     current: Mutex<Option<CurrentMeeting>>,
     /// 録音前の確認で答えを待っている会議
     pending_start: Mutex<Option<PendingStart>>,
+    /// 断った・閉じた・停止した録音セッションだけの会議について、確認の再表示を抑止する状態
+    capture_suppression: Mutex<CaptureSuppression>,
     /// 録音前の確認の識別番号（1 から増やす）
     next_confirm_id: AtomicU64,
     /// 処理を 1 つずつ順に進めるための列
@@ -77,6 +188,69 @@ impl MeetingState {
     /// いま続いている会議（開始を確定してから、終了を確定するまで）。
     pub fn current_meeting(&self) -> Option<MeetingApp> {
         self.current.lock().unwrap().map(|meeting| meeting.app)
+    }
+
+    fn observe_capture_sessions(
+        &self,
+        shown: &Observation,
+        own_exe: Option<&str>,
+        now: i64,
+        end_grace_ms: i64,
+    ) -> Vec<(MeetingApp, u64)> {
+        let active_apps = active_capture_apps(shown, own_exe);
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .observe(&active_apps, now, end_grace_ms)
+    }
+
+    fn suppress_capture_confirm(&self, app: MeetingApp, allow_without_observe: bool) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .suppress(app, allow_without_observe);
+    }
+
+    pub(crate) fn is_capture_confirm_suppressed(&self, app: MeetingApp) -> bool {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_suppressed(app)
+    }
+
+    fn expire_capture_suppression(&self, app: MeetingApp, session_id: u64) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .expire(app, session_id);
+    }
+
+    fn clear_unobserved_capture_suppression(&self, app: MeetingApp) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_unobserved(app);
+    }
+
+    fn clear_capture_suppression_for(&self, app: MeetingApp) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_for(app);
+    }
+
+    fn clear_capture_suppressions(&self) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_suppressed();
+    }
+
+    fn clear_all_capture_state(&self) {
+        self.capture_suppression
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_all();
     }
 
     /// 設定の画面が読む、信号の源ごとの状態。
@@ -118,6 +292,8 @@ enum Job {
     },
     /// 拡張機能が無いブラウザへの知らせ（見出し、本文）
     ExtensionNotice(String, String),
+    /// 録音セッションが終了の猶予以上 Active でなくなり、確認の抑止を解除する
+    ExpireCaptureSuppression { app: MeetingApp, session_id: u64 },
 }
 
 /// 処理を列に入れる。前の処理（録音の停止と、残りの文字起こしの仕上げ）が終わってから、次の処理に進む。
@@ -134,7 +310,8 @@ fn enqueue(app: &AppHandle, job: Job) {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
                     Job::AutoRecordDisabled => {
-                        cancel_pending_confirm(&app, ConfirmWithdrawReason::AutoRecordOff)
+                        app.state::<MeetingState>().clear_capture_suppressions();
+                        cancel_pending_confirm(&app, ConfirmWithdrawReason::AutoRecordOff);
                     }
                     Job::AnswerConfirm {
                         request_id,
@@ -151,6 +328,13 @@ fn enqueue(app: &AppHandle, job: Job) {
                             message,
                         },
                     ),
+                    Job::ExpireCaptureSuppression {
+                        app: meeting,
+                        session_id,
+                    } => {
+                        app.state::<MeetingState>()
+                            .expire_capture_suppression(meeting, session_id);
+                    }
                 }
             }
         });
@@ -185,8 +369,91 @@ pub fn cancel_pending_confirm(app: &AppHandle, reason: ConfirmWithdrawReason) {
         .unwrap_or_else(|err| err.into_inner())
         .take();
     if let Some(pending) = cleared {
+        if matches!(
+            reason,
+            ConfirmWithdrawReason::PopupClosed
+                | ConfirmWithdrawReason::WindowClosed
+                | ConfirmWithdrawReason::WindowDestroyed
+        ) {
+            state.suppress_capture_confirm(pending.app, true);
+        }
         log_confirm_withdrawn(app, pending.id, reason);
         withdraw_confirm_start(app, pending.id);
+    }
+}
+
+/// 判定に使った録音セッションで継続中のセッションを更新し、
+/// 終了の猶予以上 Active でなくなった抑止の解除をキューへ積む。
+pub(crate) fn sync_capture_sessions_queued(
+    app: &AppHandle,
+    shown: &Observation,
+    own_exe: Option<&str>,
+    now: i64,
+    end_grace_ms: i64,
+) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    for (expired_app, session_id) in
+        state.observe_capture_sessions(shown, own_exe, now, end_grace_ms)
+    {
+        enqueue(
+            app,
+            Job::ExpireCaptureSuppression {
+                app: expired_app,
+                session_id,
+            },
+        );
+    }
+}
+
+/// テスト用の同期更新（`handle` を直接呼ぶ結合テストで、キューを通さずに同じ順序で抑止を解除する）。
+#[cfg(all(test, feature = "e2e"))]
+pub(crate) fn sync_capture_sessions(
+    app: &AppHandle,
+    shown: &Observation,
+    own_exe: Option<&str>,
+    now: i64,
+    end_grace_ms: i64,
+) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    for (expired_app, session_id) in
+        state.observe_capture_sessions(shown, own_exe, now, end_grace_ms)
+    {
+        state.expire_capture_suppression(expired_app, session_id);
+    }
+}
+
+/// 自動検出で始めた録音が会議の終了以外で止まったときに呼ぶ。
+/// 同じアプリの録音セッションが続いているあいだは、別アプリへの切り替え後に確認を出し直さない。
+pub(crate) fn on_auto_recording_stopped(
+    app: &AppHandle,
+    meeting: MeetingApp,
+    reason: StopReason,
+) {
+    if matches!(reason, StopReason::MeetingEnded | StopReason::AppQuit) {
+        return;
+    }
+    #[cfg(test)]
+    if reason == StopReason::TestHarness {
+        return;
+    }
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    let current = *state.current.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(active) = current.filter(|active| active.app == meeting) else {
+        return;
+    };
+    state.suppress_capture_confirm(meeting, active.capture_only);
+}
+
+/// アプリの終了時に、確認の抑止と録音セッションの追跡状態を片づける。
+pub(crate) fn shutdown(app: &AppHandle) {
+    if let Some(state) = app.try_state::<MeetingState>() {
+        state.clear_all_capture_state();
     }
 }
 
@@ -309,6 +576,13 @@ pub fn spawn(app: AppHandle) {
                         let event = tracker.observe(&observation, own_exe.as_deref(), now);
                         // 読めなかった回は、直前に読めたセッションで画面を出す。
                         let shown = tracker.judged(&observation);
+                        sync_capture_sessions_queued(
+                            &app,
+                            shown.as_ref(),
+                            own_exe.as_deref(),
+                            now,
+                            tracker.end_grace_ms,
+                        );
                         publish_observed(&app, shown.as_ref(), &version);
                         app.state::<MeetingState>()
                             .record
@@ -708,7 +982,13 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 app: meeting,
                 capture_only,
             };
-            *app.state::<MeetingState>().current.lock().unwrap() = Some(current);
+            {
+                let state = app.state::<MeetingState>();
+                *state.current.lock().unwrap() = Some(current);
+                if !capture_only {
+                    state.clear_capture_suppression_for(meeting);
+                }
+            }
             cancel_pending_confirm(app, ConfirmWithdrawReason::MeetingStarted);
             on_started(app, current, None).await;
         }
@@ -748,6 +1028,8 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 if current.is_some_and(|active| active.app == meeting) {
                     *current = None;
                 }
+                drop(current);
+                state.clear_unobserved_capture_suppression(meeting);
             }
             let cleared = {
                 let state = app.state::<MeetingState>();
@@ -771,7 +1053,11 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
 /// 録音を始める・確認を出すのは、会議の開始を検出したときと、このときだけ。利用者が録音を止めたあと、
 /// または確認で「録音しない」を選んだあとに、続いている会議を勝手に録音し直すことはしない。
 async fn on_auto_record_enabled(app: &AppHandle) {
-    let current = *app.state::<MeetingState>().current.lock().unwrap();
+    let current = {
+        let state = app.state::<MeetingState>();
+        state.clear_capture_suppressions();
+        *state.current.lock().unwrap()
+    };
     crate::debug::record(
         app,
         LogEvent::MeetingAutoRecordEnabled {
@@ -806,6 +1092,10 @@ async fn on_started(app: &AppHandle, current: CurrentMeeting, withdrawn_confirm:
         if let Some(request_id) = withdrawn_confirm {
             withdraw_confirm_start(app, request_id);
         }
+        return;
+    }
+    if current.capture_only && app.state::<MeetingState>().is_capture_confirm_suppressed(meeting) {
+        log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
         return;
     }
     if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
@@ -870,6 +1160,8 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         return;
     };
     if !record {
+        app.state::<MeetingState>()
+            .suppress_capture_confirm(pending.app, true);
         log_skipped(app, pending.app, AutoRecordSkipReason::UserDeclined, None);
         withdraw_confirm_start(app, request_id);
         return;
@@ -1942,5 +2234,53 @@ mod tests {
             .next_value(&check(&moved, &tracker), beat_at + 1_000)
             .expect("ホストが変わったら書く");
         assert_eq!(edited["changed"], true);
+    }
+
+    /// 録音セッション確認の抑止は、20 秒未満の非 Active や時刻の飛び（Active 継続）で維持され、
+    /// 20 秒以上の非 Active・自動検出オフ・終了処理で片づく。
+    // [MTG-019]
+    #[test]
+    fn capture_suppression_tracks_grace_timeout_and_cleanup() {
+        let mut sup = CaptureSuppression::default();
+        // 観測で Discord が Active → 抑止
+        assert!(sup.observe(&[MeetingApp::Discord], 0, 20_000).is_empty());
+        assert!(sup.observe(&[MeetingApp::Discord], 4_000, 20_000).is_empty());
+        sup.suppress(MeetingApp::Discord, true);
+        assert!(sup.is_suppressed(MeetingApp::Discord));
+
+        // Active のまま時刻が 20 秒以上飛んでも抑止は維持される
+        assert!(sup.observe(&[MeetingApp::Discord], 40_000, 20_000).is_empty());
+        assert!(sup.is_suppressed(MeetingApp::Discord));
+
+        // 20 秒未満の非 Active で Active に戻れば同一セッションのまま維持される
+        assert!(sup.observe(&[], 42_000, 20_000).is_empty());
+        assert!(sup.observe(&[MeetingApp::Discord], 58_000, 20_000).is_empty());
+        assert!(sup.is_suppressed(MeetingApp::Discord));
+
+        // 非 Active が 20 秒以上続いたら抑止の解除対象を返す（別アプリには影響しない）
+        assert!(sup.observe(&[MeetingApp::Teams], 60_000, 20_000).is_empty());
+        assert!(!sup.is_suppressed(MeetingApp::Teams));
+        let expired = sup.observe(&[MeetingApp::Teams], 78_000, 20_000);
+        assert_eq!(expired, vec![(MeetingApp::Discord, 1)]);
+        sup.expire(MeetingApp::Discord, 1);
+        assert!(!sup.is_suppressed(MeetingApp::Discord));
+
+        // 再び Discord が Active になっても新しいセッション番号になり、古い解除では消えない
+        assert!(sup.observe(&[MeetingApp::Discord], 80_000, 20_000).is_empty());
+        sup.suppress(MeetingApp::Discord, true);
+        sup.expire(MeetingApp::Discord, 1);
+        assert!(sup.is_suppressed(MeetingApp::Discord));
+
+        // 自動検出オフは抑止だけを片づけ、進行中の live セッションは残す
+        sup.clear_suppressed();
+        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        sup.suppress(MeetingApp::Discord, true);
+        assert!(sup.is_suppressed(MeetingApp::Discord));
+
+        // 終了処理は抑止と live セッションの両方を片づける
+        sup.clear_all();
+        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        sup.suppress(MeetingApp::Discord, true);
+        assert!(!sup.is_suppressed(MeetingApp::Discord));
     }
 }

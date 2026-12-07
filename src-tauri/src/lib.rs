@@ -171,6 +171,7 @@ fn log_started(app: &runtime::AppHandle, autostart: bool) {
 fn on_run_event(app: &runtime::AppHandle, event: &RunEvent) {
     if let RunEvent::Exit = event {
         debug::record(app, LogEvent::AppExit);
+        meeting_watch::shutdown(app);
         companion::shutdown(app);
     }
 }
