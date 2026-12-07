@@ -17,7 +17,9 @@ use crate::audio::TARGET_SAMPLE_RATE;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::error::{AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+use crate::error::{
+    AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+};
 use crate::retry::{retry_async, RetryPolicy};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
@@ -47,6 +49,7 @@ pub struct RecordingErrorReport {
     pub io_kind: Option<IoErrorKind>,
     pub os_error: Option<i32>,
     pub audio_op: Option<AudioOp>,
+    pub audio_error_kind: Option<AudioErrorKind>,
 }
 
 impl RecordingErrorReport {
@@ -61,6 +64,7 @@ impl RecordingErrorReport {
             io_kind: None,
             os_error: None,
             audio_op: None,
+            audio_error_kind: None,
         }
     }
 
@@ -79,6 +83,7 @@ impl RecordingErrorReport {
             io_kind: diag.io_kind,
             os_error: diag.os_error,
             audio_op: diag.audio_op,
+            audio_error_kind: diag.audio_error_kind,
         }
     }
 }

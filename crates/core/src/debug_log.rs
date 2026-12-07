@@ -650,7 +650,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::error::{AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+    use crate::error::{
+        AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+    };
 
     fn at(text: &str) -> DateTime<Local> {
         DateTime::parse_from_rfc3339(text)
@@ -1515,6 +1517,7 @@ mod tests {
             r"自分の音声を開けません: C:\Users\taro\device",
             AudioOp::OpenMic,
             Some(5),
+            None,
         );
         log.record_at(
             now,
@@ -1532,8 +1535,63 @@ mod tests {
         assert_eq!(line["fields"]["audioOp"], "openMic");
         assert_eq!(line["fields"]["osError"], 5);
         assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("audioErrorKind").is_none(), "{line}");
         assert!(!written.contains("taro"), "{written}");
         assert!(!written.contains("device"), "{written}");
+    }
+
+    /// cpal が分けたエラーは、種類と文末の OS の番号を残し、装置のパスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn classified_audio_error_keeps_the_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::audio_with(
+            r"自分の音声を開けません: C:\Users\taro\mic is in use. (os error -2004885494)",
+            AudioOp::OpenMic,
+            Some(-2004885494),
+            Some(AudioErrorKind::DeviceBusy),
+        );
+        let diagnostic = ErrorDiagnostic::from_core(&err);
+        log.record_at(
+            now,
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw("note"),
+                auto: None,
+                op: crate::debug_log_schema::RecordingStartOp::StartSession,
+                diagnostic,
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw("note"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::MicLost,
+                    Some(crate::transcript::Speaker::Me),
+                    diagnostic,
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.start_failed");
+        assert_eq!(lines[0]["fields"]["kind"], "audio");
+        assert_eq!(lines[0]["fields"]["audioOp"], "openMic");
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["event"], "recording.error");
+        assert_eq!(lines[1]["fields"]["kind"], "micLost");
+        assert_eq!(lines[1]["fields"]["cause"], "audio");
+        assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
     }
 
     /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。

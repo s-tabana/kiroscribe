@@ -97,6 +97,27 @@ impl AudioOp {
     }
 }
 
+/// cpal が分けたエラーの種類。デバッグ用のログに残す固定の値。
+/// 装置名やエラーの文は含まない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioErrorKind {
+    DeviceBusy,
+    DeviceChanged,
+    DeviceNotAvailable,
+    HostUnavailable,
+    InvalidInput,
+    PermissionDenied,
+    RealtimeDenied,
+    ResourceExhausted,
+    StreamInvalidated,
+    UnsupportedConfig,
+    UnsupportedOperation,
+    Xrun,
+    BackendError,
+    Other,
+}
+
 impl From<std::io::ErrorKind> for IoErrorKind {
     fn from(kind: std::io::ErrorKind) -> Self {
         use std::io::ErrorKind as K;
@@ -152,6 +173,8 @@ pub struct ErrorDiagnostic {
     pub os_error: Option<i32>,
     /// 録音の操作。音声以外のエラーでは空。
     pub audio_op: Option<AudioOp>,
+    /// cpal が分けた種類。音声以外のエラーでは空。
+    pub audio_error_kind: Option<AudioErrorKind>,
 }
 
 impl ErrorDiagnostic {
@@ -164,6 +187,7 @@ impl ErrorDiagnostic {
             io_kind: None,
             os_error: None,
             audio_op: None,
+            audio_error_kind: None,
         }
     }
 
@@ -299,6 +323,7 @@ impl CoreError {
                 ErrorDiagnostic {
                     os_error: failure.os_error,
                     audio_op: failure.op,
+                    audio_error_kind: failure.audio_error_kind,
                     ..ErrorDiagnostic::new(kind)
                 }
             }
@@ -334,15 +359,22 @@ impl CoreError {
             message: message.into(),
             op: None,
             os_error: None,
+            audio_error_kind: None,
         })
     }
 
-    /// 音声エラー。画面の文と、ログに残す操作・OS の番号を分けて持つ。
-    pub fn audio_with(message: impl Into<String>, op: AudioOp, os_error: Option<i32>) -> Self {
+    /// 音声エラー。画面の文と、ログに残す操作・OS の番号・cpal の種類を分けて持つ。
+    pub fn audio_with(
+        message: impl Into<String>,
+        op: AudioOp,
+        os_error: Option<i32>,
+        audio_error_kind: Option<AudioErrorKind>,
+    ) -> Self {
         CoreError::Audio(AudioFailure {
             message: message.into(),
             op: Some(op),
             os_error,
+            audio_error_kind,
         })
     }
 }
@@ -368,6 +400,7 @@ pub struct AudioFailure {
     pub message: String,
     pub op: Option<AudioOp>,
     pub os_error: Option<i32>,
+    pub audio_error_kind: Option<AudioErrorKind>,
 }
 
 impl std::fmt::Display for AudioFailure {

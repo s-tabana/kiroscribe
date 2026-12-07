@@ -19,7 +19,7 @@ use super::supervisor::{
     self, CaptureBackend, CaptureRequest, CaptureTiming, MicOpened, Opened as Supervised,
     RebuildReason,
 };
-use crate::error::{AudioOp, CoreError, Result};
+use crate::error::{AudioErrorKind, AudioOp, CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink};
 use crate::time::now_ms;
 use crate::transcript::Speaker;
@@ -32,12 +32,33 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
-/// cpal 0.18 の `BackendError`（以前の BackendSpecific）の文末 ` (os error N)` から、番号だけを取る。
-fn backend_os_error(err: &cpal::Error) -> Option<i32> {
-    if err.kind() != cpal::ErrorKind::BackendError {
-        return None;
-    }
+/// cpal 0.18.2 の `Error` は OS の番号を欄に持たず、`source()` も返さない。
+/// WASAPI は `std::io::Error::from(windows::core::Error).to_string()` を message にし、
+/// その文末が ` (os error N)` になる。文末がそうでないものは番号を持たない。
+fn cpal_os_error(err: &cpal::Error) -> Option<i32> {
     err.message().and_then(parse_os_error_suffix)
+}
+
+/// cpal 0.18.2 の `ErrorKind` を、ログの固定値にする。今後足される種類は `other` にする。
+fn cpal_error_kind(kind: cpal::ErrorKind) -> AudioErrorKind {
+    use cpal::ErrorKind as K;
+    match kind {
+        K::DeviceBusy => AudioErrorKind::DeviceBusy,
+        K::DeviceChanged => AudioErrorKind::DeviceChanged,
+        K::DeviceNotAvailable => AudioErrorKind::DeviceNotAvailable,
+        K::HostUnavailable => AudioErrorKind::HostUnavailable,
+        K::InvalidInput => AudioErrorKind::InvalidInput,
+        K::PermissionDenied => AudioErrorKind::PermissionDenied,
+        K::RealtimeDenied => AudioErrorKind::RealtimeDenied,
+        K::ResourceExhausted => AudioErrorKind::ResourceExhausted,
+        K::StreamInvalidated => AudioErrorKind::StreamInvalidated,
+        K::UnsupportedConfig => AudioErrorKind::UnsupportedConfig,
+        K::UnsupportedOperation => AudioErrorKind::UnsupportedOperation,
+        K::Xrun => AudioErrorKind::Xrun,
+        K::BackendError => AudioErrorKind::BackendError,
+        K::Other => AudioErrorKind::Other,
+        _ => AudioErrorKind::Other,
+    }
 }
 
 /// 文末の ` (os error N)` の N だけを返す。途中の番号や、後ろに文が続くものは取らない。
@@ -61,7 +82,8 @@ fn audio_error(op: AudioOp, err: &cpal::Error) -> CoreError {
     CoreError::audio_with(
         format!("{}: {err}", op.context()),
         op,
-        backend_os_error(err),
+        cpal_os_error(err),
+        Some(cpal_error_kind(err.kind())),
     )
 }
 
@@ -94,7 +116,12 @@ pub fn is_access_denied(err: &str) -> bool {
 fn device_error(speaker: Speaker, op: AudioOp, err: &cpal::Error) -> CoreError {
     let text = err.to_string();
     if speaker == Speaker::Me && is_access_denied(&text) {
-        return CoreError::audio_with(MSG_MIC_ACCESS_DENIED, op, backend_os_error(err));
+        return CoreError::audio_with(
+            MSG_MIC_ACCESS_DENIED,
+            op,
+            cpal_os_error(err),
+            Some(cpal_error_kind(err.kind())),
+        );
     }
     audio_error(op, err)
 }
@@ -571,10 +598,12 @@ mod tests {
                         None
                     };
                     assert_eq!(failure.os_error, code, "{err}");
+                    assert_eq!(failure.audio_error_kind, Some(AudioErrorKind::BackendError));
                     let diag = CoreError::Audio(failure).diagnostic();
                     assert_eq!(diag.kind, crate::error::ErrorKind::AudioAccessDenied);
                     assert_eq!(diag.os_error, code);
                     assert_eq!(diag.audio_op, Some(AudioOp::OpenMic));
+                    assert_eq!(diag.audio_error_kind, Some(AudioErrorKind::BackendError));
                 }
                 other => panic!("{other:?}"),
             }
@@ -589,7 +618,11 @@ mod tests {
                     failure.message,
                     "自分の音声を開けません: The requested device is no longer available."
                 );
-                assert_eq!(failure.os_error, None, "分類済みのエラーからは番号を拾わない");
+                assert_eq!(failure.os_error, None, "文末に番号が無いときは番号を残さない");
+                assert_eq!(
+                    failure.audio_error_kind,
+                    Some(AudioErrorKind::DeviceNotAvailable)
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -606,9 +639,11 @@ mod tests {
                 );
                 assert_eq!(failure.os_error, Some(-2147024891));
                 assert_eq!(failure.op, Some(AudioOp::OpenLoopback));
+                assert_eq!(failure.audio_error_kind, Some(AudioErrorKind::BackendError));
                 let diag = CoreError::Audio(failure).diagnostic();
                 assert_eq!(diag.os_error, Some(-2147024891));
                 assert_eq!(diag.audio_op, Some(AudioOp::OpenLoopback));
+                assert_eq!(diag.audio_error_kind, Some(AudioErrorKind::BackendError));
                 assert!(!format!("{diag:?}").contains("taro"));
             }
             other => panic!("{other:?}"),
@@ -618,6 +653,62 @@ mod tests {
             parse_os_error_suffix(r"C:\Users\taro (os error 5) - Access is denied"),
             None
         );
+    }
+
+    /// cpal が種類を分けたエラーは、種類を残す。文末の OS の番号があるときだけ番号も残す。
+    /// 番号の無い種類と、文末でない番号は、種類だけを残す。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn classified_cpal_errors_keep_the_kind_and_a_trailing_os_error() {
+        // AUDCLNT_E_DEVICE_IN_USE（0x8889000A）を、符号付きの番号で書いた文末。
+        let busy = cpal::Error::with_message(
+            cpal::ErrorKind::DeviceBusy,
+            r"C:\Users\taro\mic is in use. (os error -2004885494)",
+        );
+        match device_error(Speaker::Me, AudioOp::OpenMic, &busy) {
+            CoreError::Audio(failure) => {
+                assert_eq!(failure.os_error, Some(-2004885494));
+                assert_eq!(failure.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
+                assert_eq!(failure.op, Some(AudioOp::OpenMic));
+                let diag = CoreError::Audio(failure).diagnostic();
+                assert_eq!(diag.kind, crate::error::ErrorKind::Audio);
+                assert_eq!(diag.os_error, Some(-2004885494));
+                assert_eq!(diag.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
+                assert!(!format!("{diag:?}").contains("taro"));
+                assert!(!format!("{diag:?}").contains("mic"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let bare = cpal::Error::new(cpal::ErrorKind::HostUnavailable);
+        assert!(bare.message().is_none());
+        match audio_error(AudioOp::ListInputDevices, &bare) {
+            CoreError::Audio(failure) => {
+                assert_eq!(failure.os_error, None);
+                assert_eq!(
+                    failure.audio_error_kind,
+                    Some(AudioErrorKind::HostUnavailable)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let buried = cpal::Error::with_message(
+            cpal::ErrorKind::UnsupportedConfig,
+            r"C:\Users\taro (os error 5) - not at end",
+        );
+        match device_error(Speaker::Them, AudioOp::OpenLoopback, &buried) {
+            CoreError::Audio(failure) => {
+                assert_eq!(failure.os_error, None);
+                assert_eq!(
+                    failure.audio_error_kind,
+                    Some(AudioErrorKind::UnsupportedConfig)
+                );
+                let diag = CoreError::Audio(failure).diagnostic();
+                assert!(!format!("{diag:?}").contains("taro"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 作り直した装置のレートが違っても、録音を始めたときのレートへ戻してから渡す。
