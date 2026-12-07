@@ -424,6 +424,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
 }
 
 /// 終了の前の片づけ: 録音中なら止めて、最後の発話の文字起こしが終わるまで待つ。
+/// すでに停止して仕上げ中のときも、完了を待つ。
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
     app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
@@ -431,7 +432,7 @@ pub(crate) async fn prepare_quit(app: &AppHandle) {
     stop_now(app, StopReason::AppQuit).await;
 }
 
-/// 終了する。録音中なら止めて、最後の発話の文字起こしを待ってから終わる。
+/// 終了する。録音中または仕上げ中なら、最後の発話の文字起こしを待ってから終わる。
 pub fn quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

@@ -10,8 +10,9 @@ use kiroscribe_core::browser_signals::{
     list_running_processes, BrowserSignalWatcher, ExtensionNotices,
 };
 use kiroscribe_core::debug_log::{
-    AutoRecordSkipReason, AutoStopSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, LogEvent,
-    MeetingCheckFields, MeetingCheckPayload, SafeNoteId, SlackLogFields,
+    AutoRecordSkipReason, AutoStopSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason,
+    DeferCancelReason, LogEvent, MeetingCheckFields, MeetingCheckPayload, SafeNoteId,
+    SlackLogFields,
 };
 use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
@@ -308,20 +309,15 @@ impl MeetingState {
         });
     }
 
-    fn clear_deferred_start(&self) {
-        *self
-            .deferred_start
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = None;
-    }
-
-    fn clear_deferred_start_for(&self, app: MeetingApp) {
+    fn take_deferred_start_for(&self, app: MeetingApp) -> Option<DeferredStart> {
         let mut slot = self
             .deferred_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if slot.is_some_and(|item| item.app == app) {
-            *slot = None;
+            slot.take()
+        } else {
+            None
         }
     }
 
@@ -386,7 +382,7 @@ fn enqueue(app: &AppHandle, job: Job) {
                     Job::AutoRecordDisabled => {
                         let state = app.state::<MeetingState>();
                         state.clear_capture_suppressions();
-                        state.clear_deferred_start();
+                        cancel_deferred_start(&app, DeferCancelReason::AutoRecordOff);
                         cancel_pending_confirm(&app, ConfirmWithdrawReason::AutoRecordOff);
                     }
                     Job::AnswerConfirm {
@@ -527,10 +523,23 @@ pub(crate) fn on_auto_recording_stopped(
     state.suppress_capture_confirm(meeting, active.capture_only);
 }
 
-/// 手動の録音が始まったときなど、仕上げ中に保留していた会議の開始判定を取り消す。
-pub(crate) fn clear_deferred_start(app: &AppHandle) {
-    if let Some(state) = app.try_state::<MeetingState>() {
-        state.clear_deferred_start();
+/// 仕上げ中に保留していた会議の開始判定を取り消し、取り消したことをログに書く。
+pub(crate) fn cancel_deferred_start(app: &AppHandle, reason: DeferCancelReason) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    if let Some(deferred) = state.take_deferred_start() {
+        log_defer_cancelled(app, deferred.app, reason);
+    }
+}
+
+/// 指定した会議について保留中の開始判定だけを取り消し、取り消したことをログに書く。
+fn cancel_deferred_start_for(app: &AppHandle, meeting: MeetingApp, reason: DeferCancelReason) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    if let Some(deferred) = state.take_deferred_start_for(meeting) {
+        log_defer_cancelled(app, deferred.app, reason);
     }
 }
 
@@ -541,12 +550,23 @@ pub(crate) fn on_recording_finished(app: &AppHandle, reason: StopReason) {
     let Some(state) = app.try_state::<MeetingState>() else {
         return;
     };
-    if !allows_deferred_start(reason)
-        || app
-            .try_state::<BackgroundState>()
-            .is_some_and(|background| background.is_quitting())
-    {
-        state.clear_deferred_start();
+    let is_quitting = app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting());
+    if is_quitting || !allows_deferred_start(reason) {
+        let cancel_reason = if is_quitting || reason == StopReason::AppQuit {
+            Some(DeferCancelReason::AppQuit)
+        } else if reason == StopReason::AuthError {
+            Some(DeferCancelReason::AuthError)
+        } else {
+            None
+        };
+        match cancel_reason {
+            Some(cancel_reason) => cancel_deferred_start(app, cancel_reason),
+            None => {
+                let _ = state.take_deferred_start();
+            }
+        }
         return;
     }
     if state.has_deferred_start() {
@@ -558,8 +578,8 @@ pub(crate) fn on_recording_finished(app: &AppHandle, reason: StopReason) {
 pub(crate) fn shutdown(app: &AppHandle) {
     if let Some(state) = app.try_state::<MeetingState>() {
         state.clear_all_capture_state();
-        state.clear_deferred_start();
     }
+    cancel_deferred_start(app, DeferCancelReason::AppQuit);
 }
 
 /// 自動検出でいま録音中の会議アプリを `tracker` へ伝え、その値を返す。
@@ -1022,6 +1042,22 @@ fn log_skipped(
     );
 }
 
+/// 前の録音の仕上げ中のため、会議の開始判定を保留したことを書く。
+fn log_deferred(app: &AppHandle, meeting: MeetingApp) {
+    crate::debug::record(app, LogEvent::MeetingAutoRecordDeferred { app: meeting });
+}
+
+/// 仕上げ中に保留していた会議の開始判定を取り消したことを書く（会議アプリと理由だけ）。
+fn log_defer_cancelled(app: &AppHandle, meeting: MeetingApp, reason: DeferCancelReason) {
+    crate::debug::record(
+        app,
+        LogEvent::MeetingAutoRecordDeferCancelled {
+            app: meeting,
+            reason,
+        },
+    );
+}
+
 /// 録音前の確認を取り下げたことを書く（確認の ID と理由だけ）。
 fn log_confirm_withdrawn(app: &AppHandle, request_id: u64, reason: ConfirmWithdrawReason) {
     crate::debug::record(
@@ -1090,11 +1126,11 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
             {
                 let state = app.state::<MeetingState>();
                 *state.current.lock().unwrap() = Some(current);
-                state.clear_deferred_start();
                 if !capture_only {
                     state.clear_capture_suppression_for(meeting);
                 }
             }
+            cancel_deferred_start(app, DeferCancelReason::MeetingStarted);
             cancel_pending_confirm(app, ConfirmWithdrawReason::MeetingStarted);
             on_started(app, current, None, false, None).await;
         }
@@ -1135,9 +1171,9 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                     *current = None;
                 }
                 drop(current);
-                state.clear_deferred_start_for(meeting);
                 state.clear_unobserved_capture_suppression(meeting);
             }
+            cancel_deferred_start_for(app, meeting, DeferCancelReason::MeetingEnded);
             let cleared = {
                 let state = app.state::<MeetingState>();
                 let mut pending = state.pending_start.lock().unwrap();
@@ -1174,7 +1210,7 @@ async fn on_auto_record_enabled(app: &AppHandle) {
         },
     );
     if let Some(meeting) = current {
-        app.state::<MeetingState>().clear_deferred_start();
+        cancel_deferred_start(app, DeferCancelReason::AutoRecordEnabled);
         cancel_pending_confirm(app, ConfirmWithdrawReason::AutoRecordEnabled);
         on_started(app, meeting, None, false, None).await;
     }
@@ -1186,10 +1222,10 @@ async fn on_recording_finished_job(app: &AppHandle) {
         .try_state::<BackgroundState>()
         .is_some_and(|background| background.is_quitting())
     {
-        clear_deferred_start(app);
+        cancel_deferred_start(app, DeferCancelReason::AppQuit);
         return;
     }
-    let target = {
+    let (target, cancelled) = {
         let state = app.state::<MeetingState>();
         let deferred = state.take_deferred_start();
         let current = *state
@@ -1206,15 +1242,25 @@ async fn on_recording_finished_job(app: &AppHandle) {
                 } else {
                     current
                 };
-                Some((
-                    current,
-                    deferred.confirmed,
-                    deferred.finishing_generation.wrapping_add(1),
-                ))
+                (
+                    Some((
+                        current,
+                        deferred.confirmed,
+                        deferred.finishing_generation.wrapping_add(1),
+                    )),
+                    None,
+                )
             }
-            _ => None,
+            (Some(deferred), None) => (None, Some((deferred.app, DeferCancelReason::MeetingEnded))),
+            (Some(deferred), Some(_)) => {
+                (None, Some((deferred.app, DeferCancelReason::MeetingStarted)))
+            }
+            (None, _) => (None, None),
         }
     };
+    if let Some((meeting, reason)) = cancelled {
+        log_defer_cancelled(app, meeting, reason);
+    }
     if let Some((current, confirmed, expected_generation)) = target {
         on_started(app, current, None, confirmed, Some(expected_generation)).await;
     }
@@ -1236,6 +1282,16 @@ async fn on_started(
         .unwrap_or(false);
     if !enabled {
         log_skipped(app, meeting, AutoRecordSkipReason::AutoRecordOff, None);
+        if let Some(request_id) = withdrawn_confirm {
+            withdraw_confirm_start(app, request_id);
+        }
+        return;
+    }
+    if app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting())
+    {
+        log_skipped(app, meeting, AutoRecordSkipReason::AppQuit, None);
         if let Some(request_id) = withdrawn_confirm {
             withdraw_confirm_start(app, request_id);
         }
@@ -1279,12 +1335,6 @@ async fn on_started(
             if let Some(request_id) = withdrawn_confirm {
                 withdraw_confirm_start(app, request_id);
             }
-            if app
-                .try_state::<BackgroundState>()
-                .is_some_and(|background| background.is_quitting())
-            {
-                return;
-            }
             let meeting_state = app.state::<MeetingState>();
             if current.capture_only
                 && !confirmed
@@ -1293,6 +1343,8 @@ async fn on_started(
                 log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
                 return;
             }
+            cancel_deferred_start(app, DeferCancelReason::MeetingStarted);
+            log_deferred(app, meeting);
             meeting_state.set_deferred_start(DeferredStart {
                 app: meeting,
                 confirmed,
