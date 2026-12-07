@@ -1355,7 +1355,9 @@ fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption()
         assert_eq!(h.recording_state(), "recording");
         assert_eq!(h.popup()["app"], "Slack ハドル");
 
-        *t += 20_000;
+        *t += 10_000;
+        assert_eq!(observe_meeting(&h, tracker, &slack_join_discord_active, *t), None);
+        *t += 10_000;
         assert_eq!(observe_meeting(&h, tracker, &slack_leave_discord_active, *t), None);
         *t += 4_000;
         let ended_slack = observe_meeting(&h, tracker, &slack_leave_discord_active, *t)
@@ -1678,6 +1680,7 @@ fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
     wait_until("Slack 文字起こし", || (!h.segments(&slack_note).is_empty()).then_some(()));
 
     // Slack の録音停止（仕上げ）を遅らせた状態で、Discord 再開と 20 秒後の終了を連続でキューへ積む
+    assert_eq!(step_queued(&mut tracker, &slack_join_discord_active, 30_000), None);
     h.clear_events();
     *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(800);
     assert_eq!(step_queued(&mut tracker, &slack_leave_discord_active, 40_000), None);

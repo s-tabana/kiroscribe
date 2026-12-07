@@ -1056,7 +1056,8 @@ async fn on_auto_record_enabled(app: &AppHandle) {
     let current = {
         let state = app.state::<MeetingState>();
         state.clear_capture_suppressions();
-        *state.current.lock().unwrap()
+        let current = state.current.lock().unwrap();
+        *current
     };
     crate::debug::record(
         app,
