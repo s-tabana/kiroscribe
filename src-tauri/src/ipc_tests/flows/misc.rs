@@ -123,6 +123,51 @@ fn quitting_stops_the_recording_and_waits_for_the_last_transcript() {
     assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
 }
 
+/// 録音を止めた直後の文字起こしの仕上げ中に終了しても、仕上げが終わって発話が保存されるまで待つ。
+// [TRY-005]
+#[test]
+fn quitting_during_finishing_waits_for_the_last_transcript() {
+    let h = Harness::new();
+    let note = h.note("仕上げ中の終了のテスト", "");
+    h.record_until_transcribed(&note);
+
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(1200);
+    let sent = h.transcriptions().len();
+    wait_until("仕上げ待ち用の発話", || (h.transcriptions().len() > sent).then_some(()));
+    let stopping = h.spawn("stop_recording", json!({}));
+    wait_until("仕上げ中の状態", || (h.recording_state() == "finishing").then_some(()));
+
+    let segments_while_finishing = h.segments(&note).len();
+    assert!(
+        segments_while_finishing < h.transcriptions().len(),
+        "文字起こしが完了する前に仕上げ中の検証へ入れていない"
+    );
+
+    let handle = h.app.handle().clone();
+    tauri::async_runtime::block_on(async move { crate::background::prepare_quit(&handle).await });
+
+    // stopping.join() の前に、仕上げが終わって最後の発話の文字起こしまで保存されていること
+    assert_eq!(
+        h.recording_state(),
+        "idle",
+        "仕上げの完了を待たずに prepare_quit が戻っている"
+    );
+    assert!(
+        h.segments(&note).len() > segments_while_finishing,
+        "仕上げ中の発話が保存されないまま終了へ進んでいる"
+    );
+    assert_eq!(
+        h.segments(&note).len(),
+        h.transcriptions().len(),
+        "送った発話の文字起こしが保存される前に終了へ進んでいる"
+    );
+    use tauri::Manager;
+    assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
+
+    stopping.join().unwrap().unwrap();
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::ZERO;
+}
+
 /// トレイのメニューの「会議を検出したら自動で録音」は、設定を入れ替えて保存し、開いている画面に知らせる。
 // [TRY-004]
 #[test]

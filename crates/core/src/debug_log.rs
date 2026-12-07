@@ -1677,4 +1677,78 @@ mod tests {
         assert!(!written.contains("taro"), "{written}");
         assert!(!written.contains("kiroscribe.db"), "{written}");
     }
+
+    /// 仕上げ中の開始判定の保留と取り消し、および終了中の見送りは、定義済みの型付きの欄だけで記録する。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn deferred_auto_record_events_write_typed_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-07T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordDeferred {
+                app: crate::meetings::MeetingApp::SlackHuddle,
+            },
+        );
+        for reason in [
+            DeferCancelReason::AutoRecordOff,
+            DeferCancelReason::AutoRecordEnabled,
+            DeferCancelReason::MeetingStarted,
+            DeferCancelReason::MeetingEnded,
+            DeferCancelReason::ManualRecordingStarted,
+            DeferCancelReason::AppQuit,
+            DeferCancelReason::AuthError,
+        ] {
+            log.record_at(
+                now,
+                LogEvent::MeetingAutoRecordDeferCancelled {
+                    app: crate::meetings::MeetingApp::Zoom,
+                    reason,
+                },
+            );
+        }
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordSkipped {
+                app: crate::meetings::MeetingApp::Teams,
+                reason: AutoRecordSkipReason::AppQuit,
+                diagnostic: None,
+            },
+        );
+
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261207.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 9, "{written}");
+        assert!(lines.iter().all(|line| {
+            line["v"] == LINE_VERSION && line["level"] == "info" && line["source"] == "app"
+        }));
+        assert_eq!(lines[0]["event"], "meeting.auto_record.deferred");
+        assert_eq!(lines[0]["fields"], serde_json::json!({ "app": "slackHuddle" }));
+        let expected_reasons = [
+            "autoRecordOff",
+            "autoRecordEnabled",
+            "meetingStarted",
+            "meetingEnded",
+            "manualRecordingStarted",
+            "appQuit",
+            "authError",
+        ];
+        for (index, reason) in expected_reasons.iter().enumerate() {
+            let line = &lines[index + 1];
+            assert_eq!(line["event"], "meeting.auto_record.defer_cancelled");
+            assert_eq!(
+                line["fields"],
+                serde_json::json!({ "app": "zoom", "reason": reason })
+            );
+        }
+        assert_eq!(lines[8]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            lines[8]["fields"],
+            serde_json::json!({ "app": "teams", "reason": "appQuit" })
+        );
+    }
 }

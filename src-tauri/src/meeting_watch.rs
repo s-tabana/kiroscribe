@@ -10,8 +10,9 @@ use kiroscribe_core::browser_signals::{
     list_running_processes, BrowserSignalWatcher, ExtensionNotices,
 };
 use kiroscribe_core::debug_log::{
-    AutoRecordSkipReason, AutoStopSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, LogEvent,
-    MeetingCheckFields, MeetingCheckPayload, SafeNoteId, SlackLogFields,
+    AutoRecordSkipReason, AutoStopSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason,
+    DeferCancelReason, LogEvent, MeetingCheckFields, MeetingCheckPayload, SafeNoteId,
+    SlackLogFields,
 };
 use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
@@ -34,7 +35,10 @@ use tokio::sync::oneshot;
 use crate::background::{show_popup, withdraw_confirm_start, BackgroundState, PopupPayload};
 use crate::error::CmdResult;
 use crate::meeting_signals::bundled_extension_version;
-use crate::recording::{start_for_note_detailed, stop_now, RecorderState, StopReason};
+use crate::recording::{
+    allows_deferred_start, start_for_note_detailed, stop_now, RecorderState, RecordingActivity,
+    StopReason,
+};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
 
@@ -55,6 +59,16 @@ pub struct CurrentMeeting {
 struct PendingStart {
     id: u64,
     app: MeetingApp,
+}
+
+/// 前の録音の仕上げ中だったため開始判定を保留している会議。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredStart {
+    app: MeetingApp,
+    /// 確認ポップアップの「録音する」から来た場合は、`capture_only` でも確認を出し直さずに録音する。
+    confirmed: bool,
+    /// 保留した時点で進行していた仕上げの世代番号。
+    finishing_generation: u64,
 }
 
 /// 継続中とみなしている録音セッション（終了の猶予未満の非 Active は継続とみなす）。
@@ -172,6 +186,8 @@ pub struct MeetingState {
     current: Mutex<Option<CurrentMeeting>>,
     /// 録音前の確認で答えを待っている会議
     pending_start: Mutex<Option<PendingStart>>,
+    /// 前の録音の仕上げ中だったため開始判定を保留している会議
+    deferred_start: Mutex<Option<DeferredStart>>,
     /// 断った・閉じた・停止した録音セッションだけの会議について、確認の再表示を抑止する状態
     capture_suppression: Mutex<CaptureSuppression>,
     /// 録音前の確認の識別番号（1 から増やす）
@@ -253,6 +269,58 @@ impl MeetingState {
             .clear_all();
     }
 
+    fn set_deferred_start(&self, deferred: DeferredStart) {
+        *self
+            .deferred_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(deferred);
+    }
+
+    fn take_deferred_start(&self) -> Option<DeferredStart> {
+        self.deferred_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+    }
+
+    fn has_deferred_start(&self) -> bool {
+        self.deferred_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn has_deferred_start_for_test(&self) -> bool {
+        self.has_deferred_start()
+    }
+
+    /// 仕上げ完了直後に手動録音が割り込んだ競合をテストから再現する。
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn defer_start_for_test(&self, app: MeetingApp, finishing_generation: u64) {
+        *self.current.lock().unwrap() = Some(CurrentMeeting {
+            app,
+            capture_only: false,
+        });
+        self.set_deferred_start(DeferredStart {
+            app,
+            confirmed: false,
+            finishing_generation,
+        });
+    }
+
+    fn take_deferred_start_for(&self, app: MeetingApp) -> Option<DeferredStart> {
+        let mut slot = self
+            .deferred_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if slot.is_some_and(|item| item.app == app) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
     /// 設定の画面が読む、信号の源ごとの状態。
     pub fn signal_status(&self) -> MeetingSignalStatus {
         self.signals
@@ -294,6 +362,8 @@ enum Job {
     ExtensionNotice(String, String),
     /// 録音セッションが終了の猶予以上 Active でなくなり、確認の抑止を解除する
     ExpireCaptureSuppression { app: MeetingApp, session_id: u64 },
+    /// 前の録音の仕上げが終わり、仕上げ中に保留していた会議の開始判定をやり直す
+    RecordingFinished,
 }
 
 /// 処理を列に入れる。前の処理（録音の停止と、残りの文字起こしの仕上げ）が終わってから、次の処理に進む。
@@ -310,7 +380,9 @@ fn enqueue(app: &AppHandle, job: Job) {
                     Job::Event(event) => handle(&app, event).await,
                     Job::AutoRecordEnabled => on_auto_record_enabled(&app).await,
                     Job::AutoRecordDisabled => {
-                        app.state::<MeetingState>().clear_capture_suppressions();
+                        let state = app.state::<MeetingState>();
+                        state.clear_capture_suppressions();
+                        cancel_deferred_start(&app, DeferCancelReason::AutoRecordOff);
                         cancel_pending_confirm(&app, ConfirmWithdrawReason::AutoRecordOff);
                     }
                     Job::AnswerConfirm {
@@ -335,6 +407,7 @@ fn enqueue(app: &AppHandle, job: Job) {
                         app.state::<MeetingState>()
                             .expire_capture_suppression(meeting, session_id);
                     }
+                    Job::RecordingFinished => on_recording_finished_job(&app).await,
                 }
             }
         });
@@ -450,11 +523,63 @@ pub(crate) fn on_auto_recording_stopped(
     state.suppress_capture_confirm(meeting, active.capture_only);
 }
 
-/// アプリの終了時に、確認の抑止と録音セッションの追跡状態を片づける。
+/// 仕上げ中に保留していた会議の開始判定を取り消し、取り消したことをログに書く。
+pub(crate) fn cancel_deferred_start(app: &AppHandle, reason: DeferCancelReason) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    if let Some(deferred) = state.take_deferred_start() {
+        log_defer_cancelled(app, deferred.app, reason);
+    }
+}
+
+/// 指定した会議について保留中の開始判定だけを取り消し、取り消したことをログに書く。
+fn cancel_deferred_start_for(app: &AppHandle, meeting: MeetingApp, reason: DeferCancelReason) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    if let Some(deferred) = state.take_deferred_start_for(meeting) {
+        log_defer_cancelled(app, deferred.app, reason);
+    }
+}
+
+/// 録音の仕上げが終わったときに呼ぶ。
+/// アプリの終了や API キーの誤りによる停止では保留を取り消し、
+/// それ以外の停止では、仕上げ中に保留した会議があれば開始判定をキューへ積む。
+pub(crate) fn on_recording_finished(app: &AppHandle, reason: StopReason) {
+    let Some(state) = app.try_state::<MeetingState>() else {
+        return;
+    };
+    let is_quitting = app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting());
+    if is_quitting || !allows_deferred_start(reason) {
+        let cancel_reason = if is_quitting || reason == StopReason::AppQuit {
+            Some(DeferCancelReason::AppQuit)
+        } else if reason == StopReason::AuthError {
+            Some(DeferCancelReason::AuthError)
+        } else {
+            None
+        };
+        match cancel_reason {
+            Some(cancel_reason) => cancel_deferred_start(app, cancel_reason),
+            None => {
+                let _ = state.take_deferred_start();
+            }
+        }
+        return;
+    }
+    if state.has_deferred_start() {
+        enqueue(app, Job::RecordingFinished);
+    }
+}
+
+/// アプリの終了時に、確認の抑止と録音セッションの追跡状態・保留中の開始判定を片づける。
 pub(crate) fn shutdown(app: &AppHandle) {
     if let Some(state) = app.try_state::<MeetingState>() {
         state.clear_all_capture_state();
     }
+    cancel_deferred_start(app, DeferCancelReason::AppQuit);
 }
 
 /// 自動検出でいま録音中の会議アプリを `tracker` へ伝え、その値を返す。
@@ -917,6 +1042,22 @@ fn log_skipped(
     );
 }
 
+/// 前の録音の仕上げ中のため、会議の開始判定を保留したことを書く。
+fn log_deferred(app: &AppHandle, meeting: MeetingApp) {
+    crate::debug::record(app, LogEvent::MeetingAutoRecordDeferred { app: meeting });
+}
+
+/// 仕上げ中に保留していた会議の開始判定を取り消したことを書く（会議アプリと理由だけ）。
+fn log_defer_cancelled(app: &AppHandle, meeting: MeetingApp, reason: DeferCancelReason) {
+    crate::debug::record(
+        app,
+        LogEvent::MeetingAutoRecordDeferCancelled {
+            app: meeting,
+            reason,
+        },
+    );
+}
+
 /// 録音前の確認を取り下げたことを書く（確認の ID と理由だけ）。
 fn log_confirm_withdrawn(app: &AppHandle, request_id: u64, reason: ConfirmWithdrawReason) {
     crate::debug::record(
@@ -989,8 +1130,9 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                     state.clear_capture_suppression_for(meeting);
                 }
             }
+            cancel_deferred_start(app, DeferCancelReason::MeetingStarted);
             cancel_pending_confirm(app, ConfirmWithdrawReason::MeetingStarted);
-            on_started(app, current, None).await;
+            on_started(app, current, None, false, None).await;
         }
         MeetingEvent::CaptureOnlyCleared(meeting) => {
             let updated = {
@@ -1018,7 +1160,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
             };
             if let Some(pending) = pending {
                 log_confirm_withdrawn(app, pending.id, ConfirmWithdrawReason::CaptureOnlyCleared);
-                on_started(app, updated, Some(pending.id)).await;
+                on_started(app, updated, Some(pending.id), true, None).await;
             }
         }
         MeetingEvent::Ended(meeting) => {
@@ -1031,6 +1173,7 @@ pub(crate) async fn handle(app: &AppHandle, event: MeetingEvent) {
                 drop(current);
                 state.clear_unobserved_capture_suppression(meeting);
             }
+            cancel_deferred_start_for(app, meeting, DeferCancelReason::MeetingEnded);
             let cleared = {
                 let state = app.state::<MeetingState>();
                 let mut pending = state.pending_start.lock().unwrap();
@@ -1067,12 +1210,69 @@ async fn on_auto_record_enabled(app: &AppHandle) {
         },
     );
     if let Some(meeting) = current {
+        cancel_deferred_start(app, DeferCancelReason::AutoRecordEnabled);
         cancel_pending_confirm(app, ConfirmWithdrawReason::AutoRecordEnabled);
-        on_started(app, meeting, None).await;
+        on_started(app, meeting, None, false, None).await;
     }
 }
 
-async fn on_started(app: &AppHandle, current: CurrentMeeting, withdrawn_confirm: Option<u64>) {
+/// 前の録音の仕上げが終わったときに、仕上げ中へ保留していた会議がいまも続いていれば開始判定をやり直す。
+async fn on_recording_finished_job(app: &AppHandle) {
+    if app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting())
+    {
+        cancel_deferred_start(app, DeferCancelReason::AppQuit);
+        return;
+    }
+    let (target, cancelled) = {
+        let state = app.state::<MeetingState>();
+        let deferred = state.take_deferred_start();
+        let current = *state
+            .current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match (deferred, current) {
+            (Some(deferred), Some(current)) if current.app == deferred.app => {
+                let current = if deferred.confirmed {
+                    CurrentMeeting {
+                        app: current.app,
+                        capture_only: false,
+                    }
+                } else {
+                    current
+                };
+                (
+                    Some((
+                        current,
+                        deferred.confirmed,
+                        deferred.finishing_generation.wrapping_add(1),
+                    )),
+                    None,
+                )
+            }
+            (Some(deferred), None) => (None, Some((deferred.app, DeferCancelReason::MeetingEnded))),
+            (Some(deferred), Some(_)) => {
+                (None, Some((deferred.app, DeferCancelReason::MeetingStarted)))
+            }
+            (None, _) => (None, None),
+        }
+    };
+    if let Some((meeting, reason)) = cancelled {
+        log_defer_cancelled(app, meeting, reason);
+    }
+    if let Some((current, confirmed, expected_generation)) = target {
+        on_started(app, current, None, confirmed, Some(expected_generation)).await;
+    }
+}
+
+async fn on_started(
+    app: &AppHandle,
+    current: CurrentMeeting,
+    withdrawn_confirm: Option<u64>,
+    confirmed: bool,
+    expected_idle_generation: Option<u64>,
+) {
     let meeting = current.app;
     let state = app.state::<AppState>();
     let enabled = state
@@ -1087,15 +1287,84 @@ async fn on_started(app: &AppHandle, current: CurrentMeeting, withdrawn_confirm:
         }
         return;
     }
-    // 手動で録音中なら何もしない
-    if app.state::<RecorderState>().busy_note_id().await.is_some() {
-        log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
+    if app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting())
+    {
+        log_skipped(app, meeting, AutoRecordSkipReason::AppQuit, None);
         if let Some(request_id) = withdrawn_confirm {
             withdraw_confirm_start(app, request_id);
         }
         return;
     }
-    if current.capture_only && app.state::<MeetingState>().is_capture_confirm_suppressed(meeting) {
+    match app.state::<RecorderState>().activity().await {
+        // 録音中・一時停止中（手動の録音を含む）は何もしない（MTG-013）
+        RecordingActivity::Active
+        | RecordingActivity::Finishing {
+            allows_deferred_start: false,
+            ..
+        } => {
+            log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
+            if let Some(request_id) = withdrawn_confirm {
+                withdraw_confirm_start(app, request_id);
+            }
+            return;
+        }
+        // 保留した仕上げが終わったあとに別の録音が始まっていたときは、見送る（MTG-013・MTG-019）
+        RecordingActivity::Finishing { .. } if expected_idle_generation.is_some() => {
+            log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
+            if let Some(request_id) = withdrawn_confirm {
+                withdraw_confirm_start(app, request_id);
+            }
+            return;
+        }
+        RecordingActivity::Idle { generation }
+            if expected_idle_generation.is_some_and(|expected| expected != generation) =>
+        {
+            log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
+            if let Some(request_id) = withdrawn_confirm {
+                withdraw_confirm_start(app, request_id);
+            }
+            return;
+        }
+        // 停止後の仕上げ中は、仕上げが終わってから開始の判定をやり直す（MTG-010・MTG-013）
+        RecordingActivity::Finishing {
+            generation,
+            allows_deferred_start: true,
+        } => {
+            if let Some(request_id) = withdrawn_confirm {
+                withdraw_confirm_start(app, request_id);
+            }
+            let meeting_state = app.state::<MeetingState>();
+            if current.capture_only
+                && !confirmed
+                && meeting_state.is_capture_confirm_suppressed(meeting)
+            {
+                log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
+                return;
+            }
+            cancel_deferred_start(app, DeferCancelReason::MeetingStarted);
+            log_deferred(app, meeting);
+            meeting_state.set_deferred_start(DeferredStart {
+                app: meeting,
+                confirmed,
+                finishing_generation: generation,
+            });
+            // 保留を書き込む直前に同じ世代の仕上げが終わっていたときは、取りこぼさないよう再判定を積む
+            if !app
+                .state::<RecorderState>()
+                .is_finishing_generation(generation)
+            {
+                enqueue(app, Job::RecordingFinished);
+            }
+            return;
+        }
+        RecordingActivity::Idle { .. } => {}
+    }
+    if current.capture_only
+        && !confirmed
+        && app.state::<MeetingState>().is_capture_confirm_suppressed(meeting)
+    {
         log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
         return;
     }
@@ -1112,7 +1381,7 @@ async fn on_started(app: &AppHandle, current: CurrentMeeting, withdrawn_confirm:
         return;
     }
 
-    if current.capture_only {
+    if current.capture_only && !confirmed {
         ask_start_confirmation(app, meeting);
         return;
     }
@@ -1179,6 +1448,8 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
             capture_only: false,
         },
         Some(request_id),
+        true,
+        None,
     )
     .await;
 }

@@ -550,10 +550,24 @@ pub struct DeferredHostEntry {
 pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
+    AppQuit,
     NoOpenAiKey,
     UserDeclined,
     NoteFailed,
     StartFailed,
+}
+
+/// 仕上げ中に保留した自動録音の開始判定を取り消した理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeferCancelReason {
+    AutoRecordOff,
+    AutoRecordEnabled,
+    MeetingStarted,
+    MeetingEnded,
+    ManualRecordingStarted,
+    AppQuit,
+    AuthError,
 }
 
 /// 録音前の確認を取り下げた理由。
@@ -1091,6 +1105,13 @@ pub enum LogEvent {
         current_meeting: Option<MeetingApp>,
         capture_only: Option<bool>,
     },
+    MeetingAutoRecordDeferred {
+        app: MeetingApp,
+    },
+    MeetingAutoRecordDeferCancelled {
+        app: MeetingApp,
+        reason: DeferCancelReason,
+    },
     MeetingAutoRecordConfirming {
         app: MeetingApp,
         request_id: u64,
@@ -1298,6 +1319,8 @@ impl LogEvent {
             Self::MeetingCaptureOnlyCleared { .. } => "meeting.capture_only_cleared",
             Self::MeetingEnded { .. } => "meeting.ended",
             Self::MeetingAutoRecordEnabled { .. } => "meeting.auto_record.enabled",
+            Self::MeetingAutoRecordDeferred { .. } => "meeting.auto_record.deferred",
+            Self::MeetingAutoRecordDeferCancelled { .. } => "meeting.auto_record.defer_cancelled",
             Self::MeetingAutoRecordConfirming { .. } => "meeting.auto_record.confirming",
             Self::MeetingAutoRecordConfirmWithdrawn { .. } => {
                 "meeting.auto_record.confirm_withdrawn"
@@ -1743,6 +1766,13 @@ impl LogEvent {
                 fields.insert("currentMeeting".into(), json!(current_meeting));
                 fields.insert("captureOnly".into(), json!(capture_only));
             }
+            Self::MeetingAutoRecordDeferred { app } => {
+                fields.insert("app".into(), json!(app));
+            }
+            Self::MeetingAutoRecordDeferCancelled { app, reason } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("reason".into(), json!(reason));
+            }
             Self::MeetingAutoRecordConfirming { app, request_id } => {
                 fields.insert("app".into(), json!(app));
                 fields.insert("requestId".into(), json!(request_id));
@@ -1982,6 +2012,8 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting.capture_only_cleared"
             | "meeting.ended"
             | "meeting.auto_record.enabled"
+            | "meeting.auto_record.deferred"
+            | "meeting.auto_record.defer_cancelled"
             | "meeting.auto_record.confirming"
             | "meeting.auto_record.confirm_withdrawn"
             | "meeting.auto_record.confirm_ignored"
@@ -2330,6 +2362,13 @@ fn validate_event_fields(
         "meeting.auto_record.enabled" => {
             copy_opt_typed::<MeetingApp>(raw, &mut out, "currentMeeting");
             copy_opt_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.auto_record.deferred" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+        }
+        "meeting.auto_record.defer_cancelled" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_typed::<DeferCancelReason>(raw, &mut out, "reason");
         }
         "meeting.auto_record.confirming" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
