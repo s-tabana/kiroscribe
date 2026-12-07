@@ -657,6 +657,9 @@ mod tests {
             app: MeetingApp::Discord,
             capture_only: true,
         });
+        log.record(LogEvent::MeetingCaptureOnlyCleared {
+            app: MeetingApp::Discord,
+        });
         log.record(LogEvent::MeetingAutoRecordEnabled {
             current_meeting: Some(MeetingApp::Discord),
             capture_only: Some(true),
@@ -668,6 +671,10 @@ mod tests {
         log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
             request_id: 7,
             reason: ConfirmWithdrawReason::MeetingEnded,
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
+            request_id: 8,
+            reason: ConfirmWithdrawReason::CaptureOnlyCleared,
         });
         log.record(LogEvent::MeetingAutoRecordConfirmIgnored {
             request_id: 7,
@@ -685,36 +692,46 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(parsed.len(), 6, "{bundled}");
+        assert_eq!(parsed.len(), 8, "{bundled}");
         assert!(parsed.iter().all(|line| line["v"] == LINE_VERSION));
         assert_eq!(parsed[0]["event"], "meeting.started");
         assert_eq!(
             parsed[0]["fields"],
             serde_json::json!({ "app": "discord", "captureOnly": true })
         );
-        assert_eq!(parsed[1]["event"], "meeting.auto_record.enabled");
+        assert_eq!(parsed[1]["event"], "meeting.capture_only_cleared");
         assert_eq!(
             parsed[1]["fields"],
-            serde_json::json!({ "currentMeeting": "discord", "captureOnly": true })
+            serde_json::json!({ "app": "discord" })
         );
-        assert_eq!(parsed[2]["event"], "meeting.auto_record.confirming");
+        assert_eq!(parsed[2]["event"], "meeting.auto_record.enabled");
         assert_eq!(
             parsed[2]["fields"],
-            serde_json::json!({ "app": "discord", "requestId": 7 })
+            serde_json::json!({ "currentMeeting": "discord", "captureOnly": true })
         );
-        assert_eq!(parsed[3]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(parsed[3]["event"], "meeting.auto_record.confirming");
         assert_eq!(
             parsed[3]["fields"],
-            serde_json::json!({ "requestId": 7, "reason": "meetingEnded" })
+            serde_json::json!({ "app": "discord", "requestId": 7 })
         );
-        assert_eq!(parsed[4]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(parsed[4]["event"], "meeting.auto_record.confirm_withdrawn");
         assert_eq!(
             parsed[4]["fields"],
-            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+            serde_json::json!({ "requestId": 7, "reason": "meetingEnded" })
         );
-        assert_eq!(parsed[5]["event"], "meeting.auto_record.skipped");
+        assert_eq!(parsed[5]["event"], "meeting.auto_record.confirm_withdrawn");
         assert_eq!(
             parsed[5]["fields"],
+            serde_json::json!({ "requestId": 8, "reason": "captureOnlyCleared" })
+        );
+        assert_eq!(parsed[6]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(
+            parsed[6]["fields"],
+            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+        );
+        assert_eq!(parsed[7]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            parsed[7]["fields"],
             serde_json::json!({ "app": "discord", "reason": "userDeclined" })
         );
 

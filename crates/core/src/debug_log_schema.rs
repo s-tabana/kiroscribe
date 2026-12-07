@@ -564,6 +564,7 @@ pub enum ConfirmWithdrawReason {
     AutoRecordEnabled,
     MeetingStarted,
     MeetingEnded,
+    CaptureOnlyCleared,
     PopupClosed,
     WindowClosed,
     WindowDestroyed,
@@ -1078,6 +1079,9 @@ pub enum LogEvent {
         app: MeetingApp,
         capture_only: bool,
     },
+    MeetingCaptureOnlyCleared {
+        app: MeetingApp,
+    },
     MeetingEnded {
         app: MeetingApp,
     },
@@ -1289,6 +1293,7 @@ impl LogEvent {
             Self::MeetingCheck(_) => "meeting.check",
             Self::MeetingSlackSwitched { .. } => "meeting.slack.switched",
             Self::MeetingStarted { .. } => "meeting.started",
+            Self::MeetingCaptureOnlyCleared { .. } => "meeting.capture_only_cleared",
             Self::MeetingEnded { .. } => "meeting.ended",
             Self::MeetingAutoRecordEnabled { .. } => "meeting.auto_record.enabled",
             Self::MeetingAutoRecordConfirming { .. } => "meeting.auto_record.confirming",
@@ -1715,7 +1720,7 @@ impl LogEvent {
                 fields.insert("app".into(), json!(app));
                 fields.insert("captureOnly".into(), json!(capture_only));
             }
-            Self::MeetingEnded { app } => {
+            Self::MeetingCaptureOnlyCleared { app } | Self::MeetingEnded { app } => {
                 fields.insert("app".into(), json!(app));
             }
             Self::MeetingAutoRecordEnabled {
@@ -1958,6 +1963,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting.check"
             | "meeting.slack.switched"
             | "meeting.started"
+            | "meeting.capture_only_cleared"
             | "meeting.ended"
             | "meeting.auto_record.enabled"
             | "meeting.auto_record.confirming"
@@ -2299,7 +2305,7 @@ fn validate_event_fields(
             copy_typed::<MeetingApp>(raw, &mut out, "app");
             copy_bool(raw, &mut out, "captureOnly");
         }
-        "meeting.ended" => {
+        "meeting.capture_only_cleared" | "meeting.ended" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
         }
         "meeting.auto_record.enabled" => {

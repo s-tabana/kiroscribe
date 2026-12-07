@@ -105,5 +105,5 @@
     "started:discord",
     "ended:discord"
   ],
-  "description": "ConsentStore が使用中を示さなくても、Discord のデスクトップ版の録音セッションが Active なら会議にする。Inactive のまま残るセッションでは始めない。一覧が読めないあいだは終わらず、Active でなくなってから 5 分で終わる"
+  "description": "ConsentStore が使用中を示さなくても、Discord のデスクトップ版の録音セッションが Active なら会議にする。Inactive のまま残るセッションでは始めない。一覧が読めないあいだは終わらず、録音していないあいだは Active でなくなってから 20 秒で終わる"
 }
