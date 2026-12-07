@@ -8,7 +8,7 @@ use kiroscribe_core::debug_log::{
     safe_language, safe_transcription_model, ConfirmWithdrawReason, LogEvent, RecordingStartOp,
     SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
-use kiroscribe_core::error::{ErrorDiagnostic, ErrorKind};
+use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recorder::{
     RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
@@ -415,7 +415,14 @@ impl RecorderSink for TauriSink {
         );
     }
 
-    fn on_stream_rebuilt(&self, speaker: Speaker, reason: &str, restored: bool) {
+    fn on_stream_rebuilt(
+        &self,
+        speaker: Speaker,
+        reason: &str,
+        restored: bool,
+        audio_error_kind: Option<AudioErrorKind>,
+        os_error: Option<i32>,
+    ) {
         let reason = StreamRebuildReason::parse(reason).unwrap_or(StreamRebuildReason::StreamError);
         crate::debug::record(
             &self.app,
@@ -424,6 +431,8 @@ impl RecorderSink for TauriSink {
                 speaker,
                 reason,
                 ok: restored,
+                audio_error_kind,
+                os_error,
             },
         );
     }
