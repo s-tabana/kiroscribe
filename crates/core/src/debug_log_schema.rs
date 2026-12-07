@@ -10,7 +10,7 @@ use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view,
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
 };
-use crate::error::{ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+use crate::error::{AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
 use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
 use crate::mic_store::{
@@ -1585,8 +1585,14 @@ impl LogEvent {
                 if let Some(code) = report.sqlite_code {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
+                if let Some(io_kind) = report.io_kind {
+                    fields.insert("ioKind".into(), json!(io_kind));
+                }
                 if let Some(code) = report.os_error {
                     fields.insert("osError".into(), json!(code));
+                }
+                if let Some(op) = report.audio_op {
+                    fields.insert("audioOp".into(), json!(op));
                 }
             }
             Self::RecordingCheck {
@@ -1806,6 +1812,9 @@ fn insert_diagnostic(fields: &mut Map<String, Value>, kind_key: &str, diag: Erro
     }
     if let Some(code) = diag.os_error {
         fields.insert("osError".into(), json!(code));
+    }
+    if let Some(op) = diag.audio_op {
+        fields.insert("audioOp".into(), json!(op));
     }
 }
 
@@ -2144,6 +2153,7 @@ fn validate_event_fields(
             copy_i32(raw, &mut out, "sqliteCode");
             copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
             copy_i32(raw, &mut out, "osError");
+            copy_typed::<AudioOp>(raw, &mut out, "audioOp");
         }
         "recording.check" => {
             copy_note_id(raw, &mut out, "noteId");
@@ -2736,6 +2746,7 @@ fn copy_diagnostic(raw: &Map<String, Value>, out: &mut Map<String, Value>, kind_
     copy_i32(raw, out, "sqliteCode");
     copy_typed::<IoErrorKind>(raw, out, "ioKind");
     copy_i32(raw, out, "osError");
+    copy_typed::<AudioOp>(raw, out, "audioOp");
 }
 
 fn copy_typed<T: for<'de> Deserialize<'de> + Serialize>(

@@ -1039,6 +1039,29 @@ mod tests {
         );
     }
 
+    /// 録音の操作欄にパスが入った行は、その欄を捨て、番号は残す。正しい操作名はそのまま残す。
+    // [LOG-009][LOG-006]
+    #[test]
+    fn an_audio_op_that_is_a_path_is_dropped() {
+        let tampered = concat!(
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.error","fields":{"noteId":"invalid","kind":"micLost","cause":"audio","audioOp":"C:\\Users\\taro\\mic","osError":5}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"error","source":"app","event":"recording.start_failed","fields":{"noteId":"invalid","op":"loadNote","kind":"audio","audioOp":"openMic","osError":5}}"#,
+            "\n",
+        );
+        let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        assert!(!bundled.contains("taro"), "{bundled}");
+        assert!(!bundled.contains("Users"), "{bundled}");
+        let lines: Vec<serde_json::Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(lines[0]["fields"].get("audioOp").is_none(), "{bundled}");
+        assert_eq!(lines[0]["fields"]["osError"], 5);
+        assert_eq!(lines[1]["fields"]["audioOp"], "openMic");
+        assert_eq!(lines[1]["fields"]["osError"], 5);
+    }
+
     #[test]
     fn os_description_is_not_empty() {
         assert!(!os_description().trim().is_empty());

@@ -107,7 +107,12 @@ mod tests {
     // [ERR-006][MIN-016]
     #[test]
     fn retryable_classification() {
-        assert!(is_retryable(&CoreError::Http("timeout".into())));
+        assert!(is_retryable(&CoreError::http_with(
+            "timeout",
+            crate::error::ErrorKind::Network,
+            None,
+            None,
+        )));
         assert!(is_retryable(&api(429)));
         assert!(is_retryable(&api(503)));
         assert!(!is_retryable(&api(401)));

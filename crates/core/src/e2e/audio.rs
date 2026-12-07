@@ -188,8 +188,8 @@ pub fn decode_wav(bytes: &[u8]) -> std::result::Result<(u32, Vec<f32>), String> 
 
 fn read_wav(path: &Path) -> Result<(u32, Vec<f32>)> {
     let bytes = std::fs::read(path)
-        .map_err(|err| CoreError::Audio(format!("模擬の音声 {} を読めません: {err}", path.display())))?;
-    decode_wav(&bytes).map_err(|err| CoreError::Audio(format!("模擬の音声 {} を読めません: {err}", path.display())))
+        .map_err(|err| CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display())))?;
+    decode_wav(&bytes).map_err(|err| CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display())))
 }
 
 /// 動いている模擬の取り込み。破棄すると止まり、音声の送信側も閉じる（実際のデバイスの `cpal::Stream` と同じ）。
@@ -236,7 +236,7 @@ fn source_for(speaker: Speaker) -> Result<Source> {
         Speaker::Them => audio.system.as_deref(),
     };
     spec.map(parse_source)
-        .ok_or_else(|| CoreError::Audio(format!("{}の模擬の音声が指定されていません", speaker.label())))
+        .ok_or_else(|| CoreError::audio(format!("{}の模擬の音声が指定されていません", speaker.label())))
 }
 
 /// 作業フォルダにこのファイルがあるあいだは、マイクを開けなかったことにする（中身が理由の文）。
@@ -252,7 +252,7 @@ fn mic_error() -> Option<String> {
 pub fn open(speaker: Speaker) -> Result<(MockCapture, OpenedSource)> {
     if speaker == Speaker::Me {
         if let Some(reason) = mic_error() {
-            return Err(CoreError::Audio(reason));
+            return Err(CoreError::audio(reason));
         }
     }
     let source = source_for(speaker)?;
@@ -266,7 +266,7 @@ pub fn open(speaker: Speaker) -> Result<(MockCapture, OpenedSource)> {
             let stop = stop.clone();
             move || run(signal, tx, stop)
         })
-        .map_err(|err| CoreError::Audio(format!("模擬の音声のスレッドを起動できません: {err}")))?;
+        .map_err(|err| CoreError::audio(format!("模擬の音声のスレッドを起動できません: {err}")))?;
     Ok((
         MockCapture {
             stop,

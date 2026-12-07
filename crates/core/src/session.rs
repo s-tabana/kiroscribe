@@ -49,11 +49,11 @@ impl RecordingSession {
                     ready_tx,
                 );
             })
-            .map_err(|e| CoreError::Audio(format!("録音スレッドを起動できません: {e}")))?;
+            .map_err(|e| CoreError::audio(format!("録音スレッドを起動できません: {e}")))?;
 
         let sources = ready_rx
             .recv()
-            .map_err(|_| CoreError::Audio("録音スレッドが異常終了しました".into()))??;
+            .map_err(|_| CoreError::audio("録音スレッドが異常終了しました"))??;
 
         let paused = Arc::new(AtomicBool::new(false));
         // API キーの誤りは、音源ごとではなく録音 1 回につき 1 回だけ知らせる
