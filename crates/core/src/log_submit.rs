@@ -380,7 +380,7 @@ mod tests {
             .no_proxy()
             .build()
             .unwrap()
-            .get("http://example.invalid/")
+            .get("https://example.invalid/")
             .send()
             .await
             .unwrap_err();
