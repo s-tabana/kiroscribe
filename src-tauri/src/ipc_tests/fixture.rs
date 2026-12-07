@@ -629,6 +629,12 @@ impl Harness {
         let handle = self.app.handle().clone();
         tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
     }
+
+    /// 時刻を指定して、会議の検出の結果を処理する（確認の 60 秒の経過をテストから進めるために使う）。
+    pub fn meeting_at(&self, event: MeetingEvent, now: i64) {
+        let handle = self.app.handle().clone();
+        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle_at(&handle, event, now).await });
+    }
 }
 
 impl Harness {

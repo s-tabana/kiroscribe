@@ -1,6 +1,8 @@
 //! 常駐まわり: タスクトレイ、閉じてもトレイに残る動作、Windows 起動時の自動起動、会議検出のポップアップ。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 use kiroscribe_core::debug_log::ConfirmWithdrawReason;
@@ -91,6 +93,9 @@ pub struct BackgroundState {
     notices: Mutex<Vec<String>>,
     /// トレイの「録音を停止」を選べるようにしているか（トレイを作れない環境とテストでも、録音の状態に合わせて持つ）
     tray_stop_enabled: AtomicBool,
+    /// ポップアップのウィンドウを閉じた回数（テストで close_popup_window の呼び出しを確かめる）
+    #[cfg(test)]
+    popup_close_count: AtomicUsize,
     quitting: AtomicBool,
 }
 
@@ -109,6 +114,12 @@ impl BackgroundState {
     #[cfg(test)]
     pub fn tray_stop_enabled(&self) -> bool {
         self.tray_stop_enabled.load(Ordering::SeqCst)
+    }
+
+    /// ポップアップのウィンドウを閉じた回数。
+    #[cfg(all(test, feature = "e2e"))]
+    pub fn popup_close_count(&self) -> usize {
+        self.popup_close_count.load(Ordering::SeqCst)
     }
 }
 
@@ -322,6 +333,10 @@ pub fn withdraw_confirm_start(app: &AppHandle, request_id: u64) {
 pub fn close_popup_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         let _ = window.close();
+        #[cfg(test)]
+        if let Some(background) = app.try_state::<BackgroundState>() {
+            background.popup_close_count.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 

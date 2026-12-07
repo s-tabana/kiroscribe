@@ -583,6 +583,7 @@ pub enum ConfirmWithdrawReason {
     WindowClosed,
     WindowDestroyed,
     ManualRecordingStarted,
+    Timeout,
 }
 
 /// 録音前の確認への応答を捨てた理由。

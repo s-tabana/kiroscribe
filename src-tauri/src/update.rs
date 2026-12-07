@@ -573,7 +573,7 @@ impl AutoInstallInput {
 
 /// ログに残す、いまの自動インストールの判断。
 /// ウィンドウの問い合わせは、更新の状態のロックを持たずに行う（画面の処理がロックを待たないように）。
-async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
+pub(crate) async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
     let recording = app.state::<RecorderState>().busy_note_id().await.is_some();
     let (version, auto_update, version_skipped, auto_failed, downloading, downloaded) = {
         let state = app.state::<UpdateState>();
