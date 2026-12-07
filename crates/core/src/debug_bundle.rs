@@ -683,6 +683,10 @@ mod tests {
             request_id: 8,
             reason: ConfirmWithdrawReason::CaptureOnlyCleared,
         });
+        log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
+            request_id: 9,
+            reason: ConfirmWithdrawReason::Timeout,
+        });
         log.record(LogEvent::MeetingAutoRecordConfirmIgnored {
             request_id: 7,
             reason: ConfirmIgnoreReason::StaleRequest,
@@ -704,7 +708,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(parsed.len(), 11, "{bundled}");
+        assert_eq!(parsed.len(), 12, "{bundled}");
         assert!(parsed.iter().all(|line| line["v"] == LINE_VERSION));
         assert_eq!(parsed[0]["event"], "meeting.started");
         assert_eq!(
@@ -746,19 +750,24 @@ mod tests {
             parsed[7]["fields"],
             serde_json::json!({ "requestId": 8, "reason": "captureOnlyCleared" })
         );
-        assert_eq!(parsed[8]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(parsed[8]["event"], "meeting.auto_record.confirm_withdrawn");
         assert_eq!(
             parsed[8]["fields"],
-            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+            serde_json::json!({ "requestId": 9, "reason": "timeout" })
         );
-        assert_eq!(parsed[9]["event"], "meeting.auto_record.skipped");
+        assert_eq!(parsed[9]["event"], "meeting.auto_record.confirm_ignored");
         assert_eq!(
             parsed[9]["fields"],
-            serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
         );
         assert_eq!(parsed[10]["event"], "meeting.auto_record.skipped");
         assert_eq!(
             parsed[10]["fields"],
+            serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+        assert_eq!(parsed[11]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            parsed[11]["fields"],
             serde_json::json!({ "app": "teams", "reason": "appQuit" })
         );
 

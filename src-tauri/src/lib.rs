@@ -282,6 +282,7 @@ mod tests {
         use std::time::Duration;
         assert_eq!(crate::update::first_check_delay(), Duration::from_secs(20), "起動から最初の更新の確認まで");
         assert_eq!(crate::meeting_watch::poll_interval(), Duration::from_secs(2), "会議の検出を調べる間隔");
+        assert_eq!(crate::meeting_watch::CONFIRM_TIMEOUT_MS, 60_000, "録音前の確認を取り下げるまで");
         let tracker = kiroscribe_core::meetings::MeetingTracker::default();
         assert_eq!(tracker.start_confirm_ms, 4_000, "会議の開始を確定するまで");
         assert_eq!(tracker.end_grace_ms, 20_000, "会議が見えなくなってから録音を止めるまで");
