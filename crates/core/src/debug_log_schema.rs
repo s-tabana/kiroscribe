@@ -10,7 +10,7 @@ use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view,
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
 };
-use crate::error::{AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
 use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
 use crate::mic_store::{
@@ -994,6 +994,8 @@ pub enum LogEvent {
         speaker: Speaker,
         reason: StreamRebuildReason,
         ok: bool,
+        audio_error_kind: Option<AudioErrorKind>,
+        os_error: Option<i32>,
     },
     RecordingError {
         note_id: SafeNoteId,
@@ -1561,11 +1563,19 @@ impl LogEvent {
                 speaker,
                 reason,
                 ok,
+                audio_error_kind,
+                os_error,
             } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
                 fields.insert("speaker".into(), json!(speaker.as_str()));
                 fields.insert("reason".into(), json!(reason));
                 fields.insert("ok".into(), json!(ok));
+                if let Some(kind) = audio_error_kind {
+                    fields.insert("audioErrorKind".into(), json!(kind));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
             }
             Self::RecordingError { note_id, report } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
@@ -1593,6 +1603,9 @@ impl LogEvent {
                 }
                 if let Some(op) = report.audio_op {
                     fields.insert("audioOp".into(), json!(op));
+                }
+                if let Some(kind) = report.audio_error_kind {
+                    fields.insert("audioErrorKind".into(), json!(kind));
                 }
             }
             Self::RecordingCheck {
@@ -1815,6 +1828,9 @@ fn insert_diagnostic(fields: &mut Map<String, Value>, kind_key: &str, diag: Erro
     }
     if let Some(op) = diag.audio_op {
         fields.insert("audioOp".into(), json!(op));
+    }
+    if let Some(kind) = diag.audio_error_kind {
+        fields.insert("audioErrorKind".into(), json!(kind));
     }
 }
 
@@ -2142,6 +2158,8 @@ fn validate_event_fields(
             copy_speaker_str(raw, &mut out, "speaker");
             copy_typed::<StreamRebuildReason>(raw, &mut out, "reason");
             copy_bool(raw, &mut out, "ok");
+            copy_typed::<AudioErrorKind>(raw, &mut out, "audioErrorKind");
+            copy_i32(raw, &mut out, "osError");
         }
         "recording.error" => {
             copy_note_id(raw, &mut out, "noteId");
@@ -2154,6 +2172,7 @@ fn validate_event_fields(
             copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
             copy_i32(raw, &mut out, "osError");
             copy_typed::<AudioOp>(raw, &mut out, "audioOp");
+            copy_typed::<AudioErrorKind>(raw, &mut out, "audioErrorKind");
         }
         "recording.check" => {
             copy_note_id(raw, &mut out, "noteId");
@@ -2747,6 +2766,7 @@ fn copy_diagnostic(raw: &Map<String, Value>, out: &mut Map<String, Value>, kind_
     copy_typed::<IoErrorKind>(raw, out, "ioKind");
     copy_i32(raw, out, "osError");
     copy_typed::<AudioOp>(raw, out, "audioOp");
+    copy_typed::<AudioErrorKind>(raw, out, "audioErrorKind");
 }
 
 fn copy_typed<T: for<'de> Deserialize<'de> + Serialize>(
