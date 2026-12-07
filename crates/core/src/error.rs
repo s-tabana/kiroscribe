@@ -650,19 +650,20 @@ mod tests {
     }
 
     /// 接続拒否は、これまでの文のまま、OS のエラー番号を残す。
+    /// 127.0.0.1 を使う。127.0.0.2 は、Windows で拒否がすぐ返らず時間切れになることがある。
     // [LOG-007][ERR-005]
     #[tokio::test]
     async fn connection_refused_keeps_the_os_error() {
-        let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let err = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(2))
-            .timeout(std::time::Duration::from_secs(2))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
             .no_proxy()
             .build()
             .unwrap()
-            .get(format!("http://127.0.0.2:{port}/"))
+            .get(format!("http://127.0.0.1:{port}/"))
             .send()
             .await
             .unwrap_err();
@@ -682,7 +683,7 @@ mod tests {
             111
         };
         assert_eq!(diag.os_error, Some(refused), "{shown}");
-        assert!(!format!("{diag:?}").contains("127.0.0.2"), "{diag:?}");
+        assert!(!format!("{diag:?}").contains("127.0.0.1"), "{diag:?}");
     }
 
     /// 平文を HTTPS として読む失敗は TLS とし、画面の文の形は変えない。
