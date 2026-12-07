@@ -2270,3 +2270,193 @@ fn duplicate_started_during_finishing_creates_one_note_without_start_failed() {
     h.meeting(MeetingEvent::Ended(MeetingApp::SlackHuddle));
     assert_eq!(h.recording_state(), "idle");
 }
+
+/// 自動で始めた録音の文字起こしの仕上げ中に API が HTTP 401・403 を返したときは、
+/// 停止の表示に上書きせず TRN-014・POP-006 のエラーのポップアップを 1 つだけ出す。
+/// 仕上げ中に保留していた次の会議の開始は authError で取り消してログに書き、保留の会議のための別ポップアップは出さない。
+// [TRN-014][POP-006][MTG-013][LOG-005]
+#[test]
+fn auth_error_during_finishing_shows_single_popup_for_auto_recording_and_cancels_deferred() {
+    for status in [401, 403] {
+        // 1. 自動録音を利用者が止めたあとの仕上げ中に HTTP 401・403 が返り、保留中の次の会議も取り消す
+        let h = Harness::new();
+        h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+        let zoom_note = h.popup()["noteId"].as_str().unwrap().to_string();
+        assert_eq!(h.recording_state(), "recording");
+
+        *h.fixture.api.transcription_status.lock().unwrap() = Some(status);
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(1500);
+        let sent = h.transcriptions().len();
+        wait_until("仕上げ中 401/403 用の発話", || (h.transcriptions().len() > sent).then_some(()));
+        h.clear_events();
+        let cancelled_before = h.debug_log_events("meeting.auto_record.defer_cancelled").len();
+
+        let stopping = h.spawn("stop_recording", json!({}));
+        wait_until("仕上げ中の状態", || (h.recording_state() == "finishing").then_some(()));
+        assert!(
+            h.events("recording-error").is_empty(),
+            "仕上げ中に入る前に認証エラーが起きています（HTTP {status}）"
+        );
+
+        h.submit_meeting(MeetingEvent::started(MeetingApp::SlackHuddle));
+        flush_meeting_queue(&h);
+        assert!(
+            h.app
+                .state::<crate::meeting_watch::MeetingState>()
+                .has_deferred_start_for_test(),
+            "仕上げ中に次の会議の開始判定が保留されていません（HTTP {status}）"
+        );
+
+        stopping.join().unwrap().unwrap();
+        flush_meeting_queue(&h);
+        *h.fixture.api.transcription_status.lock().unwrap() = None;
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+
+        assert_eq!(h.recording_state(), "idle");
+        assert_eq!(
+            note_ids(&h),
+            std::slice::from_ref(&zoom_note),
+            "認証エラーで取り消した保留の会議のノートを作っています（HTTP {status}）"
+        );
+
+        let errors = h.events("recording-error");
+        assert_eq!(errors.len(), 1, "HTTP {status}: {errors:?}");
+        let expected_message = errors[0]["message"].as_str().unwrap();
+        assert!(
+            expected_message.starts_with("文字起こしを停止しました。API キーを確認してください（"),
+            "{expected_message}"
+        );
+        assert!(expected_message.contains(&format!("HTTP {status}")), "{expected_message}");
+
+        let popups = h.events("meeting-popup");
+        assert_eq!(
+            popups.len(),
+            1,
+            "保留の会議を取り消したときのポップアップは TRN-014 の 1 つだけであること（HTTP {status}）: {popups:?}"
+        );
+        assert_eq!(
+            popups[0],
+            json!({
+                "kind": "error",
+                "app": "Zoom",
+                "message": expected_message,
+            })
+        );
+        assert_eq!(h.popup(), popups[0]);
+        assert!(
+            h.debug_log_events("meeting.auto_record.defer_cancelled")[cancelled_before..]
+                .iter()
+                .any(|line| line["v"] == 2
+                    && line["fields"]["app"] == "slackHuddle"
+                    && line["fields"]["reason"] == "authError"),
+            "authError での保留取り消しがログに書かれていません（HTTP {status}）"
+        );
+        drop(h);
+
+        // 2. 会議の終了で自動で止まったあとの仕上げ中に HTTP 401・403 が返ったときも、
+        //    停止の表示に上書きせずエラーのポップアップを出す
+        let h = Harness::new();
+        h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
+        assert_eq!(h.recording_state(), "recording");
+
+        *h.fixture.api.transcription_status.lock().unwrap() = Some(status);
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(1500);
+        let sent = h.transcriptions().len();
+        wait_until("会議終了の仕上げ中 401/403 用の発話", || {
+            (h.transcriptions().len() > sent).then_some(())
+        });
+        h.clear_events();
+
+        h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
+        *h.fixture.api.transcription_status.lock().unwrap() = None;
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+
+        assert_eq!(h.recording_state(), "idle");
+        let errors = h.events("recording-error");
+        assert_eq!(errors.len(), 1, "HTTP {status}: {errors:?}");
+        let expected_message = errors[0]["message"].as_str().unwrap();
+        assert!(expected_message.contains(&format!("HTTP {status}")), "{expected_message}");
+        assert_eq!(
+            popup_kinds(&h),
+            [json!("finishing"), json!("error")],
+            "会議終了の仕上げ中に起きた認証エラーを stopped で上書きしています（HTTP {status}）"
+        );
+        assert_eq!(
+            h.popup(),
+            json!({
+                "kind": "error",
+                "app": "Google Meet",
+                "message": expected_message,
+            })
+        );
+    }
+}
+
+/// 手動で始めた録音の文字起こしの仕上げ中に API が HTTP 401・403 を返したときは、
+/// メイン画面向けのエラー通知だけを行い、ポップアップは出さない（保留中の会議も authError で取り消す）。
+// [TRN-014][MTG-013][LOG-005]
+#[test]
+fn auth_error_during_finishing_keeps_manual_recording_without_error_popup() {
+    for status in [401, 403] {
+        let h = Harness::new();
+        let manual = h.note("手動の録音", "");
+        h.ok("start_recording", json!({ "noteId": manual }));
+
+        *h.fixture.api.transcription_status.lock().unwrap() = Some(status);
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(1500);
+        let sent = h.transcriptions().len();
+        wait_until("手動録音の仕上げ中 401/403 用の発話", || {
+            (h.transcriptions().len() > sent).then_some(())
+        });
+        h.clear_events();
+        let cancelled_before = h.debug_log_events("meeting.auto_record.defer_cancelled").len();
+
+        let stopping = h.spawn("stop_recording", json!({}));
+        wait_until("手動録音の仕上げ中の状態", || {
+            (h.recording_state() == "finishing").then_some(())
+        });
+        assert!(
+            h.events("recording-error").is_empty(),
+            "仕上げ中に入る前に認証エラーが起きています（HTTP {status}）"
+        );
+
+        h.submit_meeting(MeetingEvent::started(MeetingApp::Teams));
+        flush_meeting_queue(&h);
+        assert!(
+            h.app
+                .state::<crate::meeting_watch::MeetingState>()
+                .has_deferred_start_for_test(),
+            "仕上げ中に次の会議の開始判定が保留されていません（HTTP {status}）"
+        );
+
+        stopping.join().unwrap().unwrap();
+        flush_meeting_queue(&h);
+        *h.fixture.api.transcription_status.lock().unwrap() = None;
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+
+        assert_eq!(h.recording_state(), "idle");
+        assert_eq!(note_ids(&h), std::slice::from_ref(&manual));
+        let errors = h.events("recording-error");
+        assert_eq!(errors.len(), 1, "HTTP {status}: {errors:?}");
+        let message = errors[0]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("文字起こしを停止しました。API キーを確認してください（"),
+            "{message}"
+        );
+        assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        assert!(
+            h.events("meeting-popup").is_empty(),
+            "手動録音の仕上げ中 401/403 でポップアップを出しています（HTTP {status}）: {:?}",
+            h.events("meeting-popup")
+        );
+        assert_eq!(h.popup(), Value::Null);
+        assert!(
+            h.debug_log_events("meeting.auto_record.defer_cancelled")[cancelled_before..]
+                .iter()
+                .any(|line| line["v"] == 2
+                    && line["fields"]["app"] == "teams"
+                    && line["fields"]["reason"] == "authError"),
+            "authError での保留取り消しがログに書かれていません（HTTP {status}）"
+        );
+    }
+}

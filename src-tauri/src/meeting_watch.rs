@@ -36,8 +36,8 @@ use crate::background::{show_popup, withdraw_confirm_start, BackgroundState, Pop
 use crate::error::CmdResult;
 use crate::meeting_signals::bundled_extension_version;
 use crate::recording::{
-    allows_deferred_start, start_for_note_detailed, stop_now, RecorderState, RecordingActivity,
-    StopReason,
+    allows_deferred_start, finish_stop, start_for_note_detailed, AutoTake, RecorderState,
+    RecordingActivity, StopReason,
 };
 use crate::runtime::AppHandle;
 use crate::state::AppState;
@@ -1528,28 +1528,36 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
 
 async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
     // 自動で始めた録音が続いているときだけ止める（手動で止めた・手動の録音は触らない）
-    let Some((note_id, auto)) = app.state::<RecorderState>().auto_recording().await else {
-        crate::debug::record(
-            app,
-            LogEvent::MeetingAutoStopSkipped {
-                app: meeting,
-                reason: AutoStopSkipReason::NoAutoRecording,
-                recording: None,
-            },
-        );
-        return;
+    let taken = match app
+        .state::<RecorderState>()
+        .take_auto_for_meeting(meeting)
+        .await
+    {
+        AutoTake::Taken(taken) => taken,
+        AutoTake::NoAutoRecording => {
+            crate::debug::record(
+                app,
+                LogEvent::MeetingAutoStopSkipped {
+                    app: meeting,
+                    reason: AutoStopSkipReason::NoAutoRecording,
+                    recording: None,
+                },
+            );
+            return;
+        }
+        AutoTake::OtherMeeting(auto) => {
+            crate::debug::record(
+                app,
+                LogEvent::MeetingAutoStopSkipped {
+                    app: meeting,
+                    reason: AutoStopSkipReason::OtherMeeting,
+                    recording: Some(auto),
+                },
+            );
+            return;
+        }
     };
-    if auto != meeting {
-        crate::debug::record(
-            app,
-            LogEvent::MeetingAutoStopSkipped {
-                app: meeting,
-                reason: AutoStopSkipReason::OtherMeeting,
-                recording: Some(auto),
-            },
-        );
-        return;
-    }
+    let note_id = taken.note_id().to_string();
     crate::debug::record(
         app,
         LogEvent::MeetingAutoStop {
@@ -1571,15 +1579,17 @@ async fn on_ended(app: &AppHandle, meeting: MeetingApp) {
             title: title.clone(),
         },
     );
-    stop_now(app, StopReason::MeetingEnded).await;
-    show_popup(
-        app,
-        PopupPayload::Stopped {
-            app: meeting.label().into(),
-            note_id,
-            title,
-        },
-    );
+    finish_stop(app, taken, StopReason::MeetingEnded, |stopped| {
+        show_popup(
+            app,
+            PopupPayload::Stopped {
+                app: meeting.label().into(),
+                note_id: stopped.note_id.clone(),
+                title: title.clone(),
+            },
+        );
+    })
+    .await;
 }
 
 /// 会議の検出の記録（デバッグ用のログの書き出しに入れる）。
