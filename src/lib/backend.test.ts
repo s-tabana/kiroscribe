@@ -7,7 +7,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefi
 vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn(), save: tauri.save }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
-import { createTauriBackend, errorMessage } from "./backend";
+import { classifyCommandError, createTauriBackend, errorMessage } from "./backend";
 
 const OPTIONS = { minutes: true, notes: false, transcript: true };
 
@@ -84,18 +84,72 @@ describe("デバッグ用のログ（Tauri 上）", () => {
   it("[LOG-008][LOG-009] パスを含むフォルダエラーも固定のエラー分類だけを記録し、元の文面をログに送らない", async () => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === "add_search_folder") {
-        throw "追加したフォルダ（D:\\顧客\\株式会社 ABC）と重なります";
+        throw "すでに追加してあるフォルダと中身が重なるため、追加できません。中のフォルダや、それを含むフォルダは、どちらか一方だけを追加してください。登録してあるフォルダは、一覧で確認できます";
       }
       return undefined;
     });
 
-    await expect(createTauriBackend().addSearchFolder()).rejects.toContain("株式会社 ABC");
+    await expect(createTauriBackend().addSearchFolder()).rejects.toContain("すでに追加してあるフォルダ");
 
     expect(tauri.invoke).toHaveBeenLastCalledWith("write_debug_log", {
       level: "error",
       event: "ui.command_failed",
       fields: { command: "add_search_folder", kind: "invalidInput" },
     });
+  });
+
+  it("[LOG-008][LOG-009] マイクが無い録音開始は音声の失敗にし、文の途中の「接続」では通信にしない", async () => {
+    const missingMic =
+      "音声デバイスのエラー: マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください";
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === "start_recording") throw missingMic;
+      return undefined;
+    });
+
+    await expect(createTauriBackend().startRecording("note-1")).rejects.toBe(missingMic);
+    expect(tauri.invoke).toHaveBeenLastCalledWith("write_debug_log", {
+      level: "error",
+      event: "ui.command_failed",
+      fields: { command: "start_recording", kind: "audio" },
+    });
+  });
+
+  it("[LOG-008] 更新を見送る固定の文は、作業中として分類する", () => {
+    expect(classifyCommandError("録音を停止してから更新してください")).toBe("busy");
+    expect(classifyCommandError("AI が議事録や回答を作成しています。終わってから更新してください")).toBe("busy");
+    expect(classifyCommandError("更新を実行中です")).toBe("busy");
+    expect(classifyCommandError("新しいバージョンは見つかっていません。先に更新を確認してください")).toBe(
+      "commandError",
+    );
+    expect(classifyCommandError("入出力エラー: 接続が拒否されました")).toBe("io");
+    expect(classifyCommandError("データベースエラー: 接続が拒否されました")).toBe("database");
+    expect(
+      classifyCommandError("OpenAI の API キーが正しくないか、権限がありません（HTTP 401: 詳細）"),
+    ).toBe("authError");
+    expect(classifyCommandError("ログを送れませんでした: 提出が多すぎます。1 時間ほど待ってください（HTTP 429）")).toBe(
+      "rateLimit",
+    );
+  });
+
+  it("[LOG-008][LOG-009] 保存失敗の後ろに続くパスの「接続」は、入出力の失敗のままにする", async () => {
+    const failed = "ファイルを保存できませんでした: D:\\接続\\notes.txt";
+    tauri.save.mockResolvedValue("D:\\out.md");
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === "save_markdown") throw failed;
+      return undefined;
+    });
+
+    await expect(
+      createTauriBackend().saveMarkdown("note-1", OPTIONS, "2026-11-20 定例.md"),
+    ).rejects.toBe(failed);
+    expect(tauri.invoke).toHaveBeenLastCalledWith("write_debug_log", {
+      level: "error",
+      event: "ui.command_failed",
+      fields: { command: "save_markdown", kind: "io" },
+    });
+    const logged = JSON.stringify(tauri.invoke.mock.calls.at(-1));
+    expect(logged).not.toContain("接続");
+    expect(logged).not.toContain("notes.txt");
   });
 
   it("[LOG-008] ログを書くこと自体が失敗しても、失敗にせず、ログを書き直そうとしない", async () => {

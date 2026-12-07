@@ -164,7 +164,7 @@ pub(crate) fn serve_with<B: CaptureBackend>(
 ) {
     let timing = request.timing;
     if timing.poll_every == 0 || timing.attempts == 0 {
-        let _ = ready_tx.send(Err(CoreError::Audio("取り込みの設定が不正です".into())));
+        let _ = ready_tx.send(Err(CoreError::audio("取り込みの設定が不正です")));
         return;
     }
 
@@ -370,7 +370,7 @@ fn rebuild_at<B: CaptureBackend>(
     // 古いストリームを先に捨ててから開く（装置を二重に握らない）。
     // 音声の送信側は `frames` に残すので、処理側は途切れない。
     live.remove(index);
-    let mut last_error = CoreError::Audio("音声デバイスを開き直せません".into());
+    let mut last_error = CoreError::audio("音声デバイスを開き直せません");
     for attempt in 0..timing.attempts {
         if attempt > 0 && stopped(stop_rx, timing.retry_gap) {
             return RebuildResult::Stopped;
@@ -572,7 +572,7 @@ mod tests {
                     target_rate,
                     ok: false,
                 });
-                return Err(CoreError::Audio("マイクを開けません".into()));
+                return Err(CoreError::audio("マイクを開けません"));
             }
             let (endpoint, follows_default, notice) = if let Some(preferred) = preferred_id {
                 if state.mics.iter().any(|id| id == preferred) {
@@ -618,7 +618,7 @@ mod tests {
                     target_rate,
                     ok: false,
                 });
-                return Err(CoreError::Audio("出力デバイスを開けません".into()));
+                return Err(CoreError::audio("出力デバイスを開けません"));
             }
             let endpoint = state.default_out.clone();
             state.opens.push(OpenLog {

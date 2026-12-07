@@ -234,48 +234,91 @@ export type UiCommandErrorKind =
   | "error"
   | "unknown";
 
+/**
+ * 本体が返す固定の文の先頭と、その分類。
+ * 長い方を先に採用する。後ろに続く自由な文（パスや OS の文）は見ない。
+ */
+const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind]> = [
+  ["音声デバイスのエラー:", "audio"],
+  ["マイクが見つかりません", "audio"],
+  ["音声の出力デバイスが見つかりません", "audio"],
+  ["相手の声（システム音声）の取り込みは Windows のみ対応しています", "audio"],
+  ["録音していません", "audio"],
+  ["録音を停止してから更新してください", "busy"],
+  ["AI が議事録や回答を作成しています。終わってから更新してください", "busy"],
+  ["更新を実行中です", "busy"],
+  ["前の録音の文字起こしを仕上げています。", "busy"],
+  ["別のノートで録音中です。", "busy"],
+  ["録音中のノートは削除できません。", "busy"],
+  ["デバッグ用のログを提出しています。", "busy"],
+  ["応答がなくタイムアウトしました", "timeout"],
+  ["ログを送れませんでした。応答がなく時間切れになりました", "timeout"],
+  ["接続できませんでした。", "network"],
+  ["通信に失敗しました", "network"],
+  ["ログを送れませんでした。送り先につながりませんでした。", "network"],
+  ["ログを送れませんでした。通信に失敗しました", "network"],
+  ["更新を確認できませんでした。インターネット接続を確認して", "network"],
+  ["更新をダウンロードできませんでした。インターネット接続を確認して", "network"],
+  ["API キーが設定されていません", "missingApiKey"],
+  ["OpenAI の API キーが正しくないか、権限がありません", "authError"],
+  ["Anthropic の API キーが正しくないか、権限がありません", "authError"],
+  ["OpenAI の利用上限に達しました", "rateLimit"],
+  ["Anthropic の利用上限に達しました", "rateLimit"],
+  ["ログを送れませんでした: 提出が多すぎます。", "rateLimit"],
+  ["ログの提出が続いたため、送り先が受け付けませんでした。", "rateLimit"],
+  ["中止しました", "cancelled"],
+  ["データベースエラー:", "database"],
+  ["ノートのデータベースを開けません", "database"],
+  ["資格情報ストアのエラー:", "secretStore"],
+  ["API キーの保存先を開けませんでした:", "secretStore"],
+  ["ノートが見つかりません:", "notFound"],
+  ["すでに追加してあるフォルダと中身が重なるため", "invalidInput"],
+  ["フォルダを選んでください", "invalidInput"],
+  ["フォルダを選べませんでした:", "invalidInput"],
+  ["ショートカットやリンク（ジャンクション・シンボリックリンク）のフォルダは追加できません。", "invalidInput"],
+  ["保存できるのは .md / .markdown / .txt ファイルだけです", "invalidInput"],
+  ["保存できるのは .zip ファイルだけです", "invalidInput"],
+  ["質問を入力してください", "invalidInput"],
+  ["このリンクは開けません（https:// で始まるリンクだけを開けます）", "invalidInput"],
+  ["ファイルを保存できませんでした:", "io"],
+  ["入出力エラー:", "io"],
+  ["ブラウザを開けませんでした:", "io"],
+  ["フォルダを追加できません:", "io"],
+  ["ログは送りましたが、送り先の応答を読めませんでした", "io"],
+  ["自動起動の登録先を開けません:", "io"],
+  ["自動起動に登録できません:", "io"],
+  ["自動起動の登録を消せません:", "io"],
+  ["OpenAI がエラーを返しました（HTTP ", "apiError"],
+  ["Anthropic がエラーを返しました（HTTP ", "apiError"],
+  ["GitHub から取得できませんでした（HTTP ", "apiError"],
+  ["ログの送り先がエラーを返しました（HTTP ", "apiError"],
+  ["ログを送れませんでした: ", "apiError"],
+  ["議事録を作成できませんでした（応答が空でした）。", "apiError"],
+  ["回答が空でした。", "apiError"],
+  ["Claude がこの内容への回答を控えました。", "refused"],
+  ["更新を確認できませんでした:", "commandError"],
+  ["更新をインストールできませんでした:", "commandError"],
+  ["デバッグ用のログをまとめられませんでした:", "commandError"],
+  ["デバッグ用のログを書けない状態です", "commandError"],
+];
+
+function kindByFixedPrefix(message: string): UiCommandErrorKind | undefined {
+  let matched: { length: number; kind: UiCommandErrorKind } | undefined;
+  for (const [prefix, kind] of COMMAND_ERROR_PREFIXES) {
+    if (message.startsWith(prefix) && (matched === undefined || prefix.length > matched.length)) {
+      matched = { length: prefix.length, kind };
+    }
+  }
+  return matched?.kind;
+}
+
 /** 本体のコマンドが返したエラーを固定の分類名に変換する（元の文面はログに出さない）。 */
 export function classifyCommandError(err: unknown): UiCommandErrorKind {
   if (typeof err === "string") {
-    if (err.includes("API キーが設定されていません")) return "missingApiKey";
-    if (err.includes("API キー") && (err.includes("正しくありません") || err.includes("権限"))) return "authError";
-    if (err.includes("回数上限") || err.includes("429")) return "rateLimit";
-    if (err.includes("タイムアウト") || err.includes("時間切れ")) return "timeout";
-    if (err.includes("インターネット") || err.includes("接続") || err.includes("送り先につながりませんでした")) return "network";
-    if (err.includes("中止")) return "cancelled";
-    if (
-      err.includes("録音中") ||
-      err.includes("作成中") ||
-      err.includes("仕上げています") ||
-      err.includes("実行中") ||
-      err.includes("提出しています")
-    ) {
-      return "busy";
-    }
-    if (err.includes("データベース")) return "database";
-    if (err.includes("資格情報") || err.includes("保存先")) return "secretStore";
-    if (err.includes("マイク") || err.includes("音声") || err.includes("録音していません")) return "audio";
-    if (err.includes("見つかりません")) return "notFound";
-    if (
-      err.includes("重なります") ||
-      err.includes("受け付けられません") ||
-      err.includes("拡張子") ||
-      err.includes("選べません") ||
-      err.includes("使えません") ||
-      err.includes("入力してください") ||
-      err.includes("だけです")
-    ) {
-      return "invalidInput";
-    }
-    if (
-      err.includes("保存できませんでした") ||
-      err.includes("開けませんでした") ||
-      err.includes("読めませんでした") ||
-      err.includes("アクセスが拒否")
-    ) {
-      return "io";
-    }
-    if (err.includes("受付先") || err.includes("サーバー") || err.includes("API")) return "apiError";
+    const byPrefix = kindByFixedPrefix(err);
+    if (byPrefix !== undefined) return byPrefix;
+    if (err.includes("（HTTP 429）") || err.includes("（HTTP 429:")) return "rateLimit";
+    if (err.includes("（HTTP 401") || err.includes("（HTTP 403")) return "authError";
     return "commandError";
   }
   if (err instanceof Error) return "error";

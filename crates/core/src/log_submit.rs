@@ -17,7 +17,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::error::{extract_os_error, CoreError, Result};
+use crate::error::{classify_reqwest, extract_os_error, reqwest_detail, CoreError, Result};
 
 /// 入口に登録してあるアプリの ID
 pub const APP_ID: &str = "kiroscribe";
@@ -309,9 +309,8 @@ fn send_error_detailed(err: reqwest::Error) -> SubmitError {
 }
 
 fn send_error(err: reqwest::Error) -> CoreError {
-    let detail = std::error::Error::source(&err)
-        .map(|cause| cause.to_string())
-        .unwrap_or_else(|| err.to_string());
+    let (kind, os_error, status) = classify_reqwest(&err);
+    let detail = reqwest_detail(&err);
     let summary = if err.is_timeout() {
         "応答がなく時間切れになりました"
     } else if err.is_connect() {
@@ -319,7 +318,12 @@ fn send_error(err: reqwest::Error) -> CoreError {
     } else {
         "通信に失敗しました"
     };
-    CoreError::Http(format!("ログを送れませんでした。{summary}（{detail}）"))
+    CoreError::http_with(
+        format!("ログを送れませんでした。{summary}（{detail}）"),
+        kind,
+        os_error,
+        status,
+    )
 }
 
 /// 入口が断ったときの文。状態コードに応じた案内に、入口の説明があれば添える。

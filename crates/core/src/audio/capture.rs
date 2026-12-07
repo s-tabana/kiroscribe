@@ -19,7 +19,7 @@ use super::supervisor::{
     self, CaptureBackend, CaptureRequest, CaptureTiming, MicOpened, Opened as Supervised,
     RebuildReason,
 };
-use crate::error::{CoreError, Result};
+use crate::error::{AudioOp, CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink};
 use crate::time::now_ms;
 use crate::transcript::Speaker;
@@ -32,8 +32,37 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
-fn audio_error(context: &str, err: impl std::fmt::Display) -> CoreError {
-    CoreError::Audio(format!("{context}: {err}"))
+/// cpal 0.18 の `BackendError`（以前の BackendSpecific）の文末 ` (os error N)` から、番号だけを取る。
+fn backend_os_error(err: &cpal::Error) -> Option<i32> {
+    if err.kind() != cpal::ErrorKind::BackendError {
+        return None;
+    }
+    err.message().and_then(parse_os_error_suffix)
+}
+
+/// 文末の ` (os error N)` の N だけを返す。途中の番号や、後ろに文が続くものは取らない。
+fn parse_os_error_suffix(message: &str) -> Option<i32> {
+    const MARK: &str = " (os error ";
+    let start = message.rfind(MARK)?;
+    let rest = &message[start + MARK.len()..];
+    let end = rest.find(')')?;
+    if end + 1 != rest.len() {
+        return None;
+    }
+    let number = &rest[..end];
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
+}
+
+fn audio_error(op: AudioOp, err: &cpal::Error) -> CoreError {
+    CoreError::audio_with(
+        format!("{}: {err}", op.context()),
+        op,
+        backend_os_error(err),
+    )
 }
 
 /// Windows のプライバシー設定で、マイクを使うことが許可されていないときの知らせ。
@@ -62,12 +91,12 @@ pub fn is_access_denied(err: &str) -> bool {
 }
 
 /// マイク（自分）を開けなかったときのエラー。プライバシー設定で許可されていないときは、どこを直せばよいかを知らせる。
-fn device_error(speaker: Speaker, context: &str, err: impl std::fmt::Display) -> CoreError {
+fn device_error(speaker: Speaker, op: AudioOp, err: &cpal::Error) -> CoreError {
     let text = err.to_string();
     if speaker == Speaker::Me && is_access_denied(&text) {
-        return CoreError::Audio(MSG_MIC_ACCESS_DENIED.into());
+        return CoreError::audio_with(MSG_MIC_ACCESS_DENIED, op, backend_os_error(err));
     }
-    audio_error(context, text)
+    audio_error(op, err)
 }
 
 fn device_name(device: &cpal::Device) -> String {
@@ -117,7 +146,7 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>> {
     let default_id = host.default_input_device().as_ref().and_then(device_id);
     let devices = host
         .input_devices()
-        .map_err(|e| audio_error("入力デバイスの一覧を取得できません", e))?;
+        .map_err(|e| audio_error(AudioOp::ListInputDevices, &e))?;
     Ok(devices
         .filter_map(|device| {
             let id = device_id(&device)?;
@@ -242,7 +271,6 @@ impl CaptureBackend for CpalBackend {
             frames,
             target_rate,
             |device| device.default_input_config(),
-            "マイクの設定を取得できません",
         )?;
         Ok(MicOpened {
             opened,
@@ -258,8 +286,8 @@ impl CaptureBackend for CpalBackend {
         #[cfg(not(windows))]
         {
             let _ = (frames, target_rate);
-            return Err(CoreError::Audio(
-                "相手の声（システム音声）の取り込みは Windows のみ対応しています".into(),
+            return Err(CoreError::audio(
+                "相手の声（システム音声）の取り込みは Windows のみ対応しています",
             ));
         }
         #[cfg(windows)]
@@ -273,7 +301,6 @@ impl CaptureBackend for CpalBackend {
                 frames,
                 target_rate,
                 |device| device.default_output_config(),
-                "出力デバイスの設定を取得できません",
             )
         }
     }
@@ -295,18 +322,18 @@ fn concrete_default(
 ) -> Result<(cpal::Device, String)> {
     let id = device
         .id()
-        .map_err(|err| audio_error("装置の識別子を取得できません", err))?;
+        .map_err(|err| audio_error(AudioOp::ReadDeviceId, &err))?;
     let key = id.to_string();
     let concrete = host
         .device_by_id(&id)
-        .ok_or_else(|| CoreError::Audio(missing.into()))?;
+        .ok_or_else(|| CoreError::audio(missing))?;
     Ok((concrete, key))
 }
 
 fn default_input(host: &cpal::Host) -> Result<(cpal::Device, String)> {
     let device = host
         .default_input_device()
-        .ok_or_else(|| CoreError::Audio(MSG_MIC_MISSING.into()))?;
+        .ok_or_else(|| CoreError::audio(MSG_MIC_MISSING))?;
     concrete_default(host, device, MSG_MIC_MISSING)
 }
 
@@ -314,7 +341,7 @@ fn default_input(host: &cpal::Host) -> Result<(cpal::Device, String)> {
 fn default_output(host: &cpal::Host) -> Result<(cpal::Device, String)> {
     let device = host
         .default_output_device()
-        .ok_or_else(|| CoreError::Audio("音声の出力デバイスが見つかりません".into()))?;
+        .ok_or_else(|| CoreError::audio("音声の出力デバイスが見つかりません"))?;
     concrete_default(host, device, "音声の出力デバイスが見つかりません")
 }
 
@@ -331,28 +358,26 @@ fn open_capture(
     frames: &Sender<AudioFrame>,
     target_rate: Option<u32>,
     config_of: impl FnOnce(&cpal::Device) -> std::result::Result<SupportedStreamConfig, cpal::Error>,
-    config_context: &str,
 ) -> Result<Supervised<cpal::Stream>> {
-    let config = config_of(device).map_err(|err| device_error(speaker, config_context, err))?;
+    let (config_op, open_op, start_op) = match speaker {
+        Speaker::Me => (AudioOp::ReadMicConfig, AudioOp::OpenMic, AudioOp::StartMic),
+        Speaker::Them => (
+            AudioOp::ReadOutputConfig,
+            AudioOp::OpenLoopback,
+            AudioOp::StartLoopback,
+        ),
+    };
+    let config = config_of(device).map_err(|err| device_error(speaker, config_op, &err))?;
     let sample_rate = config.sample_rate();
     let pipeline_rate = target_rate.unwrap_or(sample_rate);
     let (fault_tx, fault_rx) = channel();
     let frames = frames.clone();
     let stream =
-        build_stream(device, config, frames, speaker, fault_tx, pipeline_rate).map_err(|err| {
-            device_error(
-                speaker,
-                &format!("{}の音声を開けません", speaker.label()),
-                err,
-            )
-        })?;
-    stream.play().map_err(|err| {
-        device_error(
-            speaker,
-            &format!("{}の録音を開始できません", speaker.label()),
-            err,
-        )
-    })?;
+        build_stream(device, config, frames, speaker, fault_tx, pipeline_rate)
+            .map_err(|err| device_error(speaker, open_op, &err))?;
+    stream
+        .play()
+        .map_err(|err| device_error(speaker, start_op, &err))?;
     Ok(Supervised {
         stream,
         fault_rx,
@@ -522,41 +547,77 @@ mod tests {
     use crate::audio::dsp::Resampler;
 
     /// Windows のプライバシー設定でマイクが許可されていないときは、英語の技術的な文ではなく、直す場所を知らせる。
-    // [REC-022]
+    /// ログには操作と OS の番号だけを残し、装置のパスは残さない。
+    // [REC-022][LOG-006][LOG-009]
     #[test]
     fn microphone_access_denied_is_explained() {
         let english = "Failed to initialize audio client: Access is denied. (os error -2147024891)";
-        let japanese = "オーディオ クライアントを初期化できません: アクセスが拒否されました。 (os error -2147024891)";
+        let japanese =
+            "オーディオ クライアントを初期化できません: アクセスが拒否されました。 (os error -2147024891)";
         let hex = "IAudioClient::Initialize failed: 0x80070005";
         assert!(MSG_MIC_ACCESS_DENIED.contains(
             "「プライバシーとセキュリティ」（Windows 10 では「プライバシー」）→「マイク」"
         ));
         for err in [english, japanese, hex] {
             assert!(is_access_denied(err), "{err}");
-            match device_error(Speaker::Me, "自分の音声を開けません", err) {
-                CoreError::Audio(message) => assert_eq!(message, MSG_MIC_ACCESS_DENIED),
+            let cpal_err = cpal::Error::with_message(cpal::ErrorKind::BackendError, err);
+            match device_error(Speaker::Me, AudioOp::OpenMic, &cpal_err) {
+                CoreError::Audio(failure) => {
+                    assert_eq!(failure.message, MSG_MIC_ACCESS_DENIED);
+                    assert_eq!(failure.op, Some(AudioOp::OpenMic));
+                    let code = if err.contains("(os error -2147024891)") {
+                        Some(-2147024891)
+                    } else {
+                        None
+                    };
+                    assert_eq!(failure.os_error, code, "{err}");
+                    let diag = CoreError::Audio(failure).diagnostic();
+                    assert_eq!(diag.kind, crate::error::ErrorKind::AudioAccessDenied);
+                    assert_eq!(diag.os_error, code);
+                    assert_eq!(diag.audio_op, Some(AudioOp::OpenMic));
+                }
                 other => panic!("{other:?}"),
             }
         }
-        match device_error(
-            Speaker::Me,
-            "自分の音声を開けません",
+        let unavailable = cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
             "The requested device is no longer available.",
-        ) {
-            CoreError::Audio(message) => {
+        );
+        match device_error(Speaker::Me, AudioOp::OpenMic, &unavailable) {
+            CoreError::Audio(failure) => {
                 assert_eq!(
-                    message,
+                    failure.message,
                     "自分の音声を開けません: The requested device is no longer available."
-                )
+                );
+                assert_eq!(failure.os_error, None, "分類済みのエラーからは番号を拾わない");
             }
             other => panic!("{other:?}"),
         }
-        match device_error(Speaker::Them, "相手の音声を開けません", english) {
-            CoreError::Audio(message) => {
-                assert!(message.starts_with("相手の音声を開けません: "), "{message}")
+        let path_and_code = cpal::Error::with_message(
+            cpal::ErrorKind::BackendError,
+            r"C:\Users\taro\device (os error -2147024891)",
+        );
+        match device_error(Speaker::Them, AudioOp::OpenLoopback, &path_and_code) {
+            CoreError::Audio(failure) => {
+                assert!(
+                    failure.message.starts_with("相手の音声を開けません: "),
+                    "{}",
+                    failure.message
+                );
+                assert_eq!(failure.os_error, Some(-2147024891));
+                assert_eq!(failure.op, Some(AudioOp::OpenLoopback));
+                let diag = CoreError::Audio(failure).diagnostic();
+                assert_eq!(diag.os_error, Some(-2147024891));
+                assert_eq!(diag.audio_op, Some(AudioOp::OpenLoopback));
+                assert!(!format!("{diag:?}").contains("taro"));
             }
             other => panic!("{other:?}"),
         }
+        // 文末でない番号は、パスと一緒に残さない
+        assert_eq!(
+            parse_os_error_suffix(r"C:\Users\taro (os error 5) - Access is denied"),
+            None
+        );
     }
 
     /// 作り直した装置のレートが違っても、録音を始めたときのレートへ戻してから渡す。

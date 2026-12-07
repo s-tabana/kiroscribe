@@ -19,6 +19,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "multipart", "stream"] }
+# reqwest が使うのと同じ crate の TLS エラーを、エラー連鎖から見分ける
+native-tls = "0.2"
 futures-util = "0.3"
 cpal = "0.18"
 keyring-core = "1"

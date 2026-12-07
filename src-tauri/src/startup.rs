@@ -52,12 +52,24 @@ pub fn open_data(data_dir: &Path) -> Result<Opened, StartupFailure> {
     let first_launch = !db_path.exists();
     if first_launch {
         if let Some(legacy_db) = legacy::legacy_database_path(data_dir) {
-            legacy::migrate_database(&legacy_db, &db_path).map_err(|err| StartupFailure {
-                user_message: format!("以前のアプリ（Kiroku）のデータを引き継げませんでした: {err}"),
-                op: StartupOp::LegacyMigrate,
-                target: StartupTarget::LegacyDatabase,
-                file: Some(AppFixedFile::KiroscribeDb),
-                diagnostic: ErrorDiagnostic::from_core(&err),
+            legacy::migrate_database(&legacy_db, &db_path).map_err(|err| {
+                let (target, file) = match err.side {
+                    legacy::MigrateSide::Read => {
+                        (StartupTarget::LegacyDatabase, AppFixedFile::KirokuDb)
+                    }
+                    legacy::MigrateSide::Write => {
+                        (StartupTarget::Database, AppFixedFile::KiroscribeDb)
+                    }
+                };
+                StartupFailure {
+                    user_message: format!(
+                        "以前のアプリ（Kiroku）のデータを引き継げませんでした: {err}"
+                    ),
+                    op: StartupOp::LegacyMigrate,
+                    target,
+                    file: Some(file),
+                    diagnostic: ErrorDiagnostic::from_core(&err.source),
+                }
             })?;
         }
     }

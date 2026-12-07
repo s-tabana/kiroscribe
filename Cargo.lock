@@ -2562,6 +2562,7 @@ dependencies = [
  "futures-util",
  "keyring-core",
  "libc",
+ "native-tls",
  "notify",
  "pdf-extract",
  "quick-xml 0.42.0",
