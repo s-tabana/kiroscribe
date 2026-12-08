@@ -97,7 +97,7 @@ Zen では、次の手順で入れます。
 
 拡張機能の ID は、`about:debugging#/runtime/this-firefox` で確かめます。
 「Kiroscribe 会議の検出」の「拡張機能 ID」が `meeting-signals@kiroscribe.invalid` であれば、目的の拡張機能です。
-実機の手順は、[実機チェックリスト](release-checklist.md)の A-7 にあります。
+実機の手順は、[実機チェックリスト](release-checklist.md)の A-8 にあります。
 
 拡張機能の中身を変えたときは、次の順で署名し直します。
 
@@ -246,9 +246,29 @@ WebDriver が届かないところは、次の方法で確かめます。どれ�
 ### インターネットの先の本物を使うテスト
 
 - **ヘルプの取得元**: `KIROSCRIBE_LIVE_TESTS=1 cargo test -p kiroscribe-core --test live_github` で、本物の GitHub から使い方とリリースノートを読めることを確かめます（CI の `ci.yml` で毎回）。リリース一覧は認証なしで GitHub の API に問い合わせるため、共有のランナーで利用回数の上限（IP アドレスごとに 1 時間 60 回）に達して断られたときは、確かめずに警告を出して終えます。
-- **AI の API**: `cargo test -p kiroscribe-core --test live_api -- --nocapture` は、設定画面で選べるすべてのモデルに、アプリと同じ送り方でごく短い問い合わせを送ります（料金がかかります。1 回で数円）。手元では `KIROSCRIBE_LIVE_OPENAI_KEY`・`KIROSCRIBE_LIVE_ANTHROPIC_KEY` に API キーを入れて走らせます。CI では `live-api.yml` が、手動と週に 1 回（既定のブランチ `main` のファイルで）走らせます。資格情報は、次の「鍵なしでの設定」を勧めます（API キーを同じ名前の Secret に登録しても動きます。そのときは、テスト専用のキーに使える金額の上限を付けます）。どちらもないサービスは、確かめずに終わります。
 
-#### 本物の AI の API のテストを、鍵なしで動かす（ID の連携）
+#### 本物の API のテスト
+
+`cargo test -p kiroscribe-core --test live_api --locked -- --nocapture` は、アプリと同じ送り方で短い問い合わせを送ります。
+OpenAI では文字起こしを、Anthropic では議事録・AI チャット・会議の相棒を確かめます。
+議事録は初期モデルを使い、ほかは設定画面で選べるモデルすべてを使います。
+
+相棒のテストは、架空の会議の発言が資料を求めるものかを判定します。
+続けて候補から資料を選び、両方の応答をアプリが扱う形で読み取れることを確かめます。
+
+CI の `live-api` は、手動または週に 1 回実行します。
+週次の実行には既定のブランチ `main` を使います。
+開発中の変更を確かめるときは、`next` に取り込んだあと、Actions でブランチに `next` を選んで手動実行します。
+
+CI の資格情報には、後述する「鍵なしでの設定」の ID を使えます。
+API キーを使う場合は、テスト用のキーに利用額の上限を付けます。
+`KIROSCRIBE_LIVE_OPENAI_KEY`・`KIROSCRIBE_LIVE_ANTHROPIC_KEY` は、CI では Secret、手元では環境変数に設定します。
+
+資格情報が無いサービスへの問い合わせは省略します。
+CI の実行結果の Summary と、テストの出力にその旨が出ます。
+実際の API への問い合わせには料金がかかります。
+
+##### 鍵なしでの設定（ID の連携）
 
 GitHub Actions は、ジョブごとに「どのリポジトリの、どのワークフローの、どのブランチの実行か」を書いた ID のトークン（OIDC）を発行します。Anthropic と OpenAI は、このトークンを信頼する設定を作っておくと、短い期限（数分〜1 時間）のアクセストークンと交換してくれます（Workload Identity Federation）。保管する鍵がないので、漏れる鍵もありません。交換は `crates/core/tests/live_api.rs` がします。
 
@@ -270,7 +290,10 @@ GitHub Actions は、ジョブごとに「どのリポジトリの、どのワ�
 2. テスト専用のプロジェクト（使える金額の上限を付けたもの）のサービス アカウントに、上の Anthropic の 3. と同じ条件（リポジトリ `s-tabana/kiroscribe`、`workflow_ref` がこのワークフロー、ブランチが `main` か `next`）で対応付けます。
 3. リポジトリの Secret に、ID プロバイダの ID を `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`、サービス アカウントの ID を `KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID` として登録します。
 
-ID は鍵ではありませんが、公開のリポジトリの実行記録に出さないよう、Secret（伏せ字になる）に入れます。登録したら、Actions の「live-api」を手動で実行し、Summary に「ID の連携（鍵なし）で確かめる」と出て、テストが通ることを確かめます。交換が拒まれたときの理由は、Anthropic は Console の Workload identity の「History」に出ます。
+ID は、公開リポジトリの実行記録で伏せ字になるよう Secret に登録します。
+登録後は対象のブランチで `live-api` を手動実行します。
+Summary に「ID の連携（鍵なし）で確かめる」と出て、テストが通ることを確かめます。
+Anthropic が交換を拒んだ理由は、Console の Workload identity の「History」で確認できます。
 
 ### 画面と本体の取り決め
 
