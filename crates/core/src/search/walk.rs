@@ -426,6 +426,20 @@ impl Root {
         self.stat(path).is_ok_and(|info| info.file && !info.traits.link)
     }
 
+    /// 索引に入れられるファイルをリンクをたどらずに調べ、開いたハンドルから実際の場所を取得する。
+    pub(super) fn real_file_path(&self, path: &Path, limits: Limits) -> Option<PathBuf> {
+        if !self.allows(path) {
+            return None;
+        }
+        let parts = self.parts(path)?;
+        let file = sys::open_file_attributes(self, &parts).ok()?;
+        let info = Info::of(&file.metadata().ok()?);
+        entry_of(path, &info, limits)?;
+        let real = sys::final_path(&file).ok()?;
+        entry_of(&real, &info, limits)?;
+        Some(real)
+    }
+
     /// このフォルダの中のファイルの中身を、`max_bytes` まで読む。
     /// 開いたファイルが、このフォルダの中にリンクをたどらずに届く、ふつうのファイルだと確かめてから読む。
     pub fn read(&self, path: &Path, max_bytes: u64) -> Content {
@@ -533,6 +547,10 @@ mod sys {
         PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
+    pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
+        std::fs::read_link(handle_path(file))
+    }
+
     fn id_of(file: &File) -> io::Result<FileId> {
         let meta = file.metadata()?;
         Ok((meta.dev(), u128::from(meta.ino())))
@@ -549,7 +567,7 @@ mod sys {
                 _ => err,
             })?;
         let id = id_of(&dir)?;
-        let real = real_or_none(path, std::fs::read_link(handle_path(&dir)));
+        let real = real_or_none(path, final_path(&dir));
         Ok((dir, id, real))
     }
 
@@ -633,6 +651,10 @@ mod sys {
         open_beneath(root, parts, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)
     }
 
+    pub(super) fn open_file_attributes(root: &Root, parts: &[OsString]) -> io::Result<File> {
+        open_beneath(root, parts, libc::O_PATH)
+    }
+
     pub(super) fn list(root: &Root, dirs: &[OsString]) -> io::Result<Vec<(OsString, Info)>> {
         let dir = open_dirs(root, dirs)?;
         let mut entries = Vec::new();
@@ -701,7 +723,7 @@ mod sys {
         Ok((u64::from(info.dwVolumeSerialNumber), (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow)))
     }
 
-    fn final_path(file: &File) -> io::Result<PathBuf> {
+    pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
         let mut buf = vec![0u16; 512];
         loop {
             let len = unsafe {
@@ -853,6 +875,12 @@ mod sys {
         open_child(chain.last().unwrap_or(&root.dir), name, Want::Data)
     }
 
+    pub(super) fn open_file_attributes(root: &Root, parts: &[OsString]) -> io::Result<File> {
+        let (name, dirs) = parts.split_last().ok_or_else(outside)?;
+        let chain = open_chain(root, dirs)?;
+        open_child(chain.last().unwrap_or(&root.dir), name, Want::Attributes)
+    }
+
     /// 列挙で得た属性（`std` の `Metadata` と同じ決め方にする）。
     fn info_of_entry(entry: &FILE_ID_BOTH_DIR_INFO) -> Info {
         let attributes = entry.FileAttributes;
@@ -926,6 +954,14 @@ mod sys {
     }
 
     pub(super) fn open_file(_: &Root, _: &[OsString]) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    pub(super) fn open_file_attributes(_: &Root, _: &[OsString]) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    pub(super) fn final_path(_: &File) -> io::Result<PathBuf> {
         Err(unsupported())
     }
 

@@ -1,6 +1,6 @@
 // 会議の相棒の設定の欄に出す、費用の目安と索引の状態の文。
 
-import type { SearchIndexStatus } from "./types";
+import type { CompanionResult, SearchIndexStatus } from "./types";
 
 /**
  * 相棒のモデルの単価（100 万トークンあたりの米ドル。入力・出力）。
@@ -56,4 +56,15 @@ export function indexStatusText(status: SearchIndexStatus): string {
     case "off":
       return "会議の相棒がオフのため、索引は作っていません";
   }
+}
+export const COMPANION_SOURCE_LABEL = {
+  folder: "ローカルのフォルダ",
+  note: "Kiroscribe の過去のノート",
+} as const;
+
+export function companionCopyText(result: CompanionResult): string {
+  if (result.source === "note" && result.passage) {
+    return `${result.passage}\n（${result.location}）`;
+  }
+  return result.location;
 }

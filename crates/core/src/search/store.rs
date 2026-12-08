@@ -447,6 +447,18 @@ impl SearchIndex {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM docs WHERE path = ?1", [path.to_string_lossy()], |row| row.get::<_, i64>(0))? > 0)
     }
 
+    pub(super) fn contains_bound_file(&self, path: &Path, folder: &Path, binding: &Binding) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM docs JOIN bindings USING (folder)
+                WHERE docs.path = ?1 AND docs.folder = ?2 AND docs.source = ?3
+                  AND bindings.place = ?4 AND bindings.root = ?5
+            )",
+            params![path.to_string_lossy(), folder.to_string_lossy(), SOURCE_FOLDER, binding.place, binding.root],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 検索語のどれかを、題名・ファイル名・中身に含む資料を、よく一致する順に `limit` 件まで返す。
     /// 並びは、一致した検索語の数、題名かファイル名に一致したか、更新日時の新しさの順。
     /// どの実体から読んだかの記録がないフォルダの行（出どころを確かめられない行）は返さない。

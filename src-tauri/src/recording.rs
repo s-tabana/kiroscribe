@@ -26,6 +26,7 @@ use crate::background::{
     popup_recording_stopped, recording_changed, show_popup, BackgroundState, PopupPayload,
     MAIN_LABEL, POPUP_LABEL,
 };
+use crate::companion::live::LiveCompanion;
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
@@ -101,6 +102,7 @@ struct ActiveRecording {
     resumed_break: Option<i64>,
     /// 録音中・仕上げ中に API キーの誤り（HTTP 401・403）が起きたときの通知文
     auth_error: Arc<Mutex<Option<String>>>,
+    companion: Arc<LiveCompanion>,
     /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
     #[cfg(test)]
     sink: Arc<TauriSink>,
@@ -200,6 +202,14 @@ pub enum Answer<T> {
 }
 
 impl RecorderState {
+    pub(crate) async fn with_companion<T>(
+        &self,
+        f: impl FnOnce(Option<&LiveCompanion>) -> T,
+    ) -> T {
+        let active = self.active.lock().await;
+        f(active.as_ref().map(|recording| recording.companion.as_ref()))
+    }
+
     /// 録音中（または仕上げ中）のノート ID。
     pub async fn busy_note_id(&self) -> Option<String> {
         let active = self.active.lock().await;
@@ -327,6 +337,7 @@ impl RecorderState {
     /// 録音を取り出し、仕上げ中にする（録音のロックを持ったまま呼ぶ。録音中でも仕上げ中でもない間ができないように）。
     fn take(&self, active: &mut Option<ActiveRecording>, reason: StopReason) -> Option<TakenRecording> {
         let recording = active.take()?;
+        recording.companion.stop();
         let mut finishing = self.finishing.lock().unwrap();
         let auth_failed = recording
             .auth_error
@@ -466,6 +477,7 @@ struct TauriSink {
     note_id: String,
     last_speech: Arc<AtomicI64>,
     auth_error: Arc<Mutex<Option<String>>>,
+    companion: Arc<LiveCompanion>,
 }
 
 impl RecorderSink for TauriSink {
@@ -486,21 +498,18 @@ impl RecorderSink for TauriSink {
 
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String) {
         let state = self.app.state::<AppState>();
-        let saved = state
-            .db()
-            .add_segment(&self.note_id, speaker, started_at, ended_at, &text);
-        match saved {
-            Ok(segment) => {
-                let _ = self.app.emit(EVENT_SEGMENT, segment);
-            }
-            Err(err) => {
-                let report = RecordingErrorReport::from_diagnostic(
-                    RecordingErrorKind::TranscriptSaveFailed,
-                    Some(speaker),
-                    ErrorDiagnostic::from_core(&err),
-                );
-                self.on_error_reported(format!("文字起こしを保存できませんでした: {err}"), report);
-            }
+        let saved = self.companion.save_segment(|| {
+            let segment = state.db().add_segment(&self.note_id, speaker, started_at, ended_at, &text)?;
+            let _ = self.app.emit(EVENT_SEGMENT, &segment);
+            Ok(segment)
+        });
+        if let Err(err) = saved {
+            let report = RecordingErrorReport::from_diagnostic(
+                RecordingErrorKind::TranscriptSaveFailed,
+                Some(speaker),
+                ErrorDiagnostic::from_core(&err),
+            );
+            self.on_error_reported(format!("文字起こしを保存できませんでした: {err}"), report);
         }
     }
 
@@ -782,11 +791,16 @@ async fn start_inner(
     });
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
     let auth_error = Arc::new(Mutex::new(None));
+    let companion = Arc::new(LiveCompanion::new(
+        app.clone(), note_id.clone(), &settings,
+        require_api_key(state.secrets.as_ref(), Provider::Anthropic).ok(),
+    ));
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         note_id: note_id.clone(),
         last_speech: last_speech.clone(),
         auth_error: Arc::clone(&auth_error),
+        companion: companion.clone(),
     });
     #[cfg(test)]
     let sink_for_test = Arc::clone(&sink);
@@ -848,12 +862,14 @@ async fn start_inner(
         stats,
         resumed_break: resumed_break.map(|added| added.id),
         auth_error,
+        companion,
         #[cfg(test)]
         sink: sink_for_test,
     };
     let status = recording.status();
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
+    recording.companion.resume();
     {
         let mut finishing = recorder.finishing.lock().unwrap();
         finishing.generation = finishing.generation.wrapping_add(1);
@@ -891,6 +907,7 @@ pub async fn pause_recording(
     if let Some(since) = recording.running_since.take() {
         recording.elapsed_before_ms += now_ms() - since;
     }
+    recording.companion.pause();
     recording.session.pause();
     crate::debug::record(
         &app,
@@ -919,6 +936,7 @@ pub async fn resume_recording(
         recording.last_speech.fetch_max(now, Ordering::SeqCst);
     }
     recording.session.resume();
+    recording.companion.resume();
     crate::debug::record(
         &app,
         LogEvent::RecordingResumed {
@@ -1253,6 +1271,15 @@ pub async fn stop_by_user(app: &AppHandle, reason: StopReason) -> RecordingStatu
 #[tauri::command]
 pub async fn stop_recording(app: AppHandle, webview: tauri::Webview<Runtime>) -> CmdResult<RecordingStatus> {
     Ok(stop_by_user(&app, StopReason::from_label(webview.label())).await)
+}
+
+/// 文字起こしが返ったときと同じ受け口で、指定した発言を保存する。
+#[cfg(all(test, feature = "e2e"))]
+pub async fn transcript_for_test(app: &AppHandle, speaker: Speaker, text: &str) {
+    let recorder = app.state::<RecorderState>();
+    let sink = recorder.active.lock().await.as_ref().unwrap().sink.clone();
+    let at = now_ms();
+    sink.on_transcript(speaker, at, at, text.to_string());
 }
 
 /// マイクを開き直せなかったときと同じ受け口で、録音を止める。

@@ -76,6 +76,7 @@ export function App() {
 
   // 録音中に起きた問題（文字起こしの失敗・デバイスのエラーなど）を知らせる
   useEffect(() => backend.onRecordingError((e) => setNotice(toNotice(e.message))), [backend]);
+  useEffect(() => backend.onCompanionNotice(setNotice), [backend]);
 
   // 会議の自動検出でノートが作られたら一覧に加える（ウィンドウを閉じてもトレイに常駐し、録音は続く）
   useEffect(
@@ -238,6 +239,8 @@ export function App() {
             onChanged={handleChanged}
             onDelete={(id) => void deleteNote(id)}
             onOpenNote={setSelectedId}
+            onOpenSettings={() => setSettingsOpen(true)}
+            dialogOpen={settingsOpen || helpTab !== null}
             onError={(message) => setNotice(toNotice(message))}
             autoEnhance={enhanceRequestId === selectedId}
             onAutoEnhanceHandled={() => setEnhanceRequestId(null)}

@@ -523,25 +523,55 @@ impl Indexer {
                 .collect();
             (shared.enabled, notes, exclude, scope)
         };
-        // 索引を空にする・消す処理の途中は、接続を開かない
-        if !enabled || reader.blocks > 0 || !self.inner.index_path.exists() {
-            return (Vec::new(), Vec::new());
-        }
-        // 消去待ちの索引は、接続を持ち続けない（消すのを妨げないように）
-        if is_search_suspended(&self.inner.index_path) {
-            reader.index = None;
-            return (Vec::new(), Vec::new());
-        }
-        // 索引のファイルが消されて作り直されていたら、開き直す
-        if !reader.index.as_ref().is_some_and(SearchIndex::is_current) {
-            reader.index = SearchIndex::open_existing(&self.inner.index_path).ok();
-        }
-        let Some(index) = reader.index.as_ref() else {
+        let Some(index) = self.read_index(&mut reader, enabled) else {
             return (Vec::new(), Vec::new());
         };
         let hits = index.search_in(terms, &scope, limit).unwrap_or_default();
         let note_hits = if notes { index.search_notes_by(terms, &exclude, limit, note_key).unwrap_or_default() } else { Vec::new() };
         (hits, note_hits)
+    }
+
+    fn read_index<'a>(&self, reader: &'a mut Reader, enabled: bool) -> Option<&'a SearchIndex> {
+        // 索引を空にする・消す処理の途中は、接続を開かない
+        if !enabled || reader.blocks > 0 || !self.inner.index_path.exists() {
+            return None;
+        }
+        // 消去待ちの索引は、接続を持ち続けない（消すのを妨げないように）
+        if is_search_suspended(&self.inner.index_path) {
+            reader.index = None;
+            return None;
+        }
+        // 索引のファイルが消されて作り直されていたら、開き直す
+        if !reader.index.as_ref().is_some_and(SearchIndex::is_current) {
+            reader.index = SearchIndex::open_existing(&self.inner.index_path).ok();
+        }
+        reader.index.as_ref()
+    }
+
+    /// 保存結果のパスを、いまの索引とフォルダの実体で確認し、既定のアプリに渡す実際の場所を返す。
+    pub fn file_to_open(&self, path: &Path) -> Option<PathBuf> {
+        let folder = {
+            let shared = self.inner.shared.lock().unwrap();
+            shared.folders.iter().find(|folder| path.starts_with(&folder.path)).cloned()?
+        };
+        let place = folder.place.as_ref()?;
+        let root = Root::open(Path::new(&folder.path)).ok()?;
+        if !place.admits(&root) {
+            return None;
+        }
+        let real = root.real_file_path(path, Limits::default())?;
+        let mut reader = self.inner.reader.lock().unwrap();
+        let shared = self.inner.shared.lock().unwrap();
+        if shared.hidden_folders.contains(root.path())
+            || !shared.folders.iter().any(|current| current.path == folder.path && current.place == folder.place)
+        {
+            return None;
+        }
+        let index = self.read_index(&mut reader, shared.enabled)?;
+        index
+            .contains_bound_file(path, root.path(), &binding_of(place, root.id()))
+            .ok()?
+            .then(|| dunce::simplified(&real).to_path_buf())
     }
 
     /// 作業用のスレッドを止める（終わるのは待たない。最後の窓口がなくなったときは、終わるまで待つ）。
@@ -1898,6 +1928,55 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした: {:?}", indexer.status());
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    // [CMP-032]
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn opening_a_companion_file_checks_the_index_and_resolves_only_links_above_the_registered_root() {
+        fn link_dir(from: &Path, to: &Path) {
+            #[cfg(target_os = "linux")]
+            std::os::unix::fs::symlink(to, from).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(from).arg(to)
+                .output().unwrap().status.success());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("実際の場所");
+        let nested = real.join("資料").join("経理");
+        std::fs::create_dir_all(&nested).unwrap();
+        let expense = nested.join("手順.txt");
+        std::fs::write(&expense, "経費の手順").unwrap();
+        let alias = dir.path().join("上のリンク");
+        link_dir(&alias, &real);
+        let root = alias.join("資料");
+        let path = root.join("経理").join("手順.txt");
+        let indexer = Indexer::spawn(dir.path().join(INDEX_FILE_FOR_TEST), |_| {});
+        let registered = SearchFolder::register(&root).unwrap();
+        indexer.enable(vec![registered.clone()]);
+        wait_for(&indexer, "索引", |s| s.state == IndexState::Ready && s.files == 1);
+        let opened = indexer.file_to_open(&path).unwrap();
+        #[cfg(windows)]
+        assert!(!opened.as_os_str().as_encoded_bytes().starts_with(br"\\?\"));
+        let expected = std::fs::canonicalize(&expense).unwrap();
+        assert_eq!(opened.as_path(), dunce::simplified(&expected));
+
+        let unindexed = nested.join("対象外.lnk");
+        std::fs::write(&unindexed, "ショートカット").unwrap();
+        assert_eq!(indexer.file_to_open(&root.join("経理").join("対象外.lnk")), None);
+        std::fs::remove_file(&expense).unwrap();
+        assert_eq!(indexer.file_to_open(&path), None, "索引の行が残っていても開かない");
+        std::fs::remove_file(unindexed).unwrap();
+        std::fs::remove_dir(&nested).unwrap();
+        let external = dir.path().join("別の場所");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("手順.txt"), "別の資料").unwrap();
+        link_dir(&nested, &external);
+        assert_eq!(indexer.file_to_open(&path), None, "登録したフォルダより内側のリンクはたどらない");
+
+        indexer.set_folders(Vec::new());
+        assert_eq!(indexer.file_to_open(&path), None);
     }
 
     /// 開いたときに実際の場所が取れず、足したときと同じ場所かを確かめられないフォルダは、識別子と作成日時が同じでも

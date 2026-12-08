@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view, BrowserView};
+use crate::companion::limits::AiOperation;
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
 };
@@ -42,6 +43,10 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "remove_search_folder",
     "set_search_folder_no_content",
     "rebuild_search_index",
+    "get_companion_state",
+    "open_companion_file",
+    "open_companion_note",
+    "append_companion_result",
     "save_markdown",
     "list_audio_devices",
     "list_segments",
@@ -1072,6 +1077,21 @@ pub enum LogEvent {
         ms: i64,
         diagnostic: ErrorDiagnostic,
     },
+    CompanionStarted {
+        op: AiOperation,
+    },
+    CompanionFinished {
+        op: AiOperation,
+        outcome: CompanionOutcome,
+    },
+    CompanionFailed {
+        op: AiOperation,
+        diagnostic: ErrorDiagnostic,
+    },
+    CompanionSuggested,
+    CompanionStopped {
+        reason: CompanionStopReason,
+    },
     MeetingHostRegisterFailed {
         op: HostOp,
         kind: HostFailureKind,
@@ -1176,6 +1196,26 @@ fn known_ui_command(raw: Option<&str>) -> &'static str {
         .unwrap_or("other")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionOutcome {
+    Requested,
+    NotRequested,
+    Found,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionStopReason {
+    Disabled,
+    MissingApiKey,
+    AuthError,
+    Limit,
+    Paused,
+    RecordingStopped,
+}
+
 impl LogEvent {
     /// IPC（画面）から届いた入力を、許可リストで検証して [`LogEvent`] に変換する。
     /// 定義外のイベント名・欄・自由記述はここで除外する。
@@ -1247,6 +1287,7 @@ impl LogEvent {
             | Self::RecordingError { .. }
             | Self::TranscriptionFailed { .. }
             | Self::AiFailed { .. }
+            | Self::CompanionFailed { .. }
             | Self::MeetingHostRegisterFailed { .. }
             | Self::MeetingHostCleanupFailed { .. }
             | Self::UiCommandFailed { .. }
@@ -1310,6 +1351,11 @@ impl LogEvent {
             Self::AiFinished { .. } => "ai.finished",
             Self::AiCancelled { .. } => "ai.cancelled",
             Self::AiFailed { .. } => "ai.failed",
+            Self::CompanionStarted { .. } => "companion.started",
+            Self::CompanionFinished { .. } => "companion.finished",
+            Self::CompanionFailed { .. } => "companion.failed",
+            Self::CompanionSuggested => "companion.suggested",
+            Self::CompanionStopped { .. } => "companion.stopped",
             Self::MeetingHostRegisterFailed { .. } => "meeting_host.register_failed",
             Self::MeetingHostCleanupRemoved { .. } => "meeting_host.cleanup_removed",
             Self::MeetingHostCleanupDeferred { .. } => "meeting_host.cleanup_deferred",
@@ -1719,6 +1765,30 @@ impl LogEvent {
                 fields.insert("ms".into(), json!(ms));
                 insert_diagnostic(&mut fields, "errorKind", diagnostic);
             }
+            Self::CompanionStarted { op } => {
+                fields.insert("op".into(), json!(op));
+            }
+            Self::CompanionFinished { op, outcome } => {
+                fields.insert("op".into(), json!(op));
+                fields.insert("outcome".into(), json!(outcome));
+            }
+            Self::CompanionFailed { op, diagnostic } => {
+                fields.insert("op".into(), json!(op));
+                fields.insert("kind".into(), json!(diagnostic.kind));
+                if let Some(status) = diagnostic.status {
+                    fields.insert("status".into(), json!(status));
+                }
+                if let Some(code) = diagnostic.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
+                if let Some(code) = diagnostic.os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::CompanionSuggested => {}
+            Self::CompanionStopped { reason } => {
+                fields.insert("reason".into(), json!(reason));
+            }
             Self::MeetingHostRegisterFailed { op, kind } => {
                 fields.insert("op".into(), json!(op));
                 fields.insert("kind".into(), json!(kind));
@@ -2003,6 +2073,11 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "ai.finished"
             | "ai.cancelled"
             | "ai.failed"
+            | "companion.started"
+            | "companion.finished"
+            | "companion.failed"
+            | "companion.suggested"
+            | "companion.stopped"
             | "meeting_host.register_failed"
             | "meeting_host.cleanup_removed"
             | "meeting_host.cleanup_deferred"
@@ -2293,6 +2368,21 @@ fn validate_event_fields(
             copy_note_id(raw, &mut out, "noteId");
             copy_i64(raw, &mut out, "ms");
             copy_diagnostic(raw, &mut out, "errorKind");
+        }
+        "companion.started" | "companion.finished" | "companion.failed" => {
+            copy_typed::<AiOperation>(raw, &mut out, "op");
+            if event == "companion.finished" {
+                copy_typed::<CompanionOutcome>(raw, &mut out, "outcome");
+            }
+            if event == "companion.failed" {
+                copy_typed::<ErrorKind>(raw, &mut out, "kind");
+                copy_u16(raw, &mut out, "status");
+                copy_i32(raw, &mut out, "sqliteCode");
+                copy_i32(raw, &mut out, "osError");
+            }
+        }
+        "companion.stopped" => {
+            copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
         }
         "meeting_host.register_failed" => {
             copy_typed::<HostOp>(raw, &mut out, "op");
@@ -2988,5 +3078,26 @@ fn copy_digits_str(
             out.insert(key.into(), Value::String(s.clone()));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // [LOG-009][LOG-012]
+    #[test]
+    fn companion_zip_fields_accept_only_fixed_values_and_numbers() {
+        let raw = json!({
+            "op": "select", "kind": "api", "status": 403,
+            "title": "資料名", "location": "/home/example/資料.md", "utterance": "発言の本文",
+            "sqliteCode": "応答の本文",
+        });
+        let fields = validate_event_fields("companion.failed", raw.as_object().unwrap(), false);
+        assert_eq!(Value::Object(fields), json!({ "op": "select", "kind": "api", "status": 403 }));
+
+        let raw = json!({ "op": "任意の値", "outcome": "found", "target": "探すもの" });
+        let fields = validate_event_fields("companion.finished", raw.as_object().unwrap(), false);
+        assert_eq!(Value::Object(fields), json!({ "outcome": "found" }));
     }
 }

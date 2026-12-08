@@ -283,6 +283,10 @@ impl ClaudeClient {
             .send()
             .await?;
         let status = response.status();
+        // 認証で拒否されたら、応答本文を待たず、録音中の相棒を停止できるようにする。
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(CoreError::Api { service: "Anthropic", status: status.as_u16(), message: String::new() });
+        }
         let text = response.text().await?;
         if !status.is_success() {
             return Err(CoreError::Api { service: "Anthropic", status: status.as_u16(), message: api_error_message(&text) });

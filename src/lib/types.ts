@@ -127,6 +127,41 @@ export interface Segment {
   text: string;
 }
 
+export interface CompanionResult {
+  segmentId: number;
+  source: "folder" | "note";
+  title: string;
+  location: string;
+  part: string | null;
+  excerpt: string | null;
+  passage: string | null;
+  clues: string[];
+  utterance: string;
+}
+
+export type CompanionBadge = { segmentId: number } & (
+  | { state: "searching" | "notFound"; target: string }
+  | { state: "found"; result: CompanionResult }
+);
+
+export interface CompanionLive {
+  noteId: string;
+  revision: number;
+  status: "listening" | "apiKey" | "limit" | null;
+  foundCount: number;
+  badges: CompanionBadge[];
+}
+
+export interface CompanionView {
+  results: CompanionResult[];
+  live: CompanionLive | null;
+}
+
+export interface CompanionNotice {
+  message: string;
+  openSettings: boolean;
+}
+
 /** 文字起こしの区切り。文字起こしのあるノートで録音を始め直した位置 */
 export interface TranscriptBreak {
   id: number;

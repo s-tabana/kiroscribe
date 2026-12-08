@@ -1,4 +1,4 @@
-//! 会議の相棒の設定の欄: 探すフォルダの追加・外す・「中身を送らない」と、資料の索引（作り直し・状態の知らせ）。
+//! 会議の相棒の資料の索引と、画面から使うコマンド。
 //!
 //! 索引を作るのは、相棒がオンのときだけ（起動時・相棒をオンにして保存したとき・フォルダを足したとき）。
 //! オフにして保存すると、索引の作成と見張りを止めて、索引の中身を消す。探すフォルダの一覧は残す。
@@ -6,18 +6,88 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use kiroscribe_core::companion::{CompanionResult, SourceKind};
+use kiroscribe_core::notes::Note;
 use kiroscribe_core::search::store::NoteDoc;
 use kiroscribe_core::search::{overlap, IndexStatus, Indexer, NoteSource, Overlap, SearchFolder, INDEX_FILE};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::{CoreError, Database};
+use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::AppHandle;
+use crate::recording::RecorderState;
 use crate::state::AppState;
+
+pub(crate) mod live;
 
 /// 索引の状態が変わったときに画面へ送るイベント。
 pub const EVENT_SEARCH_INDEX_STATUS: &str = "search-index-status";
+pub const EVENT_COMPANION_UPDATED: &str = "companion-updated";
+pub const EVENT_COMPANION_NOTICE: &str = "companion-notice";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CompanionView {
+    results: Vec<CompanionResult>,
+    live: Option<live::LiveSnapshot>,
+}
+
+#[tauri::command]
+pub async fn get_companion_state(
+    state: State<'_, AppState>,
+    recorder: State<'_, RecorderState>,
+    note_id: String,
+) -> CmdResult<CompanionView> {
+    let live = recorder.with_companion(|active| active.map(live::LiveCompanion::snapshot)).await;
+    let results = state.db().list_companion_results(&note_id)?;
+    Ok(CompanionView { results, live })
+}
+
+#[tauri::command(async)]
+pub fn open_companion_file(
+    state: State<'_, AppState>,
+    companion: State<'_, CompanionState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<()> {
+    let missing = || CommandError("ファイルが見つかりません（移動または削除された可能性があります）".into());
+    let result = state.db().get_companion_result(&note_id, segment_id).map_err(|_| missing())?;
+    if result.source != SourceKind::Folder {
+        return Err(missing());
+    }
+    let path = companion.indexer.file_to_open(Path::new(&result.location)).ok_or_else(missing)?;
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_opened_path(&path);
+        Ok(())
+    }
+    #[cfg(not(feature = "e2e"))]
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|_| CommandError("ファイルを開けませんでした".into()))
+}
+
+#[tauri::command]
+pub fn open_companion_note(state: State<'_, AppState>, note_id: String, segment_id: i64) -> CmdResult<String> {
+    let db = state.db();
+    let result = db.get_companion_result(&note_id, segment_id)?;
+    let target = result.source_note_id().filter(|_| result.source == SourceKind::Note)
+        .ok_or_else(|| CommandError("ノートが見つかりません".into()))?;
+    Ok(db.get_note(target)?.id)
+}
+
+#[tauri::command]
+pub fn append_companion_result(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<Note> {
+    let note = state.db().append_companion_result(&note_id, segment_id)?;
+    note_saved(&app, &note_id);
+    Ok(note)
+}
 
 pub struct CompanionState {
     pub indexer: Indexer,

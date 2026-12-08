@@ -39,6 +39,8 @@ pub struct SafeSettings {
     pub language: String,
     pub transcription_model: String,
     pub claude_model: String,
+    pub companion: bool,
+    pub companion_model: String,
     /// マイクを選んであるか（`false` なら既定のマイク）
     pub input_device_selected: bool,
     pub capture_system_audio: bool,
@@ -57,6 +59,8 @@ impl SafeSettings {
             language: safe_language(&settings.language).to_string(),
             transcription_model: safe_transcription_model(&settings.transcription_model).to_string(),
             claude_model: safe_claude_model(&settings.claude_model).to_string(),
+            companion: settings.companion,
+            companion_model: safe_claude_model(&settings.companion_model).to_string(),
             input_device_selected: settings.input_device_id.is_some(),
             capture_system_audio: settings.capture_system_audio,
             my_name_set: !settings.my_name.is_empty(),
@@ -308,6 +312,8 @@ mod tests {
             language: r"C:\Users\taro\lang".into(),
             transcription_model: "custom-model-secret".into(),
             claude_model: "sk-ant-custom-model".into(),
+            companion: false,
+            companion_model: "sk-ant-companion-model".into(),
             my_name: "山田 太郎".into(),
             input_device_id: Some("USB Mic (山田)".into()),
             ..Settings::default()
@@ -316,6 +322,8 @@ mod tests {
         assert_eq!(safe.language, "other");
         assert_eq!(safe.transcription_model, "other");
         assert_eq!(safe.claude_model, "other");
+        assert!(!safe.companion);
+        assert_eq!(safe.companion_model, "other");
         assert!(safe.my_name_set);
         assert!(safe.input_device_selected);
 
@@ -323,6 +331,8 @@ mod tests {
         assert_eq!(known.language, "ja");
         assert_eq!(known.transcription_model, "gpt-transcribe");
         assert_eq!(known.claude_model, "claude-opus-5-5");
+        assert!(known.companion);
+        assert_eq!(known.companion_model, "claude-haiku-5-5");
     }
 
     /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
