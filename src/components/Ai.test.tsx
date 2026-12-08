@@ -3,8 +3,69 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { BackendContext } from "../lib/backend";
-import { createMemoryBackend } from "../lib/memoryBackend";
+import { createMemoryBackend, type StreamContext } from "../lib/memoryBackend";
 import type { Note } from "../lib/types";
+
+interface ActiveStream {
+  text: string;
+  offset: number;
+  emit: (delta: string) => void;
+  resolve: () => void;
+}
+
+/** AI 応答の進み具合を、時刻に依存せずテストから段階ごとに進める */
+function createStreamController() {
+  let active: ActiveStream | null = null;
+
+  const current = (): ActiveStream => {
+    if (!active) throw new Error("進行中の AI ストリームがありません");
+    return active;
+  };
+
+  const handler = (ctx: StreamContext) =>
+    new Promise<void>((resolve) => {
+      const entry: ActiveStream = {
+        text: ctx.text,
+        offset: 0,
+        emit: ctx.emit,
+        resolve,
+      };
+      active = entry;
+      ctx.signal.addEventListener(
+        "abort",
+        () => {
+          if (active === entry) active = null;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+
+  return {
+    handler,
+    /** まだ届けていない部分の先頭から、marker の直後まで届ける */
+    emitThrough(marker: string) {
+      const entry = current();
+      const index = entry.text.indexOf(marker, entry.offset);
+      if (index === -1) throw new Error(`ストリームの残りに "${marker}" が見つかりません`);
+      const end = index + marker.length;
+      const chunk = entry.text.slice(entry.offset, end);
+      entry.offset = end;
+      entry.emit(chunk);
+    },
+    /** 残りの文章をすべて届けて、ストリームを終える */
+    finish() {
+      const entry = current();
+      if (entry.offset < entry.text.length) {
+        const rest = entry.text.slice(entry.offset);
+        entry.offset = entry.text.length;
+        entry.emit(rest);
+      }
+      if (active === entry) active = null;
+      entry.resolve();
+    },
+  };
+}
 
 /** 生成が終わって議事録のツールバーが出るまで待つ */
 async function waitForMinutes() {
@@ -12,11 +73,17 @@ async function waitForMinutes() {
   return screen.getByRole("region", { name: "議事録" });
 }
 
-async function setup(opts: { key?: boolean; confirm?: () => boolean; streamDelayMs?: number } = {}) {
+/** 回答の生成が終わって送信ボタンに戻るまで待つ */
+async function waitForChatIdle(panel: HTMLElement) {
+  await within(panel).findByRole("button", { name: "送信" }, { timeout: 5000 });
+}
+
+async function setup(opts: { key?: boolean; confirm?: () => boolean; stream?: (ctx: StreamContext) => Promise<void> } = {}) {
   const backend = createMemoryBackend({
     seed: true,
     confirm: opts.confirm ?? (() => true),
-    streamDelayMs: opts.streamDelayMs ?? 0,
+    streamDelayMs: 0,
+    stream: opts.stream,
   });
   if (opts.key ?? true) await backend.setApiKey("anthropic", "sk-ant-test");
   render(
@@ -107,7 +174,8 @@ describe("AI 議事録", () => {
 
   it("[MIN-005][ERR-009] 生成を中止できる", async () => {
     const user = userEvent.setup();
-    const backend = await setup({ streamDelayMs: 20 });
+    const stream = createStreamController();
+    const backend = await setup({ stream: stream.handler });
     await user.click(screen.getByRole("button", { name: "議事録を作成" }));
     const minutes = await screen.findByRole("region", { name: "議事録" });
     expect(minutes).toHaveAttribute("aria-busy", "true");
@@ -126,15 +194,17 @@ describe("AI チャット", () => {
     const panel = screen.getByRole("complementary", { name: "AI チャット" });
 
     await user.click(within(panel).getByRole("button", { name: "この会議で決まったことは？" }));
-    expect(await within(panel).findByText(/リリース日は/, undefined, { timeout: 3000 })).toBeInTheDocument();
+    await waitForChatIdle(panel);
+    expect(within(panel).getByText(/リリース日は/)).toBeInTheDocument();
     const noteId = (await backend.listNotes())[0].id;
-    await waitFor(async () => expect(await backend.listChatMessages(noteId)).toHaveLength(2));
+    expect(await backend.listChatMessages(noteId)).toHaveLength(2);
 
     // 入力欄から Enter で送る
     await user.type(within(panel).getByLabelText("AI への質問"), "自分の ToDo は？{Enter}");
-    expect(await within(panel).findByText(/ToDo は 1 件/, undefined, { timeout: 3000 })).toBeInTheDocument();
+    await waitForChatIdle(panel);
+    expect(within(panel).getByText(/ToDo は 1 件/)).toBeInTheDocument();
     expect(within(panel).getByLabelText("AI への質問")).toHaveValue("");
-    await waitFor(async () => expect(await backend.listChatMessages(noteId)).toHaveLength(4));
+    expect(await backend.listChatMessages(noteId)).toHaveLength(4);
 
     await user.click(await within(panel).findByRole("button", { name: "チャットの履歴を消去" }));
     await waitFor(() => expect(within(panel).getByRole("button", { name: "相手の懸念点は？" })).toBeInTheDocument());
@@ -185,21 +255,29 @@ describe("AI 議事録: 作成のボタンと作成中の表示", () => {
 
   it("[MIN-004] 作成中は、読んでいる表示から、届いた文章を順に見せる表示に変わる（タイトル行は見せない）", async () => {
     const user = userEvent.setup();
-    await setup({ streamDelayMs: 10 });
+    const stream = createStreamController();
+    await setup({ stream: stream.handler });
 
     await user.click(screen.getByRole("button", { name: "議事録を作成" }));
     const minutes = await screen.findByRole("region", { name: "議事録" });
     expect(minutes).toHaveAttribute("aria-busy", "true");
     expect(within(minutes).getByText("メモと文字起こしを読んでいます…")).toBeInTheDocument();
 
+    // 先頭のタイトル行だけが届いた段階では、まだ読んでいる表示のまま（タイトル行は見せない）
+    act(() => stream.emitThrough("\n\n"));
+    expect(within(minutes).getByText("メモと文字起こしを読んでいます…")).toBeInTheDocument();
+    expect(within(minutes).queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
+
     // 文章が届き始めると、届いた分から表示する
-    expect(await within(minutes).findByRole("heading", { name: "概要" })).toBeInTheDocument();
+    act(() => stream.emitThrough("## 概要\n"));
+    expect(within(minutes).getByRole("heading", { name: "概要" })).toBeInTheDocument();
     expect(within(minutes).getByText("議事録を作成しています…")).toBeInTheDocument();
     expect(within(minutes).queryByText("メモと文字起こしを読んでいます…")).not.toBeInTheDocument();
     expect(within(minutes).queryByRole("heading", { name: "ToDo" })).not.toBeInTheDocument();
     // 先頭の「# タイトル」の行は表示しない
     expect(within(minutes).queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
 
+    act(() => stream.finish());
     const done = await waitForMinutes();
     expect(within(done).getByRole("heading", { name: "ToDo" })).toBeInTheDocument();
     expect(within(done).queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
@@ -282,11 +360,14 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
 
   it("[MIN-019] 作成中に別のノートへ移って戻ると、届いた文章とともに作成中の表示に戻り、終わると完成した議事録になる", async () => {
     const user = userEvent.setup();
-    const backend = await setup({ streamDelayMs: 25 });
+    const stream = createStreamController();
+    const backend = await setup({ stream: stream.handler });
     const noteId = (await backend.listNotes())[0].id;
 
     await user.click(screen.getByRole("button", { name: "議事録を作成" }));
-    await within(await screen.findByRole("region", { name: "議事録" })).findByRole("heading", { name: "概要" });
+    const initial = await screen.findByRole("region", { name: "議事録" });
+    act(() => stream.emitThrough("## 概要\n"));
+    expect(within(initial).getByRole("heading", { name: "概要" })).toBeInTheDocument();
 
     await openNote(user, "採用面談（バックエンド）");
     // 別のノートは、作成中の表示にならない
@@ -303,6 +384,7 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
     expect(screen.getByRole("tab", { name: "議事録" })).toHaveAttribute("aria-selected", "true");
 
     // 終わると、完成した議事録に切り替わる
+    act(() => stream.finish());
     const done = await waitForMinutes();
     expect(done).toHaveAttribute("aria-busy", "false");
     expect(within(done).getByText("リリース日は 12月5日で確定。")).toBeInTheDocument();
@@ -314,13 +396,17 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
 
   it("[MIN-019] 作成は別のノートを開いている間も続いて保存され、終わってから戻ると完成した議事録を表示する", async () => {
     const user = userEvent.setup();
-    const backend = await setup({ streamDelayMs: 5 });
+    const stream = createStreamController();
+    const backend = await setup({ stream: stream.handler });
     const noteId = (await backend.listNotes())[0].id;
 
     await user.click(screen.getByRole("button", { name: "議事録を作成" }));
     await screen.findByRole("region", { name: "議事録" });
     await openNote(user, "採用面談（バックエンド）");
+    expect((await backend.getNote(noteId)).enhancedNotes).toBeNull();
 
+    // 別のノートを開いている間に作成が終わる
+    act(() => stream.finish());
     await waitFor(async () => expect((await backend.getNote(noteId)).enhancedNotes).not.toBeNull(), { timeout: 5000 });
     // 一覧のプレビューも、議事録のものに変わる
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
@@ -390,11 +476,13 @@ describe("AI チャット: 入力と中止", () => {
 
     await user.click(within(panel).getByRole("button", { name: "送信" }));
     expect(send).toHaveBeenCalledExactlyOnceWith(noteId, "決まったことは？\n期限も教えて");
-    expect(await within(panel).findByText(/リリース日は/, undefined, { timeout: 3000 })).toBeInTheDocument();
+    await waitForChatIdle(panel);
+    expect(within(panel).getByText(/リリース日は/)).toBeInTheDocument();
   });
 
   it("[CHT-006] 回答の作成中に中止でき、知らせは出さず、回答は保存しない", async () => {
-    const { user, backend, noteId, panel, input } = await openChat({ streamDelayMs: 30 });
+    const stream = createStreamController();
+    const { user, backend, noteId, panel, input } = await openChat({ stream: stream.handler });
 
     await user.type(input, "決まったことは？{Enter}");
     await user.click(await within(panel).findByRole("button", { name: "中止" }));
@@ -408,7 +496,8 @@ describe("AI チャット: 入力と中止", () => {
   });
 
   it("[CHT-005] 中止した質問は履歴に残さず、送り直しても同じ質問が 2 つ並ばない", async () => {
-    const { user, backend, noteId, panel, input } = await openChat({ streamDelayMs: 30 });
+    const stream = createStreamController();
+    const { user, backend, noteId, panel, input } = await openChat({ stream: stream.handler });
 
     await user.type(input, "決まったことは？{Enter}");
     await user.click(await within(panel).findByRole("button", { name: "中止" }));
@@ -421,18 +510,23 @@ describe("AI チャット: 入力と中止", () => {
 
     // そのまま送り直すと、質問と回答が 1 つずつ並ぶ
     await user.click(within(panel).getByRole("button", { name: "送信" }));
-    await waitFor(async () => expect((await backend.listChatMessages(noteId)).map((m) => m.role)).toEqual(["user", "assistant"]), {
-      timeout: 5000,
-    });
+    await within(panel).findByRole("button", { name: "中止" });
+    act(() => stream.finish());
+    await waitForChatIdle(panel);
+    expect((await backend.listChatMessages(noteId)).map((m) => m.role)).toEqual(["user", "assistant"]);
     expect(within(panel).getAllByText("決まったことは？", { selector: ".chat-message p" })).toHaveLength(1);
   });
 
   it("[CHT-014] 回答の作成中にパネルを閉じて開き直しても、作成中の表示に戻り、終わると回答が出る", async () => {
-    const { user, backend, noteId, input } = await openChat({ streamDelayMs: 40 });
+    const stream = createStreamController();
+    const { user, backend, noteId, input } = await openChat({ stream: stream.handler });
 
     await user.type(input, "決まったことは？{Enter}");
     let panel = screen.getByRole("complementary", { name: "AI チャット" });
     await within(panel).findByRole("button", { name: "中止" });
+    expect(within(panel).getByText("考えています…")).toBeInTheDocument();
+    act(() => stream.emitThrough("2 点です。"));
+    expect(within(panel).getByText("決まったことは次の 2 点です。")).toBeInTheDocument();
 
     // 作成中にパネルを閉じて、開き直す
     await user.click(within(panel).getByRole("button", { name: "パネルを閉じる" }));
@@ -440,14 +534,16 @@ describe("AI チャット: 入力と中止", () => {
     await user.click(screen.getByRole("button", { name: "AI チャット" }));
     panel = screen.getByRole("complementary", { name: "AI チャット" });
 
-    // 質問が 1 つと、作成中の表示（それまでに届いた分、または「考えています…」）が出て、中止もできる
+    // 質問が 1 つと、それまでに届いた回答と中止ボタンが出る
     expect(await within(panel).findByRole("button", { name: "中止" })).toBeInTheDocument();
+    expect(within(panel).getByText("決まったことは次の 2 点です。")).toBeInTheDocument();
     expect(within(panel).getAllByText("決まったことは？", { selector: ".chat-message p" })).toHaveLength(1);
     expect(within(panel).queryByRole("button", { name: "送信" })).not.toBeInTheDocument();
 
     // 終わると、開き直さなくても回答が出る
-    expect(await within(panel).findByText(/リリース日は/, undefined, { timeout: 5000 })).toBeInTheDocument();
-    expect(await within(panel).findByRole("button", { name: "送信" })).toBeInTheDocument();
+    act(() => stream.finish());
+    await waitForChatIdle(panel);
+    expect(within(panel).getByText(/リリース日は/)).toBeInTheDocument();
     expect(within(panel).getAllByText("決まったことは？", { selector: ".chat-message p" })).toHaveLength(1);
     expect((await backend.listChatMessages(noteId)).map((m) => m.role)).toEqual(["user", "assistant"]);
     // 入力欄は空のまま（回答をもらえたので、質問を戻さない）
@@ -455,7 +551,8 @@ describe("AI チャット: 入力と中止", () => {
   });
 
   it("[CHT-014] パネルを閉じているあいだに回答をもらえなかった質問は、開き直したときに入力欄へ戻る", async () => {
-    const { user, backend, noteId, input } = await openChat({ streamDelayMs: 40 });
+    const stream = createStreamController();
+    const { user, backend, noteId, input } = await openChat({ stream: stream.handler });
 
     await user.type(input, "決まったことは？{Enter}");
     let panel = screen.getByRole("complementary", { name: "AI チャット" });
@@ -476,7 +573,8 @@ describe("AI チャット: 入力と中止", () => {
   });
 
   it("[CHT-010] 回答の作成中は、次の質問を送れない", async () => {
-    const { user, backend, noteId, send, panel, input } = await openChat({ streamDelayMs: 30 });
+    const stream = createStreamController();
+    const { user, backend, noteId, send, panel, input } = await openChat({ stream: stream.handler });
 
     await user.type(input, "決まったことは？{Enter}");
     await within(panel).findByRole("button", { name: "中止" });
@@ -484,7 +582,9 @@ describe("AI チャット: 入力と中止", () => {
     await user.type(input, "自分の ToDo は？{Enter}");
 
     expect(send).toHaveBeenCalledTimes(1);
-    await backend.cancelAi(noteId, "chat");
+    await act(async () => {
+      await backend.cancelAi(noteId, "chat");
+    });
     await within(panel).findByRole("button", { name: "送信" });
   });
 
@@ -493,10 +593,11 @@ describe("AI チャット: 入力と中止", () => {
 
     await user.type(input, "**決まった**ことは？{Enter}");
 
-    const emphasis = await within(panel).findByText("12月5日", undefined, { timeout: 3000 });
+    await waitForChatIdle(panel);
+    const emphasis = within(panel).getByText("12月5日");
     expect(emphasis.tagName).toBe("STRONG");
     expect(within(panel).getByText("**決まった**ことは？")).toBeInTheDocument();
-    await waitFor(() => expect(within(panel).getAllByRole("listitem")).toHaveLength(2), { timeout: 3000 });
+    expect(within(panel).getAllByRole("listitem")).toHaveLength(2);
   });
 });
 

@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, ConfirmWithdrawReason, LogEvent, RecordingStartOp,
-    SafeNoteId, StopReasonKind, StreamRebuildReason,
+    safe_language, safe_transcription_model, ConfirmWithdrawReason, DeferCancelReason, LogEvent,
+    RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
-use kiroscribe_core::error::{ErrorDiagnostic, ErrorKind};
+use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recorder::{
     RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
@@ -22,7 +22,10 @@ use kiroscribe_core::transcript::{Segment, Speaker, TranscriptBreak};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
-use crate::background::{popup_recording_stopped, recording_changed, show_popup, PopupPayload, MAIN_LABEL, POPUP_LABEL};
+use crate::background::{
+    popup_recording_stopped, recording_changed, show_popup, BackgroundState, PopupPayload,
+    MAIN_LABEL, POPUP_LABEL,
+};
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
@@ -96,6 +99,8 @@ struct ActiveRecording {
     stats: Arc<TranscriptionStats>,
     /// 文字起こしのあるノートで始めた録音なら、そのときに足した区切りの ID
     resumed_break: Option<i64>,
+    /// 録音中・仕上げ中に API キーの誤り（HTTP 401・403）が起きたときの通知文
+    auth_error: Arc<Mutex<Option<String>>>,
     /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
     #[cfg(test)]
     sink: Arc<TauriSink>,
@@ -127,11 +132,54 @@ impl ActiveRecording {
     }
 }
 
-/// 同時に録音できるのは 1 ノートだけ。
+/// 仕上げ中の録音。
+struct FinishingRecording {
+    note_id: String,
+    /// この停止の仕上げが終わったあと、仕上げ中に保留した会議の開始判定を行ってよいか。
+    allows_deferred_start: bool,
+    /// 仕上げ中の録音と `TauriSink` を一意に結びつける共有枠（同じノートの別録音と取り違えない）。
+    auth_error: Arc<Mutex<Option<String>>>,
+}
+
 #[derive(Default)]
+struct FinishingState {
+    current: Option<FinishingRecording>,
+    /// 録音の開始・仕上げ完了のたびに 1 増やす世代番号（開始判定の保留と完了通知・新規録音の競合を防ぐ）。
+    generation: u64,
+}
+
+/// 録音の現在の活動状態（会議の自動検出が、見送りか仕上げ待ちかを決めるために使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordingActivity {
+    Idle {
+        generation: u64,
+    },
+    /// 録音中または一時停止中
+    Active,
+    /// 停止後の文字起こしを仕上げ中
+    Finishing {
+        generation: u64,
+        allows_deferred_start: bool,
+    },
+}
+
+/// 同時に録音できるのは 1 ノートだけ。
 pub struct RecorderState {
     active: tokio::sync::Mutex<Option<ActiveRecording>>,
-    finishing: Mutex<Option<String>>,
+    finishing: Mutex<FinishingState>,
+    /// 仕上げ中かどうかを通知するチャネル（`true` が仕上げ中、`false` が完了済み）。
+    finishing_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for RecorderState {
+    fn default() -> Self {
+        let (finishing_tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            active: tokio::sync::Mutex::new(None),
+            finishing: Mutex::new(FinishingState::default()),
+            finishing_tx,
+        }
+    }
 }
 
 /// 確かめた結果（[`RecorderState::check`]）。
@@ -154,10 +202,46 @@ pub enum Answer<T> {
 impl RecorderState {
     /// 録音中（または仕上げ中）のノート ID。
     pub async fn busy_note_id(&self) -> Option<String> {
-        if let Some(active) = self.active.lock().await.as_ref() {
+        let active = self.active.lock().await;
+        if let Some(active) = active.as_ref() {
             return Some(active.note_id.clone());
         }
-        self.finishing.lock().unwrap().clone()
+        self.finishing
+            .lock()
+            .unwrap()
+            .current
+            .as_ref()
+            .map(|finishing| finishing.note_id.clone())
+    }
+
+    /// 録音の現在の活動状態（録音・一時停止中、仕上げ中、待機中）と世代番号。
+    pub(crate) async fn activity(&self) -> RecordingActivity {
+        let active = self.active.lock().await;
+        if active.is_some() {
+            return RecordingActivity::Active;
+        }
+        let finishing = self.finishing.lock().unwrap();
+        match finishing.current.as_ref() {
+            Some(current) => RecordingActivity::Finishing {
+                generation: finishing.generation,
+                allows_deferred_start: current.allows_deferred_start,
+            },
+            None => RecordingActivity::Idle {
+                generation: finishing.generation,
+            },
+        }
+    }
+
+    /// いまも世代 `generation` の仕上げが続いているか。
+    pub(crate) fn is_finishing_generation(&self, generation: u64) -> bool {
+        let finishing = self.finishing.lock().unwrap();
+        finishing.current.is_some() && finishing.generation == generation
+    }
+
+    /// 仕上げ中なら、完了するまで待つ。仕上げ中でなければすぐ戻る。
+    pub(crate) async fn wait_until_finished(&self) {
+        let mut rx = self.finishing_tx.subscribe();
+        let _ = rx.wait_for(|&finishing| !finishing).await;
     }
 
     /// 長い録音で、会議が続いているかを確かめる（数秒ごとに呼ぶ）。確認を出す・止める・取り下げるときだけ、
@@ -184,7 +268,9 @@ impl RecorderState {
             action,
             deadline: recording.check.deadline(),
         };
-        let taken = matches!(action, CheckAction::Stop(_)).then(|| self.take(&mut active)).flatten();
+        let taken = matches!(action, CheckAction::Stop(_))
+            .then(|| self.take(&mut active, StopReason::CheckUnanswered))
+            .flatten();
         on_step(&step);
         Some((step, taken))
     }
@@ -216,7 +302,7 @@ impl RecorderState {
     pub(crate) async fn take_for_answer(&self, note_id: &str, deadline: i64) -> Answer<TakenRecording> {
         let mut active = self.active.lock().await;
         if active.as_ref().is_some_and(|recording| recording.asks(note_id, deadline)) {
-            if let Some(taken) = self.take(&mut active) {
+            if let Some(taken) = self.take(&mut active, StopReason::CheckStop) {
                 return Answer::Applied(taken);
             }
         }
@@ -225,16 +311,46 @@ impl RecorderState {
         }
     }
 
+    /// 指定した会議アプリの自動録音が続いていれば、録音のロックの中で取り出して仕上げ中にする（仕上げは [`finish_stop`] で行う）。
+    pub(crate) async fn take_auto_for_meeting(&self, meeting: MeetingApp) -> AutoTake {
+        let mut active = self.active.lock().await;
+        match active.as_ref().and_then(|recording| recording.auto) {
+            None => AutoTake::NoAutoRecording,
+            Some(auto) if auto != meeting => AutoTake::OtherMeeting(auto),
+            Some(_) => match self.take(&mut active, StopReason::MeetingEnded) {
+                Some(taken) => AutoTake::Taken(taken),
+                None => AutoTake::NoAutoRecording,
+            },
+        }
+    }
+
     /// 録音を取り出し、仕上げ中にする（録音のロックを持ったまま呼ぶ。録音中でも仕上げ中でもない間ができないように）。
-    fn take(&self, active: &mut Option<ActiveRecording>) -> Option<TakenRecording> {
+    fn take(&self, active: &mut Option<ActiveRecording>, reason: StopReason) -> Option<TakenRecording> {
         let recording = active.take()?;
-        *self.finishing.lock().unwrap() = Some(recording.note_id.clone());
+        let mut finishing = self.finishing.lock().unwrap();
+        let auth_failed = recording
+            .auth_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some();
+        finishing.current = Some(FinishingRecording {
+            note_id: recording.note_id.clone(),
+            allows_deferred_start: !auth_failed && allows_deferred_start(reason),
+            auth_error: Arc::clone(&recording.auth_error),
+        });
+        self.finishing_tx.send_replace(true);
         Some(TakenRecording(recording))
     }
 
     fn busy_with(&self, active: &Option<ActiveRecording>, note_id: &str) -> bool {
         active.as_ref().is_some_and(|recording| recording.note_id == note_id)
-            || self.finishing.lock().unwrap().as_deref() == Some(note_id)
+            || self
+                .finishing
+                .lock()
+                .unwrap()
+                .current
+                .as_ref()
+                .is_some_and(|finishing| finishing.note_id == note_id)
     }
 
     /// 録音を `ms` だけ前に始めたことにする（長い録音を確かめるテスト用。話した時刻は動かさない）。
@@ -261,12 +377,13 @@ impl RecorderState {
     }
 
     pub async fn status(&self) -> RecordingStatus {
-        if let Some(active) = self.active.lock().await.as_ref() {
+        let active = self.active.lock().await;
+        if let Some(active) = active.as_ref() {
             return active.status();
         }
-        match self.finishing.lock().unwrap().clone() {
-            Some(note_id) => RecordingStatus {
-                note_id: Some(note_id),
+        match self.finishing.lock().unwrap().current.as_ref() {
+            Some(finishing) => RecordingStatus {
+                note_id: Some(finishing.note_id.clone()),
                 state: RecordingState::Finishing,
                 ..RecordingStatus::idle()
             },
@@ -348,6 +465,7 @@ struct TauriSink {
     app: AppHandle,
     note_id: String,
     last_speech: Arc<AtomicI64>,
+    auth_error: Arc<Mutex<Option<String>>>,
 }
 
 impl RecorderSink for TauriSink {
@@ -415,7 +533,14 @@ impl RecorderSink for TauriSink {
         );
     }
 
-    fn on_stream_rebuilt(&self, speaker: Speaker, reason: &str, restored: bool) {
+    fn on_stream_rebuilt(
+        &self,
+        speaker: Speaker,
+        reason: &str,
+        restored: bool,
+        audio_error_kind: Option<AudioErrorKind>,
+        os_error: Option<i32>,
+    ) {
         let reason = StreamRebuildReason::parse(reason).unwrap_or(StreamRebuildReason::StreamError);
         crate::debug::record(
             &self.app,
@@ -424,6 +549,8 @@ impl RecorderSink for TauriSink {
                 speaker,
                 reason,
                 ok: restored,
+                audio_error_kind,
+                os_error,
             },
         );
     }
@@ -465,11 +592,11 @@ impl RecorderSink for TauriSink {
         let app = self.app.clone();
         let note_id = self.note_id.clone();
         tauri::async_runtime::spawn(async move {
-            let Some(stopped) = stop_active(&app, Some(&note_id), StopReason::DeviceLost).await else {
-                return;
-            };
-            // ポップアップが録音中のままだと、止まったあとも録音が続いているように見える。
-            popup_recording_stopped(&app, &stopped.note_id);
+            stop_active_with(&app, Some(&note_id), StopReason::DeviceLost, |stopped| {
+                // ポップアップが録音中のままだと、止まったあとも録音が続いているように見える。
+                popup_recording_stopped(&app, &stopped.note_id);
+            })
+            .await;
         });
     }
 
@@ -484,25 +611,44 @@ impl RecorderSink for TauriSink {
 
     fn on_auth_error_reported(&self, message: String, report: RecordingErrorReport) {
         self.on_error_reported(message.clone(), report);
+        {
+            let mut slot = self
+                .auth_error
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            slot.get_or_insert(message);
+        }
         let app = self.app.clone();
-        let note_id = self.note_id.clone();
+        let auth_error = Arc::clone(&self.auth_error);
+        // すでに仕上げ中だった録音で認証エラーが起きたときは、保留中の開始判定も取り消す
+        let cancelled_finishing = self
+            .app
+            .try_state::<RecorderState>()
+            .is_some_and(|recorder| {
+                let mut finishing = recorder.finishing.lock().unwrap();
+                match finishing.current.as_mut() {
+                    Some(current) if Arc::ptr_eq(&current.auth_error, &self.auth_error) => {
+                        current.allows_deferred_start = false;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        if cancelled_finishing {
+            crate::meeting_watch::cancel_deferred_start(&self.app, DeferCancelReason::AuthError);
+        }
         // ここは文字起こしの処理の中なので、止めるのは別のタスクに任せる（停止は、この処理が終わるのを待つ）
         tauri::async_runtime::spawn(async move {
-            let Some(stopped) = stop_active(&app, Some(&note_id), StopReason::AuthError).await else {
-                return;
-            };
-            match stopped.auto {
-                // 自動で始めた録音なら、ポップアップでも知らせる（メインウィンドウを閉じていても分かるように）
-                Some(meeting) => show_popup(
-                    &app,
-                    PopupPayload::Error {
-                        app: meeting.label().into(),
-                        message,
-                    },
-                ),
-                // 手動の録音で、会議が終わったかの確認を出していたら、停止の表示にする（答えられない確認を残さない）
-                None => popup_recording_stopped(&app, &stopped.note_id),
-            }
+            stop_active_matching(
+                &app,
+                |current| Arc::ptr_eq(&current.auth_error, &auth_error),
+                StopReason::AuthError,
+                |stopped| {
+                    // 手動の録音で、会議が終わったかの確認を出していたら、停止の表示にする（答えられない確認を残さない）
+                    popup_recording_stopped(&app, &stopped.note_id);
+                },
+            )
+            .await;
         });
     }
 }
@@ -596,7 +742,7 @@ async fn start_inner(
             diagnostic: ErrorDiagnostic::only(ErrorKind::AlreadyRecording),
         });
     }
-    if recorder.finishing.lock().unwrap().is_some() {
+    if recorder.finishing.lock().unwrap().current.is_some() {
         return Err(StartFailure {
             command: CommandError(
                 "前の録音の文字起こしを仕上げています。少し待ってから開始してください".into(),
@@ -635,10 +781,12 @@ async fn start_inner(
         stats: stats.clone(),
     });
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
+    let auth_error = Arc::new(Mutex::new(None));
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         note_id: note_id.clone(),
         last_speech: last_speech.clone(),
+        auth_error: Arc::clone(&auth_error),
     });
     #[cfg(test)]
     let sink_for_test = Arc::clone(&sink);
@@ -699,12 +847,23 @@ async fn start_inner(
         check: RecordingCheck::default(),
         stats,
         resumed_break: resumed_break.map(|added| added.id),
+        auth_error,
         #[cfg(test)]
         sink: sink_for_test,
     };
     let status = recording.status();
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
+    {
+        let mut finishing = recorder.finishing.lock().unwrap();
+        finishing.generation = finishing.generation.wrapping_add(1);
+    }
+    if auto.is_none() {
+        crate::meeting_watch::cancel_deferred_start(
+            app,
+            DeferCancelReason::ManualRecordingStarted,
+        );
+    }
     *active = Some(recording);
     emit_status(app, &status);
     Ok(status)
@@ -855,30 +1014,135 @@ pub struct Stopped {
 /// 止めるために取り出した録音（録音のロックの中で取り出し、仕上げ中にしてある）。
 pub(crate) struct TakenRecording(ActiveRecording);
 
+impl TakenRecording {
+    pub(crate) fn note_id(&self) -> &str {
+        &self.0.note_id
+    }
+}
+
+/// 会議の終了で自動録音を止めるときに取り出した結果（[`RecorderState::take_auto_for_meeting`]）。
+pub(crate) enum AutoTake {
+    Taken(TakenRecording),
+    NoAutoRecording,
+    OtherMeeting(MeetingApp),
+}
+
+/// この停止理由の仕上げ完了後に、仕上げ中に保留した会議の開始判定を行ってよいか。
+/// アプリの終了と API キーの誤りによる停止では、終了の妨げやエラーの繰り返しを防ぐため行わない。
+pub(crate) fn allows_deferred_start(reason: StopReason) -> bool {
+    if matches!(reason, StopReason::AppQuit | StopReason::AuthError) {
+        return false;
+    }
+    #[cfg(test)]
+    if reason == StopReason::TestHarness {
+        return false;
+    }
+    true
+}
+
+/// 自動で始めた録音の認証エラーをポップアップで知らせてよいか（アプリの終了中は出さない）。
+fn should_show_auth_error_popup(app: &AppHandle, reason: StopReason) -> bool {
+    if reason == StopReason::AppQuit {
+        return false;
+    }
+    #[cfg(test)]
+    if reason == StopReason::TestHarness {
+        return false;
+    }
+    !app.try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting())
+}
+
 /// 録音を止め、残りの文字起こしが終わるまで待つ。録音していなければ `None`。
 /// `only_note` を渡したときは、そのノートの録音だけを止める（その間に始まった別のノートの録音には触れない）。
 /// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
 pub async fn stop_active(app: &AppHandle, only_note: Option<&str>, reason: StopReason) -> Option<Stopped> {
+    stop_active_with(app, only_note, reason, |_| {}).await
+}
+
+async fn stop_active_with(
+    app: &AppHandle,
+    only_note: Option<&str>,
+    reason: StopReason,
+    on_stopped: impl FnOnce(&Stopped),
+) -> Option<Stopped> {
+    stop_active_matching(
+        app,
+        |current| only_note.is_none_or(|note_id| note_id == current.note_id),
+        reason,
+        on_stopped,
+    )
+    .await
+}
+
+async fn stop_active_matching(
+    app: &AppHandle,
+    matches: impl FnOnce(&ActiveRecording) -> bool,
+    reason: StopReason,
+    on_stopped: impl FnOnce(&Stopped),
+) -> Option<Stopped> {
     let recorder = app.state::<RecorderState>();
     let taken = {
         let mut active = recorder.active.lock().await;
-        let matches = active
-            .as_ref()
-            .is_some_and(|current| only_note.is_none_or(|note_id| note_id == current.note_id));
-        if matches {
-            recorder.take(&mut active)
+        if active.as_ref().is_some_and(matches) {
+            recorder.take(&mut active, reason)
         } else {
             None
         }
     }?;
-    Some(finish_stop(app, taken, reason).await)
+    Some(finish_stop(app, taken, reason, on_stopped).await)
+}
+
+/// `finish_stop` が途中で中断・パニックしても、仕上げ中の状態と完了待ちの通知を片づける。
+struct FinishingGuard<'a> {
+    recorder: &'a RecorderState,
+    armed: bool,
+}
+
+impl<'a> FinishingGuard<'a> {
+    fn new(recorder: &'a RecorderState) -> Self {
+        Self {
+            recorder,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FinishingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut finishing = self
+                .recorder
+                .finishing
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            finishing.current = None;
+            finishing.generation = finishing.generation.wrapping_add(1);
+            self.recorder.finishing_tx.send_replace(false);
+        }
+    }
 }
 
 /// 取り出した録音を止め、残りの文字起こしが終わるまで待つ。
+/// `on_stopped` は、仕上げ中を解除して次の会議の自動録音が始まり得る状態に戻す直前に呼ぶ
+/// （停止のポップアップ更新が、次の会議のポップアップと前後しないようにする）。
 /// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
-pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording, reason: StopReason) -> Stopped {
+pub(crate) async fn finish_stop(
+    app: &AppHandle,
+    taken: TakenRecording,
+    reason: StopReason,
+    on_stopped: impl FnOnce(&Stopped),
+) -> Stopped {
     let recorder = app.state::<RecorderState>();
+    let mut finishing_guard = FinishingGuard::new(&recorder);
     let TakenRecording(recording) = taken;
+    if let Some(meeting) = recording.auto {
+        crate::meeting_watch::on_auto_recording_stopped(app, meeting, reason);
+    }
     emit_status(app, &recorder.status().await);
 
     let stopped = Stopped {
@@ -919,15 +1183,59 @@ pub(crate) async fn finish_stop(app: &AppHandle, taken: TakenRecording, reason: 
     // 止めたノートを、残りの文字起こしまで含めて過去のノートの索引に入れ直す。仕上げ中のうちに行う
     // （仕上げ中は次の録音を始められないので、同じノートの録音をすぐに始め直しても、そちらを検索に戻さない）
     crate::companion::recording_stopped(app, &stopped.note_id);
-    *recorder.finishing.lock().unwrap() = None;
-    emit_status(app, &recorder.status().await);
+    let auth_error = recording
+        .auth_error
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    // 停止のポップアップ更新を仕上げ中のうちに行い、次の会議の自動録音が始まってポップアップを上書きするのと前後しないようにする
+    // 自動で始めた録音で仕上げ中を含め API キーの誤り（HTTP 401・403）が起きたときは、
+    // ポップアップにも同じ文と「設定を開く」を表示する（TRN-014・POP-006）
+    if let (Some(meeting), Some(message)) = (stopped.auto, auth_error.as_ref()) {
+        if should_show_auth_error_popup(app, reason) {
+            show_popup(
+                app,
+                PopupPayload::Error {
+                    app: meeting.label().into(),
+                    message: message.clone(),
+                },
+            );
+        }
+    } else {
+        on_stopped(&stopped);
+    }
+    let effective_reason = {
+        // 録音のロックの中で仕上げ中を解除して Idle を通知する（直後に始まる次の録音の通知と前後しないように）
+        let _active = recorder.active.lock().await;
+        let effective_reason = {
+            let mut finishing = recorder.finishing.lock().unwrap();
+            let disallowed = finishing
+                .current
+                .as_ref()
+                .is_some_and(|current| !current.allows_deferred_start);
+            finishing.current = None;
+            finishing.generation = finishing.generation.wrapping_add(1);
+            if (disallowed || auth_error.is_some()) && allows_deferred_start(reason) {
+                StopReason::AuthError
+            } else {
+                reason
+            }
+        };
+        emit_status(app, &RecordingStatus::idle());
+        finishing_guard.disarm();
+        recorder.finishing_tx.send_replace(false);
+        effective_reason
+    };
+    crate::meeting_watch::on_recording_finished(app, effective_reason);
     stopped
 }
 
-/// 録音を止め、残りの文字起こしが終わるまで待ってから、いまの状態を返す。
+/// 録音中なら止めて、残りの文字起こしが終わるまで待つ。すでに仕上げ中のときも完了を待ってから、いまの状態を返す。
 /// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
 pub async fn stop_now(app: &AppHandle, reason: StopReason) -> RecordingStatus {
-    stop_active(app, None, reason).await;
+    if stop_active(app, None, reason).await.is_none() {
+        app.state::<RecorderState>().wait_until_finished().await;
+    }
     app.state::<RecorderState>().status().await
 }
 
@@ -935,9 +1243,10 @@ pub async fn stop_now(app: &AppHandle, reason: StopReason) -> RecordingStatus {
 /// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
 /// ポップアップがその録音を知らせていたら（自動で始めた録音・会議が終わったかの確認）、停止の表示にする。
 pub async fn stop_by_user(app: &AppHandle, reason: StopReason) -> RecordingStatus {
-    if let Some(stopped) = stop_active(app, None, reason).await {
+    stop_active_with(app, None, reason, |stopped| {
         popup_recording_stopped(app, &stopped.note_id);
-    }
+    })
+    .await;
     app.state::<RecorderState>().status().await
 }
 
@@ -957,6 +1266,17 @@ pub async fn lose_microphone_for_test(app: &AppHandle) {
     sink.on_capture_failed(
         "自分の音声デバイスを開き直せなかったため、録音を停止しました: 開き直せません".into(),
     );
+}
+
+/// API キーの誤りで止まるときと同じ受け口で、録音を止める。
+#[cfg(all(test, feature = "e2e"))]
+pub async fn fail_auth_for_test(app: &AppHandle) {
+    let sink = {
+        let recorder = app.state::<RecorderState>();
+        let active = recorder.active.lock().await;
+        Arc::clone(&active.as_ref().expect("録音中").sink)
+    };
+    sink.on_auth_error("文字起こしを停止しました。API キーを確認してください（HTTP 401）".into());
 }
 
 #[cfg(test)]
@@ -992,6 +1312,33 @@ mod tests {
         assert_eq!(unique.len(), texts.len(), "{texts:?}");
         for (reason, text) in named {
             assert_eq!(reason.as_str(), text);
+        }
+    }
+
+    /// アプリの終了と API キーの誤りによる停止では、仕上げ完了後に保留した会議の開始を行わない。
+    // [MTG-013]
+    #[test]
+    fn deferred_start_is_allowed_except_for_app_quit_and_auth_error() {
+        use super::allows_deferred_start;
+
+        for allowed in [
+            StopReason::UserMain,
+            StopReason::UserTray,
+            StopReason::UserPopup,
+            StopReason::UserOther,
+            StopReason::MeetingEnded,
+            StopReason::CheckStop,
+            StopReason::CheckUnanswered,
+            StopReason::DeviceLost,
+        ] {
+            assert!(allows_deferred_start(allowed), "{allowed:?}");
+        }
+        for disallowed in [
+            StopReason::AppQuit,
+            StopReason::AuthError,
+            StopReason::TestHarness,
+        ] {
+            assert!(!allows_deferred_start(disallowed), "{disallowed:?}");
         }
     }
 }

@@ -650,7 +650,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::error::{CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+    use crate::error::{
+        AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+    };
 
     fn at(text: &str) -> DateTime<Local> {
         DateTime::parse_from_rfc3339(text)
@@ -1050,7 +1052,7 @@ mod tests {
                     note_id: SafeNoteId::from_raw(sample),
                     auto: None,
                     op: RecordingStartOp::LoadNote,
-                    diagnostic: ErrorDiagnostic::from_core(&CoreError::Audio(sample.to_string())),
+                    diagnostic: ErrorDiagnostic::from_core(&CoreError::audio(sample)),
                 },
             );
             // 3. 起動失敗（SQLite / IO のエラーメッセージにパスが含まれる場合）
@@ -1502,5 +1504,251 @@ mod tests {
         let after = stable_fields(&fields);
         assert_ne!(after, before);
         assert_eq!(after["captureSessions"]["sessions"][0]["name"], "other");
+    }
+
+    /// 録音開始の失敗は、操作と OS の番号だけを残し、装置のパスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn recording_start_failure_keeps_the_audio_op_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::audio_with(
+            r"自分の音声を開けません: C:\Users\taro\device",
+            AudioOp::OpenMic,
+            Some(5),
+            None,
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\device"),
+                auto: None,
+                op: RecordingStartOp::LoadNote,
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "recording.start_failed");
+        assert_eq!(line["fields"]["kind"], "audio");
+        assert_eq!(line["fields"]["audioOp"], "openMic");
+        assert_eq!(line["fields"]["osError"], 5);
+        assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("audioErrorKind").is_none(), "{line}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("device"), "{written}");
+    }
+
+    /// cpal が分けたエラーは、種類と文末の OS の番号を残し、装置のパスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn classified_audio_error_keeps_the_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::audio_with(
+            r"自分の音声を開けません: C:\Users\taro\mic is in use. (os error -2004885494)",
+            AudioOp::OpenMic,
+            Some(-2004885494),
+            Some(AudioErrorKind::DeviceBusy),
+        );
+        let diagnostic = ErrorDiagnostic::from_core(&err);
+        log.record_at(
+            now,
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw("note"),
+                auto: None,
+                op: crate::debug_log_schema::RecordingStartOp::StartSession,
+                diagnostic,
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw("note"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::MicLost,
+                    Some(crate::transcript::Speaker::Me),
+                    diagnostic,
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.start_failed");
+        assert_eq!(lines[0]["fields"]["kind"], "audio");
+        assert_eq!(lines[0]["fields"]["audioOp"], "openMic");
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["event"], "recording.error");
+        assert_eq!(lines[1]["fields"]["kind"], "micLost");
+        assert_eq!(lines[1]["fields"]["cause"], "audio");
+        assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
+    }
+
+    /// ストリームの作り直しは、畳む前の cpal の種類と OS の番号を残し、装置のパスは残さない。
+    /// 既定の装置が変わったときは、cpal のエラーが無いのでこの二つを書かない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn a_stream_rebuild_keeps_the_cpal_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\mic"),
+                speaker: crate::transcript::Speaker::Me,
+                reason: StreamRebuildReason::StreamError,
+                ok: true,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004885494),
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw("note"),
+                speaker: crate::transcript::Speaker::Them,
+                reason: StreamRebuildReason::DefaultDeviceChanged,
+                ok: true,
+                audio_error_kind: None,
+                os_error: None,
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.stream_rebuilt");
+        assert_eq!(lines[0]["fields"]["speaker"], "me");
+        assert_eq!(lines[0]["fields"]["reason"], "streamError");
+        assert_eq!(lines[0]["fields"]["ok"], true);
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["noteId"], "invalid");
+        assert_eq!(lines[1]["fields"]["reason"], "defaultDeviceChanged");
+        assert!(lines[1]["fields"].get("audioErrorKind").is_none(), "{written}");
+        assert!(lines[1]["fields"].get("osError").is_none(), "{written}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
+    }
+
+    /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn recording_error_keeps_the_io_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            r"C:\Users\taro\kiroscribe.db",
+        ));
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\kiroscribe.db"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::TranscriptSaveFailed,
+                    None,
+                    ErrorDiagnostic::from_core(&err),
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "recording.error");
+        assert_eq!(line["fields"]["kind"], "transcriptSaveFailed");
+        assert_eq!(line["fields"]["cause"], "io");
+        assert_eq!(line["fields"]["ioKind"], "permissionDenied");
+        assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("reason").is_none(), "{line}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("kiroscribe.db"), "{written}");
+    }
+
+    /// 仕上げ中の開始判定の保留と取り消し、および終了中の見送りは、定義済みの型付きの欄だけで記録する。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn deferred_auto_record_events_write_typed_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-07T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordDeferred {
+                app: crate::meetings::MeetingApp::SlackHuddle,
+            },
+        );
+        for reason in [
+            DeferCancelReason::AutoRecordOff,
+            DeferCancelReason::AutoRecordEnabled,
+            DeferCancelReason::MeetingStarted,
+            DeferCancelReason::MeetingEnded,
+            DeferCancelReason::ManualRecordingStarted,
+            DeferCancelReason::AppQuit,
+            DeferCancelReason::AuthError,
+        ] {
+            log.record_at(
+                now,
+                LogEvent::MeetingAutoRecordDeferCancelled {
+                    app: crate::meetings::MeetingApp::Zoom,
+                    reason,
+                },
+            );
+        }
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordSkipped {
+                app: crate::meetings::MeetingApp::Teams,
+                reason: AutoRecordSkipReason::AppQuit,
+                diagnostic: None,
+            },
+        );
+
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261207.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 9, "{written}");
+        assert!(lines.iter().all(|line| {
+            line["v"] == LINE_VERSION && line["level"] == "info" && line["source"] == "app"
+        }));
+        assert_eq!(lines[0]["event"], "meeting.auto_record.deferred");
+        assert_eq!(lines[0]["fields"], serde_json::json!({ "app": "slackHuddle" }));
+        let expected_reasons = [
+            "autoRecordOff",
+            "autoRecordEnabled",
+            "meetingStarted",
+            "meetingEnded",
+            "manualRecordingStarted",
+            "appQuit",
+            "authError",
+        ];
+        for (index, reason) in expected_reasons.iter().enumerate() {
+            let line = &lines[index + 1];
+            assert_eq!(line["event"], "meeting.auto_record.defer_cancelled");
+            assert_eq!(
+                line["fields"],
+                serde_json::json!({ "app": "zoom", "reason": reason })
+            );
+        }
+        assert_eq!(lines[8]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            lines[8]["fields"],
+            serde_json::json!({ "app": "teams", "reason": "appQuit" })
+        );
     }
 }

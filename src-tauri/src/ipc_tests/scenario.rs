@@ -493,8 +493,7 @@ fn ipc_contract_matches_the_frontend() {
     // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
     let meeting_handle = s.window.app_handle().clone();
     let meeting_event = |event: kiroscribe_core::meetings::MeetingEvent| {
-        let handle = meeting_handle.clone();
-        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
+        crate::meeting_watch::submit(&meeting_handle, event);
     };
     meeting_event(kiroscribe_core::meetings::MeetingEvent::started_capture_only(
         kiroscribe_core::meetings::MeetingApp::Discord,

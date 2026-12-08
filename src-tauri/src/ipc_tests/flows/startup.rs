@@ -122,6 +122,9 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
         "{}",
         failure.user_message
     );
+    assert_eq!(failure.op, kiroscribe_core::debug_log::StartupOp::LegacyMigrate);
+    assert_eq!(failure.target, kiroscribe_core::debug_log::StartupTarget::Database);
+    assert_eq!(failure.file, Some(kiroscribe_core::debug_log::AppFixedFile::KiroscribeDb));
     assert!(data_dir.is_file(), "失敗したのに、何かを作り直している");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "中途半端なファイルを残している");
 
@@ -185,4 +188,51 @@ fn a_startup_failure_is_explained_to_the_user() {
         !written.contains(&data_dir.display().to_string()),
         "ログにデータフォルダのパスが入っている: {written}"
     );
+}
+
+/// 旧ファイルを読めない引き継ぎは、読む側のファイル名で記録する。画面の文の形は変えない。
+// [LOG-003][DAT-007][LOG-009]
+#[cfg(unix)]
+#[test]
+fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root("unreadable-legacy-山田太郎");
+    let data_dir = current(&root);
+    let legacy_db = legacy(&root).join("kiroku.db");
+    std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_db, b"db").unwrap();
+    let mut blocked = std::fs::metadata(&legacy_db).unwrap().permissions();
+    blocked.set_mode(0);
+    std::fs::set_permissions(&legacy_db, blocked).unwrap();
+
+    let failure = open_data(&data_dir).err();
+    let mut readable = std::fs::metadata(&legacy_db).unwrap().permissions();
+    readable.set_mode(0o644);
+    std::fs::set_permissions(&legacy_db, readable).unwrap();
+    let failure = failure.expect("読めない旧ファイルでは起動を止める");
+
+    assert!(
+        failure
+            .user_message
+            .starts_with("以前のアプリ（Kiroku）のデータを引き継げませんでした: "),
+        "{}",
+        failure.user_message
+    );
+    assert_eq!(failure.op, kiroscribe_core::debug_log::StartupOp::LegacyMigrate);
+    assert_eq!(
+        failure.target,
+        kiroscribe_core::debug_log::StartupTarget::LegacyDatabase
+    );
+    assert_eq!(failure.file, Some(kiroscribe_core::debug_log::AppFixedFile::KirokuDb));
+
+    let log_dir = root.join("logs");
+    let log = kiroscribe_core::debug_log::DebugLog::open(&log_dir).unwrap();
+    log.record(failure.to_log_event());
+    let written = std::fs::read_to_string(&log.files()[0]).unwrap();
+    let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+    assert_eq!(line["fields"]["op"], "legacyMigrate");
+    assert_eq!(line["fields"]["target"], "legacyDatabase");
+    assert_eq!(line["fields"]["file"], "kiroku.db");
+    assert!(!written.contains("山田太郎"), "{written}");
+    assert!(!written.contains("kiroscribe.db"), "{written}");
 }

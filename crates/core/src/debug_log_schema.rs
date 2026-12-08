@@ -10,7 +10,7 @@ use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view,
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
 };
-use crate::error::{ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
 use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
 use crate::mic_store::{
@@ -550,10 +550,24 @@ pub struct DeferredHostEntry {
 pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
+    AppQuit,
     NoOpenAiKey,
     UserDeclined,
     NoteFailed,
     StartFailed,
+}
+
+/// 仕上げ中に保留した自動録音の開始判定を取り消した理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeferCancelReason {
+    AutoRecordOff,
+    AutoRecordEnabled,
+    MeetingStarted,
+    MeetingEnded,
+    ManualRecordingStarted,
+    AppQuit,
+    AuthError,
 }
 
 /// 録音前の確認を取り下げた理由。
@@ -564,10 +578,12 @@ pub enum ConfirmWithdrawReason {
     AutoRecordEnabled,
     MeetingStarted,
     MeetingEnded,
+    CaptureOnlyCleared,
     PopupClosed,
     WindowClosed,
     WindowDestroyed,
     ManualRecordingStarted,
+    Timeout,
 }
 
 /// 録音前の確認への応答を捨てた理由。
@@ -994,6 +1010,8 @@ pub enum LogEvent {
         speaker: Speaker,
         reason: StreamRebuildReason,
         ok: bool,
+        audio_error_kind: Option<AudioErrorKind>,
+        os_error: Option<i32>,
     },
     RecordingError {
         note_id: SafeNoteId,
@@ -1078,12 +1096,22 @@ pub enum LogEvent {
         app: MeetingApp,
         capture_only: bool,
     },
+    MeetingCaptureOnlyCleared {
+        app: MeetingApp,
+    },
     MeetingEnded {
         app: MeetingApp,
     },
     MeetingAutoRecordEnabled {
         current_meeting: Option<MeetingApp>,
         capture_only: Option<bool>,
+    },
+    MeetingAutoRecordDeferred {
+        app: MeetingApp,
+    },
+    MeetingAutoRecordDeferCancelled {
+        app: MeetingApp,
+        reason: DeferCancelReason,
     },
     MeetingAutoRecordConfirming {
         app: MeetingApp,
@@ -1289,8 +1317,11 @@ impl LogEvent {
             Self::MeetingCheck(_) => "meeting.check",
             Self::MeetingSlackSwitched { .. } => "meeting.slack.switched",
             Self::MeetingStarted { .. } => "meeting.started",
+            Self::MeetingCaptureOnlyCleared { .. } => "meeting.capture_only_cleared",
             Self::MeetingEnded { .. } => "meeting.ended",
             Self::MeetingAutoRecordEnabled { .. } => "meeting.auto_record.enabled",
+            Self::MeetingAutoRecordDeferred { .. } => "meeting.auto_record.deferred",
+            Self::MeetingAutoRecordDeferCancelled { .. } => "meeting.auto_record.defer_cancelled",
             Self::MeetingAutoRecordConfirming { .. } => "meeting.auto_record.confirming",
             Self::MeetingAutoRecordConfirmWithdrawn { .. } => {
                 "meeting.auto_record.confirm_withdrawn"
@@ -1561,11 +1592,19 @@ impl LogEvent {
                 speaker,
                 reason,
                 ok,
+                audio_error_kind,
+                os_error,
             } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
                 fields.insert("speaker".into(), json!(speaker.as_str()));
                 fields.insert("reason".into(), json!(reason));
                 fields.insert("ok".into(), json!(ok));
+                if let Some(kind) = audio_error_kind {
+                    fields.insert("audioErrorKind".into(), json!(kind));
+                }
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
             }
             Self::RecordingError { note_id, report } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
@@ -1585,8 +1624,17 @@ impl LogEvent {
                 if let Some(code) = report.sqlite_code {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
+                if let Some(io_kind) = report.io_kind {
+                    fields.insert("ioKind".into(), json!(io_kind));
+                }
                 if let Some(code) = report.os_error {
                     fields.insert("osError".into(), json!(code));
+                }
+                if let Some(op) = report.audio_op {
+                    fields.insert("audioOp".into(), json!(op));
+                }
+                if let Some(kind) = report.audio_error_kind {
+                    fields.insert("audioErrorKind".into(), json!(kind));
                 }
             }
             Self::RecordingCheck {
@@ -1709,7 +1757,7 @@ impl LogEvent {
                 fields.insert("app".into(), json!(app));
                 fields.insert("captureOnly".into(), json!(capture_only));
             }
-            Self::MeetingEnded { app } => {
+            Self::MeetingCaptureOnlyCleared { app } | Self::MeetingEnded { app } => {
                 fields.insert("app".into(), json!(app));
             }
             Self::MeetingAutoRecordEnabled {
@@ -1718,6 +1766,13 @@ impl LogEvent {
             } => {
                 fields.insert("currentMeeting".into(), json!(current_meeting));
                 fields.insert("captureOnly".into(), json!(capture_only));
+            }
+            Self::MeetingAutoRecordDeferred { app } => {
+                fields.insert("app".into(), json!(app));
+            }
+            Self::MeetingAutoRecordDeferCancelled { app, reason } => {
+                fields.insert("app".into(), json!(app));
+                fields.insert("reason".into(), json!(reason));
             }
             Self::MeetingAutoRecordConfirming { app, request_id } => {
                 fields.insert("app".into(), json!(app));
@@ -1806,6 +1861,12 @@ fn insert_diagnostic(fields: &mut Map<String, Value>, kind_key: &str, diag: Erro
     }
     if let Some(code) = diag.os_error {
         fields.insert("osError".into(), json!(code));
+    }
+    if let Some(op) = diag.audio_op {
+        fields.insert("audioOp".into(), json!(op));
+    }
+    if let Some(kind) = diag.audio_error_kind {
+        fields.insert("audioErrorKind".into(), json!(kind));
     }
 }
 
@@ -1949,8 +2010,11 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting.check"
             | "meeting.slack.switched"
             | "meeting.started"
+            | "meeting.capture_only_cleared"
             | "meeting.ended"
             | "meeting.auto_record.enabled"
+            | "meeting.auto_record.deferred"
+            | "meeting.auto_record.defer_cancelled"
             | "meeting.auto_record.confirming"
             | "meeting.auto_record.confirm_withdrawn"
             | "meeting.auto_record.confirm_ignored"
@@ -2133,6 +2197,8 @@ fn validate_event_fields(
             copy_speaker_str(raw, &mut out, "speaker");
             copy_typed::<StreamRebuildReason>(raw, &mut out, "reason");
             copy_bool(raw, &mut out, "ok");
+            copy_typed::<AudioErrorKind>(raw, &mut out, "audioErrorKind");
+            copy_i32(raw, &mut out, "osError");
         }
         "recording.error" => {
             copy_note_id(raw, &mut out, "noteId");
@@ -2144,6 +2210,8 @@ fn validate_event_fields(
             copy_i32(raw, &mut out, "sqliteCode");
             copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
             copy_i32(raw, &mut out, "osError");
+            copy_typed::<AudioOp>(raw, &mut out, "audioOp");
+            copy_typed::<AudioErrorKind>(raw, &mut out, "audioErrorKind");
         }
         "recording.check" => {
             copy_note_id(raw, &mut out, "noteId");
@@ -2289,12 +2357,19 @@ fn validate_event_fields(
             copy_typed::<MeetingApp>(raw, &mut out, "app");
             copy_bool(raw, &mut out, "captureOnly");
         }
-        "meeting.ended" => {
+        "meeting.capture_only_cleared" | "meeting.ended" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
         }
         "meeting.auto_record.enabled" => {
             copy_opt_typed::<MeetingApp>(raw, &mut out, "currentMeeting");
             copy_opt_bool(raw, &mut out, "captureOnly");
+        }
+        "meeting.auto_record.deferred" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+        }
+        "meeting.auto_record.defer_cancelled" => {
+            copy_typed::<MeetingApp>(raw, &mut out, "app");
+            copy_typed::<DeferCancelReason>(raw, &mut out, "reason");
         }
         "meeting.auto_record.confirming" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
@@ -2736,6 +2811,8 @@ fn copy_diagnostic(raw: &Map<String, Value>, out: &mut Map<String, Value>, kind_
     copy_i32(raw, out, "sqliteCode");
     copy_typed::<IoErrorKind>(raw, out, "ioKind");
     copy_i32(raw, out, "osError");
+    copy_typed::<AudioOp>(raw, out, "audioOp");
+    copy_typed::<AudioErrorKind>(raw, out, "audioErrorKind");
 }
 
 fn copy_typed<T: for<'de> Deserialize<'de> + Serialize>(

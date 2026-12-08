@@ -17,7 +17,9 @@ use crate::audio::TARGET_SAMPLE_RATE;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::error::{CoreError, ErrorDiagnostic, ErrorKind, ServiceName};
+use crate::error::{
+    AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+};
 use crate::retry::{retry_async, RetryPolicy};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
@@ -44,7 +46,10 @@ pub struct RecordingErrorReport {
     pub service: Option<ServiceName>,
     pub status: Option<u16>,
     pub sqlite_code: Option<i32>,
+    pub io_kind: Option<IoErrorKind>,
     pub os_error: Option<i32>,
+    pub audio_op: Option<AudioOp>,
+    pub audio_error_kind: Option<AudioErrorKind>,
 }
 
 impl RecordingErrorReport {
@@ -56,7 +61,10 @@ impl RecordingErrorReport {
             service: None,
             status: None,
             sqlite_code: None,
+            io_kind: None,
             os_error: None,
+            audio_op: None,
+            audio_error_kind: None,
         }
     }
 
@@ -72,7 +80,10 @@ impl RecordingErrorReport {
             service: diag.service,
             status: diag.status,
             sqlite_code: diag.sqlite_code,
+            io_kind: diag.io_kind,
             os_error: diag.os_error,
+            audio_op: diag.audio_op,
+            audio_error_kind: diag.audio_error_kind,
         }
     }
 }
@@ -101,7 +112,17 @@ pub trait RecorderSink: Send + Sync {
     }
     /// ストリームを作り直した結果。`restored` が false のときは、その音源を開き直せなかった。
     /// `reason` は `streamInvalidated`、`deviceUnavailable`、`defaultDeviceChanged`、`streamError`。
-    fn on_stream_rebuilt(&self, _speaker: Speaker, _reason: &str, _restored: bool) {}
+    /// cpal の異常から作り直したときは、その種類と取れた OS の番号を渡す。
+    /// 既定の装置が変わったときは、どちらも無い。
+    fn on_stream_rebuilt(
+        &self,
+        _speaker: Speaker,
+        _reason: &str,
+        _restored: bool,
+        _audio_error_kind: Option<AudioErrorKind>,
+        _os_error: Option<i32>,
+    ) {
+    }
     /// マイクを開き直せなかった。録音を止めるのは、受け取る側の役目。既定では知らせるだけ。
     fn on_capture_failed(&self, message: String) {
         self.on_error(message);

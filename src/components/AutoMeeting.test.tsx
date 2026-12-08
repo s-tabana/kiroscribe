@@ -243,7 +243,7 @@ describe("会議検出のポップアップ", () => {
     const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
     expect(within(popup).getByText("Discord")).toBeInTheDocument();
     expect(within(popup).getByText("録音を始めますか？")).toBeInTheDocument();
-    expect(within(popup).getByText("答えなければ録音しません")).toBeInTheDocument();
+    expect(within(popup).getByText("会議と確かめられるまでは録音しません")).toBeInTheDocument();
     expect((await backend.getRecordingStatus()).state).toBe("idle");
 
     await user.click(within(popup).getByRole("button", { name: "録音する" }));
@@ -252,7 +252,7 @@ describe("会議検出のポップアップ", () => {
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
 
-  it("[POP-016] 録音前の確認で「録音しない」または × を選ぶと録音せず、自動では閉じない", async () => {
+  it("[POP-016] 録音前の確認で「録音しない」または × を選ぶと録音せず、画面側の 30 秒タイマーでは閉じない", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -261,6 +261,7 @@ describe("会議検出のポップアップ", () => {
       renderWith(backend, <MeetingPopup />);
 
       const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
+      // 停止の表示用の 30 秒タイマーは動かず、60 秒での取り下げは本体側が行う
       await act(async () => {
         vi.advanceTimersByTime(60_000);
       });

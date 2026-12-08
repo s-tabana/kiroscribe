@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use cpal::{Error as CpalError, ErrorKind};
 
-use crate::error::{CoreError, Result};
+use crate::error::{AudioErrorKind, CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink, RecordingErrorKind, RecordingErrorReport};
 use crate::transcript::Speaker;
 
@@ -33,6 +33,25 @@ impl RebuildReason {
             Self::DeviceUnavailable => "deviceUnavailable",
             Self::DefaultDeviceChanged => "defaultDeviceChanged",
             Self::StreamError => "streamError",
+        }
+    }
+}
+
+/// ストリームの異常 1 件。作り直しの理由に畳む前の、cpal の種類と OS の番号を持つ。
+/// 既定の装置が変わったときは、cpal のエラーが無いので種類と番号は無い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamFault {
+    pub reason: RebuildReason,
+    pub audio_error_kind: Option<AudioErrorKind>,
+    pub os_error: Option<i32>,
+}
+
+impl StreamFault {
+    pub(crate) fn reason_only(reason: RebuildReason) -> Self {
+        Self {
+            reason,
+            audio_error_kind: None,
+            os_error: None,
         }
     }
 }
@@ -113,7 +132,7 @@ pub(crate) struct Opened<S> {
     /// 破棄すると取り込みが止まる。値は読み出さない。
     #[allow(dead_code)]
     pub stream: S,
-    pub fault_rx: Receiver<RebuildReason>,
+    pub fault_rx: Receiver<StreamFault>,
     pub endpoint_id: String,
     pub follows_default: bool,
     pub sample_rate: u32,
@@ -164,7 +183,7 @@ pub(crate) fn serve_with<B: CaptureBackend>(
 ) {
     let timing = request.timing;
     if timing.poll_every == 0 || timing.attempts == 0 {
-        let _ = ready_tx.send(Err(CoreError::Audio("取り込みの設定が不正です".into())));
+        let _ = ready_tx.send(Err(CoreError::audio("取り込みの設定が不正です")));
         return;
     }
 
@@ -218,7 +237,7 @@ pub(crate) fn serve_with<B: CaptureBackend>(
         }
         ticks = ticks.wrapping_add(1);
         let poll_defaults = ticks % timing.poll_every == 0;
-        let Some((index, reason)) = next_rebuild(&live, backend, poll_defaults) else {
+        let Some((index, fault)) = next_rebuild(&live, backend, poll_defaults) else {
             continue;
         };
         let speaker = live[index].speaker;
@@ -236,13 +255,25 @@ pub(crate) fn serve_with<B: CaptureBackend>(
                         announced_fallback = true;
                     }
                 }
-                sink.on_stream_rebuilt(speaker, reason.as_str(), true);
+                sink.on_stream_rebuilt(
+                    speaker,
+                    fault.reason.as_str(),
+                    true,
+                    fault.audio_error_kind,
+                    fault.os_error,
+                );
             }
             RebuildResult::Stopped => return,
             RebuildResult::Failed(err) => {
                 if speaker == Speaker::Me {
                     drop(live);
-                    sink.on_stream_rebuilt(speaker, reason.as_str(), false);
+                    sink.on_stream_rebuilt(
+                        speaker,
+                        fault.reason.as_str(),
+                        false,
+                        fault.audio_error_kind,
+                        fault.os_error,
+                    );
                     sink.on_capture_failed_reported(
                         mic_lost_message(&err.to_string()),
                         RecordingErrorReport::from_diagnostic(
@@ -262,7 +293,13 @@ pub(crate) fn serve_with<B: CaptureBackend>(
                         err.diagnostic(),
                     ),
                 );
-                sink.on_stream_rebuilt(speaker, reason.as_str(), false);
+                sink.on_stream_rebuilt(
+                    speaker,
+                    fault.reason.as_str(),
+                    false,
+                    fault.audio_error_kind,
+                    fault.os_error,
+                );
                 sink.on_source_lost(Speaker::Them);
             }
         }
@@ -313,21 +350,21 @@ fn next_rebuild<B: CaptureBackend>(
     live: &[Live<B::Stream>],
     backend: &mut B,
     poll_defaults: bool,
-) -> Option<(usize, RebuildReason)> {
+) -> Option<(usize, StreamFault)> {
     let mut other = None;
     for (index, source) in live.iter().enumerate() {
         let mut found = None;
         loop {
             match source.opened.fault_rx.try_recv() {
-                Ok(reason) => found = Some(reason),
+                Ok(fault) => found = Some(fault),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        if let Some(reason) = found {
+        if let Some(fault) = found {
             if source.speaker == Speaker::Me {
-                return Some((index, reason));
+                return Some((index, fault));
             }
-            other = Some((index, reason));
+            other = Some((index, fault));
         }
     }
     if let Some(found) = other {
@@ -344,7 +381,10 @@ fn next_rebuild<B: CaptureBackend>(
             continue;
         };
         if endpoint != source.opened.endpoint_id {
-            return Some((index, RebuildReason::DefaultDeviceChanged));
+            return Some((
+                index,
+                StreamFault::reason_only(RebuildReason::DefaultDeviceChanged),
+            ));
         }
     }
     None
@@ -370,7 +410,7 @@ fn rebuild_at<B: CaptureBackend>(
     // 古いストリームを先に捨ててから開く（装置を二重に握らない）。
     // 音声の送信側は `frames` に残すので、処理側は途切れない。
     live.remove(index);
-    let mut last_error = CoreError::Audio("音声デバイスを開き直せません".into());
+    let mut last_error = CoreError::audio("音声デバイスを開き直せません");
     for attempt in 0..timing.attempts {
         if attempt > 0 && stopped(stop_rx, timing.retry_gap) {
             return RebuildResult::Stopped;
@@ -498,7 +538,7 @@ mod tests {
         loop_failures: u32,
         opens: Vec<OpenLog>,
         /// いまのストリームへ異常を届ける。作り直すと入れ替わる。
-        faults: Vec<(Speaker, Sender<RebuildReason>)>,
+        faults: Vec<(Speaker, Sender<StreamFault>)>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -546,9 +586,13 @@ mod tests {
         }
 
         fn push_fault(&self, speaker: Speaker, reason: RebuildReason) {
+            self.send_fault(speaker, StreamFault::reason_only(reason));
+        }
+
+        fn send_fault(&self, speaker: Speaker, fault: StreamFault) {
             let state = self.lock();
             if let Some((_, tx)) = state.faults.iter().rev().find(|(who, _)| *who == speaker) {
-                let _ = tx.send(reason);
+                let _ = tx.send(fault);
             }
         }
     }
@@ -572,7 +616,7 @@ mod tests {
                     target_rate,
                     ok: false,
                 });
-                return Err(CoreError::Audio("マイクを開けません".into()));
+                return Err(CoreError::audio("マイクを開けません"));
             }
             let (endpoint, follows_default, notice) = if let Some(preferred) = preferred_id {
                 if state.mics.iter().any(|id| id == preferred) {
@@ -618,7 +662,7 @@ mod tests {
                     target_rate,
                     ok: false,
                 });
-                return Err(CoreError::Audio("出力デバイスを開けません".into()));
+                return Err(CoreError::audio("出力デバイスを開けません"));
             }
             let endpoint = state.default_out.clone();
             state.opens.push(OpenLog {
@@ -667,7 +711,7 @@ mod tests {
 
     struct Records {
         errors: Mutex<Vec<String>>,
-        rebuilt: Mutex<Vec<(Speaker, String, bool)>>,
+        rebuilt: Mutex<Vec<(Speaker, String, bool, Option<AudioErrorKind>, Option<i32>)>>,
         failed: Mutex<Vec<String>>,
         lost: Mutex<Vec<Speaker>>,
     }
@@ -689,11 +733,21 @@ mod tests {
         fn on_error(&self, message: String) {
             self.errors.lock().unwrap().push(message);
         }
-        fn on_stream_rebuilt(&self, speaker: Speaker, reason: &str, restored: bool) {
-            self.rebuilt
-                .lock()
-                .unwrap()
-                .push((speaker, reason.to_string(), restored));
+        fn on_stream_rebuilt(
+            &self,
+            speaker: Speaker,
+            reason: &str,
+            restored: bool,
+            audio_error_kind: Option<AudioErrorKind>,
+            os_error: Option<i32>,
+        ) {
+            self.rebuilt.lock().unwrap().push((
+                speaker,
+                reason.to_string(),
+                restored,
+                audio_error_kind,
+                os_error,
+            ));
         }
         fn on_capture_failed(&self, message: String) {
             self.failed.lock().unwrap().push(message);
@@ -827,7 +881,13 @@ mod tests {
         let rebuilt = running.sink.rebuilt.lock().unwrap().clone();
         assert_eq!(
             rebuilt,
-            vec![(Speaker::Them, "defaultDeviceChanged".into(), true)]
+            vec![(
+                Speaker::Them,
+                "defaultDeviceChanged".into(),
+                true,
+                None,
+                None,
+            )]
         );
         // 処理側の受信は閉じない。サンプルレートは、始めたときの 48kHz のまま渡す。
         assert!(matches!(them.frames.try_recv(), Err(TryRecvError::Empty)));
@@ -903,7 +963,13 @@ mod tests {
         );
         assert_eq!(
             running.sink.rebuilt.lock().unwrap().as_slice(),
-            &[(Speaker::Them, "defaultDeviceChanged".into(), false)]
+            &[(
+                Speaker::Them,
+                "defaultDeviceChanged".into(),
+                false,
+                None,
+                None,
+            )]
         );
         assert!(running.sink.failed.lock().unwrap().is_empty());
         assert!(matches!(mic.try_recv(), Err(TryRecvError::Empty)));
@@ -938,12 +1004,46 @@ mod tests {
         );
         assert_eq!(
             running.sink.rebuilt.lock().unwrap().as_slice(),
-            &[(Speaker::Me, "deviceUnavailable".into(), false)]
+            &[(Speaker::Me, "deviceUnavailable".into(), false, None, None)]
         );
         let shared = Arc::clone(&running.shared);
         drop(running);
         assert_eq!(shared.live.load(Ordering::SeqCst), 0);
         assert!(matches!(mic.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    /// 作り直しの理由に畳む前の、cpal の種類と OS の番号を知らせまで残す。
+    // [REC-021][LOG-006]
+    #[test]
+    fn a_stream_fault_keeps_the_cpal_kind_and_the_os_error() {
+        let running = Running::start(Fake::new(), false, None);
+        let _ = running.ready();
+        Fake {
+            shared: Arc::clone(&running.shared),
+        }
+        .send_fault(
+            Speaker::Me,
+            StreamFault {
+                reason: RebuildReason::StreamError,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004885494),
+            },
+        );
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("作り直しの知らせ", || {
+            !sink.rebuilt.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            running.sink.rebuilt.lock().unwrap().as_slice(),
+            &[(
+                Speaker::Me,
+                "streamError".into(),
+                true,
+                Some(AudioErrorKind::DeviceBusy),
+                Some(-2004885494),
+            )]
+        );
+        running.stop();
     }
 
     // [REC-018]

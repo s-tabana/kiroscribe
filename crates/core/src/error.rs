@@ -23,6 +23,10 @@ pub enum ErrorKind {
     SecretStore,
     Timeout,
     Connect,
+    /// 名前解決に失敗した。
+    Dns,
+    /// TLS のハンドシェイクに失敗した。
+    Tls,
     Network,
     Api,
     Audio,
@@ -61,6 +65,57 @@ impl IoErrorKind {
     pub fn from_std(kind: std::io::ErrorKind) -> Self {
         Self::from(kind)
     }
+}
+
+/// 録音の失敗が、どの操作で起きたか。画面の文には出さず、デバッグ用のログにだけ残す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioOp {
+    ListInputDevices,
+    ReadDeviceId,
+    ReadMicConfig,
+    ReadOutputConfig,
+    OpenMic,
+    OpenLoopback,
+    StartMic,
+    StartLoopback,
+}
+
+impl AudioOp {
+    /// 利用者に見せる文の、操作を表す固定の部分。
+    pub fn context(self) -> &'static str {
+        match self {
+            Self::ListInputDevices => "入力デバイスの一覧を取得できません",
+            Self::ReadDeviceId => "装置の識別子を取得できません",
+            Self::ReadMicConfig => "マイクの設定を取得できません",
+            Self::ReadOutputConfig => "出力デバイスの設定を取得できません",
+            Self::OpenMic => "自分の音声を開けません",
+            Self::OpenLoopback => "相手の音声を開けません",
+            Self::StartMic => "自分の録音を開始できません",
+            Self::StartLoopback => "相手の録音を開始できません",
+        }
+    }
+}
+
+/// cpal が分けたエラーの種類。デバッグ用のログに残す固定の値。
+/// 装置名やエラーの文は含まない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioErrorKind {
+    DeviceBusy,
+    DeviceChanged,
+    DeviceNotAvailable,
+    HostUnavailable,
+    InvalidInput,
+    PermissionDenied,
+    RealtimeDenied,
+    ResourceExhausted,
+    StreamInvalidated,
+    UnsupportedConfig,
+    UnsupportedOperation,
+    Xrun,
+    BackendError,
+    Other,
 }
 
 impl From<std::io::ErrorKind> for IoErrorKind {
@@ -116,6 +171,10 @@ pub struct ErrorDiagnostic {
     pub sqlite_code: Option<i32>,
     pub io_kind: Option<IoErrorKind>,
     pub os_error: Option<i32>,
+    /// 録音の操作。音声以外のエラーでは空。
+    pub audio_op: Option<AudioOp>,
+    /// cpal が分けた種類。音声以外のエラーでは空。
+    pub audio_error_kind: Option<AudioErrorKind>,
 }
 
 impl ErrorDiagnostic {
@@ -127,6 +186,8 @@ impl ErrorDiagnostic {
             sqlite_code: None,
             io_kind: None,
             os_error: None,
+            audio_op: None,
+            audio_error_kind: None,
         }
     }
 
@@ -177,7 +238,7 @@ pub enum CoreError {
     Secret(String),
 
     #[error("{0}")]
-    Http(String),
+    Http(HttpFailure),
 
     #[error("{}", api_display(service, *status, message))]
     Api {
@@ -187,7 +248,7 @@ pub enum CoreError {
     },
 
     #[error("音声デバイスのエラー: {0}")]
-    Audio(String),
+    Audio(AudioFailure),
 
     #[error("入出力エラー: {0}")]
     Io(#[from] std::io::Error),
@@ -239,16 +300,11 @@ impl CoreError {
                 ..ErrorDiagnostic::new(ErrorKind::MissingApiKey)
             },
             CoreError::Secret(_) => ErrorDiagnostic::new(ErrorKind::SecretStore),
-            CoreError::Http(message) => {
-                let kind = if message.contains("タイムアウト") || message.contains("時間切れ") {
-                    ErrorKind::Timeout
-                } else if message.contains("接続できませんでした") || message.contains("送り先につながりませんでした") {
-                    ErrorKind::Connect
-                } else {
-                    ErrorKind::Network
-                };
-                ErrorDiagnostic::new(kind)
-            }
+            CoreError::Http(failure) => ErrorDiagnostic {
+                status: failure.status,
+                os_error: failure.os_error,
+                ..ErrorDiagnostic::new(failure.kind)
+            },
             CoreError::Api {
                 service, status, ..
             } => ErrorDiagnostic {
@@ -256,15 +312,20 @@ impl CoreError {
                 status: Some(*status),
                 ..ErrorDiagnostic::new(ErrorKind::Api)
             },
-            CoreError::Audio(message) => {
-                let kind = if message == crate::audio::capture::MSG_MIC_ACCESS_DENIED {
+            CoreError::Audio(failure) => {
+                let kind = if failure.message == crate::audio::capture::MSG_MIC_ACCESS_DENIED {
                     ErrorKind::AudioAccessDenied
-                } else if message == crate::audio::capture::MSG_MIC_MISSING {
+                } else if failure.message == crate::audio::capture::MSG_MIC_MISSING {
                     ErrorKind::AudioDeviceMissing
                 } else {
                     ErrorKind::Audio
                 };
-                ErrorDiagnostic::new(kind)
+                ErrorDiagnostic {
+                    os_error: failure.os_error,
+                    audio_op: failure.op,
+                    audio_error_kind: failure.audio_error_kind,
+                    ..ErrorDiagnostic::new(kind)
+                }
             }
             CoreError::Io(io_err) => ErrorDiagnostic {
                 io_kind: Some(IoErrorKind::from(io_err.kind())),
@@ -276,21 +337,132 @@ impl CoreError {
             CoreError::Other(_) => ErrorDiagnostic::new(ErrorKind::Other),
         }
     }
+
+    /// 通信エラー。画面の文と、ログに残す分類・番号を分けて持つ。
+    pub fn http_with(
+        message: impl Into<String>,
+        kind: ErrorKind,
+        os_error: Option<i32>,
+        status: Option<u16>,
+    ) -> Self {
+        CoreError::Http(HttpFailure {
+            message: message.into(),
+            kind,
+            os_error,
+            status,
+        })
+    }
+
+    /// 操作も OS の番号も無い音声エラー。
+    pub fn audio(message: impl Into<String>) -> Self {
+        CoreError::Audio(AudioFailure {
+            message: message.into(),
+            op: None,
+            os_error: None,
+            audio_error_kind: None,
+        })
+    }
+
+    /// 音声エラー。画面の文と、ログに残す操作・OS の番号・cpal の種類を分けて持つ。
+    pub fn audio_with(
+        message: impl Into<String>,
+        op: AudioOp,
+        os_error: Option<i32>,
+        audio_error_kind: Option<AudioErrorKind>,
+    ) -> Self {
+        CoreError::Audio(AudioFailure {
+            message: message.into(),
+            op: Some(op),
+            os_error,
+            audio_error_kind,
+        })
+    }
+}
+
+/// 通信エラー。画面の文とは別に、ログ用の分類と番号を持つ。
+#[derive(Debug)]
+pub struct HttpFailure {
+    message: String,
+    pub kind: ErrorKind,
+    pub os_error: Option<i32>,
+    pub status: Option<u16>,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// 音声エラー。画面の文とは別に、ログ用の操作と OS の番号を持つ。
+#[derive(Debug)]
+pub struct AudioFailure {
+    pub message: String,
+    pub op: Option<AudioOp>,
+    pub os_error: Option<i32>,
+    pub audio_error_kind: Option<AudioErrorKind>,
+}
+
+impl std::fmt::Display for AudioFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// `reqwest` のエラーから、ログに残す分類と番号を取る。エラー文は見ない。
+pub(crate) fn classify_reqwest(err: &reqwest::Error) -> (ErrorKind, Option<i32>, Option<u16>) {
+    let os_error = extract_os_error(err);
+    let status = err.status().map(|code| code.as_u16());
+    let kind = if err.is_timeout() {
+        ErrorKind::Timeout
+    } else if err.is_dns() {
+        ErrorKind::Dns
+    } else if chain_is_tls(err) {
+        ErrorKind::Tls
+    } else if err.is_connect() {
+        ErrorKind::Connect
+    } else {
+        ErrorKind::Network
+    };
+    (kind, os_error, status)
+}
+
+/// 画面に出す通信エラーの要約。分類が名前解決や TLS でも、これまでの文のままにする。
+pub(crate) fn reqwest_summary(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "応答がなくタイムアウトしました"
+    } else if err.is_connect() {
+        "接続できませんでした。インターネット接続やプロキシの設定を確認してください"
+    } else {
+        "通信に失敗しました"
+    }
+}
+
+pub(crate) fn reqwest_detail(err: &reqwest::Error) -> String {
+    std::error::Error::source(err)
+        .map(|cause| cause.to_string())
+        .unwrap_or_else(|| err.to_string())
+}
+
+fn chain_is_tls(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    for _ in 0..16 {
+        let Some(node) = current else {
+            return false;
+        };
+        if node.is::<native_tls::Error>() {
+            return true;
+        }
+        current = node.source();
+    }
+    false
 }
 
 impl From<reqwest::Error> for CoreError {
     fn from(err: reqwest::Error) -> Self {
-        let detail = std::error::Error::source(&err)
-            .map(|cause| cause.to_string())
-            .unwrap_or_else(|| err.to_string());
-        let summary = if err.is_timeout() {
-            "応答がなくタイムアウトしました"
-        } else if err.is_connect() {
-            "接続できませんでした。インターネット接続やプロキシの設定を確認してください"
-        } else {
-            "通信に失敗しました"
-        };
-        CoreError::Http(format!("{summary}（{detail}）"))
+        let (kind, os_error, status) = classify_reqwest(&err);
+        let message = format!("{}（{}）", reqwest_summary(&err), reqwest_detail(&err));
+        CoreError::http_with(message, kind, os_error, status)
     }
 }
 
@@ -477,5 +649,126 @@ mod tests {
         );
         assert!(err(429).to_string().starts_with("OpenAI の利用上限に達しました"));
         assert_eq!(err(500).to_string(), "OpenAI がエラーを返しました（HTTP 500）: msg");
+    }
+
+    /// HTTP の状態コードは、画面の文を変えずに診断へ残す。
+    // [LOG-007]
+    #[test]
+    fn http_status_stays_in_the_diagnostic() {
+        let err = CoreError::http_with(
+            "GitHub から取得できませんでした（HTTP 404）",
+            ErrorKind::Network,
+            None,
+            Some(404),
+        );
+        assert_eq!(err.to_string(), "GitHub から取得できませんでした（HTTP 404）");
+        let diag = err.diagnostic();
+        assert_eq!(diag.kind, ErrorKind::Network);
+        assert_eq!(diag.status, Some(404));
+        assert_eq!(diag.os_error, None);
+    }
+
+    /// 接続拒否は、これまでの文のまま、OS のエラー番号を残す。
+    /// 127.0.0.1 を使う。127.0.0.2 は、Windows で拒否がすぐ返らず時間切れになることがある。
+    // [LOG-007][ERR-005]
+    #[tokio::test]
+    async fn connection_refused_keeps_the_os_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let core = CoreError::from(err);
+        let shown = core.to_string();
+        assert!(
+            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            "{shown}"
+        );
+        let diag = core.diagnostic();
+        assert_eq!(diag.kind, ErrorKind::Connect, "{shown}");
+        let refused = if cfg!(windows) {
+            10061
+        } else if cfg!(target_os = "macos") {
+            61
+        } else {
+            111
+        };
+        assert_eq!(diag.os_error, Some(refused), "{shown}");
+        assert!(!format!("{diag:?}").contains("127.0.0.1"), "{diag:?}");
+    }
+
+    /// 平文を HTTPS として読む失敗は TLS とし、画面の文の形は変えない。
+    // [LOG-007]
+    #[tokio::test]
+    async fn tls_handshake_failure_is_classified_as_tls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 128];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let _ = std::io::Write::write_all(&mut stream, b"not-tls");
+        });
+        let err = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        let core = CoreError::from(err);
+        let shown = core.to_string();
+        assert!(
+            shown.starts_with("接続できませんでした。") || shown.starts_with("通信に失敗しました（"),
+            "{shown}"
+        );
+        assert_eq!(core.diagnostic().kind, ErrorKind::Tls, "{shown}");
+    }
+
+    /// 名前解決の失敗は `dns` にする。画面の文は、これまでの通信の要約のままにする。名前の問い合わせはしない。
+    // [LOG-007]
+    #[tokio::test]
+    async fn dns_failure_is_classified_as_dns() {
+        struct FailDns;
+        impl reqwest::dns::Resolve for FailDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(std::future::ready(Err(Box::new(std::io::Error::other(
+                    "名前解決に失敗しました",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>)))
+            }
+        }
+        let err = reqwest::Client::builder()
+            .dns_resolver(FailDns)
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("https://example.invalid/")
+            .send()
+            .await
+            .unwrap_err();
+        let core = CoreError::from(err);
+        let shown = core.to_string();
+        assert!(
+            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            "{shown}"
+        );
+        assert_eq!(core.diagnostic().kind, ErrorKind::Dns, "{shown}");
     }
 }

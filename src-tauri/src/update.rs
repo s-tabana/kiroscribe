@@ -573,7 +573,7 @@ impl AutoInstallInput {
 
 /// ログに残す、いまの自動インストールの判断。
 /// ウィンドウの問い合わせは、更新の状態のロックを持たずに行う（画面の処理がロックを待たないように）。
-async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
+pub(crate) async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
     let recording = app.state::<RecorderState>().busy_note_id().await.is_some();
     let (version, auto_update, version_skipped, auto_failed, downloading, downloaded) = {
         let state = app.state::<UpdateState>();
@@ -899,8 +899,25 @@ pub(crate) enum UpdateFailureStage {
     Install,
 }
 
+/// ダウンロード失敗の固定の文から、HTTP の状態コードだけを取る。
+/// プラグインは `Download request failed with status: ` のあとに状態コードの表示（`404 Not Found`）を続ける。
+fn download_http_status(message: &str) -> Option<u16> {
+    const PREFIX: &str = "Download request failed with status: ";
+    let rest = message.strip_prefix(PREFIX)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 3 {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if !(after.is_empty() || after.starts_with(' ')) {
+        return None;
+    }
+    let code = digits.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
 /// プラグインのエラーから、ログ用の固定分類・ステータスコード・IO 分類・OS エラー番号を取り出す。
-/// エラー文（URL のクエリや `tempfile::PathError`・`PreviousAppNotRestored` のローカルパスを含む場合がある）は参照しない。
+/// 自由なエラー文は残さない。ダウンロード失敗の固定の接頭辞からは、状態コードの数字だけを取る。
 pub(crate) fn classify_updater_error(
     err: &tauri_plugin_updater::Error,
 ) -> (
@@ -939,7 +956,10 @@ pub(crate) fn classify_updater_error(
             };
             (cause, status, None, extract_os_error(req))
         }
-        Error::Network(_) => (UpdateFailureCause::Network, None, None, None),
+        Error::Network(message) => match download_http_status(message) {
+            Some(status) => (UpdateFailureCause::HttpStatus, Some(status), None, None),
+            None => (UpdateFailureCause::Network, None, None, None),
+        },
         Error::Minisign(_) => (UpdateFailureCause::Minisign, None, None, None),
         Error::Base64(_) => (UpdateFailureCause::Base64, None, None, None),
         Error::SignatureUtf8(_) => (UpdateFailureCause::SignatureUtf8, None, None, None),
@@ -1630,5 +1650,38 @@ mod tests {
         db.set_value(AUTO_RESTART_MARKER_KEY, "壊れた値").unwrap();
         assert_eq!(take_restart(&db, "0.3.0", 1_000), None);
         assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
+    }
+
+    /// ダウンロード失敗の固定の文からは、HTTP の状態コードだけを残す。
+    // [LOG-004]
+    #[test]
+    fn download_network_error_keeps_the_http_status_only() {
+        use kiroscribe_core::debug_log::{UpdateFailureCause, UpdateFailureKind};
+        use tauri_plugin_updater::Error;
+        let classified = |message: &str| classify_updater_error(&Error::Network(message.into()));
+        for (message, status) in [
+            ("Download request failed with status: 404 Not Found", 404u16),
+            ("Download request failed with status: 403 Forbidden", 403),
+            ("Download request failed with status: 503 Service Unavailable", 503),
+        ] {
+            let (kind, cause, code, io_kind, os_error) = classified(message);
+            assert_eq!(kind, UpdateFailureKind::Network, "{message}");
+            assert_eq!(cause, UpdateFailureCause::HttpStatus, "{message}");
+            assert_eq!(code, Some(status), "{message}");
+            assert_eq!(io_kind, None);
+            assert_eq!(os_error, None);
+        }
+        for message in [
+            "Download request failed with status: 99 Not Found",
+            "Download request failed with status: 4040 Not Found",
+            "Download request failed with status: 40 Not Found",
+            r"C:\Users\taro\Downloads\update (os error 5)",
+            "network is unreachable",
+        ] {
+            let (kind, cause, code, _, _) = classified(message);
+            assert_eq!(kind, UpdateFailureKind::Network, "{message}");
+            assert_eq!(cause, UpdateFailureCause::Network, "{message}");
+            assert_eq!(code, None, "{message}");
+        }
     }
 }

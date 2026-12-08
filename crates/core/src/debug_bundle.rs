@@ -640,14 +640,14 @@ mod tests {
         }
     }
 
-    /// 録音前の確認と capture_only 会議に関する新形式（v: 2）のログ行は、
+    /// 録音前の確認と capture_only 会議・仕上げ中の保留に関する新形式（v: 2）のログ行は、
     /// 定義済みの欄だけを残して ZIP の検証を通り、未知の欄や不正な理由は除外される。
     // [LOG-005][LOG-009][LOG-011]
     #[test]
     fn capture_only_and_confirm_v2_events_survive_bundle_validation() {
         use crate::debug_log::{
-            AutoRecordSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, DebugLog, LogEvent,
-            LINE_VERSION,
+            AutoRecordSkipReason, ConfirmIgnoreReason, ConfirmWithdrawReason, DebugLog,
+            DeferCancelReason, LogEvent, LINE_VERSION,
         };
         use crate::meetings::MeetingApp;
 
@@ -657,9 +657,19 @@ mod tests {
             app: MeetingApp::Discord,
             capture_only: true,
         });
+        log.record(LogEvent::MeetingCaptureOnlyCleared {
+            app: MeetingApp::Discord,
+        });
         log.record(LogEvent::MeetingAutoRecordEnabled {
             current_meeting: Some(MeetingApp::Discord),
             capture_only: Some(true),
+        });
+        log.record(LogEvent::MeetingAutoRecordDeferred {
+            app: MeetingApp::SlackHuddle,
+        });
+        log.record(LogEvent::MeetingAutoRecordDeferCancelled {
+            app: MeetingApp::SlackHuddle,
+            reason: DeferCancelReason::MeetingEnded,
         });
         log.record(LogEvent::MeetingAutoRecordConfirming {
             app: MeetingApp::Discord,
@@ -668,6 +678,14 @@ mod tests {
         log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
             request_id: 7,
             reason: ConfirmWithdrawReason::MeetingEnded,
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
+            request_id: 8,
+            reason: ConfirmWithdrawReason::CaptureOnlyCleared,
+        });
+        log.record(LogEvent::MeetingAutoRecordConfirmWithdrawn {
+            request_id: 9,
+            reason: ConfirmWithdrawReason::Timeout,
         });
         log.record(LogEvent::MeetingAutoRecordConfirmIgnored {
             request_id: 7,
@@ -678,6 +696,11 @@ mod tests {
             reason: AutoRecordSkipReason::UserDeclined,
             diagnostic: None,
         });
+        log.record(LogEvent::MeetingAutoRecordSkipped {
+            app: MeetingApp::Teams,
+            reason: AutoRecordSkipReason::AppQuit,
+            diagnostic: None,
+        });
 
         let raw = std::fs::read(&log.files()[0]).unwrap();
         let bundled = String::from_utf8(log_for_bundle(&raw)).unwrap();
@@ -685,43 +708,75 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(parsed.len(), 6, "{bundled}");
+        assert_eq!(parsed.len(), 12, "{bundled}");
         assert!(parsed.iter().all(|line| line["v"] == LINE_VERSION));
         assert_eq!(parsed[0]["event"], "meeting.started");
         assert_eq!(
             parsed[0]["fields"],
             serde_json::json!({ "app": "discord", "captureOnly": true })
         );
-        assert_eq!(parsed[1]["event"], "meeting.auto_record.enabled");
+        assert_eq!(parsed[1]["event"], "meeting.capture_only_cleared");
         assert_eq!(
             parsed[1]["fields"],
-            serde_json::json!({ "currentMeeting": "discord", "captureOnly": true })
+            serde_json::json!({ "app": "discord" })
         );
-        assert_eq!(parsed[2]["event"], "meeting.auto_record.confirming");
+        assert_eq!(parsed[2]["event"], "meeting.auto_record.enabled");
         assert_eq!(
             parsed[2]["fields"],
-            serde_json::json!({ "app": "discord", "requestId": 7 })
+            serde_json::json!({ "currentMeeting": "discord", "captureOnly": true })
         );
-        assert_eq!(parsed[3]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(parsed[3]["event"], "meeting.auto_record.deferred");
         assert_eq!(
             parsed[3]["fields"],
-            serde_json::json!({ "requestId": 7, "reason": "meetingEnded" })
+            serde_json::json!({ "app": "slackHuddle" })
         );
-        assert_eq!(parsed[4]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(parsed[4]["event"], "meeting.auto_record.defer_cancelled");
         assert_eq!(
             parsed[4]["fields"],
-            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+            serde_json::json!({ "app": "slackHuddle", "reason": "meetingEnded" })
         );
-        assert_eq!(parsed[5]["event"], "meeting.auto_record.skipped");
+        assert_eq!(parsed[5]["event"], "meeting.auto_record.confirming");
         assert_eq!(
             parsed[5]["fields"],
+            serde_json::json!({ "app": "discord", "requestId": 7 })
+        );
+        assert_eq!(parsed[6]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(
+            parsed[6]["fields"],
+            serde_json::json!({ "requestId": 7, "reason": "meetingEnded" })
+        );
+        assert_eq!(parsed[7]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(
+            parsed[7]["fields"],
+            serde_json::json!({ "requestId": 8, "reason": "captureOnlyCleared" })
+        );
+        assert_eq!(parsed[8]["event"], "meeting.auto_record.confirm_withdrawn");
+        assert_eq!(
+            parsed[8]["fields"],
+            serde_json::json!({ "requestId": 9, "reason": "timeout" })
+        );
+        assert_eq!(parsed[9]["event"], "meeting.auto_record.confirm_ignored");
+        assert_eq!(
+            parsed[9]["fields"],
+            serde_json::json!({ "requestId": 7, "reason": "staleRequest" })
+        );
+        assert_eq!(parsed[10]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            parsed[10]["fields"],
             serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+        assert_eq!(parsed[11]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            parsed[11]["fields"],
+            serde_json::json!({ "app": "teams", "reason": "appQuit" })
         );
 
         let tampered = [
             r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"info","source":"app","event":"meeting.auto_record.confirm_withdrawn","fields":{"requestId":9,"reason":"windowClosed","detail":"C:\\Users\\taro\\secret.db"}}"#,
             r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"info","source":"app","event":"meeting.auto_record.confirm_ignored","fields":{"requestId":9,"reason":"freeTextReason"}}"#,
             r#"{"v":2,"at":"2026-12-06T12:00:02.000+09:00","level":"info","source":"app","event":"meeting.auto_record.skipped","fields":{"app":"discord","reason":"userDeclined","detail":"利用者が録音しないと答えた"}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:03.000+09:00","level":"info","source":"app","event":"meeting.auto_record.deferred","fields":{"app":"slackHuddle","detail":"C:\\Users\\taro\\title"}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:04.000+09:00","level":"info","source":"app","event":"meeting.auto_record.defer_cancelled","fields":{"app":"slackHuddle","reason":"freeTextCancel","extra":"secret"}}"#,
         ]
         .join("\n");
         let checked = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
@@ -730,14 +785,16 @@ mod tests {
             "{checked}"
         );
         assert!(
-            !checked.contains("freeTextReason") && !checked.contains("利用者が"),
+            !checked.contains("freeTextReason")
+                && !checked.contains("freeTextCancel")
+                && !checked.contains("利用者が"),
             "{checked}"
         );
         let checked_lines: Vec<Value> = checked
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(checked_lines.len(), 3, "{checked}");
+        assert_eq!(checked_lines.len(), 5, "{checked}");
         assert_eq!(
             checked_lines[0]["fields"],
             serde_json::json!({ "requestId": 9, "reason": "windowClosed" })
@@ -749,6 +806,14 @@ mod tests {
         assert_eq!(
             checked_lines[2]["fields"],
             serde_json::json!({ "app": "discord", "reason": "userDeclined" })
+        );
+        assert_eq!(
+            checked_lines[3]["fields"],
+            serde_json::json!({ "app": "slackHuddle" })
+        );
+        assert_eq!(
+            checked_lines[4]["fields"],
+            serde_json::json!({ "app": "slackHuddle" })
         );
     }
 
@@ -1037,6 +1102,82 @@ mod tests {
                 && !sanitized_v2.contains("日本語"),
             "{sanitized_v2}"
         );
+    }
+
+    /// 録音の操作欄にパスが入った行は、その欄を捨て、番号は残す。正しい操作名はそのまま残す。
+    // [LOG-009][LOG-006]
+    #[test]
+    fn an_audio_op_that_is_a_path_is_dropped() {
+        let tampered = concat!(
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.error","fields":{"noteId":"invalid","kind":"micLost","cause":"audio","audioOp":"C:\\Users\\taro\\mic","osError":5}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"error","source":"app","event":"recording.start_failed","fields":{"noteId":"invalid","op":"loadNote","kind":"audio","audioOp":"openMic","osError":5}}"#,
+            "\n",
+        );
+        let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        assert!(!bundled.contains("taro"), "{bundled}");
+        assert!(!bundled.contains("Users"), "{bundled}");
+        let lines: Vec<serde_json::Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(lines[0]["fields"].get("audioOp").is_none(), "{bundled}");
+        assert_eq!(lines[0]["fields"]["osError"], 5);
+        assert_eq!(lines[1]["fields"]["audioOp"], "openMic");
+        assert_eq!(lines[1]["fields"]["osError"], 5);
+    }
+
+    /// cpal の種類欄にパスや自由な文が入った行は、その欄を捨てる。固定の種類はそのまま残す。
+    // [LOG-009][LOG-006]
+    #[test]
+    fn an_audio_error_kind_that_is_not_an_enum_is_dropped() {
+        let tampered = concat!(
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.error","fields":{"noteId":"invalid","kind":"micLost","cause":"audio","audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004885494}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"error","source":"app","event":"recording.start_failed","fields":{"noteId":"invalid","op":"startSession","kind":"audio","audioOp":"openMic","audioErrorKind":"deviceBusy","osError":-2004885494}}"#,
+            "\n",
+        );
+        let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        assert!(!bundled.contains("taro"), "{bundled}");
+        assert!(!bundled.contains("Users"), "{bundled}");
+        let lines: Vec<serde_json::Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            lines[0]["fields"].get("audioErrorKind").is_none(),
+            "{bundled}"
+        );
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+    }
+
+    /// ストリーム作り直しの種類欄にパスが入った行は、その欄を捨てる。固定の種類と番号は残す。
+    // [LOG-009][LOG-006]
+    #[test]
+    fn a_stream_rebuild_kind_that_is_not_an_enum_is_dropped() {
+        let tampered = concat!(
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"me","reason":"streamError","ok":false,"audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004885494}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"info","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"them","reason":"defaultDeviceChanged","ok":true,"audioErrorKind":"deviceBusy","osError":-2004885494}}"#,
+            "\n",
+        );
+        let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        assert!(!bundled.contains("taro"), "{bundled}");
+        assert!(!bundled.contains("Users"), "{bundled}");
+        let lines: Vec<serde_json::Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            lines[0]["fields"].get("audioErrorKind").is_none(),
+            "{bundled}"
+        );
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["reason"], "streamError");
+        assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
     }
 
     #[test]
