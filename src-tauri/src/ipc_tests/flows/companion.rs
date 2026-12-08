@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Once};
 use std::time::Duration;
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
@@ -13,9 +14,10 @@ use tauri::Manager;
 use wiremock::ResponseTemplate;
 
 use super::super::fixture::{
-    companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY,
+    companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY, WAIT,
 };
-use crate::recording::{transcript_for_test, RecorderState};
+use crate::companion::CompanionState;
+use crate::recording::{transcript_for_test, RecorderState, EVENT_SEGMENT};
 
 const REQUEST: &str = "経費精算の手順を教えてください。";
 const TITLE: &str = "経費精算の手順";
@@ -100,6 +102,7 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let result = &badge["result"];
     assert_eq!(result["title"], TITLE);
     assert_eq!(result["source"], "folder");
+    assert_eq!(result["location"], file.to_str().unwrap());
     assert_eq!(result["utterance"], question);
     assert_eq!(result["passage"], PASSAGE);
     assert_eq!(view(&h, &note)["live"]["foundCount"], 1);
@@ -108,8 +111,8 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     assert_eq!(h.ok("open_companion_file", args.clone()), Value::Null);
     let opened = std::fs::read_to_string(h.fixture.file("opened-folders.log")).unwrap();
     assert_eq!(
-        opened.lines().last(),
-        std::fs::canonicalize(&file).unwrap().to_str()
+        std::fs::canonicalize(opened.lines().last().unwrap()).unwrap(),
+        std::fs::canonicalize(&file).unwrap()
     );
     assert!(h.call("open_companion_note", args.clone()).is_err());
     let wrong_note = h.note("別のノート", "");
@@ -267,6 +270,72 @@ fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_cha
     for reason in ["missingApiKey", "paused", "disabled", "recordingStopped"] {
         assert!(stops.iter().any(|line| line["fields"]["reason"] == reason));
     }
+}
+
+// [CMP-038][IDX-008]
+#[test]
+fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
+    const TEXT: &str = "索引の検索中に届いた発言です。";
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.note("経費精算の手順", "");
+    h.note("経費精算の例", "");
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_notes = true;
+    });
+    let note = h.note("録音中の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+    let terms = ["経費精算".into()];
+    wait_until("過去のノートの索引", || {
+        (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
+    });
+
+    // 過去のノートを並べ替える途中で止め、オフにする処理を検索の完了まで待たせる。
+    let (search_started, started) = mpsc::channel();
+    let (release_search, release) = mpsc::channel::<()>();
+    let search = {
+        let indexer = indexer.clone();
+        let terms = terms.clone();
+        std::thread::spawn(move || {
+            let once = Once::new();
+            indexer.search_by(&terms, None, 2, |_| {
+                once.call_once(|| {
+                    search_started.send(()).unwrap();
+                    let _ = release.recv();
+                });
+            })
+        })
+    };
+    started.recv_timeout(WAIT).unwrap();
+
+    let mut settings = h.settings();
+    settings.companion = false;
+    let off = h.spawn("save_settings", json!({ "settings": settings }));
+    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    settings.companion = true;
+    let on = h.spawn("save_settings", json!({ "settings": settings }));
+
+    let app = h.app.handle().clone();
+    let transcript = std::thread::spawn(move || {
+        tauri::async_runtime::block_on(transcript_for_test(&app, Speaker::Me, TEXT));
+    });
+    wait_until("索引の終了を待つ間の発言の保存と通知", || {
+        h.events(EVENT_SEGMENT).iter().any(|segment| segment["text"] == TEXT).then_some(())
+    });
+    transcript.join().unwrap();
+    assert!(h.segments(&note).iter().any(|segment| segment["text"] == TEXT));
+    assert!(!off.is_finished());
+
+    drop(release_search);
+    search.join().unwrap();
+    assert_eq!(off.join().unwrap().unwrap()["companion"], false);
+    assert_eq!(on.join().unwrap().unwrap()["companion"], true);
+    assert!(h.settings().companion);
+    wait_until("最後に保存した設定でノートの索引を作成した状態", || {
+        (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
+    });
 }
 
 // [CMP-001]

@@ -505,7 +505,6 @@ impl LiveCompanion {
 
 /// 保存が完了した時点で、録音中の発言と保留中の処理にも設定を適用する。
 pub(crate) fn save_settings(
-    app: &AppHandle,
     state: &AppState,
     live: Option<&LiveCompanion>,
     settings: Settings,
@@ -516,7 +515,6 @@ pub(crate) fn save_settings(
         let before = db.load_settings().ok();
         (before, db.save_settings(settings)?)
     };
-    super::settings_changed(app, before.as_ref(), &saved);
     if let Some((companion, mut run)) = live {
         companion.apply_settings(&mut run, &saved);
     }

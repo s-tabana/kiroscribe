@@ -72,15 +72,17 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<Settings> {
+    let _save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
-    recorder.with_companion(|active| {
-        let (before, saved) = crate::companion::live::save_settings(&app, &state, active, settings)?;
-        let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
-        crate::background::apply_settings(&app, &saved);
-        crate::update::apply_settings(&app, &saved);
-        crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
-        Ok(saved)
-    }).await
+    let (before, saved) = recorder
+        .with_companion(|active| crate::companion::live::save_settings(&state, active, settings))
+        .await?;
+    let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    crate::companion::settings_changed(&app, before.as_ref(), &saved);
+    crate::background::apply_settings(&app, &saved);
+    crate::update::apply_settings(&app, &saved);
+    crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
+    Ok(saved)
 }
 
 /// キーが設定済みかどうかだけを返す。値はフロントに返さない。

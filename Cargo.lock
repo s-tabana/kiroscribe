@@ -2558,6 +2558,7 @@ version = "0.5.9"
 dependencies = [
  "chrono",
  "cpal",
+ "dunce",
  "encoding_rs",
  "futures-util",
  "keyring-core",

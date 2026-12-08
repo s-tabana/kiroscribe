@@ -7,6 +7,8 @@ use kiroscribe_core::Database;
 pub struct AppState {
     db: Mutex<Database>,
     pub secrets: Box<dyn SecretStore>,
+    /// 設定の保存と索引などへの反映を、保存順に行う。
+    pub(crate) settings_save: tokio::sync::Mutex<()>,
     pub log_submission: tokio::sync::Mutex<()>,
 }
 
@@ -15,6 +17,7 @@ impl AppState {
         Self {
             db: Mutex::new(db),
             secrets,
+            settings_save: tokio::sync::Mutex::new(()),
             log_submission: tokio::sync::Mutex::new(()),
         }
     }

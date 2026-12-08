@@ -568,7 +568,10 @@ impl Indexer {
             return None;
         }
         let index = self.read_index(&mut reader, shared.enabled)?;
-        index.contains_bound_file(path, root.path(), &binding_of(place, root.id())).ok()?.then_some(real)
+        index
+            .contains_bound_file(path, root.path(), &binding_of(place, root.id()))
+            .ok()?
+            .then(|| dunce::simplified(&real).to_path_buf())
     }
 
     /// 作業用のスレッドを止める（終わるのは待たない。最後の窓口がなくなったときは、終わるまで待つ）。
@@ -1953,7 +1956,11 @@ mod tests {
         let registered = SearchFolder::register(&root).unwrap();
         indexer.enable(vec![registered.clone()]);
         wait_for(&indexer, "索引", |s| s.state == IndexState::Ready && s.files == 1);
-        assert_eq!(indexer.file_to_open(&path), Some(std::fs::canonicalize(&expense).unwrap()));
+        let opened = indexer.file_to_open(&path).unwrap();
+        #[cfg(windows)]
+        assert!(!opened.as_os_str().as_encoded_bytes().starts_with(br"\\?\"));
+        let expected = std::fs::canonicalize(&expense).unwrap();
+        assert_eq!(opened.as_path(), dunce::simplified(&expected));
 
         let unindexed = nested.join("対象外.lnk");
         std::fs::write(&unindexed, "ショートカット").unwrap();
