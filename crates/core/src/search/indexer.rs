@@ -571,7 +571,7 @@ impl Indexer {
         index
             .contains_bound_file(path, root.path(), &binding_of(place, root.id()))
             .ok()?
-            .then(|| dunce::simplified(&real).to_path_buf())
+            .then(|| default_app_path(&real))
     }
 
     /// 作業用のスレッドを止める（終わるのは待たない。最後の窓口がなくなったときは、終わるまで待つ）。
@@ -597,6 +597,53 @@ impl Indexer {
             }
         }
     }
+}
+
+fn default_app_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(unc) = path.to_str().and_then(ordinary_unc_path) {
+        return unc.into();
+    }
+    dunce::simplified(path).to_path_buf()
+}
+
+#[cfg(any(windows, test))]
+fn ordinary_unc_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\UNC\")?;
+    // 通常の UNC パスの長さは、先頭の 2 つの区切りと末尾の NUL を含めて 260 コード単位まで。
+    if 2 + rest.encode_utf16().count() + 1 > 260 {
+        return None;
+    }
+    let mut parts = rest.splitn(3, '\\');
+    let server = parts.next()?;
+    let share = parts.next()?;
+    let file = parts.next()?;
+    if valid_unc_component(server)
+        && valid_unc_component(share)
+        && file.split('\\').all(|name| valid_unc_component(name) && !reserved_dos_name(name))
+    {
+        Some(format!(r"\\{rest}"))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn valid_unc_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.encode_utf16().count() <= 255
+        && !name.ends_with([' ', '.'])
+        && !name.bytes().any(|b| matches!(b, 0..=31 | b'<' | b'>' | b':' | b'"' | b'/' | b'|' | b'?' | b'*'))
+}
+
+#[cfg(any(windows, test))]
+fn reserved_dos_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
 struct Worker {
@@ -1928,6 +1975,38 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした: {:?}", indexer.status());
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    // [CMP-032]
+    #[test]
+    fn unc_paths_use_the_standard_form_when_the_name_and_length_allow_it() {
+        for extension in ["docx", "xlsx", "pdf"] {
+            let path = format!(r"\\?\UNC\server\share\経理\手順.{extension}");
+            let expected = format!(r"\\server\share\経理\手順.{extension}");
+            assert_eq!(ordinary_unc_path(&path).as_deref(), Some(expected.as_str()));
+            #[cfg(windows)]
+            assert_eq!(default_app_path(Path::new(&path)), Path::new(&expected));
+        }
+
+        for path in [
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\server\share\..\手順.pdf",
+            r"\\?\UNC\server\share\経理.\手順.pdf",
+            r"\\?\UNC\server\share\経理 \手順.pdf",
+            r"\\?\UNC\server\share\経理/手順.pdf",
+            r"\\?\UNC\server\share\COM¹.pdf",
+            r"\\?\UNC\server\share\NUL .pdf",
+        ] {
+            assert!(ordinary_unc_path(path).is_none(), "{path}");
+            #[cfg(windows)]
+            assert_eq!(default_app_path(Path::new(path)), Path::new(path));
+        }
+
+        let stem = "📄".repeat(120);
+        let long = format!(r"\\?\UNC\server\share\{stem}.pdf");
+        let normal = ordinary_unc_path(&long).unwrap();
+        assert_eq!(normal.encode_utf16().count() + 1, 260);
+        assert!(ordinary_unc_path(&format!(r"\\?\UNC\server\share\{stem}a.pdf")).is_none());
     }
 
     // [CMP-032]
