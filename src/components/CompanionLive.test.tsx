@@ -147,6 +147,8 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
     return backend.updateNote(id, { userNotes: `${saved.userNotes}\n- ${title}: ${location}` });
   });
   render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  const notes = screen.getByRole("navigation", { name: "ノート一覧" });
+  await user.click(await within(notes).findByText("録音のノート"));
   await user.click(await screen.findByRole("tab", { name: "自分のメモ" }));
   await user.type(screen.getByLabelText("自分のメモ"), "新しい下書き");
   await user.click(screen.getByRole("tab", { name: "議事録" }));
@@ -178,7 +180,7 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
   await user.click(screen.getByRole("tab", { name: "自分のメモ" }));
   expect(screen.getByLabelText("自分のメモ")).toHaveValue(`新しい下書き\n- ${title}: ${location}`);
   await user.click(firstBadge);
-  await user.click(within(screen.getByRole("navigation", { name: "ノート一覧" })).getByText("別のノート"));
+  await user.click(within(notes).getByText("別のノート"));
   await waitFor(() => expect(screen.queryByRole("article", { name: "相棒が見つけた情報" })).not.toBeInTheDocument());
 });
 
