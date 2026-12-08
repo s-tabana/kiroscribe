@@ -29,7 +29,7 @@ impl Speaker {
         }
     }
 
-    fn parse(value: &str) -> Speaker {
+    pub(crate) fn parse(value: &str) -> Speaker {
         if value == "them" {
             Speaker::Them
         } else {

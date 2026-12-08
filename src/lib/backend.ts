@@ -8,6 +8,9 @@ import type {
   ApiKeyStatus,
   AudioDevice,
   ChatMessage,
+  CompanionLive,
+  CompanionNotice,
+  CompanionView,
   DebugLogStatus,
   DeltaEvent,
   ExportOptions,
@@ -76,6 +79,14 @@ export interface Backend {
    */
   onSearchIndexStatus(cb: (status: SearchIndexStatus) => void, onReady?: () => void): Unsubscribe;
 
+  // ---- 会議の相棒の結果 ----
+  getCompanionState(noteId: string): Promise<CompanionView>;
+  openCompanionFile(noteId: string, segmentId: number): Promise<void>;
+  openCompanionNote(noteId: string, segmentId: number): Promise<string>;
+  appendCompanionResult(noteId: string, segmentId: number): Promise<Note>;
+  onCompanionUpdated(cb: (live: CompanionLive) => void, onReady?: () => void): Unsubscribe;
+  onCompanionNotice(cb: (notice: CompanionNotice) => void): Unsubscribe;
+
   // ---- 録音・文字起こし ----
   listAudioDevices(): Promise<AudioDevice[]>;
   listSegments(noteId: string): Promise<Segment[]>;
@@ -88,7 +99,7 @@ export interface Backend {
   /** 停止し、残りの文字起こしが終わってから解決する */
   stopRecording(): Promise<RecordingStatus>;
   onRecordingStatus(cb: (status: RecordingStatus) => void): Unsubscribe;
-  onSegment(cb: (segment: Segment) => void): Unsubscribe;
+  onSegment(cb: (segment: Segment) => void, onReady?: () => void): Unsubscribe;
   /** 文字起こしのあるノートで録音が始まり、区切りが付いた */
   onTranscriptBreak(cb: (added: TranscriptBreak) => void): Unsubscribe;
   onLevel(cb: (event: LevelEvent) => void): Unsubscribe;
@@ -260,6 +271,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["回答を作成中です", "busy"],
   ["デバッグ用のログを提出しています。", "busy"],
   ["応答がなくタイムアウトしました", "timeout"],
+  ["相棒: 時間切れ", "timeout"],
   ["ログを送れませんでした。応答がなく時間切れになりました", "timeout"],
   ["ログを送れませんでした。", "network"],
   ["接続できませんでした。", "network"],
@@ -282,7 +294,9 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["設定を読み込めませんでした:", "database"],
   ["資格情報ストアのエラー:", "secretStore"],
   ["API キーの保存先を開けませんでした:", "secretStore"],
-  ["ノートが見つかりません:", "notFound"],
+  ["ノートが見つかりません", "notFound"],
+  ["ファイルが見つかりません（移動または削除された可能性があります）", "notFound"],
+  ["相棒の結果が見つかりません", "notFound"],
   ["このフォルダは一覧にありません", "notFound"],
   ["公開されているリリースがありません", "notFound"],
   ["Chromium 系に読み込む拡張機能のフォルダがありません", "notFound"],
@@ -297,6 +311,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["メモも文字起こしもないため、議事録を作れません。", "invalidInput"],
   ["このリンクは開けません（https:// で始まるリンクだけを開けます）", "invalidInput"],
   ["ファイルを保存できませんでした:", "io"],
+  ["ファイルを開けませんでした", "io"],
   ["入出力エラー:", "io"],
   ["ブラウザを開けませんでした:", "io"],
   ["フォルダを追加できません:", "io"],
@@ -402,6 +417,13 @@ export function createTauriBackend(): Backend {
     rebuildSearchIndex: () => invoke("rebuild_search_index"),
     onSearchIndexStatus: (cb, onReady) => subscribe("search-index-status", cb, onReady),
 
+    getCompanionState: (noteId) => invoke("get_companion_state", { noteId }),
+    openCompanionFile: (noteId, segmentId) => invoke("open_companion_file", { noteId, segmentId }),
+    openCompanionNote: (noteId, segmentId) => invoke("open_companion_note", { noteId, segmentId }),
+    appendCompanionResult: (noteId, segmentId) => invoke("append_companion_result", { noteId, segmentId }),
+    onCompanionUpdated: (cb, onReady) => subscribe("companion-updated", cb, onReady),
+    onCompanionNotice: (cb) => subscribe("companion-notice", cb),
+
     listAudioDevices: () => invoke("list_audio_devices"),
     listSegments: (noteId) => invoke("list_segments", { noteId }),
     listTranscriptBreaks: (noteId) => invoke("list_transcript_breaks", { noteId }),
@@ -411,7 +433,7 @@ export function createTauriBackend(): Backend {
     resumeRecording: () => invoke("resume_recording"),
     stopRecording: () => invoke("stop_recording"),
     onRecordingStatus: (cb) => subscribe("recording-status", cb),
-    onSegment: (cb) => subscribe("transcript-segment", cb),
+    onSegment: (cb, onReady) => subscribe("transcript-segment", cb, onReady),
     onTranscriptBreak: (cb) => subscribe("transcript-break", cb),
     onLevel: (cb) => subscribe("audio-level", cb),
     onRecordingError: (cb) => subscribe("recording-error", cb),
