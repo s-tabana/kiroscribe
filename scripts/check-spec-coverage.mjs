@@ -119,9 +119,11 @@ export function collectSpec(parsedFiles) {
 
 /**
  * Rust のソースからテストを拾う。`#[test]`・`#[tokio::test]` の付いた関数ごとに、
- * 直前に続くコメント（`//`・`///`）に書かれた ID を参照として返す。`#[ignore]` のテストは数えない。
+ * 直前に続くコメント（`//`・`///`）に書かれた ID を参照として返す。
+ * `#[ignore]` 付きで数えるのは、`live_api.rs` で専用のワークフローが実行するテストだけ。
  */
-export function scanRust(text) {
+export function scanRust(text, file) {
+  const liveApiIgnore = file === "crates/core/tests/live_api.rs" ? '#[ignore = "live-api.yml で流す"]' : null;
   const lines = text.split(/\r?\n/);
   const tests = [];
   lines.forEach((line, index) => {
@@ -134,7 +136,7 @@ export function scanRust(text) {
       const above = lines[i].trim();
       if (above.startsWith("#[")) {
         if (/^#\[(?:tokio::)?test\b/.test(above)) isTest = true;
-        if (/^#\[ignore\b/.test(above)) ignored = true;
+        if (/^#\[ignore\b/.test(above) && above !== liveApiIgnore) ignored = true;
       } else if (above.startsWith("//")) {
         ids.unshift(...idsIn(above, ID_IN_BRACKETS));
       } else {
@@ -255,7 +257,7 @@ export function scanTests(root) {
       const scan = pick(path);
       if (!scan) return;
       const file = relative(root, path).split(sep).join("/");
-      for (const found of scan(readFileSync(path, "utf8"))) tests.push({ ...found, file, area });
+      for (const found of scan(readFileSync(path, "utf8"), file)) tests.push({ ...found, file, area });
     });
   }
   return tests;
