@@ -168,11 +168,17 @@ pub fn is_link(path: &Path) -> bool {
 /// 移したフォルダの代わりに、同じ名前のフォルダが作られたら変わる。
 pub type FileId = (u64, u128);
 
-/// 探すフォルダとして足したときに開いた実体: 実際の場所（OS の表し方のまま、文字に直さずに持つ）・識別子・作成日時。
-/// 設定に保存し、次に開いたフォルダが、足したときと同じものかを確かめる（アプリを起動し直したあとも）。
+/// 探すフォルダの実体。登録時の実体は索引の照合に使い、Windows では最後に確認した実体も設定に保存する。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredPlace", into = "StoredPlace")]
 pub struct Place {
+    registered: Location,
+    #[cfg(windows)]
+    confirmed: Option<Location>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Location {
     /// 実際の場所を、損なわずに文字にしたもの（[`encode_os`]）。取れなかったときは None（同じ場所かを確かめられない）
     real: Option<String>,
     id: FileId,
@@ -181,31 +187,111 @@ pub struct Place {
 }
 
 impl Place {
+    fn new(registered: Location) -> Self {
+        Self {
+            registered,
+            #[cfg(windows)]
+            confirmed: None,
+        }
+    }
+
+    fn current(&self) -> &Location {
+        #[cfg(windows)]
+        if let Some(confirmed) = &self.confirmed {
+            return confirmed;
+        }
+        &self.registered
+    }
+
     /// 開いたフォルダが、足したときと同じ場所にあるか（同じ場所で作り直したフォルダを含む）。
-    /// 足したときと開いたときの両方で実際の場所が取れ、大文字と小文字を含めて完全に一致するときだけ認める
-    /// （識別子が同じでも、別の場所なら認めない。消したフォルダの識別子は、別の場所のフォルダに使い回されることがある）。
-    /// どちらかで取れなければ、同じ場所かを確かめられないので認めない（識別子と作成日時では、移したフォルダと区別できない）。
+    /// Windows で実際の場所の大文字と小文字だけが違うときは、識別子が一致すれば認める。
     pub fn admits(&self, opened: &Root) -> bool {
-        match (&self.real, opened.real.as_deref()) {
-            (Some(real), Some(opened_real)) => *real == encode_os(opened_real.as_os_str()),
+        self.admits_place(&opened.place())
+    }
+
+    pub(super) fn admits_place(&self, opened: &Place) -> bool {
+        let current = self.current();
+        let opened = opened.current();
+        match (&current.real, &opened.real) {
+            (Some(real), Some(opened_real)) if real == opened_real => true,
+            #[cfg(windows)]
+            (Some(_), Some(_)) => current.case_rename_of(opened),
             _ => false,
         }
     }
 
+    /// 再選択した実体が同じなら、登録時の情報を引き継ぐ。
+    #[cfg(windows)]
+    pub(super) fn reselected(&self, chosen: &Self) -> Option<Self> {
+        let chosen = chosen.current();
+        let current = self.current();
+        if current == chosen {
+            Some(self.clone())
+        } else if current.case_rename_of(chosen) {
+            Some(self.with_confirmed(chosen.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// 開いて確認した実体を設定に反映する。索引の照合には、引き続き登録時の情報を使う。
+    #[cfg(windows)]
+    pub(super) fn refreshed(&self, opened: &Self) -> Option<Self> {
+        let current = self.current();
+        let opened = opened.current();
+        (current.real != opened.real || current.id != opened.id).then(|| self.with_confirmed(opened.clone()))
+    }
+
+    #[cfg(windows)]
+    fn with_confirmed(&self, confirmed: Location) -> Self {
+        Self { registered: self.registered.clone(), confirmed: (confirmed != self.registered).then_some(confirmed) }
+    }
+
+    pub(super) fn same_registration(&self, other: &Self) -> bool {
+        self.registered == other.registered
+    }
+
+    /// 索引には登録時の実体を記録する。確認した表記は設定だけに保存する。
+    pub(super) fn binding_key(&self) -> String {
+        serde_json::to_string(&StoredLocation::from(self.registered.clone())).unwrap_or_default()
+    }
+
     /// 実際の場所を記録しておらず、あとで同じ場所のフォルダかを確かめられない。
     pub fn is_unverifiable(&self) -> bool {
-        self.real.is_none()
+        self.current().real.is_none()
     }
 
     pub fn id(&self) -> FileId {
-        self.id
+        self.current().id
     }
 }
 
-/// 設定に保存する形（JSON の数は大きな値を損なうため、識別子は 10 進の文字にする）。
+#[cfg(windows)]
+impl Location {
+    fn case_rename_of(&self, other: &Self) -> bool {
+        if self.id != other.id {
+            return false;
+        }
+        self.real.as_deref().zip(other.real.as_deref()).is_some_and(|(left, right)| {
+            left != right && decode_wide(left).zip(decode_wide(right)).is_some_and(|(a, b)| windows_eq_ignore_case(&a, &b))
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredPlace {
+    #[serde(flatten)]
+    registered: StoredLocation,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<StoredLocation>,
+}
+
+/// 保存する実体（大きな識別子を JSON で損なわないよう、10 進の文字にする）。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredLocation {
     real: Option<String>,
     volume: String,
     file: String,
@@ -217,27 +303,41 @@ impl TryFrom<StoredPlace> for Place {
     type Error = String;
 
     fn try_from(stored: StoredPlace) -> Result<Self, Self::Error> {
-        let volume = stored.volume.parse().map_err(|_| "識別子を読めません".to_string())?;
-        let file = stored.file.parse().map_err(|_| "識別子を読めません".to_string())?;
-        let born = stored.born.map(|born| born.parse().map_err(|_| "作成日時を読めません".to_string())).transpose()?;
-        // 実際の場所は、この OS の表し方で、損なわずに文字にしたものだけを認める
-        if let Some(real) = &stored.real {
-            if !is_encoded_os(real) {
-                return Err("実際の場所を読めません".into());
-            }
-        }
-        let place = Place { real: stored.real, id: (volume, file), born };
-        // 同じフォルダかを確かめられない値は、記録していないものとして扱う（選び直してもらう）
-        if place.is_unverifiable() {
-            return Err("同じフォルダかを確かめられません".into());
-        }
-        Ok(place)
+        Ok(Self {
+            registered: stored.registered.try_into()?,
+            #[cfg(windows)]
+            confirmed: stored.confirmed.map(Location::try_from).transpose()?,
+        })
     }
 }
 
 impl From<Place> for StoredPlace {
     fn from(place: Place) -> Self {
-        StoredPlace {
+        Self {
+            registered: place.registered.into(),
+            #[cfg(windows)]
+            confirmed: place.confirmed.map(StoredLocation::from),
+        }
+    }
+}
+
+impl TryFrom<StoredLocation> for Location {
+    type Error = String;
+
+    fn try_from(stored: StoredLocation) -> Result<Self, Self::Error> {
+        let volume = stored.volume.parse().map_err(|_| "識別子を読めません".to_string())?;
+        let file = stored.file.parse().map_err(|_| "識別子を読めません".to_string())?;
+        let born = stored.born.map(|born| born.parse().map_err(|_| "作成日時を読めません".to_string())).transpose()?;
+        if !stored.real.as_deref().is_some_and(is_encoded_os) {
+            return Err("実際の場所を読めません".into());
+        }
+        Ok(Location { real: stored.real, id: (volume, file), born })
+    }
+}
+
+impl From<Location> for StoredLocation {
+    fn from(place: Location) -> Self {
+        Self {
             real: place.real,
             volume: place.id.0.to_string(),
             file: place.id.1.to_string(),
@@ -275,6 +375,20 @@ fn encode_os(text: &OsStr) -> String {
         }
     }
     out
+}
+
+#[cfg(windows)]
+fn decode_wide(encoded: &str) -> Option<Vec<u16>> {
+    let bytes = encoded.strip_prefix("w:")?.as_bytes();
+    bytes.chunks(4).map(|unit| u16::from_str_radix(std::str::from_utf8(unit).ok()?, 16).ok()).collect()
+}
+
+#[cfg(windows)]
+pub(super) fn windows_eq_ignore_case(left: &[u16], right: &[u16]) -> bool {
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len())) else { return false };
+    // 長さは UTF-16 のコード単位数。比較には Windows の大文字変換表を使う。
+    unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL }
 }
 
 /// 開いたフォルダの実際の場所を OS に問い合わせた結果を、場所が取れたかどうかに直す。
@@ -381,7 +495,7 @@ impl Root {
 
     /// 開いたフォルダの実体（足したときに設定へ保存する）。
     pub fn place(&self) -> Place {
-        Place { real: self.real.as_deref().map(|real| encode_os(real.as_os_str())), id: self.id, born: self.born }
+        Place::new(Location { real: self.real.as_deref().map(|real| encode_os(real.as_os_str())), id: self.id, born: self.born })
     }
 
     /// `path` の、このフォルダからの名前の並び。中を指さない・除くフォルダを通るときは None。
@@ -1351,10 +1465,12 @@ mod tests {
         let stored = serde_json::to_string(&place).unwrap();
         let loaded: Place = serde_json::from_str(&stored).unwrap();
         assert_eq!(loaded, place, "保存して読み直しても同じ");
-        let big = Place { real: Some(encoded("/r")), id: (u64::MAX, u128::MAX), born: Some(u128::MAX) };
+        assert_eq!(place.binding_key(), stored, "登録時と索引の実体の記録は同じ");
+        let big = Place::new(Location { real: Some(encoded("/r")), id: (u64::MAX, u128::MAX), born: Some(u128::MAX) });
         assert_eq!(serde_json::from_str::<Place>(&serde_json::to_string(&big).unwrap()).unwrap(), big);
         // 実際の場所のない値は、同じ場所のフォルダかを確かめられないので読まない（選び直してもらう）
-        for unverifiable in [Place { real: None, id: (1, 2), born: None }, Place { real: None, id: (1, 2), born: Some(3) }] {
+        for born in [None, Some(3)] {
+            let unverifiable = Place::new(Location { real: None, id: (1, 2), born });
             assert!(serde_json::from_str::<Place>(&serde_json::to_string(&unverifiable).unwrap()).is_err());
         }
         // 実際の場所の書き方が、この OS のものでない・壊れている値も読まない
@@ -1367,7 +1483,7 @@ mod tests {
         let real = encoded("/r");
         assert_eq!(
             serde_json::from_str::<Place>(&format!(r#"{{"real":"{real}","volume":"1","file":"2"}}"#)).unwrap(),
-            Place { real: Some(real), id: (1, 2), born: None }
+            Place::new(Location { real: Some(real), id: (1, 2), born: None })
         );
 
         // 別の場所の、同じ名前のフォルダは認めない
@@ -1396,7 +1512,8 @@ mod tests {
         touch(&other.join("a.txt"));
         let at_other = Root::open(&other).unwrap();
         // 足したときの実体の識別子が、いまは別の場所のフォルダに使われている
-        let registered = Place { id: at_other.id(), ..Root::open(&root).unwrap().place() };
+        let mut registered = Root::open(&root).unwrap().place();
+        registered.registered.id = at_other.id();
         assert!(!registered.admits(&at_other), "実際の場所が違えば、識別子が同じでも認めない");
         assert!(registered.admits(&Root::open(&root).unwrap()), "足した場所のフォルダは認める");
 
@@ -1407,7 +1524,8 @@ mod tests {
         opened.real = None;
         assert!(!same.admits(&opened), "足した場所のフォルダでも、いま実際の場所が取れなければ認めない");
         let mut moved = Root::open(&other).unwrap();
-        let by_id = Place { real: None, ..moved.place() };
+        let mut by_id = moved.place();
+        by_id.registered.real = None;
         assert!(!by_id.admits(&moved), "足したときに実際の場所が取れていなければ認めない");
         moved.real = None;
         assert!(!by_id.admits(&moved), "どちらでも取れなければ認めない");

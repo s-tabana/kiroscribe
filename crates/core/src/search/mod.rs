@@ -17,26 +17,32 @@ pub mod walk;
 pub use indexer::{FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource, SearchFolder};
 pub use store::{Hit, SearchIndex, INDEX_FILE};
 
+use std::ffi::OsStr;
+use std::path::{Component, Path};
+
 use crate::db::Database;
 use crate::error::Result;
 
 /// 探すフォルダの一覧を保存する、設定のテーブルのキー（追加と外すは、その場で保存する）。
 const FOLDERS_KEY: &str = "companion.folders";
 
-/// フォルダのパスを、比べるための形にする（区切りの違いと末尾の区切りを除く。Windows では大文字と小文字を区別しない）。
-fn folder_key(path: &str) -> Vec<String> {
-    std::path::Path::new(path)
-        .components()
-        .filter(|part| !matches!(part, std::path::Component::CurDir))
-        .map(|part| {
-            let text = part.as_os_str().to_string_lossy();
-            if cfg!(windows) {
-                text.to_lowercase()
-            } else {
-                text.into_owned()
-            }
-        })
-        .collect()
+/// フォルダのパスを比較するため、区切りを除いて要素に分ける。
+fn folder_parts(path: &str) -> Vec<&OsStr> {
+    Path::new(path).components().filter(|part| !matches!(part, Component::CurDir)).map(Component::as_os_str).collect()
+}
+
+fn same_part(left: &OsStr, right: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let left: Vec<u16> = left.encode_wide().collect();
+        let right: Vec<u16> = right.encode_wide().collect();
+        walk::windows_eq_ignore_case(&left, &right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 /// 足そうとしているフォルダと、すでにある一覧のフォルダとの重なり。
@@ -50,15 +56,15 @@ pub enum Overlap<'a> {
 
 /// `path` が、一覧のどれかのフォルダと同じか、中か、それを含むか。
 pub fn overlap<'a>(folders: &'a [SearchFolder], path: &str) -> Option<Overlap<'a>> {
-    let key = folder_key(path);
+    let key = folder_parts(path);
     folders.iter().find_map(|folder| {
-        let other = folder_key(&folder.path);
-        if other == key {
-            Some(Overlap::Same(folder))
-        } else if other.starts_with(&key) || key.starts_with(&other) {
-            Some(Overlap::Nested(folder))
-        } else {
+        let other = folder_parts(&folder.path);
+        if !key.iter().zip(&other).all(|(left, right)| same_part(left, right)) {
             None
+        } else if other.len() == key.len() {
+            Some(Overlap::Same(folder))
+        } else {
+            Some(Overlap::Nested(folder))
         }
     })
 }

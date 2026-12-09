@@ -76,6 +76,20 @@ impl SearchFolder {
         }
         Ok(SearchFolder { path: text.to_string(), no_content: false, place: Some(place) })
     }
+
+    /// 登録済みの実体を選び直したときは、一覧と索引で使うパスを引き継ぐ。
+    pub fn reselected(&self, chosen: &Self) -> Option<Self> {
+        let (registered, selected) = self.place.as_ref().zip(chosen.place.as_ref())?;
+        if self.path == chosen.path && registered == selected {
+            return Some(self.clone());
+        }
+        #[cfg(windows)]
+        {
+            Some(Self { place: Some(registered.reselected(selected)?), ..self.clone() })
+        }
+        #[cfg(not(windows))]
+        None
+    }
 }
 
 /// 保存した実体を読む。読めない値は、記録していないものとして扱う（選び直すまで、中身を読まない）。
@@ -213,6 +227,9 @@ pub trait NoteSource: Send + Sync {
 
 type SharedSource = Arc<Mutex<Option<Arc<dyn NoteSource>>>>;
 
+#[cfg(windows)]
+type FolderSettings = Arc<Mutex<crate::Database>>;
+
 struct Inner {
     tx: Sender<Message>,
     shared: Arc<Mutex<Shared>>,
@@ -222,6 +239,8 @@ struct Inner {
     index_path: PathBuf,
     reader: Arc<Mutex<Reader>>,
     note_source: SharedSource,
+    #[cfg(windows)]
+    folder_settings: Option<FolderSettings>,
 }
 
 impl Drop for Inner {
@@ -258,6 +277,34 @@ impl Indexer {
         intervals: Intervals,
         on_status: impl Fn(&IndexStatus) + Send + Sync + 'static,
     ) -> Self {
+        Self::start(
+            index_path,
+            limits,
+            intervals,
+            on_status,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// 確認した実際の場所をアプリの設定に保存する索引を起動する。
+    #[cfg(windows)]
+    pub fn spawn_with_folder_settings(
+        index_path: PathBuf,
+        intervals: Intervals,
+        folder_settings: FolderSettings,
+        on_status: impl Fn(&IndexStatus) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(index_path, Limits::default(), intervals, on_status, Some(folder_settings))
+    }
+
+    fn start(
+        index_path: PathBuf,
+        limits: Limits,
+        intervals: Intervals,
+        on_status: impl Fn(&IndexStatus) + Send + Sync + 'static,
+        #[cfg(windows)] folder_settings: Option<FolderSettings>,
+    ) -> Self {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared {
             status: IndexStatus {
@@ -287,12 +334,26 @@ impl Indexer {
         let mut worker = Worker::new(index_path.clone(), limits, intervals, shared.clone(), order.clone(), Arc::new(on_status), tx.clone());
         worker.reader = reader.clone();
         worker.note_source = note_source.clone();
+        #[cfg(windows)]
+        {
+            worker.folder_settings = folder_settings.clone();
+        }
         let thread = std::thread::Builder::new()
             .name("search-index".into())
             .spawn(move || worker.run(rx))
             .expect("索引の作業用のスレッドを起こせません");
         Self {
-            inner: Arc::new(Inner { tx, shared, order, thread: Mutex::new(Some(thread)), index_path, reader, note_source }),
+            inner: Arc::new(Inner {
+                tx,
+                shared,
+                order,
+                thread: Mutex::new(Some(thread)),
+                index_path,
+                reader,
+                note_source,
+                #[cfg(windows)]
+                folder_settings,
+            }),
         }
     }
 }
@@ -338,6 +399,8 @@ impl Worker {
             unplaced: HashSet::new(),
             reader: Arc::new(Mutex::new(Reader::default())),
             note_source: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            folder_settings: None,
             pending_removals: BTreeSet::new(),
             notes_clear_pending: false,
             note_queue: VecDeque::new(),
@@ -399,7 +462,7 @@ impl Indexer {
         .expect("一覧を変える命令は、必ず出す")
     }
 
-    /// 「中身を送らない」などの、索引の中身に関わらない設定だけを変える。
+    /// 「中身を送らない」や、確認した実際の場所など、索引の中身に関わらない設定だけを変える。
     /// 調べ直さず、作っている途中の処理も止めない。状態（作っている・できている）と更新した時刻も変えない。
     /// 戻り値は、変えた直後の状態。
     pub fn set_folder_options(&self, folders: Vec<SearchFolder>) -> IndexStatus {
@@ -414,6 +477,10 @@ impl Indexer {
         for folder in &mut shared.folders {
             if let Some(changed) = folders.iter().find(|changed| changed.path == folder.path) {
                 folder.no_content = changed.no_content;
+                #[cfg(windows)]
+                if folder.place.as_ref().zip(changed.place.as_ref()).is_some_and(|(before, after)| before.same_registration(after)) {
+                    folder.place.clone_from(&changed.place);
+                }
             }
         }
         shared.set_status(status);
@@ -519,7 +586,7 @@ impl Indexer {
                 .folders
                 .iter()
                 .filter(|f| !shared.hidden_folders.contains(Path::new(&f.path)))
-                .filter_map(|f| Some((f.path.clone(), place_key(f.place.as_ref()?))))
+                .filter_map(|f| Some((f.path.clone(), f.place.as_ref()?.binding_key())))
                 .collect();
             (shared.enabled, notes, exclude, scope)
         };
@@ -556,20 +623,25 @@ impl Indexer {
         };
         let place = folder.place.as_ref()?;
         let root = Root::open(Path::new(&folder.path)).ok()?;
-        if !place.admits(&root) {
+        let opened = root.place();
+        if !place.admits_place(&opened) {
             return None;
         }
         let real = root.real_file_path(path, Limits::default())?;
+        #[cfg(windows)]
+        refresh_place(self.inner.folder_settings.as_ref(), &self.inner.shared, root.path(), place, &opened);
         let mut reader = self.inner.reader.lock().unwrap();
         let shared = self.inner.shared.lock().unwrap();
+        let current = shared.folders.iter().find(|current| current.path == folder.path)?.place.as_ref()?;
         if shared.hidden_folders.contains(root.path())
-            || !shared.folders.iter().any(|current| current.path == folder.path && current.place == folder.place)
+            || !current.same_registration(place)
+            || !current.admits_place(&opened)
         {
             return None;
         }
         let index = self.read_index(&mut reader, shared.enabled)?;
         index
-            .contains_bound_file(path, root.path(), &binding_of(place, root.id()))
+            .contains_bound_file(path, root.path(), &binding_of(current, root.id()))
             .ok()?
             .then(|| default_app_path(&real))
     }
@@ -690,6 +762,8 @@ struct Worker {
     /// 検索用の接続（索引を空にする・消すあいだは閉じて、開かせない）
     reader: Arc<Mutex<Reader>>,
     note_source: SharedSource,
+    #[cfg(windows)]
+    folder_settings: Option<FolderSettings>,
     /// 索引から消せなかった、削除したノート（消し直す間隔で消し直す。そのあいだも検索には出さない）
     pending_removals: BTreeSet<String>,
     /// ノートの索引を空にできなかった（消し直す間隔で空にし直し、空にできたら入れ直す）
@@ -705,11 +779,39 @@ struct Worker {
 
 /// 探すフォルダの行を、どの実体から読むかの記録（足したときの実体と、開いたフォルダの識別子）。
 fn binding_of(place: &Place, root: FileId) -> Binding {
-    Binding { place: place_key(place), root: format!("{}:{}", root.0, root.1) }
+    Binding { place: place.binding_key(), root: format!("{}:{}", root.0, root.1) }
 }
 
-fn place_key(place: &Place) -> String {
-    serde_json::to_string(place).unwrap_or_default()
+/// 保存に成功してから、索引の作業用のスレッドとファイルを開く処理が参照する実体を更新する。
+#[cfg(windows)]
+fn refresh_place(
+    db: Option<&FolderSettings>,
+    shared: &Mutex<Shared>,
+    root: &Path,
+    before: &Place,
+    opened: &Place,
+) {
+    let Some((db, after)) = db.zip(before.refreshed(opened)) else { return };
+    // 一覧を変更する操作と同じ順でロックする。選び直す前や外す前に開いたフォルダの実体は保存しない。
+    let db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut shared = shared.lock().unwrap();
+    if !shared.enabled {
+        return;
+    }
+    let matches = |folder: &SearchFolder| Path::new(&folder.path) == root && folder.place.as_ref() == Some(before);
+    let Some(folder) = shared.folders.iter_mut().find(|folder| matches(folder)) else { return };
+    let save = || {
+        let mut folders = db.load_search_folders()?;
+        let Some(saved) = folders.iter_mut().find(|folder| matches(folder)) else { return Ok(false) };
+        saved.place = Some(after.clone());
+        db.save_search_folders(&folders)?;
+        Ok::<_, crate::CoreError>(true)
+    };
+    match save() {
+        Ok(true) => folder.place = Some(after),
+        Ok(false) => (),
+        Err(_) => eprintln!("探すフォルダの実際の場所を保存できません（次に確かめたときに保存し直します）"),
+    }
 }
 
 /// ネットワークのドライブ（UNC のパス `\\server\share` か、ネットワークに割り当てたドライブ）か。
@@ -1385,7 +1487,7 @@ impl Worker {
     /// 世代が替わって調べる前にやめても、検索には出ない（行は、そのフォルダを調べるときに消す）。
     fn retire(&mut self, folders: &[SearchFolder]) {
         let listed: HashMap<&str, Option<String>> =
-            folders.iter().map(|f| (f.path.as_str(), f.place.as_ref().map(place_key))).collect();
+            folders.iter().map(|f| (f.path.as_str(), f.place.as_ref().map(Place::binding_key))).collect();
         let is_listed = |p: &PathBuf| listed.contains_key(p.to_string_lossy().as_ref());
         self.truncated.retain(is_listed);
         self.missing.retain(is_listed);
@@ -1607,7 +1709,13 @@ impl Worker {
         }
         self.unplaced.remove(root);
         let opened = opened?;
-        place.admits(&opened).then_some(opened)
+        let observed = opened.place();
+        if !place.admits_place(&observed) {
+            return None;
+        }
+        #[cfg(windows)]
+        refresh_place(self.folder_settings.as_ref(), &self.shared, root, &place, &observed);
+        Some(opened)
     }
 
     /// 実際の場所を確かめられなかったフォルダ: 中身を読まず、それまでの行も消す。確かめられるようになったら読み直す。
@@ -1676,13 +1784,17 @@ impl Worker {
                 // 索引の行を、いまの実体から読んだと記録していなければ、フォルダごと調べ直す
                 self.open_index();
                 let whole = returned || changed.contains(&root) || !self.is_bound(&root, &place, opened.id());
-                let single: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&root) && *p != &root).collect();
-                let handled = self.apply_files(&opened, &single, generation);
+                let handled = if whole {
+                    false
+                } else {
+                    let single: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&root) && *p != &root).collect();
+                    self.apply_files(&opened, &single, generation)
+                };
                 if self.stale(generation) {
                     return;
                 }
                 drop(opened);
-                if (whole || !handled) && !self.scan_folder(&root, false, generation, &mut done, &mut total) {
+                if !handled && !self.scan_folder(&root, false, generation, &mut done, &mut total) {
                     return;
                 }
             }
@@ -2114,6 +2226,160 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした: {:?}", indexer.status());
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    // [IDX-001][IDX-009][IDX-010][IDX-011][IDX-027][CMP-032]
+    #[cfg(windows)]
+    #[test]
+    fn case_renames_of_the_root_and_its_parent_keep_the_index_and_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Parent");
+        let root = parent.join("ÄDocs");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved_path = root.join("a.txt");
+        std::fs::write(&saved_path, "経費の資料").unwrap();
+        let mut registered = SearchFolder::register(&root).unwrap();
+        registered.no_content = true;
+        let db = Arc::new(Mutex::new(crate::Database::open_in_memory().unwrap()));
+        db.lock().unwrap().save_search_folders(std::slice::from_ref(&registered)).unwrap();
+        let list = || db.lock().unwrap().load_search_folders().unwrap();
+        let index_path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let start = || {
+            let seen = Arc::clone(&seen);
+            let intervals = Intervals { root_check: Duration::from_millis(200), poll: Duration::from_secs(3600), ..Intervals::default() };
+            let indexer = Indexer::spawn_with_folder_settings(index_path.clone(), intervals, db.clone(), move |status| {
+                seen.lock().unwrap().extend(status.folders.iter().map(|folder| folder.missing));
+            });
+            indexer.enable(list());
+            indexer
+        };
+        let binding = || SearchIndex::open_existing(&index_path).unwrap().binding(&root).unwrap().unwrap();
+        let assert_open = |indexer: &Indexer, real_root: &Path| {
+            let real = std::fs::canonicalize(real_root.join("a.txt")).unwrap();
+            assert_eq!(indexer.file_to_open(&saved_path).as_deref(), Some(dunce::simplified(&real)));
+        };
+
+        let first = start();
+        wait_for(&first, "最初の索引", |s| s.state == IndexState::Ready && s.files == 1);
+        let original_binding = binding();
+        let renamed_root = parent.join("ädocs");
+        std::fs::rename(&root, &renamed_root).unwrap();
+        let chosen = SearchFolder::register(&renamed_root).unwrap();
+        assert_eq!(
+            super::super::overlap(std::slice::from_ref(&registered), &chosen.path),
+            Some(super::super::Overlap::Same(&registered)),
+        );
+        let renamed = registered.reselected(&chosen).unwrap();
+        assert_ne!(renamed.place, registered.place);
+        wait_until("定期確認での設定の更新", || list() == [renamed.clone()]);
+        assert_eq!(binding(), original_binding, "設定の表記が変わっても索引は同じ実体を参照する");
+        assert_open(&first, &renamed_root);
+        std::fs::write(renamed_root.join("a.txt"), "給与の資料を更新").unwrap();
+        wait_until("登録フォルダの改名後に届いた変更", || first.search(&["給与".into()], None, 10).0.len() == 1);
+        assert!(first.shutdown_and_wait(Duration::from_secs(5)));
+        drop(first);
+
+        // Windows は子フォルダを開いていると親の改名を拒むことがある。見張りを閉じてから改名する。
+        let renamed_parent = dir.path().join("parent");
+        wait_until("親フォルダの改名", || std::fs::rename(&parent, &renamed_parent).is_ok());
+        let renamed_root = renamed_parent.join("ädocs");
+        let second = start();
+        wait_for(&second, "親の改名後の索引", |s| s.state == IndexState::Ready && s.files == 1);
+        let chosen = SearchFolder::register(&renamed_root).unwrap();
+        assert_eq!(list(), [renamed.reselected(&chosen).unwrap()]);
+        assert_eq!(binding(), original_binding);
+        assert_open(&second, &renamed_root);
+        let rebuilding = second.rebuild().unwrap();
+        wait_for(&second, "索引の作り直し", |s| s.state == IndexState::Ready && s.files == 1 && s.revision > rebuilding.revision);
+        std::fs::write(renamed_root.join("c.txt"), "予算の資料").unwrap();
+        wait_until("親の改名後に届いた変更", || second.search(&["予算".into()], None, 10).0.len() == 1);
+        assert_open(&second, &renamed_root);
+        assert!(seen.lock().unwrap().iter().all(|missing| !missing));
+
+        db.lock().unwrap().save_search_folders(&[]).unwrap();
+        second.set_folders(Vec::new());
+        wait_for(&second, "登録解除", |s| s.state == IndexState::Ready && s.files == 0);
+        assert_eq!(second.file_to_open(&saved_path), None);
+        let index = SearchIndex::open_existing(&index_path).unwrap();
+        assert!(index.binding(&root).unwrap().is_none());
+        assert_eq!(index.stored_rows(&root).unwrap(), 0);
+    }
+
+    // [IDX-010][IDX-027][CMP-032]
+    #[cfg(windows)]
+    #[test]
+    fn a_case_different_replacement_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Docs");
+        let path = root.join("a.txt");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, "経費の資料").unwrap();
+        let registered = SearchFolder::register(&root).unwrap();
+        let start = || {
+            let indexer = Indexer::spawn(dir.path().join(INDEX_FILE_FOR_TEST), |_| {});
+            indexer.enable(vec![registered.clone()]);
+            indexer
+        };
+        let first = start();
+        wait_for(&first, "最初の索引", |s| s.state == IndexState::Ready && s.files == 1);
+        assert!(first.shutdown_and_wait(Duration::from_secs(5)));
+        drop(first);
+
+        std::fs::rename(&root, dir.path().join("退避")).unwrap();
+        let replacement = dir.path().join("docs");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("a.txt"), "置換後の資料").unwrap();
+        let chosen = SearchFolder::register(&replacement).unwrap();
+        assert_ne!(registered.place.as_ref().unwrap().id(), chosen.place.as_ref().unwrap().id());
+        assert!(registered.reselected(&chosen).is_none());
+        let indexer = start();
+        wait_for(&indexer, "異なる実体の表示", |s| s.state == IndexState::Ready && s.folders[0].missing);
+        assert_eq!(indexer.search(&["経費".into()], None, 10).0.len(), 1, "それまでの索引は残す");
+        assert!(indexer.search(&["置換後".into()], None, 10).0.is_empty());
+        assert_eq!(indexer.file_to_open(&path), None);
+    }
+
+    // [IDX-027][CMP-032]
+    #[cfg(windows)]
+    #[test]
+    fn opening_a_file_retries_saving_the_real_place_without_changing_the_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Docs");
+        let path = root.join("a.txt");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, "経費の資料").unwrap();
+        let registered = SearchFolder::register(&root).unwrap();
+        let db = Arc::new(Mutex::new(crate::Database::open_in_memory().unwrap()));
+        db.lock().unwrap().save_search_folders(std::slice::from_ref(&registered)).unwrap();
+        let index_path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let interval = Duration::from_secs(3600);
+        let intervals = Intervals { root_check: interval, poll: interval, ..Intervals::default() };
+        let indexer = Indexer::spawn_with_folder_settings(index_path.clone(), intervals, db.clone(), |_| {});
+        indexer.enable(vec![registered.clone()]);
+        wait_for(&indexer, "最初の索引", |s| s.state == IndexState::Ready && s.files == 1);
+        let binding = || SearchIndex::open_existing(&index_path).unwrap().binding(&root).unwrap().unwrap();
+        let original_binding = binding();
+
+        db.lock().unwrap().conn().execute_batch(
+            "CREATE TRIGGER deny_folder_update BEFORE UPDATE ON settings
+             BEGIN SELECT RAISE(ABORT, '設定を保存できません'); END;",
+        ).unwrap();
+        let renamed_root = dir.path().join("docs");
+        std::fs::rename(&root, &renamed_root).unwrap();
+        let opened = std::fs::canonicalize(renamed_root.join("a.txt")).unwrap();
+        assert_eq!(indexer.file_to_open(&path).as_deref(), Some(dunce::simplified(&opened)));
+        assert_eq!(db.lock().unwrap().load_search_folders().unwrap(), [registered.clone()]);
+        assert_eq!(indexer.inner.shared.lock().unwrap().folders, [registered.clone()]);
+        assert_eq!(binding(), original_binding);
+
+        db.lock().unwrap().conn().execute_batch("DROP TRIGGER deny_folder_update").unwrap();
+        assert_eq!(indexer.file_to_open(&path).as_deref(), Some(dunce::simplified(&opened)));
+        let chosen = SearchFolder::register(&renamed_root).unwrap();
+        let renamed = registered.reselected(&chosen).unwrap();
+        assert_eq!(db.lock().unwrap().load_search_folders().unwrap(), [renamed.clone()]);
+        assert_eq!(indexer.inner.shared.lock().unwrap().folders, [renamed]);
+        assert_eq!(binding(), original_binding);
     }
 
     // [CMP-032]
