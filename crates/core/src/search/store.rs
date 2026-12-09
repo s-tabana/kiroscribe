@@ -395,8 +395,7 @@ impl SearchIndex {
     }
 
     fn delete_folder_docs(tx: &Transaction<'_>, folder: &str) -> Result<()> {
-        // 消す資料の正規化済みテキストが 1 MiB 以上かつ全体の 1/8 以上のときだけ、FTS5 のセグメントを統合する。
-        // 少量の削除で索引全体を書き直す処理は避ける。
+        // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
         let merge: bool = tx.query_row(
             "WITH sizes AS NOT MATERIALIZED (
                  SELECT folder, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
@@ -404,9 +403,9 @@ impl SearchIndex {
              ), removed AS (
                  SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE folder = ?1
              )
-             SELECT CASE WHEN bytes >= ?2 THEN bytes >= (SELECT sum(bytes) / 8 FROM sizes)
+             SELECT CASE WHEN bytes >= ?2 THEN bytes * 100 >= (SELECT sum(bytes) FROM sizes)
                          ELSE 0 END FROM removed",
-            params![folder, 1024 * 1024],
+            params![folder, 256 * 1024],
             |row| row.get(0),
         )?;
         if merge {
@@ -1411,7 +1410,7 @@ mod tests {
     // [IDX-010][IDX-027]
     #[test]
     fn removing_or_rebinding_a_folder_leaves_no_contents_from_that_folder() {
-        for (rebind, files) in [(false, 1), (true, 1), (false, 64), (true, 64)] {
+        for (rebind, files, merge) in [(false, 1, false), (true, 1, false), (false, 16, true), (true, 16, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(INDEX_FILE);
             let index = SearchIndex::open(&path).unwrap();
@@ -1422,9 +1421,25 @@ mod tests {
             for i in 0..files {
                 index.upsert(folder, &entry(&format!("/removed/{i}.txt"), 1), &body).unwrap();
             }
+            if merge {
+                // 削除量が全体の約 9% になるよう、残す資料を加える。
+                let kept = Path::new("/kept");
+                let body = content(None, &"y".repeat(200_000));
+                for i in 0..16 {
+                    index.upsert(kept, &entry(&format!("/kept/{i}.txt"), 1), &body).unwrap();
+                }
+            }
             index.upsert(Path::new("/kept"), &entry("/kept/b.txt", 1), &content(None, "予算")).unwrap();
             assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
             assert!(left_on_disk(&path, DOC_MARKER));
+
+            let secure_delete = i64::from(!merge);
+            index.conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER check_delete_mode BEFORE DELETE ON docs
+                 WHEN (SELECT v FROM docs_fts_config WHERE k = 'secure-delete') <> {secure_delete} BEGIN
+                     SELECT RAISE(ABORT, '資料の削除方式が一致しません');
+                 END;",
+            )).unwrap();
 
             if rebind {
                 let binding = Binding { place: "new-place".into(), root: "new-root".into() };
