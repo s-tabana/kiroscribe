@@ -10,6 +10,7 @@ pub mod extract;
 pub mod indexer;
 pub mod normalize;
 pub mod store;
+mod substring;
 pub mod url;
 pub mod walk;
 

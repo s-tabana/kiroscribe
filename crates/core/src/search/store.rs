@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 
 use super::extract::Extracted;
 use super::normalize::{normalize, normalize_with_map};
+use super::substring;
 use super::url;
 use super::walk::FileEntry;
 use crate::error::Result;
@@ -19,9 +20,12 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// 抜粋の長さの上限（文字）。
 pub const EXCERPT_CHARS: usize = 600;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION_WITHOUT_FTS: i64 = 4;
 /// 過去のノートの表がない版（指定したフォルダの資料と、どの実体から読んだかの記録だけを持つ）。
 const SCHEMA_VERSION_WITHOUT_NOTES: i64 = 3;
+const DOCS_FTS_COLUMNS: &[&str] = &["norm_title", "norm_name", "norm_body"];
+const NOTES_FTS_COLUMNS: &[&str] = &["norm_title", "norm_memo", "norm_minutes", "norm_transcript"];
 const SCHEMA: &str = r#"
 CREATE TABLE docs (
     id          INTEGER PRIMARY KEY,
@@ -250,6 +254,7 @@ impl SearchIndex {
         let epoch = epoch_in(&epochs, &epoch_key(path));
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        substring::register(&conn)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             return Err(crate::CoreError::Other("索引の形が違います".into()));
@@ -282,24 +287,31 @@ impl SearchIndex {
         Self::init(conn, Some(path.to_path_buf()), epoch)
     }
 
-    fn init(conn: Connection, path: Option<PathBuf>, epoch: u64) -> Result<Self> {
+    fn init(mut conn: Connection, path: Option<PathBuf>, epoch: u64) -> Result<Self> {
         // 消した行の中身を、ファイルの空き領域に残さない
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        substring::register(&conn)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version == SCHEMA_VERSION_WITHOUT_NOTES {
-            // 資料とフォルダの記録は残し、ノートの表を足す（取り外したドライブなど、読み直せないフォルダの資料も残す）。
-            // 表を足すことと版を上げることは、1 つの書き込みで行う
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(SCHEMA_NOTES)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        } else if version != SCHEMA_VERSION {
-            // 索引は作り直せるので、形が違えば捨てて作る
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch("DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS notes;")?;
-            tx.execute_batch(SCHEMA)?;
-            tx.execute_batch(SCHEMA_NOTES)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if version != SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version != SCHEMA_VERSION {
+                match version {
+                    SCHEMA_VERSION_WITHOUT_FTS => {}
+                    SCHEMA_VERSION_WITHOUT_NOTES => tx.execute_batch(SCHEMA_NOTES)?,
+                    _ => {
+                        tx.execute_batch("DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS notes;")?;
+                        tx.execute_batch(SCHEMA)?;
+                        tx.execute_batch(SCHEMA_NOTES)?;
+                    }
+                }
+                // 取り外したドライブの資料も検索できるように、保存済みの行から部分一致の索引を作る。
+                substring::drop_index(&tx, "docs")?;
+                substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
+                substring::drop_index(&tx, "notes")?;
+                substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
             tx.commit()?;
         }
         Ok(Self { conn, path, epoch })
@@ -350,9 +362,10 @@ impl SearchIndex {
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
     pub fn remove_folder(&self, folder: &Path) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.to_string_lossy()])?;
-        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder.to_string_lossy()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = folder.to_string_lossy();
+        tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
+        Self::delete_folder_docs(&tx, &folder)?;
         tx.commit()?;
         Ok(())
     }
@@ -369,14 +382,44 @@ impl SearchIndex {
 
     /// フォルダのそれまでの行をすべて消し、これから `binding` の実体から読むと記録する（1 つの書き込みで行う）。
     pub fn rebind(&self, folder: &Path, binding: &Binding) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder.to_string_lossy()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = folder.to_string_lossy();
+        Self::delete_folder_docs(&tx, &folder)?;
         tx.execute(
             "INSERT INTO bindings (folder, place, root) VALUES (?1, ?2, ?3)
              ON CONFLICT(folder) DO UPDATE SET place = excluded.place, root = excluded.root",
-            params![folder.to_string_lossy(), binding.place, binding.root],
+            params![folder, binding.place, binding.root],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_folder_docs(tx: &Transaction<'_>, folder: &str) -> Result<()> {
+        // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
+        let merge: bool = tx.query_row(
+            "WITH sizes AS NOT MATERIALIZED (
+                 SELECT folder, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
+                 FROM docs
+             ), removed AS (
+                 SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE folder = ?1
+             )
+             SELECT CASE WHEN bytes >= ?2 THEN bytes * 100 >= (SELECT sum(bytes) FROM sizes)
+                         ELSE 0 END FROM removed",
+            params![folder, 256 * 1024],
+            |row| row.get(0),
+        )?;
+        if merge {
+            // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
+            tx.execute("INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)", [])?;
+        }
+        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder])?;
+        if merge {
+            // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
+            tx.execute_batch(
+                "INSERT INTO docs_fts(docs_fts) VALUES ('optimize');
+                 INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 1);",
+            )?;
+        }
         Ok(())
     }
 
@@ -396,7 +439,13 @@ impl SearchIndex {
 
     /// 索引を空にする。消した内容が、本体と `-wal` のファイルに残らないところまで済ませる。
     pub fn clear(&self) -> Result<()> {
-        self.conn.execute_batch("DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes;")?;
+        let tx = self.conn.unchecked_transaction()?;
+        substring::drop_index(&tx, "docs")?;
+        substring::drop_index(&tx, "notes")?;
+        tx.execute_batch("DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes;")?;
+        substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
+        substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+        tx.commit()?;
         // 空き領域を詰めてから、書き込みの途中の内容（-wal）を本体に反映して空にする
         self.conn.execute_batch("VACUUM;")?;
         let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -490,8 +539,8 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let n = terms.len();
-        let any = |i: usize| format!("(instr(norm_title, ?{i}) > 0 OR instr(norm_name, ?{i}) > 0 OR instr(norm_body, ?{i}) > 0)");
-        let in_name = |i: usize| format!("(instr(norm_title, ?{i}) > 0 OR instr(norm_name, ?{i}) > 0)");
+        let any = |i: usize| format!("(instr(docs.norm_title, ?{i}) > 0 OR instr(docs.norm_name, ?{i}) > 0 OR instr(docs.norm_body, ?{i}) > 0)");
+        let in_name = |i: usize| format!("(instr(docs.norm_title, ?{i}) > 0 OR instr(docs.norm_name, ?{i}) > 0)");
         let matched = (1..=n).map(any).collect::<Vec<_>>().join(" + ");
         let named = (1..=n).map(in_name).collect::<Vec<_>>().join(" OR ");
         let bound = match scope {
@@ -504,16 +553,22 @@ impl SearchIndex {
                 format!("SELECT folder FROM bindings WHERE {pairs}")
             }
         };
+        let scope = scope.unwrap_or_default();
+        let query_parameter = n + 2 * scope.len() + 1;
+        // FTS5 で絞ってから、元の列で一致と順位を確かめる。同順位の行はフォルダ索引の順を保つ。
         let sql = format!(
             "SELECT path, folder, title, file_name, body, name_only, modified, matched, named FROM (
-               SELECT path, folder, title, file_name, body, name_only, modified, ({matched}) AS matched, ({named}) AS named FROM docs
-               WHERE folder IN ({bound})
-             ) WHERE matched > 0 ORDER BY matched DESC, named DESC, modified DESC LIMIT {limit}"
+               SELECT id, path, folder, title, file_name, body, name_only, modified, ({matched}) AS matched, ({named}) AS named
+               FROM docs_fts CROSS JOIN docs ON docs.id = docs_fts.rowid
+               WHERE docs_fts MATCH ?{query_parameter} AND folder IN ({bound})
+             ) WHERE matched > 0 ORDER BY matched DESC, named DESC, modified DESC, folder, id LIMIT {limit}"
         );
+        let query = substring::query(&terms);
         let values: Vec<&str> = terms
             .iter()
             .map(String::as_str)
-            .chain(scope.unwrap_or_default().iter().flat_map(|(folder, place)| [folder.as_str(), place.as_str()]))
+            .chain(scope.iter().flat_map(|(folder, place)| [folder.as_str(), place.as_str()]))
+            .chain(std::iter::once(query.as_str()))
             .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
@@ -612,7 +667,11 @@ impl SearchIndex {
 
     /// ノートの索引を空にする。
     pub fn clear_notes(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM notes", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        substring::drop_index(&tx, "notes")?;
+        tx.execute("DELETE FROM notes", [])?;
+        substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -658,22 +717,31 @@ impl SearchIndex {
         }
         let n = terms.len();
         let any = |i: usize| {
-            format!("(instr(norm_title, ?{i}) > 0 OR instr(norm_memo, ?{i}) > 0 OR instr(norm_minutes, ?{i}) > 0 OR instr(norm_transcript, ?{i}) > 0)")
+            format!("(instr(notes.norm_title, ?{i}) > 0 OR instr(notes.norm_memo, ?{i}) > 0 OR instr(notes.norm_minutes, ?{i}) > 0 OR instr(notes.norm_transcript, ?{i}) > 0)")
         };
         let matched = (1..=n).map(any).collect::<Vec<_>>().join(" + ");
-        let titled = (1..=n).map(|i| format!("instr(norm_title, ?{i}) > 0")).collect::<Vec<_>>().join(" OR ");
+        let titled = (1..=n).map(|i| format!("instr(notes.norm_title, ?{i}) > 0")).collect::<Vec<_>>().join(" OR ");
         let excluded = if exclude.is_empty() {
             String::new()
         } else {
-            format!("WHERE note_id NOT IN ({})", (n + 1..=n + exclude.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", "))
+            format!("AND note_id NOT IN ({})", (n + 1..=n + exclude.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", "))
         };
+        let query_parameter = n + exclude.len() + 1;
         // 一致したノートは、本文を読まずにすべて並べる（時期の手がかりで上げるノートを、件数の上限で落とさないように）
         let sql = format!(
             "SELECT note_id, title, created_at, matched, titled FROM (
-               SELECT note_id, title, created_at, ({matched}) AS matched, ({titled}) AS titled FROM notes {excluded}
-             ) WHERE matched > 0 ORDER BY matched DESC, titled DESC, created_at DESC"
+               SELECT notes.rowid AS id, note_id, title, created_at, ({matched}) AS matched, ({titled}) AS titled
+               FROM notes_fts CROSS JOIN notes ON notes.rowid = notes_fts.rowid
+               WHERE notes_fts MATCH ?{query_parameter} {excluded}
+             ) WHERE matched > 0 ORDER BY matched DESC, titled DESC, created_at DESC, id"
         );
-        let values: Vec<&str> = terms.iter().map(String::as_str).chain(exclude.iter().map(String::as_str)).collect();
+        let query = substring::query(&terms);
+        let values: Vec<&str> = terms
+            .iter()
+            .chain(exclude)
+            .map(String::as_str)
+            .chain(std::iter::once(query.as_str()))
+            .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
             Ok(NoteHit {
@@ -950,6 +1018,140 @@ mod tests {
         assert!(index.search(&terms(&["  "]), 8).unwrap().is_empty());
     }
 
+    // [IDX-013][IDX-014][IDX-016]
+    #[test]
+    fn substring_index_limits_scoring_to_candidates() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let index = SearchIndex::open_in_memory().unwrap();
+        for folder in ["/a", "/b"] {
+            bound(&index, folder);
+        }
+        for i in 0..256 {
+            index.upsert(Path::new("/a"), &entry(&format!("/a/{i}.txt"), i), &content(None, "週次定例")).unwrap();
+            index.upsert_note(&note(&format!("other-{i}"), "定例", i, "週次定例", "", "")).unwrap();
+        }
+        let matching_body = "ＡＢ 📄 項\"目";
+        for path in ["/b/b.txt", "/a/z.txt", "/a/y.txt"] {
+            index.upsert(Path::new(path).parent().unwrap(), &entry(path, 4), &content(None, matching_body)).unwrap();
+        }
+        index.upsert_note(&note("new", "定例", 4, "", "ab", "📄 項\"目")).unwrap();
+        index.upsert_note(&note("old", "定例", 1, matching_body, "", "")).unwrap();
+        let single = terms(&["📄"]);
+        assert_eq!(index.search(&single, 8).unwrap().len(), 3);
+        assert_eq!(index.search_notes(&single, &[], 8).unwrap().len(), 2);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        index
+            .conn
+            .create_scalar_function("instr", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Ok(i64::from(ctx.get_raw(0).as_str()?.contains(ctx.get_raw(1).as_str()?)))
+            })
+            .unwrap();
+
+        let query = terms(&["ＡＢ", "📄", "項\"目"]);
+        let docs = index.search(&query, 2).unwrap();
+        assert_eq!(paths(&docs), ["/a/z.txt", "/a/y.txt"]);
+        assert!(docs.iter().all(|hit| hit.matched_terms == 3));
+        let docs_calls = calls.swap(0, Ordering::Relaxed);
+        assert!((1..256).contains(&docs_calls), "資料の一致判定を {docs_calls} 回呼びました");
+
+        let notes = index.search_notes(&query, &["new".into()], 2).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].note_id.as_str(), notes[0].matched_terms), ("old", 3));
+        let notes_calls = calls.load(Ordering::Relaxed);
+        assert!((1..256).contains(&notes_calls), "ノートの一致判定を {notes_calls} 回呼びました");
+    }
+
+    fn matches_substring(index: &SearchIndex, table: &str, term: &str) -> bool {
+        index
+            .conn
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {table} MATCH ?1)"),
+                [substring::query(&terms(&[term]))],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    }
+
+    // [IDX-011][IDX-017]
+    #[test]
+    fn substring_index_tracks_updates_and_removals_after_clearing() {
+        for clear_all in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            let folder = Path::new("/r");
+            let file = entry("/r/a.txt", 1);
+            bound(&index, "/r");
+            index.upsert(folder, &file, &content(None, "消去前")).unwrap();
+            index.upsert_note(&note("n", "消去前", 1, "", "", "")).unwrap();
+            let reader = SearchIndex::open_existing(&path).unwrap();
+            assert!(matches_substring(&reader, "docs_fts", "消去前"));
+            assert!(matches_substring(&reader, "notes_fts", "消去前"));
+
+            if clear_all {
+                index.clear().unwrap();
+                assert_eq!(index.binding(folder).unwrap(), None);
+                bound(&index, "/r");
+            } else {
+                index.clear_notes().unwrap();
+                assert_eq!(index.count_folder(folder).unwrap(), 1);
+            }
+            assert_eq!(matches_substring(&reader, "docs_fts", "消去前"), !clear_all);
+            assert!(!matches_substring(&reader, "notes_fts", "消去前"));
+
+            let new_file = entry("/r/b.txt", 1);
+            index.upsert(folder, &new_file, &content(None, "旧予算")).unwrap();
+            index.upsert_note(&note("n", "旧予算", 1, "", "", "")).unwrap();
+            assert!(matches_substring(&reader, "docs_fts", "旧予算"));
+            assert!(matches_substring(&reader, "notes_fts", "旧予算"));
+
+            index.upsert(folder, &new_file, &content(None, "新予算")).unwrap();
+            index.upsert_note(&note("n", "新予算", 1, "", "", "")).unwrap();
+            assert!(!matches_substring(&reader, "docs_fts", "旧予算"));
+            assert!(!matches_substring(&reader, "notes_fts", "旧予算"));
+            assert!(matches_substring(&reader, "docs_fts", "新予算"));
+            assert!(matches_substring(&reader, "notes_fts", "新予算"));
+
+            index.remove_path(&new_file.path).unwrap();
+            index.remove_note("n").unwrap();
+            assert!(!matches_substring(&reader, "docs_fts", "新予算"));
+            assert!(!matches_substring(&reader, "notes_fts", "新予算"));
+        }
+    }
+
+    #[test]
+    fn failed_clear_restores_the_rows_and_substring_indexes() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        index.upsert(folder, &entry("/r/a.txt", 1), &content(None, "予算")).unwrap();
+        index.upsert_note(&note("n", "経費", 1, "", "", "")).unwrap();
+        index.conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON notes BEGIN
+                 SELECT RAISE(ABORT, 'ノートの削除に失敗しました');
+             END;",
+        ).unwrap();
+        for clear in [SearchIndex::clear_notes, SearchIndex::clear] {
+            assert!(clear(&index).is_err());
+            assert_eq!(index.count_folder(folder).unwrap(), 1);
+            assert_eq!(index.count_notes().unwrap(), 1);
+            assert!(matches_substring(&index, "docs_fts", "予算"));
+            assert!(matches_substring(&index, "notes_fts", "経費"));
+            let triggers = index.conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name GLOB '*_fts_*'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).unwrap();
+            assert_eq!(triggers, 6);
+        }
+    }
+
     // [IDX-014]
     #[test]
     fn ranks_by_matched_terms_then_title_then_recency() {
@@ -1144,11 +1346,31 @@ mod tests {
         assert_eq!(index.count().unwrap(), 0, "壊れていたら作り直す");
     }
 
+    const DOC_MARKER: &str = "鬱";
+    const NOTE_MARKER: &str = "鸞";
+
     /// 索引のファイル（本体・-wal・-shm）のどこかに、`marker` の文字が残っているか。
-    pub(crate) fn left_on_disk(path: &Path, marker: &str) -> bool {
-        index_files(path).iter().any(|file| {
-            std::fs::read(file).is_ok_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker.as_bytes()))
+    fn left_on_disk(path: &Path, marker: &str) -> bool {
+        index_files(path).iter().any(|file| match std::fs::read(file) {
+            Ok(bytes) => bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => panic!("索引のファイルを読めません: {err}"),
         })
+    }
+
+    fn assert_marker_in_fts(index: &SearchIndex, table: &str, marker: &str) {
+        let found = index.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table}_data WHERE instr(block, CAST(?1 AS BLOB)) > 0)"),
+            [marker],
+            |row| row.get::<_, bool>(0),
+        ).unwrap();
+        assert!(found, "{table} に語の一部として {marker} がある");
+    }
+
+    // 一部の行を消すときは、チェックポイント後の索引で FTS5 の語が残るかを確かめる。
+    fn checkpoint(index: &SearchIndex) {
+        let busy = index.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(busy, 0);
     }
 
     // [IDX-011][IDX-028]
@@ -1159,16 +1381,135 @@ mod tests {
         let index = SearchIndex::open(&path).unwrap();
         for i in 0..50 {
             let file = entry(&format!("/a/{i}.txt"), 1);
-            index.upsert(Path::new("/a"), &file, &content(None, &format!("ZEBRA-SECRET-{i} {}", "x".repeat(2_000)))).unwrap();
+            index.upsert(Path::new("/a"), &file, &content(None, &format!("ZEBRA-SECRET-{i} {DOC_MARKER} {}", "x".repeat(2_000)))).unwrap();
         }
+        let note = note("n", "会議", 1, "", "", NOTE_MARKER);
+        index.upsert_note(&note).unwrap();
+        assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+        assert_marker_in_fts(&index, "notes_fts", NOTE_MARKER);
         assert!(left_on_disk(&path, "ZEBRA-SECRET-1"), "消す前は、ファイルにある");
+        assert!(left_on_disk(&path, NOTE_MARKER));
+
+        index.clear_notes().unwrap();
+        checkpoint(&index);
+        assert!(!left_on_disk(&path, NOTE_MARKER), "ノートの語が残らない");
+        assert!(left_on_disk(&path, DOC_MARKER), "資料の索引は残る");
+
+        index.upsert_note(&note).unwrap();
         index.clear().unwrap();
         assert_eq!(index.count().unwrap(), 0);
-        assert!(!left_on_disk(&path, "ZEBRA-SECRET"), "空にしたら、本体にも -wal にも残らない");
+        for marker in ["ZEBRA-SECRET", DOC_MARKER, NOTE_MARKER] {
+            assert!(!left_on_disk(&path, marker), "空にしたら、本体にも -wal にも {marker} が残らない");
+        }
         index.close().unwrap();
         remove_index_files(&path).unwrap();
         assert!(index_files(&path).iter().all(|file| !file.exists()));
         remove_index_files(&path).unwrap();
+    }
+
+    // [IDX-010][IDX-027]
+    #[test]
+    fn removing_or_rebinding_a_folder_leaves_no_contents_from_that_folder() {
+        for (rebind, files, merge) in [(false, 1, false), (true, 1, false), (false, 16, true), (true, 16, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            let folder = Path::new("/removed");
+            bound(&index, "/removed");
+            bound(&index, "/kept");
+            let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(20_000)));
+            for i in 0..files {
+                index.upsert(folder, &entry(&format!("/removed/{i}.txt"), 1), &body).unwrap();
+            }
+            if merge {
+                // 削除量が全体の約 9% になるよう、残す資料を加える。
+                let kept = Path::new("/kept");
+                let body = content(None, &"y".repeat(200_000));
+                for i in 0..16 {
+                    index.upsert(kept, &entry(&format!("/kept/{i}.txt"), 1), &body).unwrap();
+                }
+            }
+            index.upsert(Path::new("/kept"), &entry("/kept/b.txt", 1), &content(None, "予算")).unwrap();
+            assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+            assert!(left_on_disk(&path, DOC_MARKER));
+
+            let secure_delete = i64::from(!merge);
+            index.conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER check_delete_mode BEFORE DELETE ON docs
+                 WHEN (SELECT v FROM docs_fts_config WHERE k = 'secure-delete') <> {secure_delete} BEGIN
+                     SELECT RAISE(ABORT, '資料の削除方式が一致しません');
+                 END;",
+            )).unwrap();
+
+            if rebind {
+                let binding = Binding { place: "new-place".into(), root: "new-root".into() };
+                index.rebind(folder, &binding).unwrap();
+                assert_eq!(index.binding(folder).unwrap(), Some(binding));
+            } else {
+                index.remove_folder(folder).unwrap();
+                assert_eq!(index.binding(folder).unwrap(), None);
+            }
+            checkpoint(&index);
+            assert!(!left_on_disk(&path, DOC_MARKER), "削除した資料の語が残らない");
+            assert_eq!(index.stored_rows(folder).unwrap(), 0);
+            assert_eq!(paths(&index.search(&terms(&["予算"]), 8).unwrap()), ["/kept/b.txt"]);
+            assert_docs_secure_delete(&index);
+        }
+    }
+
+    fn assert_docs_secure_delete(index: &SearchIndex) {
+        let secure_delete = index.conn.query_row(
+            "SELECT v FROM docs_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(secure_delete, 1);
+    }
+
+    #[test]
+    fn failed_bulk_folder_removal_restores_the_binding_rows_and_secure_delete() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        let original_binding = index.binding(folder).unwrap();
+        let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(150_000)));
+        for i in 0..8 {
+            index.upsert(folder, &entry(&format!("/r/{i}.txt"), 1), &body).unwrap();
+        }
+        index.conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON docs WHEN old.path = '/r/1.txt' BEGIN
+                 SELECT RAISE(ABORT, '資料の削除に失敗しました');
+             END;",
+        ).unwrap();
+        assert!(index.remove_folder(folder).is_err());
+        assert_eq!(index.binding(folder).unwrap(), original_binding);
+        assert_eq!(index.search(&terms(&[DOC_MARKER]), 8).unwrap().len(), 8);
+        assert_docs_secure_delete(&index);
+    }
+
+    // [IDX-009][IDX-017]
+    #[test]
+    fn deleting_one_document_or_note_erases_its_terms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        let index = SearchIndex::open(&path).unwrap();
+        let folder = Path::new("/a");
+        let file = entry("/a/a.txt", 1);
+        index.upsert(folder, &file, &content(None, DOC_MARKER)).unwrap();
+        index.upsert(folder, &entry("/a/b.txt", 1), &content(None, "予算")).unwrap();
+        index.upsert_note(&note("a", "会議", 1, "", "", NOTE_MARKER)).unwrap();
+        index.upsert_note(&note("b", "会議", 1, "", "", "経費")).unwrap();
+        assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+        assert_marker_in_fts(&index, "notes_fts", NOTE_MARKER);
+
+        index.remove_path(&file.path).unwrap();
+        index.remove_note("a").unwrap();
+        checkpoint(&index);
+        assert_eq!(
+            (left_on_disk(&path, DOC_MARKER), left_on_disk(&path, NOTE_MARKER)),
+            (false, false),
+            "削除した資料・ノートの語が残らない"
+        );
     }
 
     // [IDX-015]
@@ -1227,7 +1568,7 @@ mod tests {
         assert!(index.search_in(&terms, &[], 8).unwrap().is_empty());
     }
 
-    /// 版 3 の索引を版 4 に移せないとき（書き込めない）は、ファイルを消さずに残す。書けるようになれば資料を残して移す。
+    /// 書き込めず移行できない場合は索引を残し、書けるようになったら資料を残したまま移行する。
     // [IDX-009][IDX-010]
     #[cfg(unix)]
     #[test]
@@ -1375,5 +1716,31 @@ mod tests {
         index.conn.pragma_update(None, "user_version", 2).unwrap();
         drop(index);
         assert_eq!(SearchIndex::open(&path).unwrap().count().unwrap(), 0);
+    }
+
+    // [IDX-009][IDX-010][IDX-016]
+    #[test]
+    fn version_four_index_builds_substring_indexes_from_saved_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(SCHEMA_NOTES).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION_WITHOUT_FTS).unwrap();
+            let index = SearchIndex { conn, path: None, epoch: 0 };
+            bound(&index, "/r");
+            index.upsert(Path::new("/r"), &entry("/r/a.txt", 1), &content(None, "経費")).unwrap();
+            index.upsert_note(&note("n", "定例", 1, "経費", "", "")).unwrap();
+        }
+        assert!(SearchIndex::open_existing(&path).is_err());
+        let writer = SearchIndex::open(&path).unwrap();
+        let reader = SearchIndex::open_existing(&path).unwrap();
+        let query = terms(&["経費"]);
+        assert_eq!(paths(&reader.search(&query, 8).unwrap()), ["/r/a.txt"]);
+        assert_eq!(reader.binding(Path::new("/r")).unwrap(), writer.binding(Path::new("/r")).unwrap());
+        let notes = reader.search_notes(&query, &[], 8).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note_id, "n");
     }
 }

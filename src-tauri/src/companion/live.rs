@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(all(test, feature = "e2e"))]
 use std::time::Duration;
 
@@ -82,8 +82,7 @@ pub(crate) struct LiveCompanion {
 struct Run {
     recording: bool,
     enabled: bool,
-    model: String,
-    key: Option<String>,
+    client_config: Arc<ClientConfig>,
     auth_rejected: bool,
     limits: Limits,
     revision: u64,
@@ -92,10 +91,31 @@ struct Run {
     badges: BTreeMap<i64, Badge>,
 }
 
+struct ClientConfig {
+    key: Option<String>,
+    model: String,
+    client: OnceLock<ClaudeClient>,
+}
+
+impl ClientConfig {
+    fn new(key: Option<String>, model: String) -> Self {
+        Self {
+            key,
+            model,
+            client: OnceLock::new(),
+        }
+    }
+
+    fn client(&self) -> Option<&ClaudeClient> {
+        let key = self.key.as_deref()?;
+        Some(self.client.get_or_init(|| ClaudeClient::new(key, &self.model)))
+    }
+}
+
 impl Run {
     fn status(&self) -> Option<Listening> {
         (self.recording && self.enabled).then(|| {
-            if self.auth_rejected || self.key.is_none() {
+            if self.auth_rejected || self.client_config.key.is_none() {
                 Listening::ApiKey
             } else if self.limits.reached() {
                 Listening::Limit
@@ -109,7 +129,7 @@ impl Run {
         self.recording
             && self.enabled
             && !self.auth_rejected
-            && self.key.is_some()
+            && self.client_config.key.is_some()
             && *self.epoch.borrow() == epoch
     }
 
@@ -146,8 +166,7 @@ impl LiveCompanion {
             state: Mutex::new(Run {
                 recording: false,
                 enabled: settings.companion,
-                model: settings.companion_model.clone(),
-                key,
+                client_config: Arc::new(ClientConfig::new(key, settings.companion_model.clone())),
                 auth_rejected: false,
                 limits: Limits::default(),
                 revision: 0,
@@ -163,7 +182,7 @@ impl LiveCompanion {
             return;
         }
         run.recording = true;
-        if run.enabled && run.key.is_none() && !run.auth_rejected {
+        if run.enabled && run.client_config.key.is_none() && !run.auth_rejected {
             self.log_stop(CompanionStopReason::MissingApiKey);
         }
         self.publish(&mut run);
@@ -196,7 +215,12 @@ impl LiveCompanion {
     }
 
     fn apply_settings(&self, run: &mut Run, settings: &Settings) {
-        run.model.clone_from(&settings.companion_model);
+        if run.client_config.model != settings.companion_model {
+            run.client_config = Arc::new(ClientConfig::new(
+                run.client_config.key.clone(),
+                settings.companion_model.clone(),
+            ));
+        }
         if run.enabled == settings.companion {
             return;
         }
@@ -204,7 +228,7 @@ impl LiveCompanion {
         if !run.enabled {
             run.cancel(false);
             self.log_stop(CompanionStopReason::Disabled);
-        } else if run.recording && run.key.is_none() && !run.auth_rejected {
+        } else if run.recording && run.client_config.key.is_none() && !run.auth_rejected {
             self.log_stop(CompanionStopReason::MissingApiKey);
         }
         self.publish(run);
@@ -212,14 +236,17 @@ impl LiveCompanion {
 
     pub(crate) fn apply_key(&self, key: Option<String>) {
         let mut run = self.state.lock().unwrap();
+        if run.client_config.key == key {
+            return;
+        }
         let previous_status = run.status();
-        if run.key.is_some() && key.is_none() {
+        if run.client_config.key.is_some() && key.is_none() {
             run.cancel(false);
             if run.enabled && run.recording && !run.auth_rejected {
                 self.log_stop(CompanionStopReason::MissingApiKey);
             }
         }
-        run.key = key;
+        run.client_config = Arc::new(ClientConfig::new(key, run.client_config.model.clone()));
         if run.status() != previous_status {
             self.publish(&mut run);
         }
@@ -227,6 +254,13 @@ impl LiveCompanion {
 
     pub(crate) fn snapshot(&self) -> LiveSnapshot {
         self.snapshot_of(&self.state.lock().unwrap())
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn initialized_client_for_test(&self) -> Option<Arc<impl Send + Sync>> {
+        let run = self.state.lock().unwrap();
+        run.client_config.client.get()?;
+        Some(Arc::clone(&run.client_config))
     }
 
     fn snapshot_of(&self, run: &Run) -> LiveSnapshot {
@@ -271,7 +305,8 @@ impl LiveCompanion {
         if run.status() != Some(Listening::Listening) || !trigger::is_candidate(&segment.text) {
             return Ok(());
         }
-        let client = ClaudeClient::new(run.key.as_deref().unwrap(), &run.model);
+        // 発言を保存したときの設定で判定と選択を行い、HTTP クライアントはタスクの中で初期化する。
+        let config = Arc::clone(&run.client_config);
         let mut cancelled = run.epoch.subscribe();
         let epoch = *cancelled.borrow();
         let companion = self.clone();
@@ -279,7 +314,11 @@ impl LiveCompanion {
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => {}
-                _ = companion.respond(&client, &segment, epoch) => {}
+                _ = async {
+                    if let Some(client) = config.client() {
+                        companion.respond(client, &segment, epoch).await;
+                    }
+                } => {}
             }
         });
         Ok(())

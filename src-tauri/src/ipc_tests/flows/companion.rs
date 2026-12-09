@@ -3,8 +3,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Once};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Once};
+use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
 use kiroscribe_core::secrets::Provider;
@@ -270,6 +270,98 @@ fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_cha
     for reason in ["missingApiKey", "paused", "disabled", "recordingStopped"] {
         assert!(stops.iter().any(|line| line["fields"]["reason"] == reason));
     }
+}
+
+// [CMP-038][SET-005]
+#[test]
+fn companion_reuses_the_client_until_the_model_or_api_key_changes() {
+    const MODEL: &str = "claude-sonnet-5-5";
+    const NEW_KEY: &str = "sk-ant-changed";
+
+    let h = Harness::new();
+    let model = h.settings().companion_model;
+    h.fixture.api.companion_reply(|_| companion_response(json!({ "requested": false })));
+    let note = h.note("会議の相棒の設定", "");
+    h.record_until_transcribed(&note);
+    let recorder = h.app.state::<RecorderState>();
+    let send_and_get_client = |count| {
+        utter(&h, Speaker::Them, REQUEST);
+        wait_until("判定のリクエスト", || (judgements(&h) == count).then_some(()));
+        tauri::async_runtime::block_on(recorder.with_companion(|live| {
+            live.unwrap().initialized_client_for_test()
+        }))
+        .unwrap()
+    };
+    let first = send_and_get_client(1);
+    h.save_settings(|settings| settings.capture_system_audio = false);
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    let second = send_and_get_client(2);
+    assert!(Arc::ptr_eq(&first, &second));
+
+    h.save_settings(|settings| settings.companion_model = MODEL.into());
+    let third = send_and_get_client(3);
+    assert!(!Arc::ptr_eq(&second, &third));
+
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": NEW_KEY }));
+    let fourth = send_and_get_client(4);
+    assert!(!Arc::ptr_eq(&third, &fourth));
+
+    let requests = h.requests("/anthropic/v1/messages");
+    let settings: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let key = request.headers["x-api-key"].to_str().unwrap();
+            (body["model"].as_str().unwrap().to_string(), key)
+        })
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            (model.clone(), ANTHROPIC_KEY),
+            (model, ANTHROPIC_KEY),
+            (MODEL.into(), ANTHROPIC_KEY),
+            (MODEL.into(), NEW_KEY),
+        ]
+    );
+    h.ok("stop_recording", json!({}));
+}
+
+// [CMP-002]
+#[test]
+fn companion_stops_sending_when_the_api_key_is_deleted_during_recording() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("API キーの削除", "");
+    h.record_until_transcribed(&note);
+    let delay = Duration::from_secs(2);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement(TITLE).set_delay(delay)
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": [] }))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("判定のリクエスト", || (judgements(&h) == 1).then_some(()));
+
+    let status = h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    let removed_at = Instant::now();
+    assert_eq!(status["anthropic"], false);
+    assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
+    let transcriptions = h.transcriptions().len();
+    let question = "経費精算の申請書はどこですか？";
+    utter(&h, Speaker::Me, question);
+    assert!(h.segments(&note).iter().any(|segment| segment["text"] == question));
+    wait_until("判定の応答の待ち時間を過ぎても文字起こしが続く", || {
+        (removed_at.elapsed() >= delay && h.transcriptions().len() > transcriptions).then_some(())
+    });
+    assert_eq!(h.recording_state(), "recording");
+    assert_eq!(view(&h, &note)["live"]["badges"], json!([]));
+    let requests = h.requests("/anthropic/v1/messages");
+    assert_eq!(requests.len(), 1, "キーの削除後は選択も判定も送らない");
+    assert_eq!(requests[0].headers["x-api-key"].to_str().unwrap(), ANTHROPIC_KEY);
+    h.ok("stop_recording", json!({}));
 }
 
 // [CMP-038][IDX-008]
