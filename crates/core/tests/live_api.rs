@@ -11,7 +11,8 @@
 //!   （と、ルールが複数のワークスペースに効くときは `KIROSCRIBE_LIVE_ANTHROPIC_WORKSPACE_ID`）。
 //!   OpenAI: `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`・`KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID`。
 //!
-//! CI では `.github/workflows/live-api.yml` が、手動または週に 1 回走らせる。設定の手順は docs/development.md。
+//! 本物の API を呼ぶテストは、`.github/workflows/live-api.yml` が手動または週に 1 回実行する。
+//! 手元での実行と資格情報の設定は、docs/development.md を参照する。
 
 use std::sync::atomic::AtomicBool;
 
@@ -272,6 +273,7 @@ fn segments() -> Vec<Segment> {
 /// 設定画面で選べるすべての Claude のモデルに、アプリと同じ送り方（ストリーミング）で短い質問を送り、回答が返ること
 // [CHT-013][SET-009]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn every_selectable_claude_model_answers_a_chat_question() {
     let Some(credential) = anthropic_credential().await else { return };
     let segments = segments();
@@ -310,6 +312,7 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
 /// 既定のモデルで、アプリと同じプロンプトから議事録ができる（題名と本文に分けられる）
 // [MIN-020]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn the_default_model_writes_minutes_from_the_app_prompt() {
     let Some(credential) = anthropic_credential().await else { return };
     let segments = segments();
@@ -345,6 +348,7 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
 /// 設定画面で選べる相棒のモデルすべてで、アプリと同じ要求を送り、判定と選択の応答を読み取る。
 // [CMP-020]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn every_selectable_companion_model_judges_and_selects_material() {
     let Some(credential) = anthropic_credential().await else { return };
     let input = JudgeInput {
@@ -396,6 +400,7 @@ fn selectable_transcription_models_follow_the_settings_screen() {
 /// 設定画面で選べるすべての文字起こしのモデルが、アプリと同じ送り方（16 ビットの WAV）を受け付ける
 // [TRN-022][SET-008]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn every_selectable_transcription_model_accepts_the_app_audio() {
     let Some(api_key) = openai_credential().await else { return };
     // 2 秒の、声の高さの音（言葉ではないので、文字起こしの結果は問わない。受け付けられて、応答の形が読めればよい）

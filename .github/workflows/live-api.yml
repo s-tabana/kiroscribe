@@ -90,4 +90,4 @@ jobs:
           KIROSCRIBE_LIVE_ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.KIROSCRIBE_LIVE_ANTHROPIC_FEDERATION_RULE_ID }}
           KIROSCRIBE_LIVE_ANTHROPIC_ORGANIZATION_ID: ${{ secrets.KIROSCRIBE_LIVE_ANTHROPIC_ORGANIZATION_ID }}
           KIROSCRIBE_LIVE_ANTHROPIC_WORKSPACE_ID: ${{ secrets.KIROSCRIBE_LIVE_ANTHROPIC_WORKSPACE_ID }}
-        run: cargo test -p kiroscribe-core --test live_api --locked -- --nocapture
+        run: cargo test -p kiroscribe-core --test live_api --locked -- --include-ignored --nocapture

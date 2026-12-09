@@ -249,7 +249,14 @@ WebDriver が届かないところは、次の方法で確かめます。どれ�
 
 #### 本物の API のテスト
 
-`cargo test -p kiroscribe-core --test live_api --locked -- --nocapture` は、アプリと同じ送り方で短い問い合わせを送ります。
+手元で実行するには、次のコマンドを使います。
+
+```sh
+cargo test -p kiroscribe-core --test live_api --locked -- --include-ignored --nocapture
+```
+
+資格情報を設定したサービスに、アプリと同じ送り方で短い問い合わせを送ります。
+通常の `cargo test` では、本物の API を呼ぶテストは `ignored`（実行対象外）と表示されます。
 OpenAI では文字起こしを、Anthropic では議事録・AI チャット・会議の相棒を確かめます。
 議事録は初期モデルを使い、ほかは設定画面で選べるモデルすべてを使います。
 
