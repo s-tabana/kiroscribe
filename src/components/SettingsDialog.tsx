@@ -169,7 +169,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               <ApiKeyField
                 provider="anthropic"
                 label="Anthropic（Claude）"
-                purpose="議事録の作成と AI チャットに使います"
+                purpose="議事録の作成、AI チャット、会議の相棒に使います"
                 issueUrl={API_KEY_PAGES.anthropic}
                 configured={keys?.anthropic ?? false}
                 onSaved={(status, text) => {

@@ -1,8 +1,7 @@
-//! 本物の API（OpenAI の文字起こし・Anthropic の Messages）が、いまもアプリの送り方を受け付けることを確かめる。
+//! 本物の API で、文字起こし・議事録・AI チャット・会議の相棒の送り方が受け付けられることを確かめる。
 //!
 //! 模擬サーバーのテストでは、API の側の変更（モデルの廃止・名前の変更・応答の形の変更）に気づけない。
-//! アプリと同じクライアント・同じプロンプトで、設定画面で選べるすべてのモデルに、ごく短い問い合わせを送る
-//! （料金がかかる。1 回で数円）。
+//! アプリと同じクライアント・同じプロンプトで、短い問い合わせを送る。実際の API への問い合わせには料金がかかる。
 //!
 //! 資格情報は、サービスごとに次のどちらか。どちらもなければ、そのサービスには問い合わせずに通る。
 //! - API キー: 環境変数 `KIROSCRIBE_LIVE_OPENAI_KEY`・`KIROSCRIBE_LIVE_ANTHROPIC_KEY`（手元で走らせるとき）
@@ -12,12 +11,14 @@
 //!   （と、ルールが複数のワークスペースに効くときは `KIROSCRIBE_LIVE_ANTHROPIC_WORKSPACE_ID`）。
 //!   OpenAI: `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`・`KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID`。
 //!
-//! CI では `.github/workflows/live-api.yml` が、手動または週に 1 回走らせる。設定の手順は docs/development.md。
+//! 本物の API を呼ぶテストは、`.github/workflows/live-api.yml` が手動または週に 1 回実行する。
+//! 手元での実行と資格情報の設定は、docs/development.md を参照する。
 
 use std::sync::atomic::AtomicBool;
 
 use kiroscribe_core::audio::wav::encode_wav_mono_i16;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
+use kiroscribe_core::companion::{candidates::note_location, Assistant, Candidate, JudgeInput, SourceKind};
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
 };
@@ -272,6 +273,7 @@ fn segments() -> Vec<Segment> {
 /// 設定画面で選べるすべての Claude のモデルに、アプリと同じ送り方（ストリーミング）で短い質問を送り、回答が返ること
 // [CHT-013][SET-009]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn every_selectable_claude_model_answers_a_chat_question() {
     let Some(credential) = anthropic_credential().await else { return };
     let segments = segments();
@@ -310,6 +312,7 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
 /// 既定のモデルで、アプリと同じプロンプトから議事録ができる（題名と本文に分けられる）
 // [MIN-020]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn the_default_model_writes_minutes_from_the_app_prompt() {
     let Some(credential) = anthropic_credential().await else { return };
     let segments = segments();
@@ -342,6 +345,51 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
     assert!(body.contains("12") && body.contains('5'), "議事録が会議の内容に沿っていません:\n{body}");
 }
 
+/// 設定画面で選べる相棒のモデルすべてで、アプリと同じ要求を送り、判定と選択の応答を読み取る。
+// [CMP-020]
+#[tokio::test]
+#[ignore = "live-api.yml で流す"]
+async fn every_selectable_companion_model_judges_and_selects_material() {
+    let Some(credential) = anthropic_credential().await else { return };
+    let input = JudgeInput {
+        note_title: "週次定例".into(),
+        speaker: Speaker::Them,
+        text: "経費精算の手順をまとめた資料はどこにありますか？".into(),
+        previous: vec![(Speaker::Me, "次は今月の経費についてです。".into())],
+    };
+    let title = "経費精算の手順";
+    let location = note_location(title, 1_795_000_000_000);
+    let candidates = [Candidate {
+        kind: SourceKind::Note,
+        title: title.into(),
+        location: location.clone(),
+        send_location: location,
+        excerpt: Some("領収書を添付し、月末までに経費精算システムで申請します。".into()),
+        sent_excerpt: None,
+        part: Some("メモ"),
+        no_content: false,
+        path: None,
+        note_id: Some("expense-guide".into()),
+    }];
+
+    // 設定画面の「相棒のモデル」は、議事録・チャットと同じ選択肢を使う。
+    for model in models("CLAUDE_MODELS") {
+        let client = credential.client(&model);
+        let judgement = client
+            .judge(&input)
+            .await
+            .unwrap_or_else(|err| panic!("{model}: 相棒の判定に失敗しました: {err}"));
+        assert!(judgement.requested, "{model}: 資料を求める発言と判定されませんでした");
+
+        let selection = client
+            .select(&input.text, &judgement.target, &candidates)
+            .await
+            .unwrap_or_else(|err| panic!("{model}: 相棒の選択に失敗しました: {err}"));
+        assert_eq!(selection.choice, 1, "{model}: 経費精算の手順が選ばれませんでした");
+        eprintln!("{model}: 相棒の判定と選択を確認しました");
+    }
+}
+
 /// 週次の live-api が試す文字起こしのモデルは、設定画面の選択肢と同じである。
 // [SET-008][TRN-022]
 #[test]
@@ -352,6 +400,7 @@ fn selectable_transcription_models_follow_the_settings_screen() {
 /// 設定画面で選べるすべての文字起こしのモデルが、アプリと同じ送り方（16 ビットの WAV）を受け付ける
 // [TRN-022][SET-008]
 #[tokio::test]
+#[ignore = "live-api.yml で流す"]
 async fn every_selectable_transcription_model_accepts_the_app_audio() {
     let Some(api_key) = openai_credential().await else { return };
     // 2 秒の、声の高さの音（言葉ではないので、文字起こしの結果は問わない。受け付けられて、応答の形が読めればよい）
