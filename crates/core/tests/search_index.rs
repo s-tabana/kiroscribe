@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use kiroscribe_core::search::store::SearchIndex;
+use kiroscribe_core::search::store::{index_files, SearchIndex};
 use kiroscribe_core::search::walk::Limits;
 use kiroscribe_core::search::{IndexState, IndexStatus, Indexer, Intervals, SearchFolder, INDEX_FILE};
 
-/// 知らせた状態と、知らせた時点で索引のファイルに資料の中身（[`MARKER`]）が残っていたか。
+/// 知らせた状態と、知らせた時点で索引のファイルに資料の中身が残っていたか。
 type Events = Arc<Mutex<Vec<(IndexStatus, bool)>>>;
 
-/// 資料の中身に入れておく、ファイルに残っていないかを確かめるための文字。
+/// 元の本文が残っていないかを確かめるための文字列。
 const MARKER: &str = "KIROSCRIBE-MARKER";
+/// FTS5 の語が残っていないかを確かめるための文字。
+const FTS_MARKER: &str = "鬱";
 
 // 作業用のスレッド（indexer）を、一時フォルダ（_dir）より先に止める（フィールドは書いた順に片付く）
 struct Fixture {
@@ -42,12 +44,14 @@ fn fixture_with(intervals: Intervals) -> Fixture {
     Fixture { indexer, root, index_path, events, _dir: dir }
 }
 
-/// 索引のファイル（本体・-wal・-shm）のどこかに、資料の中身（[`MARKER`]）が残っているか。
+/// 索引のファイル（本体・-wal・-shm）のどこかに、資料の中身が残っているか。
 fn left_on_disk(index_path: &Path) -> bool {
-    ["", "-wal", "-shm"].iter().any(|suffix| {
-        let mut name = index_path.as_os_str().to_os_string();
-        name.push(suffix);
-        std::fs::read(PathBuf::from(name)).is_ok_and(|bytes| bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()))
+    index_files(index_path).iter().any(|file| {
+        std::fs::read(file).is_ok_and(|bytes| {
+            [MARKER, FTS_MARKER].iter().any(|marker| {
+                bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+            })
+        })
     })
 }
 
@@ -239,7 +243,7 @@ fn turning_off_clears_the_index_and_keeps_the_folders() {
 fn turning_off_erases_the_files_before_reporting_off() {
     let f = fixture();
     for i in 0..20 {
-        write(&f.root.join(format!("{i}.txt")), &format!("{MARKER} 経費 {i} {}", "x".repeat(3_000)));
+        write(&f.root.join(format!("{i}.txt")), &format!("{MARKER} {FTS_MARKER} 経費 {i} {}", "x".repeat(3_000)));
     }
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 20);
@@ -268,7 +272,7 @@ fn turning_off_erases_the_files_before_reporting_off() {
 fn turning_off_empties_the_index_even_when_the_files_cannot_be_removed() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
-    write(&f.root.join("a.txt"), &format!("{MARKER} 経費"));
+    write(&f.root.join("a.txt"), &format!("{MARKER} {FTS_MARKER} 経費"));
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     let data = f.index_path.parent().unwrap().to_path_buf();
@@ -608,7 +612,7 @@ fn erasing_is_reported_until_a_retry_erases_the_index() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("共有資料");
-    write(&root.join("a.txt"), &format!("{MARKER} 経費"));
+    write(&root.join("a.txt"), &format!("{MARKER} {FTS_MARKER} 経費"));
     let data = dir.path().join("data");
     let index_path = data.join(INDEX_FILE);
     // 前回の起動で作った索引

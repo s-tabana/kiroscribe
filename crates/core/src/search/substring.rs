@@ -1,6 +1,6 @@
 //! 正規化した文の部分一致を探す FTS5 索引。
 
-use rusqlite::{functions::FunctionFlags, Connection};
+use rusqlite::{functions::FunctionFlags, Connection, Transaction};
 
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
@@ -11,8 +11,21 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// 元の行と FTS5 の行を一緒に更新・削除し、元の列の内容は FTS5 に複製しない。
-pub(super) fn create(conn: &Connection, table: &str, columns: &[&str]) -> rusqlite::Result<()> {
+/// 元の行を一括で消す前に、FTS5 のテーブルとトリガーを削除する。
+/// `PRAGMA secure_delete = ON` を設定した接続では、テーブルのページも 0 で上書きされる。
+pub(super) fn drop_index(tx: &Transaction<'_>, table: &str) -> rusqlite::Result<()> {
+    let fts = format!("{table}_fts");
+    tx.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS {fts}_insert;
+         DROP TRIGGER IF EXISTS {fts}_update;
+         DROP TRIGGER IF EXISTS {fts}_delete;
+         DROP TABLE IF EXISTS {fts};"
+    ))
+}
+
+/// 正規化した文の索引と、元の行と同時に更新・削除するトリガーを作る。
+/// FTS5 に保存する語と位置から、正規化した文を復元できる。
+pub(super) fn create(tx: &Transaction<'_>, table: &str, columns: &[&str]) -> rusqlite::Result<()> {
     let fts = format!("{table}_fts");
     let padded = |prefix| {
         columns
@@ -26,12 +39,8 @@ pub(super) fn create(conn: &Connection, table: &str, columns: &[&str]) -> rusqli
     let old = padded("old.");
     let stored = padded("");
     // FTS5 の語も、元の行の削除時に索引から消す。
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS {fts}_insert;
-         DROP TRIGGER IF EXISTS {fts}_update;
-         DROP TRIGGER IF EXISTS {fts}_delete;
-         DROP TABLE IF EXISTS {fts};
-         CREATE VIRTUAL TABLE {fts} USING fts5({columns}, tokenize = 'trigram case_sensitive 1', content = '', columnsize = 0);
+    tx.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE {fts} USING fts5({columns}, tokenize = 'trigram case_sensitive 1', content = '', columnsize = 0);
          INSERT INTO {fts}({fts}, rank) VALUES ('secure-delete', 1);
          INSERT INTO {fts}(rowid, {columns}) SELECT rowid, {stored} FROM {table};
          CREATE TRIGGER {fts}_insert AFTER INSERT ON {table} BEGIN

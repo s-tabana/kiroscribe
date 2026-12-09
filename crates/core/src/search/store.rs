@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 
 use super::extract::Extracted;
 use super::normalize::{normalize, normalize_with_map};
@@ -24,6 +24,8 @@ const SCHEMA_VERSION: i64 = 5;
 const SCHEMA_VERSION_WITHOUT_FTS: i64 = 4;
 /// 過去のノートの表がない版（指定したフォルダの資料と、どの実体から読んだかの記録だけを持つ）。
 const SCHEMA_VERSION_WITHOUT_NOTES: i64 = 3;
+const DOCS_FTS_COLUMNS: &[&str] = &["norm_title", "norm_name", "norm_body"];
+const NOTES_FTS_COLUMNS: &[&str] = &["norm_title", "norm_memo", "norm_minutes", "norm_transcript"];
 const SCHEMA: &str = r#"
 CREATE TABLE docs (
     id          INTEGER PRIMARY KEY,
@@ -304,8 +306,10 @@ impl SearchIndex {
                     }
                 }
                 // 取り外したドライブの資料も検索できるように、保存済みの行から部分一致の索引を作る。
-                substring::create(&tx, "docs", &["norm_title", "norm_name", "norm_body"])?;
-                substring::create(&tx, "notes", &["norm_title", "norm_memo", "norm_minutes", "norm_transcript"])?;
+                substring::drop_index(&tx, "docs")?;
+                substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
+                substring::drop_index(&tx, "notes")?;
+                substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
@@ -358,9 +362,10 @@ impl SearchIndex {
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
     pub fn remove_folder(&self, folder: &Path) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.to_string_lossy()])?;
-        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder.to_string_lossy()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = folder.to_string_lossy();
+        tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
+        Self::delete_folder_docs(&tx, &folder)?;
         tx.commit()?;
         Ok(())
     }
@@ -377,14 +382,45 @@ impl SearchIndex {
 
     /// フォルダのそれまでの行をすべて消し、これから `binding` の実体から読むと記録する（1 つの書き込みで行う）。
     pub fn rebind(&self, folder: &Path, binding: &Binding) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder.to_string_lossy()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = folder.to_string_lossy();
+        Self::delete_folder_docs(&tx, &folder)?;
         tx.execute(
             "INSERT INTO bindings (folder, place, root) VALUES (?1, ?2, ?3)
              ON CONFLICT(folder) DO UPDATE SET place = excluded.place, root = excluded.root",
-            params![folder.to_string_lossy(), binding.place, binding.root],
+            params![folder, binding.place, binding.root],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_folder_docs(tx: &Transaction<'_>, folder: &str) -> Result<()> {
+        // 消す資料の正規化済みテキストが 1 MiB 以上かつ全体の 1/8 以上のときだけ、FTS5 のセグメントを統合する。
+        // 少量の削除で索引全体を書き直す処理は避ける。
+        let merge: bool = tx.query_row(
+            "WITH sizes AS NOT MATERIALIZED (
+                 SELECT folder, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
+                 FROM docs
+             ), removed AS (
+                 SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE folder = ?1
+             )
+             SELECT CASE WHEN bytes >= ?2 THEN bytes >= (SELECT sum(bytes) / 8 FROM sizes)
+                         ELSE 0 END FROM removed",
+            params![folder, 1024 * 1024],
+            |row| row.get(0),
+        )?;
+        if merge {
+            // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
+            tx.execute("INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)", [])?;
+        }
+        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder])?;
+        if merge {
+            // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
+            tx.execute_batch(
+                "INSERT INTO docs_fts(docs_fts) VALUES ('optimize');
+                 INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 1);",
+            )?;
+        }
         Ok(())
     }
 
@@ -404,7 +440,13 @@ impl SearchIndex {
 
     /// 索引を空にする。消した内容が、本体と `-wal` のファイルに残らないところまで済ませる。
     pub fn clear(&self) -> Result<()> {
-        self.conn.execute_batch("DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes;")?;
+        let tx = self.conn.unchecked_transaction()?;
+        substring::drop_index(&tx, "docs")?;
+        substring::drop_index(&tx, "notes")?;
+        tx.execute_batch("DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes;")?;
+        substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
+        substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+        tx.commit()?;
         // 空き領域を詰めてから、書き込みの途中の内容（-wal）を本体に反映して空にする
         self.conn.execute_batch("VACUUM;")?;
         let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -626,7 +668,11 @@ impl SearchIndex {
 
     /// ノートの索引を空にする。
     pub fn clear_notes(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM notes", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        substring::drop_index(&tx, "notes")?;
+        tx.execute("DELETE FROM notes", [])?;
+        substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1022,35 +1068,89 @@ mod tests {
         assert!((1..256).contains(&notes_calls), "ノートの一致判定を {notes_calls} 回呼びました");
     }
 
-    #[test]
-    fn substring_index_tracks_updates_and_removals() {
-        let index = SearchIndex::open_in_memory().unwrap();
-        let folder = Path::new("/r");
-        let file = entry("/r/a.txt", 1);
-        bound(&index, "/r");
-        let check = |table, term| {
-            index.conn.query_row(
+    fn matches_substring(index: &SearchIndex, table: &str, term: &str) -> bool {
+        index
+            .conn
+            .query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {table} MATCH ?1)"),
                 [substring::query(&terms(&[term]))],
                 |row| row.get::<_, bool>(0),
-            ).unwrap()
-        };
-        index.upsert(folder, &file, &content(None, "旧予算")).unwrap();
-        index.upsert_note(&note("n", "旧予算", 1, "", "", "")).unwrap();
-        assert!(check("docs_fts", "旧予算"));
-        assert!(check("notes_fts", "旧予算"));
+            )
+            .unwrap()
+    }
 
-        index.upsert(folder, &file, &content(None, "新予算")).unwrap();
-        index.upsert_note(&note("n", "新予算", 1, "", "", "")).unwrap();
-        assert!(!check("docs_fts", "旧予算"));
-        assert!(!check("notes_fts", "旧予算"));
-        assert!(check("docs_fts", "新予算"));
-        assert!(check("notes_fts", "新予算"));
+    // [IDX-011][IDX-017]
+    #[test]
+    fn substring_index_tracks_updates_and_removals_after_clearing() {
+        for clear_all in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            let folder = Path::new("/r");
+            let file = entry("/r/a.txt", 1);
+            bound(&index, "/r");
+            index.upsert(folder, &file, &content(None, "消去前")).unwrap();
+            index.upsert_note(&note("n", "消去前", 1, "", "", "")).unwrap();
+            let reader = SearchIndex::open_existing(&path).unwrap();
+            assert!(matches_substring(&reader, "docs_fts", "消去前"));
+            assert!(matches_substring(&reader, "notes_fts", "消去前"));
 
-        index.remove_folder(folder).unwrap();
-        index.clear_notes().unwrap();
-        assert!(!check("docs_fts", "新予算"));
-        assert!(!check("notes_fts", "新予算"));
+            if clear_all {
+                index.clear().unwrap();
+                assert_eq!(index.binding(folder).unwrap(), None);
+                bound(&index, "/r");
+            } else {
+                index.clear_notes().unwrap();
+                assert_eq!(index.count_folder(folder).unwrap(), 1);
+            }
+            assert_eq!(matches_substring(&reader, "docs_fts", "消去前"), !clear_all);
+            assert!(!matches_substring(&reader, "notes_fts", "消去前"));
+
+            let new_file = entry("/r/b.txt", 1);
+            index.upsert(folder, &new_file, &content(None, "旧予算")).unwrap();
+            index.upsert_note(&note("n", "旧予算", 1, "", "", "")).unwrap();
+            assert!(matches_substring(&reader, "docs_fts", "旧予算"));
+            assert!(matches_substring(&reader, "notes_fts", "旧予算"));
+
+            index.upsert(folder, &new_file, &content(None, "新予算")).unwrap();
+            index.upsert_note(&note("n", "新予算", 1, "", "", "")).unwrap();
+            assert!(!matches_substring(&reader, "docs_fts", "旧予算"));
+            assert!(!matches_substring(&reader, "notes_fts", "旧予算"));
+            assert!(matches_substring(&reader, "docs_fts", "新予算"));
+            assert!(matches_substring(&reader, "notes_fts", "新予算"));
+
+            index.remove_path(&new_file.path).unwrap();
+            index.remove_note("n").unwrap();
+            assert!(!matches_substring(&reader, "docs_fts", "新予算"));
+            assert!(!matches_substring(&reader, "notes_fts", "新予算"));
+        }
+    }
+
+    #[test]
+    fn failed_clear_restores_the_rows_and_substring_indexes() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        index.upsert(folder, &entry("/r/a.txt", 1), &content(None, "予算")).unwrap();
+        index.upsert_note(&note("n", "経費", 1, "", "", "")).unwrap();
+        index.conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON notes BEGIN
+                 SELECT RAISE(ABORT, 'ノートの削除に失敗しました');
+             END;",
+        ).unwrap();
+        for clear in [SearchIndex::clear_notes, SearchIndex::clear] {
+            assert!(clear(&index).is_err());
+            assert_eq!(index.count_folder(folder).unwrap(), 1);
+            assert_eq!(index.count_notes().unwrap(), 1);
+            assert!(matches_substring(&index, "docs_fts", "予算"));
+            assert!(matches_substring(&index, "notes_fts", "経費"));
+            let triggers = index.conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name GLOB '*_fts_*'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).unwrap();
+            assert_eq!(triggers, 6);
+        }
     }
 
     // [IDX-014]
@@ -1247,11 +1347,31 @@ mod tests {
         assert_eq!(index.count().unwrap(), 0, "壊れていたら作り直す");
     }
 
+    const DOC_MARKER: &str = "鬱";
+    const NOTE_MARKER: &str = "鸞";
+
     /// 索引のファイル（本体・-wal・-shm）のどこかに、`marker` の文字が残っているか。
-    pub(crate) fn left_on_disk(path: &Path, marker: &str) -> bool {
-        index_files(path).iter().any(|file| {
-            std::fs::read(file).is_ok_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker.as_bytes()))
+    fn left_on_disk(path: &Path, marker: &str) -> bool {
+        index_files(path).iter().any(|file| match std::fs::read(file) {
+            Ok(bytes) => bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => panic!("索引のファイルを読めません: {err}"),
         })
+    }
+
+    fn assert_marker_in_fts(index: &SearchIndex, table: &str, marker: &str) {
+        let found = index.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table}_data WHERE instr(block, CAST(?1 AS BLOB)) > 0)"),
+            [marker],
+            |row| row.get::<_, bool>(0),
+        ).unwrap();
+        assert!(found, "{table} に語の一部として {marker} がある");
+    }
+
+    // 一部の行を消すときは、チェックポイント後の索引で FTS5 の語が残るかを確かめる。
+    fn checkpoint(index: &SearchIndex) {
+        let busy = index.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(busy, 0);
     }
 
     // [IDX-011][IDX-028]
@@ -1262,16 +1382,119 @@ mod tests {
         let index = SearchIndex::open(&path).unwrap();
         for i in 0..50 {
             let file = entry(&format!("/a/{i}.txt"), 1);
-            index.upsert(Path::new("/a"), &file, &content(None, &format!("ZEBRA-SECRET-{i} {}", "x".repeat(2_000)))).unwrap();
+            index.upsert(Path::new("/a"), &file, &content(None, &format!("ZEBRA-SECRET-{i} {DOC_MARKER} {}", "x".repeat(2_000)))).unwrap();
         }
+        let note = note("n", "会議", 1, "", "", NOTE_MARKER);
+        index.upsert_note(&note).unwrap();
+        assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+        assert_marker_in_fts(&index, "notes_fts", NOTE_MARKER);
         assert!(left_on_disk(&path, "ZEBRA-SECRET-1"), "消す前は、ファイルにある");
+        assert!(left_on_disk(&path, NOTE_MARKER));
+
+        index.clear_notes().unwrap();
+        checkpoint(&index);
+        assert!(!left_on_disk(&path, NOTE_MARKER), "ノートの語が残らない");
+        assert!(left_on_disk(&path, DOC_MARKER), "資料の索引は残る");
+
+        index.upsert_note(&note).unwrap();
         index.clear().unwrap();
         assert_eq!(index.count().unwrap(), 0);
-        assert!(!left_on_disk(&path, "ZEBRA-SECRET"), "空にしたら、本体にも -wal にも残らない");
+        for marker in ["ZEBRA-SECRET", DOC_MARKER, NOTE_MARKER] {
+            assert!(!left_on_disk(&path, marker), "空にしたら、本体にも -wal にも {marker} が残らない");
+        }
         index.close().unwrap();
         remove_index_files(&path).unwrap();
         assert!(index_files(&path).iter().all(|file| !file.exists()));
         remove_index_files(&path).unwrap();
+    }
+
+    // [IDX-010][IDX-027]
+    #[test]
+    fn removing_or_rebinding_a_folder_leaves_no_contents_from_that_folder() {
+        for (rebind, files) in [(false, 1), (true, 1), (false, 64), (true, 64)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            let folder = Path::new("/removed");
+            bound(&index, "/removed");
+            bound(&index, "/kept");
+            let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(20_000)));
+            for i in 0..files {
+                index.upsert(folder, &entry(&format!("/removed/{i}.txt"), 1), &body).unwrap();
+            }
+            index.upsert(Path::new("/kept"), &entry("/kept/b.txt", 1), &content(None, "予算")).unwrap();
+            assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+            assert!(left_on_disk(&path, DOC_MARKER));
+
+            if rebind {
+                let binding = Binding { place: "new-place".into(), root: "new-root".into() };
+                index.rebind(folder, &binding).unwrap();
+                assert_eq!(index.binding(folder).unwrap(), Some(binding));
+            } else {
+                index.remove_folder(folder).unwrap();
+                assert_eq!(index.binding(folder).unwrap(), None);
+            }
+            checkpoint(&index);
+            assert!(!left_on_disk(&path, DOC_MARKER), "削除した資料の語が残らない");
+            assert_eq!(index.stored_rows(folder).unwrap(), 0);
+            assert_eq!(paths(&index.search(&terms(&["予算"]), 8).unwrap()), ["/kept/b.txt"]);
+            assert_docs_secure_delete(&index);
+        }
+    }
+
+    fn assert_docs_secure_delete(index: &SearchIndex) {
+        let secure_delete = index.conn.query_row(
+            "SELECT v FROM docs_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(secure_delete, 1);
+    }
+
+    #[test]
+    fn failed_bulk_folder_removal_restores_the_binding_rows_and_secure_delete() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        let original_binding = index.binding(folder).unwrap();
+        let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(150_000)));
+        for i in 0..8 {
+            index.upsert(folder, &entry(&format!("/r/{i}.txt"), 1), &body).unwrap();
+        }
+        index.conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON docs WHEN old.path = '/r/1.txt' BEGIN
+                 SELECT RAISE(ABORT, '資料の削除に失敗しました');
+             END;",
+        ).unwrap();
+        assert!(index.remove_folder(folder).is_err());
+        assert_eq!(index.binding(folder).unwrap(), original_binding);
+        assert_eq!(index.search(&terms(&[DOC_MARKER]), 8).unwrap().len(), 8);
+        assert_docs_secure_delete(&index);
+    }
+
+    // [IDX-009][IDX-017]
+    #[test]
+    fn deleting_one_document_or_note_erases_its_terms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        let index = SearchIndex::open(&path).unwrap();
+        let folder = Path::new("/a");
+        let file = entry("/a/a.txt", 1);
+        index.upsert(folder, &file, &content(None, DOC_MARKER)).unwrap();
+        index.upsert(folder, &entry("/a/b.txt", 1), &content(None, "予算")).unwrap();
+        index.upsert_note(&note("a", "会議", 1, "", "", NOTE_MARKER)).unwrap();
+        index.upsert_note(&note("b", "会議", 1, "", "", "経費")).unwrap();
+        assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+        assert_marker_in_fts(&index, "notes_fts", NOTE_MARKER);
+
+        index.remove_path(&file.path).unwrap();
+        index.remove_note("a").unwrap();
+        checkpoint(&index);
+        assert_eq!(
+            (left_on_disk(&path, DOC_MARKER), left_on_disk(&path, NOTE_MARKER)),
+            (false, false),
+            "削除した資料・ノートの語が残らない"
+        );
     }
 
     // [IDX-015]

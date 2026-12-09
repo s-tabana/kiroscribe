@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
 use kiroscribe_core::secrets::Provider;
@@ -324,6 +324,43 @@ fn companion_reuses_the_client_until_the_model_or_api_key_changes() {
             (MODEL.into(), NEW_KEY),
         ]
     );
+    h.ok("stop_recording", json!({}));
+}
+
+// [CMP-002]
+#[test]
+fn companion_stops_sending_when_the_api_key_is_deleted_during_recording() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("API キーの削除", "");
+    h.record_until_transcribed(&note);
+    let delay = Duration::from_secs(2);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement(TITLE).set_delay(delay)
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": [] }))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("判定のリクエスト", || (judgements(&h) == 1).then_some(()));
+
+    let status = h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    let removed_at = Instant::now();
+    assert_eq!(status["anthropic"], false);
+    assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
+    let transcriptions = h.transcriptions().len();
+    let question = "経費精算の申請書はどこですか？";
+    utter(&h, Speaker::Me, question);
+    assert!(h.segments(&note).iter().any(|segment| segment["text"] == question));
+    wait_until("判定の応答の待ち時間を過ぎても文字起こしが続く", || {
+        (removed_at.elapsed() >= delay && h.transcriptions().len() > transcriptions).then_some(())
+    });
+    assert_eq!(h.recording_state(), "recording");
+    assert_eq!(view(&h, &note)["live"]["badges"], json!([]));
+    let requests = h.requests("/anthropic/v1/messages");
+    assert_eq!(requests.len(), 1, "キーの削除後は選択も判定も送らない");
+    assert_eq!(requests[0].headers["x-api-key"].to_str().unwrap(), ANTHROPIC_KEY);
     h.ok("stop_recording", json!({}));
 }
 
