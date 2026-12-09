@@ -203,21 +203,25 @@ impl Place {
         &self.registered
     }
 
-    /// 開いたフォルダが、足したときと同じ場所にあるか（同じ場所で作り直したフォルダを含む）。
+    /// 開いたフォルダが、登録時か最後に確認した場所にあるか（同じ場所で作り直したフォルダを含む）。
     /// Windows で実際の場所の大文字と小文字だけが違うときは、識別子が一致すれば認める。
     pub fn admits(&self, opened: &Root) -> bool {
         self.admits_place(&opened.place())
     }
 
     pub(super) fn admits_place(&self, opened: &Place) -> bool {
-        let current = self.current();
         let opened = opened.current();
-        match (&current.real, &opened.real) {
-            (Some(real), Some(opened_real)) if real == opened_real => true,
-            #[cfg(windows)]
-            (Some(_), Some(_)) => current.case_rename_of(opened),
-            _ => false,
+        let Some(opened_real) = &opened.real else { return false };
+        if self.registered.real.as_ref() == Some(opened_real) {
+            return true;
         }
+        #[cfg(windows)]
+        {
+            let current = self.current();
+            current.real.as_ref() == Some(opened_real) || current.case_rename_of(opened)
+        }
+        #[cfg(not(windows))]
+        false
     }
 
     /// 再選択した実体が同じなら、登録時の情報を引き継ぐ。

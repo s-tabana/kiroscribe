@@ -2306,6 +2306,61 @@ mod tests {
         assert_eq!(index.stored_rows(&root).unwrap(), 0);
     }
 
+    // [IDX-010][IDX-027]
+    #[cfg(windows)]
+    #[test]
+    fn replacement_at_the_registered_place_is_indexed_after_confirming_a_case_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Docs");
+        let file = root.join("a.txt");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&file, "経費の資料").unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let registered = SearchFolder::register(&root).unwrap();
+        let original = registered.place.as_ref().unwrap();
+        let db = Arc::new(Mutex::new(crate::Database::open_in_memory().unwrap()));
+        db.lock().unwrap().save_search_folders(std::slice::from_ref(&registered)).unwrap();
+        let saved = || db.lock().unwrap().load_search_folders().unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![registered.clone()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+        worker.folder_settings = Some(db.clone());
+        worker.build(1, false, 0);
+        assert_eq!(worker.watched.get(&root).copied(), Some(original.id()));
+        let old_binding = worker.index.as_ref().unwrap().binding(&root).unwrap().unwrap();
+
+        let renamed = dir.path().join("docs");
+        std::fs::rename(&root, &renamed).unwrap();
+        worker.check_roots();
+        let confirmed = registered.reselected(&SearchFolder::register(&renamed).unwrap()).unwrap();
+        assert_ne!(confirmed, registered);
+        assert_eq!(saved(), [confirmed]);
+
+        std::fs::rename(&renamed, dir.path().join("退避")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        // パス・大きさ・更新日時が同じでも、新しいフォルダの資料を読み直す。
+        std::fs::write(&file, "予算の資料").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+        let replacement_id = Root::open(&root).unwrap().id();
+        assert_ne!(replacement_id, original.id());
+        worker.check_roots();
+
+        assert!(!state.lock().unwrap().status.folders[0].missing);
+        assert_eq!(worker.watched.get(&root).copied(), Some(replacement_id));
+        let folders = saved();
+        let saved_place = folders[0].place.as_ref().unwrap();
+        assert!(saved_place.same_registration(original));
+        assert_eq!(saved_place.id(), replacement_id);
+        let index = worker.index.as_ref().unwrap();
+        let new_binding = index.binding(&root).unwrap().unwrap();
+        assert_eq!(new_binding, binding_of(original, replacement_id));
+        assert_ne!(new_binding.root, old_binding.root);
+        assert!(index.search(&["経費".into()], 8).unwrap().is_empty());
+        let hits = index.search(&["予算".into()], 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, file);
+    }
+
     // [IDX-010][IDX-027][CMP-032]
     #[cfg(windows)]
     #[test]
@@ -2380,6 +2435,33 @@ mod tests {
         assert_eq!(db.lock().unwrap().load_search_folders().unwrap(), [renamed.clone()]);
         assert_eq!(indexer.inner.shared.lock().unwrap().folders, [renamed]);
         assert_eq!(binding(), original_binding);
+    }
+
+    // [IDX-001][IDX-034]
+    #[cfg(windows)]
+    #[test]
+    fn folder_options_update_the_place_only_for_the_same_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Docs");
+        std::fs::create_dir(&root).unwrap();
+        let registered = SearchFolder::register(&root).unwrap();
+        let indexer = Indexer::spawn(dir.path().join(INDEX_FILE_FOR_TEST), |_| {});
+        indexer.set_folders(vec![registered.clone()]);
+
+        let renamed = dir.path().join("docs");
+        std::fs::rename(&root, &renamed).unwrap();
+        let reselected = registered.reselected(&SearchFolder::register(&renamed).unwrap()).unwrap();
+        assert_ne!(reselected, registered);
+        indexer.set_folder_options(vec![reselected.clone()]);
+        assert_eq!(indexer.inner.shared.lock().unwrap().folders, [reselected.clone()]);
+
+        std::fs::rename(&renamed, dir.path().join("退避")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = SearchFolder { no_content: true, ..SearchFolder::register(&root).unwrap() };
+        assert!(!replacement.place.as_ref().unwrap().same_registration(registered.place.as_ref().unwrap()));
+        let status = indexer.set_folder_options(vec![replacement]);
+        assert!(status.folders[0].no_content);
+        assert_eq!(indexer.inner.shared.lock().unwrap().folders, [SearchFolder { no_content: true, ..reselected }]);
     }
 
     // [CMP-032]

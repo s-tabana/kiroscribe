@@ -117,6 +117,10 @@ jobs:
       - name: E2E テスト用のアプリのビルド
         run: npm run build:e2e
 
+      - name: 登録フォルダの選び直しをコマンドの層で確認（Windows）
+        if: runner.os == 'Windows'
+        run: cargo test -p kiroscribe --lib --features e2e --locked ipc_tests::reselecting_a_case_renamed_search_folder_keeps_the_index -- --exact
+
       # Linux では、起動スクリプトが仮想の画面（xvfb-run）と D-Bus のセッションを用意する
       - name: E2E テスト
         run: npm run test:e2e
