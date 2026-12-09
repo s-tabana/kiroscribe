@@ -221,9 +221,17 @@ pub fn recording_stopped(app: &AppHandle, note_id: &str) {
 /// 索引の作業用のスレッドを起こし、保存した設定に合わせて索引を作り始める（オフなら中身を消す）。
 pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec<SearchFolder>) {
     let handle = app.clone();
-    let indexer = Indexer::spawn(data_dir.join(INDEX_FILE), move |status| {
+    let on_status = move |status: &IndexStatus| {
         let _ = handle.emit(EVENT_SEARCH_INDEX_STATUS, status);
-    });
+    };
+    let index_path = data_dir.join(INDEX_FILE);
+    #[cfg(windows)]
+    let indexer = match app.try_state::<AppState>() {
+        Some(state) => Indexer::spawn_with_folder_settings(index_path, Default::default(), state.shared_db(), on_status),
+        None => Indexer::spawn(index_path, on_status),
+    };
+    #[cfg(not(windows))]
+    let indexer = Indexer::spawn(index_path, on_status);
     if settings.companion {
         indexer.enable(folders);
     } else {
@@ -261,7 +269,8 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     let companion_changed = before.map(|b| b.companion) != Some(saved.companion);
     if companion_changed {
         if saved.companion {
-            let folders = state.db().load_search_folders().unwrap_or_default();
+            let db = state.db();
+            let folders = db.load_search_folders().unwrap_or_default();
             companion.indexer.enable(folders);
         } else {
             // 設定の画面は開いたままなので、消し始めたこと（「消している」）をすぐ知らせる。
@@ -275,8 +284,8 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     }
 }
 
-fn save_folders(state: &AppState, companion: &CompanionState, folders: Vec<SearchFolder>) -> CmdResult<IndexStatus> {
-    state.db().save_search_folders(&folders)?;
+fn save_folders(db: &Database, companion: &CompanionState, folders: Vec<SearchFolder>) -> CmdResult<IndexStatus> {
+    db.save_search_folders(&folders)?;
     Ok(companion.indexer.set_folders(folders))
 }
 
@@ -324,17 +333,22 @@ pub async fn add_search_folder(
     }
     // 選んだフォルダをその場で開き、その実体を記録する（あとで別の場所のフォルダに替わっても、中身を読まない）
     let folder = SearchFolder::register(&path).map_err(|err| CommandError(format!("フォルダを追加できません: {err}")))?;
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     match overlap(&folders, &folder.path) {
         Some(Overlap::Same(existing)) => {
-            // 一覧にあるフォルダで、足したときと同じ実体なら、何も変えない（調べ直さない）
-            if existing.path == folder.path && existing.place == folder.place {
-                return Ok(Some(companion.indexer.status()));
-            }
-            // 足したときの実体を記録していない・作り直したフォルダは、選び直したフォルダの実体を記録し直す
-            let no_content = existing.no_content;
             let position = folders.iter().position(|row| std::ptr::eq(row, existing)).expect("一覧の中の行");
-            folders[position] = SearchFolder { no_content, ..folder };
+            if let Some(reselected) = existing.reselected(&folder) {
+                if &reselected == existing {
+                    return Ok(Some(companion.indexer.status()));
+                }
+                // 同じ実体を選び直したときは、確認した実際の場所だけを保存する。
+                folders[position] = reselected;
+                db.save_search_folders(&folders)?;
+                return Ok(Some(companion.indexer.set_folder_options(folders)));
+            }
+            // 実体が替わったときは、選び直したフォルダの実体を登録する。
+            folders[position] = SearchFolder { no_content: existing.no_content, ..folder };
         }
         // 同じファイルを 2 つのフォルダで数えないよう、重なるフォルダは足さない
         Some(Overlap::Nested(_)) => {
@@ -344,7 +358,7 @@ pub async fn add_search_folder(
         }
         None => folders.push(folder),
     }
-    save_folders(&state, &companion, folders).map(Some)
+    save_folders(&db, &companion, folders).map(Some)
 }
 
 /// 「外す」: 一覧から外して、その場で保存する（そのフォルダのファイルは索引から消える）。
@@ -354,9 +368,10 @@ pub fn remove_search_folder(
     companion: State<'_, CompanionState>,
     path: String,
 ) -> CmdResult<IndexStatus> {
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     folders.retain(|folder| folder.path != path);
-    save_folders(&state, &companion, folders)
+    save_folders(&db, &companion, folders)
 }
 
 /// 「中身を送らない」を切り替えて、その場で保存する。
@@ -367,13 +382,14 @@ pub fn set_search_folder_no_content(
     path: String,
     value: bool,
 ) -> CmdResult<IndexStatus> {
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     let Some(folder) = folders.iter_mut().find(|folder| folder.path == path) else {
         return Err(CommandError("このフォルダは一覧にありません".into()));
     };
     if folder.no_content != value {
         folder.no_content = value;
-        state.db().save_search_folders(&folders)?;
+        db.save_search_folders(&folders)?;
         // 索引の中身は変わらないので、調べ直さない（作っている途中の処理も止めない）
         return Ok(companion.indexer.set_folder_options(folders));
     }
