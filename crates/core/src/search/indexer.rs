@@ -1566,36 +1566,26 @@ impl Worker {
         let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
         // 中を読めなかったフォルダのファイルは、消えたとみなさない（読めるようになったら調べ直す）
         let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
-        for path in known.keys().filter(|p| !found.contains(p) && !kept(p)) {
-            if self.stale(generation) {
-                return false;
-            }
-            let _ = index.remove_path(path);
-            self.changes += 1;
+        let mut removals = known.keys().filter(|p| !found.contains(p) && !kept(p)).cloned().collect();
+        if self.stale(generation) {
+            return false;
         }
+        self.flush_file_removals(&mut removals);
         for file in &walked.files {
             if self.stale(generation) {
                 return false;
             }
             let unchanged = known.get(&file.path) == Some(&stamp_of_file(file));
             if all || !unchanged {
-                let content = read_content(&opened, file, self.limits.max_bytes);
-                if let Some(index) = self.index.as_ref() {
-                    match &content {
-                        Some(content) => {
-                            let _ = index.upsert(root, file, content);
-                        }
-                        // 調べたあとで、フォルダの範囲の外に替わった
-                        None => {
-                            let _ = index.remove_path(&file.path);
-                        }
-                    }
-                }
-                self.changes += 1;
+                self.index_file_content(&opened, file, &mut removals);
             }
             *done += 1;
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
         }
+        if self.stale(generation) {
+            return false;
+        }
+        self.flush_file_removals(&mut removals);
         true
     }
 
@@ -1688,15 +1678,21 @@ impl Worker {
                 let whole = returned || changed.contains(&root) || !self.is_bound(&root, &place, opened.id());
                 let single: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&root) && *p != &root).collect();
                 let mut handled = !whole && !single.is_empty();
+                let mut removals = Vec::new();
                 for path in &single {
                     if self.stale(generation) {
                         return;
                     }
-                    if !self.apply_file(&opened, path) {
+                    if !self.apply_file(&opened, path, &mut removals) {
                         handled = false;
                         break;
                     }
                 }
+                if self.stale(generation) {
+                    return;
+                }
+                // 再走査の前に、個別の知らせで分かった削除を反映する。
+                self.flush_file_removals(&mut removals);
                 drop(opened);
                 if !handled && !self.scan_folder(&root, false, generation, &mut done, &mut total) {
                     return;
@@ -1718,8 +1714,9 @@ impl Worker {
         self.emit(generation, IndexState::Ready, (0, 0), true, updated_at);
     }
 
-    /// 1 つのファイルの変更を反映する。フォルダの変更など、ファイル 1 つでは決められないときは false。
-    fn apply_file(&mut self, opened: &Root, path: &Path) -> bool {
+    /// 1 つのファイルの変更を反映する。削除は `removals` に積む。
+    /// フォルダの変更など、ファイル 1 つでは決められないときは false。
+    fn apply_file(&mut self, opened: &Root, path: &Path, removals: &mut Vec<PathBuf>) -> bool {
         let limits = self.limits;
         let root = opened.path();
         if self.open_index().is_none() {
@@ -1731,8 +1728,7 @@ impl Worker {
             // 消えた（またはフォルダごと消えた）。ファイルなら行を消し、フォルダならたどり直す
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => match index.contains(path) {
                 Ok(true) => {
-                    let _ = index.remove_path(path);
-                    self.changes += 1;
+                    removals.push(path.to_path_buf());
                     true
                 }
                 _ => false,
@@ -1743,8 +1739,7 @@ impl Worker {
             Ok(_) | Err(_) => {
                 let Some(file) = opened.inspect(path, limits) else {
                     if index.contains(path).unwrap_or(false) {
-                        let _ = index.remove_path(path);
-                        self.changes += 1;
+                        removals.push(path.to_path_buf());
                     }
                     return true;
                 };
@@ -1752,26 +1747,43 @@ impl Worker {
                 if known == Some(stamp_of_file(&file)) {
                     return true;
                 }
-                if known.is_none() && index.count_folder(root).unwrap_or(0) >= limits.max_files {
-                    // 上限に達しているので入れない（一部だけ索引に入れている、と表示する）
-                    self.truncated.insert(root.to_path_buf());
-                    return true;
-                }
-                let content = read_content(opened, &file, limits.max_bytes);
-                if let Some(index) = self.index.as_ref() {
-                    match &content {
-                        Some(content) => {
-                            let _ = index.upsert(root, &file, content);
-                        }
-                        None => {
-                            let _ = index.remove_path(&file.path);
-                        }
+                if known.is_none() {
+                    // 上限と比べる前に、それまでの削除を反映する。
+                    self.flush_file_removals(removals);
+                    let files = self.index.as_ref().and_then(|index| index.count_folder(root).ok());
+                    if files.unwrap_or(0) >= limits.max_files {
+                        self.truncated.insert(root.to_path_buf());
+                        return true;
                     }
                 }
-                self.changes += 1;
+                self.index_file_content(opened, &file, removals);
                 true
             }
         }
+    }
+
+    fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>) {
+        if let Some(content) = read_content(opened, file, self.limits.max_bytes) {
+            self.flush_file_removals(removals);
+            if let Some(index) = self.index.as_ref() {
+                let _ = index.upsert(opened.path(), file, &content);
+            }
+            self.changes += 1;
+        } else {
+            // 調べたあとで、フォルダの範囲の外に替わった。
+            removals.push(file.path.clone());
+        }
+    }
+
+    fn flush_file_removals(&mut self, paths: &mut Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(index) = self.index.as_ref() {
+            let _ = index.remove_paths(paths);
+            self.changes += 1;
+        }
+        paths.clear();
     }
 
     /// フォルダの変更を見張る。見張れないフォルダは、見直す一覧に入れる。
@@ -1968,6 +1980,59 @@ mod tests {
     }
 
     const INDEX_FILE_FOR_TEST: &str = "search-index.db";
+
+    // [IDX-009]
+    #[test]
+    fn watched_file_deletions_are_batched_before_additions() {
+        for rescan in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("資料");
+            let group = root.join("a-group");
+            std::fs::create_dir_all(&group).unwrap();
+            let removed = [group.join("1.txt"), group.join("2.txt")];
+            let body = "削除対象の資料。".repeat(6_000);
+            for path in &removed {
+                std::fs::write(path, &body).unwrap();
+            }
+            let kept = root.join("b-kept.txt");
+            let added = root.join("c-added.txt");
+            std::fs::write(&kept, "残す資料").unwrap();
+
+            let state = shared(true, 1);
+            state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+            let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+            worker.limits.max_files = 3;
+            let (mut done, mut total) = (0, 0);
+            assert!(worker.scan_folder(&root, false, 1, &mut done, &mut total));
+            assert_eq!(worker.index.as_ref().unwrap().count_folder(&root).unwrap(), 3);
+
+            // セグメントを統合する一括削除でだけ、行の削除を許す。
+            let conn = rusqlite::Connection::open(&worker.index_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER require_bulk_removal BEFORE DELETE ON docs
+                 WHEN (SELECT v FROM docs_fts_config WHERE k = 'secure-delete') <> 0 BEGIN
+                     SELECT RAISE(ABORT, '資料をまとめて削除してください');
+                 END;",
+            ).unwrap();
+
+            std::fs::remove_dir_all(&group).unwrap();
+            std::fs::write(&added, "新しく足した資料").unwrap();
+            let mut changed = BTreeSet::from([added.clone()]);
+            if rescan {
+                changed.insert(group);
+            } else {
+                changed.extend(removed.iter().cloned());
+            }
+            worker.apply_changes(changed);
+
+            let index = worker.index.as_ref().unwrap();
+            assert!(index.search(&["削除対象".into()], 8).unwrap().is_empty());
+            assert!(index.contains(&kept).unwrap());
+            assert!(index.contains(&added).unwrap(), "削除で空いた枠に新しい資料を入れる");
+            assert_eq!(index.search(&["資料".into()], 8).unwrap().len(), 2);
+            assert_eq!(state.lock().unwrap().status.files, 2);
+        }
+    }
 
     fn wait_for(indexer: &Indexer, what: &str, check: impl Fn(&IndexStatus) -> bool) {
         let start = Instant::now();

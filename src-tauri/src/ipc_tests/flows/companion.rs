@@ -4,9 +4,11 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
+use kiroscribe_core::search::Indexer;
 use kiroscribe_core::secrets::Provider;
 use kiroscribe_core::transcript::Speaker;
 use serde_json::{json, Value};
@@ -17,7 +19,7 @@ use super::super::fixture::{
     companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY, WAIT,
 };
 use crate::companion::CompanionState;
-use crate::recording::{transcript_for_test, RecorderState, EVENT_SEGMENT};
+use crate::recording::{pause_recording, transcript_for_test, RecorderState, RecordingState, EVENT_SEGMENT};
 
 const REQUEST: &str = "経費精算の手順を教えてください。";
 const TITLE: &str = "経費精算の手順";
@@ -364,6 +366,29 @@ fn companion_stops_sending_when_the_api_key_is_deleted_during_recording() {
     h.ok("stop_recording", json!({}));
 }
 
+fn hold_note_search(indexer: &Indexer, terms: &[String]) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    wait_until("過去のノートの索引", || {
+        (indexer.search(terms, None, 2).1.len() == 2).then_some(())
+    });
+
+    // 過去のノートを並べ替える間は、索引の検索用の接続を閉じられない。
+    let (search_started, started) = mpsc::channel();
+    let (release_search, release) = mpsc::channel::<()>();
+    let indexer = indexer.clone();
+    let terms = terms.to_vec();
+    let search = std::thread::spawn(move || {
+        let once = Once::new();
+        indexer.search_by(&terms, None, 2, |_| {
+            once.call_once(|| {
+                search_started.send(()).unwrap();
+                let _ = release.recv();
+            });
+        });
+    });
+    started.recv_timeout(WAIT).unwrap();
+    (release_search, search)
+}
+
 // [CMP-038][IDX-008]
 #[test]
 fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
@@ -380,27 +405,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     h.ok("start_recording", json!({ "noteId": note }));
     let indexer = h.app.state::<CompanionState>().indexer.clone();
     let terms = ["経費精算".into()];
-    wait_until("過去のノートの索引", || {
-        (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
-    });
-
-    // 過去のノートを並べ替える途中で止め、オフにする処理を検索の完了まで待たせる。
-    let (search_started, started) = mpsc::channel();
-    let (release_search, release) = mpsc::channel::<()>();
-    let search = {
-        let indexer = indexer.clone();
-        let terms = terms.clone();
-        std::thread::spawn(move || {
-            let once = Once::new();
-            indexer.search_by(&terms, None, 2, |_| {
-                once.call_once(|| {
-                    search_started.send(()).unwrap();
-                    let _ = release.recv();
-                });
-            })
-        })
-    };
-    started.recv_timeout(WAIT).unwrap();
+    let (release_search, search) = hold_note_search(&indexer, &terms);
 
     let mut settings = h.settings();
     settings.companion = false;
@@ -428,6 +433,51 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     wait_until("最後に保存した設定でノートの索引を作成した状態", || {
         (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
     });
+}
+
+// [CMP-038][SET-005][IDX-008]
+#[test]
+fn companion_settings_waiting_for_search_allow_recording_to_pause_on_one_worker() {
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.note("経費精算の手順", "");
+    h.note("経費精算の例", "");
+    h.save_settings(|settings| settings.companion = true);
+    let note = h.note("録音中の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+
+    // 実行用スレッドが 1 本でも、索引を待つ設定保存と一時停止を並行して実行する。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let companion = h.app.state::<CompanionState>();
+    let (release_search, search) = hold_note_search(&companion.indexer, &["経費精算".into()]);
+
+    let mut settings = h.settings();
+    settings.companion = false;
+    let app = h.app.handle().clone();
+    let save = runtime.spawn(async move {
+        crate::commands::save_settings(app.clone(), app.state(), settings).await
+    });
+    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+
+    let app = h.app.handle().clone();
+    let (paused, result) = mpsc::channel();
+    let pause = runtime.spawn(async move {
+        paused.send(pause_recording(app.clone(), app.state()).await).unwrap();
+    });
+    let status = result.recv_timeout(WAIT);
+    assert!(!save.is_finished(), "検索が続く間は、設定保存が完了しない");
+    drop(release_search);
+    search.join().unwrap();
+    assert!(!runtime.block_on(save).unwrap().unwrap().companion);
+    runtime.block_on(pause).unwrap();
+    h.ok("stop_recording", json!({}));
+
+    let status = status.expect("索引を待つ間に一時停止できませんでした").unwrap();
+    assert_eq!(status.state, RecordingState::Paused);
 }
 
 // [CMP-001]

@@ -360,12 +360,28 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// 複数のファイルの行を、1 つの書き込みで消す。
+    pub(super) fn remove_paths(&self, paths: &[PathBuf]) -> Result<()> {
+        match paths {
+            [] => return Ok(()),
+            [path] => return self.remove_path(path),
+            _ => {}
+        }
+        // パスの一覧を 1 つの引数で渡し、件数が SQL の引数の上限を超えてもまとめて消す。
+        let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+        let paths = serde_json::to_string(&paths)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::delete_docs(&tx, "path IN (SELECT value FROM json_each(?1))", &paths)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
     pub fn remove_folder(&self, folder: &Path) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = folder.to_string_lossy();
         tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
-        Self::delete_folder_docs(&tx, &folder)?;
+        Self::delete_docs(&tx, "folder = ?1", &folder)?;
         tx.commit()?;
         Ok(())
     }
@@ -384,7 +400,7 @@ impl SearchIndex {
     pub fn rebind(&self, folder: &Path, binding: &Binding) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = folder.to_string_lossy();
-        Self::delete_folder_docs(&tx, &folder)?;
+        Self::delete_docs(&tx, "folder = ?1", &folder)?;
         tx.execute(
             "INSERT INTO bindings (folder, place, root) VALUES (?1, ?2, ?3)
              ON CONFLICT(folder) DO UPDATE SET place = excluded.place, root = excluded.root",
@@ -394,25 +410,25 @@ impl SearchIndex {
         Ok(())
     }
 
-    fn delete_folder_docs(tx: &Transaction<'_>, folder: &str) -> Result<()> {
+    fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<()> {
         // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
         let merge: bool = tx.query_row(
-            "WITH sizes AS NOT MATERIALIZED (
-                 SELECT folder, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
+            &format!("WITH sizes AS NOT MATERIALIZED (
+                 SELECT folder, path, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
                  FROM docs
              ), removed AS (
-                 SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE folder = ?1
+                 SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE {filter}
              )
              SELECT CASE WHEN bytes >= ?2 THEN bytes * 100 >= (SELECT sum(bytes) FROM sizes)
-                         ELSE 0 END FROM removed",
-            params![folder, 256 * 1024],
+                         ELSE 0 END FROM removed"),
+            params![value, 256 * 1024],
             |row| row.get(0),
         )?;
         if merge {
             // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
             tx.execute("INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)", [])?;
         }
-        tx.execute("DELETE FROM docs WHERE folder = ?1", [folder])?;
+        tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
         if merge {
             // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
             tx.execute_batch(
@@ -1484,6 +1500,29 @@ mod tests {
         assert!(index.remove_folder(folder).is_err());
         assert_eq!(index.binding(folder).unwrap(), original_binding);
         assert_eq!(index.search(&terms(&[DOC_MARKER]), 8).unwrap().len(), 8);
+        assert_docs_secure_delete(&index);
+    }
+
+    // [IDX-009]
+    #[test]
+    fn failed_bulk_path_removal_restores_rows_and_secure_delete() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        let paths = [folder.join("1.txt"), folder.join("2.txt")];
+        let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(150_000)));
+        for path in &paths {
+            index.upsert(folder, &entry(path.to_str().unwrap(), 1), &body).unwrap();
+        }
+        index.conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON docs WHEN old.id = 2 BEGIN
+                 SELECT RAISE(ABORT, '資料の削除に失敗しました');
+             END;",
+        ).unwrap();
+
+        let error = index.remove_paths(&paths).unwrap_err();
+        assert!(error.to_string().contains("資料の削除に失敗しました"));
+        assert_eq!(index.search(&terms(&[DOC_MARKER]), 8).unwrap().len(), 2);
         assert_docs_secure_delete(&index);
     }
 
