@@ -78,7 +78,8 @@ pub async fn save_settings(
         .with_companion(|active| crate::companion::live::save_settings(&state, active, settings))
         .await?;
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
-    crate::companion::settings_changed(&app, before.as_ref(), &saved);
+    // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
+    tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
