@@ -1449,13 +1449,7 @@ mod tests {
             assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
             assert!(left_on_disk(&path, DOC_MARKER));
 
-            let secure_delete = i64::from(!merge);
-            index.conn.execute_batch(&format!(
-                "CREATE TEMP TRIGGER check_delete_mode BEFORE DELETE ON docs
-                 WHEN (SELECT v FROM docs_fts_config WHERE k = 'secure-delete') <> {secure_delete} BEGIN
-                     SELECT RAISE(ABORT, '資料の削除方式が一致しません');
-                 END;",
-            )).unwrap();
+            require_docs_delete_mode(&index, merge);
 
             if rebind {
                 let binding = Binding { place: "new-place".into(), root: "new-root".into() };
@@ -1471,6 +1465,46 @@ mod tests {
             assert_eq!(paths(&index.search(&terms(&["予算"]), 8).unwrap()), ["/kept/b.txt"]);
             assert_docs_secure_delete(&index);
         }
+    }
+
+    // [IDX-009][IDX-010]
+    #[test]
+    fn removing_multiple_paths_leaves_no_contents_from_those_files() {
+        for (body_size, merge) in [(20_000, false), (150_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            let folder = Path::new("/r");
+            bound(&index, "/r");
+            let removed = [folder.join("1.txt"), folder.join("2.txt")];
+            let body = content(None, &format!("{DOC_MARKER} {}", "x".repeat(body_size)));
+            for file in &removed {
+                index.upsert(folder, &entry(file.to_str().unwrap(), 1), &body).unwrap();
+            }
+            index.upsert(folder, &entry("/r/kept.txt", 1), &content(None, "予算")).unwrap();
+            assert_marker_in_fts(&index, "docs_fts", DOC_MARKER);
+            checkpoint(&index);
+            assert!(left_on_disk(&path, DOC_MARKER));
+
+            require_docs_delete_mode(&index, merge);
+            index.remove_paths(&removed).unwrap();
+
+            checkpoint(&index);
+            assert!(!left_on_disk(&path, DOC_MARKER), "削除した資料の語が残らない");
+            assert_eq!(index.stored_rows(folder).unwrap(), 1);
+            assert_eq!(paths(&index.search(&terms(&["予算"]), 8).unwrap()), ["/r/kept.txt"]);
+            assert_docs_secure_delete(&index);
+        }
+    }
+
+    fn require_docs_delete_mode(index: &SearchIndex, merge: bool) {
+        let secure_delete = i64::from(!merge);
+        index.conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER check_delete_mode BEFORE DELETE ON docs
+             WHEN (SELECT v FROM docs_fts_config WHERE k = 'secure-delete') <> {secure_delete} BEGIN
+                 SELECT RAISE(ABORT, '資料の削除方式が一致しません');
+             END;",
+        )).unwrap();
     }
 
     fn assert_docs_secure_delete(index: &SearchIndex) {

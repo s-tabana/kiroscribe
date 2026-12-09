@@ -19,7 +19,9 @@ use super::super::fixture::{
     companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY, WAIT,
 };
 use crate::companion::CompanionState;
-use crate::recording::{pause_recording, transcript_for_test, RecorderState, RecordingState, EVENT_SEGMENT};
+use crate::recording::{
+    pause_recording, stop_by_user, transcript_for_test, RecorderState, RecordingState, StopReason, EVENT_SEGMENT,
+};
 
 const REQUEST: &str = "経費精算の手順を教えてください。";
 const TITLE: &str = "経費精算の手順";
@@ -437,7 +439,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
 
 // [CMP-038][SET-005][IDX-008]
 #[test]
-fn companion_settings_waiting_for_search_allow_recording_to_pause_on_one_worker() {
+fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
     let h = Harness::new();
     h.save_settings(|settings| settings.companion = false);
     h.note("経費精算の手順", "");
@@ -446,7 +448,7 @@ fn companion_settings_waiting_for_search_allow_recording_to_pause_on_one_worker(
     let note = h.note("録音中の会議", "");
     h.ok("start_recording", json!({ "noteId": note }));
 
-    // 実行用スレッドが 1 本でも、索引を待つ設定保存と一時停止を並行して実行する。
+    // 実行用スレッドが 1 本でも、設定保存が索引を待つ間に一時停止と停止を実行する。
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -464,20 +466,23 @@ fn companion_settings_waiting_for_search_allow_recording_to_pause_on_one_worker(
     wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
 
     let app = h.app.handle().clone();
-    let (paused, result) = mpsc::channel();
-    let pause = runtime.spawn(async move {
-        paused.send(pause_recording(app.clone(), app.state()).await).unwrap();
+    let (completed, result) = mpsc::channel();
+    let controls = runtime.spawn(async move {
+        let paused = pause_recording(app.clone(), app.state()).await;
+        let stopped = stop_by_user(&app, StopReason::UserMain).await;
+        completed.send((paused, stopped)).unwrap();
     });
-    let status = result.recv_timeout(WAIT);
-    assert!(!save.is_finished(), "検索が続く間は、設定保存が完了しない");
+    let statuses = result.recv_timeout(WAIT);
+    let save_finished = save.is_finished();
     drop(release_search);
     search.join().unwrap();
     assert!(!runtime.block_on(save).unwrap().unwrap().companion);
-    runtime.block_on(pause).unwrap();
-    h.ok("stop_recording", json!({}));
+    runtime.block_on(controls).unwrap();
 
-    let status = status.expect("索引を待つ間に一時停止できませんでした").unwrap();
-    assert_eq!(status.state, RecordingState::Paused);
+    assert!(!save_finished, "検索が続く間は、設定保存が完了しない");
+    let (paused, stopped) = statuses.expect("索引を待つ間に録音を操作できませんでした");
+    assert_eq!(paused.unwrap().state, RecordingState::Paused);
+    assert_eq!(stopped.state, RecordingState::Idle);
 }
 
 // [CMP-001]
