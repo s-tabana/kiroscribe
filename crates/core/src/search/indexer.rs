@@ -1702,39 +1702,38 @@ impl Worker {
         self.emit(generation, IndexState::Ready, (0, 0), true, updated_at);
     }
 
-    /// 個別のファイルの変更を反映する。フォルダごと調べ直す必要があるときは false。
+    /// 個別のファイルの変更を反映する。再走査が必要なパスがあれば、反映前に false を返す。
     fn apply_files(&mut self, opened: &Root, paths: &[&PathBuf], generation: u64) -> bool {
         let limits = self.limits;
         let root = opened.path();
         let Some(index) = self.index.as_ref() else { return false };
-        let mut handled = !paths.is_empty();
         let mut files = Vec::new();
         let mut removals = Vec::new();
         for &path in paths {
             if self.stale(generation) {
                 return false;
             }
-            match opened.stat(path) {
-                Ok(meta) if meta.is_dir() => {}
+            match opened.stat_watched(path) {
+                // Windows では改名前のパスでも開けることがある。
+                // 再走査で古い行を消してから、新しい行を入れる。
+                Ok(None) => return false,
+                Ok(Some(meta)) if meta.is_dir() => return false,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if index.contains(path).unwrap_or(false) {
-                        removals.push(path.clone());
-                        continue;
+                    if !index.contains(path).unwrap_or(false) {
+                        return false;
                     }
+                    removals.push(path.clone());
                 }
                 // 読み取り権限などで調べられないときは、フォルダごと調べ直す。
-                Err(err) if !is_outside(&err) => {}
-                Ok(_) | Err(_) => {
+                Err(err) if !is_outside(&err) => return false,
+                Ok(Some(_)) | Err(_) => {
                     if let Some(file) = opened.inspect(path, limits) {
                         files.push(file);
                     } else if index.contains(path).unwrap_or(false) {
                         removals.push(path.clone());
                     }
-                    continue;
                 }
             }
-            handled = false;
-            break;
         }
         if self.stale(generation) {
             return false;
@@ -1763,7 +1762,7 @@ impl Worker {
             return false;
         }
         self.flush_file_removals(&mut removals);
-        handled
+        !paths.is_empty()
     }
 
     fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>) {
@@ -2063,6 +2062,50 @@ mod tests {
         assert!(index.contains(&after).unwrap());
         assert!(!index.contains(&before).unwrap());
         assert!(!state.lock().unwrap().status.folders[0].truncated);
+    }
+
+    // [IDX-003][IDX-009]
+    #[cfg(windows)]
+    #[test]
+    fn watched_case_only_rename_uses_the_name_on_disk() {
+        for (max_files, notify_new_name) in [(2, true), (1, true), (1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("資料");
+            std::fs::create_dir(&root).unwrap();
+            let before = root.join("a.txt");
+            let after = root.join("A.txt");
+            std::fs::write(&before, "予算の資料").unwrap();
+
+            let state = shared(true, 1);
+            state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+            let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+            worker.limits.max_files = max_files;
+            let (mut done, mut total) = (0, 0);
+            assert!(worker.scan_folder(&root, false, 1, &mut done, &mut total));
+            assert!(worker.index.as_ref().unwrap().contains(&before).unwrap());
+
+            std::fs::rename(&before, &after).unwrap();
+            let opened = Root::open(&root).unwrap();
+            assert!(opened.stat(&before).unwrap().is_file(), "Windows では改名前のパスでも開ける");
+            let mut changed = BTreeSet::from([before.clone()]);
+            if notify_new_name {
+                changed.insert(after.clone());
+            }
+            assert!(!worker.apply_files(&opened, &changed.iter().collect::<Vec<_>>(), 1));
+            assert!(!worker.index.as_ref().unwrap().contains(&after).unwrap());
+            drop(opened);
+
+            worker.apply_changes(changed);
+
+            let index = worker.index.as_ref().unwrap();
+            assert!(index.contains(&after).unwrap());
+            assert!(!index.contains(&before).unwrap());
+            assert_eq!(index.stored_rows(&root).unwrap(), 1);
+            let hits = index.search(&["予算".into()], 8).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].path, after);
+            assert!(!state.lock().unwrap().status.folders[0].truncated);
+        }
     }
 
     fn wait_for(indexer: &Indexer, what: &str, check: impl Fn(&IndexStatus) -> bool) {

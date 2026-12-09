@@ -413,6 +413,23 @@ impl Root {
         sys::stat_child(self, dirs, name)
     }
 
+    /// 見張りで届いたパスの属性を調べる。
+    /// Windows で、開いたハンドルの実際の相対パスとの一致を確かめられないときは None。
+    pub(super) fn stat_watched(&self, path: &Path) -> io::Result<Option<Info>> {
+        let parts = self.parts(path).ok_or_else(outside)?;
+        let file = sys::open_file_attributes(self, &parts)?;
+        let info = Info::of(&file.metadata()?);
+        #[cfg(windows)]
+        if !info.traits.link {
+            let real = sys::final_path(&file).ok();
+            let relative = real.as_deref().and_then(|real| real.strip_prefix(self.real()?).ok());
+            if !relative.is_some_and(|relative| relative.iter().eq(parts.iter().map(OsString::as_os_str))) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(info))
+    }
+
     /// 1 つのファイルを、索引に入れるものとして調べる（入れないなら None）。見張りで届いた変更に使う。
     pub fn inspect(&self, path: &Path, limits: Limits) -> Option<FileEntry> {
         if !self.allows(path) {
@@ -1044,6 +1061,21 @@ mod tests {
         attrib("+h", &root.join("隠しフォルダ"));
         let walked = walk(root, Limits::default()).unwrap();
         assert_eq!(names(&walked, root), ["見える.txt"]);
+    }
+
+    // [IDX-009]
+    #[cfg(windows)]
+    #[test]
+    fn watched_path_checks_the_names_of_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Sub").join("a.txt");
+        touch(&path);
+
+        let opened = Root::open(dir.path()).unwrap();
+        let old_path = dir.path().join("sub").join("a.txt");
+        assert!(opened.stat(&old_path).unwrap().is_file());
+        assert!(opened.stat_watched(&path).unwrap().unwrap().is_file());
+        assert!(opened.stat_watched(&old_path).unwrap().is_none());
     }
 
     fn bytes(content: Content) -> Option<Vec<u8>> {
