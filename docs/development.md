@@ -284,18 +284,25 @@ GitHub Actions は、ジョブごとに「どのリポジトリの、どのワ�
 1. 発行元（federation issuer）: `https://token.actions.githubusercontent.com`（JWKS は discovery）。
 2. サービス アカウントを作り、テスト専用のワークスペース（使える金額の上限を付けたもの）のメンバーにします。
 3. ルール（federation rule）は、このワークフローだけに絞ります。
-   - `subject_prefix`: `repo:s-tabana/kiroscribe:ref:refs/heads/*`（フォークからのプルリクエストの実行は `…:pull_request` になるので一致しません）
+   - `subject_prefix`: `repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/*`（フォークからのプルリクエストの実行は `…:pull_request` になるので一致しません）
+     このリポジトリの ID のトークンの `sub` は、所有者とリポジトリの数値 ID を含む形（GitHub の immutable subject）です。
+     `sub` の `:ref:` より前の部分は、`gh api repos/s-tabana/kiroscribe/actions/oidc/customization/sub` の `sub_claim_prefix` で確認できます。
+   - Console の「Connect workload」で、上の値は「詳細な一致オプション」に入力します。サブジェクトパターン・クレーム条件・CEL 条件は AND で組み合わされます。
    - `audience`: `https://api.anthropic.com`
    - `claims`: `repository_owner` が `s-tabana`
    - `condition`: `claims.workflow_ref.startsWith("s-tabana/kiroscribe/.github/workflows/live-api.yml@") && claims.ref in ["refs/heads/main", "refs/heads/next"]`
    - `oauth_scope`: `workspace:inference`（Messages だけ）、`token_lifetime_seconds`: `600`、ワークスペース: 2. のもの
 4. リポジトリの Secret に、ルールの ID（`fdrl_…`）を `KIROSCRIBE_LIVE_ANTHROPIC_FEDERATION_RULE_ID`、組織の ID（Console の Organization の画面）を `KIROSCRIBE_LIVE_ANTHROPIC_ORGANIZATION_ID` として登録します。ルールを複数のワークスペースに効かせたときだけ、`KIROSCRIBE_LIVE_ANTHROPIC_WORKSPACE_ID` も登録します。
 
-**OpenAI**（OpenAI の管理画面の Workload identity federation）
+**OpenAI**（OpenAI の管理画面の Organization settings →「Security」→「Workload Identity Provider」）
 
 1. ID プロバイダ（Workload Identity Provider）: 発行元 `https://token.actions.githubusercontent.com`、audience `https://api.openai.com/v1`（ほかの値にしたときは、Secret `KIROSCRIBE_LIVE_OPENAI_AUDIENCE` にも同じ値を登録します）。
-2. テスト専用のプロジェクト（使える金額の上限を付けたもの）のサービス アカウントに、上の Anthropic の 3. と同じ条件（リポジトリ `s-tabana/kiroscribe`、`workflow_ref` がこのワークフロー、ブランチが `main` か `next`）で対応付けます。
+2. テスト専用のプロジェクト（使える金額の上限を付けたもの）のサービス アカウントに、上の Anthropic の 3. と同じ条件（リポジトリ `s-tabana/kiroscribe`、`workflow_ref` がこのワークフロー、ブランチが `main` か `next`）で対応付けます（mapping）。
+   - 対応付けの条件は、属性ごとの完全一致です（末尾の `*` による前方一致だけ使えます）。このため、ブランチごとに対応付けを 1 つずつ作り、同じサービス アカウントを選びます。
+   - 各対応付けの属性は、`sub`（`repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/<ブランチ>`）・`repository`・`repository_owner`・`workflow_ref`（`s-tabana/kiroscribe/.github/workflows/live-api.yml@refs/heads/<ブランチ>`）・`ref`（`refs/heads/<ブランチ>`）です。
+   - サービス アカウントは、対応付けの画面の「Create a new service account in this project」で作れます。API キーは作られません。
 3. リポジトリの Secret に、ID プロバイダの ID を `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`、サービス アカウントの ID を `KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID` として登録します。
+   サービス アカウントの ID は、プロジェクトの「Members」→「Service accounts」の詳細に出る「User ID」（`user-…`）です。
 
 ID は、公開リポジトリの実行記録で伏せ字になるよう Secret に登録します。
 登録後は対象のブランチで `live-api` を手動実行します。
