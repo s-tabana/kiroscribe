@@ -741,6 +741,16 @@ async fn start_inner(
     let state = app.state::<AppState>();
     let recorder = app.state::<RecorderState>();
     let mut active = recorder.active.lock().await;
+    if app
+        .try_state::<BackgroundState>()
+        .is_some_and(|background| background.is_quitting())
+    {
+        return Err(StartFailure {
+            command: CommandError("アプリを終了しています".into()),
+            op: RecordingStartOp::CheckState,
+            diagnostic: ErrorDiagnostic::only(ErrorKind::Other),
+        });
+    }
     if let Some(current) = active.as_ref() {
         if current.note_id == note_id {
             return Ok(current.status());
@@ -1148,6 +1158,17 @@ impl Drop for FinishingGuard<'_> {
     }
 }
 
+/// 終了時の録音停止待機の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopOutcome {
+    /// 録音中・仕上げ中ではなかった
+    Idle,
+    /// 録音の停止と残りの文字起こしの保存が時間内に完了した
+    Completed,
+    /// 待機上限に達したため、保存できた文字起こしまでで打ち切った
+    TimedOut,
+}
+
 /// 取り出した録音を止め、残りの文字起こしが終わるまで待つ。
 /// `on_stopped` は、仕上げ中を解除して次の会議の自動録音が始まり得る状態に戻す直前に呼ぶ
 /// （停止のポップアップ更新が、次の会議のポップアップと前後しないようにする）。
@@ -1158,6 +1179,20 @@ pub(crate) async fn finish_stop(
     reason: StopReason,
     on_stopped: impl FnOnce(&Stopped),
 ) -> Stopped {
+    finish_stop_with_deadline(app, taken, reason, None, on_stopped)
+        .await
+        .0
+}
+
+/// [`finish_stop`] と同じ。`deadline` を指定したときは、その時刻を過ぎたら残りの文字起こし待ちを打ち切り、
+/// `recording.stopped` を書かずに後始末（空の再開区切りの削除・状態の復帰）を行って `(_, false)` を返す。
+async fn finish_stop_with_deadline(
+    app: &AppHandle,
+    taken: TakenRecording,
+    reason: StopReason,
+    deadline: Option<tokio::time::Instant>,
+    on_stopped: impl FnOnce(&Stopped),
+) -> (Stopped, bool) {
     let recorder = app.state::<RecorderState>();
     let _finishing_work = crate::lifecycle::track_work(app, ActiveWorkKind::RecordingFinishing);
     let mut finishing_guard = FinishingGuard::new(&recorder);
@@ -1184,18 +1219,21 @@ pub(crate) async fn finish_stop(
     );
     let finishing_since = std::time::Instant::now();
     let stats = recording.stats.clone();
-    recording.session.stop().await;
-    crate::debug::record(
-        app,
-        LogEvent::RecordingStopped {
-            note_id: SafeNoteId::from_raw(&stopped.note_id),
-            finish_ms: finishing_since.elapsed().as_millis() as i64,
-            transcribed: stats.ok.load(Ordering::SeqCst),
-            transcription_failed: stats.failed.load(Ordering::SeqCst),
-            transcription_total_ms: stats.total_ms.load(Ordering::SeqCst),
-            transcription_max_ms: stats.max_ms.load(Ordering::SeqCst),
-        },
-    );
+    let timeout = deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+    let completed = recording.session.stop_with_timeout(timeout).await;
+    if completed {
+        crate::debug::record(
+            app,
+            LogEvent::RecordingStopped {
+                note_id: SafeNoteId::from_raw(&stopped.note_id),
+                finish_ms: finishing_since.elapsed().as_millis() as i64,
+                transcribed: stats.ok.load(Ordering::SeqCst),
+                transcription_failed: stats.failed.load(Ordering::SeqCst),
+                transcription_total_ms: stats.total_ms.load(Ordering::SeqCst),
+                transcription_max_ms: stats.max_ms.load(Ordering::SeqCst),
+            },
+        );
+    }
     // 何も話さないまま止めた回の区切りは残さない
     if let Some(break_id) = recording.resumed_break {
         if let Err(err) = app.state::<AppState>().db().remove_break_if_empty(break_id) {
@@ -1250,7 +1288,7 @@ pub(crate) async fn finish_stop(
         effective_reason
     };
     crate::meeting_watch::on_recording_finished(app, effective_reason);
-    stopped
+    (stopped, completed)
 }
 
 /// 録音中なら止めて、残りの文字起こしが終わるまで待つ。すでに仕上げ中のときも完了を待ってから、いまの状態を返す。
@@ -1260,6 +1298,46 @@ pub async fn stop_now(app: &AppHandle, reason: StopReason) -> RecordingStatus {
         app.state::<RecorderState>().wait_until_finished().await;
     }
     app.state::<RecorderState>().status().await
+}
+
+/// 録音中なら止めて残りの文字起こしを待ち、すでに仕上げ中ならその完了を `timeout` まで待つ。
+/// 起動失敗などで録音状態が未登録のとき、および録音していないときは即座に [`StopOutcome::Idle`] を返す。
+pub(crate) async fn stop_now_with_timeout(
+    app: &AppHandle,
+    reason: StopReason,
+    timeout: std::time::Duration,
+) -> StopOutcome {
+    let Some(recorder) = app.try_state::<RecorderState>() else {
+        return StopOutcome::Idle;
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let state = {
+        let Ok(mut active) = tokio::time::timeout_at(deadline, recorder.active.lock()).await else {
+            return StopOutcome::TimedOut;
+        };
+        if active.is_some() {
+            Ok(recorder.take(&mut active, reason))
+        } else {
+            let is_finishing = recorder.finishing.lock().unwrap().current.is_some();
+            Err(is_finishing)
+        }
+    };
+    match state {
+        Ok(Some(taken)) => {
+            let (_, completed) =
+                finish_stop_with_deadline(app, taken, reason, Some(deadline), |_| {}).await;
+            if completed {
+                StopOutcome::Completed
+            } else {
+                StopOutcome::TimedOut
+            }
+        }
+        Ok(None) | Err(false) => StopOutcome::Idle,
+        Err(true) => match tokio::time::timeout_at(deadline, recorder.wait_until_finished()).await {
+            Ok(()) => StopOutcome::Completed,
+            Err(_) => StopOutcome::TimedOut,
+        },
+    }
 }
 
 /// 利用者が録音を止めた（メイン画面の「停止」、トレイの「録音を停止」、ポップアップの「停止」）。

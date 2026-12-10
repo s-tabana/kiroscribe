@@ -194,14 +194,34 @@ fn log_started(app: &runtime::AppHandle, autostart: bool) {
     );
 }
 
-/// アプリ全体の出来事。終了するときに、デバッグ用のログに書く。
+/// アプリ全体の出来事。終了時は、録音中・仕上げ中なら上限時間まで停止と保存を待ってから終了を記録する。
 fn on_run_event(app: &runtime::AppHandle, event: &RunEvent) {
+    on_run_event_with_exit_wait(app, event, background::EXIT_RECORDING_WAIT);
+}
+
+fn on_run_event_with_exit_wait(
+    app: &runtime::AppHandle,
+    event: &RunEvent,
+    recording_wait: std::time::Duration,
+) {
     if let RunEvent::Exit = event {
+        // `mark_quitting` より先に終了理由を確定する（未設定の終了が `TrayQuit` に上書きされないようにする）
         let reason = lifecycle::resolve_exit_reason(app);
+        let exit_started = std::time::Instant::now();
+        background::mark_quitting(app);
+        let _exit_wait = background::begin_exit_wait(app);
+        meeting_watch::shutdown(app);
+        // 録音停止の待機と並行して、索引スレッドへ先に停止要求を送る
+        companion::request_shutdown(app);
+        let outcome = background::stop_recording_on_exit(app, recording_wait);
+        let companion_wait = companion::shutdown_wait_for_exit(
+            outcome != recording::StopOutcome::Idle,
+            recording_wait,
+            exit_started.elapsed(),
+        );
+        companion::shutdown_within(app, companion_wait);
         debug::record(app, LogEvent::AppExit { reason: Some(reason) });
         lifecycle::mark_clean_exit_for_app(app, reason);
-        meeting_watch::shutdown(app);
-        companion::shutdown(app);
     }
 }
 
@@ -308,7 +328,7 @@ mod tests {
 
     /// 待ち時間の本来の値。E2E テスト用のビルド（feature `e2e`）では設定で縮められるので、
     /// 製品の値はここで確かめておく（会議の開始・終了の確定は meetings、API の再試行は retry のテストにある）。
-    // [UPD-001][MTG-007][MTG-008][ERR-006]
+    // [UPD-001][MTG-007][MTG-008][ERR-006][TRY-012]
     #[cfg(not(feature = "e2e"))]
     #[test]
     fn waits_have_their_product_values() {
@@ -316,6 +336,7 @@ mod tests {
         assert_eq!(crate::update::first_check_delay(), Duration::from_secs(20), "起動から最初の更新の確認まで");
         assert_eq!(crate::meeting_watch::poll_interval(), Duration::from_secs(2), "会議の検出を調べる間隔");
         assert_eq!(crate::meeting_watch::CONFIRM_TIMEOUT_MS, 60_000, "録音前の確認を取り下げるまで");
+        assert_eq!(crate::background::EXIT_RECORDING_WAIT, Duration::from_secs(4), "終了時の録音停止の待機上限");
         let tracker = kiroscribe_core::meetings::MeetingTracker::default();
         assert_eq!(tracker.start_confirm_ms, 4_000, "会議の開始を確定するまで");
         assert_eq!(tracker.end_grace_ms, 20_000, "会議が見えなくなってから録音を止めるまで");

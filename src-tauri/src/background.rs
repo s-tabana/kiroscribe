@@ -13,7 +13,10 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::error::CmdResult;
-use crate::recording::{stop_by_user, stop_now, RecordingState, StopReason};
+use crate::recording::{
+    stop_by_user, stop_now, stop_now_with_timeout, RecorderState, RecordingState, StopOutcome,
+    StopReason,
+};
 use crate::runtime::{AppHandle, Runtime};
 use crate::state::AppState;
 
@@ -35,6 +38,13 @@ const POPUP_HEIGHT: f64 = 128.0;
 /// ポップアップと、モニターの右端・下端とのあいだ（下は、タスクバーにかからないように広くとる）
 const POPUP_MARGIN_RIGHT: f64 = 16.0;
 const POPUP_MARGIN_BOTTOM: f64 = 64.0;
+/// Windows のシャットダウン・サインアウトなど `RunEvent::Exit` 直接終了時に、
+/// 録音の停止と残りの文字起こしを待つ時間の上限。
+/// Windows は `WM_ENDSESSION` への応答に 5 秒を超えると強制終了または阻止画面の表示を行うため、
+/// 後処理と `app.exit` の記録を含めて 5 秒未満に収める。
+pub(crate) const EXIT_RECORDING_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// `RunEvent::Exit` で待機タスクの完了通知を受ける際の追加猶予（内側タイムアウト後の片づけ待ち）。
+const EXIT_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// ポップアップに表示する内容。
 #[derive(Debug, Clone, Serialize)]
@@ -98,11 +108,16 @@ pub struct BackgroundState {
     #[cfg(test)]
     popup_close_count: AtomicUsize,
     quitting: AtomicBool,
+    exit_waiting: AtomicBool,
 }
 
 impl BackgroundState {
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
+    }
+
+    fn is_exit_waiting(&self) -> bool {
+        self.exit_waiting.load(Ordering::SeqCst)
     }
 
     /// これまでに出した Windows の通知の文。
@@ -143,6 +158,10 @@ pub fn recording_changed(app: &AppHandle, state: RecordingState) {
     };
     let enabled = can_stop_from_tray(state);
     background.tray_stop_enabled.store(enabled, Ordering::SeqCst);
+    // メインスレッドが終了処理を待つ間は、同期待ちを伴うメニュー更新を行わない。
+    if background.is_exit_waiting() {
+        return;
+    }
     let item = background.tray_stop_item.lock().unwrap().clone();
     if let Some(item) = item {
         let _ = item.set_enabled(enabled);
@@ -186,7 +205,12 @@ fn present_popup(app: &AppHandle, payload: PopupPayload, open: bool) {
         let _ = app.emit_to(POPUP_LABEL, EVENT_POPUP, payload);
         return;
     }
-    if !open {
+    // メインスレッドが終了処理を待つ間は、新しいウィンドウを作らない。
+    if !open
+        || app
+            .try_state::<BackgroundState>()
+            .is_some_and(|background| background.is_exit_waiting())
+    {
         return;
     }
 
@@ -439,14 +463,56 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
+/// アプリの終了処理に入ったことを記録する。
+/// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない。
+pub(crate) fn mark_quitting(app: &AppHandle) {
+    if let Some(background) = app.try_state::<BackgroundState>() {
+        background.quitting.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct ExitWaitGuard<'a>(&'a AtomicBool);
+
+impl Drop for ExitWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `RunEvent::Exit` の処理が戻るまで、メインスレッドを待つ UI 操作を抑止する。
+pub(crate) fn begin_exit_wait(app: &AppHandle) -> Option<ExitWaitGuard<'_>> {
+    let background = app.try_state::<BackgroundState>()?.inner();
+    background.exit_waiting.store(true, Ordering::SeqCst);
+    Some(ExitWaitGuard(&background.exit_waiting))
+}
+
 /// 終了の前の片づけ: 録音中なら止めて、最後の発話の文字起こしが終わるまで待つ。
 /// すでに停止して仕上げ中のときも、完了を待つ。
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
-    app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
+    mark_quitting(app);
     crate::lifecycle::set_exit_reason(app, ExitReason::TrayQuit);
     crate::meeting_watch::shutdown(app);
     stop_now(app, StopReason::AppQuit).await;
+}
+
+/// `RunEvent::Exit`（メインスレッド）から呼び、録音中・仕上げ中なら上限時間まで停止と保存を待つ。
+/// 非同期ランタイム側で実行することで、メインスレッド上でのイベントループ・WebView 再入を避ける。
+pub(crate) fn stop_recording_on_exit(
+    app: &AppHandle,
+    timeout: std::time::Duration,
+) -> StopOutcome {
+    if app.try_state::<RecorderState>().is_none() {
+        return StopOutcome::Idle;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = stop_now_with_timeout(&handle, StopReason::AppQuit, timeout).await;
+        let _ = tx.send(outcome);
+    });
+    rx.recv_timeout(timeout.saturating_add(EXIT_WAIT_GRACE))
+        .unwrap_or(StopOutcome::TimedOut)
 }
 
 /// 終了する。録音中または仕上げ中なら、最後の発話の文字起こしを待ってから終わる。
@@ -553,6 +619,46 @@ mod tests {
         assert!(!can_stop_from_tray(RecordingState::Idle));
     }
 
+    /// トレイからの終了で録音の仕上げに入ると、「録音を停止」は選べなくなる。
+    // [TRY-011]
+    #[test]
+    fn tray_quit_disables_the_stop_item_while_finishing() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let app = app.handle();
+        let stop = MenuItem::new(app, "録音を停止", false, None::<&str>).unwrap();
+        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+
+        recording_changed(app, RecordingState::Recording);
+        assert!(stop.is_enabled().unwrap());
+
+        mark_quitting(app);
+        recording_changed(app, RecordingState::Finishing);
+        assert!(!stop.is_enabled().unwrap(), "トレイ終了の仕上げ中は「録音を停止」を選べない");
+    }
+
+    /// メインスレッドが終了処理を待つ間は、同期する UI 操作を抑止する。
+    // [TRY-012]
+    #[test]
+    fn exit_wait_suppresses_menu_updates_and_popup_creation() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let app = app.handle();
+        let stop = MenuItem::new(app, "録音を停止", true, None::<&str>).unwrap();
+        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+
+        {
+            let _exit_wait = begin_exit_wait(app);
+            recording_changed(app, RecordingState::Finishing);
+            assert!(stop.is_enabled().unwrap());
+            show_popup(app, PopupPayload::ConfirmStart { app: "Slack".into(), request_id: 1 });
+            assert!(app.get_webview_window(POPUP_LABEL).is_none());
+        }
+
+        recording_changed(app, RecordingState::Idle);
+        assert!(!stop.is_enabled().unwrap());
+    }
+
     /// ポップアップに出すタイトルは、空白だけなら「無題のノート」にする（一覧の表示と同じ）。
     // [POP-015]
     #[test]
@@ -580,5 +686,34 @@ mod tests {
         // 主モニターが原点にないとき（左に別のモニターがある、など）
         let at = popup_position(&PhysicalPosition::new(-1280, 200), &PhysicalSize::new(1280, 720), 1.0);
         assert_eq!((at.x, at.y), (-1280 + 1280 - 396, 200 + 720 - 192));
+    }
+
+    /// 終了時の録音停止待機の上限と、後続の索引停止待ちの予算が 5 秒未満に収まること。
+    // [TRY-012]
+    #[test]
+    fn exit_wait_budget_stays_below_windows_shutdown_limit() {
+        use std::time::Duration;
+
+        assert_eq!(EXIT_RECORDING_WAIT, Duration::from_secs(4));
+        // 録音停止待ちを行わなかった通常終了では既定の 2 秒をそのまま使う
+        assert_eq!(
+            crate::companion::shutdown_wait_for_exit(false, EXIT_RECORDING_WAIT, Duration::from_millis(10)),
+            Duration::from_secs(2)
+        );
+        // 録音停止が上限 4 秒まで達しても、索引待ちは最大 0.5 秒に抑えて合計 4.5 秒以内にする
+        assert_eq!(
+            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_secs(4)),
+            Duration::from_millis(500)
+        );
+        // 録音停止が速く終わった場合は、既定の 2 秒を超えない範囲で残りの予算を使う
+        assert_eq!(
+            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_millis(500)),
+            Duration::from_secs(2)
+        );
+        // 予算を使い切った場合は 0 秒
+        assert_eq!(
+            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_secs(5)),
+            Duration::ZERO
+        );
     }
 }
