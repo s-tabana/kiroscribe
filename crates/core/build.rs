@@ -15,8 +15,8 @@ fn main() {
             .join("src-tauri")
             .join("windows-app-manifest.xml");
         println!("cargo:rerun-if-changed={}", manifest.display());
-        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}", manifest.display());
-        println!("cargo:rustc-link-arg-tests=/MANIFESTUAC:NO");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+        println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
     }
 }
