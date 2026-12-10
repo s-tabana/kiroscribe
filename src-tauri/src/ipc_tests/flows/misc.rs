@@ -190,3 +190,303 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
     assert_eq!(h.events("settings-changed").len(), 2);
     assert_eq!(h.events("settings-changed")[1]["autoRecordMeetings"], true);
 }
+
+/// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
+/// 録音中なら録音を止め、話している途中の発話まで文字起こし・保存してから終了を記録する。
+// [TRY-012][LOG-003][LOG-006]
+#[test]
+fn session_ending_stops_recording_and_saves_last_transcript() {
+    use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
+    use kiroscribe_core::time::now_ms;
+    use tauri::Manager;
+
+    let h = Harness::new();
+    crate::lifecycle::on_startup_db_opened(
+        h.app.handle(),
+        &h.state().db(),
+        None,
+        false,
+        now_ms(),
+        Some(100_000),
+    );
+    let note = h.note("シャットダウン中の録音", "");
+    h.record_until_transcribed(&note);
+
+    // 自分の発話が区切られた直後から 1.2 秒後は、次の発話の途中にあたる
+    let known = h.segments(&note).len();
+    wait_until("次の自分の発話", || {
+        h.segments(&note)
+            .into_iter()
+            .skip(known)
+            .find(|segment| segment["speaker"] == "me")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(500);
+    let sent = h.transcriptions().len();
+
+    let shutdown = SessionEndFlags::from_lparam(0);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Ending, shutdown);
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+    assert_eq!(h.recording_state(), "idle");
+    assert!(
+        h.transcriptions().len() > sent,
+        "話している途中だった発話を文字起こしに回していない"
+    );
+    assert_eq!(
+        h.segments(&note).len(),
+        h.transcriptions().len(),
+        "送った発話の文字起こしが保存される前に終了している"
+    );
+    assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
+    assert!(
+        h.app
+            .state::<crate::lifecycle::LifecycleState>()
+            .active_work()
+            .is_empty(),
+        "終了後に進行中処理のカウンタが残っている"
+    );
+
+    // 終了処理に入ったあとは新しい録音を開始できない
+    assert_eq!(
+        h.call("start_recording", json!({ "noteId": note })).unwrap_err(),
+        "アプリを終了しています"
+    );
+
+    let stopping = h.debug_log_events("recording.stopping");
+    assert_eq!(stopping.len(), 1);
+    assert_eq!(stopping[0]["fields"]["reason"], "appQuit");
+    assert_eq!(h.debug_log_events("recording.stopped").len(), 1);
+
+    let exits = h.debug_log_events("app.exit");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+    let run_state = crate::lifecycle::load_run_state(&h.state().db()).unwrap();
+    assert!(run_state.clean_exit);
+    assert_eq!(run_state.exit_reason, Some(ExitReason::SessionEnding));
+}
+
+/// すでに停止して仕上げ中の状態で RunEvent::Exit が直接発火しても、
+/// 残りの文字起こしが保存されるまで待ってから終了する。
+// [TRY-012]
+#[test]
+fn session_ending_during_finishing_waits_for_last_transcript() {
+    use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
+
+    let h = Harness::new();
+    let note = h.note("仕上げ中のシャットダウン", "");
+    h.record_until_transcribed(&note);
+
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(800);
+    let sent = h.transcriptions().len();
+    wait_until("仕上げ待ち用の発話", || (h.transcriptions().len() > sent).then_some(()));
+    let stopping = h.spawn("stop_recording", json!({}));
+    wait_until("仕上げ中の状態", || (h.recording_state() == "finishing").then_some(()));
+
+    let segments_while_finishing = h.segments(&note).len();
+    assert!(segments_while_finishing < h.transcriptions().len());
+
+    let logoff = SessionEndFlags::from_lparam(0x8000_0000_u32 as isize);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, logoff);
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+    assert_eq!(h.recording_state(), "idle", "仕上げの完了を待たずに終了している");
+    assert!(h.segments(&note).len() > segments_while_finishing);
+    assert_eq!(h.segments(&note).len(), h.transcriptions().len());
+    let exits = h.debug_log_events("app.exit");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+
+    stopping.join().unwrap().unwrap();
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::ZERO;
+}
+
+/// 一時停止中に RunEvent::Exit が発火したときも録音を止めて終了する。
+// [TRY-012]
+#[test]
+fn session_ending_while_paused_stops_recording_cleanly() {
+    use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
+
+    let h = Harness::new();
+    let note = h.note("一時停止中のシャットダウン", "");
+    h.record_until_transcribed(&note);
+    let saved_before_pause = h.segments(&note).len();
+    h.ok("pause_recording", json!({}));
+    assert_eq!(h.recording_state(), "paused");
+
+    let shutdown = SessionEndFlags::from_lparam(0);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+    assert_eq!(h.recording_state(), "idle");
+    assert!(h.segments(&note).len() >= saved_before_pause);
+    assert_eq!(h.debug_log_events("recording.stopping").len(), 1);
+    assert_eq!(h.debug_log_events("recording.stopped").len(), 1);
+    let exits = h.debug_log_events("app.exit");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+}
+
+/// 終了時の待機上限を超えたときは、保存できた文字起こしを残したまま待機を打ち切って終了する
+/// （録音中・仕上げ中の両方）。
+// [TRY-012][LOG-006]
+#[test]
+fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
+    use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
+    use kiroscribe_core::time::now_ms;
+    use std::time::{Duration, Instant};
+    use tauri::Manager;
+
+    // 1. 録音中に待機上限を超えるケース
+    {
+        let h = Harness::new();
+        crate::lifecycle::on_startup_db_opened(
+            h.app.handle(),
+            &h.state().db(),
+            None,
+            false,
+            now_ms(),
+            Some(100_000),
+        );
+        let note = h.note("上限超過の録音", "");
+        h.record_until_transcribed(&note);
+        let saved_before = h.segments(&note).len();
+
+        // 次の発話の文字起こしが待機上限（350ms）より十分長くかかる状態にする
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_secs(3);
+        let sent = h.transcriptions().len();
+        wait_until("遅延中の発話", || (h.transcriptions().len() > sent).then_some(()));
+
+        let shutdown = SessionEndFlags::from_lparam(0);
+        crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
+        let started = Instant::now();
+        crate::on_run_event_with_exit_wait(
+            h.app.handle(),
+            &tauri::RunEvent::Exit,
+            Duration::from_millis(350),
+        );
+        let elapsed = started.elapsed();
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "待機上限を超えて遅延の完了まで待っている: {elapsed:?}"
+        );
+        assert_eq!(h.recording_state(), "idle", "上限超過後も仕上げ中の状態が残っている");
+        assert!(
+            h.segments(&note).len() >= saved_before,
+            "保存済みの文字起こしが失われている"
+        );
+        assert!(
+            h.app
+                .state::<crate::lifecycle::LifecycleState>()
+                .active_work()
+                .is_empty()
+        );
+        let stopping = h.debug_log_events("recording.stopping");
+        assert_eq!(stopping.len(), 1);
+        assert_eq!(stopping[0]["fields"]["reason"], "appQuit");
+        assert!(
+            h.debug_log_events("recording.stopped").is_empty(),
+            "上限超過で打ち切ったときは recording.stopped を書かない"
+        );
+        let exits = h.debug_log_events("app.exit");
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+        let run_state = crate::lifecycle::load_run_state(&h.state().db()).unwrap();
+        assert!(run_state.clean_exit);
+        assert_eq!(run_state.exit_reason, Some(ExitReason::SessionEnding));
+    }
+
+    // 2. すでに仕上げ中の状態で待機上限を超えるケース
+    {
+        let h = Harness::new();
+        let note = h.note("上限超過の仕上げ中", "");
+        h.record_until_transcribed(&note);
+        let saved_before = h.segments(&note).len();
+
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(1800);
+        let sent = h.transcriptions().len();
+        wait_until("遅延中の仕上げ発話", || (h.transcriptions().len() > sent).then_some(()));
+        let stopping = h.spawn("stop_recording", json!({}));
+        wait_until("仕上げ中", || (h.recording_state() == "finishing").then_some(()));
+
+        let shutdown = SessionEndFlags::from_lparam(0);
+        crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
+        let started = Instant::now();
+        crate::on_run_event_with_exit_wait(
+            h.app.handle(),
+            &tauri::RunEvent::Exit,
+            Duration::from_millis(250),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "仕上げ中の待機上限を超えて待っている: {elapsed:?}"
+        );
+        assert!(h.segments(&note).len() >= saved_before);
+        let exits = h.debug_log_events("app.exit");
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+
+        *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
+        stopping.join().unwrap().unwrap();
+    }
+}
+
+/// トレイの終了（prepare_quit）後に RunEvent::Exit が来ても、二重停止や終了理由の上書きが起きない。
+/// また、起動失敗で録音状態が未登録のときも RunEvent::Exit でパニックせず終了を記録する。
+// [TRY-005][TRY-012][LOG-003]
+#[test]
+fn exit_after_tray_quit_or_startup_failure_is_consistent() {
+    use kiroscribe_core::debug_log::ExitReason;
+    use kiroscribe_core::debug_log::DebugLog;
+    use tauri::Manager;
+
+    // 1. トレイ終了の通常経路: prepare_quit -> RunEvent::Exit
+    {
+        let h = Harness::new();
+        let note = h.note("トレイ終了後", "");
+        h.record_until_transcribed(&note);
+
+        let handle = h.app.handle().clone();
+        tauri::async_runtime::block_on(async move { crate::background::prepare_quit(&handle).await });
+        crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+        assert_eq!(h.debug_log_events("recording.stopping").len(), 1);
+        assert_eq!(h.debug_log_events("recording.stopped").len(), 1);
+        let exits = h.debug_log_events("app.exit");
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0]["fields"]["reason"], "trayQuit");
+    }
+
+    // 2. 起動失敗（RecorderState / AppState / MeetingState / CompanionState 未登録）での RunEvent::Exit
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(crate::background::BackgroundState::default());
+        app.manage(crate::lifecycle::LifecycleState::default());
+        let log = DebugLog::open(dir.path().join("logs")).unwrap();
+        app.manage(log.clone());
+        crate::lifecycle::set_exit_reason(app.handle(), ExitReason::StartupFailed);
+
+        crate::on_run_event(app.handle(), &tauri::RunEvent::Exit);
+
+        let text: String = log
+            .files()
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let exits: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["event"] == "app.exit")
+            .collect();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0]["fields"]["reason"], "startupFailed");
+    }
+}

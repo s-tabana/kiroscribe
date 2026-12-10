@@ -249,12 +249,44 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     sync_notes(app, settings);
 }
 
+/// 索引の作業用スレッドへ停止要求だけを送る（終了は待たない）。
+pub fn request_shutdown(app: &AppHandle) {
+    if let Some(companion) = app.try_state::<CompanionState>() {
+        companion.indexer.shutdown();
+    }
+}
+
 /// アプリを終えるときに呼ぶ。索引の作業用のスレッドを止めて、少しのあいだ終わるのを待つ
 /// （作業用のスレッドは状態を知らせるためにアプリを持っているので、アプリが片付くだけでは止まらない）。
+#[allow(dead_code)]
 pub fn shutdown(app: &AppHandle) {
+    shutdown_within(app, SHUTDOWN_WAIT);
+}
+
+/// 索引の作業用のスレッドを止め、指定した時間まで終わるのを待つ。
+pub fn shutdown_within(app: &AppHandle, wait: std::time::Duration) {
     if let Some(companion) = app.try_state::<CompanionState>() {
-        companion.indexer.shutdown_and_wait(SHUTDOWN_WAIT);
+        companion.indexer.shutdown_and_wait(wait);
     }
+}
+
+/// 終了時に録音停止の待機と索引スレッドの停止を合わせたときの、録音停止待機に対する追加予算。
+const EXIT_COMPANION_EXTRA_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `RunEvent::Exit` で録音停止を待ったあと、索引スレッドの終了を待つ残りの時間。
+/// 録音の停止待ちをしていない通常終了では既定の [`SHUTDOWN_WAIT`] をそのまま使う。
+pub(crate) fn shutdown_wait_for_exit(
+    waited_recording: bool,
+    recording_wait: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    if !waited_recording {
+        return SHUTDOWN_WAIT;
+    }
+    recording_wait
+        .saturating_add(EXIT_COMPANION_EXTRA_BUDGET)
+        .saturating_sub(elapsed)
+        .min(SHUTDOWN_WAIT)
 }
 
 /// 終えるときに、索引の作業用のスレッドが終わるのを待つ長さ（読んでいる途中の資料を読み終えるまで）。
