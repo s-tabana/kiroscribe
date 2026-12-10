@@ -1203,7 +1203,9 @@ mod tests {
             "\n",
             r#"{"v":2,"at":"2026-12-10T15:00:02.000+09:00","level":"error","source":"app","event":"app.previous_exit_missing","fields":{"prevStartedAt":"2026-12-10T07:43:00.000+09:00","lastEvent":"ai.started","lastEventAt":"2026-12-10T15:00:01.000+09:00","activeWork":["enhance"],"osRebooted":false,"hadPanic":true,"hadSessionEnding":false,"noteTitle":"極秘"}}"#,
             "\n",
-            r#"{"v":2,"at":"2026-12-10T15:00:03.000+09:00","level":"info","source":"app","event":"app.exit","fields":{"reason":"trayQuit"}}"#,
+            r#"{"v":2,"at":"2026-12-10T15:00:03.000+09:00","level":"error","source":"app","event":"app.previous_exit_missing","fields":{"osRebooted":null,"hadPanic":false}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-10T15:00:04.000+09:00","level":"info","source":"app","event":"app.exit","fields":{"reason":"trayQuit"}}"#,
             "\n",
         );
         std::fs::write(&log_path, raw).unwrap();
@@ -1250,7 +1252,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(lines.len(), 4, "{bundled}");
+        assert_eq!(lines.len(), 5, "{bundled}");
         assert_eq!(lines[0]["event"], "app.session_ending");
         assert!(lines[0]["fields"].get("extra").is_none());
         assert_eq!(lines[1]["event"], "app.panic");
@@ -1260,8 +1262,11 @@ mod tests {
         assert_eq!(lines[2]["event"], "app.previous_exit_missing");
         assert_eq!(lines[2]["fields"]["lastEvent"], "ai.started");
         assert_eq!(lines[2]["fields"]["osRebooted"], false);
-        assert_eq!(lines[3]["event"], "app.exit");
-        assert_eq!(lines[3]["fields"]["reason"], "trayQuit");
+        assert_eq!(lines[3]["event"], "app.previous_exit_missing");
+        assert_eq!(lines[3]["fields"].get("osRebooted"), None);
+        assert_eq!(lines[3]["fields"]["hadPanic"], false);
+        assert_eq!(lines[4]["event"], "app.exit");
+        assert_eq!(lines[4]["fields"]["reason"], "trayQuit");
     }
 
     #[test]

@@ -1695,7 +1695,9 @@ impl LogEvent {
                 active_work.sort();
                 active_work.dedup();
                 fields.insert("activeWork".into(), json!(active_work));
-                fields.insert("osRebooted".into(), json!(os_rebooted));
+                if let Some(os_rebooted) = os_rebooted {
+                    fields.insert("osRebooted".into(), json!(os_rebooted));
+                }
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
             }
@@ -2480,7 +2482,7 @@ fn validate_event_fields(
                 out.insert("lastEventAt".into(), Value::String(at.to_string()));
             }
             copy_active_work(raw, &mut out, "activeWork");
-            copy_opt_bool(raw, &mut out, "osRebooted");
+            copy_bool(raw, &mut out, "osRebooted");
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
         }

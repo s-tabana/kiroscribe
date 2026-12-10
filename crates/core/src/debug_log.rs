@@ -2297,6 +2297,29 @@ mod tests {
 
     // [LOG-013]
     #[test]
+    fn previous_exit_missing_omits_unknown_os_reboot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record_at(
+            at("2026-12-10T15:00:00+09:00"),
+            LogEvent::AppPreviousExitMissing {
+                prev_started_at: Some("2026-12-10T07:43:00+09:00".into()),
+                last_event: None,
+                last_event_at: None,
+                active_work: Vec::new(),
+                os_rebooted: None,
+                had_panic: false,
+                had_session_ending: false,
+            },
+        );
+
+        let entries = lines(&log.files()[0]);
+        assert_eq!(entries[0].event, "app.previous_exit_missing");
+        assert_eq!(entries[0].fields.get("osRebooted"), None);
+    }
+
+    // [LOG-013]
+    #[test]
     fn record_panic_writes_without_deadlock_even_when_locked_or_poisoned() {
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
