@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kiroscribe_core::debug_log::{
-    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause,
-    UpdateFailureKind, UpdatePostponeReason,
+    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause, UpdateFailureKind,
+    UpdatePostponeReason,
 };
 use kiroscribe_core::error::{extract_os_error, IoErrorKind};
 use kiroscribe_core::settings::Settings;
@@ -440,21 +440,29 @@ fn describe(update: &Update) -> AvailableUpdate {
 /// 配布元と公開鍵は `tauri.conf.json` のものを使う
 /// （E2E テスト用のビルドでは、起動の前に `e2e::prepare` が模擬の配布元と試験用の鍵に書き換えている）。
 fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<Updater> {
-    let handle = app.clone();
-    app.updater_builder()
-        .timeout(CHECK_TIMEOUT)
-        .on_before_exit(move || {
-            // Windows のインストーラ起動直前は RunEvent::Exit を通らず終了するため、ここで終了記録を残す
-            crate::debug::record(
-                &handle,
-                LogEvent::AppExit {
-                    reason: Some(ExitReason::Update),
-                },
-            );
-            crate::lifecycle::mark_clean_exit_for_app(&handle, ExitReason::Update);
-            handle.cleanup_before_exit();
-        })
-        .build()
+    let builder = app.updater_builder().timeout(CHECK_TIMEOUT);
+    #[cfg(windows)]
+    let builder = {
+        let app = app.clone();
+        builder.on_before_exit(move || prepare_installer_launch(&app))
+    };
+    builder.build()
+}
+
+#[cfg(any(windows, test))]
+fn prepare_installer_launch(app: &AppHandle) {
+    // 起動に失敗しても動作を続けるため、ウィンドウと Tauri のリソースを維持する。
+    #[cfg(windows)]
+    background::set_tray_visible(app, false);
+
+    // Windows ではインストーラを起動すると RunEvent::Exit を通らずに終了する。
+    crate::debug::record(
+        app,
+        LogEvent::AppExit {
+            reason: Some(ExitReason::Update),
+        },
+    );
+    crate::lifecycle::mark_clean_exit_for_app(app, ExitReason::Update);
 }
 
 /// 起動してから最初に確認するまでの時間。
@@ -691,14 +699,8 @@ async fn auto_update_step(app: &AppHandle) {
     mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
-        {
-            let app_state = app.state::<AppState>();
-            let db = app_state.db();
-            clear_restart_markers(&db);
-            crate::lifecycle::restore_running_state(app, &db);
-        }
+        handle_install_failure(app, Restart::Auto, &err);
         eprintln!("更新を自動でインストールできませんでした: {err}");
-        log_failure(app, UpdateFailureStage::Install, Some(true), &err);
         let status = state.lock().fail_auto();
         emit_status(app, &status);
         let (input, version) = auto_install_input(app).await;
@@ -792,6 +794,23 @@ pub fn mark_auto_restart(db: &Database, from: &str, to: &str, now_ms: i64) {
 fn clear_restart_markers(db: &Database) {
     let _ = db.delete_value(RESTART_MARKER_KEY);
     let _ = db.delete_value(AUTO_RESTART_MARKER_KEY);
+}
+
+fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_updater::Error) {
+    {
+        let state = app.state::<AppState>();
+        let db = state.db();
+        clear_restart_markers(&db);
+        crate::lifecycle::restore_running_state(app, &db);
+    }
+    log_failure(app, UpdateFailureStage::Install, Some(restart == Restart::Auto), err);
+    #[cfg(windows)]
+    {
+        background::set_tray_visible(app, true);
+        if restart == Restart::Manual {
+            background::show_main(app);
+        }
+    }
 }
 
 /// 更新の直後の起動かどうかを調べる（印は 1 回で消す。古い印では、更新の直後として扱わない）。
@@ -907,14 +926,8 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
-        {
-            let app_state = app.state::<AppState>();
-            let db = app_state.db();
-            clear_restart_markers(&db);
-            crate::lifecycle::restore_running_state(app, &db);
-        }
+        handle_install_failure(app, Restart::Manual, &err);
         state.lock().discard_package();
-        log_failure(app, UpdateFailureStage::Install, Some(false), &err);
         CommandError(install_error_message(&err))
     })
 }
@@ -1281,7 +1294,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-021][UPD-027]
+    // [UPD-021][UPD-027][UPD-030]
     #[test]
     fn a_failed_automatic_attempt_waits_for_the_next_check() {
         let mut tracker = Tracker::<&str>::new(true, None);
@@ -1628,6 +1641,75 @@ mod tests {
         mark_restart(&db, 2_000);
         assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
         assert_eq!(take_restart(&db, "0.4.0", 3_000), Some(Restart::Manual));
+    }
+
+    // [UPD-015][UPD-030][LOG-003]
+    #[test]
+    fn failed_installer_launch_preserves_resources_and_clears_restart_markers() {
+        use crate::lifecycle::{self, LifecycleState};
+        use kiroscribe_core::debug_log::DebugLog;
+        use kiroscribe_core::secrets::MemorySecretStore;
+        use tauri::Listener;
+
+        struct TestResource;
+        impl tauri::Resource for TestResource {}
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DebugLog::open(dir.path()).unwrap());
+        app.manage(LifecycleState::default());
+        app.manage(AppState::new(
+            Database::open_in_memory().unwrap(),
+            Box::new(MemorySecretStore::default()),
+        ));
+        let window = tauri::WebviewWindowBuilder::new(&app, background::MAIN_LABEL, Default::default())
+            .build()
+            .unwrap();
+        let native_window = window.as_ref().window();
+        let app_resource = app.resources_table().add(TestResource);
+        let window_resource = native_window.resources_table().add(TestResource);
+        let webview_resource = window.resources_table().add(TestResource);
+        let (shown, main_shown) = std::sync::mpsc::channel();
+        app.listen_any(background::EVENT_MAIN_SHOWN, move |_| {
+            let _ = shown.send(());
+        });
+        let error = tauri_plugin_updater::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        let state = app.state::<AppState>();
+        let log = app.state::<DebugLog>();
+        crate::log_started(app.handle(), false);
+        lifecycle::on_startup_db_opened(app.handle(), &state.db(), None, false, now_ms(), None);
+        let running = lifecycle::load_run_state(&state.db()).unwrap();
+
+        for restart in [Restart::Auto, Restart::Manual] {
+            match restart {
+                Restart::Auto => mark_auto_restart(&state.db(), "0.3.0", "0.4.0", 1_000),
+                Restart::Manual => mark_restart(&state.db(), 1_000),
+            }
+            prepare_installer_launch(app.handle());
+            let clean = lifecycle::load_run_state(&state.db()).unwrap();
+            assert!(clean.clean_exit);
+            assert_eq!(clean.exit_reason, Some(ExitReason::Update));
+            let summary = log.inspect_previous_session().unwrap();
+            assert!(summary.ended_with_exit);
+            assert_eq!(summary.last_event.as_deref(), Some("app.exit"));
+
+            handle_install_failure(app.handle(), restart, &error);
+
+            let db = state.db();
+            assert_eq!(db.get_value(RESTART_MARKER_KEY).unwrap(), None);
+            assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
+            assert_eq!(lifecycle::load_run_state(&db).as_ref(), Some(&running));
+            let summary = log.inspect_previous_session().unwrap();
+            assert!(!summary.ended_with_exit);
+            assert_eq!(summary.last_event.as_deref(), Some("update.install_failed"));
+            assert!(app.resources_table().has(app_resource));
+            assert!(native_window.resources_table().has(window_resource));
+            assert!(window.resources_table().has(webview_resource));
+            assert_eq!(
+                main_shown.try_recv().is_ok(),
+                cfg!(windows) && restart == Restart::Manual,
+            );
+        }
     }
 
     // [UPD-013][UPD-024]
