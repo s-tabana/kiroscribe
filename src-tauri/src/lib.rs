@@ -9,6 +9,7 @@ mod meeting_signals;
 mod meeting_watch;
 mod error;
 mod help;
+mod lifecycle;
 mod log_submit;
 mod native_host;
 #[cfg(test)]
@@ -20,12 +21,13 @@ mod startup;
 mod state;
 mod update;
 
-use kiroscribe_core::debug_log::{ConfirmWithdrawReason, LogEvent, RestartKind};
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent, RestartKind};
 use kiroscribe_core::time::now_ms;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::ai::AiState;
 use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL, POPUP_LABEL};
+use crate::lifecycle::LifecycleState;
 use crate::meeting_watch::MeetingState;
 use crate::recording::RecorderState;
 use crate::runtime::Runtime;
@@ -56,18 +58,35 @@ pub fn run() {
         .setup(|app| {
             // ウィンドウを閉じる操作の扱い（下の on_window_event）が使うので、最初に用意する
             app.manage(BackgroundState::default());
+            let lifecycle = LifecycleState::default();
+            let panic_counters = lifecycle.counters();
+            app.manage(lifecycle);
             let data_dir = app.path().app_data_dir()?;
+            let started_at_ms = now_ms();
+            let started_uptime_ms = kiroscribe_core::debug_log::os_uptime_ms();
             // デバッグ用のログは、データを開く前に用意する（開けなかった理由も書けるように）
-            if let Some(log) = debug::open(&data_dir) {
+            let prev_log = if let Some(log) = debug::open(&data_dir) {
+                let prev = log.inspect_previous_session();
+                lifecycle::install_panic_hook(
+                    log.clone(),
+                    panic_counters,
+                    std::thread::current().id(),
+                );
                 app.manage(log);
-            }
+                prev
+            } else {
+                None
+            };
             let version = app.package_info().version.to_string();
             let autostart = std::env::args().any(|a| a == AUTOSTART_ARG);
             log_started(app.handle(), autostart);
+            #[cfg(windows)]
+            lifecycle::install_session_end_watcher(app.handle());
             let startup::Opened { db, settings, secrets } = match startup::open_data(&data_dir) {
                 Ok(opened) => opened,
                 Err(failure) => {
                     debug::record(app.handle(), failure.to_log_event());
+                    lifecycle::set_exit_reason(app.handle(), ExitReason::StartupFailed);
                     // 空のデータベースでは始めない。理由を知らせて、ダイアログが閉じられたら終了する
                     // （メインウィンドウは出さない。トレイや会議の検出も始めない）
                     startup::report_failure(app.handle(), &failure.user_message);
@@ -87,6 +106,14 @@ pub fn run() {
                 };
                 debug::record(app.handle(), LogEvent::AppRestartedAfterUpdate { kind });
             }
+            lifecycle::on_startup_db_opened(
+                app.handle(),
+                &db,
+                prev_log.as_ref(),
+                restart.is_some(),
+                started_at_ms,
+                started_uptime_ms,
+            );
             app.manage(UpdateState::new(settings.auto_update, update::auto_skip_version(&db)));
             app.manage(AppState::new(db, secrets));
             app.manage(RecorderState::default());
@@ -170,7 +197,9 @@ fn log_started(app: &runtime::AppHandle, autostart: bool) {
 /// アプリ全体の出来事。終了するときに、デバッグ用のログに書く。
 fn on_run_event(app: &runtime::AppHandle, event: &RunEvent) {
     if let RunEvent::Exit = event {
-        debug::record(app, LogEvent::AppExit);
+        let reason = lifecycle::resolve_exit_reason(app);
+        debug::record(app, LogEvent::AppExit { reason: Some(reason) });
+        lifecycle::mark_clean_exit_for_app(app, reason);
         meeting_watch::shutdown(app);
         companion::shutdown(app);
     }

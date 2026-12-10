@@ -242,6 +242,160 @@ pub fn is_safe_rfc3339(text: &str) -> bool {
     !text.is_empty() && text.len() <= 64 && chrono::DateTime::parse_from_rfc3339(text).is_ok()
 }
 
+/// アプリ自身の Rust ソースファイルパス（`crates/core/src/...`・`crates/meeting-host/src/...`・`src-tauri/src/...`）
+/// のみを通し、区切り文字を `/` に正規化して返す。
+/// 外部クレートやローカルの絶対パス・利用者名・親参照（`..`）は `None` にする。
+pub fn sanitize_app_source_file(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let allowed_prefix = normalized.starts_with("crates/core/src/")
+        || normalized.starts_with("crates/meeting-host/src/")
+        || normalized.starts_with("src-tauri/src/");
+    if !allowed_prefix || !normalized.ends_with(".rs") {
+        return None;
+    }
+    if normalized.contains("..") || normalized.contains("//") {
+        return None;
+    }
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment.to_ascii_lowercase().starts_with("sk-") {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+/// アプリ終了の理由（`app.exit` の `reason`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExitReason {
+    TrayQuit,
+    SessionEnding,
+    StartupFailed,
+    Update,
+    Other,
+}
+
+/// Windows のセッション終了通知の段階（`app.session_ending` の `phase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionEndPhase {
+    Query,
+    Ending,
+    Cancelled,
+}
+
+/// Windows のセッション終了通知の種別（`app.session_ending` の `kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionEndKind {
+    Shutdown,
+    Logoff,
+    CloseApp,
+    Critical,
+}
+
+/// `WM_QUERYENDSESSION` / `WM_ENDSESSION` の `lParam` から取り出した終了通知の区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEndFlags {
+    pub kind: SessionEndKind,
+    pub logoff: bool,
+    pub close_app: bool,
+    pub critical: bool,
+}
+
+impl SessionEndFlags {
+    const ENDSESSION_CLOSEAPP_BIT: u32 = 0x0000_0001;
+    const ENDSESSION_CRITICAL_BIT: u32 = 0x4000_0000;
+    const ENDSESSION_LOGOFF_BIT: u32 = 0x8000_0000;
+
+    /// Win32 の `lParam` ビットマスクから分類する（`ENDSESSION_*` フラグ）。
+    pub fn from_lparam(lparam: isize) -> Self {
+        let bits = lparam as usize as u32;
+        let logoff = (bits & Self::ENDSESSION_LOGOFF_BIT) != 0;
+        let close_app = (bits & Self::ENDSESSION_CLOSEAPP_BIT) != 0;
+        let critical = (bits & Self::ENDSESSION_CRITICAL_BIT) != 0;
+        let kind = if logoff {
+            SessionEndKind::Logoff
+        } else if close_app {
+            SessionEndKind::CloseApp
+        } else if critical {
+            SessionEndKind::Critical
+        } else {
+            SessionEndKind::Shutdown
+        };
+        Self {
+            kind,
+            logoff,
+            close_app,
+            critical,
+        }
+    }
+}
+
+/// パニックが起きたスレッドの区分（`app.panic` の `thread`）。任意のスレッド名は書かない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PanicThreadKind {
+    Main,
+    TokioWorker,
+    Meetings,
+    Audio,
+    Indexer,
+    Other,
+}
+
+impl PanicThreadKind {
+    /// スレッド名とメインスレッド判定から固定の区分へ変換する。
+    pub fn classify(name: Option<&str>, is_main: bool) -> Self {
+        if is_main {
+            return Self::Main;
+        }
+        match name {
+            Some("main") => Self::Main,
+            Some(n) if n.starts_with("tokio-runtime-worker") => Self::TokioWorker,
+            Some("kiroscribe-meetings") => Self::Meetings,
+            Some(n)
+                if n.starts_with("kiroscribe-audio-")
+                    || n == "kiroscribe-capture"
+                    || n.starts_with("cpal") =>
+            {
+                Self::Audio
+            }
+            Some("search-index") => Self::Indexer,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// パニックの発生箇所の区分（`app.panic` の `origin`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PanicOrigin {
+    App,
+    External,
+    Unknown,
+}
+
+/// 異常終了・パニックの時点で進行中だった処理の区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActiveWorkKind {
+    Recording,
+    RecordingFinishing,
+    Enhance,
+    Chat,
+    UpdateInstalling,
+}
+
 /// 起動失敗の操作段階。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -900,7 +1054,33 @@ pub enum LogEvent {
     AppRestartedAfterUpdate {
         kind: RestartKind,
     },
-    AppExit,
+    AppExit {
+        reason: Option<ExitReason>,
+    },
+    AppSessionEnding {
+        phase: SessionEndPhase,
+        kind: SessionEndKind,
+        logoff: bool,
+        close_app: bool,
+        critical: bool,
+    },
+    AppPanic {
+        thread: PanicThreadKind,
+        origin: PanicOrigin,
+        file: Option<String>,
+        line: Option<u32>,
+        col: Option<u32>,
+        active_work: Vec<ActiveWorkKind>,
+    },
+    AppPreviousExitMissing {
+        prev_started_at: Option<String>,
+        last_event: Option<String>,
+        last_event_at: Option<String>,
+        active_work: Vec<ActiveWorkKind>,
+        os_rebooted: Option<bool>,
+        had_panic: bool,
+        had_session_ending: bool,
+    },
     LogFileFull,
     LogVerboseStarted {
         until_ms: Option<i64>,
@@ -1279,6 +1459,8 @@ impl LogEvent {
     pub fn level(&self) -> Level {
         match self {
             Self::AppStartFailed { .. }
+            | Self::AppPanic { .. }
+            | Self::AppPreviousExitMissing { .. }
             | Self::LogSubmitFailed { .. }
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
@@ -1317,7 +1499,10 @@ impl LogEvent {
             Self::AppStarted { .. } => "app.started",
             Self::AppStartFailed { .. } => "app.start_failed",
             Self::AppRestartedAfterUpdate { .. } => "app.restarted_after_update",
-            Self::AppExit => "app.exit",
+            Self::AppExit { .. } => "app.exit",
+            Self::AppSessionEnding { .. } => "app.session_ending",
+            Self::AppPanic { .. } => "app.panic",
+            Self::AppPreviousExitMissing { .. } => "app.previous_exit_missing",
             Self::LogFileFull => "log.file.full",
             Self::LogVerboseStarted { .. } => "log.verbose.started",
             Self::LogVerboseStopped => "log.verbose.stopped",
@@ -1438,7 +1623,85 @@ impl LogEvent {
             Self::AppRestartedAfterUpdate { kind } => {
                 fields.insert("kind".into(), json!(kind));
             }
-            Self::AppExit | Self::LogFileFull | Self::LogBundleSaving => {}
+            Self::AppExit { reason } => {
+                if let Some(reason) = reason {
+                    fields.insert("reason".into(), json!(reason));
+                }
+            }
+            Self::AppSessionEnding {
+                phase,
+                kind,
+                logoff,
+                close_app,
+                critical,
+            } => {
+                fields.insert("phase".into(), json!(phase));
+                fields.insert("kind".into(), json!(kind));
+                fields.insert("logoff".into(), json!(logoff));
+                fields.insert("closeApp".into(), json!(close_app));
+                fields.insert("critical".into(), json!(critical));
+            }
+            Self::AppPanic {
+                thread,
+                origin,
+                file,
+                line,
+                col,
+                mut active_work,
+            } => {
+                fields.insert("thread".into(), json!(thread));
+                let safe_file = if origin == PanicOrigin::App {
+                    file.as_deref().and_then(sanitize_app_source_file)
+                } else {
+                    None
+                };
+                let effective_origin = if origin == PanicOrigin::App && safe_file.is_none() {
+                    PanicOrigin::External
+                } else {
+                    origin
+                };
+                fields.insert("origin".into(), json!(effective_origin));
+                if let Some(file) = safe_file {
+                    fields.insert("file".into(), json!(file));
+                    if let Some(line) = line.filter(|&n| n > 0) {
+                        fields.insert("line".into(), json!(line));
+                    }
+                    if let Some(col) = col.filter(|&n| n > 0) {
+                        fields.insert("col".into(), json!(col));
+                    }
+                }
+                active_work.sort();
+                active_work.dedup();
+                fields.insert("activeWork".into(), json!(active_work));
+            }
+            Self::AppPreviousExitMissing {
+                prev_started_at,
+                last_event,
+                last_event_at,
+                mut active_work,
+                os_rebooted,
+                had_panic,
+                had_session_ending,
+            } => {
+                if let Some(at) = prev_started_at.filter(|s| is_safe_rfc3339(s)) {
+                    fields.insert("prevStartedAt".into(), json!(at));
+                }
+                if let Some(event) = last_event.filter(|e| is_known_event(e)) {
+                    fields.insert("lastEvent".into(), json!(event));
+                }
+                if let Some(at) = last_event_at.filter(|s| is_safe_rfc3339(s)) {
+                    fields.insert("lastEventAt".into(), json!(at));
+                }
+                active_work.sort();
+                active_work.dedup();
+                fields.insert("activeWork".into(), json!(active_work));
+                if let Some(os_rebooted) = os_rebooted {
+                    fields.insert("osRebooted".into(), json!(os_rebooted));
+                }
+                fields.insert("hadPanic".into(), json!(had_panic));
+                fields.insert("hadSessionEnding".into(), json!(had_session_ending));
+            }
+            Self::LogFileFull | Self::LogBundleSaving => {}
             Self::LogVerboseStarted { until_ms } => {
                 fields.insert("until".into(), json!(until_ms.map(format_ms)));
             }
@@ -2040,6 +2303,9 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "app.start_failed"
             | "app.restarted_after_update"
             | "app.exit"
+            | "app.session_ending"
+            | "app.panic"
+            | "app.previous_exit_missing"
             | "log.file.full"
             | "log.verbose.started"
             | "log.verbose.stopped"
@@ -2143,7 +2409,84 @@ fn validate_event_fields(
                 }
             }
         }
-        "app.exit" | "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
+        "app.exit" => {
+            copy_typed::<ExitReason>(raw, &mut out, "reason");
+        }
+        "app.session_ending" => {
+            copy_typed::<SessionEndPhase>(raw, &mut out, "phase");
+            copy_typed::<SessionEndKind>(raw, &mut out, "kind");
+            copy_bool(raw, &mut out, "logoff");
+            copy_bool(raw, &mut out, "closeApp");
+            copy_bool(raw, &mut out, "critical");
+        }
+        "app.panic" => {
+            copy_typed::<PanicThreadKind>(raw, &mut out, "thread");
+            let origin = raw
+                .get("origin")
+                .and_then(|v| serde_json::from_value::<PanicOrigin>(v.clone()).ok());
+            let safe_file = raw
+                .get("file")
+                .and_then(Value::as_str)
+                .and_then(sanitize_app_source_file);
+            if let Some(origin) = origin {
+                let effective = if origin == PanicOrigin::App && safe_file.is_none() {
+                    PanicOrigin::External
+                } else {
+                    origin
+                };
+                out.insert("origin".into(), json!(effective));
+                if effective == PanicOrigin::App {
+                    if let Some(file) = safe_file {
+                        out.insert("file".into(), Value::String(file));
+                        if let Some(line) = raw
+                            .get("line")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                        {
+                            out.insert("line".into(), json!(line));
+                        }
+                        if let Some(col) = raw
+                            .get("col")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                        {
+                            out.insert("col".into(), json!(col));
+                        }
+                    }
+                }
+            }
+            copy_active_work(raw, &mut out, "activeWork");
+        }
+        "app.previous_exit_missing" => {
+            if let Some(at) = raw
+                .get("prevStartedAt")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_rfc3339(s))
+            {
+                out.insert("prevStartedAt".into(), Value::String(at.to_string()));
+            }
+            if let Some(ev) = raw
+                .get("lastEvent")
+                .and_then(Value::as_str)
+                .filter(|e| is_known_event(e))
+            {
+                out.insert("lastEvent".into(), Value::String(ev.to_string()));
+            }
+            if let Some(at) = raw
+                .get("lastEventAt")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_rfc3339(s))
+            {
+                out.insert("lastEventAt".into(), Value::String(at.to_string()));
+            }
+            copy_active_work(raw, &mut out, "activeWork");
+            copy_bool(raw, &mut out, "osRebooted");
+            copy_bool(raw, &mut out, "hadPanic");
+            copy_bool(raw, &mut out, "hadSessionEnding");
+        }
+        "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
         "log.verbose.started" | "log.verbose.stopped" | "log.verbose.ended" => {
             copy_opt_rfc3339(raw, &mut out, "until");
         }
@@ -3062,6 +3405,21 @@ fn copy_location(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &s
     }
 }
 
+fn copy_active_work(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(items) = raw.get(key).and_then(Value::as_array) {
+        let mut parsed: Vec<ActiveWorkKind> = items
+            .iter()
+            .filter_map(|v| serde_json::from_value::<ActiveWorkKind>(v.clone()).ok())
+            .collect();
+        parsed.sort();
+        parsed.dedup();
+        out.insert(
+            key.into(),
+            Value::Array(parsed.into_iter().map(|item| json!(item)).collect()),
+        );
+    }
+}
+
 fn copy_digits_str(
     raw: &Map<String, Value>,
     out: &mut Map<String, Value>,
@@ -3099,5 +3457,203 @@ mod tests {
         let raw = json!({ "op": "任意の値", "outcome": "found", "target": "探すもの" });
         let fields = validate_event_fields("companion.finished", raw.as_object().unwrap(), false);
         assert_eq!(Value::Object(fields), json!({ "outcome": "found" }));
+    }
+
+    // [LOG-009][LOG-013]
+    #[test]
+    fn sanitize_app_source_file_accepts_only_app_rust_sources() {
+        assert_eq!(
+            sanitize_app_source_file("src-tauri/src/ai.rs"),
+            Some("src-tauri/src/ai.rs".into())
+        );
+        assert_eq!(
+            sanitize_app_source_file(r"crates\core\src\debug_log.rs"),
+            Some("crates/core/src/debug_log.rs".into())
+        );
+        assert_eq!(
+            sanitize_app_source_file("crates/meeting-host/src/main.rs"),
+            Some("crates/meeting-host/src/main.rs".into())
+        );
+        for rejected in [
+            "",
+            r"C:\Users\alice\.cargo\registry\src\tao\src\lib.rs",
+            "/home/alice/.cargo/registry/src/tokio/src/lib.rs",
+            "src-tauri/src/../Cargo.toml",
+            "src-tauri/src//ai.rs",
+            "src-tauri/src/ai.txt",
+            "src-tauri/src/sk-secret.rs",
+            "src-tauri/src/日本語.rs",
+        ] {
+            assert_eq!(sanitize_app_source_file(rejected), None, "{rejected}");
+        }
+    }
+
+    // [LOG-009][LOG-013]
+    #[test]
+    fn panic_thread_kind_classifies_known_threads_only() {
+        assert_eq!(PanicThreadKind::classify(None, true), PanicThreadKind::Main);
+        assert_eq!(
+            PanicThreadKind::classify(Some("main"), false),
+            PanicThreadKind::Main
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("tokio-runtime-worker"), false),
+            PanicThreadKind::TokioWorker
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("kiroscribe-meetings"), false),
+            PanicThreadKind::Meetings
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("kiroscribe-audio-mic"), false),
+            PanicThreadKind::Audio
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("kiroscribe-capture"), false),
+            PanicThreadKind::Audio
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("cpal_wasapi_in"), false),
+            PanicThreadKind::Audio
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("search-index"), false),
+            PanicThreadKind::Indexer
+        );
+        assert_eq!(
+            PanicThreadKind::classify(Some("user-secret-thread"), false),
+            PanicThreadKind::Other
+        );
+        assert_eq!(PanicThreadKind::classify(None, false), PanicThreadKind::Other);
+    }
+
+    // [LOG-003][LOG-009][LOG-013]
+    #[test]
+    fn lifecycle_events_validate_strictly_for_zip_bundle() {
+        let exit_ok = validate_event_fields(
+            "app.exit",
+            json!({ "reason": "trayQuit", "extra": "drop" }).as_object().unwrap(),
+            false,
+        );
+        assert_eq!(Value::Object(exit_ok), json!({ "reason": "trayQuit" }));
+
+        let exit_unknown = validate_event_fields(
+            "app.exit",
+            json!({ "reason": "C:\\Users\\alice" }).as_object().unwrap(),
+            false,
+        );
+        assert!(exit_unknown.is_empty());
+
+        let session = validate_event_fields(
+            "app.session_ending",
+            json!({
+                "phase": "ending",
+                "kind": "logoff",
+                "logoff": true,
+                "closeApp": false,
+                "critical": false,
+                "reason": "drop-free-text"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(session),
+            json!({
+                "phase": "ending",
+                "kind": "logoff",
+                "logoff": true,
+                "closeApp": false,
+                "critical": false
+            })
+        );
+
+        let panic_tampered = validate_event_fields(
+            "app.panic",
+            json!({
+                "origin": "app",
+                "file": r"C:\Users\alice\.cargo\foo.rs",
+                "line": 42,
+                "col": 5,
+                "thread": "tokioWorker",
+                "activeWork": ["enhance", "unknownWork", "recording", "enhance"],
+                "message": "secret panic payload"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(panic_tampered),
+            json!({
+                "origin": "external",
+                "thread": "tokioWorker",
+                "activeWork": ["recording", "enhance"]
+            })
+        );
+
+        let panic_app = validate_event_fields(
+            "app.panic",
+            json!({
+                "origin": "app",
+                "file": r"src-tauri\src\ai.rs",
+                "line": 204,
+                "col": 9,
+                "thread": "tokioWorker",
+                "activeWork": ["enhance"]
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(panic_app),
+            json!({
+                "origin": "app",
+                "file": "src-tauri/src/ai.rs",
+                "line": 204,
+                "col": 9,
+                "thread": "tokioWorker",
+                "activeWork": ["enhance"]
+            })
+        );
+
+        let missing = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({
+                "prevStartedAt": "2026-12-10T07:43:00.000+09:00",
+                "lastEvent": "ai.started",
+                "lastEventAt": "not-a-timestamp",
+                "activeWork": ["enhance", "bad"],
+                "osRebooted": true,
+                "hadPanic": false,
+                "hadSessionEnding": false,
+                "secret": "drop"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(missing),
+            json!({
+                "prevStartedAt": "2026-12-10T07:43:00.000+09:00",
+                "lastEvent": "ai.started",
+                "activeWork": ["enhance"],
+                "osRebooted": true,
+                "hadPanic": false,
+                "hadSessionEnding": false
+            })
+        );
+
+        let missing_unknown_event = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({ "lastEvent": "custom.unknown", "hadPanic": false })
+                .as_object()
+                .unwrap(),
+            false,
+        );
+        assert_eq!(Value::Object(missing_unknown_event), json!({ "hadPanic": false }));
     }
 }

@@ -427,7 +427,7 @@ fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
     assert_eq!(h.debug_log_events("log.bundle.saving").len(), 1);
 }
 
-/// 起動（アプリと OS のバージョン）と終了を書く。
+/// 起動（アプリと OS のバージョン）と終了（終了理由を含む）を書く。
 // [LOG-003]
 #[test]
 fn start_and_exit_are_logged() {
@@ -441,7 +441,9 @@ fn start_and_exit_are_logged() {
     // Windows のビルド番号（Windows 以外では null）
     assert_eq!(started[0]["fields"]["osBuild"].is_string(), cfg!(windows), "{}", started[0]);
     assert_eq!(started[0]["fields"]["autostart"], true);
-    assert_eq!(h.debug_log_events("app.exit").len(), 1);
+    let exits = h.debug_log_events("app.exit");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0]["fields"]["reason"], "other");
 }
 
 impl Harness {
@@ -812,6 +814,184 @@ fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
 
     let text = h.debug_log_text();
     for forbidden in ["山田", "さくら商事", "OneDrive", "secret.db", "sk-ant-secret"] {
+        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
+}
+
+/// Windows のセッション終了通知を記録し、取り消し時はフラグを戻し、終了時は reason="sessionEnding" で終了を記録する。
+// [LOG-003][LOG-013]
+#[test]
+fn session_ending_events_and_exit_reason_are_logged() {
+    use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
+
+    let h = Harness::new();
+    let started_ms = now_ms();
+    crate::lifecycle::on_startup_db_opened(
+        h.app.handle(),
+        &h.state().db(),
+        None,
+        false,
+        started_ms,
+        Some(100_000),
+    );
+
+    let shutdown = SessionEndFlags::from_lparam(0);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Cancelled, shutdown);
+    assert_eq!(
+        crate::lifecycle::resolve_exit_reason(h.app.handle()),
+        ExitReason::Other,
+        "セッション終了が取り消されたら通常扱いへ戻る"
+    );
+
+    let logoff = SessionEndFlags::from_lparam(0x8000_0000_u32 as isize);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, logoff);
+    crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Ending, logoff);
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+    let session_events = h.debug_log_events("app.session_ending");
+    assert_eq!(session_events.len(), 4);
+    assert_eq!(session_events[0]["fields"]["phase"], "query");
+    assert_eq!(session_events[0]["fields"]["kind"], "shutdown");
+    assert_eq!(session_events[1]["fields"]["phase"], "cancelled");
+    assert_eq!(session_events[3]["fields"]["phase"], "ending");
+    assert_eq!(session_events[3]["fields"]["kind"], "logoff");
+    assert_eq!(session_events[3]["fields"]["logoff"], true);
+
+    let exits = h.debug_log_events("app.exit");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0]["fields"]["reason"], "sessionEnding");
+
+    let run_state = crate::lifecycle::load_run_state(&h.state().db()).unwrap();
+    assert!(run_state.clean_exit);
+    assert_eq!(run_state.exit_reason, Some(ExitReason::SessionEnding));
+}
+
+/// 前回起動が終了記録なしで途絶えていた場合、次回起動で app.previous_exit_missing を書き、
+/// 正常終了や更新失敗からの復元とも矛盾しないことを確かめる。
+// [LOG-013]
+#[test]
+fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
+    use kiroscribe_core::debug_log::{AiTaskKind, ExitReason, LogEvent, SafeNoteId};
+
+    let h = Harness::new();
+    let t0 = now_ms() - 120_000;
+    let log = h.app.state::<DebugLog>();
+    let t0_dt = chrono::DateTime::from_timestamp_millis(t0).unwrap();
+    log.record_at(
+        t0_dt,
+        LogEvent::AppStarted {
+            app_version: "0.5.9".into(),
+            os: "Windows 11".into(),
+            os_build: Some("26100.1".into()),
+            arch: "x86_64",
+            autostart: true,
+        },
+    );
+    log.record_at(
+        chrono::DateTime::from_timestamp_millis(t0 + 10_000).unwrap(),
+        LogEvent::AiStarted {
+            kind: AiTaskKind::Enhance,
+            note_id: SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111"),
+            model: "claude-opus-5-5",
+        },
+    );
+    crate::lifecycle::save_run_state(
+        &h.state().db(),
+        &crate::lifecycle::RunState {
+            started_at_ms: t0,
+            os_uptime_ms: Some(3_600_000),
+            clean_exit: false,
+            exit_reason: None,
+        },
+    );
+
+    // 次の起動: 既存ログを読んでから新しい起動を記録する
+    let prev = log.inspect_previous_session();
+    let t1 = t0 + 120_000;
+    crate::log_started(h.app.handle(), true);
+    let emitted = crate::lifecycle::on_startup_db_opened(
+        h.app.handle(),
+        &h.state().db(),
+        prev.as_ref(),
+        false,
+        t1,
+        Some(3_720_000),
+    );
+    assert!(emitted.is_some());
+
+    let missing = h.debug_log_events("app.previous_exit_missing");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0]["level"], "error");
+    assert_eq!(missing[0]["fields"]["lastEvent"], "ai.started");
+    assert_eq!(missing[0]["fields"]["activeWork"], json!(["enhance"]));
+    assert_eq!(missing[0]["fields"]["osRebooted"], false);
+    assert_eq!(missing[0]["fields"]["hadPanic"], false);
+    assert_eq!(missing[0]["fields"]["hadSessionEnding"], false);
+
+    // 更新インストール前の正常終了マーク後、失敗したら実行中状態へ戻す
+    crate::lifecycle::mark_clean_exit_for_app(h.app.handle(), ExitReason::Update);
+    assert!(crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+    crate::lifecycle::restore_running_state(h.app.handle(), &h.state().db());
+    assert!(!crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+
+    // 正常終了後の次回起動では app.previous_exit_missing を出さない
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+    let prev_after_clean = log.inspect_previous_session();
+    let emitted_after_clean = crate::lifecycle::on_startup_db_opened(
+        h.app.handle(),
+        &h.state().db(),
+        prev_after_clean.as_ref(),
+        false,
+        t1 + 60_000,
+        Some(3_780_000),
+    );
+    assert!(emitted_after_clean.is_none());
+    assert_eq!(h.debug_log_events("app.previous_exit_missing").len(), 1);
+}
+
+/// パニックフックが、パニックメッセージやパスを含めず、アプリ内ソース位置・スレッド区分・進行中処理だけをログに書く。
+// [LOG-009][LOG-013]
+#[test]
+fn panic_hook_records_app_location_and_active_work_without_message() {
+    use kiroscribe_core::debug_log::ActiveWorkKind;
+
+    struct ClearHookOnDrop;
+    impl Drop for ClearHookOnDrop {
+        fn drop(&mut self) {
+            crate::lifecycle::clear_panic_hook_target();
+        }
+    }
+
+    let h = Harness::new();
+    let _clear = ClearHookOnDrop;
+    let log = h.app.state::<DebugLog>().inner().clone();
+    let counters = h.app.state::<crate::lifecycle::LifecycleState>().counters();
+    crate::lifecycle::install_panic_hook(log, counters, std::thread::current().id());
+
+    let _work = crate::lifecycle::track_work(h.app.handle(), ActiveWorkKind::Enhance);
+    let caught = std::panic::catch_unwind(|| {
+        panic!(r"secret-payload sk-ant-secret999999 C:\Users\taro\memo.txt");
+    });
+    assert!(caught.is_err());
+    drop(_work);
+
+    let panics = h.debug_log_events("app.panic");
+    assert_eq!(panics.len(), 1);
+    assert_eq!(panics[0]["level"], "error");
+    assert_eq!(panics[0]["fields"]["origin"], "app");
+    assert_eq!(
+        panics[0]["fields"]["file"],
+        "src-tauri/src/ipc_tests/flows/debug_log.rs"
+    );
+    assert!(panics[0]["fields"]["line"].is_u64());
+    assert!(panics[0]["fields"]["col"].is_u64());
+    assert_eq!(panics[0]["fields"]["thread"], "main");
+    assert_eq!(panics[0]["fields"]["activeWork"], json!(["enhance"]));
+    assert!(panics[0]["fields"].get("message").is_none());
+
+    let text = h.debug_log_text();
+    for forbidden in ["secret-payload", "sk-ant-secret", "taro", "memo.txt"] {
         assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
     }
 }

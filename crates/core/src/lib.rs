@@ -38,6 +38,7 @@ pub mod sse;
 pub mod time;
 pub mod transcribe;
 pub mod transcript;
+pub mod windows_session;
 
 pub use db::Database;
 pub use error::{CoreError, Result};
