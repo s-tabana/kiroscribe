@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, ConfirmWithdrawReason, DeferCancelReason, LogEvent,
-    RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
+    safe_language, safe_transcription_model, ActiveWorkKind, ConfirmWithdrawReason,
+    DeferCancelReason, LogEvent, RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
@@ -103,6 +103,8 @@ struct ActiveRecording {
     /// 録音中・仕上げ中に API キーの誤り（HTTP 401・403）が起きたときの通知文
     auth_error: Arc<Mutex<Option<String>>>,
     companion: Arc<LiveCompanion>,
+    /// 録音中の区分をパニック記録用に保持するガード
+    work_guard: Option<crate::lifecycle::ActiveWorkGuard>,
     /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
     #[cfg(test)]
     sink: Arc<TauriSink>,
@@ -863,6 +865,7 @@ async fn start_inner(
         resumed_break: resumed_break.map(|added| added.id),
         auth_error,
         companion,
+        work_guard: crate::lifecycle::track_work(app, ActiveWorkKind::Recording),
         #[cfg(test)]
         sink: sink_for_test,
     };
@@ -1156,8 +1159,10 @@ pub(crate) async fn finish_stop(
     on_stopped: impl FnOnce(&Stopped),
 ) -> Stopped {
     let recorder = app.state::<RecorderState>();
+    let _finishing_work = crate::lifecycle::track_work(app, ActiveWorkKind::RecordingFinishing);
     let mut finishing_guard = FinishingGuard::new(&recorder);
-    let TakenRecording(recording) = taken;
+    let TakenRecording(mut recording) = taken;
+    recording.work_guard = None;
     if let Some(meeting) = recording.auto {
         crate::meeting_watch::on_auto_recording_stopped(app, meeting, reason);
     }

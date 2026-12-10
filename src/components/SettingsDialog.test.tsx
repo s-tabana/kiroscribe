@@ -375,8 +375,12 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
     // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
+    const logContents = screen.getByText(/不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。/);
+    expect(logContents).toHaveTextContent("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
+    expect(logContents).toHaveTextContent("パニック時は、スレッド区分と進行中の処理区分を記録します。");
+    expect(logContents).toHaveTextContent("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
     expect(screen.getByText(/ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update\.exe・msedgewebview2\.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、システムドライブの Program Files・Program Files \(x86\)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と \. _ - だけの実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と \. _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。/)).toBeInTheDocument();
-    expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。/)).toBeInTheDocument();
+    expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。/)).toBeInTheDocument();
     expect(screen.getByText(/旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。/)).toBeInTheDocument();
     expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
@@ -479,8 +483,11 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
 
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("パニック時は、スレッド区分と進行中の処理区分を記録します。");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけの実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文");
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");

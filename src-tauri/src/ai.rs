@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::chat::ChatMessage;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
-use kiroscribe_core::debug_log::{safe_claude_model, AiTaskKind, LogEvent, SafeNoteId};
+use kiroscribe_core::debug_log::{
+    safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
+};
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::notes::Note;
 use kiroscribe_core::prompts::{
@@ -199,6 +201,7 @@ pub async fn enhance_note(
     note_id: String,
 ) -> CmdResult<Note> {
     let guard = ai.begin(format!("enhance:{note_id}"), "このノートの議事録を作成中です")?;
+    let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Enhance);
     let loaded = load(&state, &note_id)?;
     let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
     let result = enhance(&app, &state, &guard, &loaded, &note_id).await;
@@ -311,6 +314,7 @@ pub async fn send_chat_message(
         return Err(CommandError("質問を入力してください".into()));
     }
     let guard = ai.begin(format!("chat:{note_id}"), "回答を作成中です")?;
+    let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Chat);
     let loaded = load(&state, &note_id)?;
     // 質問は、AI に送る前に履歴へ保存する
     let (question, history) = {

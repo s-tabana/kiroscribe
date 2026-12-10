@@ -108,7 +108,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n\
          - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
-         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）\n\
+         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、終了理由・Windows のセッション終了通知・前回終了記録の欠落・パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分）\n\
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
@@ -116,7 +116,7 @@ fn readme(environment: &Environment) -> String {
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
-         窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。\n\
+         窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。\n\
          旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n",
         created = environment.created_at,
         version = environment.app_version,
@@ -1188,6 +1188,87 @@ mod tests {
         assert_eq!(lines[0]["fields"]["reason"], "streamError");
         assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
         assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+    }
+
+    /// ライフサイクル関連イベント（終了理由・セッション終了・パニック・前回終了欠落）の ZIP 検証と README の説明を確かめる。
+    // [LOG-003][LOG-009][LOG-011][LOG-013]
+    #[test]
+    fn bundle_validates_lifecycle_events_and_documents_panic_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("kiroscribe-20261210.log");
+        let raw = concat!(
+            r#"{"v":2,"at":"2026-12-10T15:00:00.000+09:00","level":"info","source":"app","event":"app.session_ending","fields":{"phase":"query","kind":"shutdown","logoff":false,"closeApp":false,"critical":false,"extra":"drop"}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-10T15:00:01.000+09:00","level":"error","source":"app","event":"app.panic","fields":{"origin":"app","file":"C:\\Users\\alice\\.cargo\\panic.rs","line":99,"col":4,"thread":"tokioWorker","activeWork":["enhance"],"message":"secret sk-ant-999999"}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-10T15:00:02.000+09:00","level":"error","source":"app","event":"app.previous_exit_missing","fields":{"prevStartedAt":"2026-12-10T07:43:00.000+09:00","lastEvent":"ai.started","lastEventAt":"2026-12-10T15:00:01.000+09:00","activeWork":["enhance"],"osRebooted":false,"hadPanic":true,"hadSessionEnding":false,"noteTitle":"極秘"}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-10T15:00:03.000+09:00","level":"error","source":"app","event":"app.previous_exit_missing","fields":{"osRebooted":null,"hadPanic":false}}"#,
+            "\n",
+            r#"{"v":2,"at":"2026-12-10T15:00:04.000+09:00","level":"info","source":"app","event":"app.exit","fields":{"reason":"trayQuit"}}"#,
+            "\n",
+        );
+        std::fs::write(&log_path, raw).unwrap();
+
+        let environment = Environment {
+            app_version: "0.5.9".into(),
+            os: "Windows 11".into(),
+            os_build: Some("26100.1".into()),
+            arch: "x86_64".into(),
+            created_at: "2026-12-10T15:10:00+09:00".into(),
+            verbose_until: None,
+            settings: Some(SafeSettings::new(&settings(), None)),
+        };
+        let record = MeetingRecorder::default().export("0.5.9", None);
+        let (bytes, _) = build_bundle(&BundleInput {
+            log_files: &[log_path],
+            environment: &environment,
+            meeting_record: &record,
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut readme_text = String::new();
+        archive
+            .by_name(README)
+            .unwrap()
+            .read_to_string(&mut readme_text)
+            .unwrap();
+        assert!(
+            readme_text.contains("パニックのメッセージ")
+                && readme_text.contains("前回終了記録の欠落")
+                && readme_text.contains("パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分"),
+            "{readme_text}"
+        );
+
+        let mut bundled = String::new();
+        archive
+            .by_name("logs/kiroscribe-20261210.log")
+            .unwrap()
+            .read_to_string(&mut bundled)
+            .unwrap();
+        for forbidden in ["alice", "sk-ant-", "secret", "極秘"] {
+            assert!(!bundled.contains(forbidden), "{forbidden}: {bundled}");
+        }
+        let lines: Vec<Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 5, "{bundled}");
+        assert_eq!(lines[0]["event"], "app.session_ending");
+        assert!(lines[0]["fields"].get("extra").is_none());
+        assert_eq!(lines[1]["event"], "app.panic");
+        assert_eq!(lines[1]["fields"]["origin"], "external");
+        assert!(lines[1]["fields"].get("file").is_none());
+        assert!(lines[1]["fields"].get("message").is_none());
+        assert_eq!(lines[2]["event"], "app.previous_exit_missing");
+        assert_eq!(lines[2]["fields"]["lastEvent"], "ai.started");
+        assert_eq!(lines[2]["fields"]["osRebooted"], false);
+        assert_eq!(lines[3]["event"], "app.previous_exit_missing");
+        assert_eq!(lines[3]["fields"].get("osRebooted"), None);
+        assert_eq!(lines[3]["fields"]["hadPanic"], false);
+        assert_eq!(lines[4]["event"], "app.exit");
+        assert_eq!(lines[4]["fields"]["reason"], "trayQuit");
     }
 
     #[test]
