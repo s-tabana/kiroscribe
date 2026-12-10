@@ -439,7 +439,19 @@ fn describe(update: &Update) -> AvailableUpdate {
 /// 配布元と公開鍵は `tauri.conf.json` のものを使う
 /// （E2E テスト用のビルドでは、起動の前に `e2e::prepare` が模擬の配布元と試験用の鍵に書き換えている）。
 fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<Updater> {
-    app.updater_builder().timeout(CHECK_TIMEOUT).build()
+    let builder = app.updater_builder().timeout(CHECK_TIMEOUT);
+    #[cfg(windows)]
+    let builder = {
+        let app = app.clone();
+        builder.on_before_exit(move || prepare_installer_launch(&app))
+    };
+    builder.build()
+}
+
+#[cfg(windows)]
+fn prepare_installer_launch(app: &AppHandle) {
+    // 起動に失敗しても動作を続けるため、ウィンドウと Tauri のリソースを維持する。
+    background::set_tray_visible(app, false);
 }
 
 /// 起動してから最初に確認するまでの時間。
@@ -675,9 +687,8 @@ async fn auto_update_step(app: &AppHandle) {
     mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
-        clear_restart_markers(&app.state::<AppState>().db());
+        handle_install_failure(app, Restart::Auto, &err);
         eprintln!("更新を自動でインストールできませんでした: {err}");
-        log_failure(app, UpdateFailureStage::Install, Some(true), &err);
         let status = state.lock().fail_auto();
         emit_status(app, &status);
         let (input, version) = auto_install_input(app).await;
@@ -770,6 +781,18 @@ pub fn mark_auto_restart(db: &Database, from: &str, to: &str, now_ms: i64) {
 fn clear_restart_markers(db: &Database) {
     let _ = db.delete_value(RESTART_MARKER_KEY);
     let _ = db.delete_value(AUTO_RESTART_MARKER_KEY);
+}
+
+fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_updater::Error) {
+    clear_restart_markers(&app.state::<AppState>().db());
+    #[cfg(windows)]
+    {
+        background::set_tray_visible(app, true);
+        if restart == Restart::Manual {
+            background::show_main(app);
+        }
+    }
+    log_failure(app, UpdateFailureStage::Install, Some(restart == Restart::Auto), err);
 }
 
 /// 更新の直後の起動かどうかを調べる（印は 1 回で消す。古い印では、更新の直後として扱わない）。
@@ -885,9 +908,8 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
-        clear_restart_markers(&app.state::<AppState>().db());
+        handle_install_failure(app, Restart::Manual, &err);
         state.lock().discard_package();
-        log_failure(app, UpdateFailureStage::Install, Some(false), &err);
         CommandError(install_error_message(&err))
     })
 }
@@ -1252,7 +1274,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-021][UPD-027]
+    // [UPD-021][UPD-027][UPD-030]
     #[test]
     fn a_failed_automatic_attempt_waits_for_the_next_check() {
         let mut tracker = Tracker::<&str>::new(true, None);
@@ -1599,6 +1621,56 @@ mod tests {
         mark_restart(&db, 2_000);
         assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
         assert_eq!(take_restart(&db, "0.4.0", 3_000), Some(Restart::Manual));
+    }
+
+    // [UPD-015][UPD-030]
+    #[test]
+    fn failed_installer_launch_preserves_resources_and_clears_restart_markers() {
+        use kiroscribe_core::secrets::MemorySecretStore;
+        use tauri::Listener;
+
+        struct TestResource;
+        impl tauri::Resource for TestResource {}
+
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(
+            Database::open_in_memory().unwrap(),
+            Box::new(MemorySecretStore::default()),
+        ));
+        let window = tauri::WebviewWindowBuilder::new(&app, background::MAIN_LABEL, Default::default())
+            .build()
+            .unwrap();
+        let native_window = window.as_ref().window();
+        let app_resource = app.resources_table().add(TestResource);
+        let window_resource = native_window.resources_table().add(TestResource);
+        let webview_resource = window.resources_table().add(TestResource);
+        let (shown, main_shown) = std::sync::mpsc::channel();
+        app.listen_any(background::EVENT_MAIN_SHOWN, move |_| {
+            let _ = shown.send(());
+        });
+        let error = tauri_plugin_updater::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        let state = app.state::<AppState>();
+
+        for restart in [Restart::Auto, Restart::Manual] {
+            match restart {
+                Restart::Auto => mark_auto_restart(&state.db(), "0.3.0", "0.4.0", 1_000),
+                Restart::Manual => mark_restart(&state.db(), 1_000),
+            }
+            #[cfg(windows)]
+            prepare_installer_launch(app.handle());
+            handle_install_failure(app.handle(), restart, &error);
+
+            let db = state.db();
+            assert_eq!(db.get_value(RESTART_MARKER_KEY).unwrap(), None);
+            assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
+            assert!(app.resources_table().has(app_resource));
+            assert!(native_window.resources_table().has(window_resource));
+            assert!(window.resources_table().has(webview_resource));
+            assert_eq!(
+                main_shown.try_recv().is_ok(),
+                cfg!(windows) && restart == Restart::Manual,
+            );
+        }
     }
 
     // [UPD-013][UPD-024]

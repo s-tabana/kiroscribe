@@ -29,6 +29,7 @@ pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 /// Windows 起動時の自動起動で付ける引数。付いていればウィンドウを出さずトレイで起動する
 pub const AUTOSTART_ARG: &str = "--autostart";
 
+const TRAY_ID: &str = "kiroscribe";
 const POPUP_WIDTH: f64 = 380.0;
 const POPUP_HEIGHT: f64 = 128.0;
 /// ポップアップと、モニターの右端・下端とのあいだ（下は、タスクバーにかからないように広くとる）
@@ -482,6 +483,16 @@ fn can_stop_from_tray(state: RecordingState) -> bool {
     matches!(state, RecordingState::Recording | RecordingState::Paused)
 }
 
+#[cfg(windows)]
+pub(crate) fn set_tray_visible(app: &AppHandle, visible: bool) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Err(err) = tray.set_visible(visible) {
+        eprintln!("タスクトレイの表示を切り替えられませんでした: {err}");
+    }
+}
+
 pub fn setup_tray(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     // E2E テスト用のビルドでだけ、トレイを作れない環境のふりができる（src/e2e.rs）
     #[cfg(feature = "e2e")]
@@ -505,7 +516,7 @@ pub fn setup_tray(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     *app.state::<BackgroundState>().tray_auto_item.lock().unwrap() = Some(auto);
     *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop);
 
-    let mut builder = TrayIconBuilder::with_id("kiroscribe")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Kiroscribe（会議の自動検出）")
         .menu(&menu)
         .show_menu_on_left_click(false)
