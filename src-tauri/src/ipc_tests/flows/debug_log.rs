@@ -867,6 +867,104 @@ fn session_ending_events_and_exit_reason_are_logged() {
     assert_eq!(run_state.exit_reason, Some(ExitReason::SessionEnding));
 }
 
+/// 隠しウィンドウとメインウィンドウのどちらへ先に WM_ENDSESSION が届いても、
+/// app.exit より前に app.session_ending(ending) を重複なく 1 回記録し、終了理由が sessionEnding になることを確かめる。
+// [LOG-003][LOG-013]
+#[test]
+fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
+    use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
+    use kiroscribe_core::windows_session::SessionEndDeduplicator;
+
+    let shutdown = SessionEndFlags::from_lparam(0);
+    let tao_hwnd = 100;
+    let main_hwnd = 200;
+
+    // 1. 隠しウィンドウ先行（query のみ両方、ending は隠しウィンドウだけで終了処理へ入る）
+    {
+        let h = Harness::new();
+        let mut dedup = SessionEndDeduplicator::new();
+        for (hwnd, phase) in [
+            (tao_hwnd, SessionEndPhase::Query),
+            (main_hwnd, SessionEndPhase::Query),
+            (tao_hwnd, SessionEndPhase::Ending),
+        ] {
+            if dedup.should_record(hwnd, phase, shutdown) {
+                crate::lifecycle::record_session_end(h.app.handle(), phase, shutdown);
+            }
+        }
+        crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+        let events: Vec<Value> = h
+            .debug_log_text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["event"], "app.session_ending");
+        assert_eq!(events[0]["fields"]["phase"], "query");
+        assert_eq!(events[1]["event"], "app.session_ending");
+        assert_eq!(events[1]["fields"]["phase"], "ending");
+        assert_eq!(events[2]["event"], "app.exit");
+        assert_eq!(events[2]["fields"]["reason"], "sessionEnding");
+    }
+
+    // 2. メインウィンドウ先行（ending がメインウィンドウ、次に隠しウィンドウへ届く）
+    {
+        let h = Harness::new();
+        let mut dedup = SessionEndDeduplicator::new();
+        for (hwnd, phase) in [
+            (main_hwnd, SessionEndPhase::Query),
+            (tao_hwnd, SessionEndPhase::Query),
+            (main_hwnd, SessionEndPhase::Ending),
+            (tao_hwnd, SessionEndPhase::Ending),
+        ] {
+            if dedup.should_record(hwnd, phase, shutdown) {
+                crate::lifecycle::record_session_end(h.app.handle(), phase, shutdown);
+            }
+        }
+        crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+        let events: Vec<Value> = h
+            .debug_log_text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["event"], "app.session_ending");
+        assert_eq!(events[0]["fields"]["phase"], "query");
+        assert_eq!(events[1]["event"], "app.session_ending");
+        assert_eq!(events[1]["fields"]["phase"], "ending");
+        assert_eq!(events[2]["event"], "app.exit");
+        assert_eq!(events[2]["fields"]["reason"], "sessionEnding");
+    }
+
+    // 3. query を経ず直接 ending が届いた場合も ending と reason="sessionEnding" を記録する
+    {
+        let h = Harness::new();
+        let critical = SessionEndFlags::from_lparam(0x4000_0000_u32 as isize);
+        let mut dedup = SessionEndDeduplicator::new();
+        if dedup.should_record(tao_hwnd, SessionEndPhase::Ending, critical) {
+            crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Ending, critical);
+        }
+        crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+
+        let events: Vec<Value> = h
+            .debug_log_text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"], "app.session_ending");
+        assert_eq!(events[0]["fields"]["phase"], "ending");
+        assert_eq!(events[0]["fields"]["kind"], "critical");
+        assert_eq!(events[1]["event"], "app.exit");
+        assert_eq!(events[1]["fields"]["reason"], "sessionEnding");
+    }
+}
+
 /// 前回起動が終了記録なしで途絶えていた場合、次回起動で app.previous_exit_missing を書き、
 /// 正常終了や更新失敗からの復元とも矛盾しないことを確かめる。
 // [LOG-013]

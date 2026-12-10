@@ -240,21 +240,20 @@ pub(crate) fn record_session_end(
     );
 }
 
-/// Windows のメインウィンドウに `WM_QUERYENDSESSION`・`WM_ENDSESSION` の監視を取り付ける。
+/// Windows のメインウィンドウおよびイベントループ用の隠しウィンドウに
+/// `WM_QUERYENDSESSION`・`WM_ENDSESSION` の監視を取り付ける。
 /// メインスレッド（`setup`）から呼ぶこと。
 #[cfg(windows)]
 pub fn install_session_end_watcher(app: &AppHandle) {
     use crate::background::MAIN_LABEL;
 
-    let Some(window) = app.get_webview_window(MAIN_LABEL) else {
-        return;
-    };
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
+    let main_hwnd = app
+        .get_webview_window(MAIN_LABEL)
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize);
     let handle = app.clone();
-    kiroscribe_core::windows_session::install_session_end_subclass(
-        hwnd.0 as isize,
+    kiroscribe_core::windows_session::install_session_end_watchers_for_thread(
+        main_hwnd,
         move |phase, flags| record_session_end(&handle, phase, flags),
     );
 }
