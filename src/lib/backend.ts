@@ -270,6 +270,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["このノートの議事録を作成中です", "busy"],
   ["回答を作成中です", "busy"],
   ["デバッグ用のログを提出しています。", "busy"],
+  ["アプリを終了しています", "busy"],
   ["応答がなくタイムアウトしました", "timeout"],
   ["相棒: 時間切れ", "timeout"],
   ["ログを送れませんでした。応答がなく時間切れになりました", "timeout"],
