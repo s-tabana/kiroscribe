@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kiroscribe_core::debug_log::{
-    AutoDecisionReason, LogEvent, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason,
+    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause,
+    UpdateFailureKind, UpdatePostponeReason,
 };
 use kiroscribe_core::error::{extract_os_error, IoErrorKind};
 use kiroscribe_core::settings::Settings;
@@ -439,7 +440,21 @@ fn describe(update: &Update) -> AvailableUpdate {
 /// 配布元と公開鍵は `tauri.conf.json` のものを使う
 /// （E2E テスト用のビルドでは、起動の前に `e2e::prepare` が模擬の配布元と試験用の鍵に書き換えている）。
 fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<Updater> {
-    app.updater_builder().timeout(CHECK_TIMEOUT).build()
+    let handle = app.clone();
+    app.updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .on_before_exit(move || {
+            // Windows のインストーラ起動直前は RunEvent::Exit を通らず終了するため、ここで終了記録を残す
+            crate::debug::record(
+                &handle,
+                LogEvent::AppExit {
+                    reason: Some(ExitReason::Update),
+                },
+            );
+            crate::lifecycle::mark_clean_exit_for_app(&handle, ExitReason::Update);
+            handle.cleanup_before_exit();
+        })
+        .build()
 }
 
 /// 起動してから最初に確認するまでの時間。
@@ -662,6 +677,7 @@ async fn auto_update_step(app: &AppHandle) {
     let Some((update, package)) = state.lock().begin_auto_install() else {
         return;
     };
+    let _work = crate::lifecycle::track_work(app, ActiveWorkKind::UpdateInstalling);
     emit_status(app, &state.lock().status());
     let current_version = app.package_info().version.to_string();
     crate::debug::record(
@@ -675,7 +691,12 @@ async fn auto_update_step(app: &AppHandle) {
     mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
-        clear_restart_markers(&app.state::<AppState>().db());
+        {
+            let app_state = app.state::<AppState>();
+            let db = app_state.db();
+            clear_restart_markers(&db);
+            crate::lifecycle::restore_running_state(app, &db);
+        }
         eprintln!("更新を自動でインストールできませんでした: {err}");
         log_failure(app, UpdateFailureStage::Install, Some(true), &err);
         let status = state.lock().fail_auto();
@@ -685,6 +706,7 @@ async fn auto_update_step(app: &AppHandle) {
         return;
     }
     // Windows ではここに来ない（インストーラの起動後にプロセスが終了する）
+    crate::lifecycle::set_exit_reason(app, ExitReason::Update);
     app.restart()
 }
 
@@ -885,7 +907,12 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
-        clear_restart_markers(&app.state::<AppState>().db());
+        {
+            let app_state = app.state::<AppState>();
+            let db = app_state.db();
+            clear_restart_markers(&db);
+            crate::lifecycle::restore_running_state(app, &db);
+        }
         state.lock().discard_package();
         log_failure(app, UpdateFailureStage::Install, Some(false), &err);
         CommandError(install_error_message(&err))
@@ -1090,6 +1117,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     ensure_can_update(&app).await.map_err(|(_, err)| err)?;
     let updates = app.state::<UpdateState>();
     let (mut update, package) = updates.lock().begin_install().map_err(CommandError)?;
+    let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::UpdateInstalling);
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
@@ -1109,6 +1137,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     }
     // Windows ではここに来ない（インストーラの起動後にプロセスが終了する）。
     // それ以外の環境では、入れ替えたあと自分で起動し直す
+    crate::lifecycle::set_exit_reason(&app, ExitReason::Update);
     app.restart()
 }
 

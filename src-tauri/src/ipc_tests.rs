@@ -366,6 +366,7 @@ fn mock_app_with_index_dir(
     app.manage(RecorderState::default());
     app.manage(AiState::default());
     app.manage(BackgroundState::default());
+    app.manage(crate::lifecycle::LifecycleState::default());
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
     app.manage(kiroscribe_core::debug_log::DebugLog::open(debug_log_dir()).expect("デバッグ用のログを用意できません"));

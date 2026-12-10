@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
-use kiroscribe_core::debug_log::ConfirmWithdrawReason;
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason};
 use kiroscribe_core::settings::Settings;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -443,6 +443,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
 pub(crate) async fn prepare_quit(app: &AppHandle) {
     app.state::<BackgroundState>().quitting.store(true, Ordering::SeqCst);
+    crate::lifecycle::set_exit_reason(app, ExitReason::TrayQuit);
     crate::meeting_watch::shutdown(app);
     stop_now(app, StopReason::AppQuit).await;
 }
