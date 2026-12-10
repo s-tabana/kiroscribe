@@ -209,6 +209,7 @@ fn on_run_event_with_exit_wait(
         let reason = lifecycle::resolve_exit_reason(app);
         let exit_started = std::time::Instant::now();
         background::mark_quitting(app);
+        let _exit_wait = background::begin_exit_wait(app);
         meeting_watch::shutdown(app);
         // 録音停止の待機と並行して、索引スレッドへ先に停止要求を送る
         companion::request_shutdown(app);

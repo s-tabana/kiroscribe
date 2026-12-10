@@ -108,11 +108,16 @@ pub struct BackgroundState {
     #[cfg(test)]
     popup_close_count: AtomicUsize,
     quitting: AtomicBool,
+    exit_waiting: AtomicBool,
 }
 
 impl BackgroundState {
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
+    }
+
+    fn is_exit_waiting(&self) -> bool {
+        self.exit_waiting.load(Ordering::SeqCst)
     }
 
     /// これまでに出した Windows の通知の文。
@@ -153,9 +158,8 @@ pub fn recording_changed(app: &AppHandle, state: RecordingState) {
     };
     let enabled = can_stop_from_tray(state);
     background.tray_stop_enabled.store(enabled, Ordering::SeqCst);
-    // 終了処理中（`RunEvent::Exit` でメインスレッドが待機中の場合を含む）は
-    // メインスレッドへの同期待ちを伴うメニュー更新を行わない。
-    if background.is_quitting() {
+    // メインスレッドが終了処理を待つ間は、同期待ちを伴うメニュー更新を行わない。
+    if background.is_exit_waiting() {
         return;
     }
     let item = background.tray_stop_item.lock().unwrap().clone();
@@ -201,11 +205,11 @@ fn present_popup(app: &AppHandle, payload: PopupPayload, open: bool) {
         let _ = app.emit_to(POPUP_LABEL, EVENT_POPUP, payload);
         return;
     }
-    // 終了処理中は新しいポップアップウィンドウを作らない（メインスレッド同期待ちによるデッドロックも防ぐ）
+    // メインスレッドが終了処理を待つ間は、新しいウィンドウを作らない。
     if !open
         || app
             .try_state::<BackgroundState>()
-            .is_some_and(|background| background.is_quitting())
+            .is_some_and(|background| background.is_exit_waiting())
     {
         return;
     }
@@ -467,6 +471,21 @@ pub(crate) fn mark_quitting(app: &AppHandle) {
     }
 }
 
+pub(crate) struct ExitWaitGuard<'a>(&'a AtomicBool);
+
+impl Drop for ExitWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `RunEvent::Exit` の処理が戻るまで、メインスレッドを待つ UI 操作を抑止する。
+pub(crate) fn begin_exit_wait(app: &AppHandle) -> Option<ExitWaitGuard<'_>> {
+    let background = app.try_state::<BackgroundState>()?.inner();
+    background.exit_waiting.store(true, Ordering::SeqCst);
+    Some(ExitWaitGuard(&background.exit_waiting))
+}
+
 /// 終了の前の片づけ: 録音中なら止めて、最後の発話の文字起こしが終わるまで待つ。
 /// すでに停止して仕上げ中のときも、完了を待つ。
 /// ここから先は、メインウィンドウを閉じる操作を「隠す」に読み替えない（本当に終了する）。
@@ -598,6 +617,46 @@ mod tests {
         assert!(can_stop_from_tray(RecordingState::Paused));
         assert!(!can_stop_from_tray(RecordingState::Finishing));
         assert!(!can_stop_from_tray(RecordingState::Idle));
+    }
+
+    /// トレイからの終了で録音の仕上げに入ると、「録音を停止」は選べなくなる。
+    // [TRY-011]
+    #[test]
+    fn tray_quit_disables_the_stop_item_while_finishing() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let app = app.handle();
+        let stop = MenuItem::new(app, "録音を停止", false, None::<&str>).unwrap();
+        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+
+        recording_changed(app, RecordingState::Recording);
+        assert!(stop.is_enabled().unwrap());
+
+        mark_quitting(app);
+        recording_changed(app, RecordingState::Finishing);
+        assert!(!stop.is_enabled().unwrap(), "トレイ終了の仕上げ中は「録音を停止」を選べない");
+    }
+
+    /// メインスレッドが終了処理を待つ間は、同期する UI 操作を抑止する。
+    // [TRY-012]
+    #[test]
+    fn exit_wait_suppresses_menu_updates_and_popup_creation() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let app = app.handle();
+        let stop = MenuItem::new(app, "録音を停止", true, None::<&str>).unwrap();
+        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+
+        {
+            let _exit_wait = begin_exit_wait(app);
+            recording_changed(app, RecordingState::Finishing);
+            assert!(stop.is_enabled().unwrap());
+            show_popup(app, PopupPayload::ConfirmStart { app: "Slack".into(), request_id: 1 });
+            assert!(app.get_webview_window(POPUP_LABEL).is_none());
+        }
+
+        recording_changed(app, RecordingState::Idle);
+        assert!(!stop.is_enabled().unwrap());
     }
 
     /// ポップアップに出すタイトルは、空白だけなら「無題のノート」にする（一覧の表示と同じ）。
