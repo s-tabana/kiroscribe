@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::chat::ChatMessage;
-use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
+use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
 use kiroscribe_core::debug_log::{
     safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
 };
@@ -352,7 +352,7 @@ async fn answer_question(
     let request = MessageRequest {
         system: chat_system_prompt(&context(loaded)),
         messages: recent_turns(history),
-        max_tokens: 16_000,
+        max_tokens: CHAT_MAX_TOKENS,
         effort: Effort::Low,
     };
     let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
