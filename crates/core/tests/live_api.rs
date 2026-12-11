@@ -17,7 +17,7 @@
 use std::sync::atomic::AtomicBool;
 
 use kiroscribe_core::audio::wav::encode_wav_mono_i16;
-use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
+use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
 use kiroscribe_core::companion::{candidates::note_location, Assistant, Candidate, JudgeInput, SourceKind};
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
@@ -293,7 +293,7 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
                 role: Role::User,
                 content: "リリースの日付だけを答えてください。".into(),
             }],
-            max_tokens: 200,
+            max_tokens: CHAT_MAX_TOKENS,
             effort: Effort::Low,
         };
         let mut streamed = String::new();
@@ -302,7 +302,11 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
             .stream(&request, &mut |text: &str| streamed.push_str(text), &AtomicBool::new(false), &RetryPolicy::default())
             .await
             .unwrap_or_else(|err| panic!("{model}: 回答が返りません: {err}"));
-        assert!(!result.text.trim().is_empty(), "{model}: 回答が空です");
+        assert!(
+            !result.text.trim().is_empty(),
+            "{model}: 回答が空です（stop_reason: {:?}）",
+            result.stop_reason
+        );
         assert_eq!(streamed, result.text, "{model}: 少しずつ届いた文字と、最後の回答が違います");
         assert!(result.text.contains('5'), "{model}: 会議の内容に沿っていません: {}", result.text);
         eprintln!("{model}: {}（応答したモデル: {:?}）", result.text.trim(), result.model);
