@@ -1,7 +1,8 @@
 //! 会議の自動検出。
 //!
 //! 信号の源ごとに、いま参加中の会議の候補を作る。
-//! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補
+//! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いている間、Slack ハドルの候補。
+//!   退出の行があっても、`huddleState` が `STARTED` で slack.exe の録音セッションが Active の間は候補を残す
 //! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
 //! - 録音セッション: 同じアプリの入力セッションが Active の間、そのアプリの候補。Slack は含めない
 //! - Zoom の会議の窓: zoom.exe の見えている窓のクラス名が会議の窓のとき、Zoom の候補（題は読まない）
@@ -1013,10 +1014,31 @@ pub fn active_capture_apps(observation: &Observation, own_exe: Option<&str>) -> 
         .collect()
 }
 
+/// 読み取れた録音セッションに、slack.exe が Active である。
+///
+/// 信号が無いときと、一覧を開けていないときは偽。
+/// 読み残しでも、一覧の中の Active は真にする。終了の判定では、直前の読み切りを置き換えてから呼ぶ。
+pub fn slack_exe_capture_active(capture: Option<&CaptureSignal>) -> bool {
+    let Some(capture) = capture else {
+        return false;
+    };
+    if !capture.opened {
+        return false;
+    }
+    capture.sessions.iter().any(|snap| {
+        snap.state == "active" && desktop_app(&snap.name) == Some(MeetingApp::SlackHuddle)
+    })
+}
+
 /// Slack のログがハドルへの参加を示しているとき、その候補。
-fn slack_log_candidate(slack: Option<&SlackView>) -> Option<MeetingCandidate> {
+///
+/// 退出の行のあとは、`huddleState` が `STARTED` で slack.exe の録音セッションが Active の間だけ残す。
+fn slack_log_candidate(
+    slack: Option<&SlackView>,
+    capture: Option<&CaptureSignal>,
+) -> Option<MeetingCandidate> {
     slack
-        .filter(|slack| slack.in_huddle())
+        .filter(|slack| slack.in_huddle_with_capture(slack_exe_capture_active(capture)))
         .map(|_| MeetingCandidate {
             service: MeetingApp::SlackHuddle,
             identity: MeetingIdentity::Desktop(MeetingApp::SlackHuddle),
@@ -1076,7 +1098,9 @@ pub fn meeting_candidates(
         .as_ref()
         .is_some_and(SlackView::uses_microphone);
     let mut found = Vec::new();
-    if let Some(slack) = slack_log_candidate(observation.slack.as_ref()) {
+    if let Some(slack) =
+        slack_log_candidate(observation.slack.as_ref(), observation.capture.as_ref())
+    {
         found.push(slack);
     }
     found.extend(microphone_candidates(&active, fallback));
@@ -2589,6 +2613,31 @@ mod tests {
         }
     }
 
+    fn slack_huddle(
+        kind: crate::slack_log::SlackLineKind,
+        at: &str,
+        running: bool,
+        state: Option<&str>,
+        sessions: Vec<CaptureSnap>,
+    ) -> Observation {
+        let mut view = crate::slack_log::SlackView::log_room(kind, at, running);
+        view.huddle_state = state.map(str::to_string);
+        Observation {
+            slack: Some(view),
+            ..with_capture(opened(sessions))
+        }
+    }
+
+    fn start_slack_huddle(observation: &Observation) -> MeetingTracker {
+        let mut tracker = MeetingTracker::default();
+        assert_eq!(tracker.observe(observation, None, 0), None);
+        assert_eq!(
+            tracker.observe(observation, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+        );
+        tracker
+    }
+
     /// ConsentStore が使用中を示さなくても、Active の録音セッションで会議を始める。
     /// Inactive のまま残るセッションでは始めない。録音セッションだけを根拠にした会議は、
     /// 録音していないあいだは 20 秒で終わり、録音中だけ 5 分の終了猶予を使う（5 分未満のミュートでは終わらない）。
@@ -3486,6 +3535,224 @@ mod tests {
         let signal = CaptureSignal::from_samples(&samples, true);
         assert!(!signal.complete);
         assert_eq!(signal.sessions, vec![snap("discord.exe", "active")]);
+    }
+
+    const SLACK_JOIN_AT: &str = "[11/28/26, 13:22:33:760]";
+    const SLACK_LEAVE_AT: &str = "[11/28/26, 13:40:26:408]";
+
+    /// 退出の行だけで、huddleState が STARTED かつ slack.exe が Active のハドルを終えない。
+    /// そのあと参加の行が戻っても、同じ会議のままにする。
+    // [MTG-050][MTG-053][MTG-008]
+    #[test]
+    fn a_slack_leave_while_started_and_capturing_does_not_end_the_meeting() {
+        use crate::slack_log::SlackLineKind;
+
+        let join = slack_huddle(
+            SlackLineKind::Join,
+            SLACK_JOIN_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        let leave = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        let mut tracker = start_slack_huddle(&join);
+        assert_eq!(tracker.observe(&leave, None, 6_000), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+        assert_eq!(
+            tracker.observe(&leave, None, 6_000 + DEFAULT_END_GRACE_MS),
+            None,
+            "20 秒たっても終わらない"
+        );
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+        let found = meeting_candidates(&leave, None);
+        assert_eq!(found[0].source, SignalSource::SlackLog);
+        assert!(!detect(&leave, None).unwrap().capture_only);
+
+        // 退出のあと、猶予の内に参加の行が戻る。同じ会議を続ける。
+        assert_eq!(tracker.observe(&join, None, 30_000), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+        assert!(tracker.active().is_some());
+
+        // プロセスの起動時刻が一度取れなくても、20 秒以内に戻れば終えない。
+        let quiet_process = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            false,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        assert_eq!(tracker.observe(&quiet_process, None, 32_000), None);
+        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::SlackHuddle));
+        assert_eq!(tracker.observe(&leave, None, 34_000), None);
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+    }
+
+    /// 本当の終了（huddleState が STARTED 以外で、録音セッションが Active でない）は猶予のあとで終える。
+    /// STARTED だけ、または Active だけでは、退出の行を残さない。
+    // [MTG-050][MTG-053][MTG-008][MTG-064]
+    #[test]
+    fn a_real_slack_huddle_end_still_ends_the_meeting() {
+        use crate::slack_log::SlackLineKind;
+
+        let join = slack_huddle(
+            SlackLineKind::Join,
+            SLACK_JOIN_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        for state in ["NOT_STARTED", "ENDING", "SURVEY"] {
+            let mut tracker = start_slack_huddle(&join);
+            let leave = slack_huddle(
+                SlackLineKind::Leave,
+                SLACK_LEAVE_AT,
+                true,
+                Some(state),
+                vec![snap("slack.exe", "inactive")],
+            );
+            assert_eq!(tracker.observe(&leave, None, 6_000), None, "{state}");
+            assert_eq!(
+                tracker.phase(),
+                Phase::Fading(MeetingApp::SlackHuddle),
+                "{state}"
+            );
+            assert_eq!(
+                tracker.observe(&leave, None, 6_000 + DEFAULT_END_GRACE_MS),
+                Some(MeetingEvent::Ended(MeetingApp::SlackHuddle)),
+                "{state}"
+            );
+        }
+
+        // STARTED のままセッションが Active でなくなると、退出の行で終える。
+        let mut dropped = start_slack_huddle(&join);
+        let inactive = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "inactive")],
+        );
+        assert_eq!(
+            dropped.observe(&inactive, None, 6_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
+
+        // セッションが Active でも、STARTED でなければ退出の行で終える。
+        let mut not_started = start_slack_huddle(&join);
+        let active_but_over = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            true,
+            Some("NOT_STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        assert_eq!(
+            not_started.observe(&active_but_over, None, 6_000 + DEFAULT_END_GRACE_MS),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
+
+        // 参加より前から slack.exe が動いていなければ、STARTED と Active があっても始めない。
+        let unproven = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            false,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        assert!(detect(&unproven, None).is_none());
+        assert_eq!(
+            detect(
+                &with_capture(opened(vec![snap("slack.exe", "active")])),
+                None
+            ),
+            None
+        );
+
+        // 参加の行のままなら、セッションが Inactive でも終えない。
+        let mut joined = start_slack_huddle(&join);
+        let join_quiet = slack_huddle(
+            SlackLineKind::Join,
+            SLACK_JOIN_AT,
+            true,
+            Some("PENDING"),
+            vec![snap("slack.exe", "inactive")],
+        );
+        assert_eq!(
+            joined.observe(&join_quiet, None, 6_000 + DEFAULT_END_GRACE_MS),
+            None
+        );
+        assert_eq!(joined.phase(), Phase::Active(MeetingApp::SlackHuddle));
+    }
+
+    /// 読み残しと、60 秒以内の読み取り失敗では、退出を保留したハドルを終えない。
+    /// 60 秒を過ぎて信号が無ければ、退出の行で終える。
+    // [MTG-050][MTG-064][MTG-008]
+    #[test]
+    fn a_failed_capture_read_does_not_end_a_held_slack_leave_until_the_hold_expires() {
+        use crate::slack_log::SlackLineKind;
+
+        let join = slack_huddle(
+            SlackLineKind::Join,
+            SLACK_JOIN_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        let leave = slack_huddle(
+            SlackLineKind::Leave,
+            SLACK_LEAVE_AT,
+            true,
+            Some("STARTED"),
+            vec![snap("slack.exe", "active")],
+        );
+        let mut tracker = start_slack_huddle(&join);
+        assert_eq!(tracker.observe(&leave, None, 6_000), None);
+
+        let partial = Observation {
+            slack: leave.slack.clone(),
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: false,
+                sessions: vec![snap("slack.exe", "inactive")],
+            }),
+            ..Observation::default()
+        };
+        assert_eq!(
+            tracker.observe(&partial, None, 8_000 + DEFAULT_END_GRACE_MS),
+            None,
+            "読み残しの Inactive では終えない"
+        );
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+
+        let failed = Observation {
+            slack: leave.slack.clone(),
+            capture: Some(CaptureSignal::failed()),
+            ..Observation::default()
+        };
+        assert_eq!(
+            tracker.observe(&failed, None, 6_000 + CAPTURE_HOLD_MS),
+            None
+        );
+        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+        assert_eq!(
+            tracker.observe(&failed, None, 6_000 + CAPTURE_HOLD_MS + 2_000),
+            None
+        );
+        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::SlackHuddle));
+        assert_eq!(
+            tracker.observe(
+                &failed,
+                None,
+                6_000 + CAPTURE_HOLD_MS + DEFAULT_END_GRACE_MS
+            ),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
     }
 
     // [MTG-055]

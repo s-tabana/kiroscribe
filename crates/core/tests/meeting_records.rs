@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use kiroscribe_core::meeting_record::{load_record, replay, FORMAT};
+use kiroscribe_core::meeting_record::{load_record, replay, RecordedSignals, FORMAT};
 
 // [MTG-058]
 #[test]
@@ -29,11 +29,45 @@ fn every_recorded_meeting_replays_as_expected() {
         );
         let events =
             replay(&record).unwrap_or_else(|err| panic!("{name} を再生できません: {err:?}"));
-        if events != record.expected {
+        let redacted = record.redacted();
+        let redacted_events = replay(&redacted)
+            .unwrap_or_else(|err| panic!("{name} の復元後を再生できません: {err:?}"));
+        if events != record.expected || redacted_events != record.expected {
             failures.push(format!(
-                "{name}（{}）\n  起きるはず: {:?}\n  起きたこと: {:?}",
-                record.description, record.expected, events
+                "{name}（{}）\n  起きるはず: {:?}\n  起きたこと: {:?}\n  復元後: {:?}",
+                record.description, record.expected, events, redacted_events
             ));
+        }
+        for (entry, redacted_entry) in record.entries.iter().zip(redacted.entries.iter()) {
+            let Some(state) = entry
+                .signals
+                .slack
+                .as_ref()
+                .and_then(|slack| slack.huddle_state.as_deref())
+            else {
+                continue;
+            };
+            let observation = entry
+                .signals
+                .to_observation(entry.at)
+                .unwrap_or_else(|err| panic!("{name} を判定の形に戻せません: {err:?}"));
+            let saved = RecordedSignals::from_observation(&observation);
+            let saved_state = saved
+                .slack
+                .as_ref()
+                .and_then(|slack| slack.huddle_state.as_deref());
+            let restored_state = redacted_entry
+                .signals
+                .to_observation(entry.at)
+                .unwrap_or_else(|err| panic!("{name} の復元後を判定の形に戻せません: {err:?}"))
+                .slack
+                .as_ref()
+                .and_then(|slack| slack.huddle_state.clone());
+            if saved_state != Some(state) || restored_state.as_deref() != Some(state) {
+                failures.push(format!(
+                    "{name} の huddleState（{state}）が保存と復元で変わる: 保存 {saved_state:?}、復元 {restored_state:?}"
+                ));
+            }
         }
     }
     assert!(
