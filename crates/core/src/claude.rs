@@ -52,6 +52,9 @@ impl Effort {
     }
 }
 
+/// AI チャットの 1 回の回答に使える出力トークンの上限（思考を含む）
+pub const CHAT_MAX_TOKENS: u32 = 16_000;
+
 #[derive(Debug, Clone)]
 pub struct MessageRequest {
     /// 長い会議の文脈を含むため、プロンプトキャッシュの対象にする
