@@ -4,7 +4,7 @@
 //! 開いているあいだは、読み取り・書き込み・削除を共有し、Slack がファイルを回すのを妨げない。
 //! 行から残すのは、参加と退出の別、`huddleState` の状態の名前、行の時刻だけ。
 //! チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てる。
-//! `huddleState` の状態の名前は、退出の行のあとに参加中を残すかの判定に使う。
+//! `huddleState` の状態の名前は、参加中の判定に使う（退出の行のあとと、マイクへの切り替えを含む）。
 
 use chrono::{Local, NaiveDate, TimeZone};
 use std::fs::{self, File, OpenOptions};
@@ -28,7 +28,7 @@ pub enum SlackLineKind {
     Join,
     /// `sh_room_leave,`
     Leave,
-    /// `huddleState` の行。状態の名前は、退出の行のあとに参加中を残すかの判定に使う。
+    /// `huddleState` の行。状態の名前は、参加中の判定に使う。
     HuddleState,
 }
 
@@ -157,8 +157,11 @@ impl SlackView {
         }
     }
 
-    /// 参加の行があり、その時刻より前から `slack.exe` が動いている。
+    /// テストだけが使う。録音セッションは見ていないものとして、参加中かを返す。
+    ///
+    /// 参加の行があり、その時刻より前から `slack.exe` が動いているときは参加中。
     /// 退出の行のあとに続ける条件は [`Self::in_huddle_with_capture`]。
+    #[cfg(test)]
     pub fn in_huddle(&self) -> bool {
         self.in_huddle_with_capture(false)
     }
@@ -270,9 +273,11 @@ impl SlackWatcher {
         }
     }
 
-    /// ログを 1 回読む。`now_ms` は調べた時刻、`slack_mic` は Slack がマイクを使っているか、
+    /// テストだけが使う。録音セッションは見ていないものとして、ログを 1 回読む。
+    ///
+    /// `now_ms` は調べた時刻、`slack_mic` は Slack がマイクを使っているか、
     /// `slack_exe_started_ms` は動いている `slack.exe` のうち最も早い起動時刻（UNIX ミリ秒。無ければ `None`）。
-    /// 録音セッションは見ていないものとして判定する。
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         now_ms: i64,
@@ -282,7 +287,7 @@ impl SlackWatcher {
         self.poll_with_capture(now_ms, slack_mic, slack_exe_started_ms, false)
     }
 
-    /// [`Self::poll`] に、slack.exe の録音セッションが Active かを足す。
+    /// ログを 1 回読む。`slack_capture_active` は、その回の読み取りで slack.exe の録音セッションが Active か。
     ///
     /// 真のときは、`huddleState` が `STARTED` の退出の行だけでは参加中をやめない。
     pub fn poll_with_capture(
@@ -373,7 +378,9 @@ impl SlackWatcher {
         let id = file_identity(&file)?;
         let chunk = read_until_last_newline(&file, 0)?;
         drop(file);
-        if !text_has_room_line(&chunk.text) {
+        // 参加の行が今のファイルに無いときは、前のファイルも読む。
+        // 前のファイル、今のファイルの順に取り込む。退出の行は今のファイルのまま残る。
+        if !text_has_join_line(&chunk.text) {
             let previous = path.with_file_name(ROTATED_FILE_NAME);
             if previous.is_file() {
                 if let Ok(previous_file) = open_shared(&previous) {
@@ -607,11 +614,11 @@ fn classify(line: &str) -> Option<SlackLineKind> {
     None
 }
 
-fn text_has_room_line(text: &str) -> bool {
+fn text_has_join_line(text: &str) -> bool {
     text.split('\n').any(|line| {
         matches!(
             classify(line.trim_end_matches('\r')),
-            Some(SlackLineKind::Join | SlackLineKind::Leave)
+            Some(SlackLineKind::Join)
         )
     })
 }
@@ -1003,6 +1010,49 @@ mod tests {
             SlackLineKind::HuddleState
         );
         fs::rename(&current, folder.path().join("moved.log")).unwrap();
+    }
+
+    /// 起動時は、今のファイルに参加の行が無いとき、前のファイルの参加と STARTED も読む。
+    /// 今のファイルの退出は残し、STARTED で録音セッションが Active の間は参加中のままにする。
+    /// 今のファイルのあとの状態の名前が STARTED でなければ、前のファイルの STARTED では残さない。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn startup_holds_a_leave_when_join_and_started_are_only_in_the_previous_file() {
+        let folder = dir();
+        let mut previous = join_line();
+        previous.push_str(&state_line_named("STARTED"));
+        fs::write(folder.path().join(ROTATED_FILE_NAME), previous).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), leave_line()).unwrap();
+
+        let mut slack = watcher(folder.path());
+        let held = slack.poll_with_capture(0, true, Some(0), true);
+        assert!(
+            held.view.in_huddle_with_capture(true),
+            "前のファイルの参加と STARTED で、今のファイルの退出を保留する"
+        );
+        assert!(
+            !held.view.in_huddle(),
+            "録音セッションを見ない判定では、退出の行で参加中をやめる"
+        );
+        assert!(held.view.slack_running_before_join);
+        assert_eq!(held.view.huddle_state.as_deref(), Some("STARTED"));
+        assert_eq!(held.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
+        assert_no_secrets(&held.view);
+
+        let mut current = leave_line();
+        current.push_str(&state_line_named("NOT_STARTED"));
+        fs::write(folder.path().join(LOG_FILE_NAME), current).unwrap();
+        let mut ended = watcher(folder.path());
+        let over = ended.poll_with_capture(0, false, Some(0), true);
+        assert!(
+            !over.view.in_huddle_with_capture(true),
+            "今のファイルの STARTED 以外は、前のファイルの STARTED より新しい"
+        );
+        assert_eq!(over.view.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert!(
+            over.view.slack_running_before_join,
+            "参加の行は前のファイルから読む"
+        );
     }
 
     /// 見つからない間は 60 秒ごとに探し、複数あるときは更新が新しいログを使う。
