@@ -4,6 +4,7 @@
 //! 開いているあいだは、読み取り・書き込み・削除を共有し、Slack がファイルを回すのを妨げない。
 //! 行から残すのは、参加と退出の別、`huddleState` の状態の名前、行の時刻だけ。
 //! チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てる。
+//! `huddleState` の状態の名前は、退出の行のあとに参加中を残すかの判定に使う。
 
 use chrono::{Local, NaiveDate, TimeZone};
 use std::fs::{self, File, OpenOptions};
@@ -27,7 +28,7 @@ pub enum SlackLineKind {
     Join,
     /// `sh_room_leave,`
     Leave,
-    /// `huddleState` の行。判定には使わない。
+    /// `huddleState` の行。状態の名前は、退出の行のあとに参加中を残すかの判定に使う。
     HuddleState,
 }
 
@@ -157,13 +158,27 @@ impl SlackView {
     }
 
     /// 参加の行があり、その時刻より前から `slack.exe` が動いている。
+    /// 退出の行のあとに続ける条件は [`Self::in_huddle_with_capture`]。
     pub fn in_huddle(&self) -> bool {
-        self.mode == SlackMode::Log
-            && self.slack_running_before_join
-            && self
-                .room
-                .as_ref()
-                .is_some_and(|line| line.kind == SlackLineKind::Join)
+        self.in_huddle_with_capture(false)
+    }
+
+    /// 参加中か。
+    ///
+    /// 参加の行があり、その時刻より前から slack.exe が動いているときは参加中。
+    /// 退出の行があっても、`huddleState` が `STARTED` で `slack_capture_active` が真のときは参加中。
+    /// 録音セッションの信号が無いとき、`STARTED` でないとき、slack.exe が動いていないときは、退出の行で参加中ではない。
+    pub fn in_huddle_with_capture(&self, slack_capture_active: bool) -> bool {
+        if self.mode != SlackMode::Log || !self.slack_running_before_join {
+            return false;
+        }
+        match self.room.as_ref().map(|line| line.kind) {
+            Some(SlackLineKind::Join) => true,
+            Some(SlackLineKind::Leave) => {
+                slack_capture_active && self.huddle_state.as_deref() == Some("STARTED")
+            }
+            _ => false,
+        }
     }
 
     pub fn uses_microphone(&self) -> bool {
@@ -212,6 +227,8 @@ pub struct SlackWatcher {
     last_line: Option<SlackKept>,
     huddle_state: Option<String>,
     slack_running_before_join: bool,
+    /// 最後に受けた参加の行の時刻（UNIX ミリ秒）。退出では消さない。
+    join_at_ms: Option<i64>,
     mic_since_ms: Option<i64>,
 }
 
@@ -248,31 +265,57 @@ impl SlackWatcher {
             last_line: None,
             huddle_state: None,
             slack_running_before_join: false,
+            join_at_ms: None,
             mic_since_ms: None,
         }
     }
 
     /// ログを 1 回読む。`now_ms` は調べた時刻、`slack_mic` は Slack がマイクを使っているか、
     /// `slack_exe_started_ms` は動いている `slack.exe` のうち最も早い起動時刻（UNIX ミリ秒。無ければ `None`）。
+    /// 録音セッションは見ていないものとして判定する。
     pub fn poll(
         &mut self,
         now_ms: i64,
         slack_mic: bool,
         slack_exe_started_ms: Option<i64>,
     ) -> SlackUpdate {
+        self.poll_with_capture(now_ms, slack_mic, slack_exe_started_ms, false)
+    }
+
+    /// [`Self::poll`] に、slack.exe の録音セッションが Active かを足す。
+    ///
+    /// 真のときは、`huddleState` が `STARTED` の退出の行だけでは参加中をやめない。
+    pub fn poll_with_capture(
+        &mut self,
+        now_ms: i64,
+        slack_mic: bool,
+        slack_exe_started_ms: Option<i64>,
+        slack_capture_active: bool,
+    ) -> SlackUpdate {
         let mut flags = PollFlags::default();
         if self.ensure_path(now_ms) {
             // 読めなかったときは、開いたファイルを閉じたうえで、前の位置のまま次の回にやり直す。
-            let _ = self.read(slack_exe_started_ms, &mut flags);
+            let _ = self.read(&mut flags);
         } else {
             self.switch_to_mic(SlackFallbackReason::NotFound, &mut flags);
         }
-        self.consider_mic(now_ms, slack_mic, &mut flags);
+        self.refresh_running(slack_exe_started_ms);
+        self.consider_mic(now_ms, slack_mic, slack_capture_active, &mut flags);
         SlackUpdate {
             view: self.view(),
             switched_to_microphone: flags.switched,
             returned_to_log: flags.returned_to_log,
         }
+    }
+
+    /// 参加の行より前から、いま動いている slack.exe があるかを付け直す。
+    ///
+    /// 調査のたびに見る。プロセス一覧が取れない回は、動いていないものとして扱う。
+    fn refresh_running(&mut self, slack_started_ms: Option<i64>) {
+        let Some(join_at) = self.join_at_ms else {
+            return;
+        };
+        self.slack_running_before_join = slack_started_ms.is_some_and(|started| started < join_at);
     }
 
     fn view(&self) -> SlackView {
@@ -315,22 +358,17 @@ impl SlackWatcher {
         }
     }
 
-    fn read(&mut self, slack_started_ms: Option<i64>, flags: &mut PollFlags) -> io::Result<()> {
+    fn read(&mut self, flags: &mut PollFlags) -> io::Result<()> {
         let path = self.path.clone().expect("ログのパスがある");
         if !self.caught_up {
-            self.catch_up(&path, slack_started_ms, flags)?;
+            self.catch_up(&path, flags)?;
             self.caught_up = true;
             return Ok(());
         }
-        self.read_incremental(&path, slack_started_ms, flags)
+        self.read_incremental(&path, flags)
     }
 
-    fn catch_up(
-        &mut self,
-        path: &Path,
-        slack_started_ms: Option<i64>,
-        flags: &mut PollFlags,
-    ) -> io::Result<()> {
+    fn catch_up(&mut self, path: &Path, flags: &mut PollFlags) -> io::Result<()> {
         let file = open_shared(path)?;
         let id = file_identity(&file)?;
         let chunk = read_until_last_newline(&file, 0)?;
@@ -341,22 +379,17 @@ impl SlackWatcher {
                 if let Ok(previous_file) = open_shared(&previous) {
                     let previous_chunk = read_until_last_newline(&previous_file, 0)?;
                     drop(previous_file);
-                    self.ingest(&previous_chunk.text, slack_started_ms, flags);
+                    self.ingest(&previous_chunk.text, flags);
                 }
             }
         }
         self.identity = Some(id);
         self.offset = chunk.next_offset;
-        self.ingest(&chunk.text, slack_started_ms, flags);
+        self.ingest(&chunk.text, flags);
         Ok(())
     }
 
-    fn read_incremental(
-        &mut self,
-        path: &Path,
-        slack_started_ms: Option<i64>,
-        flags: &mut PollFlags,
-    ) -> io::Result<()> {
+    fn read_incremental(&mut self, path: &Path, flags: &mut PollFlags) -> io::Result<()> {
         let file = open_shared(path)?;
         let id = file_identity(&file)?;
         let len = file.metadata()?.len();
@@ -372,7 +405,7 @@ impl SlackWatcher {
                         drop(previous_file);
                         // 新しいファイルを読む前に位置を進める。ここで失敗しても、残りを二度読まない。
                         self.offset = next_offset;
-                        self.ingest(&rest, slack_started_ms, flags);
+                        self.ingest(&rest, flags);
                     }
                 }
             }
@@ -380,27 +413,27 @@ impl SlackWatcher {
             drop(file);
             self.identity = Some(id);
             self.offset = chunk.next_offset;
-            self.ingest(&chunk.text, slack_started_ms, flags);
+            self.ingest(&chunk.text, flags);
             return Ok(());
         }
         let chunk = read_until_last_newline(&file, self.offset)?;
         drop(file);
         self.identity = Some(id);
         self.offset = chunk.next_offset;
-        self.ingest(&chunk.text, slack_started_ms, flags);
+        self.ingest(&chunk.text, flags);
         Ok(())
     }
 
-    fn ingest(&mut self, text: &str, slack_started_ms: Option<i64>, flags: &mut PollFlags) {
+    fn ingest(&mut self, text: &str, flags: &mut PollFlags) {
         for line in text.split('\n') {
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
-                self.ingest_line(line, slack_started_ms, flags);
+                self.ingest_line(line, flags);
             }
         }
     }
 
-    fn ingest_line(&mut self, line: &str, slack_started_ms: Option<i64>, flags: &mut PollFlags) {
+    fn ingest_line(&mut self, line: &str, flags: &mut PollFlags) {
         let Some(kind) = classify(line) else {
             return;
         };
@@ -412,12 +445,11 @@ impl SlackWatcher {
                         at_text: Some(text),
                     };
                     if kind == SlackLineKind::Join {
-                        let running = slack_started_ms.is_some_and(|started| started < at_ms);
-                        self.accept_join(kept, running, flags);
+                        self.accept_join(kept, at_ms, flags);
                     } else if self.mode == SlackMode::Log {
+                        // 参加より前から動いている印は消さない。調査のたびに付け直す。
                         self.room = Some(kept.clone());
                         self.last_line = Some(kept);
-                        self.slack_running_before_join = false;
                     } else {
                         self.last_line = Some(kept);
                     }
@@ -446,7 +478,7 @@ impl SlackWatcher {
         }
     }
 
-    fn accept_join(&mut self, kept: SlackKept, running: bool, flags: &mut PollFlags) {
+    fn accept_join(&mut self, kept: SlackKept, at_ms: i64, flags: &mut PollFlags) {
         if self.mode == SlackMode::Microphone {
             flags.returned_to_log = true;
         }
@@ -454,7 +486,7 @@ impl SlackWatcher {
         self.reason = None;
         self.room = Some(kept.clone());
         self.last_line = Some(kept);
-        self.slack_running_before_join = running;
+        self.join_at_ms = Some(at_ms);
         self.mic_since_ms = None;
     }
 
@@ -468,12 +500,18 @@ impl SlackWatcher {
         flags.switched = Some(reason);
     }
 
-    fn consider_mic(&mut self, now_ms: i64, slack_mic: bool, flags: &mut PollFlags) {
+    fn consider_mic(
+        &mut self,
+        now_ms: i64,
+        slack_mic: bool,
+        slack_capture_active: bool,
+        flags: &mut PollFlags,
+    ) {
         if self.mode != SlackMode::Log {
             self.mic_since_ms = None;
             return;
         }
-        if self.view().in_huddle() || !slack_mic {
+        if self.view().in_huddle_with_capture(slack_capture_active) || !slack_mic {
             self.mic_since_ms = None;
             return;
         }
@@ -1105,6 +1143,94 @@ mod tests {
             .poll(50_000 + MIC_FALLBACK_MS, true, Some(0))
             .view
             .uses_microphone());
+    }
+
+    fn state_line_named(name: &str) -> String {
+        format!(
+            "[11/28/26, 13:30:00:000] info: [HUDDLES] updateActiveHuddleReference huddleState {name}, substate OTHER\n"
+        )
+    }
+
+    /// 退出の行だけでは、huddleState が STARTED で録音セッションが Active の間は参加中のままにする。
+    /// STARTED でなくなると、録音セッションが Active でも参加中をやめる。
+    // [MTG-050][MTG-053]
+    #[test]
+    fn a_leave_line_keeps_the_huddle_only_while_started_and_capturing() {
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        fs::write(&log, join_line()).unwrap();
+        let mut slack = watcher(folder.path());
+        assert!(slack.poll(0, false, Some(0)).view.in_huddle());
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_named("STARTED").as_bytes())
+            .unwrap();
+        file.write_all(leave_line().as_bytes()).unwrap();
+        drop(file);
+
+        let held = slack.poll_with_capture(2_000, true, Some(0), true);
+        assert!(held.view.in_huddle_with_capture(true));
+        assert!(
+            !held.view.in_huddle(),
+            "録音セッションが無いときは退出で参加中をやめる"
+        );
+        assert!(held.view.slack_running_before_join);
+        assert_eq!(held.view.huddle_state.as_deref(), Some("STARTED"));
+        assert_eq!(held.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
+        assert_eq!(
+            slack
+                .poll_with_capture(2_000 + MIC_FALLBACK_MS, true, Some(0), true)
+                .view
+                .mode,
+            SlackMode::Log,
+            "参加中とみなす間は、マイクの使用が続いてもマイクの判定に切り替えない"
+        );
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_named("NOT_STARTED").as_bytes())
+            .unwrap();
+        drop(file);
+        let ended = slack.poll_with_capture(4_000 + MIC_FALLBACK_MS, false, Some(0), true);
+        assert!(!ended.view.in_huddle_with_capture(true));
+        assert_eq!(ended.view.huddle_state.as_deref(), Some("NOT_STARTED"));
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_named("STARTED").as_bytes())
+            .unwrap();
+        drop(file);
+        let quiet = slack.poll_with_capture(6_000 + MIC_FALLBACK_MS, true, Some(0), false);
+        assert!(!quiet.view.in_huddle_with_capture(false));
+        assert_eq!(
+            slack
+                .poll_with_capture(6_000 + MIC_FALLBACK_MS * 2, true, Some(0), false)
+                .view
+                .mode,
+            SlackMode::Microphone,
+            "録音セッションが Active でなければ、退出のあとマイクの判定に切り替える"
+        );
+    }
+
+    /// 退出の行が無くても、slack.exe が居なくなれば参加中をやめる。
+    /// 同じ起動のプロセスがすぐ戻れば、参加中に戻す。
+    // [MTG-050]
+    #[test]
+    fn a_stopped_slack_process_ends_the_huddle_without_a_leave_line() {
+        let folder = dir();
+        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        let mut slack = watcher(folder.path());
+        assert!(slack.poll(0, false, Some(0)).view.in_huddle());
+
+        let gone = slack.poll(2_000, false, None);
+        assert!(!gone.view.in_huddle());
+        assert!(!gone.view.slack_running_before_join);
+
+        let back = slack.poll(4_000, false, Some(0));
+        assert!(back.view.in_huddle(), "同じ起動のプロセスが戻れば続ける");
+
+        let restarted = slack.poll(6_000, false, Some(i64::MAX));
+        assert!(!restarted.view.in_huddle());
+        assert!(!restarted.view.slack_running_before_join);
     }
 
     /// ログの読み取りは PC の中だけ行い、通信の部品を使わない。
