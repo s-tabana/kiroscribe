@@ -70,8 +70,13 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
         },
     );
     if let Some(taken) = taken {
-        finish_stop(app, taken, StopReason::CheckUnanswered).await;
-        stopped_unanswered(app, &step);
+        finish_stop(app, taken, StopReason::CheckUnanswered, |_| {
+            show_stopped_unanswered(app, &step);
+        })
+        .await;
+        // 録音のあいだにタイトルを直していたら、いまのタイトルで通知する
+        let title = note_title(app, &step.note_id);
+        notify(app, &unanswered_message(&title));
     }
 }
 
@@ -87,11 +92,10 @@ fn ask(app: &AppHandle, step: &CheckStep) {
     );
 }
 
-/// 答えがなく止めた録音の保存が終わった: ポップアップと Windows の通知で知らせる。
-fn stopped_unanswered(app: &AppHandle, step: &CheckStep) {
+/// 答えがなく止めた録音の保存が終わった: ポップアップで知らせる。
+fn show_stopped_unanswered(app: &AppHandle, step: &CheckStep) {
     // 録音のあいだにタイトルを直していたら、いまのタイトルを出す
     let title = note_title(app, &step.note_id);
-    notify(app, &unanswered_message(&title));
     show_popup(
         app,
         PopupPayload::StoppedUnanswered {
@@ -136,9 +140,11 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
         );
         match recorder.take_for_answer(&note_id, deadline).await {
             Answer::Applied(taken) => {
-                let stopped = finish_stop(&app, taken, StopReason::CheckStop).await;
-                // 保存が終わってから、ポップアップを停止の表示にする
-                popup_recording_stopped(&app, &stopped.note_id);
+                finish_stop(&app, taken, StopReason::CheckStop, |stopped| {
+                    // 保存が終わってから、ポップアップを停止の表示にする
+                    popup_recording_stopped(&app, &stopped.note_id);
+                })
+                .await;
                 return Ok(());
             }
             Answer::Stale { note_busy } => note_busy,

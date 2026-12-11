@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::error::{CoreError, Result};
+use crate::error::{CoreError, ErrorKind, Result};
 
 /// 使い方（Markdown のファイル）の取得元
 pub const RAW_BASE_URL: &str = "https://raw.githubusercontent.com";
@@ -170,10 +170,12 @@ impl HelpClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(CoreError::Http(format!(
-                "GitHub から取得できませんでした（HTTP {}）",
-                status.as_u16()
-            )));
+            return Err(CoreError::http_with(
+                format!("GitHub から取得できませんでした（HTTP {}）", status.as_u16()),
+                ErrorKind::Network,
+                None,
+                Some(status.as_u16()),
+            ));
         }
         Ok(response.text().await?)
     }
@@ -514,7 +516,7 @@ mod tests {
         resolve_guide(&db, "0.2.0", Ok("0.2.0 のころの使い方".into()), 1_000);
         resolve_releases(&db, "0.2.0", Ok(parse_changelog("## 0.2.0\n\n- 旧")), 1_000);
         fn offline<T>() -> Result<T> {
-            Err(CoreError::Http("オフライン".into()))
+            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None))
         }
 
         assert_eq!(resolve_guide(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
@@ -528,7 +530,12 @@ mod tests {
     fn broken_cache_is_ignored() {
         let db = Database::open_in_memory().unwrap();
         db.set_value(GUIDE_CACHE_KEY, "{壊れた JSON").unwrap();
-        let guide = resolve_guide(&db, VERSION, Err(CoreError::Http("オフライン".into())), 1_000);
+        let guide = resolve_guide(
+            &db,
+            VERSION,
+            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None)),
+            1_000,
+        );
         assert_eq!(guide.source, ContentSource::Bundled);
     }
 

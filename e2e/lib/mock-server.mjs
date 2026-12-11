@@ -1,7 +1,7 @@
 // E2E テスト用の模擬サーバー。アプリが外部と通信する先を、1 つの HTTP サーバーで肩代わりする。
 //
 //   /openai/v1/audio/transcriptions   OpenAI の文字起こし
-//   /anthropic/v1/messages            Anthropic の Messages API（SSE のストリーミング）
+//   /anthropic/v1/messages            Anthropic の Messages API（SSE と JSON）
 //   /github-raw/...                   使い方（raw.githubusercontent.com）
 //   /github-api/...                   リリース一覧（api.github.com）
 //   /update/latest.json・/update/files/...   アプリ内更新の配布元
@@ -225,6 +225,7 @@ export class MockServer {
       /**
        * 応答を決める関数。リクエストの本文（JSON）を受け取り、次のどちらかを返す:
        * - ストリーミングの応答（streamMessage の reply）
+       * - { json, hold? } … 相棒に返す JSON。hold を指定したときは、解決してから応答する
        * - { status, body? } … HTTP のエラー
        */
       reply: (body) =>
@@ -400,7 +401,14 @@ export class MockServer {
       return sendJson(res, reply.status, reply.body ?? ANTHROPIC_ERRORS[reply.status] ?? fallback);
     }
     if (!body.stream) {
-      return sendJson(res, 400, anthropicError("invalid_request_error", "模擬サーバーは stream: true だけに対応しています"));
+      if (reply.json === undefined) {
+        return sendJson(res, 400, anthropicError("invalid_request_error", "模擬サーバーに JSON の応答が設定されていません"));
+      }
+      if (reply.hold) await reply.hold;
+      return sendJson(res, 200, {
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: JSON.stringify(reply.json) }],
+      });
     }
     return streamMessage(res, body.model, reply);
   }

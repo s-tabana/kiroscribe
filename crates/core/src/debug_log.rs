@@ -10,11 +10,13 @@
 //! - API キー・文字起こし・メモ・議事録・チャットの本文・音声・AI に送った内容と返ってきた内容・ローカルのパス・利用者名・外部由来の自由記述エラー本文は書かない
 //! - 文字列を整形する場合は、[`sanitize_text`] で API キーの書式をマスク処理してから [`MAX_TEXT_CHARS`] 文字までに切る
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -430,7 +432,13 @@ struct Writer {
 }
 
 /// デバッグ用のログ。アプリに 1 つ置き、どのスレッドからでも書ける。
+/// `Clone` は同じ内部状態（ロック・出力先）を共有する。
+#[derive(Clone)]
 pub struct DebugLog {
+    inner: Arc<DebugLogInner>,
+}
+
+struct DebugLogInner {
     dir: PathBuf,
     writer: Mutex<Writer>,
     /// 「詳しい記録」を続ける期限（UNIX ミリ秒）。0 ならオフ
@@ -440,6 +448,29 @@ pub struct DebugLog {
     expired: AtomicI64,
 }
 
+/// 既存のログファイルから読み取った、前回起動の要約。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousSessionSummary {
+    /// 前回起動の `app.started` の時刻（保持期間のファイルに残っていれば）
+    pub prev_started_at: Option<String>,
+    /// 前回起動で最後に記録された既知イベント名
+    pub last_event: Option<String>,
+    /// 前回起動で最後に記録されたイベントの時刻（RFC 3339）
+    pub last_event_at: Option<String>,
+    /// 前回起動で完了せずに残っていた処理の区分
+    pub active_work: Vec<ActiveWorkKind>,
+    /// 前回起動に `app.exit` が記録されていたか
+    pub ended_with_exit: bool,
+    /// 前回起動に `app.panic` が記録されていたか
+    pub had_panic: bool,
+    /// 前回起動で `app.session_ending`（`query` または `ending`）を受け、取り消されていなかったか
+    pub had_session_ending: bool,
+    /// 前回起動で 1 日のログ上限（`log.file.full`）に達していたか
+    pub hit_log_full: bool,
+    /// 前回起動が `update.installing`（失敗・見送りなし）のまま終わっていたか
+    pub ended_with_update_installing: bool,
+}
+
 impl DebugLog {
     /// `dir`（ふつうはアプリのデータ保存先の `logs/`）にログを書く。フォルダを作る。
     /// 古いファイルは、最初の 1 行を書くとき（と、日付が変わったとき）に消す。
@@ -447,30 +478,33 @@ impl DebugLog {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self {
-            dir,
-            writer: Mutex::new(Writer {
-                day: None,
-                size: 0,
-                capped: false,
+            inner: Arc::new(DebugLogInner {
+                dir,
+                writer: Mutex::new(Writer {
+                    day: None,
+                    size: 0,
+                    capped: false,
+                }),
+                verbose_until: AtomicI64::new(0),
+                expired: AtomicI64::new(0),
             }),
-            verbose_until: AtomicI64::new(0),
-            expired: AtomicI64::new(0),
         })
     }
 
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.inner.dir
     }
 
     /// 「詳しい記録」の期限を決める（`None` ならオフ）。
     pub fn set_verbose_until(&self, until_ms: Option<i64>) {
-        self.verbose_until
+        self.inner
+            .verbose_until
             .store(until_ms.unwrap_or(0), Ordering::SeqCst);
     }
 
     /// 「詳しい記録」の期限（`now_ms` の時点でオフなら `None`）。
     pub fn verbose_until(&self, now_ms: i64) -> Option<i64> {
-        let until = self.verbose_until.load(Ordering::SeqCst);
+        let until = self.inner.verbose_until.load(Ordering::SeqCst);
         (until > now_ms).then_some(until)
     }
 
@@ -479,12 +513,48 @@ impl DebugLog {
         self.record_at(Local::now(), event);
     }
 
+    /// パニックフックから呼ぶ書き込み。
+    /// 同一スレッドが書き込みロックを保持したままパニックした場合にデッドロックしないよう、
+    /// 短い待機付きの `try_lock` を使い、毒化されたロックも回復して書き込む。
+    pub fn record_panic(&self, event: LogEvent) -> bool {
+        self.record_panic_at(Local::now(), event)
+    }
+
+    pub fn record_panic_at<Tz: TimeZone>(&self, at: DateTime<Tz>, event: LogEvent) -> bool {
+        let at = at.with_timezone(&Local);
+        let mut guard = None;
+        for attempt in 0..40 {
+            match self.inner.writer.try_lock() {
+                Ok(locked) => {
+                    guard = Some(locked);
+                    break;
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    guard = Some(poisoned.into_inner());
+                    break;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if attempt < 39 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        let Some(mut writer) = guard else {
+            return false;
+        };
+        let line = event.into_line(format_time(&at));
+        self.append(&mut writer, at, line);
+        true
+    }
+
     /// 「詳しい記録」の期限が `at` までに過ぎていたら、オフに戻し、戻したこと（`log.verbose.ended`）を
     /// `at` の日のファイルに 1 行書く。戻したなら、過ぎた期限を返す（同じ期限について 1 回だけ）。
     /// アプリを止めている間に期限が過ぎたときは、起動して期限を読み込んだあとに呼ぶ。
     pub fn expire_verbose_at<Tz: TimeZone>(&self, at: DateTime<Tz>) -> Option<i64> {
         let at = at.with_timezone(&Local);
         let mut writer = self
+            .inner
             .writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -492,21 +562,21 @@ impl DebugLog {
     }
 
     fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>) -> Option<i64> {
-        let until = self.verbose_until.load(Ordering::SeqCst);
+        let until = self.inner.verbose_until.load(Ordering::SeqCst);
         if until == 0 || until > at.timestamp_millis() {
             return None;
         }
         // 書く人は writer のロックを持っているので、ここで戻せるのは 1 回だけ
-        self.verbose_until.store(0, Ordering::SeqCst);
+        self.inner.verbose_until.store(0, Ordering::SeqCst);
         let line = LogEvent::LogVerboseEnded { until_ms: until }.into_line(format_time(&at));
         self.append(writer, at, line);
-        self.expired.store(until, Ordering::SeqCst);
+        self.inner.expired.store(until, Ordering::SeqCst);
         Some(until)
     }
 
     /// 期限が過ぎてオフに戻した「詳しい記録」の期限を、1 回だけ返す（保存してある期限を消すため）。
     pub fn take_expired(&self) -> Option<i64> {
-        let until = self.expired.swap(0, Ordering::SeqCst);
+        let until = self.inner.expired.swap(0, Ordering::SeqCst);
         (until != 0).then_some(until)
     }
 
@@ -516,6 +586,7 @@ impl DebugLog {
         let at = at.with_timezone(&Local);
         let now_ms = at.timestamp_millis();
         let mut writer = self
+            .inner
             .writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -533,7 +604,7 @@ impl DebugLog {
             // 日付が変わったら（起動して最初の 1 行も）、古いファイルを消してから、その日のファイルに移る
             self.prune(day);
             writer.day = Some(day);
-            let path = self.dir.join(file_name(day));
+            let path = self.inner.dir.join(file_name(day));
             writer.size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             // 起動し直す前に上限に達していた日は、そのまま書かない（上限に達したことを書き直さない）
             writer.capped = ends_with_full_marker(&path);
@@ -564,16 +635,197 @@ impl DebugLog {
         let mut file: File = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join(file_name(day)))?;
+            .open(self.inner.dir.join(file_name(day)))?;
         file.write_all(text.as_bytes())
     }
 
     /// ログのファイル（古い順）。
     pub fn files(&self) -> Vec<PathBuf> {
-        list_files(&self.dir)
+        list_files(&self.inner.dir)
             .into_iter()
             .map(|(_, path, _)| path)
             .collect()
+    }
+
+    /// 新しい `app.started` を書く前に呼び、既存のログファイルから前回起動の終了状況と進行中だった処理を読む。
+    /// ログファイルがない、または有効な行が 1 行もなければ `None` を返す。
+    pub fn inspect_previous_session(&self) -> Option<PreviousSessionSummary> {
+        let files = list_files(&self.inner.dir);
+        if files.is_empty() {
+            return None;
+        }
+        let mut last_event: Option<String> = None;
+        let mut last_event_at: Option<String> = None;
+        let mut found_last = false;
+        let mut collected_rev: Vec<SessionProbeLine> = Vec::new();
+        let mut found_started = false;
+
+        'files: for (_, path, _) in files.into_iter().rev() {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let content = String::from_utf8_lossy(&bytes);
+            for raw_line in content.rsplit('\n') {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !found_last {
+                    if let Ok(probe) = serde_json::from_str::<SessionProbeLine>(trimmed) {
+                        found_last = true;
+                        if is_known_event(&probe.event) {
+                            last_event = Some(probe.event.clone());
+                        }
+                        last_event_at = probe.at.clone().filter(|at| is_safe_rfc3339(at));
+                        if is_session_replay_event(&probe.event) {
+                            let is_started = probe.event == "app.started";
+                            collected_rev.push(probe);
+                            if is_started {
+                                found_started = true;
+                                break 'files;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if !might_be_session_event(trimmed) {
+                    continue;
+                }
+                let Ok(probe) = serde_json::from_str::<SessionProbeLine>(trimmed) else {
+                    continue;
+                };
+                if is_session_replay_event(&probe.event) {
+                    let is_started = probe.event == "app.started";
+                    collected_rev.push(probe);
+                    if is_started {
+                        found_started = true;
+                        break 'files;
+                    }
+                }
+            }
+        }
+
+        if !found_last && collected_rev.is_empty() {
+            return None;
+        }
+
+        collected_rev.reverse();
+        let mut prev_started_at: Option<String> = None;
+        let mut ended_with_exit = false;
+        let mut had_panic = false;
+        let mut had_session_ending = false;
+        let mut hit_log_full = false;
+        let mut update_installing = false;
+        let mut enhance_notes: HashSet<String> = HashSet::new();
+        let mut chat_notes: HashSet<String> = HashSet::new();
+        let mut recording_notes: HashSet<String> = HashSet::new();
+        let mut finishing_notes: HashSet<String> = HashSet::new();
+
+        for probe in collected_rev {
+            let note_id = probe
+                .fields
+                .get("noteId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match probe.event.as_str() {
+                "app.started" => {
+                    if found_started {
+                        prev_started_at = probe.at.filter(|at| is_safe_rfc3339(at));
+                    }
+                }
+                "app.exit" => {
+                    ended_with_exit = true;
+                }
+                "app.panic" => {
+                    had_panic = true;
+                }
+                "app.session_ending" => {
+                    match probe.fields.get("phase").and_then(Value::as_str) {
+                        Some("query" | "ending") => had_session_ending = true,
+                        Some("cancelled") => had_session_ending = false,
+                        _ => {}
+                    }
+                }
+                "log.file.full" => {
+                    hit_log_full = true;
+                }
+                "ai.started" => match probe.fields.get("kind").and_then(Value::as_str) {
+                    Some("enhance") => {
+                        enhance_notes.insert(note_id);
+                    }
+                    Some("chat") => {
+                        chat_notes.insert(note_id);
+                    }
+                    _ => {}
+                },
+                "ai.finished" | "ai.cancelled" | "ai.failed" => {
+                    match probe.fields.get("kind").and_then(Value::as_str) {
+                        Some("enhance") => {
+                            enhance_notes.remove(&note_id);
+                        }
+                        Some("chat") => {
+                            chat_notes.remove(&note_id);
+                        }
+                        _ => {}
+                    }
+                }
+                "recording.started" => {
+                    finishing_notes.remove(&note_id);
+                    recording_notes.insert(note_id);
+                }
+                "recording.stopping" => {
+                    recording_notes.remove(&note_id);
+                    finishing_notes.insert(note_id);
+                }
+                "recording.stopped" => {
+                    recording_notes.remove(&note_id);
+                    finishing_notes.remove(&note_id);
+                }
+                "update.installing" => {
+                    update_installing = true;
+                }
+                "update.download_failed" | "update.install_postponed" => {
+                    update_installing = false;
+                }
+                "update.install_failed" => {
+                    update_installing = false;
+                    // Windows の更新ハンドオフ直前に app.exit を書いたあとでインストーラ起動に失敗した場合、
+                    // プロセスは継続しているため終了済み扱いを戻す
+                    ended_with_exit = false;
+                }
+                _ => {}
+            }
+        }
+
+        let mut active_work = Vec::new();
+        if !recording_notes.is_empty() {
+            active_work.push(ActiveWorkKind::Recording);
+        }
+        if !finishing_notes.is_empty() {
+            active_work.push(ActiveWorkKind::RecordingFinishing);
+        }
+        if !enhance_notes.is_empty() {
+            active_work.push(ActiveWorkKind::Enhance);
+        }
+        if !chat_notes.is_empty() {
+            active_work.push(ActiveWorkKind::Chat);
+        }
+        if update_installing {
+            active_work.push(ActiveWorkKind::UpdateInstalling);
+        }
+
+        Some(PreviousSessionSummary {
+            prev_started_at,
+            last_event,
+            last_event_at,
+            active_work,
+            ended_with_exit,
+            had_panic,
+            had_session_ending,
+            hit_log_full,
+            ended_with_update_installing: update_installing,
+        })
     }
 
     /// `today` から数えて [`KEEP_DAYS`] 日より前のファイルを消し、合計が [`MAX_TOTAL_BYTES`] を超えるなら、
@@ -581,7 +833,7 @@ impl DebugLog {
     pub fn prune(&self, today: NaiveDate) {
         let oldest_kept = today - chrono::Duration::days(KEEP_DAYS - 1);
         let mut kept = Vec::new();
-        for (day, path, size) in list_files(&self.dir) {
+        for (day, path, size) in list_files(&self.inner.dir) {
             if day < oldest_kept {
                 let _ = fs::remove_file(&path);
             } else {
@@ -598,6 +850,86 @@ impl DebugLog {
             }
         }
     }
+}
+
+/// OS 起動からの経過時間（ミリ秒）。取得できない環境では `None`。
+/// Windows の `GetTickCount64` はスリープ・休止の時間も含む。
+pub fn os_uptime_ms() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetTickCount64 は引数を持たず、システム起動からの経過ミリ秒を返す。
+        Some(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/uptime").ok()?;
+        let secs: f64 = text.split_whitespace().next()?.parse().ok()?;
+        (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as u64)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// 前回起動時と今回起動時の時刻・OS 稼働時間から、間に OS が再起動したかを判定する。
+/// 判定に必要な稼働時間が欠けている場合や時計が大きく戻された場合は `None`。
+pub fn detect_os_reboot(
+    prev_started_at_ms: i64,
+    prev_uptime_ms: Option<u64>,
+    curr_started_at_ms: i64,
+    curr_uptime_ms: Option<u64>,
+) -> Option<bool> {
+    let (prev_up, curr_up) = (prev_uptime_ms?, curr_uptime_ms?);
+    if curr_up < prev_up {
+        return Some(true);
+    }
+    if curr_started_at_ms < prev_started_at_ms {
+        return None;
+    }
+    let wall_elapsed = (curr_started_at_ms - prev_started_at_ms) as u64;
+    let uptime_delta = curr_up - prev_up;
+    // NTP の微調整やスリープ復帰の揺らぎを吸収するため 15 秒の余裕を取る
+    const TOLERANCE_MS: u64 = 15_000;
+    let boot_shifted = wall_elapsed > uptime_delta.saturating_add(TOLERANCE_MS);
+    let booted_since_prev_start = curr_up <= wall_elapsed.saturating_add(TOLERANCE_MS);
+    Some(boot_shifted && booted_since_prev_start)
+}
+
+#[derive(Deserialize)]
+struct SessionProbeLine {
+    #[serde(default)]
+    at: Option<String>,
+    event: String,
+    #[serde(default)]
+    fields: Map<String, Value>,
+}
+
+const SESSION_REPLAY_EVENTS: &[&str] = &[
+    "app.started",
+    "app.exit",
+    "app.panic",
+    "app.session_ending",
+    "log.file.full",
+    "ai.started",
+    "ai.finished",
+    "ai.cancelled",
+    "ai.failed",
+    "recording.started",
+    "recording.stopping",
+    "recording.stopped",
+    "update.installing",
+    "update.download_failed",
+    "update.install_failed",
+    "update.install_postponed",
+];
+
+fn is_session_replay_event(event: &str) -> bool {
+    SESSION_REPLAY_EVENTS.contains(&event)
+}
+
+fn might_be_session_event(line: &str) -> bool {
+    SESSION_REPLAY_EVENTS.iter().any(|ev| line.contains(ev))
 }
 
 #[derive(Deserialize)]
@@ -650,7 +982,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::error::{CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
+    use crate::error::{
+        AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+    };
 
     fn at(text: &str) -> DateTime<Local> {
         DateTime::parse_from_rfc3339(text)
@@ -686,7 +1020,10 @@ mod tests {
             at("2026-11-27T10:01:00+09:00"),
             LogEvent::UiLoaded { view: UiView::Main },
         );
-        log.record_at(at("2026-11-28T09:00:00+09:00"), LogEvent::AppExit);
+        log.record_at(
+            at("2026-11-28T09:00:00+09:00"),
+            LogEvent::AppExit { reason: None },
+        );
 
         let files = log.files();
         assert_eq!(files.len(), 2);
@@ -721,7 +1058,10 @@ mod tests {
         fs::write(dir.path().join("other.txt"), b"keep").unwrap();
 
         let log = DebugLog::open(dir.path()).unwrap();
-        log.record_at(at("2026-11-27T10:00:00+09:00"), LogEvent::AppExit);
+        log.record_at(
+            at("2026-11-27T10:00:00+09:00"),
+            LogEvent::AppExit { reason: None },
+        );
 
         let names: Vec<String> = log
             .files()
@@ -831,7 +1171,10 @@ mod tests {
         fs::write(&path, seed).unwrap();
 
         let log = DebugLog::open(dir.path()).unwrap();
-        log.record_at(at("2026-11-27T10:00:00+09:00"), LogEvent::AppExit);
+        log.record_at(
+            at("2026-11-27T10:00:00+09:00"),
+            LogEvent::AppExit { reason: None },
+        );
         log.record_at(at("2026-11-27T10:01:00+09:00"), LogEvent::LogBundleSaving);
         let size_after_cap = fs::metadata(&path).unwrap().len();
 
@@ -849,7 +1192,10 @@ mod tests {
         .unwrap();
         assert!(ends_with_full_marker(&legacy_path));
         let before = fs::metadata(&legacy_path).unwrap().len();
-        restarted.record_at(at("2026-11-28T10:05:00+09:00"), LogEvent::AppExit);
+        restarted.record_at(
+            at("2026-11-28T10:05:00+09:00"),
+            LogEvent::AppExit { reason: None },
+        );
         assert_eq!(fs::metadata(&legacy_path).unwrap().len(), before);
     }
 
@@ -1050,7 +1396,7 @@ mod tests {
                     note_id: SafeNoteId::from_raw(sample),
                     auto: None,
                     op: RecordingStartOp::LoadNote,
-                    diagnostic: ErrorDiagnostic::from_core(&CoreError::Audio(sample.to_string())),
+                    diagnostic: ErrorDiagnostic::from_core(&CoreError::audio(sample)),
                 },
             );
             // 3. 起動失敗（SQLite / IO のエラーメッセージにパスが含まれる場合）
@@ -1502,5 +1848,515 @@ mod tests {
         let after = stable_fields(&fields);
         assert_ne!(after, before);
         assert_eq!(after["captureSessions"]["sessions"][0]["name"], "other");
+    }
+
+    /// 録音開始の失敗は、操作と OS の番号だけを残し、装置のパスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn recording_start_failure_keeps_the_audio_op_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::audio_with(
+            r"自分の音声を開けません: C:\Users\taro\device",
+            AudioOp::OpenMic,
+            Some(5),
+            None,
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\device"),
+                auto: None,
+                op: RecordingStartOp::LoadNote,
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "recording.start_failed");
+        assert_eq!(line["fields"]["kind"], "audio");
+        assert_eq!(line["fields"]["audioOp"], "openMic");
+        assert_eq!(line["fields"]["osError"], 5);
+        assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("audioErrorKind").is_none(), "{line}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("device"), "{written}");
+    }
+
+    /// cpal が分けたエラーは、種類と文末の OS の番号を残し、装置のパスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn classified_audio_error_keeps_the_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::audio_with(
+            r"自分の音声を開けません: C:\Users\taro\mic is in use. (os error -2004885494)",
+            AudioOp::OpenMic,
+            Some(-2004885494),
+            Some(AudioErrorKind::DeviceBusy),
+        );
+        let diagnostic = ErrorDiagnostic::from_core(&err);
+        log.record_at(
+            now,
+            LogEvent::RecordingStartFailed {
+                note_id: SafeNoteId::from_raw("note"),
+                auto: None,
+                op: crate::debug_log_schema::RecordingStartOp::StartSession,
+                diagnostic,
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw("note"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::MicLost,
+                    Some(crate::transcript::Speaker::Me),
+                    diagnostic,
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.start_failed");
+        assert_eq!(lines[0]["fields"]["kind"], "audio");
+        assert_eq!(lines[0]["fields"]["audioOp"], "openMic");
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["event"], "recording.error");
+        assert_eq!(lines[1]["fields"]["kind"], "micLost");
+        assert_eq!(lines[1]["fields"]["cause"], "audio");
+        assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
+    }
+
+    /// ストリームの作り直しは、畳む前の cpal の種類と OS の番号を残し、装置のパスは残さない。
+    /// 既定の装置が変わったときは、cpal のエラーが無いのでこの二つを書かない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn a_stream_rebuild_keeps_the_cpal_kind_and_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\mic"),
+                speaker: crate::transcript::Speaker::Me,
+                reason: StreamRebuildReason::StreamError,
+                ok: true,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004885494),
+            },
+        );
+        log.record_at(
+            now,
+            LogEvent::RecordingStreamRebuilt {
+                note_id: SafeNoteId::from_raw("note"),
+                speaker: crate::transcript::Speaker::Them,
+                reason: StreamRebuildReason::DefaultDeviceChanged,
+                ok: true,
+                audio_error_kind: None,
+                os_error: None,
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["event"], "recording.stream_rebuilt");
+        assert_eq!(lines[0]["fields"]["speaker"], "me");
+        assert_eq!(lines[0]["fields"]["reason"], "streamError");
+        assert_eq!(lines[0]["fields"]["ok"], true);
+        assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
+        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["noteId"], "invalid");
+        assert_eq!(lines[1]["fields"]["reason"], "defaultDeviceChanged");
+        assert!(lines[1]["fields"].get("audioErrorKind").is_none(), "{written}");
+        assert!(lines[1]["fields"].get("osError").is_none(), "{written}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("in use"), "{written}");
+        assert!(!written.contains("os error"), "{written}");
+    }
+
+    /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
+    // [LOG-006][LOG-009]
+    #[test]
+    fn recording_error_keeps_the_io_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-06T12:00:00+09:00");
+        let err = CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            r"C:\Users\taro\kiroscribe.db",
+        ));
+        log.record_at(
+            now,
+            LogEvent::RecordingError {
+                note_id: SafeNoteId::from_raw(r"C:\Users\taro\kiroscribe.db"),
+                report: crate::recorder::RecordingErrorReport::from_diagnostic(
+                    crate::recorder::RecordingErrorKind::TranscriptSaveFailed,
+                    None,
+                    ErrorDiagnostic::from_core(&err),
+                ),
+            },
+        );
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "recording.error");
+        assert_eq!(line["fields"]["kind"], "transcriptSaveFailed");
+        assert_eq!(line["fields"]["cause"], "io");
+        assert_eq!(line["fields"]["ioKind"], "permissionDenied");
+        assert_eq!(line["fields"]["noteId"], "invalid");
+        assert!(line["fields"].get("reason").is_none(), "{line}");
+        assert!(!written.contains("taro"), "{written}");
+        assert!(!written.contains("kiroscribe.db"), "{written}");
+    }
+
+    /// 仕上げ中の開始判定の保留と取り消し、および終了中の見送りは、定義済みの型付きの欄だけで記録する。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn deferred_auto_record_events_write_typed_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = at("2026-12-07T12:00:00+09:00");
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordDeferred {
+                app: crate::meetings::MeetingApp::SlackHuddle,
+            },
+        );
+        for reason in [
+            DeferCancelReason::AutoRecordOff,
+            DeferCancelReason::AutoRecordEnabled,
+            DeferCancelReason::MeetingStarted,
+            DeferCancelReason::MeetingEnded,
+            DeferCancelReason::ManualRecordingStarted,
+            DeferCancelReason::AppQuit,
+            DeferCancelReason::AuthError,
+        ] {
+            log.record_at(
+                now,
+                LogEvent::MeetingAutoRecordDeferCancelled {
+                    app: crate::meetings::MeetingApp::Zoom,
+                    reason,
+                },
+            );
+        }
+        log.record_at(
+            now,
+            LogEvent::MeetingAutoRecordSkipped {
+                app: crate::meetings::MeetingApp::Teams,
+                reason: AutoRecordSkipReason::AppQuit,
+                diagnostic: None,
+            },
+        );
+
+        let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261207.log")).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 9, "{written}");
+        assert!(lines.iter().all(|line| {
+            line["v"] == LINE_VERSION && line["level"] == "info" && line["source"] == "app"
+        }));
+        assert_eq!(lines[0]["event"], "meeting.auto_record.deferred");
+        assert_eq!(lines[0]["fields"], serde_json::json!({ "app": "slackHuddle" }));
+        let expected_reasons = [
+            "autoRecordOff",
+            "autoRecordEnabled",
+            "meetingStarted",
+            "meetingEnded",
+            "manualRecordingStarted",
+            "appQuit",
+            "authError",
+        ];
+        for (index, reason) in expected_reasons.iter().enumerate() {
+            let line = &lines[index + 1];
+            assert_eq!(line["event"], "meeting.auto_record.defer_cancelled");
+            assert_eq!(
+                line["fields"],
+                serde_json::json!({ "app": "zoom", "reason": reason })
+            );
+        }
+        assert_eq!(lines[8]["event"], "meeting.auto_record.skipped");
+        assert_eq!(
+            lines[8]["fields"],
+            serde_json::json!({ "app": "teams", "reason": "appQuit" })
+        );
+    }
+
+    // [LOG-013]
+    #[test]
+    fn detect_os_reboot_covers_reboot_sleep_and_clock_jumps() {
+        let t0 = 1_770_000_000_000_i64;
+        // 稼働時間が巻き戻っていれば OS 再起動あり
+        assert_eq!(
+            detect_os_reboot(t0, Some(3_600_000), t0 + 120_000, Some(30_000)),
+            Some(true)
+        );
+        // 起動直後にアプリ開始 -> 8 時間稼働 -> 再起動 -> 新しい起動から 3 分後にアプリ開始
+        // （curr_up > prev_up だが起動時刻が前にずれており OS 再起動あり）
+        assert_eq!(
+            detect_os_reboot(
+                t0,
+                Some(120_000),
+                t0 + 8 * 3_600_000,
+                Some(180_000),
+            ),
+            Some(true)
+        );
+        // 同一起動のまま再起動（スリープを挟んでも Windows の GetTickCount64 は壁時計と同様に増える）
+        assert_eq!(
+            detect_os_reboot(
+                t0,
+                Some(3_600_000),
+                t0 + 2 * 3_600_000,
+                Some(3_600_000 + 2 * 3_600_000),
+            ),
+            Some(false)
+        );
+        // 時計を手動で 1 時間進めただけでは OS 再起動と誤認しない
+        assert_eq!(
+            detect_os_reboot(
+                t0,
+                Some(10 * 3_600_000),
+                t0 + 3_600_000,
+                Some(10 * 3_600_000 + 60_000),
+            ),
+            Some(false)
+        );
+        // 時計が大きく戻された場合は判定不能
+        assert_eq!(
+            detect_os_reboot(t0, Some(3_600_000), t0 - 60_000, Some(3_660_000)),
+            None
+        );
+        // 稼働時間が欠けていれば判定不能
+        assert_eq!(detect_os_reboot(t0, None, t0 + 60_000, Some(60_000)), None);
+        assert_eq!(detect_os_reboot(t0, Some(60_000), t0 + 60_000, None), None);
+    }
+
+    // [LOG-013]
+    #[test]
+    fn inspect_previous_session_reconstructs_exit_active_work_and_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        assert_eq!(log.inspect_previous_session(), None);
+
+        // 正常終了したセッション（ローカル時刻で日付またぎを確実に作る）
+        let local_at = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| {
+            Local
+                .with_ymd_and_hms(y, m, d, h, min, s)
+                .single()
+                .unwrap()
+        };
+        log.record_at(
+            local_at(2026, 12, 9, 23, 50, 0),
+            LogEvent::AppStarted {
+                app_version: "0.5.9".into(),
+                os: "Windows 11".into(),
+                os_build: Some("26100.1".into()),
+                arch: "x86_64",
+                autostart: true,
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 9, 23, 55, 0),
+            LogEvent::AppExit {
+                reason: Some(ExitReason::TrayQuit),
+            },
+        );
+        let clean = log.inspect_previous_session().unwrap();
+        assert!(clean.ended_with_exit);
+        assert!(clean.active_work.is_empty());
+        assert_eq!(clean.last_event.as_deref(), Some("app.exit"));
+
+        // 日付をまたいで enhance 実行中に終了記録なしで途絶えたセッション
+        let t_start = local_at(2026, 12, 9, 23, 58, 0);
+        log.record_at(
+            t_start,
+            LogEvent::AppStarted {
+                app_version: "0.5.9".into(),
+                os: "Windows 11".into(),
+                os_build: Some("26100.1".into()),
+                arch: "x86_64",
+                autostart: false,
+            },
+        );
+        let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
+        log.record_at(
+            local_at(2026, 12, 10, 0, 5, 0),
+            LogEvent::AiStarted {
+                kind: AiTaskKind::Enhance,
+                note_id: note_id.clone(),
+                model: "claude-opus-5-5",
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 0, 5, 10),
+            LogEvent::AppSessionEnding {
+                phase: SessionEndPhase::Query,
+                kind: SessionEndKind::Shutdown,
+                logoff: false,
+                close_app: false,
+                critical: false,
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 0, 5, 11),
+            LogEvent::AppSessionEnding {
+                phase: SessionEndPhase::Cancelled,
+                kind: SessionEndKind::Shutdown,
+                logoff: false,
+                close_app: false,
+                critical: false,
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 0, 5, 20),
+            LogEvent::AppPanic {
+                origin: PanicOrigin::App,
+                file: Some("src-tauri/src/ai.rs".into()),
+                line: Some(204),
+                col: Some(9),
+                thread: PanicThreadKind::TokioWorker,
+                active_work: vec![ActiveWorkKind::Enhance],
+            },
+        );
+        assert_eq!(log.files().len(), 2, "日付をまたいで 2 ファイルに分かれている");
+        // 書き込み途中で途切れた末尾行があっても、その手前の有効な行を読む
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("kiroscribe-20261210.log"))
+            .unwrap()
+            .write_all(b"{\"v\":2,\"event\":\"broken")
+            .unwrap();
+
+        let missing = log.inspect_previous_session().unwrap();
+        assert!(!missing.ended_with_exit);
+        assert_eq!(missing.prev_started_at, Some(format_time(&t_start)));
+        assert_eq!(missing.last_event.as_deref(), Some("app.panic"));
+        assert_eq!(missing.active_work, vec![ActiveWorkKind::Enhance]);
+        assert!(missing.had_panic);
+        assert!(!missing.had_session_ending, "cancelled された通知は false に戻る");
+
+        // Windows 更新の直前に app.exit を書いたあと、インストーラ起動失敗（update.install_failed）で継続した場合
+        log.record_at(
+            local_at(2026, 12, 10, 1, 0, 0),
+            LogEvent::AppStarted {
+                app_version: "0.5.9".into(),
+                os: "Windows 11".into(),
+                os_build: Some("26100.1".into()),
+                arch: "x86_64",
+                autostart: false,
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 1, 1, 0),
+            LogEvent::UpdateInstalling {
+                auto: true,
+                from: "0.5.9".into(),
+                to: "0.6.0".into(),
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 1, 1, 1),
+            LogEvent::AppExit {
+                reason: Some(ExitReason::Update),
+            },
+        );
+        log.record_at(
+            local_at(2026, 12, 10, 1, 1, 2),
+            LogEvent::UpdateInstallFailed {
+                current: "0.5.9".into(),
+                auto: true,
+                kind: UpdateFailureKind::Other,
+                cause: UpdateFailureCause::Io,
+                status: None,
+                io_kind: Some(crate::error::IoErrorKind::PermissionDenied),
+                os_error: Some(5),
+            },
+        );
+        let after_failed_update = log.inspect_previous_session().unwrap();
+        assert!(
+            !after_failed_update.ended_with_exit,
+            "update.install_failed の後は終了済み扱いを戻す"
+        );
+        assert!(!after_failed_update.ended_with_update_installing);
+    }
+
+    // [LOG-013]
+    #[test]
+    fn previous_exit_missing_omits_unknown_os_reboot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record_at(
+            at("2026-12-10T15:00:00+09:00"),
+            LogEvent::AppPreviousExitMissing {
+                prev_started_at: Some("2026-12-10T07:43:00+09:00".into()),
+                last_event: None,
+                last_event_at: None,
+                active_work: Vec::new(),
+                os_rebooted: None,
+                had_panic: false,
+                had_session_ending: false,
+            },
+        );
+
+        let entries = lines(&log.files()[0]);
+        assert_eq!(entries[0].event, "app.previous_exit_missing");
+        assert_eq!(entries[0].fields.get("osRebooted"), None);
+    }
+
+    // [LOG-013]
+    #[test]
+    fn record_panic_writes_without_deadlock_even_when_locked_or_poisoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 10, 15, 0, 0)
+            .single()
+            .unwrap();
+        let event = LogEvent::AppPanic {
+            origin: PanicOrigin::App,
+            file: Some("src-tauri/src/ai.rs".into()),
+            line: Some(10),
+            col: Some(2),
+            thread: PanicThreadKind::TokioWorker,
+            active_work: vec![ActiveWorkKind::Enhance],
+        };
+
+        assert!(log.record_panic_at(now, event.clone()));
+        let text = std::fs::read_to_string(dir.path().join("kiroscribe-20261210.log")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(line["event"], "app.panic");
+        assert_eq!(line["level"], "error");
+        assert_eq!(line["fields"]["file"], "src-tauri/src/ai.rs");
+
+        // ロックを保持したまま別の呼び出しが来てもデッドロックせず false で戻る
+        let held = log.inner.writer.lock().unwrap();
+        assert!(!log.record_panic_at(now, event.clone()));
+        drop(held);
+
+        // ロックが毒化されていても回復して書き込める
+        let log_for_poison = log.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = log_for_poison.inner.writer.lock().unwrap();
+            panic!("poison test");
+        })
+        .join();
+        assert!(log.record_panic_at(now, event));
+        let text = std::fs::read_to_string(dir.path().join("kiroscribe-20261210.log")).unwrap();
+        assert_eq!(text.lines().count(), 2);
     }
 }

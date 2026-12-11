@@ -84,11 +84,15 @@ pub(super) struct Api {
     transcription_n: AtomicUsize,
     /// 文字起こし API が応答するまでの時間
     pub transcription_delay: Mutex<Duration>,
+    pub transcription_text: Mutex<Option<String>>,
     pub claude: Mutex<ClaudeReply>,
+    companion_reply: Mutex<Option<Box<CompanionReply>>>,
     /// ログの回収の入口が返す HTTP の状態（`None` なら受け付ける）
     pub log_intake_status: Mutex<Option<u16>>,
     pub log_intake_delay: Mutex<Duration>,
 }
+
+type CompanionReply = dyn Fn(&Value) -> ResponseTemplate + Send + Sync;
 
 impl Api {
     fn new() -> Self {
@@ -96,7 +100,9 @@ impl Api {
             transcription_status: Mutex::new(None),
             transcription_n: AtomicUsize::new(0),
             transcription_delay: Mutex::new(Duration::ZERO),
+            transcription_text: Mutex::new(None),
             claude: Mutex::new(Self::default_claude()),
+            companion_reply: Mutex::new(None),
             log_intake_status: Mutex::new(None),
             log_intake_delay: Mutex::new(Duration::ZERO),
         }
@@ -110,10 +116,27 @@ impl Api {
         *self.transcription_status.lock().unwrap() = None;
         self.transcription_n.store(0, Ordering::SeqCst);
         *self.transcription_delay.lock().unwrap() = Duration::ZERO;
+        *self.transcription_text.lock().unwrap() = None;
         *self.claude.lock().unwrap() = Self::default_claude();
+        *self.companion_reply.lock().unwrap() = None;
         *self.log_intake_status.lock().unwrap() = None;
         *self.log_intake_delay.lock().unwrap() = Duration::ZERO;
     }
+
+    pub fn companion_reply(&self, reply: impl Fn(&Value) -> ResponseTemplate + Send + Sync + 'static) {
+        *self.companion_reply.lock().unwrap() = Some(Box::new(reply));
+    }
+}
+
+pub(super) fn companion_response(value: Value) -> ResponseTemplate {
+    companion_response_text(value.to_string())
+}
+
+pub(super) fn companion_response_text(text: impl AsRef<str>) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "stop_reason": "end_turn",
+        "content": [{ "type": "text", "text": text.as_ref() }]
+    }))
 }
 
 struct Transcription(Arc<Api>);
@@ -131,7 +154,9 @@ impl Respond for Transcription {
             }
             None => {
                 let n = self.0.transcription_n.fetch_add(1, Ordering::SeqCst) + 1;
-                ResponseTemplate::new(200).set_body_json(json!({ "text": format!("{TRANSCRIPT}{n}。") }))
+                let text = self.0.transcription_text.lock().unwrap();
+                let text = text.as_deref().unwrap_or(TRANSCRIPT);
+                ResponseTemplate::new(200).set_body_json(json!({ "text": format!("{text}{n}。") }))
             }
         };
         response.set_delay(delay)
@@ -165,7 +190,12 @@ fn claude_stream(chunks: &[String]) -> ResponseTemplate {
 struct Claude(Arc<Api>);
 
 impl Respond for Claude {
-    fn respond(&self, _request: &Request) -> ResponseTemplate {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] != true {
+            return self.0.companion_reply.lock().unwrap().as_ref()
+                .map_or_else(|| companion_response(json!({ "requested": false })), |reply| reply(&body));
+        }
         let reply = self.0.claude.lock().unwrap().clone();
         let response = match reply.status {
             200 => claude_stream(&reply.chunks),
@@ -628,6 +658,12 @@ impl Harness {
     pub fn meeting(&self, event: MeetingEvent) {
         let handle = self.app.handle().clone();
         tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
+    }
+
+    /// 時刻を指定して、会議の検出の結果を処理する（確認の 60 秒の経過をテストから進めるために使う）。
+    pub fn meeting_at(&self, event: MeetingEvent, now: i64) {
+        let handle = self.app.handle().clone();
+        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle_at(&handle, event, now).await });
     }
 }
 

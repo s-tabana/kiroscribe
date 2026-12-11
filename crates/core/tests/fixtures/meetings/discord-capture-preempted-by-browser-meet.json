@@ -1,0 +1,77 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [{ "app": "discord.exe", "inUse": false }] },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": {
+          "users": [
+            { "app": "chrome.exe", "inUse": true },
+            { "app": "discord.exe", "inUse": false }
+          ]
+        },
+        "browser": {
+          "processes": [
+            {
+              "exe": "chrome.exe",
+              "pid": 100,
+              "startedAt": "2026-11-29T00:00:00.000Z",
+              "helloVersion": "0.4.3",
+              "tabs": [
+                {
+                  "tabId": 1,
+                  "frames": [
+                    {
+                      "frameId": 0,
+                      "host": "meet.google.com",
+                      "micCount": 1,
+                      "connectionCount": 1,
+                      "notifiedAtMs": 10000
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": {
+          "users": [
+            { "app": "chrome.exe", "inUse": false },
+            { "app": "discord.exe", "inUse": false }
+          ]
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "discord.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": [
+    "started:discord",
+    "ended:discord",
+    "started:googleMeet",
+    "ended:googleMeet"
+  ],
+  "description": "録音していない録音セッションだけの Discord の会議が続いているあいだにブラウザの Google Meet が始まったときは、4 秒で Discord を終えて Google Meet へ切り替わる"
+}

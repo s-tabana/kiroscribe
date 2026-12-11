@@ -5,6 +5,7 @@ import {
   TRANSCRIPTION_MODEL,
   IDLE_STATUS,
   NO_UPDATE,
+  type AiKind,
   type ApiKeyStatus,
   type AudioDevice,
   type AvailableUpdate,
@@ -36,6 +37,18 @@ import { version as packageVersion } from "../../package.json";
 import bundledGuide from "../../docs/guide.md?raw";
 import bundledChangelog from "../../CHANGELOG.md?raw";
 
+/** テスト用に AI の応答の進み具合を差し替えるときの引数 */
+export interface StreamContext {
+  kind: AiKind;
+  noteId: string;
+  /** 本来流す予定の全文 */
+  text: string;
+  /** 途中の文字列を画面へ届ける（中止後は無視する） */
+  emit(delta: string): void;
+  /** cancelAi で中止されたときに abort するシグナル */
+  signal: AbortSignal;
+}
+
 interface MemoryOptions {
   /** プレビュー用のサンプルノートを入れる */
   seed?: boolean;
@@ -46,6 +59,11 @@ interface MemoryOptions {
   now?: () => number;
   /** AI 応答を流す間隔（ミリ秒）。テストでは 0 */
   streamDelayMs?: number;
+  /**
+   * テスト用に、AI 応答を流す処理を差し替える。
+   * 既定は 4 文字ずつ `streamDelayMs` 間隔で流す。中止されたときは `signal` が abort する
+   */
+  stream?: (ctx: StreamContext) => Promise<void>;
   /** アプリのバージョン（既定は package.json の値） */
   version?: string;
   /** 更新のダウンロードを 10% ずつ進める間隔（ミリ秒）。テストでは 0 */
@@ -284,8 +302,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const enhanceEvents = new Emitter<DeltaEvent>();
   const chatEvents = new Emitter<DeltaEvent>();
   const chats = new Map<string, ChatMessage[]>();
-  const cancelled = new Set<string>();
-  const running = new Set<string>();
+  const running = new Map<string, AbortController>();
   let chatId = 0;
   let lastCopied: string | null = null;
   const noteCreatedEvents = new Emitter<Note>();
@@ -453,26 +470,82 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     }
   };
 
+  /** 指定時間待つ。中止されたら待たずに例外にする */
+  const waitOrCancel = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject("中止しました");
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject("中止しました");
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
   /** 文字を少しずつ流す。中止されたら例外 */
-  const streamText = async (key: string, text: string, emit: (delta: string) => void) => {
+  const streamText = async (
+    kind: AiKind,
+    noteId: string,
+    text: string,
+    emit: (delta: string) => void,
+    signal: AbortSignal,
+  ) => {
+    if (options.stream) {
+      const safeEmit = (delta: string) => {
+        if (!signal.aborted) emit(delta);
+      };
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject("中止しました");
+          return;
+        }
+        const onAbort = () => reject("中止しました");
+        signal.addEventListener("abort", onAbort, { once: true });
+        let task: Promise<void>;
+        try {
+          task = Promise.resolve(options.stream!({ kind, noteId, text, emit: safeEmit, signal }));
+        } catch (err) {
+          signal.removeEventListener("abort", onAbort);
+          reject(signal.aborted ? "中止しました" : err);
+          return;
+        }
+        task.then(
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            if (signal.aborted) reject("中止しました");
+            else resolve();
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(signal.aborted ? "中止しました" : err);
+          },
+        );
+      });
+      return;
+    }
     const chars = Array.from(text);
     for (let i = 0; i < chars.length; i += 4) {
-      if (cancelled.has(key)) throw "中止しました";
+      if (signal.aborted) throw "中止しました";
       emit(chars.slice(i, i + 4).join(""));
       const delay = options.streamDelayMs ?? (options.demo ? 25 : 0);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await waitOrCancel(delay, signal);
     }
   };
 
-  const run = async <T,>(key: string, busy: string, task: () => Promise<T>): Promise<T> => {
+  const run = async <T,>(key: string, busy: string, task: (signal: AbortSignal) => Promise<T>): Promise<T> => {
     if (running.has(key)) throw busy;
-    running.add(key);
-    cancelled.delete(key);
+    const controller = new AbortController();
+    running.set(key, controller);
     try {
-      return await task();
+      return await task(controller.signal);
     } finally {
       running.delete(key);
-      cancelled.delete(key);
     }
   };
 
@@ -680,6 +753,26 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return extensionOpens;
     },
 
+    async getCompanionState() {
+      return { results: [], live: null };
+    },
+    async openCompanionFile() {
+      throw "ファイルが見つかりません（移動または削除された可能性があります）";
+    },
+    async openCompanionNote() {
+      throw "ノートが見つかりません";
+    },
+    async appendCompanionResult() {
+      throw "相棒の結果が見つかりません";
+    },
+    onCompanionUpdated(_cb, onReady) {
+      if (onReady) queueMicrotask(onReady);
+      return () => {};
+    },
+    onCompanionNotice() {
+      return () => {};
+    },
+
     async listAudioDevices() {
       return DEMO_DEVICES.map((d) => ({ ...d }));
     },
@@ -758,7 +851,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return stopped;
     },
     onRecordingStatus: (cb) => statusEvents.on(cb),
-    onSegment: (cb) => segmentEvents.on(cb),
+    onSegment(cb, onReady) {
+      const off = segmentEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onTranscriptBreak: (cb) => breakEvents.on(cb),
     onLevel: (cb) => levelEvents.on(cb),
     onRecordingError: (cb) => errorEvents.on(cb),
@@ -848,14 +945,14 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
 
     enhanceNote(noteId) {
-      return run(`enhance:${noteId}`, "このノートの議事録を作成中です", async () => {
+      return run(`enhance:${noteId}`, "このノートの議事録を作成中です", async (signal) => {
         const note = find(noteId);
         requireAnthropic();
         if (!note.userNotes.trim() && !(segments.get(noteId)?.length ?? 0)) {
           throw "メモも文字起こしもないため、議事録を作れません。メモを書くか録音してから試してください";
         }
         const text = demoMinutes(note);
-        await streamText(`enhance:${noteId}`, text, (delta) => enhanceEvents.emit({ noteId, delta }));
+        await streamText("enhance", noteId, text, (delta) => enhanceEvents.emit({ noteId, delta }), signal);
         const [first, ...rest] = text.split("\n");
         const t = now();
         const updated: Note = {
@@ -870,14 +967,14 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       });
     },
     async cancelAi(noteId, kind) {
-      if (running.has(`${kind}:${noteId}`)) cancelled.add(`${kind}:${noteId}`);
+      running.get(`${kind}:${noteId}`)?.abort();
     },
     onEnhanceDelta: (cb) => enhanceEvents.on(cb),
     async listChatMessages(noteId) {
       return [...(chats.get(noteId) ?? [])];
     },
     sendChatMessage(noteId, content) {
-      return run(`chat:${noteId}`, "回答を作成中です", async () => {
+      return run(`chat:${noteId}`, "回答を作成中です", async (signal) => {
         find(noteId);
         if (!content.trim()) throw "質問を入力してください";
         requireAnthropic();
@@ -889,7 +986,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         const question = add("user", content.trim());
         const answer = demoAnswer(content);
         try {
-          await streamText(`chat:${noteId}`, answer, (delta) => chatEvents.emit({ noteId, delta }));
+          await streamText("chat", noteId, answer, (delta) => chatEvents.emit({ noteId, delta }), signal);
         } catch (err) {
           // 回答をもらえなかった質問（失敗・中止）は、履歴に残さない
           chats.set(noteId, (chats.get(noteId) ?? []).filter((message) => message.id !== question.id));

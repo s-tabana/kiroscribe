@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use kiroscribe_core::debug_log::{AppFixedFile, LogEvent, StartupOp, StartupTarget};
+use kiroscribe_core::debug_log::{AppFixedFile, ExitReason, LogEvent, StartupOp, StartupTarget};
 use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::legacy;
 use kiroscribe_core::secrets::{migrate_legacy_api_keys, platform_store, SecretStore};
@@ -52,12 +52,24 @@ pub fn open_data(data_dir: &Path) -> Result<Opened, StartupFailure> {
     let first_launch = !db_path.exists();
     if first_launch {
         if let Some(legacy_db) = legacy::legacy_database_path(data_dir) {
-            legacy::migrate_database(&legacy_db, &db_path).map_err(|err| StartupFailure {
-                user_message: format!("以前のアプリ（Kiroku）のデータを引き継げませんでした: {err}"),
-                op: StartupOp::LegacyMigrate,
-                target: StartupTarget::LegacyDatabase,
-                file: Some(AppFixedFile::KiroscribeDb),
-                diagnostic: ErrorDiagnostic::from_core(&err),
+            legacy::migrate_database(&legacy_db, &db_path).map_err(|err| {
+                let (target, file) = match err.side {
+                    legacy::MigrateSide::Read => {
+                        (StartupTarget::LegacyDatabase, AppFixedFile::KirokuDb)
+                    }
+                    legacy::MigrateSide::Write => {
+                        (StartupTarget::Database, AppFixedFile::KiroscribeDb)
+                    }
+                };
+                StartupFailure {
+                    user_message: format!(
+                        "以前のアプリ（Kiroku）のデータを引き継げませんでした: {err}"
+                    ),
+                    op: StartupOp::LegacyMigrate,
+                    target,
+                    file: Some(file),
+                    diagnostic: ErrorDiagnostic::from_core(&err.source),
+                }
             })?;
         }
     }
@@ -105,6 +117,7 @@ pub fn failure_message(reason: &str) -> String {
 /// 起動時の失敗を、理由を知らせるダイアログで伝えてから、アプリを終了する。
 /// リリース用のビルドにはコンソールがないので、ダイアログを出さないと、何も表示されないまま終了してしまう。
 pub fn report_failure(app: &AppHandle, reason: &str) {
+    crate::lifecycle::set_exit_reason(app, ExitReason::StartupFailed);
     let message = failure_message(reason);
     eprintln!("{message}");
     // E2E テスト用のビルドでは、ふつうは OS のダイアログは出さずに、出そうとしたことを記録して終了する（src/e2e.rs）。
@@ -112,6 +125,12 @@ pub fn report_failure(app: &AppHandle, reason: &str) {
     #[cfg(feature = "e2e")]
     if !crate::e2e::native_startup_dialog() {
         crate::e2e::record_message_dialog(FAILURE_TITLE, &message, "error");
+        crate::debug::record(
+            app,
+            LogEvent::AppExit {
+                reason: Some(ExitReason::StartupFailed),
+            },
+        );
         std::process::exit(1);
     }
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};

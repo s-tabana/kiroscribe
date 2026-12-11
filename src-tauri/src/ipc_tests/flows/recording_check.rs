@@ -415,3 +415,79 @@ fn an_auth_error_turns_the_question_to_stopped() {
     wait_until("キーの誤りで止まる", || (h.recording_state() == "idle").then_some(()));
     wait_until("停止の表示", || (h.popup()["kind"] == "stopped").then_some(()));
 }
+
+/// 長い録音の確認による停止の仕上げ中に HTTP 401・403 が返ったときは、
+/// 自動で始めた録音ではエラーのポップアップを出し、手動の録音では停止の表示にする。
+// [TRN-014][POP-006][POP-014][POP-015]
+#[test]
+fn auth_error_during_check_finishing_shows_error_for_auto_and_stopped_for_manual() {
+    // 1. 自動で始めた録音が確認の無回答で止まる仕上げ中に HTTP 401 が返る
+    let h = Harness::new();
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    let start = now_ms();
+    h.check_at(start + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+
+    *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(1200);
+    let sent = h.transcriptions().len();
+    wait_until("確認無回答の仕上げ中 401 用の発話", || {
+        (h.transcriptions().len() > sent).then_some(())
+    });
+    h.clear_events();
+
+    h.check_at(start + 63 * MIN);
+    *h.fixture.api.transcription_status.lock().unwrap() = None;
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::ZERO;
+
+    assert_eq!(h.recording_state(), "idle");
+    let errors = h.events("recording-error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let expected_message = errors[0]["message"].as_str().unwrap();
+    assert!(expected_message.contains("HTTP 401"), "{expected_message}");
+    assert_eq!(h.popup_kinds(), [json!("finishing"), json!("error")]);
+    assert_eq!(
+        h.popup(),
+        json!({
+            "kind": "error",
+            "app": "Zoom",
+            "message": expected_message,
+        })
+    );
+    assert_eq!(h.notices().len(), 1);
+    drop(h);
+
+    // 2. 手動で始めた録音を確認の「止める」で止めた仕上げ中に HTTP 403 が返る
+    let h = Harness::new();
+    let note = h.note("手動の長い録音", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    h.check_at(now_ms() + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+
+    *h.fixture.api.transcription_status.lock().unwrap() = Some(403);
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(1200);
+    let sent = h.transcriptions().len();
+    wait_until("確認停止の仕上げ中 403 用の発話", || {
+        (h.transcriptions().len() > sent).then_some(())
+    });
+    h.clear_events();
+
+    h.answer(&note, false);
+    *h.fixture.api.transcription_status.lock().unwrap() = None;
+    *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::ZERO;
+
+    assert_eq!(h.recording_state(), "idle");
+    let errors = h.events("recording-error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0]["message"].as_str().unwrap().contains("HTTP 403"));
+    assert_eq!(h.popup_kinds(), [json!("stopped")]);
+    assert_eq!(
+        h.popup(),
+        json!({
+            "kind": "stopped",
+            "app": "Kiroscribe",
+            "noteId": note,
+            "title": "手動の長い録音",
+        })
+    );
+}

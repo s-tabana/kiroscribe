@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kiroscribe_core::debug_log::{
-    AutoDecisionReason, LogEvent, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason,
+    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause, UpdateFailureKind,
+    UpdatePostponeReason,
 };
 use kiroscribe_core::error::{extract_os_error, IoErrorKind};
 use kiroscribe_core::settings::Settings;
@@ -439,7 +440,29 @@ fn describe(update: &Update) -> AvailableUpdate {
 /// 配布元と公開鍵は `tauri.conf.json` のものを使う
 /// （E2E テスト用のビルドでは、起動の前に `e2e::prepare` が模擬の配布元と試験用の鍵に書き換えている）。
 fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<Updater> {
-    app.updater_builder().timeout(CHECK_TIMEOUT).build()
+    let builder = app.updater_builder().timeout(CHECK_TIMEOUT);
+    #[cfg(windows)]
+    let builder = {
+        let app = app.clone();
+        builder.on_before_exit(move || prepare_installer_launch(&app))
+    };
+    builder.build()
+}
+
+#[cfg(any(windows, test))]
+fn prepare_installer_launch(app: &AppHandle) {
+    // 起動に失敗しても動作を続けるため、ウィンドウと Tauri のリソースを維持する。
+    #[cfg(windows)]
+    background::set_tray_visible(app, false);
+
+    // Windows ではインストーラを起動すると RunEvent::Exit を通らずに終了する。
+    crate::debug::record(
+        app,
+        LogEvent::AppExit {
+            reason: Some(ExitReason::Update),
+        },
+    );
+    crate::lifecycle::mark_clean_exit_for_app(app, ExitReason::Update);
 }
 
 /// 起動してから最初に確認するまでの時間。
@@ -573,7 +596,7 @@ impl AutoInstallInput {
 
 /// ログに残す、いまの自動インストールの判断。
 /// ウィンドウの問い合わせは、更新の状態のロックを持たずに行う（画面の処理がロックを待たないように）。
-async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
+pub(crate) async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Option<String>) {
     let recording = app.state::<RecorderState>().busy_note_id().await.is_some();
     let (version, auto_update, version_skipped, auto_failed, downloading, downloaded) = {
         let state = app.state::<UpdateState>();
@@ -662,6 +685,7 @@ async fn auto_update_step(app: &AppHandle) {
     let Some((update, package)) = state.lock().begin_auto_install() else {
         return;
     };
+    let _work = crate::lifecycle::track_work(app, ActiveWorkKind::UpdateInstalling);
     emit_status(app, &state.lock().status());
     let current_version = app.package_info().version.to_string();
     crate::debug::record(
@@ -675,9 +699,8 @@ async fn auto_update_step(app: &AppHandle) {
     mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
-        clear_restart_markers(&app.state::<AppState>().db());
+        handle_install_failure(app, Restart::Auto, &err);
         eprintln!("更新を自動でインストールできませんでした: {err}");
-        log_failure(app, UpdateFailureStage::Install, Some(true), &err);
         let status = state.lock().fail_auto();
         emit_status(app, &status);
         let (input, version) = auto_install_input(app).await;
@@ -685,6 +708,7 @@ async fn auto_update_step(app: &AppHandle) {
         return;
     }
     // Windows ではここに来ない（インストーラの起動後にプロセスが終了する）
+    crate::lifecycle::set_exit_reason(app, ExitReason::Update);
     app.restart()
 }
 
@@ -770,6 +794,23 @@ pub fn mark_auto_restart(db: &Database, from: &str, to: &str, now_ms: i64) {
 fn clear_restart_markers(db: &Database) {
     let _ = db.delete_value(RESTART_MARKER_KEY);
     let _ = db.delete_value(AUTO_RESTART_MARKER_KEY);
+}
+
+fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_updater::Error) {
+    {
+        let state = app.state::<AppState>();
+        let db = state.db();
+        clear_restart_markers(&db);
+        crate::lifecycle::restore_running_state(app, &db);
+    }
+    log_failure(app, UpdateFailureStage::Install, Some(restart == Restart::Auto), err);
+    #[cfg(windows)]
+    {
+        background::set_tray_visible(app, true);
+        if restart == Restart::Manual {
+            background::show_main(app);
+        }
+    }
 }
 
 /// 更新の直後の起動かどうかを調べる（印は 1 回で消す。古い印では、更新の直後として扱わない）。
@@ -885,9 +926,8 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
-        clear_restart_markers(&app.state::<AppState>().db());
+        handle_install_failure(app, Restart::Manual, &err);
         state.lock().discard_package();
-        log_failure(app, UpdateFailureStage::Install, Some(false), &err);
         CommandError(install_error_message(&err))
     })
 }
@@ -899,8 +939,25 @@ pub(crate) enum UpdateFailureStage {
     Install,
 }
 
+/// ダウンロード失敗の固定の文から、HTTP の状態コードだけを取る。
+/// プラグインは `Download request failed with status: ` のあとに状態コードの表示（`404 Not Found`）を続ける。
+fn download_http_status(message: &str) -> Option<u16> {
+    const PREFIX: &str = "Download request failed with status: ";
+    let rest = message.strip_prefix(PREFIX)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 3 {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if !(after.is_empty() || after.starts_with(' ')) {
+        return None;
+    }
+    let code = digits.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
 /// プラグインのエラーから、ログ用の固定分類・ステータスコード・IO 分類・OS エラー番号を取り出す。
-/// エラー文（URL のクエリや `tempfile::PathError`・`PreviousAppNotRestored` のローカルパスを含む場合がある）は参照しない。
+/// 自由なエラー文は残さない。ダウンロード失敗の固定の接頭辞からは、状態コードの数字だけを取る。
 pub(crate) fn classify_updater_error(
     err: &tauri_plugin_updater::Error,
 ) -> (
@@ -939,7 +996,10 @@ pub(crate) fn classify_updater_error(
             };
             (cause, status, None, extract_os_error(req))
         }
-        Error::Network(_) => (UpdateFailureCause::Network, None, None, None),
+        Error::Network(message) => match download_http_status(message) {
+            Some(status) => (UpdateFailureCause::HttpStatus, Some(status), None, None),
+            None => (UpdateFailureCause::Network, None, None, None),
+        },
         Error::Minisign(_) => (UpdateFailureCause::Minisign, None, None, None),
         Error::Base64(_) => (UpdateFailureCause::Base64, None, None, None),
         Error::SignatureUtf8(_) => (UpdateFailureCause::SignatureUtf8, None, None, None),
@@ -1070,6 +1130,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     ensure_can_update(&app).await.map_err(|(_, err)| err)?;
     let updates = app.state::<UpdateState>();
     let (mut update, package) = updates.lock().begin_install().map_err(CommandError)?;
+    let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::UpdateInstalling);
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
@@ -1089,6 +1150,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     }
     // Windows ではここに来ない（インストーラの起動後にプロセスが終了する）。
     // それ以外の環境では、入れ替えたあと自分で起動し直す
+    crate::lifecycle::set_exit_reason(&app, ExitReason::Update);
     app.restart()
 }
 
@@ -1232,7 +1294,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-021][UPD-027]
+    // [UPD-021][UPD-027][UPD-030]
     #[test]
     fn a_failed_automatic_attempt_waits_for_the_next_check() {
         let mut tracker = Tracker::<&str>::new(true, None);
@@ -1581,6 +1643,75 @@ mod tests {
         assert_eq!(take_restart(&db, "0.4.0", 3_000), Some(Restart::Manual));
     }
 
+    // [UPD-015][UPD-030][LOG-003]
+    #[test]
+    fn failed_installer_launch_preserves_resources_and_clears_restart_markers() {
+        use crate::lifecycle::{self, LifecycleState};
+        use kiroscribe_core::debug_log::DebugLog;
+        use kiroscribe_core::secrets::MemorySecretStore;
+        use tauri::Listener;
+
+        struct TestResource;
+        impl tauri::Resource for TestResource {}
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DebugLog::open(dir.path()).unwrap());
+        app.manage(LifecycleState::default());
+        app.manage(AppState::new(
+            Database::open_in_memory().unwrap(),
+            Box::new(MemorySecretStore::default()),
+        ));
+        let window = tauri::WebviewWindowBuilder::new(&app, background::MAIN_LABEL, Default::default())
+            .build()
+            .unwrap();
+        let native_window = window.as_ref().window();
+        let app_resource = app.resources_table().add(TestResource);
+        let window_resource = native_window.resources_table().add(TestResource);
+        let webview_resource = window.resources_table().add(TestResource);
+        let (shown, main_shown) = std::sync::mpsc::channel();
+        app.listen_any(background::EVENT_MAIN_SHOWN, move |_| {
+            let _ = shown.send(());
+        });
+        let error = tauri_plugin_updater::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        let state = app.state::<AppState>();
+        let log = app.state::<DebugLog>();
+        crate::log_started(app.handle(), false);
+        lifecycle::on_startup_db_opened(app.handle(), &state.db(), None, false, now_ms(), None);
+        let running = lifecycle::load_run_state(&state.db()).unwrap();
+
+        for restart in [Restart::Auto, Restart::Manual] {
+            match restart {
+                Restart::Auto => mark_auto_restart(&state.db(), "0.3.0", "0.4.0", 1_000),
+                Restart::Manual => mark_restart(&state.db(), 1_000),
+            }
+            prepare_installer_launch(app.handle());
+            let clean = lifecycle::load_run_state(&state.db()).unwrap();
+            assert!(clean.clean_exit);
+            assert_eq!(clean.exit_reason, Some(ExitReason::Update));
+            let summary = log.inspect_previous_session().unwrap();
+            assert!(summary.ended_with_exit);
+            assert_eq!(summary.last_event.as_deref(), Some("app.exit"));
+
+            handle_install_failure(app.handle(), restart, &error);
+
+            let db = state.db();
+            assert_eq!(db.get_value(RESTART_MARKER_KEY).unwrap(), None);
+            assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
+            assert_eq!(lifecycle::load_run_state(&db).as_ref(), Some(&running));
+            let summary = log.inspect_previous_session().unwrap();
+            assert!(!summary.ended_with_exit);
+            assert_eq!(summary.last_event.as_deref(), Some("update.install_failed"));
+            assert!(app.resources_table().has(app_resource));
+            assert!(native_window.resources_table().has(window_resource));
+            assert!(window.resources_table().has(webview_resource));
+            assert_eq!(
+                main_shown.try_recv().is_ok(),
+                cfg!(windows) && restart == Restart::Manual,
+            );
+        }
+    }
+
     // [UPD-013][UPD-024]
     #[test]
     fn window_is_shown_on_launch_unless_started_in_the_background() {
@@ -1630,5 +1761,38 @@ mod tests {
         db.set_value(AUTO_RESTART_MARKER_KEY, "壊れた値").unwrap();
         assert_eq!(take_restart(&db, "0.3.0", 1_000), None);
         assert_eq!(db.get_value(AUTO_RESTART_MARKER_KEY).unwrap(), None);
+    }
+
+    /// ダウンロード失敗の固定の文からは、HTTP の状態コードだけを残す。
+    // [LOG-004]
+    #[test]
+    fn download_network_error_keeps_the_http_status_only() {
+        use kiroscribe_core::debug_log::{UpdateFailureCause, UpdateFailureKind};
+        use tauri_plugin_updater::Error;
+        let classified = |message: &str| classify_updater_error(&Error::Network(message.into()));
+        for (message, status) in [
+            ("Download request failed with status: 404 Not Found", 404u16),
+            ("Download request failed with status: 403 Forbidden", 403),
+            ("Download request failed with status: 503 Service Unavailable", 503),
+        ] {
+            let (kind, cause, code, io_kind, os_error) = classified(message);
+            assert_eq!(kind, UpdateFailureKind::Network, "{message}");
+            assert_eq!(cause, UpdateFailureCause::HttpStatus, "{message}");
+            assert_eq!(code, Some(status), "{message}");
+            assert_eq!(io_kind, None);
+            assert_eq!(os_error, None);
+        }
+        for message in [
+            "Download request failed with status: 99 Not Found",
+            "Download request failed with status: 4040 Not Found",
+            "Download request failed with status: 40 Not Found",
+            r"C:\Users\taro\Downloads\update (os error 5)",
+            "network is unreachable",
+        ] {
+            let (kind, cause, code, _, _) = classified(message);
+            assert_eq!(kind, UpdateFailureKind::Network, "{message}");
+            assert_eq!(cause, UpdateFailureCause::Network, "{message}");
+            assert_eq!(code, None, "{message}");
+        }
     }
 }

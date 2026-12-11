@@ -105,7 +105,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
   useEffect(() => {
     // 上にヘルプを開いている間の Esc は、ヘルプだけを閉じる
     if (helpTab) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, helpTab]);
@@ -169,7 +169,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               <ApiKeyField
                 provider="anthropic"
                 label="Anthropic（Claude）"
-                purpose="議事録の作成と AI チャットに使います"
+                purpose="議事録の作成、AI チャット、会議の相棒に使います"
                 issueUrl={API_KEY_PAGES.anthropic}
                 configured={keys?.anthropic ?? false}
                 onSaved={(status, text) => {
@@ -439,6 +439,11 @@ export function debugBundleFileName(now: Date): string {
   return `kiroscribe-debug-${date}-${two(now.getHours())}${two(now.getMinutes())}.zip`;
 }
 
+const DEBUG_LOG_EXIT_DETAILS =
+  "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。" +
+  "パニック時は、スレッド区分と進行中の処理区分を記録します。" +
+  "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。";
+
 /**
  * デバッグ用のログ: 「詳しい記録」の切り替えと、ログをまとめた zip の保存
  * （会議を自動で検出できなかった・録音が止まった などのときに、原因を調べるため）
@@ -512,10 +517,11 @@ function DebugLogSave() {
           "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）、" +
           "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
           "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）です。" +
+          DEBUG_LOG_EXIT_DETAILS +
           "ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
           "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけの実行ファイル名、" +
           "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。" +
-          "録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文は記録しません。" +
+          "録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。" +
           "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"}
       </small>
       {message && (
@@ -532,10 +538,11 @@ export const DEBUG_LOG_SUBMIT_CONFIRM =
   "デバッグ用のログを開発者に送ります。\n\n" +
   "送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
   "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n" +
+  DEBUG_LOG_EXIT_DETAILS + "\n" +
   "ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
   "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけの実行ファイル名、" +
   "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other\n" +
-  "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文\n" +
+  "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ\n" +
   "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n\n" +
   "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。\n\n" +
   "送ったログは開発者だけが見られる場所に置き、30 日で消します。\n" +

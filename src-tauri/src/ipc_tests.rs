@@ -343,6 +343,13 @@ const TEST_UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYy
 /// 模擬のランタイムの上に、製品と同じコマンドを登録したアプリを作る。
 /// 状態は、データベースと API キーを持つ `AppState` 以外を用意する（`AppState` は使う側が足す）。
 fn mock_app(update_endpoint: &str) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    mock_app_with_index_dir(update_endpoint, &index_root().join(uuid_like()))
+}
+
+fn mock_app_with_index_dir(
+    update_endpoint: &str,
+    index_dir: &Path,
+) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
     let mut context = mock_context(noop_assets());
     context.config_mut().plugins.0.insert(
         "updater".into(),
@@ -359,12 +366,12 @@ fn mock_app(update_endpoint: &str) -> (tauri::App<MockRuntime>, WebviewWindow<Mo
     app.manage(RecorderState::default());
     app.manage(AiState::default());
     app.manage(BackgroundState::default());
+    app.manage(crate::lifecycle::LifecycleState::default());
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
     app.manage(kiroscribe_core::debug_log::DebugLog::open(debug_log_dir()).expect("デバッグ用のログを用意できません"));
     // 資料の索引は、テストごとのフォルダに作る（相棒がオフのまま始める）
-    let index_dir = index_root().join(uuid_like());
-    crate::companion::setup(app.handle(), &index_dir, &kiroscribe_core::settings::Settings { companion: false, ..Default::default() }, Vec::new());
+    crate::companion::setup(app.handle(), index_dir, &kiroscribe_core::settings::Settings { companion: false, ..Default::default() }, Vec::new());
     let window = WebviewWindowBuilder::new(&app, MAIN_LABEL, Default::default())
         .build()
         .expect("模擬のウィンドウを作れません");
@@ -476,6 +483,61 @@ fn every_frontend_command_reaches_a_handler() {
     }
     let unknown = invoke(&window, "no_such_command", json!({})).unwrap_err();
     assert!(unknown.to_string().contains("not found"), "{unknown}");
+}
+
+// [IDX-001]
+#[cfg(all(windows, feature = "e2e"))]
+#[test]
+fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
+    use kiroscribe_core::search::{SearchFolder, SearchIndex, INDEX_FILE};
+    use kiroscribe_core::settings::Settings;
+
+    let (fixture, _serial) = fixture::exclusive();
+    let dir = tempfile::tempdir_in(&fixture.dir).unwrap();
+    let index_dir = dir.path().join("index");
+    let (app, window) = mock_app_with_index_dir(&format!("{}/update/latest.json", fixture.server_uri), &index_dir);
+    let db = Database::open_in_memory().unwrap();
+    let settings = db
+        .save_settings(Settings { companion: false, companion_notes: false, ..Default::default() })
+        .unwrap();
+    // 確認した実体の保存を選び直しに限定するため、索引の起動後にデータベースを登録する。
+    app.manage(AppState::new(db, Box::new(MemorySecretStore::default())));
+
+    let root = dir.path().join("Docs");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "経費の資料").unwrap();
+    let select = |path: &Path| {
+        let dialogs = fixture.file("dialogs.json");
+        std::fs::write(&dialogs, json!({ "folderPath": path }).to_string()).unwrap();
+        let status = invoke(&window, "add_search_folder", json!({}));
+        std::fs::remove_file(&dialogs).unwrap();
+        status.unwrap()
+    };
+    select(&root);
+    let settings = Settings { companion: true, ..settings };
+    invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    let ready = fixture::wait_until("選び直す前の索引", || {
+        let status = invoke(&window, "get_search_index_status", json!({})).unwrap();
+        (status["state"] == "ready" && status["files"] == 1).then_some(status)
+    });
+    let index_path = index_dir.join(INDEX_FILE);
+    let binding = || SearchIndex::open_existing(&index_path).unwrap().binding(&root).unwrap().unwrap();
+    let original_binding = binding();
+
+    let renamed = dir.path().join("docs");
+    std::fs::rename(&root, &renamed).unwrap();
+    let chosen = SearchFolder::register(&renamed).unwrap();
+    let status = select(&renamed);
+    let folders = app.state::<AppState>().db().load_search_folders().unwrap();
+    assert_eq!(folders.len(), 1);
+    let saved = serde_json::to_value(&folders[0]).unwrap();
+    assert_eq!(saved["place"]["confirmed"], serde_json::to_value(chosen.place.unwrap()).unwrap());
+    assert_eq!(saved["path"], root.to_str().unwrap());
+    assert_eq!(status["folders"], ready["folders"]);
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["updatedAt"], ready["updatedAt"]);
+    assert_eq!(binding(), original_binding);
+    crate::companion::shutdown(app.handle());
 }
 
 /// 検索のコマンドは、画面が渡す名前（query）で検索の文字を受け取り、タイトル・メモの本文・議事録・文字起こしの

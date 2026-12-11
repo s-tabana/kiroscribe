@@ -156,6 +156,7 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 - Rust: `#[test]`・`#[tokio::test]` の付いた関数の直前に続くコメント（`//`・`///`）に書きます。関数の名前は変えません。
 - vitest・node:test・E2E: `it(…)`・`test(…)` の名前の文字列に書きます（`it.each(表)("[ID] …", …)` の形も拾います）。
 - `#[ignore]`、`.skip`、`.todo` のテストは、数えません。
+  `crates/core/tests/live_api.rs` の `#[ignore = "live-api.yml で流す"]` は、専用の CI で実行するため数えます。
 - 置き場所で層を分けます。`e2e/` の下は E2E、`src-tauri/` の下は本体のコマンドの層、それ以外（`crates/`、`src/`、`scripts/`）は単体・結合です。
 
 ## 予定の仕様
