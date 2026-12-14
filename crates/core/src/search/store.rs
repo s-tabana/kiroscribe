@@ -1303,9 +1303,9 @@ mod tests {
 
         index.close().unwrap();
         // Windows では、検索用の接続が開いているとファイルを消せないことがある。消せなくても、それまでの接続からは探さない
-        let removed = remove_index_files(&path);
+        let _removed = remove_index_files(&path);
         #[cfg(unix)]
-        removed.as_ref().unwrap();
+        _removed.as_ref().unwrap();
         assert!(!reader.is_current(), "ファイルを消したら、開き直す");
         assert!(reader.search_notes(&terms(&["予算"]), &[], 8).unwrap().is_empty());
         // 接続を閉じれば消せる
