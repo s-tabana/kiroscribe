@@ -286,7 +286,7 @@ impl CoreError {
                     };
                     ErrorDiagnostic {
                         kind,
-                        sqlite_code: Some(ffi_err.extended_code),
+                        sqlite_code: Some(ffi_err.extended_code.get()),
                         ..ErrorDiagnostic::new(kind)
                     }
                 }
