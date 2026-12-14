@@ -67,6 +67,11 @@ function createStreamController() {
   };
 }
 
+/** 応答の全文をタイマーを挟まず一度に配信して完了する */
+async function immediateStream({ text, emit }: StreamContext) {
+  emit(text);
+}
+
 /** 生成が終わって議事録のツールバーが出るまで待つ */
 async function waitForMinutes() {
   await screen.findByRole("button", { name: "作り直す" }, { timeout: 3000 });
@@ -82,8 +87,7 @@ async function setup(opts: { key?: boolean; confirm?: () => boolean; stream?: (c
   const backend = createMemoryBackend({
     seed: true,
     confirm: opts.confirm ?? (() => true),
-    streamDelayMs: 0,
-    stream: opts.stream,
+    stream: opts.stream ?? immediateStream,
   });
   if (opts.key ?? true) await backend.setApiKey("anthropic", "sk-ant-test");
   render(
