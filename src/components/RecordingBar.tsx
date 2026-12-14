@@ -1,4 +1,4 @@
-import type { RecordingStatus } from "../lib/types";
+import type { CompanionLive, RecordingStatus } from "../lib/types";
 import { elapsedMs, formatElapsed } from "../lib/elapsed";
 import { useNow } from "../hooks/useNow";
 import { LevelMeter } from "./LevelMeter";
@@ -27,6 +27,8 @@ interface RecordingBarProps {
   onStop(): void;
   onTogglePanel(tab: PanelTab): void;
   onOpenRecordingNote(): void;
+  companion: CompanionLive | null;
+  onOpenSettings(): void;
 }
 
 /** ノート下部に浮かぶ録音コントロール */
@@ -36,6 +38,18 @@ export function RecordingBar(props: RecordingBarProps) {
   const running = status.state === "recording";
   const now = useNow(running && status.noteId !== null);
   const elapsed = formatElapsed(elapsedMs(status, now));
+  const companion = running && props.companion?.noteId === status.noteId ? props.companion : null;
+  const companionIndicator = companion?.status === "listening" ? (
+    <span className="companion-status" role="status">
+      相棒 聞き取り中 <span className="count">{companion.foundCount} 件</span>
+    </span>
+  ) : companion?.status === "apiKey" ? (
+    <button type="button" className="bar-button companion-status" onClick={props.onOpenSettings}>
+      相棒 停止中（API キー）
+    </button>
+  ) : companion?.status === "limit" ? (
+    <span className="companion-status" role="status">相棒 停止中（回数の上限）</span>
+  ) : null;
 
   // 録音中はボタンが多いので、パネルの切り替えはアイコンだけにする
   const compact = isThisNote && (status.state === "recording" || status.state === "paused");
@@ -76,6 +90,7 @@ export function RecordingBar(props: RecordingBarProps) {
         <button type="button" className="bar-button" onClick={props.onOpenRecordingNote}>
           そのノートを開く
         </button>
+        {companionIndicator}
       </>
     );
   } else if (status.state === "finishing") {
@@ -117,6 +132,7 @@ export function RecordingBar(props: RecordingBarProps) {
           停止
         </button>
         {panelToggles}
+        {companionIndicator}
       </>
     );
   } else {
@@ -143,7 +159,7 @@ export function RecordingBar(props: RecordingBarProps) {
   }
 
   return (
-    <div className={`recording-bar state-${isThisNote ? status.state : "idle"}`} aria-label="録音">
+    <div className={`recording-bar state-${isThisNote ? status.state : "idle"}${companion?.status ? " has-companion" : ""}`} aria-label="録音">
       {content}
     </div>
   );

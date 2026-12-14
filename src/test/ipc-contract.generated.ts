@@ -33,6 +33,9 @@ export const called = {
     ["…",0,false],
     ["…",0,true],
   ] satisfies Called<"answerRecordingCheck">[],
+  appendCompanionResult: [
+    ["…",0],
+  ] satisfies Called<"appendCompanionResult">[],
   cancelAi: [
     ["…","enhance"],
   ] satisfies Called<"cancelAi">[],
@@ -63,6 +66,9 @@ export const called = {
   getAppVersion: [
     [],
   ] satisfies Called<"getAppVersion">[],
+  getCompanionState: [
+    ["…"],
+  ] satisfies Called<"getCompanionState">[],
   getDebugLogStatus: [
     [],
   ] satisfies Called<"getDebugLogStatus">[],
@@ -111,6 +117,12 @@ export const called = {
   listTranscriptBreaks: [
     ["…"],
   ] satisfies Called<"listTranscriptBreaks">[],
+  openCompanionFile: [
+    ["…",0],
+  ] satisfies Called<"openCompanionFile">[],
+  openCompanionNote: [
+    ["…",0],
+  ] satisfies Called<"openCompanionNote">[],
   openExternal: [
     ["…"],
   ] satisfies Called<"openExternal">[],
@@ -179,6 +191,7 @@ export const called = {
 export const returned = {
   addSearchFolder: [
     null,
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
@@ -189,6 +202,9 @@ export const returned = {
   answerRecordingCheck: [
     null,
   ] satisfies Returned<"answerRecordingCheck">[],
+  appendCompanionResult: [
+    {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
+  ] satisfies Returned<"appendCompanionResult">[],
   cancelAi: [
     null,
   ] satisfies Returned<"cancelAi">[],
@@ -219,6 +235,12 @@ export const returned = {
   getAppVersion: [
     "…",
   ] satisfies Returned<"getAppVersion">[],
+  getCompanionState: [
+    {"live":null,"results":[]},
+    {"live":null,"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
+    {"live":{"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"apiKey"},"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
+    {"live":{"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
+  ] satisfies Returned<"getCompanionState">[],
   getDebugLogStatus: [
     {"verboseUntil":null},
   ] satisfies Returned<"getDebugLogStatus">[],
@@ -274,6 +296,12 @@ export const returned = {
   listTranscriptBreaks: [
     [{"id":0,"noteId":"…","round":0,"startedAt":0}],
   ] satisfies Returned<"listTranscriptBreaks">[],
+  openCompanionFile: [
+    null,
+  ] satisfies Returned<"openCompanionFile">[],
+  openCompanionNote: [
+    "…",
+  ] satisfies Returned<"openCompanionNote">[],
   openExternal: [
     null,
   ] satisfies Returned<"openExternal">[],
@@ -343,6 +371,21 @@ export const emitted = {
   onChatDelta: [
     {"delta":"…","noteId":"…"},
   ] satisfies Emitted<"onChatDelta">[],
+  onCompanionNotice: [
+    {"message":"…","openSettings":true},
+  ] satisfies Emitted<"onCompanionNotice">[],
+  onCompanionUpdated: [
+    {"badges":[],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[],"foundCount":0,"noteId":"…","revision":0,"status":null},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"apiKey"},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"searching","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"}],"foundCount":0,"noteId":"…","revision":0,"status":null},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"searching","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+    {"badges":[{"segmentId":0,"state":"searching","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
+  ] satisfies Emitted<"onCompanionUpdated">[],
   onEnhanceDelta: [
     {"delta":"…","noteId":"…"},
   ] satisfies Emitted<"onEnhanceDelta">[],
@@ -386,6 +429,7 @@ export const emitted = {
     {"done":0,"files":0,"folders":[],"revision":0,"state":"erasing","total":0,"updatedAt":null},
     {"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
     {"done":0,"files":0,"folders":[],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":null},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"erasing","total":0,"updatedAt":null},
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},

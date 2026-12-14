@@ -244,9 +244,9 @@ describe("録音: 文字起こしのパネル", () => {
     await backend.setApiKey("openai", "sk-test");
     const subscribe = backend.onSegment.bind(backend);
     const listeners: Array<(segment: Segment) => void> = [];
-    vi.spyOn(backend, "onSegment").mockImplementation((cb) => {
+    vi.spyOn(backend, "onSegment").mockImplementation((cb, onReady) => {
       listeners.push(cb);
-      return subscribe(cb);
+      return subscribe(cb, onReady);
     });
     render(
       <BackendContext.Provider value={backend}>

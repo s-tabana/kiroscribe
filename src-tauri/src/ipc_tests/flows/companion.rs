@@ -1,0 +1,692 @@
+//! 録音中の会議の相棒と、ノートに保存した結果のコマンド。
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Once};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
+use kiroscribe_core::search::Indexer;
+use kiroscribe_core::secrets::Provider;
+use kiroscribe_core::transcript::Speaker;
+use serde_json::{json, Value};
+use tauri::Manager;
+use wiremock::ResponseTemplate;
+
+use super::super::fixture::{
+    companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY, WAIT,
+};
+use crate::companion::CompanionState;
+use crate::recording::{
+    pause_recording, stop_by_user, transcript_for_test, RecorderState, RecordingState, StopReason, EVENT_SEGMENT,
+};
+
+const REQUEST: &str = "経費精算の手順を教えてください。";
+const TITLE: &str = "経費精算の手順";
+const PASSAGE: &str = "申請は月末まで。";
+
+fn judgement(target: &str) -> ResponseTemplate {
+    companion_response(json!({
+        "requested": true, "target": target, "terms": ["経費精算", "経理", "申請"], "period": "なし"
+    }))
+}
+
+fn judgements(h: &Harness) -> usize {
+    h.claude_requests()
+        .iter()
+        .filter(|body| body["max_tokens"] == JUDGE_MAX_TOKENS)
+        .count()
+}
+
+fn selections(h: &Harness) -> usize {
+    h.claude_requests()
+        .iter()
+        .filter(|body| body["max_tokens"] != JUDGE_MAX_TOKENS)
+        .count()
+}
+
+fn utter(h: &Harness, speaker: Speaker, text: &str) {
+    tauri::async_runtime::block_on(transcript_for_test(h.app.handle(), speaker, text));
+}
+
+fn view(h: &Harness, note: &str) -> Value {
+    h.ok("get_companion_state", json!({ "noteId": note }))
+}
+
+fn wait_badge(h: &Harness, note: &str, state: &str) -> Value {
+    wait_until(&format!("{state} のバッジ"), || {
+        view(h, note)["live"]["badges"]
+            .as_array()?
+            .iter()
+            .find(|badge| badge["state"] == state)
+            .cloned()
+    })
+}
+
+fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir_in(&h.fixture.dir).unwrap();
+    let search = dir.path().join("経理");
+    std::fs::create_dir(&search).unwrap();
+    let file = search.join(format!("{TITLE}.txt"));
+    std::fs::write(&file, PASSAGE).unwrap();
+    let dialogs = h.fixture.file("dialogs.json");
+    std::fs::write(&dialogs, json!({ "folderPath": search }).to_string()).unwrap();
+    h.ok("add_search_folder", json!({}));
+    std::fs::remove_file(dialogs).unwrap();
+    h.save_settings(|settings| settings.companion = false);
+    h.save_settings(|settings| settings.companion = true);
+    wait_until("資料の索引", || {
+        (h.ok("get_search_index_status", json!({}))["files"] == 1).then_some(())
+    });
+    (dir, file)
+}
+
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012]
+#[test]
+fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
+    let h = Harness::new();
+    let (_dir, file) = folder(&h);
+    let note = h.note("会議の題名", "既存のメモ");
+    h.ok("start_recording", json!({ "noteId": note }));
+    utter(&h, Speaker::Me, "同じノートの前の発言です。");
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement("精算方法")
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": [] }))
+                .set_delay(Duration::from_millis(250))
+        }
+    });
+    let question = format!("{REQUEST} https://example.test/manual?code=private-value");
+    utter(&h, Speaker::Them, &question);
+    wait_badge(&h, &note, "searching");
+    let badge = wait_badge(&h, &note, "found");
+    let result = &badge["result"];
+    assert_eq!(result["title"], TITLE);
+    assert_eq!(result["source"], "folder");
+    assert_eq!(result["location"], file.to_str().unwrap());
+    assert_eq!(result["utterance"], question);
+    assert_eq!(result["passage"], PASSAGE);
+    assert_eq!(view(&h, &note)["live"]["foundCount"], 1);
+    let args = json!({ "noteId": note, "segmentId": result["segmentId"] });
+
+    assert_eq!(h.ok("open_companion_file", args.clone()), Value::Null);
+    let opened = std::fs::read_to_string(h.fixture.file("opened-folders.log")).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(opened.lines().last().unwrap()).unwrap(),
+        std::fs::canonicalize(&file).unwrap()
+    );
+    assert!(h.call("open_companion_note", args.clone()).is_err());
+    let wrong_note = h.note("別のノート", "");
+    assert!(h
+        .call(
+            "open_companion_file",
+            json!({ "noteId": wrong_note, "segmentId": result["segmentId"], "path": file })
+        )
+        .is_err());
+    let memo = h.ok("append_companion_result", args.clone());
+    assert_eq!(
+        memo["userNotes"],
+        format!("既存のメモ\n- {TITLE}: {}", file.display())
+    );
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        h.call("open_companion_file", args).unwrap_err(),
+        "ファイルが見つかりません（移動または削除された可能性があります）"
+    );
+
+    h.fixture
+        .api
+        .companion_reply(|_| companion_response(json!({ "requested": false })));
+    utter(&h, Speaker::Me, "手順の資料を参照しますよね？");
+    wait_until("求めていない判定", || {
+        h.debug_log_events("companion.finished")
+            .last()
+            .filter(|line| line["fields"]["outcome"] == "notRequested")
+            .cloned()
+    });
+    assert_eq!(
+        view(&h, &note)["live"]["badges"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(judgements(&h), 2, "候補でない直前の発言では判定しない");
+    assert_eq!(selections(&h), 1, "検索語が必要な判定からだけ選択する");
+    let sent = h.claude_requests();
+    assert!(sent[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("同じノートの前の発言です。"));
+    let sent = serde_json::to_string(&sent).unwrap();
+    assert!(!sent.contains("private-value"));
+    let full_path = serde_json::to_string(&file).unwrap();
+    assert!(!sent.contains(full_path.trim_matches('"')));
+    assert!(h.requests("").iter().all(|request| {
+        ["/anthropic/v1/messages", "/openai/v1/audio/transcriptions"].contains(&request.url.path())
+    }));
+
+    h.ok("stop_recording", json!({}));
+    assert_eq!(
+        view(&h, &note),
+        json!({ "live": null, "results": [result] })
+    );
+    assert_eq!(h.debug_log_events("companion.started").len(), 3);
+    assert_eq!(h.debug_log_events("companion.suggested").len(), 1);
+    assert_eq!(
+        h.debug_log_events("companion.stopped").last().unwrap()["fields"]["reason"],
+        "recordingStopped"
+    );
+    let out = h.fixture.file("companion-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(out).unwrap()).unwrap();
+    let environment: Value =
+        serde_json::from_reader(zip.by_name("environment.json").unwrap()).unwrap();
+    assert_eq!(environment["settings"]["companion"], true);
+    assert_eq!(
+        environment["settings"]["companionModel"],
+        "claude-haiku-5-5"
+    );
+    let mut log = String::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        if entry.name().unwrap().starts_with("logs/") {
+            entry.read_to_string(&mut log).unwrap();
+        }
+    }
+    assert!(log.contains("companion.suggested") && log.contains("companion.finished"));
+    for secret in [
+        TITLE,
+        PASSAGE,
+        &question,
+        ANTHROPIC_KEY,
+        OPENAI_KEY,
+        "private-value",
+        "精算方法",
+    ] {
+        assert!(!log.contains(secret), "ログに本文が入っています");
+    }
+}
+
+// [CMP-001][CMP-002][CMP-038][SET-005]
+#[test]
+fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_change() {
+    let h = Harness::without_keys();
+    h.set_key(Provider::OpenAi, OPENAI_KEY);
+    let (_dir, _file) = folder(&h);
+    let note = h.note("設定の切り替え", "");
+    h.record_until_transcribed(&note);
+    assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
+    utter(&h, Speaker::Me, REQUEST);
+    assert!(h.claude_requests().is_empty());
+    assert_eq!(h.recording_state(), "recording");
+
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }),
+    );
+    h.ok("pause_recording", json!({}));
+    utter(&h, Speaker::Them, "一時停止より前の資料はどこですか？");
+    assert!(view(&h, &note)["live"]["status"].is_null());
+    assert!(h.claude_requests().is_empty());
+    h.ok("resume_recording", json!({}));
+    h.save_settings(|settings| {
+        settings.companion_model = "claude-sonnet-5-5".into();
+        settings.capture_system_audio = false;
+    });
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement(TITLE)
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": [] }))
+                .set_delay(Duration::from_millis(800))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("選択が始まった状態", || {
+        (selections(&h) == 1).then_some(())
+    });
+    h.save_settings(|settings| settings.companion = false);
+    assert_eq!(view(&h, &note)["live"]["badges"], json!([]));
+    assert!(view(&h, &note)["live"]["status"].is_null());
+    utter(&h, Speaker::Them, "オフで保存した資料はどこですか？");
+    // すぐにオンに戻しても、オフにする前の選択の結果が出ない。
+    h.save_settings(|settings| settings.companion = true);
+    assert_eq!(view(&h, &note)["live"]["status"], "listening");
+    let before = h.transcriptions().len();
+    wait_until(
+        "設定を保存したあとも文字起こしが続く",
+        || (h.transcriptions().len() > before).then_some(()),
+    );
+    assert_eq!(
+        h.ok("get_recording_status", json!({}))["sources"],
+        json!(["me", "them"])
+    );
+    h.ok("stop_recording", json!({}));
+    assert_eq!(view(&h, &note)["results"], json!([]));
+    assert_eq!((judgements(&h), selections(&h)), (1, 1));
+    assert!(h
+        .claude_requests()
+        .iter()
+        .all(|body| body["model"] == "claude-sonnet-5-5"));
+    let stops = h.debug_log_events("companion.stopped");
+    for reason in ["missingApiKey", "paused", "disabled", "recordingStopped"] {
+        assert!(stops.iter().any(|line| line["fields"]["reason"] == reason));
+    }
+}
+
+// [CMP-038][SET-005]
+#[test]
+fn companion_reuses_the_client_until_the_model_or_api_key_changes() {
+    const MODEL: &str = "claude-sonnet-5-5";
+    const NEW_KEY: &str = "sk-ant-changed";
+
+    let h = Harness::new();
+    let model = h.settings().companion_model;
+    h.fixture.api.companion_reply(|_| companion_response(json!({ "requested": false })));
+    let note = h.note("会議の相棒の設定", "");
+    h.record_until_transcribed(&note);
+    let recorder = h.app.state::<RecorderState>();
+    let send_and_get_client = |count| {
+        utter(&h, Speaker::Them, REQUEST);
+        wait_until("判定のリクエスト", || (judgements(&h) == count).then_some(()));
+        tauri::async_runtime::block_on(recorder.with_companion(|live| {
+            live.unwrap().initialized_client_for_test()
+        }))
+        .unwrap()
+    };
+    let first = send_and_get_client(1);
+    h.save_settings(|settings| settings.capture_system_audio = false);
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    let second = send_and_get_client(2);
+    assert!(Arc::ptr_eq(&first, &second));
+
+    h.save_settings(|settings| settings.companion_model = MODEL.into());
+    let third = send_and_get_client(3);
+    assert!(!Arc::ptr_eq(&second, &third));
+
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": NEW_KEY }));
+    let fourth = send_and_get_client(4);
+    assert!(!Arc::ptr_eq(&third, &fourth));
+
+    let requests = h.requests("/anthropic/v1/messages");
+    let settings: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let key = request.headers["x-api-key"].to_str().unwrap();
+            (body["model"].as_str().unwrap().to_string(), key)
+        })
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            (model.clone(), ANTHROPIC_KEY),
+            (model, ANTHROPIC_KEY),
+            (MODEL.into(), ANTHROPIC_KEY),
+            (MODEL.into(), NEW_KEY),
+        ]
+    );
+    h.ok("stop_recording", json!({}));
+}
+
+// [CMP-002]
+#[test]
+fn companion_stops_sending_when_the_api_key_is_deleted_during_recording() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("API キーの削除", "");
+    h.record_until_transcribed(&note);
+    let delay = Duration::from_secs(2);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement(TITLE).set_delay(delay)
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": [] }))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("判定のリクエスト", || (judgements(&h) == 1).then_some(()));
+
+    let status = h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    let removed_at = Instant::now();
+    assert_eq!(status["anthropic"], false);
+    assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
+    let transcriptions = h.transcriptions().len();
+    let question = "経費精算の申請書はどこですか？";
+    utter(&h, Speaker::Me, question);
+    assert!(h.segments(&note).iter().any(|segment| segment["text"] == question));
+    wait_until("判定の応答の待ち時間を過ぎても文字起こしが続く", || {
+        (removed_at.elapsed() >= delay && h.transcriptions().len() > transcriptions).then_some(())
+    });
+    assert_eq!(h.recording_state(), "recording");
+    assert_eq!(view(&h, &note)["live"]["badges"], json!([]));
+    let requests = h.requests("/anthropic/v1/messages");
+    assert_eq!(requests.len(), 1, "キーの削除後は選択も判定も送らない");
+    assert_eq!(requests[0].headers["x-api-key"].to_str().unwrap(), ANTHROPIC_KEY);
+    h.ok("stop_recording", json!({}));
+}
+
+fn hold_note_search(indexer: &Indexer, terms: &[String]) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    wait_until("過去のノートの索引", || {
+        (indexer.search(terms, None, 2).1.len() == 2).then_some(())
+    });
+
+    // 過去のノートを並べ替える間は、索引の検索用の接続を閉じられない。
+    let (search_started, started) = mpsc::channel();
+    let (release_search, release) = mpsc::channel::<()>();
+    let indexer = indexer.clone();
+    let terms = terms.to_vec();
+    let search = std::thread::spawn(move || {
+        let once = Once::new();
+        indexer.search_by(&terms, None, 2, |_| {
+            once.call_once(|| {
+                search_started.send(()).unwrap();
+                let _ = release.recv();
+            });
+        });
+    });
+    started.recv_timeout(WAIT).unwrap();
+    (release_search, search)
+}
+
+// [CMP-038][IDX-008]
+#[test]
+fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
+    const TEXT: &str = "索引の検索中に届いた発言です。";
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.note("経費精算の手順", "");
+    h.note("経費精算の例", "");
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_notes = true;
+    });
+    let note = h.note("録音中の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+    let terms = ["経費精算".into()];
+    let (release_search, search) = hold_note_search(&indexer, &terms);
+
+    let mut settings = h.settings();
+    settings.companion = false;
+    let off = h.spawn("save_settings", json!({ "settings": settings }));
+    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    settings.companion = true;
+    let on = h.spawn("save_settings", json!({ "settings": settings }));
+
+    let app = h.app.handle().clone();
+    let transcript = std::thread::spawn(move || {
+        tauri::async_runtime::block_on(transcript_for_test(&app, Speaker::Me, TEXT));
+    });
+    wait_until("索引の終了を待つ間の発言の保存と通知", || {
+        h.events(EVENT_SEGMENT).iter().any(|segment| segment["text"] == TEXT).then_some(())
+    });
+    transcript.join().unwrap();
+    assert!(h.segments(&note).iter().any(|segment| segment["text"] == TEXT));
+    assert!(!off.is_finished());
+
+    drop(release_search);
+    search.join().unwrap();
+    assert_eq!(off.join().unwrap().unwrap()["companion"], false);
+    assert_eq!(on.join().unwrap().unwrap()["companion"], true);
+    assert!(h.settings().companion);
+    wait_until("最後に保存した設定でノートの索引を作成した状態", || {
+        (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
+    });
+}
+
+// [CMP-038][SET-005][IDX-008]
+#[test]
+fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.note("経費精算の手順", "");
+    h.note("経費精算の例", "");
+    h.save_settings(|settings| settings.companion = true);
+    let note = h.note("録音中の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+
+    // 実行用スレッドが 1 本でも、設定保存が索引を待つ間に一時停止と停止を実行する。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let companion = h.app.state::<CompanionState>();
+    let (release_search, search) = hold_note_search(&companion.indexer, &["経費精算".into()]);
+
+    let mut settings = h.settings();
+    settings.companion = false;
+    let app = h.app.handle().clone();
+    let save = runtime.spawn(async move {
+        crate::commands::save_settings(app.clone(), app.state(), settings).await
+    });
+    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+
+    let app = h.app.handle().clone();
+    let (completed, result) = mpsc::channel();
+    let controls = runtime.spawn(async move {
+        let paused = pause_recording(app.clone(), app.state()).await;
+        let stopped = stop_by_user(&app, StopReason::UserMain).await;
+        completed.send((paused, stopped)).unwrap();
+    });
+    let statuses = result.recv_timeout(WAIT);
+    let save_finished = save.is_finished();
+    drop(release_search);
+    search.join().unwrap();
+    assert!(!runtime.block_on(save).unwrap().unwrap().companion);
+    runtime.block_on(controls).unwrap();
+
+    assert!(!save_finished, "検索が続く間は、設定保存が完了しない");
+    let (paused, stopped) = statuses.expect("索引を待つ間に録音を操作できませんでした");
+    assert_eq!(paused.unwrap().state, RecordingState::Paused);
+    assert_eq!(stopped.state, RecordingState::Idle);
+}
+
+// [CMP-001]
+#[test]
+fn companion_ignores_candidate_utterances_that_arrive_while_finishing() {
+    let h = Harness::new();
+    let note = h.note("停止時の文字起こし", "");
+    h.record_until_transcribed(&note);
+    let before = h.transcriptions().len();
+    *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_secs(2);
+    *h.fixture.api.transcription_text.lock().unwrap() = Some(REQUEST.into());
+    wait_until("停止までに送り始めた文字起こし", || {
+        (h.transcriptions().len() > before).then_some(())
+    });
+    let stop = h.spawn("stop_recording", json!({}));
+    wait_until("仕上げ中", || {
+        (h.recording_state() == "finishing").then_some(())
+    });
+    assert!(stop.join().unwrap().is_ok());
+    assert!(h
+        .segments(&note)
+        .iter()
+        .any(|segment| segment["text"].as_str().unwrap().starts_with(REQUEST)));
+    assert_eq!(view(&h, &note)["results"], json!([]));
+    assert!(h.claude_requests().is_empty());
+}
+
+// [CMP-017][CMP-018][LOG-012]
+#[test]
+fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("失敗時の録音", "");
+    for status in [401, 403] {
+        h.ok("start_recording", json!({ "noteId": note }));
+        h.clear_events();
+        let before = judgements(&h);
+        h.fixture
+            .api
+            .companion_reply(|_| companion_response_text("形の違う応答"));
+        for i in 0..4 {
+            utter(&h, Speaker::Me, &format!("資料の手順 {i} はどこですか？"));
+        }
+        wait_until("連続した失敗の通知", || {
+            h.events("companion-notice").last().cloned()
+        });
+        wait_until("4 回目の失敗", || {
+            (judgements(&h) == before + 4).then_some(())
+        });
+        assert_eq!(h.events("companion-notice").len(), 1);
+        assert!(h.events("companion-notice")[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("応答の形が違います"));
+        assert_eq!(view(&h, &note)["live"]["status"], "listening");
+
+        h.fixture.api.companion_reply(move |body| {
+            if status == 403 && body["max_tokens"] == JUDGE_MAX_TOKENS {
+                return judgement(TITLE);
+            }
+            ResponseTemplate::new(status)
+                .set_body_json(json!({ "error": { "message": "記録しない応答本文" } }))
+        });
+        utter(&h, Speaker::Them, REQUEST);
+        let notice = wait_until("API キーの通知", || {
+            h.events("companion-notice")
+                .into_iter()
+                .find(|notice| notice["openSettings"] == true)
+        });
+        assert!(notice["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("（HTTP {status}）")));
+        assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
+        if status == 403 {
+            assert_eq!(view(&h, &note)["live"]["badges"][0]["state"], "notFound");
+        }
+        utter(&h, Speaker::Me, "停止後に別の資料を教えてください。");
+        let sent = h.transcriptions().len();
+        wait_until("認証エラー後も文字起こし", || {
+            (h.transcriptions().len() > sent).then_some(())
+        });
+        h.ok("stop_recording", json!({}));
+        assert_eq!(
+            judgements(&h) - before,
+            5,
+            "認証エラーの再試行も、新しい判定も行わない"
+        );
+        assert_eq!(h.events("companion-notice").len(), 2);
+        let failure = h.debug_log_events("companion.failed").pop().unwrap();
+        let op = if status == 401 { "judge" } else { "select" };
+        assert_eq!(
+            failure["fields"],
+            json!({ "op": op, "kind": "api", "status": status })
+        );
+        assert_eq!(selections(&h), usize::from(status == 403));
+        assert!(!h.debug_log_text().contains("記録しない応答本文"));
+    }
+}
+
+// [CMP-009][CMP-023][CMP-040]
+#[test]
+fn companion_bounds_concurrent_searches_and_counts_time_spent_waiting() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("検索の順番", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let n = AtomicUsize::new(0);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement(&format!("手順{}", n.fetch_add(1, Ordering::Relaxed)))
+        } else {
+            companion_response(json!({ "choice": 0, "passage": "", "clues": [] }))
+                .set_delay(Duration::from_secs(2))
+        }
+    });
+    utter(&h, Speaker::Me, REQUEST);
+    utter(&h, Speaker::Them, "経費精算の資料はありますか？");
+    wait_until("2 件の選択が始まった状態", || {
+        (selections(&h) == 2).then_some(())
+    });
+    let recorder = h.app.state::<RecorderState>();
+    tauri::async_runtime::block_on(recorder.with_companion(|active| {
+        *active.unwrap().search_timeout.lock().unwrap() = Duration::from_millis(250);
+    }));
+    utter(&h, Speaker::Me, "経費精算のマニュアルはどこですか？");
+    let missed = wait_badge(&h, &note, "notFound");
+    assert_eq!(missed["target"], "手順2");
+    assert!(h.events("companion-updated").iter().any(|live| {
+        live["badges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|badge| badge["target"] == "手順2" && badge["state"] == "searching")
+    }));
+    assert_eq!(selections(&h), 2, "待ち時間で打ち切った依頼は選択しない");
+    wait_until("選択の回答がなしのバッジ", || {
+        let live = &view(&h, &note)["live"];
+        live["badges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|badge| badge["state"] == "notFound")
+            .then_some(())
+    });
+    utter(&h, Speaker::Me, "経費精算のファイルはどこですか？");
+    let timeout = wait_until("選択中の打ち切り", || {
+        h.debug_log_events("companion.failed").pop()
+    });
+    assert_eq!(
+        timeout["fields"],
+        json!({ "op": "select", "kind": "timeout" })
+    );
+    assert_eq!(selections(&h), 3);
+    h.ok("stop_recording", json!({}));
+    assert_eq!(view(&h, &note)["results"], json!([]));
+}
+
+// [CMP-008][CMP-010]
+#[test]
+fn companion_stops_new_calls_after_the_hundredth_judgement() {
+    let h = Harness::new();
+    let note = h.note("上限の確認", "");
+    let n = AtomicUsize::new(0);
+    h.fixture
+        .api
+        .companion_reply(move |_| match n.fetch_add(1, Ordering::Relaxed) {
+            0 => judgement("手順 Ａ"),
+            1 => judgement("手順a"),
+            99 => judgement("最後の手順"),
+            _ => companion_response(json!({ "requested": false })),
+        });
+    h.ok("start_recording", json!({ "noteId": note }));
+    utter(&h, Speaker::Me, REQUEST);
+    wait_badge(&h, &note, "notFound");
+    utter(&h, Speaker::Me, "前の手順も教えてください。");
+    wait_until("繰り返しの判定", || {
+        (h.debug_log_events("companion.finished").len() == 2).then_some(())
+    });
+    assert_eq!(
+        view(&h, &note)["live"]["badges"].as_array().unwrap().len(),
+        1
+    );
+    for i in 2..100 {
+        utter(&h, Speaker::Me, &format!("手順の資料 {i} はどこですか？"));
+    }
+    wait_until("100 回目の判定結果", || {
+        let live = &view(&h, &note)["live"];
+        live["badges"]
+            .as_array()?
+            .iter()
+            .find(|badge| badge["target"] == "最後の手順" && badge["state"] == "notFound")
+            .cloned()
+    });
+    assert_eq!(view(&h, &note)["live"]["status"], "limit");
+    utter(
+        &h,
+        Speaker::Them,
+        "上限に達したあとの資料を教えてください。",
+    );
+    h.ok("stop_recording", json!({}));
+    assert_eq!((judgements(&h), selections(&h)), (100, 0));
+    assert_eq!(
+        h.debug_log_events("companion.stopped")[0]["fields"]["reason"],
+        "limit"
+    );
+}

@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use kiroscribe_core::e2e as core;
 use kiroscribe_core::secrets::platform_store;
+use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::Database;
 use serde_json::{json, Value};
 use tauri::test::MockRuntime;
 use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
 
-use super::fixture::{events_named, exclusive, record_events, wait_until, LOG_SUBMISSION_ID};
+use super::fixture::{companion_response, events_named, exclusive, record_events, wait_until, LOG_SUBMISSION_ID};
 use super::{frontend, invoke, mock_app, read, repo_root, Frontend, Samples};
 use crate::background::POPUP_LABEL;
 use crate::state::AppState;
@@ -581,6 +582,72 @@ fn ipc_contract_matches_the_frontend() {
         .collect();
     assert!(phases.contains(&json!("downloading")), "{phases:?}");
     assert_eq!(phases.last(), Some(&json!("idle")), "中止したら元に戻る");
+
+    // ---- 会議の相棒（発言、資料の選択、保存した資料の操作） ----
+    std::fs::write(&answers, json!({ "folderPath": folder_path }).to_string()).unwrap();
+    s.ok("add_search_folder", json!({}));
+    std::fs::remove_file(&answers).unwrap();
+    wait_until("ファイルの索引", || {
+        (s.peek("get_search_index_status", json!({}))["files"] == 1).then_some(())
+    });
+    let past = s.ok("create_note", json!({}))["id"].as_str().unwrap().to_string();
+    s.ok("update_note", json!({ "id": past, "patch": { "title": "出張の手順", "userNotes": "事前申請が必要" } }));
+    let index = &app.state::<crate::companion::CompanionState>().indexer;
+    wait_until("過去のノートの索引", || {
+        (!index.search(&["出張".into()], None, 1).1.is_empty()).then_some(())
+    });
+    let companion_note = s.ok("create_note", json!({}))["id"].as_str().unwrap().to_string();
+    let view_args = json!({ "noteId": companion_note });
+    assert_eq!(s.ok("get_companion_state", view_args.clone()), json!({ "live": null, "results": [] }));
+    s.ok("start_recording", view_args.clone());
+    let utter = |speaker, text| {
+        tauri::async_runtime::block_on(crate::recording::transcript_for_test(app.handle(), speaker, text));
+    };
+    let result_args = |s: &Session, count| {
+        wait_until("資料を選んで保存した状態", || {
+            let view = s.peek("get_companion_state", view_args.clone());
+            let results = view["results"].as_array()?;
+            (results.len() >= count).then(|| {
+                json!({ "noteId": companion_note, "segmentId": results[count - 1]["segmentId"] })
+            })
+        })
+    };
+    for (target, terms, passage, text, speaker) in [
+        ("経費精算", ["経費", "精算", "月末"], "申請は月末まで", "経費精算の資料はどこですか？", Speaker::Them),
+        ("出張", ["出張", "手順", "事前申請"], "事前申請が必要", "出張の手順を教えてください。", Speaker::Me),
+    ] {
+        fixture.api.companion_reply(move |body| {
+            if body["max_tokens"] == kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS {
+                companion_response(json!({ "requested": true, "target": target, "terms": terms, "period": "なし" }))
+            } else {
+                companion_response(json!({ "choice": 1, "passage": passage, "clues": [target] }))
+            }
+        });
+        utter(speaker, text);
+        if speaker == Speaker::Them {
+            let args = result_args(&s, 1);
+            assert_eq!(s.ok("open_companion_file", args.clone()), Value::Null);
+            let updated = s.ok("append_companion_result", args);
+            assert!(updated["userNotes"].as_str().unwrap().contains("経費精算の手順"));
+        } else {
+            assert_eq!(s.ok("open_companion_note", result_args(&s, 2)), past);
+        }
+    }
+    fixture.api.companion_reply(|_| companion_response(json!({
+        "requested": true, "target": "候補なし", "terms": ["いぬ", "ねこ", "とり"], "period": "なし",
+    })));
+    utter(Speaker::Me, "動物の資料はありますか？");
+    wait_until("見つからなかったバッジ", || {
+        let view = s.peek("get_companion_state", view_args.clone());
+        view["live"]["badges"].as_array()?.iter().find(|badge| badge["state"] == "notFound").cloned()
+    });
+    assert_eq!(s.ok("get_companion_state", view_args.clone())["live"]["foundCount"], 2);
+    fixture.api.companion_reply(|_| wiremock::ResponseTemplate::new(403));
+    utter(Speaker::Me, "別の手順の資料を教えてください。");
+    wait_until("相棒の認証エラー", || events_named(&events, "companion-notice").into_iter().last());
+    assert_eq!(s.ok("get_companion_state", view_args.clone())["live"]["status"], "apiKey");
+    s.ok("stop_recording", json!({}));
+    assert_eq!(s.ok("get_companion_state", view_args)["results"].as_array().unwrap().len(), 2);
 
     // ---- 見本を作る（書き直しのときは、下の確認より先に書く。足りない呼び出しがあっても、型の確認は先に進められる）----
     let mut emitted = Samples::default();

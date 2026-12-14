@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useCompanion } from "../hooks/useCompanion";
 import { errorMessage, useBackend } from "../lib/backend";
 import { currentEnhanceRun, startEnhanceRun } from "../lib/enhanceRuns";
 import type { Note, NotePatch, RecordingStatus, Segment, TranscriptBreak } from "../lib/types";
 import { fullDateLabel } from "../lib/dates";
 import { UNTITLED } from "../lib/notes";
 import { RecordingBar } from "./RecordingBar";
+import { CompanionDetail } from "./CompanionDetail";
 import { SidePanel, type PanelTab } from "./SidePanel";
 import { MinutesView } from "./MinutesView";
 import { ShareMenu } from "./ShareMenu";
@@ -12,6 +14,7 @@ import { ResumeDialog, type ResumeChoice } from "./ResumeDialog";
 import { TrashIcon } from "./icons";
 
 const SAVE_DELAY_MS = 500;
+const byTranscriptTime = (a: Segment, b: Segment) => a.startedAt - b.startedAt || a.id - b.id;
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 type View = "minutes" | "notes";
@@ -35,6 +38,8 @@ interface NoteViewProps {
   onChanged(note: Note): void;
   onDelete(id: string): void;
   onOpenNote(id: string): void;
+  onOpenSettings(): void;
+  dialogOpen: boolean;
   onError(message: string): void;
   /** 開いたらすぐ議事録の作成を始める（会議終了のポップアップから） */
   autoEnhance?: boolean;
@@ -52,6 +57,8 @@ export function NoteView({
   onChanged,
   onDelete,
   onOpenNote,
+  onOpenSettings,
+  dialogOpen,
   onError,
   autoEnhance,
   onAutoEnhanceHandled,
@@ -70,8 +77,15 @@ export function NoteView({
   const [breaks, setBreaks] = useState<TranscriptBreak[]>([]);
   const [askingResume, setAskingResume] = useState(false);
   const [panel, setPanel] = useState<PanelTab | null>(null);
+  const { badges, live: companionLive } = useCompanion(backend, noteId);
+  const [selectedResult, setSelectedResult] = useState<number | null>(null);
+  const [appending, setAppending] = useState(false);
+  const selectedBadge = selectedResult === null ? undefined : badges.get(selectedResult);
+  const detail = selectedBadge?.state === "found" ? selectedBadge.result : null;
 
   const pending = useRef<NotePatch>({});
+  const failedPatch = useRef<NotePatch>({});
+  const saveQueue = useRef(Promise.resolve(true));
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const onChangedRef = useRef(onChanged);
@@ -82,6 +96,15 @@ export function NoteView({
   const status = recording.status;
   const recordingHere = status.noteId === noteId && status.state !== "idle";
   const live = recordingHere && status.state !== "finishing";
+
+  useEffect(() => {
+    if (selectedResult === null || dialogOpen || askingResume) return;
+    const closeOnEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) setSelectedResult(null);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [selectedResult, dialogOpen, askingResume]);
 
   useEffect(() => {
     let cancelled = false;
@@ -113,15 +136,16 @@ export function NoteView({
       setSegments((prev) =>
         prev.some((s) => s.id === segment.id)
           ? prev
-          : [...prev, segment].sort((a, b) => a.startedAt - b.startedAt || a.id - b.id),
+          : [...prev, segment].sort(byTranscriptTime),
       );
-    });
-    void backend.listSegments(noteId).then((loaded) => {
-      if (cancelled) return;
-      setSegments((prev) => {
-        const ids = new Set(loaded.map((s) => s.id));
-        return [...loaded, ...prev.filter((s) => !ids.has(s.id))];
-      });
+    }, () => {
+      void backend.listSegments(noteId).then((loaded) => {
+        if (cancelled) return;
+        setSegments((prev) => {
+          const ids = new Set(loaded.map((s) => s.id));
+          return [...loaded, ...prev.filter((s) => !ids.has(s.id))].sort(byTranscriptTime);
+        });
+      }).catch((err) => !cancelled && setError(errorMessage(err)));
     });
     return () => {
       cancelled = true;
@@ -193,20 +217,29 @@ export function NoteView({
     if (live) setPanel("transcript");
   }, [live]);
 
-  const flush = useCallback(async () => {
+  const flush = useCallback(() => {
     clearTimeout(timer.current);
     const patch = pending.current;
     pending.current = {};
-    if (Object.keys(patch).length === 0) return;
-    try {
-      const saved = await backend.updateNote(noteId, patch);
-      onChangedRef.current(saved);
-      setSaveState("saved");
-      setError(null);
-    } catch (err) {
-      setSaveState("error");
-      setError(errorMessage(err));
-    }
+    const saving = saveQueue.current.then(async () => {
+      const edits = { ...failedPatch.current, ...patch };
+      if (Object.keys(edits).length === 0) return true;
+      try {
+        const saved = await backend.updateNote(noteId, edits);
+        failedPatch.current = {};
+        onChangedRef.current(saved);
+        setSaveState("saved");
+        setError(null);
+        return true;
+      } catch (err) {
+        failedPatch.current = edits;
+        setSaveState("error");
+        setError(errorMessage(err));
+        return false;
+      }
+    });
+    saveQueue.current = saving;
+    return saving;
   }, [backend, noteId]);
 
   // ノートを切り替える・画面を閉じるときに未保存分を保存する
@@ -217,6 +250,19 @@ export function NoteView({
     setSaveState("saving");
     clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), SAVE_DELAY_MS);
+  };
+
+  const appendCompanion = async (segmentId: number) => {
+    setAppending(true);
+    try {
+      if (!await flush()) throw "メモを保存できませんでした";
+      const saved = await backend.appendCompanionResult(noteId, segmentId);
+      setUserNotes(saved.userNotes);
+      setSaveState("saved");
+      onChangedRef.current(saved);
+    } finally {
+      setAppending(false);
+    }
   };
 
   const generate = async () => {
@@ -288,7 +334,18 @@ export function NoteView({
   return (
     <div className="note-layout">
       <div className="note-scroll">
-        <article className="note-view">
+        {detail && (
+          <CompanionDetail
+            key={detail.segmentId}
+            noteId={noteId}
+            result={detail}
+            onClose={() => setSelectedResult(null)}
+            onOpenNote={onOpenNote}
+            onAppend={appendCompanion}
+            appending={appending}
+          />
+        )}
+        <article className="note-view" hidden={detail !== null}>
           <header className="note-meta">
             <time dateTime={new Date(note.createdAt).toISOString()}>
               {fullDateLabel(note.createdAt)}
@@ -303,7 +360,7 @@ export function NoteView({
               hasMinutes={!!minutes?.trim()}
               hasNotes={!!userNotes.trim()}
               hasTranscript={segments.length > 0}
-              beforeExport={flush}
+              beforeExport={async () => { await flush(); }}
             />
             <button
               type="button"
@@ -386,6 +443,7 @@ export function NoteView({
               ref={bodyRef}
               className="note-body"
               value={userNotes}
+              readOnly={appending}
               aria-label="自分のメモ"
               placeholder={
                 "会議中に気づいたことを走り書きしてください。\n" +
@@ -418,6 +476,8 @@ export function NoteView({
             onStop={recording.stop}
             onTogglePanel={(tab) => setPanel((current) => (current === tab ? null : tab))}
             onOpenRecordingNote={() => status.noteId && onOpenNote(status.noteId)}
+            companion={companionLive}
+            onOpenSettings={onOpenSettings}
           />
         </div>
       </div>
@@ -430,6 +490,9 @@ export function NoteView({
           breaks={breaks}
           live={live}
           sources={status.sources}
+          badges={badges}
+          selectedResult={selectedResult}
+          onSelectResult={setSelectedResult}
           onTabChange={setPanel}
           onClose={() => setPanel(null)}
           onError={onError}

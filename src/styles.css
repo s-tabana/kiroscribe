@@ -1162,6 +1162,19 @@ kbd {
   padding-left: 16px;
 }
 
+.recording-bar.has-companion {
+  flex-wrap: wrap;
+  justify-content: center;
+  border-radius: 22px;
+}
+
+.companion-status {
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
 .record-button {
   display: inline-flex;
   align-items: center;
@@ -1451,6 +1464,84 @@ kbd {
 
 .utterance-bubble p + p {
   margin-top: 4px;
+}
+
+.companion-badge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  margin: 0 0 14px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--ink-2);
+  text-align: left;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.companion-badge .spinner {
+  flex: 0 0 12px;
+  height: 12px;
+  margin: 0;
+}
+
+.companion-found {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.companion-found small {
+  font-size: inherit;
+}
+
+.companion-found:hover,
+.companion-found[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.companion-notFound {
+  background: transparent;
+}
+
+.companion-detail h1 {
+  margin: 24px 0 12px;
+  overflow-wrap: anywhere;
+}
+
+.companion-detail h2 {
+  margin: 20px 0 6px;
+  font-size: 14px;
+}
+
+.companion-detail-label {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.companion-text {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.companion-text mark {
+  background: var(--amber);
+  color: #1f1e1a;
+}
+
+.companion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.companion-text + .companion-actions {
+  margin-top: 24px;
 }
 
 .panel-footnote {

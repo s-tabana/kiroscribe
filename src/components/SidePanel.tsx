@@ -1,4 +1,4 @@
-import type { Segment, Speaker, TranscriptBreak } from "../lib/types";
+import type { CompanionBadge, Segment, Speaker, TranscriptBreak } from "../lib/types";
 import { ChatPanel } from "./ChatPanel";
 import { TranscriptList } from "./TranscriptPanel";
 import { CloseIcon } from "./icons";
@@ -12,6 +12,9 @@ interface SidePanelProps {
   breaks: TranscriptBreak[];
   live: boolean;
   sources: Speaker[];
+  badges: ReadonlyMap<number, CompanionBadge>;
+  selectedResult: number | null;
+  onSelectResult(segmentId: number): void;
   onTabChange(tab: PanelTab): void;
   onClose(): void;
   onError(message: string): void;
@@ -48,6 +51,9 @@ export function SidePanel(props: SidePanelProps) {
           breaks={props.breaks}
           live={props.live}
           sources={props.sources}
+          badges={props.badges}
+          selectedResult={props.selectedResult}
+          onSelectResult={props.onSelectResult}
         />
       ) : (
         <ChatPanel noteId={props.noteId} onError={props.onError} />

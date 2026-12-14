@@ -4,7 +4,7 @@ use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptio
 use kiroscribe_core::notes::{Note, NotePatch, NoteSummary};
 use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider};
 use kiroscribe_core::settings::Settings;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::error::{CmdResult, CommandError};
 use crate::recording::RecorderState;
@@ -67,18 +67,19 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<Settings> {
-    let (before, saved) = {
-        let db = state.db();
-        let before = db.load_settings().ok();
-        (before, db.save_settings(settings)?)
-    };
+    let _save = state.settings_save.lock().await;
+    let recorder = app.state::<RecorderState>();
+    let (before, saved) = recorder
+        .with_companion(|active| crate::companion::live::save_settings(&state, active, settings))
+        .await?;
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
-    crate::companion::settings_changed(&app, before.as_ref(), &saved);
+    // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
+    tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
@@ -92,13 +93,26 @@ pub fn get_api_key_status(state: State<'_, AppState>) -> CmdResult<ApiKeyStatus>
 }
 
 /// キーを保存する（空文字なら削除）。保存後の状態を返す。
-#[tauri::command(async)]
-pub fn set_api_key(
+#[tauri::command]
+pub async fn set_api_key(
+    app: AppHandle,
     state: State<'_, AppState>,
     provider: Provider,
     value: String,
 ) -> CmdResult<ApiKeyStatus> {
-    secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+    if provider == Provider::Anthropic {
+        let recorder = app.state::<RecorderState>();
+        recorder.with_companion(|active| -> CmdResult<()> {
+            secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+            if let Some(companion) = active {
+                let key = value.trim();
+                companion.apply_key((!key.is_empty()).then(|| key.to_string()));
+            }
+            Ok(())
+        }).await?;
+    } else {
+        secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+    }
     Ok(secrets::api_key_status(state.secrets.as_ref())?)
 }
 

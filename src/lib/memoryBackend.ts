@@ -753,6 +753,26 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return extensionOpens;
     },
 
+    async getCompanionState() {
+      return { results: [], live: null };
+    },
+    async openCompanionFile() {
+      throw "ファイルが見つかりません（移動または削除された可能性があります）";
+    },
+    async openCompanionNote() {
+      throw "ノートが見つかりません";
+    },
+    async appendCompanionResult() {
+      throw "相棒の結果が見つかりません";
+    },
+    onCompanionUpdated(_cb, onReady) {
+      if (onReady) queueMicrotask(onReady);
+      return () => {};
+    },
+    onCompanionNotice() {
+      return () => {};
+    },
+
     async listAudioDevices() {
       return DEMO_DEVICES.map((d) => ({ ...d }));
     },
@@ -831,7 +851,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return stopped;
     },
     onRecordingStatus: (cb) => statusEvents.on(cb),
-    onSegment: (cb) => segmentEvents.on(cb),
+    onSegment(cb, onReady) {
+      const off = segmentEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onTranscriptBreak: (cb) => breakEvents.on(cb),
     onLevel: (cb) => levelEvents.on(cb),
     onRecordingError: (cb) => errorEvents.on(cb),

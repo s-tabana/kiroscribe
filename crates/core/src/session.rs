@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::audio::capture;
 use crate::error::{CoreError, Result};
@@ -114,26 +115,65 @@ impl RecordingSession {
     }
 
     /// 取り込みを止め、残っている発話の文字起こしがすべて終わるまで待つ。
-    pub async fn stop(mut self) {
+    pub async fn stop(self) {
+        let _ = self.stop_with_timeout(None).await;
+    }
+
+    /// 取り込みを止め、残っている発話の文字起こしが終わるまで待つ。
+    /// `timeout` を指定したときは、その時間内に終わらなければ残りの文字起こしワーカーを中断して `false` を返す。
+    pub async fn stop_with_timeout(mut self, timeout: Option<Duration>) -> bool {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
         let capture_thread = self.capture_thread.take();
         let processor_threads = std::mem::take(&mut self.processor_threads);
-        // スレッドの終了待ちは同期処理なので、非同期ランタイムを塞がないよう別スレッドで待つ
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(handle) = capture_thread {
-                let _ = handle.join();
-            }
-            for handle in processor_threads {
-                let _ = handle.join();
-            }
-        })
-        .await;
-        for worker in std::mem::take(&mut self.workers) {
+        let workers = std::mem::take(&mut self.workers);
+        finish_session_handles(capture_thread, processor_threads, workers, timeout).await
+    }
+}
+
+/// 取り込み・処理スレッドと文字起こしワーカーの終了を待つ（`timeout` があれば上限で打ち切る）。
+async fn finish_session_handles(
+    capture_thread: Option<JoinHandle<()>>,
+    processor_threads: Vec<JoinHandle<()>>,
+    mut workers: Vec<tokio::task::JoinHandle<()>>,
+    timeout: Option<Duration>,
+) -> bool {
+    // スレッドの終了待ちは同期処理なので、非同期ランタイムを塞がないよう別スレッドで待つ
+    let drain_threads = tokio::task::spawn_blocking(move || {
+        if let Some(handle) = capture_thread {
+            let _ = handle.join();
+        }
+        for handle in processor_threads {
+            let _ = handle.join();
+        }
+    });
+    let Some(limit) = timeout else {
+        let _ = drain_threads.await;
+        for worker in workers {
             let _ = worker.await;
         }
+        return true;
+    };
+    let deadline = tokio::time::Instant::now() + limit;
+    if tokio::time::timeout_at(deadline, drain_threads).await.is_err() {
+        for worker in &workers {
+            worker.abort();
+        }
+        return false;
     }
+    let wait_workers = async {
+        for worker in &mut workers {
+            let _ = worker.await;
+        }
+    };
+    if tokio::time::timeout_at(deadline, wait_workers).await.is_err() {
+        for worker in &workers {
+            worker.abort();
+        }
+        return false;
+    }
+    true
 }
 
 impl Drop for RecordingSession {
@@ -142,5 +182,99 @@ impl Drop for RecordingSession {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::finish_session_handles;
+
+    /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば true を返し、完了した処理の結果が残る。
+    // [TRY-012]
+    #[tokio::test]
+    async fn finish_session_handles_completes_within_timeout() {
+        let saved = Arc::new(AtomicUsize::new(0));
+        let capture = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
+        let processor = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
+        let saved_worker = Arc::clone(&saved);
+        let worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            saved_worker.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let completed = finish_session_handles(
+            Some(capture),
+            vec![processor],
+            vec![worker],
+            Some(Duration::from_secs(2)),
+        )
+        .await;
+        assert!(completed);
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+    }
+
+    /// 文字起こしワーカーが上限時間を超えたら待機を打ち切って false を返し、残りのワーカーを中断する。
+    // [TRY-012]
+    #[tokio::test]
+    async fn finish_session_handles_aborts_workers_after_timeout() {
+        let saved = Arc::new(AtomicUsize::new(0));
+        let slow_finished = Arc::new(AtomicBool::new(false));
+        let fast_saved = Arc::clone(&saved);
+        let fast_worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fast_saved.fetch_add(1, Ordering::SeqCst);
+        });
+        let slow_flag = Arc::clone(&slow_finished);
+        let slow_worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            slow_flag.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let completed = finish_session_handles(
+            None,
+            Vec::new(),
+            vec![fast_worker, slow_worker],
+            Some(Duration::from_millis(120)),
+        )
+        .await;
+        assert!(!completed);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(saved.load(Ordering::SeqCst), 1, "上限までに終わった発話は保存されている");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!slow_finished.load(Ordering::SeqCst), "上限を超えたワーカーは中断される");
+    }
+
+    /// 処理スレッドの終了待ち自体が上限を超えたときも、待機を打ち切ってワーカーを中断する。
+    // [TRY-012]
+    #[tokio::test]
+    async fn finish_session_handles_aborts_when_threads_exceed_timeout() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_finished = Arc::new(AtomicBool::new(false));
+        let capture = std::thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let flag = Arc::clone(&worker_finished);
+        let worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let completed = finish_session_handles(
+            Some(capture),
+            Vec::new(),
+            vec![worker],
+            Some(Duration::from_millis(80)),
+        )
+        .await;
+        let _ = release_tx.send(());
+        assert!(!completed);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!worker_finished.load(Ordering::SeqCst));
     }
 }

@@ -1,4 +1,4 @@
-//! 会議の相棒の設定の欄: 探すフォルダの追加・外す・「中身を送らない」と、資料の索引（作り直し・状態の知らせ）。
+//! 会議の相棒の資料の索引と、画面から使うコマンド。
 //!
 //! 索引を作るのは、相棒がオンのときだけ（起動時・相棒をオンにして保存したとき・フォルダを足したとき）。
 //! オフにして保存すると、索引の作成と見張りを止めて、索引の中身を消す。探すフォルダの一覧は残す。
@@ -6,18 +6,88 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use kiroscribe_core::companion::{CompanionResult, SourceKind};
+use kiroscribe_core::notes::Note;
 use kiroscribe_core::search::store::NoteDoc;
 use kiroscribe_core::search::{overlap, IndexStatus, Indexer, NoteSource, Overlap, SearchFolder, INDEX_FILE};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::{CoreError, Database};
+use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::AppHandle;
+use crate::recording::RecorderState;
 use crate::state::AppState;
+
+pub(crate) mod live;
 
 /// 索引の状態が変わったときに画面へ送るイベント。
 pub const EVENT_SEARCH_INDEX_STATUS: &str = "search-index-status";
+pub const EVENT_COMPANION_UPDATED: &str = "companion-updated";
+pub const EVENT_COMPANION_NOTICE: &str = "companion-notice";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CompanionView {
+    results: Vec<CompanionResult>,
+    live: Option<live::LiveSnapshot>,
+}
+
+#[tauri::command]
+pub async fn get_companion_state(
+    state: State<'_, AppState>,
+    recorder: State<'_, RecorderState>,
+    note_id: String,
+) -> CmdResult<CompanionView> {
+    let live = recorder.with_companion(|active| active.map(live::LiveCompanion::snapshot)).await;
+    let results = state.db().list_companion_results(&note_id)?;
+    Ok(CompanionView { results, live })
+}
+
+#[tauri::command(async)]
+pub fn open_companion_file(
+    state: State<'_, AppState>,
+    companion: State<'_, CompanionState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<()> {
+    let missing = || CommandError("ファイルが見つかりません（移動または削除された可能性があります）".into());
+    let result = state.db().get_companion_result(&note_id, segment_id).map_err(|_| missing())?;
+    if result.source != SourceKind::Folder {
+        return Err(missing());
+    }
+    let path = companion.indexer.file_to_open(Path::new(&result.location)).ok_or_else(missing)?;
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_opened_path(&path);
+        Ok(())
+    }
+    #[cfg(not(feature = "e2e"))]
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|_| CommandError("ファイルを開けませんでした".into()))
+}
+
+#[tauri::command]
+pub fn open_companion_note(state: State<'_, AppState>, note_id: String, segment_id: i64) -> CmdResult<String> {
+    let db = state.db();
+    let result = db.get_companion_result(&note_id, segment_id)?;
+    let target = result.source_note_id().filter(|_| result.source == SourceKind::Note)
+        .ok_or_else(|| CommandError("ノートが見つかりません".into()))?;
+    Ok(db.get_note(target)?.id)
+}
+
+#[tauri::command]
+pub fn append_companion_result(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<Note> {
+    let note = state.db().append_companion_result(&note_id, segment_id)?;
+    note_saved(&app, &note_id);
+    Ok(note)
+}
 
 pub struct CompanionState {
     pub indexer: Indexer,
@@ -151,9 +221,17 @@ pub fn recording_stopped(app: &AppHandle, note_id: &str) {
 /// 索引の作業用のスレッドを起こし、保存した設定に合わせて索引を作り始める（オフなら中身を消す）。
 pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec<SearchFolder>) {
     let handle = app.clone();
-    let indexer = Indexer::spawn(data_dir.join(INDEX_FILE), move |status| {
+    let on_status = move |status: &IndexStatus| {
         let _ = handle.emit(EVENT_SEARCH_INDEX_STATUS, status);
-    });
+    };
+    let index_path = data_dir.join(INDEX_FILE);
+    #[cfg(windows)]
+    let indexer = match app.try_state::<AppState>() {
+        Some(state) => Indexer::spawn_with_folder_settings(index_path, Default::default(), state.shared_db(), on_status),
+        None => Indexer::spawn(index_path, on_status),
+    };
+    #[cfg(not(windows))]
+    let indexer = Indexer::spawn(index_path, on_status);
     if settings.companion {
         indexer.enable(folders);
     } else {
@@ -171,12 +249,44 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     sync_notes(app, settings);
 }
 
+/// 索引の作業用スレッドへ停止要求だけを送る（終了は待たない）。
+pub fn request_shutdown(app: &AppHandle) {
+    if let Some(companion) = app.try_state::<CompanionState>() {
+        companion.indexer.shutdown();
+    }
+}
+
 /// アプリを終えるときに呼ぶ。索引の作業用のスレッドを止めて、少しのあいだ終わるのを待つ
 /// （作業用のスレッドは状態を知らせるためにアプリを持っているので、アプリが片付くだけでは止まらない）。
+#[allow(dead_code)]
 pub fn shutdown(app: &AppHandle) {
+    shutdown_within(app, SHUTDOWN_WAIT);
+}
+
+/// 索引の作業用のスレッドを止め、指定した時間まで終わるのを待つ。
+pub fn shutdown_within(app: &AppHandle, wait: std::time::Duration) {
     if let Some(companion) = app.try_state::<CompanionState>() {
-        companion.indexer.shutdown_and_wait(SHUTDOWN_WAIT);
+        companion.indexer.shutdown_and_wait(wait);
     }
+}
+
+/// 終了時に録音停止の待機と索引スレッドの停止を合わせたときの、録音停止待機に対する追加予算。
+const EXIT_COMPANION_EXTRA_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `RunEvent::Exit` で録音停止を待ったあと、索引スレッドの終了を待つ残りの時間。
+/// 録音の停止待ちをしていない通常終了では既定の [`SHUTDOWN_WAIT`] をそのまま使う。
+pub(crate) fn shutdown_wait_for_exit(
+    waited_recording: bool,
+    recording_wait: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    if !waited_recording {
+        return SHUTDOWN_WAIT;
+    }
+    recording_wait
+        .saturating_add(EXIT_COMPANION_EXTRA_BUDGET)
+        .saturating_sub(elapsed)
+        .min(SHUTDOWN_WAIT)
 }
 
 /// 終えるときに、索引の作業用のスレッドが終わるのを待つ長さ（読んでいる途中の資料を読み終えるまで）。
@@ -191,7 +301,8 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     let companion_changed = before.map(|b| b.companion) != Some(saved.companion);
     if companion_changed {
         if saved.companion {
-            let folders = state.db().load_search_folders().unwrap_or_default();
+            let db = state.db();
+            let folders = db.load_search_folders().unwrap_or_default();
             companion.indexer.enable(folders);
         } else {
             // 設定の画面は開いたままなので、消し始めたこと（「消している」）をすぐ知らせる。
@@ -205,8 +316,8 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     }
 }
 
-fn save_folders(state: &AppState, companion: &CompanionState, folders: Vec<SearchFolder>) -> CmdResult<IndexStatus> {
-    state.db().save_search_folders(&folders)?;
+fn save_folders(db: &Database, companion: &CompanionState, folders: Vec<SearchFolder>) -> CmdResult<IndexStatus> {
+    db.save_search_folders(&folders)?;
     Ok(companion.indexer.set_folders(folders))
 }
 
@@ -254,17 +365,22 @@ pub async fn add_search_folder(
     }
     // 選んだフォルダをその場で開き、その実体を記録する（あとで別の場所のフォルダに替わっても、中身を読まない）
     let folder = SearchFolder::register(&path).map_err(|err| CommandError(format!("フォルダを追加できません: {err}")))?;
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     match overlap(&folders, &folder.path) {
         Some(Overlap::Same(existing)) => {
-            // 一覧にあるフォルダで、足したときと同じ実体なら、何も変えない（調べ直さない）
-            if existing.path == folder.path && existing.place == folder.place {
-                return Ok(Some(companion.indexer.status()));
-            }
-            // 足したときの実体を記録していない・作り直したフォルダは、選び直したフォルダの実体を記録し直す
-            let no_content = existing.no_content;
             let position = folders.iter().position(|row| std::ptr::eq(row, existing)).expect("一覧の中の行");
-            folders[position] = SearchFolder { no_content, ..folder };
+            if let Some(reselected) = existing.reselected(&folder) {
+                if &reselected == existing {
+                    return Ok(Some(companion.indexer.status()));
+                }
+                // 同じ実体を選び直したときは、確認した実際の場所だけを保存する。
+                folders[position] = reselected;
+                db.save_search_folders(&folders)?;
+                return Ok(Some(companion.indexer.set_folder_options(folders)));
+            }
+            // 実体が替わったときは、選び直したフォルダの実体を登録する。
+            folders[position] = SearchFolder { no_content: existing.no_content, ..folder };
         }
         // 同じファイルを 2 つのフォルダで数えないよう、重なるフォルダは足さない
         Some(Overlap::Nested(_)) => {
@@ -274,7 +390,7 @@ pub async fn add_search_folder(
         }
         None => folders.push(folder),
     }
-    save_folders(&state, &companion, folders).map(Some)
+    save_folders(&db, &companion, folders).map(Some)
 }
 
 /// 「外す」: 一覧から外して、その場で保存する（そのフォルダのファイルは索引から消える）。
@@ -284,9 +400,10 @@ pub fn remove_search_folder(
     companion: State<'_, CompanionState>,
     path: String,
 ) -> CmdResult<IndexStatus> {
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     folders.retain(|folder| folder.path != path);
-    save_folders(&state, &companion, folders)
+    save_folders(&db, &companion, folders)
 }
 
 /// 「中身を送らない」を切り替えて、その場で保存する。
@@ -297,13 +414,14 @@ pub fn set_search_folder_no_content(
     path: String,
     value: bool,
 ) -> CmdResult<IndexStatus> {
-    let mut folders = state.db().load_search_folders()?;
+    let db = state.db();
+    let mut folders = db.load_search_folders()?;
     let Some(folder) = folders.iter_mut().find(|folder| folder.path == path) else {
         return Err(CommandError("このフォルダは一覧にありません".into()));
     };
     if folder.no_content != value {
         folder.no_content = value;
-        state.db().save_search_folders(&folders)?;
+        db.save_search_folders(&folders)?;
         // 索引の中身は変わらないので、調べ直さない（作っている途中の処理も止めない）
         return Ok(companion.indexer.set_folder_options(folders));
     }

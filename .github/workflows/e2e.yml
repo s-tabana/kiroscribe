@@ -49,14 +49,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
 
       # このアクションにはバージョンのタグがないので、master ブランチのコミットで固定し、
       # ツールチェーンは入力で指定する（@stable と書くのと同じ動き）
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -117,6 +117,10 @@ jobs:
       - name: E2E テスト用のアプリのビルド
         run: npm run build:e2e
 
+      - name: 登録フォルダの選び直しをコマンドの層で確認（Windows）
+        if: runner.os == 'Windows'
+        run: cargo test -p kiroscribe --lib --features e2e --locked ipc_tests::reselecting_a_case_renamed_search_folder_keeps_the_index -- --exact
+
       # Linux では、起動スクリプトが仮想の画面（xvfb-run）と D-Bus のセッションを用意する
       - name: E2E テスト
         run: npm run test:e2e
@@ -143,12 +147,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -228,7 +232,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm

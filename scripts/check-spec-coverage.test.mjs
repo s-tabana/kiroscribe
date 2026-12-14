@@ -222,6 +222,19 @@ test("テストの置き場所で層を分ける（e2e/・src-tauri/・それ以
   );
 });
 
+test("実 API テストは専用のワークフローで実行する属性のものを数える", () => {
+  const liveApiTest = '// [CMP-020]\n#[tokio::test]\n#[ignore = "live-api.yml で流す"]\nasync fn live_api() {}\n';
+  const ignoredTest = "// [NOTE-001]\n#[test]\n#[ignore]\nfn ignored() {}\n";
+  const root = makeRepo({
+    "crates/core/tests/live_api.rs": `${liveApiTest}\n${ignoredTest}`,
+    "crates/core/tests/other.rs": liveApiTest,
+  });
+  assert.deepEqual(
+    scanTests(root).map(({ file, ids }) => ({ file, ids })),
+    [{ file: "crates/core/tests/live_api.rs", ids: ["CMP-020"] }],
+  );
+});
+
 // ---- 未対応の一覧・欠番・チェックリスト ----
 
 test("未対応の一覧: 「ID 区分」の行を、見出しごとに読む", () => {

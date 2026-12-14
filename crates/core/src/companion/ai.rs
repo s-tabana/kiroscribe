@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::candidates::{Candidate, Period};
 use crate::claude::ClaudeClient;
-use crate::error::{CoreError, Result};
+use crate::error::{CoreError, ErrorKind, Result};
 use crate::retry::is_retryable;
 use crate::search::normalize::normalize;
 use crate::search::url::strip_queries;
@@ -196,6 +196,10 @@ pub fn request_body(system: &str, user: String, schema: Value, max_tokens: u32) 
     })
 }
 
+fn invalid_response() -> CoreError {
+    CoreError::http_with("相棒: 応答の形が違います", ErrorKind::InvalidJson, None, None)
+}
+
 /// 応答の JSON から、決まった形の答えを取り出す。内容を理由に控えたら None。
 fn answer(response: &Value) -> Result<Option<Value>> {
     if response["stop_reason"] == "refusal" {
@@ -205,8 +209,8 @@ fn answer(response: &Value) -> Result<Option<Value>> {
         .as_array()
         .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
         .and_then(|b| b["text"].as_str())
-        .ok_or_else(|| CoreError::Other("相棒: 応答の形が違います".into()))?;
-    serde_json::from_str(text).map(Some).map_err(|_| CoreError::Other("相棒: 応答の形が違います".into()))
+        .ok_or_else(invalid_response)?;
+    serde_json::from_str(text).map(Some).map_err(|_| invalid_response())
 }
 
 /// `timeout` の中で呼び、一時的な失敗は 1 回だけ再試行する。
@@ -227,12 +231,15 @@ async fn call(client: &ClaudeClient, body: Value, timeout: Duration) -> Result<V
     };
     match tokio::time::timeout_at(deadline, run).await {
         Ok(result) => result,
-        Err(_) => Err(CoreError::Other(format!("相棒: {} 秒以内に応答がありませんでした", timeout.as_secs()))),
+        Err(_) => Err(CoreError::http_with(
+            format!("相棒: {} 秒以内に応答がありませんでした", timeout.as_secs()),
+            ErrorKind::Timeout, None, None,
+        )),
     }
 }
 
 pub fn parse_judgement(value: &Value) -> Result<Judgement> {
-    let bad = || CoreError::Other("相棒: 応答の形が違います".into());
+    let bad = invalid_response;
     let requested = value["requested"].as_bool().ok_or_else(bad)?;
     if !requested {
         return Ok(Judgement::not_requested());
@@ -257,7 +264,7 @@ pub fn parse_judgement(value: &Value) -> Result<Judgement> {
 }
 
 pub fn parse_selection(value: &Value) -> Result<Selection> {
-    let bad = || CoreError::Other("相棒: 応答の形が違います".into());
+    let bad = invalid_response;
     let choice = value["choice"].as_i64().ok_or_else(bad)?;
     let passage = value["passage"].as_str().ok_or_else(bad)?.to_string();
     let clues = value["clues"]

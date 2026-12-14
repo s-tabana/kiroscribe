@@ -57,6 +57,20 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_breaks_note ON transcript_breaks(note_id, started_at);
     "#,
+    // v3: 発言ごとに確定した会議の相棒の結果
+    r#"
+    CREATE TABLE companion_results (
+        segment_id     INTEGER PRIMARY KEY REFERENCES transcript_segments(id) ON DELETE CASCADE,
+        title          TEXT NOT NULL,
+        source         TEXT NOT NULL CHECK (source IN ('folder', 'note')),
+        location       TEXT NOT NULL,
+        source_note_id TEXT,
+        part           TEXT,
+        excerpt        TEXT,
+        passage        TEXT,
+        clues          TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// アプリのデータベース。`rusqlite::Connection` は `Sync` ではないため、呼び出し側で `Mutex` に包む。
@@ -136,6 +150,30 @@ mod tests {
         // 2 回目に開いても再適用されずに成功する
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    // [DAT-002]
+    #[test]
+    fn companion_migration_keeps_notes_and_transcripts_from_schema_v2() {
+        use crate::transcript::Speaker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiroscribe.db");
+        let conn = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..2] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        let old = Database { conn };
+        let note = old.create_note().unwrap();
+        let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
+        drop(old);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_note(&note.id).unwrap().id, note.id);
+        assert_eq!(db.list_segments(&note.id).unwrap(), vec![segment]);
+        assert!(db.list_companion_results(&note.id).unwrap().is_empty());
+        assert_eq!(db.schema_version().unwrap(), 3);
     }
 
     /// 読むためだけの接続では、書き込んだノートが読め、書き込めない。

@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { SPEAKER_LABEL, type Segment, type Speaker, type TranscriptBreak } from "../lib/types";
+import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
+import { COMPANION_SOURCE_LABEL } from "../lib/companion";
+import { SPEAKER_LABEL, type CompanionBadge, type Segment, type Speaker, type TranscriptBreak } from "../lib/types";
 import { timeLabel } from "../lib/dates";
 
 interface TranscriptListProps {
@@ -8,15 +9,18 @@ interface TranscriptListProps {
   breaks: TranscriptBreak[];
   live: boolean;
   sources: Speaker[];
+  badges: ReadonlyMap<number, CompanionBadge>;
+  selectedResult: number | null;
+  onSelectResult(segmentId: number): void;
 }
 
 /** 話者が同じで間隔の短い発話はひとまとまりに表示する */
-export function groupSegments(segments: Segment[], maxGapMs = 60_000): Segment[][] {
+export function groupSegments(segments: Segment[], maxGapMs = 60_000, splitAfter?: (segmentId: number) => boolean): Segment[][] {
   const groups: Segment[][] = [];
   for (const segment of segments) {
     const last = groups[groups.length - 1];
     const prev = last?.[last.length - 1];
-    if (prev && prev.speaker === segment.speaker && segment.startedAt - prev.endedAt <= maxGapMs) {
+    if (prev && prev.speaker === segment.speaker && segment.startedAt - prev.endedAt <= maxGapMs && !splitAfter?.(prev.id)) {
       last.push(segment);
     } else {
       groups.push([segment]);
@@ -52,8 +56,25 @@ export function splitRounds(segments: Segment[], breaks: TranscriptBreak[]): Tra
   return rounds;
 }
 
+function ResultBadge({ badge, selected, onClick }: { badge: CompanionBadge; selected: boolean; onClick(): void }) {
+  if (badge.state === "found") {
+    return (
+      <button type="button" className="companion-badge companion-found" aria-pressed={selected} onClick={onClick}>
+        <strong>{badge.result.title}</strong>
+        <small>{COMPANION_SOURCE_LABEL[badge.result.source]}{selected && " · 中央に表示中"}</small>
+      </button>
+    );
+  }
+  return (
+    <p className={`companion-badge companion-${badge.state}`} role="status">
+      {badge.state === "searching" && <span className="spinner" aria-hidden="true" />}
+      {badge.state === "searching" ? "調べています" : "見つかりませんでした"}：{badge.target}
+    </p>
+  );
+}
+
 /** 会話形式の文字起こし */
-export function TranscriptList({ segments, breaks, live, sources }: TranscriptListProps) {
+export function TranscriptList({ segments, breaks, live, sources, badges, selectedResult, onSelectResult }: TranscriptListProps) {
   const listRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
@@ -61,13 +82,13 @@ export function TranscriptList({ segments, breaks, live, sources }: TranscriptLi
   useLayoutEffect(() => {
     const el = listRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [segments.length]);
+  }, [segments.length, badges]);
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     const onScroll = () => {
-      stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
     };
     el.addEventListener("scroll", onScroll);
     return () => el.removeEventListener("scroll", onScroll);
@@ -93,19 +114,26 @@ export function TranscriptList({ segments, breaks, live, sources }: TranscriptLi
               {round.start && (
                 <h3 className="transcript-break">{roundLabel(round.start.round, round.start.startedAt)}</h3>
               )}
-              {groupSegments(round.segments).map((group) => (
-                <div key={group[0].id} className={`utterance from-${group[0].speaker}`}>
-                  <div className="utterance-meta">
-                    <span>{SPEAKER_LABEL[group[0].speaker]}</span>
-                    <time>{timeLabel(group[0].startedAt)}</time>
-                  </div>
-                  <div className="utterance-bubble">
-                    {group.map((s) => (
-                      <p key={s.id}>{s.text}</p>
-                    ))}
-                  </div>
-                </div>
-              ))}
+              {groupSegments(round.segments, undefined, (id) => badges.has(id)).map((group) => {
+                const first = group[0];
+                const badge = badges.get(group[group.length - 1].id);
+                return (
+                  <Fragment key={first.id}>
+                    <div className={`utterance from-${first.speaker}`}>
+                      <div className="utterance-meta">
+                        <span>{SPEAKER_LABEL[first.speaker]}</span>
+                        <time>{timeLabel(first.startedAt)}</time>
+                      </div>
+                      <div className="utterance-bubble">
+                        {group.map((s) => <p key={s.id}>{s.text}</p>)}
+                      </div>
+                    </div>
+                    {badge && (
+                      <ResultBadge badge={badge} selected={selectedResult === badge.segmentId} onClick={() => onSelectResult(badge.segmentId)} />
+                    )}
+                  </Fragment>
+                );
+              })}
             </section>
           ))
         )}

@@ -4,7 +4,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "../lib/app.mjs";
-import { closeSettings, openSettings, saveSettings, sel, settingsCheck } from "../lib/ui.mjs";
+import {
+  barButton,
+  closeSettings,
+  createNote,
+  openNote,
+  openSettings,
+  openTranscript,
+  pressBarButton,
+  saveSettings,
+  sel,
+  settingsCheck,
+} from "../lib/ui.mjs";
 
 const SECTION = '//div[@role="dialog"][@aria-labelledby="settings-title"]//section[@aria-labelledby="companion-title"]';
 const companion = settingsCheck("録音中に、聞かれたことに答える資料を探す（会議の相棒）");
@@ -88,4 +99,61 @@ test("[IDX-016] 「Kiroscribe の過去のノート」は初期値でオン。�
   session = await ctx.relaunch();
   await openSettings(session);
   assert.equal(await (await session.$(notes)).isSelected(), false, "起動し直しても残る");
+});
+
+test("[CMP-021][CMP-022][CMP-027][CMP-029][CMP-034][DAT-001][SEC-011][IPC-005] 録音中の発言の後に相棒の提案が出て、ノートを開き直しても残る", async (ctx) => {
+  const question = "経費精算の手順を教えてください。";
+  const past = "経費精算の手順";
+  const passage = "申請は月末まで。";
+  const selection = Promise.withResolvers();
+  ctx.server.openai.text = (n) => n === 1 ? question : `模擬の文字起こし ${n}。`;
+  ctx.server.anthropic.reply = (body) => body.max_tokens === 2_000
+    ? { json: { requested: true, target: "経費精算", terms: ["経費精算", "申請", "手順"], period: "なし" } }
+    : { json: { choice: 1, passage, clues: ["経費精算"] }, hold: selection.promise };
+
+  let session = await ctx.launch();
+  await createNote(session, { title: past, memo: passage });
+  await createNote(session, { title: "相棒の動作確認", memo: "編集中のメモ" });
+  await pressBarButton(session, "録音を開始");
+  await session.waitForText(sel.recordingBar, "相棒 聞き取り中");
+  try {
+    await session.waitForText(".companion-searching", "調べています：経費精算", { timeout: 30_000 });
+  } finally {
+    selection.resolve();
+  }
+  const badge = ".transcript-list button.companion-found";
+  await session.waitForText(badge, past);
+  assert.equal(await session.execute(`
+    return document.querySelector('.companion-found').previousElementSibling.querySelector('p:last-child').textContent;
+  `), question);
+  await session.waitForText(sel.recordingBar, "1 件");
+
+  await session.click(badge);
+  const detail = 'article[aria-label="相棒が見つけた情報"]';
+  await session.waitForText(detail, "Kiroscribe の過去のノート");
+  await session.waitForText(`${detail} mark`, passage);
+  assert.equal(await (await session.$(badge)).attribute("aria-pressed"), "true");
+  const back = 'xpath://article[@aria-label="相棒が見つけた情報"]//button[normalize-space(.)="ノートに戻る"]';
+  await session.click(back);
+  await session.waitGone(detail);
+  assert.equal(await (await session.$(sel.memo)).value(), "編集中のメモ");
+
+  await session.click(badge);
+  await session.click('xpath://article[@aria-label="相棒が見つけた情報"]//button[normalize-space(.)="ノートを開く"]');
+  await session.waitUntil(async () => (await (await session.$(sel.title)).value()) === past, { message: "資料のノートを開く" });
+  await session.waitForText(sel.recordingBar, "別のノートで録音中");
+  await session.waitForText(sel.recordingBar, "相棒 聞き取り中");
+  await session.click(barButton("そのノートを開く"));
+  await openTranscript(session);
+  await session.waitForText(badge, past);
+  await pressBarButton(session, "停止");
+  await session.$(barButton("録音を再開"), { timeout: 30_000 });
+  assert.equal(await session.exists(".companion-searching"), false);
+
+  session = await ctx.relaunch();
+  await openNote(session, "相棒の動作確認");
+  await openTranscript(session);
+  await session.click(badge);
+  await session.waitForText(detail, question);
+  assert.equal(ctx.server.messages.length, 2, "ノートを開き直しても API を再度呼ばない");
 });

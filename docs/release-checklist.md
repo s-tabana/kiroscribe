@@ -2,7 +2,13 @@
 
 自動テストでは確かめられない項目（[仕様一覧](spec/README.md)で種類に「手動」がある項目）を、実機で確かめるための手順です。A 節は、リリースのたびに、配布のあとで行います。作り替え後の初回確認は、リリースの前に 1 回行います。各手順の末尾に、対応する仕様の ID を書いています。種類に「手動」がある項目がすべてここに載っていることは、`scripts/check-spec-coverage.mjs` が確かめます。
 
-- 所要時間の目安: 全部で約 45 分（準備を含む）。本物のサービスでの会議の自動検出（A-4）が 15 分で、いちばん長い。ほかに、長い録音の確認（A-5）で約 65 分待つ（操作は 3 分。待つ間は、録音を使わない作業をしてよい）。会議の検出か、録音の停止の判定を変えたリリースでは、「Discord の通話の途中のミュート」の 3 分が増える。
+- 所要時間は準備を含めて約 50 分です。
+  本物のサービスでの会議の自動検出（A-4）が 15 分で、操作に最も時間がかかります。
+  長い録音の確認（A-5）では別に約 65 分待ちます。
+  待つ間は、録音を使わない作業をしてかまいません。
+  会議の検出か録音の停止の判定を変えたリリースでは、Discord のミュートの確認に 3 分かかります。
+- 録音の停止処理や Windows の終了処理を変更したリリースは、公開前に録音の保存を確認します。
+  所要時間は約 10 分です。
 - 結果は、手順ごとに「OK／NG（起きたこと）」を残します。
 - A 節で NG があったときは、配った版はそのままにします。次の版で直し、自動更新で配ります。
 - 「作り替えのあと最初のリリースの前に 1 回」と書いた項目は、NG があればリリースの前に直します。
@@ -102,7 +108,43 @@
 
 対応: SET-020
 
-### A-7. 拡張機能とホストの登録（5 分）
+### A-7. 実際の会議での相棒（5 分）
+
+Anthropic のテスト用の資格情報を登録した状態で、Actions の `live-api` を `main` で手動実行する。
+実行結果の Summary で Anthropic が確認対象になっていることを確かめる。
+テストの出力で、設定画面の相棒のモデルすべての判定と選択が通ったことを確かめる。
+資格情報の設定は [本物の API のテスト](development.md#本物の-api-のテスト) を参照する。
+
+1. 配布した Windows 版に OpenAI と Anthropic の API キーを設定する。
+   「会議の相棒」をオンにし、「相棒のモデル」を初期値の Claude Haiku 5.5 にする。
+   資料のあるフォルダを追加するか、確認用の過去のノートを用意して「Kiroscribe の過去のノート」をオンにする。
+   「設定を保存」を押し、索引ができるまで待つ。
+2. 実際の会議で録音を始め、録音バーに「相棒 聞き取り中」が出ることを確かめる。
+   検索対象の資料について「経費精算の手順を教えてください」のように話す。
+   相手の発言で確かめるときは「相手の声（PC から流れる音声）も取り込む」をオンにする。
+3. 文字起こしに発言が出てから「調べています」が出るまでの時間を測る。
+   おおむね 2 秒以内であることを確かめる。
+   続けて資料名と探し先が表示されるまでの時間を測り、5 秒以内であることを確かめる。
+4. 資料名を押し、中央に資料の詳細が開くことを確かめる。
+   測った時間を結果に残す。
+
+対応する仕様は CMP-020、CMP-039。
+
+#### 登録した資料フォルダの改名と作り直し
+
+1. 確認用の `Parent\Docs` を登録し、フォルダ内の資料を相棒で見つける。
+2. `Docs` を `docs` に変え、「見つかりません」が出ず、ノートに保存された結果から資料を開けることを確かめる。
+   資料を 1 件追加し、索引の件数が増えることを確かめる。
+3. `docs` を別の場所に移し、`Parent\Docs` を作り直して新しい資料を 1 件入れる。
+   一覧に「見つかりません」が表示されず、索引の件数が 1 件になることを確かめる。
+   新しい資料をノートの結果から開けることを確かめる。
+4. タスクトレイから終了し、`Parent` を `parent` に変える。
+   起動後も、作り直した `Docs` の資料を開けることを確かめる。
+   資料を 1 件追加し、索引の件数が増えることを確かめる。
+
+対応する仕様は IDX-010、IDX-027、CMP-032。
+
+### A-8. 拡張機能とホストの登録（5 分）
 
 ブラウザは閉じてから、アンインストールします。
 
@@ -138,6 +180,118 @@
 3. Discord の通話でも、1 と 2 と同じことを確かめる。
 4. 結果（ミュートのまま録音が始まったか、解除してから始まったか）を、リリースの記録に残す。
 
+## 更新のインストーラを起動できなかった場合の確認
+
+更新処理やトレイの表示を変更したときに、Windows の確認用ユーザーで行います。
+
+### テスト用の更新の準備
+
+確認する版のソースで `npm ci` と `npm run build:e2e:installer` を実行します。
+`target\installer-e2e\Kiroscribe_0.0.1_x64-setup.exe` を既定の場所に入れます。
+インストールの完了画面では、Kiroscribe を起動せずに終了します。
+[インストールと更新の通しのテスト](development.md#インストールと更新の通しのテストwindows)
+
+リポジトリのルートで Windows PowerShell を開き、署名済みの 0.0.2 を模擬サーバーで配ります。
+手動の更新中にメインウィンドウを閉じられるよう、Enter を押すまでファイルの応答を保留します。
+
+```powershell
+@'
+import fs from "node:fs";
+import path from "node:path";
+import { createGate, startMockServer } from "../../e2e/lib/mock-server.mjs";
+import { publishFile } from "../../e2e/lib/update-fixture.mjs";
+
+const folder = "target/installer-e2e";
+const { new: update } = JSON.parse(fs.readFileSync(`${folder}/build.json`, "utf8"));
+const server = await startMockServer();
+const download = createGate();
+const serve = server.server.listeners("request")[0];
+server.server.off("request", serve).on("request", async (req, res) => {
+  if (req.url.startsWith("/update/files/")) await download.promise;
+  serve(req, res);
+});
+publishFile(server, {
+  version: update.version,
+  fileName: path.basename(update.installer),
+  bytes: fs.readFileSync(update.installer),
+  signature: fs.readFileSync(update.signature, "utf8").trim(),
+});
+fs.writeFileSync(`${folder}/config.json`, JSON.stringify({
+  ...server.endpoints,
+  nativeStartupDialog: true,
+}));
+process.stdin.once("data", download.open);
+console.log(server.endpoints.updateEndpoint);
+'@ | Set-Content -Encoding UTF8 target\installer-e2e\serve.mjs
+node target\installer-e2e\serve.mjs
+```
+
+### 起動失敗の再現
+
+別の Windows PowerShell をリポジトリのルートで開き、次を実行します。
+Kiroscribe 専用の NTFS の一時フォルダで、ファイルの実行権限だけを拒否します。
+更新プラグインは、署名検証と書き出しが済んだインストーラを `ShellExecuteW` で起動します。
+[tauri-plugin-updater 2.14.1 の起動処理](https://github.com/tauri-apps/plugins-workspace/blob/128190689dbe59b59d344e01bf07b00862aa3791/plugins/updater/src/updater.rs#L1009-L1048)・[icacls の実行権限](https://learn.microsoft.com/ja-jp/windows-server/administration/windows-commands/icacls)・[Windows の権限の継承](https://learn.microsoft.com/ja-jp/windows/win32/secauthz/ace-inheritance-rules)
+
+```powershell
+$work = (Resolve-Path 'target\installer-e2e' -ErrorAction Stop).Path
+$installerTemp = Join-Path $env:LOCALAPPDATA "kiroscribe-upd-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $installerTemp -ErrorAction Stop | Out-Null
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls.exe $installerTemp /deny "*${sid}:(OI)(IO)(X)"
+if ($LASTEXITCODE -ne 0) { throw 'ファイルの実行拒否を設定できませんでした' }
+
+$start = New-Object System.Diagnostics.ProcessStartInfo
+$start.FileName = "$env:LOCALAPPDATA\Kiroscribe\kiroscribe.exe"
+$start.Arguments = ('"--kiroscribe-e2e-dir={0}"' -f $work)
+$start.UseShellExecute = $false
+$start.EnvironmentVariables['TEMP'] = $installerTemp
+$start.EnvironmentVariables['TMP'] = $installerTemp
+[System.Diagnostics.Process]::Start($start) | Out-Null
+```
+
+1. 自動インストールをオフにした状態で「更新を確認」を押す。
+   0.0.2 の知らせが出たら設定を閉じ、サイドバーの「更新」を押す。
+   確認に同意し、メインウィンドウを × で閉じてから、模擬サーバーの PowerShell で Enter を押す。
+2. メインウィンドウが表示され、「更新をインストールできませんでした」と理由が出ることを確かめる。
+   トレイのアイコンが表示されていることを確かめる（隠れているアイコンの一覧も見る）。
+   メインウィンドウを閉じ、トレイのメニューの「Kiroscribe を開く」で開き直せることを確かめる。
+3. 「新しいバージョンを自動でインストールする」をオンにして保存する。
+   更新の準備ができたという表示を確認し、メインウィンドウを閉じる。
+   自動の起動失敗がログに出たら、メインウィンドウが閉じたままであることを確かめる。
+   トレイのアイコンが表示され、「Kiroscribe を開く」で開けることを確かめる。
+
+Windows がアクセス拒否のダイアログを表示した場合は、そのダイアログを閉じてから確かめます。
+`target\installer-e2e\data\logs\` で、各試行の `app.exit`（`reason` が `update`）に続く `update.install_failed` を確認します。
+その `osError` は `5`（アクセス拒否）、`auto` は手動で `false`、自動で `true` です。
+自動インストールの判定は 1 分ごとに行われます。
+
+### 確認後の後片付け
+
+テスト用の Kiroscribe を終了し、アンインストールします。
+トレイから終了できない場合は、タスク マネージャーで終了します。
+模擬サーバーを Ctrl+C で止めます。
+Kiroscribe を起動した PowerShell で `Remove-Item -LiteralPath $installerTemp, $work -Recurse -Force` を実行します。
+
+対応する仕様は UPD-015、UPD-030。
+
+## Windows のセッション終了時の録音保存（約 10 分）
+
+録音の停止処理や Windows の終了処理を変更したリリースの公開前に行います。
+Windows の確認用ユーザーに公開予定の版をインストールし、録音できる状態にします。
+
+1. 確認用のノートで録音し、最後の発話の直後に Windows からサインアウトする。
+2. 同じユーザーでサインインし直し、Kiroscribe でノートを開く。
+   最後の発話が文字起こしに残っていることを確認する。
+3. 設定の「このアプリについて」で「デバッグ用のログを保存…」を選ぶ。
+   ZIP の `logs/` で、サインアウトした回の `recording.stopped` と `app.exit`（`reason` が `sessionEnding`）を確認する。
+   サインイン後の起動で `app.previous_exit_missing` が記録されていないことを確認する。
+4. 新しいノートで、最後の発話のあとに「一時停止」を押した場合も同じ確認を行う。
+5. 新しいノートで、最後の発話のあとに「停止」を押した場合も同じ確認を行う。
+   「文字起こしを仕上げています…」の表示中にサインアウトする。
+
+対応する仕様は TRY-012。
+
 ## 公開の直後
 
 公開の直後の確認は、リリースのワークフローが行います（利用者のアプリが見る latest.json が新しいバージョンを指し、そこから取得したインストーラが、ビルドしたものと同じで、署名をアプリの公開鍵と 1 つ前のリリースの公開鍵で検証できること。ビルドの来歴の証明も確かめます）。確かめられなければ、ワークフローがリリースをプレリリースに戻して、利用者のアプリに配られないようにします。
@@ -155,4 +309,7 @@
 | Discord の通話の途中のミュート | 3 分 | MTG-064 |
 | A-5 長い録音の確認 | 3 分（待ち時間 約 65 分） | REC-026 |
 | A-6 デバッグ用のログの提出 | 3 分 | SET-020 |
-| A-7 拡張機能とホストの登録 | 5 分 | MTG-045 |
+| A-7 実際の会議での相棒 | 5 分（CI の待ち時間を除く） | CMP-020、CMP-039 |
+| A-8 拡張機能とホストの登録 | 5 分 | MTG-045 |
+| 更新のインストーラを起動できなかった場合の確認 | — | UPD-015、UPD-030 |
+| Windows のセッション終了時の録音保存 | 約 10 分 | TRY-012 |
