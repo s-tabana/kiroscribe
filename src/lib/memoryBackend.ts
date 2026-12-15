@@ -65,7 +65,11 @@ interface MemoryOptions {
   /** テスト用に確認ダイアログの応答を差し替える */
   confirm?: (message: string) => boolean;
   now?: () => number;
-  /** AI 応答を流す間隔（ミリ秒）。テストでは 0 */
+  /**
+   * ブラウザのプレビュー用に、AI 応答を流す間隔（ミリ秒）を指定する。
+   * 既定は `demo: true` で 25 ミリ秒、それ以外は 0 ミリ秒。
+   * テストでは `stream`（`src/test/memoryBackendControls.ts` の関数）で進行を制御する
+   */
   streamDelayMs?: number;
   /**
    * テスト用に、AI 応答を流す処理を差し替える。
@@ -74,14 +78,23 @@ interface MemoryOptions {
   stream?: (ctx: StreamContext) => Promise<void>;
   /** アプリのバージョン（既定は package.json の値） */
   version?: string;
-  /** 更新のダウンロードを 10% ずつ進める間隔（ミリ秒）。テストでは 0 */
+  /**
+   * ブラウザのプレビュー用に、更新のダウンロードを 10% ずつ進める間隔（ミリ秒）を指定する。
+   * 既定は `demo: true` で 220 ミリ秒、それ以外は 0 ミリ秒。
+   * テストでは `updateDownload`（`src/test/memoryBackendControls.ts` の関数）で進行を制御する
+   */
   updateStepDelayMs?: number;
   /**
    * テスト用に、更新のダウンロード処理を差し替える。
    * 既定は 10 段階に分けて `updateStepDelayMs` 間隔で進める
    */
   updateDownload?: (ctx: UpdateDownloadContext) => Promise<void>;
-  /** 更新のインストールの段階（「インストールしています」）を続ける時間（ミリ秒。既定は updateStepDelayMs と同じ） */
+  /**
+   * ブラウザのプレビュー用に、更新のインストール段階を続ける時間（ミリ秒）を指定する。
+   * 未指定時は `updateStepDelayMs` の値を使う。
+   * 両方未指定なら `demo: true` で 220 ミリ秒、それ以外は待たない。
+   * テストでは `installGate` で進行を制御する
+   */
   installStepDelayMs?: number;
   /** テスト用に、インストール中の状態を保つ間に待つもの（解決するとインストールを終える） */
   installGate?: () => Promise<void>;
