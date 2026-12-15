@@ -49,6 +49,14 @@ export interface StreamContext {
   signal: AbortSignal;
 }
 
+/** テスト用に更新のダウンロードの進み具合を差し替えるときの引数 */
+export interface UpdateDownloadContext {
+  /** 更新対象の総バイト数 */
+  totalBytes: number;
+  /** ダウンロード済みバイト数を画面へ知らせる */
+  progress(downloadedBytes: number): void;
+}
+
 interface MemoryOptions {
   /** プレビュー用のサンプルノートを入れる */
   seed?: boolean;
@@ -68,6 +76,11 @@ interface MemoryOptions {
   version?: string;
   /** 更新のダウンロードを 10% ずつ進める間隔（ミリ秒）。テストでは 0 */
   updateStepDelayMs?: number;
+  /**
+   * テスト用に、更新のダウンロード処理を差し替える。
+   * 既定は 10 段階に分けて `updateStepDelayMs` 間隔で進める
+   */
+  updateDownload?: (ctx: UpdateDownloadContext) => Promise<void>;
   /** 更新のインストールの段階（「インストールしています」）を続ける時間（ミリ秒。既定は updateStepDelayMs と同じ） */
   installStepDelayMs?: number;
   /** テスト用に、インストール中の状態を保つ間に待つもの（解決するとインストールを終える） */
@@ -379,6 +392,30 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const updateStep = () =>
     new Promise((resolve) => setTimeout(resolve, options.updateStepDelayMs ?? (options.demo ? 220 : 0)));
 
+  /** 更新のダウンロードを進める（updateDownload 指定時はテスト側の制御に任せる） */
+  const runUpdateDownload = async (onStep?: () => void) => {
+    if (options.updateDownload) {
+      let active = true;
+      try {
+        await options.updateDownload({
+          totalBytes: UPDATE_BYTES,
+          progress: (downloadedBytes) => {
+            if (active && update.phase === "downloading") setUpdate({ ...update, downloadedBytes });
+          },
+        });
+      } finally {
+        active = false;
+      }
+      onStep?.();
+      return;
+    }
+    for (let step = 1; step <= 10; step += 1) {
+      await updateStep();
+      setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
+      onStep?.();
+    }
+  };
+
   /** 邪魔にならないとき（録音も AI の生成もしておらず、ウィンドウを閉じている）なら、ダウンロード済みの更新を入れる */
   const autoInstall = () => {
     if (!update.ready || !update.available || update.phase !== "idle") return;
@@ -394,10 +431,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const backgroundDownload = async () => {
     if (!settings.autoUpdate || !update.available || update.ready || update.phase !== "idle") return;
     setUpdate({ ...update, phase: "downloading", downloadedBytes: 0, totalBytes: UPDATE_BYTES });
-    for (let step = 1; step <= 10; step += 1) {
-      await updateStep();
-      setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
-    }
+    await runUpdateDownload();
     // ダウンロード中に設定がオフになっていたら、持たない
     setUpdate({ ...update, phase: "idle", downloadedBytes: 0, totalBytes: null, ready: settings.autoUpdate });
     autoInstall();
@@ -1088,7 +1122,8 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       await new Promise((resolve) => setTimeout(resolve, options.demo ? 600 : 0));
       const ready = update.ready && update.available?.version === published?.version;
       const next = setUpdate({ ...update, available: published ? { ...published } : null, checkedAt: now(), ready });
-      void backgroundDownload();
+      // 呼び出し側が checkForUpdate の戻り値を反映したあとにバックグラウンドのダウンロードを始める
+      if (settings.autoUpdate && next.available && !next.ready) setTimeout(() => void backgroundDownload(), 0);
       return next;
     },
     async installUpdate() {
@@ -1101,20 +1136,18 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       // ダウンロード済み（自動更新がダウンロードしておいたもの）なら、それを使う
       if (!update.ready) {
         setUpdate({ ...update, phase: "downloading", downloadedBytes: 0, totalBytes: UPDATE_BYTES });
-        for (let step = 1; step <= 10; step += 1) {
-          await updateStep();
-          setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
+        await runUpdateDownload(() => {
           // ダウンロード中に録音が始まったら、インストールせずに中止する
           if (recording.state !== "idle") {
             setUpdate({ ...update, phase: "idle", downloadedBytes: 0, totalBytes: null });
             throw MSG_UPDATE_WHILE_RECORDING;
           }
-        }
+        });
       }
       setUpdate({ ...update, phase: "installing" });
       if (options.installGate) await options.installGate();
       else if (options.installStepDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.installStepDelayMs));
-      else await updateStep();
+      else if (options.updateStepDelayMs !== undefined || options.demo) await updateStep();
       // 実物はここでアプリが終了し、新しい版で起動し直される。その後の状態を再現する
       appVersion = target.version;
       published = null;

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { BackendContext, type Backend } from "./lib/backend";
 import { createMemoryBackend } from "./lib/memoryBackend";
+import { immediateStream } from "./test/memoryBackendControls";
 
 function renderApp(backend: Backend = createMemoryBackend({ confirm: () => true })) {
   render(
@@ -142,7 +143,7 @@ describe("ノートの作成", () => {
 
 describe("ノートの編集と自動保存", () => {
   async function seeded() {
-    const backend = createMemoryBackend({ seed: true, confirm: () => true });
+    const backend = createMemoryBackend({ seed: true, confirm: () => true, stream: immediateStream });
     const update = vi.spyOn(backend, "updateNote");
     renderApp(backend);
     const title = await screen.findByDisplayValue("プロダクト定例");

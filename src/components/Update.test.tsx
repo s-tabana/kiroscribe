@@ -5,13 +5,30 @@ import { App } from "../App";
 import { MeetingPopup } from "./MeetingPopup";
 import { SettingsDialog } from "./SettingsDialog";
 import { BackendContext, type Backend } from "../lib/backend";
-import { createMemoryBackend } from "../lib/memoryBackend";
+import { createMemoryBackend, type UpdateDownloadContext } from "../lib/memoryBackend";
+import {
+  createStreamController,
+  createUpdateDownloadController,
+  immediateUpdateDownload,
+} from "../test/memoryBackendControls";
 
 const NOTES = "### 新しい機能\n\n- 話者ごとに名前を付けられます";
 
+interface UpdateBackendOptions {
+  confirm?: (message: string) => boolean;
+  updateDownload?: (ctx: UpdateDownloadContext) => Promise<void>;
+  installGate?: () => Promise<void>;
+}
+
 /** 自動更新がオフ（既定。新しいバージョンがあることを知らせるだけ）のバックエンド */
-function updateBackend(confirm: (message: string) => boolean = () => true, installGate?: () => Promise<void>) {
-  return createMemoryBackend({ seed: true, version: "0.2.0", confirm, updateStepDelayMs: 15, installGate });
+function updateBackend(options: UpdateBackendOptions = {}) {
+  return createMemoryBackend({
+    seed: true,
+    version: "0.2.0",
+    confirm: options.confirm ?? (() => true),
+    updateDownload: options.updateDownload ?? immediateUpdateDownload,
+    installGate: options.installGate,
+  });
 }
 
 /** 設定で自動更新をオンにしたバックエンド */
@@ -20,7 +37,7 @@ function autoUpdateBackend(confirm: (message: string) => boolean = () => true) {
     seed: true,
     version: "0.2.0",
     confirm,
-    updateStepDelayMs: 5,
+    updateDownload: immediateUpdateDownload,
     settings: { autoUpdate: true },
   });
 }
@@ -64,10 +81,11 @@ describe("設定画面の「このアプリについて」", () => {
   it("[UPD-004][UPD-007][UPD-009][UPD-012] 新しいバージョンがあれば知らせ、確認のうえダウンロードの進み具合を表示して更新する", async () => {
     const user = userEvent.setup();
     const confirm = vi.fn(() => true);
+    const download = createUpdateDownloadController();
     // インストール中の表示を確かめ終えるまで、インストールを終えない
     let finishInstall = () => undefined as void;
     const installGate = () => new Promise<void>((resolve) => (finishInstall = resolve));
-    const backend = updateBackend(confirm, installGate);
+    const backend = updateBackend({ confirm, updateDownload: download.handler, installGate });
     backend.simulateUpdate("0.3.0", { notes: NOTES });
     const install = vi.spyOn(backend, "installUpdate");
     renderWith(backend, <SettingsDialog onClose={() => undefined} />);
@@ -86,11 +104,14 @@ describe("設定画面の「このアプリについて」", () => {
     expect(confirm.mock.calls[0]).toEqual([expect.stringContaining("ダウンロードが終わると")]);
 
     const progress = await within(section).findByRole("progressbar", { name: "更新のダウンロード" });
-    await waitFor(() => expect(Number(progress.getAttribute("aria-valuenow"))).toBeGreaterThanOrEqual(50));
-    expect(within(section).getByText(/更新をダウンロードしています/)).toHaveTextContent(/\d+%/);
+    act(() => download.setPercent(50));
+    expect(progress).toHaveAttribute("aria-valuenow", "50");
+    expect(within(section).getByText(/更新をダウンロードしています/)).toHaveTextContent("50%");
     expect(within(section).getByRole("button", { name: "更新を確認" })).toBeDisabled();
+
+    act(() => download.finish());
     expect(await within(section).findByText(/更新をインストールしています/)).toBeInTheDocument();
-    finishInstall();
+    act(() => finishInstall());
 
     // 実物ではここでアプリが再起動する。プレビュー実装は新しいバージョンになった状態を再現する
     expect(await within(section).findByText("Kiroscribe 0.3.0")).toBeInTheDocument();
@@ -112,7 +133,7 @@ describe("設定画面の「このアプリについて」", () => {
 
   it("[UPD-007] 確認ダイアログで取り消したら更新しない", async () => {
     const user = userEvent.setup();
-    const backend = updateBackend(() => false);
+    const backend = updateBackend({ confirm: () => false });
     backend.simulateUpdate("0.3.0", { announce: true });
     const install = vi.spyOn(backend, "installUpdate");
     renderWith(backend, <SettingsDialog onClose={() => undefined} />);
@@ -127,7 +148,8 @@ describe("設定画面の「このアプリについて」", () => {
 describe("サイドバーの更新の知らせ（自動更新がオフ＝既定）", () => {
   it("[UPD-004][UPD-007][UPD-020] 自動確認で新しいバージョンが見つかると表示し、［更新］で更新できる", async () => {
     const user = userEvent.setup();
-    const backend = updateBackend();
+    const download = createUpdateDownloadController();
+    const backend = updateBackend({ updateDownload: download.handler });
     renderWith(backend, <App />);
     await screen.findByDisplayValue("プロダクト定例");
     expect(screen.queryByRole("region", { name: "アプリの更新" })).not.toBeInTheDocument();
@@ -148,6 +170,7 @@ describe("サイドバーの更新の知らせ（自動更新がオフ＝既定�
     await user.click(within(banner).getByRole("button", { name: "更新" }));
     expect(await within(banner).findByRole("progressbar")).toBeInTheDocument();
     expect(within(banner).queryByRole("button", { name: "更新" })).not.toBeInTheDocument();
+    act(() => download.finish());
     await waitFor(() => expect(screen.queryByRole("region", { name: "アプリの更新" })).not.toBeInTheDocument());
     expect(await backend.getAppVersion()).toBe("0.3.0");
   });
@@ -168,7 +191,7 @@ describe("サイドバーの更新の知らせ（自動更新がオフ＝既定�
   it("[UPD-008] 録音中は更新を始めず、録音を止めるよう伝える", async () => {
     const user = userEvent.setup();
     const confirm = vi.fn(() => true);
-    const backend = updateBackend(confirm);
+    const backend = updateBackend({ confirm });
     await backend.setApiKey("openai", "sk-test");
     backend.simulateUpdate("0.3.0", { announce: true });
     const install = vi.spyOn(backend, "installUpdate");
@@ -382,12 +405,13 @@ describe("自動更新がオンのとき", () => {
 describe("更新を始められないとき・失敗したとき", () => {
   it("[UPD-008] AI が議事録や回答を作成している間は更新を始めない", async () => {
     const user = userEvent.setup();
+    const stream = createStreamController();
     const backend = createMemoryBackend({
       seed: true,
       version: "0.2.0",
       confirm: () => true,
-      streamDelayMs: 30,
-      updateStepDelayMs: 5,
+      stream: stream.handler,
+      updateDownload: immediateUpdateDownload,
     });
     await backend.setApiKey("anthropic", "sk-ant-test");
     backend.simulateUpdate("0.3.0", { announce: true });
@@ -407,7 +431,9 @@ describe("更新を始められないとき・失敗したとき", () => {
     expect(await backend.getAppVersion()).toBe("0.2.0");
     // 知らせは残り、あとで更新できる
     expect(within(banner).getByRole("button", { name: "更新" })).toBeInTheDocument();
-    await backend.cancelAi(noteId, "enhance");
+    await act(async () => {
+      await backend.cancelAi(noteId, "enhance");
+    });
     await waitFor(() => expect(screen.queryByRole("region", { name: "議事録" })).not.toBeInTheDocument());
   });
 
@@ -434,7 +460,8 @@ describe("更新を始められないとき・失敗したとき", () => {
 
   it("[UPD-015] 失敗の知らせは、次に更新を始めたとき（設定画面から始めたときも）に消える", async () => {
     const user = userEvent.setup();
-    const backend = updateBackend();
+    const download = createUpdateDownloadController();
+    const backend = updateBackend({ updateDownload: download.handler });
     backend.simulateUpdate("0.3.0", { announce: true });
     vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(
       "更新をダウンロードできませんでした。インターネット接続を確認して、もう一度お試しください",
@@ -453,6 +480,7 @@ describe("更新を始められないとき・失敗したとき", () => {
     expect(await within(banner).findByRole("progressbar", { name: "更新のダウンロード" })).toBeInTheDocument();
     expect(within(banner).queryByRole("alert")).not.toBeInTheDocument();
     expect(within(banner).queryByText(/更新をダウンロードできませんでした/)).not.toBeInTheDocument();
+    act(() => download.finish());
     await waitFor(async () => expect(await backend.getAppVersion()).toBe("0.3.0"), { timeout: 3000 });
   });
 
