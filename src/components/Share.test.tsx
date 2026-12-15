@@ -4,9 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
+import { immediateStream } from "../test/memoryBackendControls";
 
 async function setup() {
-  const backend = createMemoryBackend({ seed: true, confirm: () => true, streamDelayMs: 0 });
+  const backend = createMemoryBackend({ seed: true, confirm: () => true, stream: immediateStream });
   await backend.setApiKey("anthropic", "sk-ant-test");
   render(
     <BackendContext.Provider value={backend}>

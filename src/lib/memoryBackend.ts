@@ -49,6 +49,14 @@ export interface StreamContext {
   signal: AbortSignal;
 }
 
+/** テスト用に更新のダウンロードの進み具合を差し替えるときの引数 */
+export interface UpdateDownloadContext {
+  /** 更新対象の総バイト数 */
+  totalBytes: number;
+  /** ダウンロード済みバイト数を画面へ知らせる */
+  progress(downloadedBytes: number): void;
+}
+
 interface MemoryOptions {
   /** プレビュー用のサンプルノートを入れる */
   seed?: boolean;
@@ -57,7 +65,11 @@ interface MemoryOptions {
   /** テスト用に確認ダイアログの応答を差し替える */
   confirm?: (message: string) => boolean;
   now?: () => number;
-  /** AI 応答を流す間隔（ミリ秒）。テストでは 0 */
+  /**
+   * ブラウザのプレビュー用に、AI 応答を流す間隔（ミリ秒）を指定する。
+   * 既定は `demo: true` で 25 ミリ秒、それ以外は 0 ミリ秒。
+   * テストでは `stream`（`src/test/memoryBackendControls.ts` の関数）で進行を制御する
+   */
   streamDelayMs?: number;
   /**
    * テスト用に、AI 応答を流す処理を差し替える。
@@ -66,9 +78,23 @@ interface MemoryOptions {
   stream?: (ctx: StreamContext) => Promise<void>;
   /** アプリのバージョン（既定は package.json の値） */
   version?: string;
-  /** 更新のダウンロードを 10% ずつ進める間隔（ミリ秒）。テストでは 0 */
+  /**
+   * ブラウザのプレビュー用に、更新のダウンロードを 10% ずつ進める間隔（ミリ秒）を指定する。
+   * 既定は `demo: true` で 220 ミリ秒、それ以外は 0 ミリ秒。
+   * テストでは `updateDownload`（`src/test/memoryBackendControls.ts` の関数）で進行を制御する
+   */
   updateStepDelayMs?: number;
-  /** 更新のインストールの段階（「インストールしています」）を続ける時間（ミリ秒。既定は updateStepDelayMs と同じ） */
+  /**
+   * テスト用に、更新のダウンロード処理を差し替える。
+   * 既定は 10 段階に分けて `updateStepDelayMs` 間隔で進める
+   */
+  updateDownload?: (ctx: UpdateDownloadContext) => Promise<void>;
+  /**
+   * ブラウザのプレビュー用に、更新のインストール段階を続ける時間（ミリ秒）を指定する。
+   * 未指定時は `updateStepDelayMs` の値を使う。
+   * 両方未指定なら `demo: true` で 220 ミリ秒、それ以外は待たない。
+   * テストでは `installGate` で進行を制御する
+   */
   installStepDelayMs?: number;
   /** テスト用に、インストール中の状態を保つ間に待つもの（解決するとインストールを終える） */
   installGate?: () => Promise<void>;
@@ -379,6 +405,30 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const updateStep = () =>
     new Promise((resolve) => setTimeout(resolve, options.updateStepDelayMs ?? (options.demo ? 220 : 0)));
 
+  /** 更新のダウンロードを進める（updateDownload 指定時はテスト側の制御に任せる） */
+  const runUpdateDownload = async (onStep?: () => void) => {
+    if (options.updateDownload) {
+      let active = true;
+      try {
+        await options.updateDownload({
+          totalBytes: UPDATE_BYTES,
+          progress: (downloadedBytes) => {
+            if (active && update.phase === "downloading") setUpdate({ ...update, downloadedBytes });
+          },
+        });
+      } finally {
+        active = false;
+      }
+      onStep?.();
+      return;
+    }
+    for (let step = 1; step <= 10; step += 1) {
+      await updateStep();
+      setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
+      onStep?.();
+    }
+  };
+
   /** 邪魔にならないとき（録音も AI の生成もしておらず、ウィンドウを閉じている）なら、ダウンロード済みの更新を入れる */
   const autoInstall = () => {
     if (!update.ready || !update.available || update.phase !== "idle") return;
@@ -394,10 +444,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const backgroundDownload = async () => {
     if (!settings.autoUpdate || !update.available || update.ready || update.phase !== "idle") return;
     setUpdate({ ...update, phase: "downloading", downloadedBytes: 0, totalBytes: UPDATE_BYTES });
-    for (let step = 1; step <= 10; step += 1) {
-      await updateStep();
-      setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
-    }
+    await runUpdateDownload();
     // ダウンロード中に設定がオフになっていたら、持たない
     setUpdate({ ...update, phase: "idle", downloadedBytes: 0, totalBytes: null, ready: settings.autoUpdate });
     autoInstall();
@@ -1088,7 +1135,8 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       await new Promise((resolve) => setTimeout(resolve, options.demo ? 600 : 0));
       const ready = update.ready && update.available?.version === published?.version;
       const next = setUpdate({ ...update, available: published ? { ...published } : null, checkedAt: now(), ready });
-      void backgroundDownload();
+      // 呼び出し側が checkForUpdate の戻り値を反映したあとにバックグラウンドのダウンロードを始める
+      if (settings.autoUpdate && next.available && !next.ready) setTimeout(() => void backgroundDownload(), 0);
       return next;
     },
     async installUpdate() {
@@ -1101,20 +1149,18 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       // ダウンロード済み（自動更新がダウンロードしておいたもの）なら、それを使う
       if (!update.ready) {
         setUpdate({ ...update, phase: "downloading", downloadedBytes: 0, totalBytes: UPDATE_BYTES });
-        for (let step = 1; step <= 10; step += 1) {
-          await updateStep();
-          setUpdate({ ...update, downloadedBytes: (UPDATE_BYTES / 10) * step });
+        await runUpdateDownload(() => {
           // ダウンロード中に録音が始まったら、インストールせずに中止する
           if (recording.state !== "idle") {
             setUpdate({ ...update, phase: "idle", downloadedBytes: 0, totalBytes: null });
             throw MSG_UPDATE_WHILE_RECORDING;
           }
-        }
+        });
       }
       setUpdate({ ...update, phase: "installing" });
       if (options.installGate) await options.installGate();
       else if (options.installStepDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.installStepDelayMs));
-      else await updateStep();
+      else if (options.updateStepDelayMs !== undefined || options.demo) await updateStep();
       // 実物はここでアプリが終了し、新しい版で起動し直される。その後の状態を再現する
       appVersion = target.version;
       published = null;
