@@ -220,9 +220,8 @@ impl LiveCompanion {
         self.suspend_locked(false)
     }
 
-    pub(crate) fn stop(&self) {
-        let snapshot = self.suspend_locked(true);
-        window::sync_snapshot(&self.app, snapshot, SyncCause::Stop);
+    pub(crate) fn stop_locked(&self) -> LiveSnapshot {
+        self.suspend_locked(true)
     }
 
     pub(crate) fn sync_window(&self, snapshot: LiveSnapshot, cause: SyncCause) {
@@ -271,34 +270,30 @@ impl LiveCompanion {
         Some((self.publish(run), cause))
     }
 
-    pub(crate) fn apply_key(&self, key: Option<String>) {
-        let sync = {
-            let mut run = self.state.lock().unwrap();
-            if run.client_config.key == key {
-                return;
+    /// 録音のロックの中で API キーの変更だけを反映し、ウィンドウ同期が必要ならスナップショットと理由を返す。
+    pub(crate) fn apply_key_locked(&self, key: Option<String>) -> Option<(LiveSnapshot, SyncCause)> {
+        let mut run = self.state.lock().unwrap();
+        if run.client_config.key == key {
+            return None;
+        }
+        let previous_status = run.status();
+        let removed = run.client_config.key.is_some() && key.is_none();
+        if removed {
+            run.cancel(false);
+            if run.enabled && run.recording && !run.auth_rejected {
+                self.log_stop(CompanionStopReason::MissingApiKey);
             }
-            let previous_status = run.status();
-            let removed = run.client_config.key.is_some() && key.is_none();
-            if removed {
-                run.cancel(false);
-                if run.enabled && run.recording && !run.auth_rejected {
-                    self.log_stop(CompanionStopReason::MissingApiKey);
-                }
-            }
-            run.client_config = Arc::new(ClientConfig::new(key, run.client_config.model.clone()));
-            if run.status() != previous_status {
-                let cause = if removed {
-                    SyncCause::MissingApiKey
-                } else {
-                    SyncCause::Resume
-                };
-                Some((self.publish(&mut run), cause))
+        }
+        run.client_config = Arc::new(ClientConfig::new(key, run.client_config.model.clone()));
+        if run.status() != previous_status {
+            let cause = if removed {
+                SyncCause::MissingApiKey
             } else {
-                None
-            }
-        };
-        if let Some((snapshot, cause)) = sync {
-            window::sync_snapshot(&self.app, snapshot, cause);
+                SyncCause::Resume
+            };
+            Some((self.publish(&mut run), cause))
+        } else {
+            None
         }
     }
 
@@ -614,26 +609,20 @@ impl LiveCompanion {
 }
 
 /// 保存が完了した時点で、録音中の発言と保留中の処理にも設定を適用する。
+/// 相棒のウィンドウの同期は、呼び出し側で `RecorderState` のロックを外してから行う。
 pub(crate) fn save_settings(
     state: &AppState,
     live: Option<&LiveCompanion>,
     settings: Settings,
-) -> Result<(Option<Settings>, Settings)> {
+) -> Result<(Option<Settings>, Settings, Option<(LiveSnapshot, SyncCause)>)> {
     let live = live.map(|companion| (companion, companion.state.lock().unwrap()));
     let (before, saved) = {
         let db = state.db();
         let before = db.load_settings().ok();
         (before, db.save_settings(settings)?)
     };
-    let sync = live.and_then(|(companion, mut run)| {
-        let update = companion.apply_settings(&mut run, &saved)?;
-        drop(run);
-        Some((companion, update))
-    });
-    if let Some((companion, (snapshot, cause))) = sync {
-        companion.sync_window(snapshot, cause);
-    }
-    Ok((before, saved))
+    let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &saved));
+    Ok((before, saved, sync))
 }
 
 fn read_context(app: &AppHandle, segment: &Segment) -> Result<(CurrentNote, JudgeInput)> {

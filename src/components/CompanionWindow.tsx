@@ -290,7 +290,9 @@ export function CompanionWindow() {
               <span className="cw-pill-msg">{freshResult.title}</span>
             </>
           ) : (
-            <span className="cw-pill-title">相棒 聞き取り中</span>
+            <span className="cw-pill-title">
+              {payload.limitReached ? "相棒 停止中（回数の上限）" : "相棒 聞き取り中"}
+            </span>
           )}
         </button>
         <span className="cw-chip">{countLabel}</span>

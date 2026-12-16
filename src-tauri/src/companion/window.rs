@@ -60,6 +60,7 @@ pub struct CompanionWindowPayload {
     pub revision: u64,
     pub mode: CompanionWindowDisplayMode,
     pub has_unread_new: bool,
+    pub limit_reached: bool,
     pub fresh_segment_id: Option<i64>,
     pub searching: Option<String>,
     pub not_found: Vec<CompanionNotFoundItem>,
@@ -230,8 +231,9 @@ pub(crate) struct CompanionWindowState {
     auto_expand_suppressed: bool,
     hidden_for_session: bool,
     has_unread_new: bool,
+    limit_reached: bool,
     fresh_segment_id: Option<i64>,
-    seen_found_ids: BTreeSet<i64>,
+    found_order: Vec<i64>,
     seen_not_found_ids: BTreeSet<i64>,
     not_found_banners: Vec<TrackedNotFound>,
     searching: Option<String>,
@@ -251,8 +253,9 @@ impl Default for CompanionWindowState {
             auto_expand_suppressed: false,
             hidden_for_session: false,
             has_unread_new: false,
+            limit_reached: false,
             fresh_segment_id: None,
-            seen_found_ids: BTreeSet::new(),
+            found_order: Vec::new(),
             seen_not_found_ids: BTreeSet::new(),
             not_found_banners: Vec::new(),
             searching: None,
@@ -271,8 +274,9 @@ impl CompanionWindowState {
         self.auto_expand_suppressed = false;
         self.hidden_for_session = false;
         self.has_unread_new = false;
+        self.limit_reached = false;
         self.fresh_segment_id = None;
-        self.seen_found_ids.clear();
+        self.found_order.clear();
         self.seen_not_found_ids.clear();
         self.not_found_banners.clear();
         self.searching = None;
@@ -286,6 +290,7 @@ impl CompanionWindowState {
         let not_found = self
             .not_found_banners
             .iter()
+            .rev()
             .filter_map(|item| {
                 let elapsed = now.saturating_sub(item.shown_at_ms);
                 let remaining = NOT_FOUND_DISPLAY_MS.saturating_sub(elapsed);
@@ -301,11 +306,41 @@ impl CompanionWindowState {
             revision: self.last_revision,
             mode,
             has_unread_new: self.has_unread_new,
+            limit_reached: self.limit_reached,
             fresh_segment_id: self.fresh_segment_id,
             searching: self.searching.clone(),
             not_found,
             found: self.found.clone(),
         })
+    }
+
+    fn close_on_inactive(
+        &mut self,
+        cause: SyncCause,
+        status: Option<Listening>,
+        window_exists: bool,
+    ) -> (WindowAction, Option<StateTransitionLog>) {
+        let trigger = close_trigger(cause, status);
+        let had_window = self.mode.has_window() || window_exists;
+        let was_closed = self.mode == InternalMode::Closed;
+        let found_count = self.found.len();
+        self.mode = InternalMode::Closed;
+        self.generation = self.generation.wrapping_add(1);
+        if cause == SyncCause::Stop {
+            self.reset_session();
+        }
+        let log = (!was_closed).then_some(StateTransitionLog {
+            state: CompanionWindowStateKind::Closed,
+            trigger,
+            found_count,
+        });
+        let action = if had_window {
+            self.closing = window_exists;
+            WindowAction::Close
+        } else {
+            WindowAction::None
+        };
+        (action, log)
     }
 
     fn apply_snapshot(
@@ -320,28 +355,11 @@ impl CompanionWindowState {
         }
         self.last_revision = snapshot.revision;
 
-        if snapshot.status != Some(Listening::Listening) {
-            let trigger = close_trigger(cause, snapshot.status);
-            let had_window = self.mode.has_window() || window_exists;
-            let was_closed = self.mode == InternalMode::Closed;
-            let found_count = self.found.len();
-            self.mode = InternalMode::Closed;
-            self.generation = self.generation.wrapping_add(1);
-            if cause == SyncCause::Stop {
-                self.reset_session();
-            }
-            let log = (!was_closed).then_some(StateTransitionLog {
-                state: CompanionWindowStateKind::Closed,
-                trigger,
-                found_count,
-            });
-            let action = if had_window {
-                self.closing = window_exists;
-                WindowAction::Close
-            } else {
-                WindowAction::None
-            };
-            return (action, log);
+        let is_limit = snapshot.status == Some(Listening::Limit);
+        let is_active = snapshot.status == Some(Listening::Listening)
+            || (is_limit && self.mode != InternalMode::Closed);
+        if !is_active {
+            return self.close_on_inactive(cause, snapshot.status, window_exists);
         }
 
         // 新しい録音（別のノートまたは停止後の再開）では畳む・閉じる状態を初期化する。
@@ -352,7 +370,8 @@ impl CompanionWindowState {
 
         let mut searching: Option<(i64, String)> = None;
         let mut found: Vec<CompanionResult> = Vec::new();
-        let mut newest_new_found_id: Option<i64> = None;
+        let mut new_found_ids: Vec<i64> = Vec::new();
+        let mut new_not_found: Vec<TrackedNotFound> = Vec::new();
 
         for entry in snapshot.badges {
             match entry.badge {
@@ -366,7 +385,7 @@ impl CompanionWindowState {
                 }
                 Badge::NotFound { target } => {
                     if self.seen_not_found_ids.insert(entry.segment_id) {
-                        self.not_found_banners.push(TrackedNotFound {
+                        new_not_found.push(TrackedNotFound {
                             segment_id: entry.segment_id,
                             target,
                             shown_at_ms: now,
@@ -374,23 +393,34 @@ impl CompanionWindowState {
                     }
                 }
                 Badge::Found { result } => {
-                    if self.seen_found_ids.insert(entry.segment_id) {
-                        newest_new_found_id = Some(
-                            newest_new_found_id
-                                .map_or(entry.segment_id, |prev| prev.max(entry.segment_id)),
-                        );
+                    if !self.found_order.contains(&entry.segment_id) {
+                        new_found_ids.push(entry.segment_id);
                     }
                     found.push(result);
                 }
             }
         }
-        found.sort_by(|a, b| b.segment_id.cmp(&a.segment_id));
+        new_found_ids.sort_unstable();
+        new_found_ids.dedup();
+        let newest_new_found_id = new_found_ids.last().copied();
+        self.found_order.extend(new_found_ids);
+        found.sort_by(|a, b| {
+            let pos_a = self.found_order.iter().position(|&id| id == a.segment_id);
+            let pos_b = self.found_order.iter().position(|&id| id == b.segment_id);
+            pos_b.cmp(&pos_a).then_with(|| b.segment_id.cmp(&a.segment_id))
+        });
+        new_not_found.sort_by_key(|item| item.segment_id);
+        self.not_found_banners.extend(new_not_found);
         self.not_found_banners
             .retain(|item| now.saturating_sub(item.shown_at_ms) < NOT_FOUND_DISPLAY_MS);
-        self.not_found_banners
-            .sort_by(|a, b| b.segment_id.cmp(&a.segment_id));
         self.searching = searching.map(|(_, target)| target);
         self.found = found;
+        self.limit_reached = is_limit;
+
+        // 回数上限に達したあとは、実行中の検索が終わった時点で見つかった資料が 0 件のときだけ閉じる。
+        if is_limit && self.searching.is_none() && self.found.is_empty() {
+            return self.close_on_inactive(SyncCause::Limit, snapshot.status, window_exists);
+        }
 
         let prev_mode = self.mode;
         let mut log: Option<StateTransitionLog> = None;
@@ -1350,6 +1380,254 @@ mod tests {
             snapshot_of("note-1", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
             3_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+    }
+
+    /// 並行する 2 件の検索が逆順に終わっても、新しく見つかった資料が一覧の先頭になる。
+    // [CMP-049]
+    #[test]
+    fn found_list_is_ordered_by_discovery_order_even_when_searches_finish_out_of_order() {
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            1_000,
+            false,
+        );
+        state.opening = false;
+
+        // 発言 10 と発言 20 の検索が並行して動き、後の発言 20 が先に見つかる
+        let r10 = sample_result(10, "前の発言の資料.docx");
+        let r20 = sample_result(20, "後の発言の資料.pdf");
+        let (action, _) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                2,
+                Some(Listening::Listening),
+                vec![
+                    (10, Badge::Searching { target: "前の検索".into() }),
+                    (20, Badge::Found { result: r20.clone() }),
+                ],
+            ),
+            SyncCause::Update,
+            2_000,
+            true,
+        );
+        match action {
+            WindowAction::Emit(payload) => {
+                assert_eq!(payload.fresh_segment_id, Some(20));
+                assert_eq!(payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(), vec![20]);
+            }
+            _ => panic!("展開の通知が送られるはず"),
+        }
+
+        // 続いて前の発言 10 の検索が終わると、新着の発言 10 が一覧の先頭になる
+        let (action, _) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                3,
+                Some(Listening::Listening),
+                vec![
+                    (10, Badge::Found { result: r10.clone() }),
+                    (20, Badge::Found { result: r20.clone() }),
+                ],
+            ),
+            SyncCause::Update,
+            3_000,
+            true,
+        );
+        match action {
+            WindowAction::Emit(payload) => {
+                assert_eq!(payload.fresh_segment_id, Some(10));
+                assert_eq!(
+                    payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+                    vec![10, 20]
+                );
+            }
+            _ => panic!("新着の更新が送られるはず"),
+        }
+
+        // 一時停止→再開しても見つかった順を保つ
+        let (action, _) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                4,
+                None,
+                vec![
+                    (10, Badge::Found { result: r10.clone() }),
+                    (20, Badge::Found { result: r20.clone() }),
+                ],
+            ),
+            SyncCause::Pause,
+            4_000,
+            true,
+        );
+        assert!(matches!(action, WindowAction::Close));
+        state.closing = false;
+
+        let (action, _) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                5,
+                Some(Listening::Listening),
+                vec![
+                    (10, Badge::Found { result: r10 }),
+                    (20, Badge::Found { result: r20 }),
+                ],
+            ),
+            SyncCause::Resume,
+            5_000,
+            false,
+        );
+        match action {
+            WindowAction::Open { payload, .. } => {
+                assert_eq!(
+                    payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+                    vec![10, 20]
+                );
+            }
+            _ => panic!("再開で再作成されるはず"),
+        }
+    }
+
+    /// 回数上限に達しても実行中の検索が終わるまでは閉じず、0 件なら limit で閉じ、1 件以上なら残す。
+    // [CMP-010][CMP-046][CMP-048][LOG-012]
+    #[test]
+    fn limit_delays_close_until_searches_finish_and_keeps_window_when_found_exists() {
+        // 1. 0 件のまま上限に達し、実行中の検索も NotFound で終わると limit で閉じる
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            1_000,
+            false,
+        );
+        state.opening = false;
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                2,
+                Some(Listening::Limit),
+                vec![(1, Badge::Searching { target: "最後の検索".into() })],
+            ),
+            SyncCause::Limit,
+            2_000,
+            true,
+        );
+        assert!(log.is_none());
+        match action {
+            WindowAction::Emit(payload) => {
+                assert!(payload.limit_reached);
+                assert_eq!(payload.searching.as_deref(), Some("最後の検索"));
+            }
+            _ => panic!("検索中は閉じずに更新するはず"),
+        }
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                3,
+                Some(Listening::Limit),
+                vec![(1, Badge::NotFound { target: "最後の検索".into() })],
+            ),
+            SyncCause::Update,
+            3_000,
+            true,
+        );
+        assert!(matches!(action, WindowAction::Close));
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Closed);
+        assert_eq!(log.trigger, CompanionWindowTrigger::Limit);
+        assert_eq!(log.found_count, 0);
+        state.closing = false;
+
+        // すでに閉じたあとに上限状態のスナップショットが届いても再び開かない
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                4,
+                Some(Listening::Limit),
+                vec![(2, Badge::Searching { target: "100 回目の判定".into() })],
+            ),
+            SyncCause::Update,
+            4_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        // 2. 上限に達した検索で見つかると展開して残し、帯へ畳んでも limit_reached を保つ
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-2", 10, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            10_000,
+            false,
+        );
+        state.opening = false;
+
+        let _ = state.apply_snapshot(
+            snapshot_of(
+                "note-2",
+                11,
+                Some(Listening::Limit),
+                vec![(1, Badge::Searching { target: "40 回目の検索".into() })],
+            ),
+            SyncCause::Limit,
+            11_000,
+            true,
+        );
+
+        let r1 = sample_result(1, "上限到達回の資料.pdf");
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-2",
+                12,
+                Some(Listening::Limit),
+                vec![(1, Badge::Found { result: r1.clone() })],
+            ),
+            SyncCause::Update,
+            12_000,
+            true,
+        );
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Expanded);
+        assert_eq!(log.trigger, CompanionWindowTrigger::Found);
+        match action {
+            WindowAction::Emit(payload) => {
+                assert_eq!(payload.mode, CompanionWindowDisplayMode::Expanded);
+                assert!(payload.limit_reached);
+                assert_eq!(payload.found.len(), 1);
+                assert_eq!(payload.found[0].segment_id, 1);
+            }
+            _ => panic!("見つかった資料を表示して残すはず"),
+        }
+
+        // 帯へ畳んでも limit_reached が true のまま残る
+        let (_, collapsed, _) = state.user_collapse(13_000);
+        let collapsed = collapsed.unwrap();
+        assert_eq!(collapsed.mode, CompanionWindowDisplayMode::Pill);
+        assert!(collapsed.limit_reached);
+
+        // 一時停止で閉じたあと、再開しても回数上限のままなら再び開かない
+        let (action, log) = state.apply_snapshot(
+            snapshot_of("note-2", 13, None, vec![(1, Badge::Found { result: r1.clone() })]),
+            SyncCause::Pause,
+            14_000,
+            true,
+        );
+        assert!(matches!(action, WindowAction::Close));
+        assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::Paused);
+        state.closing = false;
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of("note-2", 14, Some(Listening::Limit), vec![(1, Badge::Found { result: r1 })]),
+            SyncCause::Resume,
+            15_000,
             false,
         );
         assert!(matches!(action, WindowAction::None));

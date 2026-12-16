@@ -175,6 +175,7 @@ export interface CompanionWindowPayload {
   revision: number;
   mode: CompanionWindowDisplayMode;
   hasUnreadNew: boolean;
+  limitReached: boolean;
   freshSegmentId: number | null;
   searching: string | null;
   notFound: CompanionNotFoundItem[];

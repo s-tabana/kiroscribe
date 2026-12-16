@@ -242,7 +242,7 @@ export const returned = {
     null,
   ] satisfies Returned<"closePopup">[],
   collapseCompanionWindow: [
-    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"limitReached":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
   ] satisfies Returned<"collapseCompanionWindow">[],
   createNote: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
@@ -254,7 +254,7 @@ export const returned = {
     {"createdAt":0,"enhancedAt":0,"enhancedNotes":"…","id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"enhanceNote">[],
   expandCompanionWindow: [
-    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"limitReached":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
   ] satisfies Returned<"expandCompanionWindow">[],
   exportMarkdown: [
     {"fileName":"…","markdown":"…"},
@@ -273,8 +273,8 @@ export const returned = {
   ] satisfies Returned<"getCompanionState">[],
   getCompanionWindowState: [
     null,
-    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
-    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"limitReached":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"limitReached":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
   ] satisfies Returned<"getCompanionWindowState">[],
   getDebugLogStatus: [
     {"verboseUntil":null},
@@ -431,9 +431,9 @@ export const emitted = {
     {"badges":[{"segmentId":0,"state":"searching","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
   ] satisfies Emitted<"onCompanionUpdated">[],
   onCompanionWindowUpdate: [
-    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
-    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
-    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"limitReached":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"limitReached":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"limitReached":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
   ] satisfies Emitted<"onCompanionWindowUpdate">[],
   onEnhanceDelta: [
     {"delta":"…","noteId":"…"},

@@ -48,6 +48,7 @@ function payload(overrides: Partial<CompanionWindowPayload> = {}): CompanionWind
     revision: 1,
     mode: "pill",
     hasUnreadNew: false,
+    limitReached: false,
     freshSegmentId: null,
     searching: null,
     notFound: [],
@@ -82,6 +83,16 @@ describe("CompanionWindow", () => {
     });
     expect(await screen.findByText(/調べています：/)).toHaveTextContent("調べています：経費精算の手順");
     expect(screen.getByText("0 件")).toBeInTheDocument();
+
+    // 回数上限に達したあとの帯表示は、メインウィンドウと同じ「相棒 停止中（回数の上限）」にする
+    act(() => {
+      backend.setCompanionWindow(
+        payload({ revision: 3, mode: "pill", limitReached: true, found: [R1] }),
+      );
+    });
+    expect(await screen.findByText("相棒 停止中（回数の上限）")).toBeInTheDocument();
+    expect(screen.queryByText("相棒 聞き取り中")).not.toBeInTheDocument();
+    expect(screen.getByText("1 件")).toBeInTheDocument();
   });
 
   it("[CMP-049][CMP-045] 場面3・4: 資料が見つかると大きく表示し、2件目では前を1行に畳み押すと切り替えられる", async () => {

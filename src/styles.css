@@ -2156,6 +2156,9 @@ kbd {
 }
 
 .cw-pill-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 700;
   color: var(--accent);
   white-space: nowrap;
