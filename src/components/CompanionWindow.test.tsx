@@ -272,6 +272,244 @@ describe("CompanionWindow", () => {
     await waitFor(() => expect(backend.companionWindowClosed).toBe(true));
   });
 
+  it("[CMP-048][CMP-051] 帯の「見つかりませんでした」は 10 秒表示して消し、聞き取り中または回数上限の停止中へ戻す", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        revision: 10,
+        mode: "pill",
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+      }),
+    );
+    renderWindow(backend);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+    expect(screen.queryByText("相棒 聞き取り中")).not.toBeInTheDocument();
+    expect(screen.getByText("0 件")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(9_999);
+    });
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+    expect(screen.getByText("相棒 聞き取り中")).toBeInTheDocument();
+
+    // 回数上限に達した状態でも 10 秒表示したあと「相棒 停止中（回数の上限）」へ戻る
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 11,
+          mode: "pill",
+          limitReached: true,
+          notFound: [{ segmentId: 26, target: "年末締めの手順", remainingMs: 10_000 }],
+          found: [R1],
+        }),
+      );
+    });
+    expect(screen.getByText("見つかりませんでした：年末締めの手順")).toBeInTheDocument();
+    expect(screen.getByText("1 件")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(screen.queryByText("見つかりませんでした：年末締めの手順")).not.toBeInTheDocument();
+    expect(screen.getByText("相棒 停止中（回数の上限）")).toBeInTheDocument();
+  });
+
+  it("[CMP-048][CMP-052] 帯で新着と調べているが重なるときは新着を優先し、広げるまで残す", async () => {
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        revision: 20,
+        mode: "pill",
+        hasUnreadNew: true,
+        freshSegmentId: R3.segmentId,
+        searching: "年末締めの手順",
+        found: [R3, R2, R1],
+      }),
+    );
+    const { container } = renderWindow(backend);
+
+    expect(await screen.findByText("新着")).toBeInTheDocument();
+    expect(screen.getByText(R3.title)).toBeInTheDocument();
+    expect(screen.getByText("3 件")).toBeInTheDocument();
+    expect(container.querySelector(".cw-pill")).toHaveClass("is-hasnew");
+    expect(screen.queryByText(/調べています：/)).not.toBeInTheDocument();
+
+    // 調べている対象や見つからなかった表示が増えても、広げるまで新着を維持する
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 21,
+          mode: "pill",
+          hasUnreadNew: true,
+          freshSegmentId: R3.segmentId,
+          searching: "交通費の上限",
+          notFound: [{ segmentId: 31, target: "年末締めの手順", remainingMs: 10_000 }],
+          found: [R3, R2, R1],
+        }),
+      );
+    });
+    expect(screen.getByText("新着")).toBeInTheDocument();
+    expect(screen.getByText(R3.title)).toBeInTheDocument();
+    expect(screen.queryByText(/調べています：/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/見つかりませんでした：/)).not.toBeInTheDocument();
+
+    // 帯を広げてから再び畳むと、未読の新着が消えて「調べています」が表示される
+    fireEvent.click(screen.getByRole("button", { name: "広げる" }));
+    expect(await screen.findByText("会議の相棒")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "折りたたむ" }));
+    expect(await screen.findByText(/調べています：/)).toHaveTextContent("調べています：交通費の上限");
+    expect(container.querySelector(".cw-pill")).not.toHaveClass("is-hasnew");
+  });
+
+  it("[CMP-048][CMP-051] 帯で調べていると見つからなかったが重なるときは調べていますを優先する", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        revision: 30,
+        mode: "pill",
+        searching: "交通費の申請",
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+        found: [R1],
+      }),
+    );
+    renderWindow(backend);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/調べています：/)).toHaveTextContent("調べています：交通費の申請");
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+    expect(screen.getByText("1 件")).toBeInTheDocument();
+
+    // 残り時間の途中で検索が終わると、残っている「見つかりませんでした」を表示し 10 秒の満了で消す
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 31,
+          mode: "pill",
+          searching: null,
+          notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 6_000 }],
+          found: [R1],
+        }),
+      );
+    });
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+    expect(screen.getByText("相棒 聞き取り中")).toBeInTheDocument();
+  });
+
+  it("[CMP-048][CMP-051][CMP-052] 帯に見つからなかったが出ている間に新着が届くと新着へ切り替える", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        revision: 40,
+        mode: "pill",
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+        found: [R1],
+      }),
+    );
+    const { container } = renderWindow(backend);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+    expect(container.querySelector(".cw-pill")).not.toHaveClass("is-hasnew");
+
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 41,
+          mode: "pill",
+          hasUnreadNew: true,
+          freshSegmentId: R2.segmentId,
+          notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 8_000 }],
+          found: [R2, R1],
+        }),
+      );
+    });
+    expect(screen.getByText("新着")).toBeInTheDocument();
+    expect(screen.getByText(R2.title)).toBeInTheDocument();
+    expect(screen.getByText("2 件")).toBeInTheDocument();
+    expect(container.querySelector(".cw-pill")).toHaveClass("is-hasnew");
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+  });
+
+  it("[CMP-048][CMP-051] 帯の「見つかりませんでした」の 10 秒がたつ前に次の検索が始まると「調べています」へ切り替える", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        revision: 50,
+        mode: "pill",
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+        found: [R1],
+      }),
+    );
+    renderWindow(backend);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    expect(screen.getByText("見つかりませんでした：出張の日当の規程")).toBeInTheDocument();
+
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 51,
+          mode: "pill",
+          searching: "交通費の申請",
+          notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 6_000 }],
+          found: [R1],
+        }),
+      );
+    });
+    expect(screen.getByText(/調べています：/)).toHaveTextContent("調べています：交通費の申請");
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+
+    // 元の 10 秒が満了したあとに検索が終わっても、期限切れの「見つかりませんでした」は再表示しない
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+    });
+    act(() => {
+      backend.setCompanionWindow(
+        payload({
+          revision: 52,
+          mode: "pill",
+          searching: null,
+          notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 1 }],
+          found: [R1],
+        }),
+      );
+    });
+    expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
+    expect(screen.getByText("相棒 聞き取り中")).toBeInTheDocument();
+  });
+
   it("[CMP-045][CMP-049][SEC-009] HTML タグを含む資料名や抜粋を文字として表示し、抜粋が空なら抜粋欄を出さない", async () => {
     const dangerous: CompanionResult = {
       segmentId: 40,

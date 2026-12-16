@@ -1263,7 +1263,7 @@ mod tests {
         assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::UserClose);
         state.closing = false;
 
-        // 検索中だけでは再表示しない
+        // 検索中と見つからなかっただけでは再表示しない
         let (action, log) = state.apply_snapshot(
             snapshot_of(
                 "note-1",
@@ -1282,17 +1282,35 @@ mod tests {
         assert!(matches!(action, WindowAction::None));
         assert!(log.is_none());
 
-        // 8. 閉じたあとに 3 件目が見つかる: 自動展開せず新着の帯として再表示
-        let r3 = sample_result(4, "年末締めのスケジュール.xlsx");
         let (action, log) = state.apply_snapshot(
             snapshot_of(
                 "note-1",
                 7,
                 Some(Listening::Listening),
                 vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (3, Badge::Found { result: r2.clone() }),
+                    (4, Badge::NotFound { target: "年末の締め".into() }),
+                ],
+            ),
+            SyncCause::Update,
+            17_500,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        // 8. 閉じたあとに 3 件目が見つかる: 自動展開せず新着の帯として再表示
+        let r3 = sample_result(5, "年末締めのスケジュール.xlsx");
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                8,
+                Some(Listening::Listening),
+                vec![
                     (1, Badge::Found { result: r1 }),
                     (3, Badge::Found { result: r2 }),
-                    (4, Badge::Found { result: r3 }),
+                    (5, Badge::Found { result: r3 }),
                 ],
             ),
             SyncCause::Update,
@@ -1305,7 +1323,7 @@ mod tests {
                 assert_eq!(height, 40.0);
                 assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
                 assert!(payload.has_unread_new);
-                assert_eq!(payload.fresh_segment_id, Some(4));
+                assert_eq!(payload.fresh_segment_id, Some(5));
             }
             _ => panic!("新着の帯として再作成されるはず"),
         }
@@ -1313,7 +1331,7 @@ mod tests {
 
         // 9. 録音を止める: ウィンドウを閉じ、畳む・閉じる状態を初期化する
         let (action, log) = state.apply_snapshot(
-            snapshot_of("note-1", 8, None, vec![]),
+            snapshot_of("note-1", 9, None, vec![]),
             SyncCause::Stop,
             19_000,
             true,
@@ -1325,7 +1343,7 @@ mod tests {
 
         // 10. 次の録音では初めの動き（自動展開）に戻る
         let (action, _) = state.apply_snapshot(
-            snapshot_of("note-2", 9, Some(Listening::Listening), vec![]),
+            snapshot_of("note-2", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
             20_000,
             false,
@@ -1337,7 +1355,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of(
                 "note-2",
-                10,
+                11,
                 Some(Listening::Listening),
                 vec![(10, Badge::Found { result: r_next })],
             ),
@@ -1628,6 +1646,196 @@ mod tests {
             snapshot_of("note-2", 14, Some(Listening::Limit), vec![(1, Badge::Found { result: r1 })]),
             SyncCause::Resume,
             15_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+    }
+
+    /// 回数上限のあとに閉じるボタンで閉じた場合、実行中の検索で見つからなかっただけでは出ず、
+    /// 新着の資料が見つかると CMP-052 に従い新着の帯として再び開く。
+    /// 設定のオフや API キーの削除で閉じたあとは、回数上限のままでは再び開かない。
+    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    #[test]
+    fn limit_after_user_close_reopens_as_pill_on_new_found_but_not_after_inactive_close() {
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            1_000,
+            false,
+        );
+        state.opening = false;
+
+        let r1 = sample_result(1, "経費精算マニュアル_2026.docx");
+        let _ = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                2,
+                Some(Listening::Listening),
+                vec![(1, Badge::Found { result: r1.clone() })],
+            ),
+            SyncCause::Update,
+            2_000,
+            true,
+        );
+
+        // 実行中の検索を残したまま回数上限に達したあとに、利用者が閉じる操作を行う
+        let _ = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                3,
+                Some(Listening::Limit),
+                vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (2, Badge::Searching { target: "交通費の上限".into() }),
+                    (3, Badge::Searching { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Limit,
+            3_000,
+            true,
+        );
+        let (action, log) = state.user_close(true);
+        assert!(matches!(action, WindowAction::Close));
+        assert_eq!(log.as_ref().unwrap().state, CompanionWindowStateKind::Hidden);
+        assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::UserClose);
+        state.closing = false;
+
+        // 実行中の検索の 1 件が見つからなかっただけではウィンドウを再表示しない
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                4,
+                Some(Listening::Limit),
+                vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (2, Badge::Searching { target: "交通費の上限".into() }),
+                    (3, Badge::NotFound { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Update,
+            4_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        // もう 1 件の検索で新着の資料が見つかると、自動展開せず新着の帯として再び開く
+        let r2 = sample_result(2, "交通費申請の手順.pdf");
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                5,
+                Some(Listening::Limit),
+                vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (2, Badge::Found { result: r2.clone() }),
+                    (3, Badge::NotFound { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Update,
+            5_000,
+            false,
+        );
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Pill);
+        assert_eq!(log.trigger, CompanionWindowTrigger::Found);
+        assert_eq!(log.found_count, 2);
+        match action {
+            WindowAction::Open { payload, height, .. } => {
+                assert_eq!(height, 40.0);
+                assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
+                assert!(payload.has_unread_new);
+                assert!(payload.limit_reached);
+                assert_eq!(payload.fresh_segment_id, Some(2));
+                assert_eq!(payload.found.len(), 2);
+                assert_eq!(payload.found[0].segment_id, 2);
+            }
+            _ => panic!("上限後に閉じた状態でも新着があれば帯として再表示されるはず"),
+        }
+        state.opening = false;
+
+        // 設定のオフで閉じたあとは、オンに戻しても回数上限のままでは再び開かない
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                6,
+                None,
+                vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (2, Badge::Found { result: r2.clone() }),
+                ],
+            ),
+            SyncCause::Disabled,
+            6_000,
+            true,
+        );
+        assert!(matches!(action, WindowAction::Close));
+        assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::Disabled);
+        state.closing = false;
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                7,
+                Some(Listening::Limit),
+                vec![
+                    (1, Badge::Found { result: r1.clone() }),
+                    (2, Badge::Found { result: r2.clone() }),
+                ],
+            ),
+            SyncCause::Resume,
+            7_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        // API キーの削除で閉じたあとも、キーを再設定しても回数上限のままでは再び開かない
+        let mut key_state = CompanionWindowState::default();
+        let _ = key_state.apply_snapshot(
+            snapshot_of("note-2", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            10_000,
+            false,
+        );
+        key_state.opening = false;
+        let _ = key_state.apply_snapshot(
+            snapshot_of(
+                "note-2",
+                2,
+                Some(Listening::Limit),
+                vec![(1, Badge::Found { result: r1.clone() })],
+            ),
+            SyncCause::Limit,
+            11_000,
+            true,
+        );
+        let (action, log) = key_state.apply_snapshot(
+            snapshot_of(
+                "note-2",
+                3,
+                Some(Listening::ApiKey),
+                vec![(1, Badge::Found { result: r1.clone() })],
+            ),
+            SyncCause::MissingApiKey,
+            12_000,
+            true,
+        );
+        assert!(matches!(action, WindowAction::Close));
+        assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::MissingApiKey);
+        key_state.closing = false;
+
+        let (action, log) = key_state.apply_snapshot(
+            snapshot_of(
+                "note-2",
+                4,
+                Some(Listening::Limit),
+                vec![(1, Badge::Found { result: r1 })],
+            ),
+            SyncCause::Resume,
+            13_000,
             false,
         );
         assert!(matches!(action, WindowAction::None));

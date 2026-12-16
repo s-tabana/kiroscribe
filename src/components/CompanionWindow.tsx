@@ -50,6 +50,7 @@ export function CompanionWindow() {
   const lastFreshIdRef = useRef<number | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const notFoundTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+  const dismissedNotFoundRef = useRef<Set<number>>(new Set());
   const shellRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLElement>(null);
   const listInnerRef = useRef<HTMLDivElement>(null);
@@ -99,6 +100,7 @@ export function CompanionWindow() {
       clearTimeout(copyTimerRef.current);
       for (const timer of notFoundTimersRef.current.values()) clearTimeout(timer);
       notFoundTimersRef.current.clear();
+      dismissedNotFoundRef.current.clear();
       setDismissedNotFound(new Set());
     }
     if (payload.freshSegmentId !== null && payload.freshSegmentId !== lastFreshIdRef.current) {
@@ -109,12 +111,29 @@ export function CompanionWindow() {
 
   // 「見つかりませんでした」は残り時間（最大 10 秒）で自動的に消す
   useEffect(() => {
-    if (!payload) return;
+    if (!payload) {
+      for (const timer of notFoundTimersRef.current.values()) clearTimeout(timer);
+      notFoundTimersRef.current.clear();
+      return;
+    }
+    const activeIds = new Set(payload.notFound.map((item) => item.segmentId));
+    for (const [segmentId, timer] of notFoundTimersRef.current.entries()) {
+      if (!activeIds.has(segmentId)) {
+        clearTimeout(timer);
+        notFoundTimersRef.current.delete(segmentId);
+      }
+    }
     for (const item of payload.notFound) {
-      if (notFoundTimersRef.current.has(item.segmentId)) continue;
+      if (
+        dismissedNotFoundRef.current.has(item.segmentId) ||
+        notFoundTimersRef.current.has(item.segmentId)
+      ) {
+        continue;
+      }
       const delay = Math.max(0, item.remainingMs);
       const timer = setTimeout(() => {
         notFoundTimersRef.current.delete(item.segmentId);
+        dismissedNotFoundRef.current.add(item.segmentId);
         if (!mountedRef.current) return;
         setDismissedNotFound((prev) => {
           if (prev.has(item.segmentId)) return prev;
@@ -262,8 +281,10 @@ export function CompanionWindow() {
   const countLabel = `${payload.found.length} 件`;
 
   if (payload.mode === "pill") {
-    const showSearching = Boolean(payload.searching);
-    const showUnreadNew = !showSearching && payload.hasUnreadNew && freshResult !== null;
+    // 帯の表示は、新着、調べています、見つからなかった、聞き取り中（または停止中）の順で優先する
+    const showUnreadNew = payload.hasUnreadNew && freshResult !== null;
+    const showSearching = !showUnreadNew && Boolean(payload.searching);
+    const latestNotFound = !showUnreadNew && !showSearching ? (visibleNotFound[0] ?? null) : null;
     return (
       <div
         className={`cw cw-pill${showUnreadNew ? " is-hasnew" : ""}`}
@@ -277,18 +298,27 @@ export function CompanionWindow() {
           title="クリックして一覧を広げる"
         >
           <LogoMark size={16} />
-          {showSearching ? (
+          {showUnreadNew && freshResult ? (
+            <>
+              <span className="cw-newlabel">新着</span>
+              <span className="cw-pill-msg" title={freshResult.title}>
+                {freshResult.title}
+              </span>
+            </>
+          ) : showSearching ? (
             <>
               <span className="spinner" aria-hidden="true" />
-              <span className="cw-pill-msg">
+              <span className="cw-pill-msg" title={`調べています：${payload.searching}`}>
                 調べています：<strong>{payload.searching}</strong>
               </span>
             </>
-          ) : showUnreadNew && freshResult ? (
-            <>
-              <span className="cw-newlabel">新着</span>
-              <span className="cw-pill-msg">{freshResult.title}</span>
-            </>
+          ) : latestNotFound ? (
+            <span
+              className="cw-pill-msg"
+              title={`見つかりませんでした：${latestNotFound.target}`}
+            >
+              見つかりませんでした：{latestNotFound.target}
+            </span>
           ) : (
             <span className="cw-pill-title">
               {payload.limitReached ? "相棒 停止中（回数の上限）" : "相棒 聞き取り中"}
