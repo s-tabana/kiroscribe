@@ -1996,12 +1996,7 @@ impl LogEvent {
                 fields.insert("endedAt".into(), json!(ended_at));
                 fields.insert("chars".into(), json!(chars));
                 fields.insert("promptChars".into(), json!(prompt_chars));
-                fields.insert(
-                    "dropped".into(),
-                    dropped
-                        .map(|reason| Value::String(reason.as_str().into()))
-                        .unwrap_or(Value::Null),
-                );
+                fields.insert("dropped".into(), json!(dropped));
             }
             Self::AiStarted {
                 kind,
@@ -2679,20 +2674,7 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "endedAt");
             copy_u64(raw, &mut out, "chars");
             copy_u64(raw, &mut out, "promptChars");
-            match raw.get("dropped") {
-                Some(Value::Null) => {
-                    out.insert("dropped".into(), Value::Null);
-                }
-                Some(Value::String(s))
-                    if matches!(
-                        s.as_str(),
-                        "empty" | "punctuation" | "hallucination" | "unexpectedScript" | "repeat"
-                    ) =>
-                {
-                    out.insert("dropped".into(), Value::String(s.clone()));
-                }
-                _ => {}
-            }
+            copy_opt_typed::<TranscriptDrop>(raw, &mut out, "dropped");
         }
         "ai.started" => {
             copy_typed::<AiTaskKind>(raw, &mut out, "kind");
