@@ -821,8 +821,14 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     }
     assert!(all_logs.contains("companion.window.state"));
     assert!(all_logs.contains("companion.window.protection"));
-    for secret in [TITLE, PASSAGE, REQUEST, "交通費の上限", file.to_str().unwrap()] {
-        assert!(!all_logs.contains(secret), "ログに本文が混入しています: {secret}");
+    for (label, forbidden) in [
+        ("TITLE", TITLE),
+        ("PASSAGE", PASSAGE),
+        ("REQUEST", REQUEST),
+        ("探した言葉", "交通費の上限"),
+        ("資料のパス", file.to_str().unwrap()),
+    ] {
+        assert!(!all_logs.contains(forbidden), "ログに本文が混入しています: {label}");
     }
 }
 
