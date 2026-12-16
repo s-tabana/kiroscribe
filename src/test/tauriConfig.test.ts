@@ -36,13 +36,16 @@ describe("画面（WebView）に許すこと", () => {
     expect((tauriConfig.app as Record<string, unknown>).withGlobalTauri).toBeUndefined();
   });
 
-  it("[SEC-007] 画面に渡す権限は、ウィンドウの基本操作・ドラッグ・保存先と確認のダイアログ・クリップボードへの書き込みだけ", () => {
-    const files = Object.keys(capabilities);
-    expect(files).toEqual(["../../src-tauri/capabilities/default.json"]);
-    const capability = capabilities[files[0]];
+  it("[SEC-007][CMP-053] 画面に渡す権限は用途ごとに最小限にする", () => {
+    const files = Object.keys(capabilities).sort();
+    expect(files).toEqual([
+      "../../src-tauri/capabilities/companion-window.json",
+      "../../src-tauri/capabilities/default.json",
+    ]);
 
-    expect(capability.windows).toEqual(["main", "meeting-popup"]);
-    expect([...capability.permissions].sort()).toEqual([
+    const mainCap = capabilities["../../src-tauri/capabilities/default.json"];
+    expect(mainCap.windows).toEqual(["main", "meeting-popup"]);
+    expect([...mainCap.permissions].sort()).toEqual([
       "clipboard-manager:allow-write-text",
       "core:default",
       "core:window:allow-start-dragging",
@@ -50,10 +53,21 @@ describe("画面（WebView）に許すこと", () => {
       "dialog:allow-message",
       "dialog:allow-save",
     ]);
+
+    const companionCap = capabilities["../../src-tauri/capabilities/companion-window.json"];
+    expect(companionCap.windows).toEqual(["companion-window"]);
+    expect([...companionCap.permissions].sort()).toEqual([
+      "clipboard-manager:allow-write-text",
+      "core:event:allow-listen",
+      "core:event:allow-unlisten",
+    ]);
+
     // ファイルの読み書き・プログラムの実行・更新の実行・外部の URL を開く権限は渡さない（本体のコマンドを通す）
-    for (const permission of capability.permissions) {
-      expect(typeof permission).toBe("string");
-      expect(permission).not.toMatch(/^(fs|shell|opener|updater|http|process|autostart):/);
+    for (const capability of [mainCap, companionCap]) {
+      for (const permission of capability.permissions) {
+        expect(typeof permission).toBe("string");
+        expect(permission).not.toMatch(/^(fs|shell|opener|updater|http|process|autostart):/);
+      }
     }
   });
 });

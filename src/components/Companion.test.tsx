@@ -29,7 +29,9 @@ describe("会議の相棒の設定", () => {
     const { backend, saveSettings } = setup();
     const area = await section();
     expect(companionCheck()).toBeChecked();
-    expect(area).toHaveTextContent("見つかった資料は、文字起こしの該当する発言の直後に表示します。");
+    expect(area).toHaveTextContent(
+      "見つかった資料は、画面右下の相棒のウィンドウと文字起こしの該当する発言の直後に表示します。",
+    );
     const list = within(area).getByLabelText("会議の相棒が PC の外に送るもの");
     expect(list).toHaveTextContent("Anthropic（Claude）");
     expect(list).toHaveTextContent("資料を求めていそうな発言");

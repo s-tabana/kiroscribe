@@ -265,25 +265,31 @@ impl RecorderState {
         now_ms: i64,
         on_step: impl FnOnce(&CheckStep),
     ) -> Option<(CheckStep, Option<TakenRecording>)> {
-        let mut active = self.active.lock().await;
-        let recording = active.as_mut()?;
-        let signals = Signals {
-            elapsed_ms: recording.elapsed_ms(now_ms),
-            paused: recording.session.is_paused(),
-            meeting_detected,
-            quiet_ms: now_ms - recording.last_speech.load(Ordering::SeqCst),
+        let (step, mut taken) = {
+            let mut active = self.active.lock().await;
+            let recording = active.as_mut()?;
+            let signals = Signals {
+                elapsed_ms: recording.elapsed_ms(now_ms),
+                paused: recording.session.is_paused(),
+                meeting_detected,
+                quiet_ms: now_ms - recording.last_speech.load(Ordering::SeqCst),
+            };
+            let action = recording.check.tick(&signals, now_ms)?;
+            let step = CheckStep {
+                note_id: recording.note_id.clone(),
+                auto: recording.auto,
+                action,
+                deadline: recording.check.deadline(),
+            };
+            let taken = matches!(action, CheckAction::Stop(_))
+                .then(|| self.take(&mut active, StopReason::CheckUnanswered))
+                .flatten();
+            on_step(&step);
+            (step, taken)
         };
-        let action = recording.check.tick(&signals, now_ms)?;
-        let step = CheckStep {
-            note_id: recording.note_id.clone(),
-            auto: recording.auto,
-            action,
-            deadline: recording.check.deadline(),
-        };
-        let taken = matches!(action, CheckAction::Stop(_))
-            .then(|| self.take(&mut active, StopReason::CheckUnanswered))
-            .flatten();
-        on_step(&step);
+        if let Some(taken) = taken.as_mut() {
+            taken.sync_companion_window();
+        }
         Some((step, taken))
     }
 
@@ -312,34 +318,52 @@ impl RecorderState {
 
     /// 確認に「止める」と答えた。その確認をいま出している録音なら、取り出して返す（仕上げは [`finish_stop`] で行う）。
     pub(crate) async fn take_for_answer(&self, note_id: &str, deadline: i64) -> Answer<TakenRecording> {
-        let mut active = self.active.lock().await;
-        if active.as_ref().is_some_and(|recording| recording.asks(note_id, deadline)) {
-            if let Some(taken) = self.take(&mut active, StopReason::CheckStop) {
-                return Answer::Applied(taken);
+        let mut answer = {
+            let mut active = self.active.lock().await;
+            if active.as_ref().is_some_and(|recording| recording.asks(note_id, deadline)) {
+                if let Some(taken) = self.take(&mut active, StopReason::CheckStop) {
+                    Answer::Applied(taken)
+                } else {
+                    Answer::Stale {
+                        note_busy: self.busy_with(&active, note_id),
+                    }
+                }
+            } else {
+                Answer::Stale {
+                    note_busy: self.busy_with(&active, note_id),
+                }
             }
+        };
+        if let Answer::Applied(taken) = &mut answer {
+            taken.sync_companion_window();
         }
-        Answer::Stale {
-            note_busy: self.busy_with(&active, note_id),
-        }
+        answer
     }
 
     /// 指定した会議アプリの自動録音が続いていれば、録音のロックの中で取り出して仕上げ中にする（仕上げは [`finish_stop`] で行う）。
     pub(crate) async fn take_auto_for_meeting(&self, meeting: MeetingApp) -> AutoTake {
-        let mut active = self.active.lock().await;
-        match active.as_ref().and_then(|recording| recording.auto) {
-            None => AutoTake::NoAutoRecording,
-            Some(auto) if auto != meeting => AutoTake::OtherMeeting(auto),
-            Some(_) => match self.take(&mut active, StopReason::MeetingEnded) {
-                Some(taken) => AutoTake::Taken(taken),
+        let mut result = {
+            let mut active = self.active.lock().await;
+            match active.as_ref().and_then(|recording| recording.auto) {
                 None => AutoTake::NoAutoRecording,
-            },
+                Some(auto) if auto != meeting => AutoTake::OtherMeeting(auto),
+                Some(_) => match self.take(&mut active, StopReason::MeetingEnded) {
+                    Some(taken) => AutoTake::Taken(taken),
+                    None => AutoTake::NoAutoRecording,
+                },
+            }
+        };
+        if let AutoTake::Taken(taken) = &mut result {
+            taken.sync_companion_window();
         }
+        result
     }
 
     /// 録音を取り出し、仕上げ中にする（録音のロックを持ったまま呼ぶ。録音中でも仕上げ中でもない間ができないように）。
+    /// 相棒のウィンドウの同期は、呼び出し側でロックを外したあとに [`TakenRecording::sync_companion_window`] で行う。
     fn take(&self, active: &mut Option<ActiveRecording>, reason: StopReason) -> Option<TakenRecording> {
         let recording = active.take()?;
-        recording.companion.stop();
+        let companion_stop = Some(recording.companion.stop_locked());
         let mut finishing = self.finishing.lock().unwrap();
         let auth_failed = recording
             .auth_error
@@ -352,7 +376,10 @@ impl RecorderState {
             auth_error: Arc::clone(&recording.auth_error),
         });
         self.finishing_tx.send_replace(true);
-        Some(TakenRecording(recording))
+        Some(TakenRecording {
+            recording,
+            companion_stop,
+        })
     }
 
     fn busy_with(&self, active: &Option<ActiveRecording>, note_id: &str) -> bool {
@@ -882,7 +909,8 @@ async fn start_inner(
     let status = recording.status();
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
-    recording.companion.resume();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.resume_locked();
     {
         let mut finishing = recorder.finishing.lock().unwrap();
         finishing.generation = finishing.generation.wrapping_add(1);
@@ -895,6 +923,10 @@ async fn start_inner(
     }
     *active = Some(recording);
     emit_status(app, &status);
+    drop(active);
+    if let Some(snapshot) = companion_snapshot {
+        companion_handle.sync_window(snapshot, crate::companion::window::SyncCause::Start);
+    }
     Ok(status)
 }
 
@@ -920,7 +952,8 @@ pub async fn pause_recording(
     if let Some(since) = recording.running_since.take() {
         recording.elapsed_before_ms += now_ms() - since;
     }
-    recording.companion.pause();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.pause_locked();
     recording.session.pause();
     crate::debug::record(
         &app,
@@ -930,6 +963,8 @@ pub async fn pause_recording(
     );
     let status = recording.status();
     emit_status(&app, &status);
+    drop(active);
+    companion_handle.sync_window(companion_snapshot, crate::companion::window::SyncCause::Pause);
     Ok(status)
 }
 
@@ -949,7 +984,8 @@ pub async fn resume_recording(
         recording.last_speech.fetch_max(now, Ordering::SeqCst);
     }
     recording.session.resume();
-    recording.companion.resume();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.resume_locked();
     crate::debug::record(
         &app,
         LogEvent::RecordingResumed {
@@ -958,6 +994,10 @@ pub async fn resume_recording(
     );
     let status = recording.status();
     emit_status(&app, &status);
+    drop(active);
+    if let Some(snapshot) = companion_snapshot {
+        companion_handle.sync_window(snapshot, crate::companion::window::SyncCause::Resume);
+    }
     Ok(status)
 }
 
@@ -1043,11 +1083,23 @@ pub struct Stopped {
 }
 
 /// 止めるために取り出した録音（録音のロックの中で取り出し、仕上げ中にしてある）。
-pub(crate) struct TakenRecording(ActiveRecording);
+pub(crate) struct TakenRecording {
+    recording: ActiveRecording,
+    companion_stop: Option<crate::companion::live::LiveSnapshot>,
+}
 
 impl TakenRecording {
     pub(crate) fn note_id(&self) -> &str {
-        &self.0.note_id
+        &self.recording.note_id
+    }
+
+    /// 録音のロックを外したあとに、相棒のウィンドウを閉じる同期を行う。
+    pub(crate) fn sync_companion_window(&mut self) {
+        if let Some(snapshot) = self.companion_stop.take() {
+            self.recording
+                .companion
+                .sync_window(snapshot, crate::companion::window::SyncCause::Stop);
+        }
     }
 }
 
@@ -1113,7 +1165,7 @@ async fn stop_active_matching(
     on_stopped: impl FnOnce(&Stopped),
 ) -> Option<Stopped> {
     let recorder = app.state::<RecorderState>();
-    let taken = {
+    let mut taken = {
         let mut active = recorder.active.lock().await;
         if active.as_ref().is_some_and(matches) {
             recorder.take(&mut active, reason)
@@ -1121,6 +1173,7 @@ async fn stop_active_matching(
             None
         }
     }?;
+    taken.sync_companion_window();
     Some(finish_stop(app, taken, reason, on_stopped).await)
 }
 
@@ -1196,7 +1249,9 @@ async fn finish_stop_with_deadline(
     let recorder = app.state::<RecorderState>();
     let _finishing_work = crate::lifecycle::track_work(app, ActiveWorkKind::RecordingFinishing);
     let mut finishing_guard = FinishingGuard::new(&recorder);
-    let TakenRecording(mut recording) = taken;
+    let mut taken = taken;
+    taken.sync_companion_window();
+    let TakenRecording { mut recording, .. } = taken;
     recording.work_guard = None;
     if let Some(meeting) = recording.auto {
         crate::meeting_watch::on_auto_recording_stopped(app, meeting, reason);
@@ -1323,7 +1378,8 @@ pub(crate) async fn stop_now_with_timeout(
         }
     };
     match state {
-        Ok(Some(taken)) => {
+        Ok(Some(mut taken)) => {
+            taken.sync_companion_window();
             let (_, completed) =
                 finish_stop_with_deadline(app, taken, reason, Some(deadline), |_| {}).await;
             if completed {

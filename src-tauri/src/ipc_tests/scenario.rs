@@ -599,7 +599,9 @@ fn ipc_contract_matches_the_frontend() {
     let companion_note = s.ok("create_note", json!({}))["id"].as_str().unwrap().to_string();
     let view_args = json!({ "noteId": companion_note });
     assert_eq!(s.ok("get_companion_state", view_args.clone()), json!({ "live": null, "results": [] }));
+    assert_eq!(s.ok("get_companion_window_state", json!({})), Value::Null);
     s.ok("start_recording", view_args.clone());
+    assert_eq!(s.ok("get_companion_window_state", json!({}))["mode"], "pill");
     let utter = |speaker, text| {
         tauri::async_runtime::block_on(crate::recording::transcript_for_test(app.handle(), speaker, text));
     };
@@ -626,11 +628,18 @@ fn ipc_contract_matches_the_frontend() {
         utter(speaker, text);
         if speaker == Speaker::Them {
             let args = result_args(&s, 1);
+            assert_eq!(s.ok("get_companion_window_state", json!({}))["mode"], "expanded");
+            assert_eq!(s.ok("resize_companion_window", json!({ "height": 280.0 })), Value::Null);
             assert_eq!(s.ok("open_companion_file", args.clone()), Value::Null);
+            assert_eq!(s.ok("open_companion_detail", args.clone()), Value::Null);
+            assert_eq!(s.ok("collapse_companion_window", json!({}))["mode"], "pill");
+            assert_eq!(s.ok("expand_companion_window", json!({}))["mode"], "expanded");
             let updated = s.ok("append_companion_result", args);
             assert!(updated["userNotes"].as_str().unwrap().contains("経費精算の手順"));
         } else {
-            assert_eq!(s.ok("open_companion_note", result_args(&s, 2)), past);
+            let args = result_args(&s, 2);
+            assert_eq!(s.ok("open_companion_note", args.clone()), past);
+            assert_eq!(s.ok("open_companion_note_in_main", args), Value::Null);
         }
     }
     fixture.api.companion_reply(|_| companion_response(json!({
@@ -642,12 +651,15 @@ fn ipc_contract_matches_the_frontend() {
         view["live"]["badges"].as_array()?.iter().find(|badge| badge["state"] == "notFound").cloned()
     });
     assert_eq!(s.ok("get_companion_state", view_args.clone())["live"]["foundCount"], 2);
+    assert_eq!(s.ok("close_companion_window", json!({})), Value::Null);
+    assert_eq!(s.ok("get_companion_window_state", json!({})), Value::Null);
     fixture.api.companion_reply(|_| wiremock::ResponseTemplate::new(403));
     utter(Speaker::Me, "別の手順の資料を教えてください。");
     wait_until("相棒の認証エラー", || events_named(&events, "companion-notice").into_iter().last());
     assert_eq!(s.ok("get_companion_state", view_args.clone())["live"]["status"], "apiKey");
     s.ok("stop_recording", json!({}));
     assert_eq!(s.ok("get_companion_state", view_args)["results"].as_array().unwrap().len(), 2);
+    assert_eq!(s.ok("get_companion_window_state", json!({})), Value::Null);
 
     // ---- 見本を作る（書き直しのときは、下の確認より先に書く。足りない呼び出しがあっても、型の確認は先に進められる）----
     let mut emitted = Samples::default();

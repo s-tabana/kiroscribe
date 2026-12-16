@@ -361,7 +361,7 @@ test(
     await ctx.launch();
     ctx.work.setMeeting("zoom");
     await ctx.app.popup();
-    const moved = dragWindow(ctx.work.pid(), { maxWidth: 500, grabX: 60, grabY: 14, dx: -240, dy: -160 });
+    const moved = dragWindow(ctx.work.pid(), { maxWidth: 500, title: "Kiroscribe", grabX: 60, grabY: 14, dx: -240, dy: -160 });
     assert.ok(moved, "ポップアップのウィンドウが見つかりません");
     const [left, top] = moved.before;
     const [newLeft, newTop] = moved.after;

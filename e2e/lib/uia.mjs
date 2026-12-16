@@ -309,7 +309,7 @@ foreach ($w in $windows) {
  * プロセスのウィンドウのうち、幅が maxWidth 以下のもの（ポップアップなど）を、本物のマウスで
  * 左上から (grabX, grabY) の所をつかんで (dx, dy) だけドラッグする。動かす前と後の位置を返す: { before, after }（[左, 上, 幅, 高さ]）
  */
-export function dragWindow(pid, { maxWidth = 500, grabX = 60, grabY = 16, dx = -200, dy = -150 } = {}) {
+export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY = 16, dx = -200, dy = -150 } = {}) {
   const out = powershell(
     `
 Add-Type @"
@@ -323,7 +323,8 @@ public static class KiroscribeDrag {
 function Rect($el) { $r = $el.Current.BoundingRectangle; @([int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height) }
 $target = $null
 foreach ($w in $windows) {
-  if ((Is-Shown $w) -and $w.Current.BoundingRectangle.Width -le [int]$env:KIROSCRIBE_MAX_WIDTH) { $target = $w; break }
+  $titleOk = [string]::IsNullOrEmpty($env:KIROSCRIBE_TITLE) -or ($w.Current.Name -eq $env:KIROSCRIBE_TITLE)
+  if ((Is-Shown $w) -and $titleOk -and $w.Current.BoundingRectangle.Width -le [int]$env:KIROSCRIBE_MAX_WIDTH) { $target = $w; break }
 }
 if ($target -eq $null) { 'null'; exit 0 }
 $before = Rect $target
@@ -345,6 +346,7 @@ ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; afte
     {
       KIROSCRIBE_UIA_PID: String(pid),
       KIROSCRIBE_MAX_WIDTH: String(maxWidth),
+      KIROSCRIBE_TITLE: String(title),
       KIROSCRIBE_GRAB_X: String(grabX),
       KIROSCRIBE_GRAB_Y: String(grabY),
       KIROSCRIBE_DX: String(dx),
