@@ -23,6 +23,7 @@ use tauri::{Emitter, Manager};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{timeout_at, Instant};
 
+use super::window::{self, SyncCause};
 use super::{CompanionState, EVENT_COMPANION_NOTICE, EVENT_COMPANION_UPDATED};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
@@ -31,7 +32,7 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-enum Badge {
+pub(crate) enum Badge {
     Searching { target: String },
     NotFound { target: String },
     Found { result: CompanionResult },
@@ -39,15 +40,15 @@ enum Badge {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SegmentBadge {
-    segment_id: i64,
+pub(crate) struct SegmentBadge {
+    pub(crate) segment_id: i64,
     #[serde(flatten)]
-    badge: Badge,
+    pub(crate) badge: Badge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Listening {
+pub(crate) enum Listening {
     Listening,
     ApiKey,
     Limit,
@@ -56,11 +57,36 @@ enum Listening {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveSnapshot {
-    note_id: String,
-    revision: u64,
-    status: Option<Listening>,
-    found_count: usize,
-    badges: Vec<SegmentBadge>,
+    pub(crate) note_id: String,
+    pub(crate) revision: u64,
+    pub(crate) status: Option<Listening>,
+    pub(crate) found_count: usize,
+    pub(crate) badges: Vec<SegmentBadge>,
+}
+
+#[cfg(test)]
+impl LiveSnapshot {
+    pub(crate) fn for_test(
+        note_id: &str,
+        revision: u64,
+        status: Option<Listening>,
+        badges: Vec<(i64, Badge)>,
+    ) -> Self {
+        let found_count = badges
+            .iter()
+            .filter(|(_, badge)| matches!(badge, Badge::Found { .. }))
+            .count();
+        Self {
+            note_id: note_id.to_string(),
+            revision,
+            status,
+            found_count,
+            badges: badges
+                .into_iter()
+                .map(|(segment_id, badge)| SegmentBadge { segment_id, badge })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -176,27 +202,34 @@ impl LiveCompanion {
         }
     }
 
-    pub(crate) fn resume(&self) {
+    /// 録音のロックの中で状態だけを更新してスナップショットを返す。
+    /// ウィンドウの開閉はロックを外したあとに [`sync_window`] で行う。
+    pub(crate) fn resume_locked(&self) -> Option<LiveSnapshot> {
         let mut run = self.state.lock().unwrap();
         if run.recording {
-            return;
+            return None;
         }
         run.recording = true;
         if run.enabled && run.client_config.key.is_none() && !run.auth_rejected {
             self.log_stop(CompanionStopReason::MissingApiKey);
         }
-        self.publish(&mut run);
+        Some(self.publish(&mut run))
     }
 
-    pub(crate) fn pause(&self) {
-        self.suspend(false);
+    pub(crate) fn pause_locked(&self) -> LiveSnapshot {
+        self.suspend_locked(false)
     }
 
     pub(crate) fn stop(&self) {
-        self.suspend(true);
+        let snapshot = self.suspend_locked(true);
+        window::sync_snapshot(&self.app, snapshot, SyncCause::Stop);
     }
 
-    fn suspend(&self, stopped: bool) {
+    pub(crate) fn sync_window(&self, snapshot: LiveSnapshot, cause: SyncCause) {
+        window::sync_snapshot(&self.app, snapshot, cause);
+    }
+
+    fn suspend_locked(&self, stopped: bool) -> LiveSnapshot {
         let mut run = self.state.lock().unwrap();
         if run.enabled && (run.recording || stopped) {
             self.log_stop(if stopped {
@@ -211,10 +244,10 @@ impl LiveCompanion {
             run.badges
                 .retain(|_, badge| matches!(badge, Badge::Found { .. }));
         }
-        self.publish(&mut run);
+        self.publish(&mut run)
     }
 
-    fn apply_settings(&self, run: &mut Run, settings: &Settings) {
+    fn apply_settings(&self, run: &mut Run, settings: &Settings) -> Option<(LiveSnapshot, SyncCause)> {
         if run.client_config.model != settings.companion_model {
             run.client_config = Arc::new(ClientConfig::new(
                 run.client_config.key.clone(),
@@ -222,33 +255,50 @@ impl LiveCompanion {
             ));
         }
         if run.enabled == settings.companion {
-            return;
+            return None;
         }
         run.enabled = settings.companion;
-        if !run.enabled {
+        let cause = if !run.enabled {
             run.cancel(false);
             self.log_stop(CompanionStopReason::Disabled);
-        } else if run.recording && run.client_config.key.is_none() && !run.auth_rejected {
-            self.log_stop(CompanionStopReason::MissingApiKey);
-        }
-        self.publish(run);
+            SyncCause::Disabled
+        } else {
+            if run.recording && run.client_config.key.is_none() && !run.auth_rejected {
+                self.log_stop(CompanionStopReason::MissingApiKey);
+            }
+            SyncCause::Resume
+        };
+        Some((self.publish(run), cause))
     }
 
     pub(crate) fn apply_key(&self, key: Option<String>) {
-        let mut run = self.state.lock().unwrap();
-        if run.client_config.key == key {
-            return;
-        }
-        let previous_status = run.status();
-        if run.client_config.key.is_some() && key.is_none() {
-            run.cancel(false);
-            if run.enabled && run.recording && !run.auth_rejected {
-                self.log_stop(CompanionStopReason::MissingApiKey);
+        let sync = {
+            let mut run = self.state.lock().unwrap();
+            if run.client_config.key == key {
+                return;
             }
-        }
-        run.client_config = Arc::new(ClientConfig::new(key, run.client_config.model.clone()));
-        if run.status() != previous_status {
-            self.publish(&mut run);
+            let previous_status = run.status();
+            let removed = run.client_config.key.is_some() && key.is_none();
+            if removed {
+                run.cancel(false);
+                if run.enabled && run.recording && !run.auth_rejected {
+                    self.log_stop(CompanionStopReason::MissingApiKey);
+                }
+            }
+            run.client_config = Arc::new(ClientConfig::new(key, run.client_config.model.clone()));
+            if run.status() != previous_status {
+                let cause = if removed {
+                    SyncCause::MissingApiKey
+                } else {
+                    SyncCause::Resume
+                };
+                Some((self.publish(&mut run), cause))
+            } else {
+                None
+            }
+        };
+        if let Some((snapshot, cause)) = sync {
+            window::sync_snapshot(&self.app, snapshot, cause);
         }
     }
 
@@ -288,11 +338,11 @@ impl LiveCompanion {
         crate::debug::record(&self.app, LogEvent::CompanionStopped { reason });
     }
 
-    fn publish(&self, run: &mut Run) {
+    fn publish(&self, run: &mut Run) -> LiveSnapshot {
         run.revision = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self
-            .app
-            .emit(EVENT_COMPANION_UPDATED, self.snapshot_of(run));
+        let snapshot = self.snapshot_of(run);
+        let _ = self.app.emit(EVENT_COMPANION_UPDATED, snapshot.clone());
+        snapshot
     }
 
     /// 停止・一時停止・設定の切り替えと、発言を保存して判定の対象にする順をそろえる。
@@ -325,15 +375,22 @@ impl LiveCompanion {
     }
 
     fn begin_ai(&self, op: AiOperation, epoch: u64) -> bool {
-        let mut run = self.state.lock().unwrap();
-        if !run.accepts(epoch) || !run.limits.begin(op) {
-            return false;
-        }
-        crate::debug::record(&self.app, LogEvent::CompanionStarted { op });
-        if run.limits.reached() {
-            self.slots.close();
-            self.log_stop(CompanionStopReason::Limit);
-            self.publish(&mut run);
+        let limit_snapshot = {
+            let mut run = self.state.lock().unwrap();
+            if !run.accepts(epoch) || !run.limits.begin(op) {
+                return false;
+            }
+            crate::debug::record(&self.app, LogEvent::CompanionStarted { op });
+            if run.limits.reached() {
+                self.slots.close();
+                self.log_stop(CompanionStopReason::Limit);
+                Some(self.publish(&mut run))
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = limit_snapshot {
+            window::sync_snapshot(&self.app, snapshot, SyncCause::Limit);
         }
         true
     }
@@ -345,52 +402,62 @@ impl LiveCompanion {
         result: Result<T>,
         outcome: impl FnOnce(&T) -> CompanionOutcome,
     ) -> Option<T> {
-        let mut run = self.state.lock().unwrap();
-        if !run.accepts(epoch) {
-            return None;
-        }
-        match result {
-            Ok(value) => {
-                run.limits.succeeded();
-                crate::debug::record(
-                    &self.app,
-                    LogEvent::CompanionFinished {
-                        op,
-                        outcome: outcome(&value),
-                    },
-                );
-                Some(value)
+        let (out, auth_snapshot) = {
+            let mut run = self.state.lock().unwrap();
+            if !run.accepts(epoch) {
+                return None;
             }
-            Err(error) => {
-                let diagnostic = error.diagnostic();
-                crate::debug::record(&self.app, LogEvent::CompanionFailed { op, diagnostic });
-                if let Some(status @ (401 | 403)) = diagnostic.status {
-                    run.auth_rejected = true;
-                    run.cancel(true);
-                    self.log_stop(CompanionStopReason::AuthError);
-                    self.publish(&mut run);
-                    let _ = self.app.emit(
-                        EVENT_COMPANION_NOTICE,
-                        Notice {
-                            message: format!(
-                                "相棒を停止しました。API キーを確認してください（HTTP {status}）"
-                            ),
-                            open_settings: true,
+            match result {
+                Ok(value) => {
+                    run.limits.succeeded();
+                    crate::debug::record(
+                        &self.app,
+                        LogEvent::CompanionFinished {
+                            op,
+                            outcome: outcome(&value),
                         },
                     );
-                } else if run.limits.failed() {
-                    let reason = failure_reason(diagnostic);
-                    let _ = self.app.emit(
-                        EVENT_COMPANION_NOTICE,
-                        Notice {
-                            message: format!("相棒: AI に問い合わせできませんでした（{reason}）"),
-                            open_settings: false,
-                        },
-                    );
+                    (Some(value), None)
                 }
-                None
+                Err(error) => {
+                    let diagnostic = error.diagnostic();
+                    crate::debug::record(&self.app, LogEvent::CompanionFailed { op, diagnostic });
+                    let snapshot = if let Some(status @ (401 | 403)) = diagnostic.status {
+                        run.auth_rejected = true;
+                        run.cancel(true);
+                        self.log_stop(CompanionStopReason::AuthError);
+                        let snapshot = self.publish(&mut run);
+                        let _ = self.app.emit(
+                            EVENT_COMPANION_NOTICE,
+                            Notice {
+                                message: format!(
+                                    "相棒を停止しました。API キーを確認してください（HTTP {status}）"
+                                ),
+                                open_settings: true,
+                            },
+                        );
+                        Some(snapshot)
+                    } else {
+                        if run.limits.failed() {
+                            let reason = failure_reason(diagnostic);
+                            let _ = self.app.emit(
+                                EVENT_COMPANION_NOTICE,
+                                Notice {
+                                    message: format!("相棒: AI に問い合わせできませんでした（{reason}）"),
+                                    open_settings: false,
+                                },
+                            );
+                        }
+                        None
+                    };
+                    (None, snapshot)
+                }
             }
+        };
+        if let Some(snapshot) = auth_snapshot {
+            window::sync_snapshot(&self.app, snapshot, SyncCause::AuthError);
         }
+        out
     }
 
     async fn respond(&self, client: &impl Assistant, segment: &Segment, epoch: u64) {
@@ -425,7 +492,7 @@ impl LiveCompanion {
         let Some(judgement) = judge.filter(|judgement| judgement.requested) else {
             return;
         };
-        let deadline = {
+        let (deadline, searching_snapshot) = {
             let mut run = self.state.lock().unwrap();
             let now = Instant::now();
             if !run.accepts(epoch) || run.limits.already_requested(&judgement.target, now) {
@@ -437,45 +504,49 @@ impl LiveCompanion {
                     target: judgement.target.clone(),
                 },
             );
-            self.publish(&mut run);
+            let snapshot = self.publish(&mut run);
             #[cfg(all(test, feature = "e2e"))]
             let timeout = *self.search_timeout.lock().unwrap();
             #[cfg(not(all(test, feature = "e2e")))]
             let timeout = SEARCH_TIMEOUT;
-            now + timeout
+            (now + timeout, snapshot)
         };
+        window::sync_snapshot(&self.app, searching_snapshot, SyncCause::Update);
         let found = self
             .search_and_select(client, segment, epoch, judgement.clone(), current, deadline)
             .await;
-        let mut run = self.state.lock().unwrap();
-        if !run.accepts(epoch) {
-            return;
-        }
-        let mut badge = Badge::NotFound {
-            target: judgement.target,
-        };
-        if let Some(found) = found {
-            match self
-                .app
-                .state::<AppState>()
-                .db()
-                .save_companion_result(segment, found)
-            {
-                Ok(result) => {
-                    crate::debug::record(&self.app, LogEvent::CompanionSuggested);
-                    badge = Badge::Found { result };
-                }
-                Err(error) => crate::debug::record(
-                    &self.app,
-                    LogEvent::CompanionFailed {
-                        op: AiOperation::Select,
-                        diagnostic: error.diagnostic(),
-                    },
-                ),
+        let result_snapshot = {
+            let mut run = self.state.lock().unwrap();
+            if !run.accepts(epoch) {
+                return;
             }
-        }
-        run.badges.insert(segment.id, badge);
-        self.publish(&mut run);
+            let mut badge = Badge::NotFound {
+                target: judgement.target,
+            };
+            if let Some(found) = found {
+                match self
+                    .app
+                    .state::<AppState>()
+                    .db()
+                    .save_companion_result(segment, found)
+                {
+                    Ok(result) => {
+                        crate::debug::record(&self.app, LogEvent::CompanionSuggested);
+                        badge = Badge::Found { result };
+                    }
+                    Err(error) => crate::debug::record(
+                        &self.app,
+                        LogEvent::CompanionFailed {
+                            op: AiOperation::Select,
+                            diagnostic: error.diagnostic(),
+                        },
+                    ),
+                }
+            }
+            run.badges.insert(segment.id, badge);
+            self.publish(&mut run)
+        };
+        window::sync_snapshot(&self.app, result_snapshot, SyncCause::Update);
     }
 
     async fn search_and_select(
@@ -554,8 +625,13 @@ pub(crate) fn save_settings(
         let before = db.load_settings().ok();
         (before, db.save_settings(settings)?)
     };
-    if let Some((companion, mut run)) = live {
-        companion.apply_settings(&mut run, &saved);
+    let sync = live.and_then(|(companion, mut run)| {
+        let update = companion.apply_settings(&mut run, &saved)?;
+        drop(run);
+        Some((companion, update))
+    });
+    if let Some((companion, (snapshot, cause))) = sync {
+        companion.sync_window(snapshot, cause);
     }
     Ok((before, saved))
 }

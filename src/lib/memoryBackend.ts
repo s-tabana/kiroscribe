@@ -10,6 +10,7 @@ import {
   type AudioDevice,
   type AvailableUpdate,
   type ChatMessage,
+  type CompanionWindowPayload,
   type ContentSource,
   type DeltaEvent,
   type ExportOptions,
@@ -18,6 +19,7 @@ import {
   type LogSubmitProgress,
   type MeetingSignalStatus,
   type Note,
+  type OpenCompanionDetailRequest,
   type OpenNoteRequest,
   type PopupPayload,
   type Provider,
@@ -121,6 +123,10 @@ export interface MemoryBackend extends Backend {
   /** タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする */
   toggleAutoRecordFromTray(): Promise<void>;
   requestOpenNote(request: OpenNoteRequest): void;
+  requestOpenCompanionDetail(request: OpenCompanionDetailRequest): void;
+  setCompanionWindow(payload: CompanionWindowPayload | null): void;
+  readonly companionWindowClosed: boolean;
+  readonly companionWindowResizes: number[];
   setPopup(payload: PopupPayload | null): void;
   readonly popupClosed: boolean;
   /** 会議が終わったかの確認への答え（テスト用） */
@@ -333,7 +339,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let lastCopied: string | null = null;
   const noteCreatedEvents = new Emitter<Note>();
   const openNoteEvents = new Emitter<OpenNoteRequest>();
+  const openCompanionDetailEvents = new Emitter<OpenCompanionDetailRequest>();
   const openSettingsEvents = new Emitter<void>();
+  const companionWindowEvents = new Emitter<CompanionWindowPayload>();
+  let companionWindow: CompanionWindowPayload | null = null;
+  let companionWindowClosed = false;
+  const companionWindowResizes: number[] = [];
   const popupEvents = new Emitter<PopupPayload>();
   let popup: PopupPayload | null = null;
   let popupClosed = false;
@@ -818,6 +829,64 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     onCompanionNotice() {
       return () => {};
+    },
+    async getCompanionWindowState() {
+      return companionWindow;
+    },
+    async expandCompanionWindow() {
+      if (!companionWindow) return null;
+      companionWindow = {
+        ...companionWindow,
+        revision: companionWindow.revision + 1,
+        mode: "expanded",
+        hasUnreadNew: false,
+      };
+      companionWindowEvents.emit(companionWindow);
+      return companionWindow;
+    },
+    async collapseCompanionWindow() {
+      if (!companionWindow) return null;
+      companionWindow = {
+        ...companionWindow,
+        revision: companionWindow.revision + 1,
+        mode: "pill",
+        hasUnreadNew: false,
+      };
+      companionWindowEvents.emit(companionWindow);
+      return companionWindow;
+    },
+    async closeCompanionWindow() {
+      companionWindow = null;
+      companionWindowClosed = true;
+    },
+    async resizeCompanionWindow(height) {
+      companionWindowResizes.push(height);
+    },
+    async openCompanionNoteInMain() {
+      throw "ノートが見つかりません";
+    },
+    async openCompanionDetail(noteId, segmentId) {
+      openCompanionDetailEvents.emit({ noteId, segmentId });
+    },
+    onCompanionWindowUpdate(cb, onReady) {
+      const off = companionWindowEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
+    onOpenCompanionDetail: (cb) => openCompanionDetailEvents.on(cb),
+    requestOpenCompanionDetail(request) {
+      openCompanionDetailEvents.emit(request);
+    },
+    setCompanionWindow(payload) {
+      companionWindow = payload;
+      companionWindowClosed = payload === null;
+      if (payload) companionWindowEvents.emit(payload);
+    },
+    get companionWindowClosed() {
+      return companionWindowClosed;
+    },
+    get companionWindowResizes() {
+      return companionWindowResizes;
     },
 
     async listAudioDevices() {

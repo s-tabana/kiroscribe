@@ -44,6 +44,9 @@ interface NoteViewProps {
   /** 開いたらすぐ議事録の作成を始める（会議終了のポップアップから） */
   autoEnhance?: boolean;
   onAutoEnhanceHandled?(): void;
+  /** 相棒ウィンドウの「詳細」から開く発言 ID */
+  openCompanionDetail?: { segmentId: number; seq: number } | null;
+  onCompanionDetailHandled?(): void;
 }
 
 /**
@@ -62,6 +65,8 @@ export function NoteView({
   onError,
   autoEnhance,
   onAutoEnhanceHandled,
+  openCompanionDetail,
+  onCompanionDetailHandled,
 }: NoteViewProps) {
   const backend = useBackend();
   const [note, setNote] = useState<Note | null>(null);
@@ -82,6 +87,12 @@ export function NoteView({
   const [appending, setAppending] = useState(false);
   const selectedBadge = selectedResult === null ? undefined : badges.get(selectedResult);
   const detail = selectedBadge?.state === "found" ? selectedBadge.result : null;
+
+  useEffect(() => {
+    if (!openCompanionDetail) return;
+    setSelectedResult(openCompanionDetail.segmentId);
+    onCompanionDetailHandled?.();
+  }, [openCompanionDetail, onCompanionDetailHandled]);
 
   const pending = useRef<NotePatch>({});
   const failedPatch = useRef<NotePatch>({});

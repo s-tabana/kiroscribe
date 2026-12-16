@@ -21,11 +21,15 @@ use crate::recording::RecorderState;
 use crate::state::AppState;
 
 pub(crate) mod live;
+pub(crate) mod window;
 
 /// 索引の状態が変わったときに画面へ送るイベント。
 pub const EVENT_SEARCH_INDEX_STATUS: &str = "search-index-status";
 pub const EVENT_COMPANION_UPDATED: &str = "companion-updated";
 pub const EVENT_COMPANION_NOTICE: &str = "companion-notice";
+pub const EVENT_COMPANION_WINDOW: &str = "companion-window";
+pub const EVENT_OPEN_COMPANION_DETAIL: &str = "open-companion-detail";
+pub use window::COMPANION_LABEL;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,11 +74,46 @@ pub fn open_companion_file(
 
 #[tauri::command]
 pub fn open_companion_note(state: State<'_, AppState>, note_id: String, segment_id: i64) -> CmdResult<String> {
+    resolve_companion_note(&state, &note_id, segment_id)
+}
+
+fn resolve_companion_note(state: &AppState, note_id: &str, segment_id: i64) -> CmdResult<String> {
     let db = state.db();
-    let result = db.get_companion_result(&note_id, segment_id)?;
-    let target = result.source_note_id().filter(|_| result.source == SourceKind::Note)
+    let result = db.get_companion_result(note_id, segment_id)?;
+    let target = result
+        .source_note_id()
+        .filter(|_| result.source == SourceKind::Note)
         .ok_or_else(|| CommandError("ノートが見つかりません".into()))?;
     Ok(db.get_note(target)?.id)
+}
+
+#[tauri::command]
+pub fn open_companion_note_in_main(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<()> {
+    let target = resolve_companion_note(&state, &note_id, segment_id)?;
+    crate::background::open_note_in_main(&app, target, false);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_companion_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<()> {
+    state.db().get_companion_result(&note_id, segment_id)?;
+    crate::background::show_main(&app);
+    let _ = app.emit_to(
+        crate::background::MAIN_LABEL,
+        EVENT_OPEN_COMPANION_DETAIL,
+        window::OpenCompanionDetailEvent { note_id, segment_id },
+    );
+    Ok(())
 }
 
 #[tauri::command]

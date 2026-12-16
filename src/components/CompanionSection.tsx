@@ -65,7 +65,7 @@ export function CompanionSection({ settings, modelSelect, onCompanionChange, onN
         <span>
           録音中に、聞かれたことに答える資料を探す（会議の相棒）
           <small>
-            見つかった資料は、文字起こしの該当する発言の直後に表示します。
+            見つかった資料は、画面右下の相棒のウィンドウと文字起こしの該当する発言の直後に表示します。
           </small>
         </span>
       </label>

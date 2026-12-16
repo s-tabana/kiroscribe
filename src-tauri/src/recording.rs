@@ -882,7 +882,8 @@ async fn start_inner(
     let status = recording.status();
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
-    recording.companion.resume();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.resume_locked();
     {
         let mut finishing = recorder.finishing.lock().unwrap();
         finishing.generation = finishing.generation.wrapping_add(1);
@@ -895,6 +896,10 @@ async fn start_inner(
     }
     *active = Some(recording);
     emit_status(app, &status);
+    drop(active);
+    if let Some(snapshot) = companion_snapshot {
+        companion_handle.sync_window(snapshot, crate::companion::window::SyncCause::Start);
+    }
     Ok(status)
 }
 
@@ -920,7 +925,8 @@ pub async fn pause_recording(
     if let Some(since) = recording.running_since.take() {
         recording.elapsed_before_ms += now_ms() - since;
     }
-    recording.companion.pause();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.pause_locked();
     recording.session.pause();
     crate::debug::record(
         &app,
@@ -930,6 +936,8 @@ pub async fn pause_recording(
     );
     let status = recording.status();
     emit_status(&app, &status);
+    drop(active);
+    companion_handle.sync_window(companion_snapshot, crate::companion::window::SyncCause::Pause);
     Ok(status)
 }
 
@@ -949,7 +957,8 @@ pub async fn resume_recording(
         recording.last_speech.fetch_max(now, Ordering::SeqCst);
     }
     recording.session.resume();
-    recording.companion.resume();
+    let companion_handle = Arc::clone(&recording.companion);
+    let companion_snapshot = recording.companion.resume_locked();
     crate::debug::record(
         &app,
         LogEvent::RecordingResumed {
@@ -958,6 +967,10 @@ pub async fn resume_recording(
     );
     let status = recording.status();
     emit_status(&app, &status);
+    drop(active);
+    if let Some(snapshot) = companion_snapshot {
+        companion_handle.sync_window(snapshot, crate::companion::window::SyncCause::Resume);
+    }
     Ok(status)
 }
 

@@ -71,7 +71,11 @@ export function bundledAssetFile(source: string | undefined, targetOrigin?: stri
  * 書くのは画面の種別・固定のエラー分類・アプリ同梱アセット名と行番号だけで、エラー文やノートの内容は書かない。
  * 戻り値を呼ぶと、書くのをやめる。
  */
-export function installDebugLogging(backend: Backend, target: Window, view: "main" | "popup"): () => void {
+export function installDebugLogging(
+  backend: Backend,
+  target: Window,
+  view: "main" | "popup" | "companion",
+): () => void {
   const write = (level: "info" | "error", event: string, fields?: Record<string, unknown>) => {
     void backend.writeDebugLog(level, event, fields).catch(() => undefined);
   };

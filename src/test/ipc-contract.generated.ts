@@ -45,9 +45,15 @@ export const called = {
   clearChatMessages: [
     ["…"],
   ] satisfies Called<"clearChatMessages">[],
+  closeCompanionWindow: [
+    [],
+  ] satisfies Called<"closeCompanionWindow">[],
   closePopup: [
     [],
   ] satisfies Called<"closePopup">[],
+  collapseCompanionWindow: [
+    [],
+  ] satisfies Called<"collapseCompanionWindow">[],
   createNote: [
     [],
   ] satisfies Called<"createNote">[],
@@ -57,6 +63,9 @@ export const called = {
   enhanceNote: [
     ["…"],
   ] satisfies Called<"enhanceNote">[],
+  expandCompanionWindow: [
+    [],
+  ] satisfies Called<"expandCompanionWindow">[],
   exportMarkdown: [
     ["…",{"minutes":true,"notes":true,"transcript":true}],
   ] satisfies Called<"exportMarkdown">[],
@@ -69,6 +78,9 @@ export const called = {
   getCompanionState: [
     ["…"],
   ] satisfies Called<"getCompanionState">[],
+  getCompanionWindowState: [
+    [],
+  ] satisfies Called<"getCompanionWindowState">[],
   getDebugLogStatus: [
     [],
   ] satisfies Called<"getDebugLogStatus">[],
@@ -117,12 +129,18 @@ export const called = {
   listTranscriptBreaks: [
     ["…"],
   ] satisfies Called<"listTranscriptBreaks">[],
+  openCompanionDetail: [
+    ["…",0],
+  ] satisfies Called<"openCompanionDetail">[],
   openCompanionFile: [
     ["…",0],
   ] satisfies Called<"openCompanionFile">[],
   openCompanionNote: [
     ["…",0],
   ] satisfies Called<"openCompanionNote">[],
+  openCompanionNoteInMain: [
+    ["…",0],
+  ] satisfies Called<"openCompanionNoteInMain">[],
   openExternal: [
     ["…"],
   ] satisfies Called<"openExternal">[],
@@ -144,6 +162,9 @@ export const called = {
   removeSearchFolder: [
     ["…"],
   ] satisfies Called<"removeSearchFolder">[],
+  resizeCompanionWindow: [
+    [0],
+  ] satisfies Called<"resizeCompanionWindow">[],
   resumeRecording: [
     [],
   ] satisfies Called<"resumeRecording">[],
@@ -214,9 +235,15 @@ export const returned = {
   clearChatMessages: [
     null,
   ] satisfies Returned<"clearChatMessages">[],
+  closeCompanionWindow: [
+    null,
+  ] satisfies Returned<"closeCompanionWindow">[],
   closePopup: [
     null,
   ] satisfies Returned<"closePopup">[],
+  collapseCompanionWindow: [
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+  ] satisfies Returned<"collapseCompanionWindow">[],
   createNote: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"createNote">[],
@@ -226,6 +253,9 @@ export const returned = {
   enhanceNote: [
     {"createdAt":0,"enhancedAt":0,"enhancedNotes":"…","id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"enhanceNote">[],
+  expandCompanionWindow: [
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+  ] satisfies Returned<"expandCompanionWindow">[],
   exportMarkdown: [
     {"fileName":"…","markdown":"…"},
   ] satisfies Returned<"exportMarkdown">[],
@@ -241,6 +271,11 @@ export const returned = {
     {"live":{"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"apiKey"},"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
     {"live":{"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"},{"segmentId":0,"state":"notFound","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
   ] satisfies Returned<"getCompanionState">[],
+  getCompanionWindowState: [
+    null,
+    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+  ] satisfies Returned<"getCompanionWindowState">[],
   getDebugLogStatus: [
     {"verboseUntil":null},
   ] satisfies Returned<"getDebugLogStatus">[],
@@ -296,12 +331,18 @@ export const returned = {
   listTranscriptBreaks: [
     [{"id":0,"noteId":"…","round":0,"startedAt":0}],
   ] satisfies Returned<"listTranscriptBreaks">[],
+  openCompanionDetail: [
+    null,
+  ] satisfies Returned<"openCompanionDetail">[],
   openCompanionFile: [
     null,
   ] satisfies Returned<"openCompanionFile">[],
   openCompanionNote: [
     "…",
   ] satisfies Returned<"openCompanionNote">[],
+  openCompanionNoteInMain: [
+    null,
+  ] satisfies Returned<"openCompanionNoteInMain">[],
   openExternal: [
     null,
   ] satisfies Returned<"openExternal">[],
@@ -323,6 +364,9 @@ export const returned = {
   removeSearchFolder: [
     {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"removeSearchFolder">[],
+  resizeCompanionWindow: [
+    null,
+  ] satisfies Returned<"resizeCompanionWindow">[],
   resumeRecording: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
   ] satisfies Returned<"resumeRecording">[],
@@ -386,6 +430,11 @@ export const emitted = {
     {"badges":[{"result":{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"},"segmentId":0,"state":"found"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
     {"badges":[{"segmentId":0,"state":"searching","target":"…"}],"foundCount":0,"noteId":"…","revision":0,"status":"listening"},
   ] satisfies Emitted<"onCompanionUpdated">[],
+  onCompanionWindowUpdate: [
+    {"found":[],"freshSegmentId":null,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"expanded","notFound":[],"noteId":"…","revision":0,"searching":null},
+    {"found":[{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}],"freshSegmentId":0,"hasUnreadNew":false,"mode":"pill","notFound":[],"noteId":"…","revision":0,"searching":null},
+  ] satisfies Emitted<"onCompanionWindowUpdate">[],
   onEnhanceDelta: [
     {"delta":"…","noteId":"…"},
   ] satisfies Emitted<"onEnhanceDelta">[],
@@ -402,7 +451,11 @@ export const emitted = {
   onNoteCreated: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Emitted<"onNoteCreated">[],
+  onOpenCompanionDetail: [
+    {"noteId":"…","segmentId":0},
+  ] satisfies Emitted<"onOpenCompanionDetail">[],
   onOpenNote: [
+    {"enhance":false,"noteId":"…"},
     {"enhance":true,"noteId":"…"},
   ] satisfies Emitted<"onOpenNote">[],
   onPopupUpdate: [

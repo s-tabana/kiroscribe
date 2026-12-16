@@ -312,26 +312,47 @@ fn frontend_and_rust_agree_on_event_names() {
 
 /// ウィンドウの名前は、本体・アプリの設定・画面に渡す権限・画面のコードで同じものを指していること。
 /// ずれると、イベントが届かない・ポップアップに権限がない・ポップアップにメインの画面が出る、のどれかになる。
-// [IPC-007]
+// [IPC-007][CMP-053]
 #[test]
 fn window_labels_match_the_config_and_the_frontend() {
     use crate::background::POPUP_LABEL;
+    use crate::companion::COMPANION_LABEL;
     assert_eq!(MAIN_LABEL, "main");
     assert_eq!(POPUP_LABEL, "meeting-popup");
+    assert_eq!(COMPANION_LABEL, "companion-window");
 
     let tauri_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let conf: Value = serde_json::from_str(&read(&tauri_dir.join("tauri.conf.json"))).unwrap();
     let windows = conf["app"]["windows"].as_array().expect("tauri.conf.json の app.windows");
-    assert_eq!(windows.len(), 1, "起動時に作るのはメインウィンドウだけ（ポップアップは本体が作る）");
+    assert_eq!(windows.len(), 1, "起動時に作るのはメインウィンドウだけ（ポップアップと相棒は本体が作る）");
     assert_eq!(windows[0]["label"], MAIN_LABEL);
 
     let capability: Value = serde_json::from_str(&read(&tauri_dir.join("capabilities/default.json"))).unwrap();
     assert_eq!(capability["windows"], json!([MAIN_LABEL, POPUP_LABEL]));
 
-    // ポップアップは、メインウィンドウと同じ画面のコードを index.html#/popup で開く
+    let companion_cap: Value =
+        serde_json::from_str(&read(&tauri_dir.join("capabilities/companion-window.json"))).unwrap();
+    assert_eq!(companion_cap["windows"], json!([COMPANION_LABEL]));
+    assert_eq!(
+        companion_cap["permissions"],
+        json!([
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "clipboard-manager:allow-write-text"
+        ])
+    );
+
+    // ポップアップと相棒のウィンドウは、メインウィンドウと同じ画面のコードをハッシュで分けて開く
     assert!(include_str!("background.rs").contains(r#"WebviewUrl::App("index.html#/popup".into())"#));
+    assert!(include_str!("companion/window.rs").contains(r#"WebviewUrl::App("index.html#/companion".into())"#));
+    assert!(include_str!("companion/window.rs").contains(".content_protected(true)"));
+    assert!(include_str!("companion/window.rs").contains(".focused(false)"));
     let main_tsx = read(&repo_root().join("src/main.tsx"));
     assert!(main_tsx.contains(r##"window.location.hash.startsWith("#/popup")"##), "src/main.tsx がポップアップを見分けていません");
+    assert!(
+        main_tsx.contains(r##"window.location.hash.startsWith("#/companion")"##),
+        "src/main.tsx が相棒のウィンドウを見分けていません"
+    );
 }
 
 // ---- 模擬のランタイムでコマンドを呼ぶ ----

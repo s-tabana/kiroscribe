@@ -19,6 +19,9 @@
   --accent-soft: #e2eee8;
   --ai-ink: #6f6a5f;
   --amber: #d4972a;
+  --amber-soft: #f6e2b8;
+  --amber-ink: #5a3b00;
+  --amber-surface: #fff8ea;
   --danger: #b3412e;
   --danger-soft: #f8e6e1;
   --rec: #d63c2f;
@@ -52,6 +55,9 @@
     --accent-soft: #1d2f28;
     --ai-ink: #9a968b;
     --amber: #e3ad4d;
+    --amber-soft: #433213;
+    --amber-ink: #f6d58b;
+    --amber-surface: #2c2416;
     --danger: #e0806c;
     --danger-soft: #3a211c;
     --rec: #f0604f;
@@ -2053,6 +2059,352 @@ kbd {
 
 .popup-stop {
   color: var(--rec);
+}
+
+/* ---------- 会議の相棒の専用ウィンドウ ---------- */
+
+.is-companion body {
+  background: var(--surface);
+}
+
+.cw {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-family: var(--font);
+}
+
+.cw .spinner {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+}
+
+.cw-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.cw-newlabel {
+  display: inline-block;
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--amber-ink);
+  background: var(--amber-soft);
+  white-space: nowrap;
+}
+
+.cw-icon-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.cw-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-height: 40px;
+  padding: 0 8px 0 10px;
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.cw-pill.is-hasnew {
+  background: var(--amber-surface);
+  border-color: var(--amber);
+}
+
+.cw-pill-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+}
+
+.cw-pill-main svg {
+  flex: none;
+}
+
+.cw-pill-title {
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.cw-pill-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+.cw-pill-msg strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cw-pill.is-hasnew .cw-pill-msg {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cw-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  overflow: hidden;
+  padding: 8px 10px 10px 12px;
+}
+
+.cw-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-2);
+  user-select: none;
+}
+
+.cw-head svg {
+  flex: none;
+}
+
+.cw-head-title {
+  white-space: nowrap;
+}
+
+.cw-spacer {
+  margin-left: auto;
+}
+
+.cw-timer {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.cw-timer .rec-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--rec);
+}
+
+.cw-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-right: -4px;
+  padding-right: 4px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.cw-list-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cw-empty {
+  margin: 0;
+  padding: 10px 8px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  text-align: center;
+}
+
+.cw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+}
+
+.cw-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.cw-card-title .cw-newlabel {
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+
+.cw-card-meta {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-card-meta span {
+  font-weight: 400;
+  color: var(--ink-2);
+}
+
+.cw-excerpt {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  background: var(--surface);
+  border-radius: 6px;
+}
+
+.cw-excerpt span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow-wrap: anywhere;
+}
+
+.cw-excerpt mark {
+  background: var(--amber);
+  color: #1f1e1a;
+}
+
+.cw-why {
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-why.is-ok {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.cw-why.is-error {
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.cw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cw-actions .button {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.cw-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.cw-row-btn {
+  text-align: left;
+}
+
+.cw-row-btn:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.cw-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-row small {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.cw-row-chev {
+  display: inline-flex;
+  flex: none;
+  color: var(--ink-3);
+}
+
+.cw-row.is-notfound {
+  color: var(--ink-3);
+  background: transparent;
+  border-style: dashed;
+}
+
+.cw-row.is-notfound .cw-row-title {
+  font-weight: 400;
+}
+
+.cw-row.is-searching {
+  color: var(--ink-2);
+}
+
+.cw-row.is-searching .cw-row-title {
+  font-weight: 400;
 }
 
 /* ---------- 文字起こしの区切り（録音の回） ---------- */

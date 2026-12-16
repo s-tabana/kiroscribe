@@ -11,6 +11,7 @@ import type {
   CompanionLive,
   CompanionNotice,
   CompanionView,
+  CompanionWindowPayload,
   DebugLogStatus,
   DeltaEvent,
   ExportOptions,
@@ -23,6 +24,7 @@ import type {
   Note,
   NotePatch,
   NoteSummary,
+  OpenCompanionDetailRequest,
   OpenNoteRequest,
   PopupPayload,
   Provider,
@@ -86,6 +88,17 @@ export interface Backend {
   appendCompanionResult(noteId: string, segmentId: number): Promise<Note>;
   onCompanionUpdated(cb: (live: CompanionLive) => void, onReady?: () => void): Unsubscribe;
   onCompanionNotice(cb: (notice: CompanionNotice) => void): Unsubscribe;
+
+  // ---- 会議の相棒の専用ウィンドウ ----
+  getCompanionWindowState(): Promise<CompanionWindowPayload | null>;
+  expandCompanionWindow(): Promise<CompanionWindowPayload | null>;
+  collapseCompanionWindow(): Promise<CompanionWindowPayload | null>;
+  closeCompanionWindow(): Promise<void>;
+  resizeCompanionWindow(height: number): Promise<void>;
+  openCompanionNoteInMain(noteId: string, segmentId: number): Promise<void>;
+  openCompanionDetail(noteId: string, segmentId: number): Promise<void>;
+  onCompanionWindowUpdate(cb: (payload: CompanionWindowPayload) => void, onReady?: () => void): Unsubscribe;
+  onOpenCompanionDetail(cb: (req: OpenCompanionDetailRequest) => void): Unsubscribe;
 
   // ---- 録音・文字起こし ----
   listAudioDevices(): Promise<AudioDevice[]>;
@@ -424,6 +437,15 @@ export function createTauriBackend(): Backend {
     appendCompanionResult: (noteId, segmentId) => invoke("append_companion_result", { noteId, segmentId }),
     onCompanionUpdated: (cb, onReady) => subscribe("companion-updated", cb, onReady),
     onCompanionNotice: (cb) => subscribe("companion-notice", cb),
+    getCompanionWindowState: () => invoke("get_companion_window_state"),
+    expandCompanionWindow: () => invoke("expand_companion_window"),
+    collapseCompanionWindow: () => invoke("collapse_companion_window"),
+    closeCompanionWindow: () => invoke("close_companion_window"),
+    resizeCompanionWindow: (height) => invoke("resize_companion_window", { height }),
+    openCompanionNoteInMain: (noteId, segmentId) => invoke("open_companion_note_in_main", { noteId, segmentId }),
+    openCompanionDetail: (noteId, segmentId) => invoke("open_companion_detail", { noteId, segmentId }),
+    onCompanionWindowUpdate: (cb, onReady) => subscribe("companion-window", cb, onReady),
+    onOpenCompanionDetail: (cb) => subscribe("open-companion-detail", cb),
 
     listAudioDevices: () => invoke("list_audio_devices"),
     listSegments: (noteId) => invoke("list_segments", { noteId }),

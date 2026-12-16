@@ -162,6 +162,30 @@ export interface CompanionNotice {
   openSettings: boolean;
 }
 
+export type CompanionWindowDisplayMode = "pill" | "expanded";
+
+export interface CompanionNotFoundItem {
+  segmentId: number;
+  target: string;
+  remainingMs: number;
+}
+
+export interface CompanionWindowPayload {
+  noteId: string;
+  revision: number;
+  mode: CompanionWindowDisplayMode;
+  hasUnreadNew: boolean;
+  freshSegmentId: number | null;
+  searching: string | null;
+  notFound: CompanionNotFoundItem[];
+  found: CompanionResult[];
+}
+
+export interface OpenCompanionDetailRequest {
+  noteId: string;
+  segmentId: number;
+}
+
 /** 文字起こしの区切り。文字起こしのあるノートで録音を始め直した位置 */
 export interface TranscriptBreak {
   id: number;
