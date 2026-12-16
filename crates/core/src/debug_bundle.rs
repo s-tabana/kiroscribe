@@ -1291,21 +1291,11 @@ mod tests {
         }
 
         let cases: Vec<(Option<TranscriptDrop>, Value)> = std::iter::once((None, Value::Null))
-            .chain(
-                [
-                    TranscriptDrop::Empty,
-                    TranscriptDrop::Symbols,
-                    TranscriptDrop::Hallucination,
-                    TranscriptDrop::UnexpectedScript,
-                    TranscriptDrop::RepeatedShort,
-                ]
-                .into_iter()
-                .map(|reason| {
-                    let expected = expected_drop_str(reason);
-                    assert_eq!(reason.as_str(), expected);
-                    (Some(reason), Value::String(expected.to_string()))
-                }),
-            )
+            .chain(TranscriptDrop::ALL.into_iter().map(|reason| {
+                let expected = expected_drop_str(reason);
+                assert_eq!(reason.as_str(), expected);
+                (Some(reason), Value::String(expected.to_string()))
+            }))
             .collect();
 
         let dir = tempfile::tempdir().unwrap();

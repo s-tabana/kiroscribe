@@ -156,6 +156,20 @@ pub enum TranscriptDrop {
 }
 
 impl TranscriptDrop {
+    /// 破棄理由の全種別。
+    pub const ALL: [TranscriptDrop; 5] = [
+        TranscriptDrop::Empty,
+        TranscriptDrop::Symbols,
+        TranscriptDrop::Hallucination,
+        TranscriptDrop::UnexpectedScript,
+        TranscriptDrop::RepeatedShort,
+    ];
+
+    /// 破棄理由に対応する文字列を返す。
+    ///
+    /// ログの書式（`transcription.result` の `dropped`）は `serde` の出力（camelCase）で決まる。
+    /// このメソッドの戻り値は `serde` の出力と一致させる必要がある。
+    /// 全種別での一致はテストで確認している。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Empty => "empty",
@@ -589,14 +603,7 @@ mod tests {
     // [LOG-010]
     #[test]
     fn transcript_drop_serde_matches_as_str_for_all_variants() {
-        let all = [
-            TranscriptDrop::Empty,
-            TranscriptDrop::Symbols,
-            TranscriptDrop::Hallucination,
-            TranscriptDrop::UnexpectedScript,
-            TranscriptDrop::RepeatedShort,
-        ];
-        for reason in all {
+        for reason in TranscriptDrop::ALL {
             let expected = match reason {
                 TranscriptDrop::Empty => "empty",
                 TranscriptDrop::Symbols => "symbols",
