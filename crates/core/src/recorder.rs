@@ -179,10 +179,7 @@ impl TranscriptObservation {
         fields.insert("endedAt".into(), json!(self.ended_at));
         fields.insert("chars".into(), json!(self.chars));
         fields.insert("promptChars".into(), json!(self.prompt_chars));
-        fields.insert(
-            "dropped".into(),
-            self.dropped.map(|reason| Value::String(reason.as_str().into())).unwrap_or(Value::Null),
-        );
+        fields.insert("dropped".into(), json!(self.dropped));
         fields
     }
 }
