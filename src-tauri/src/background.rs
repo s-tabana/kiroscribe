@@ -33,11 +33,21 @@ pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 const TRAY_ID: &str = "kiroscribe";
-const POPUP_WIDTH: f64 = 380.0;
-const POPUP_HEIGHT: f64 = 128.0;
+pub const POPUP_WIDTH: f64 = 380.0;
+pub const POPUP_HEIGHT: f64 = 128.0;
 /// ポップアップと、モニターの右端・下端とのあいだ（下は、タスクバーにかからないように広くとる）
-const POPUP_MARGIN_RIGHT: f64 = 16.0;
-const POPUP_MARGIN_BOTTOM: f64 = 64.0;
+pub const POPUP_MARGIN_RIGHT: f64 = 16.0;
+pub const POPUP_MARGIN_BOTTOM: f64 = 64.0;
+
+/// 主モニターの物理座標・物理サイズ・作業領域（タスクバーを除く）・拡大率。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MonitorGeometry {
+    pub position: PhysicalPosition<i32>,
+    pub size: PhysicalSize<u32>,
+    pub work_position: PhysicalPosition<i32>,
+    pub work_size: PhysicalSize<u32>,
+    pub scale: f64,
+}
 /// Windows のシャットダウン・サインアウトなど `RunEvent::Exit` 直接終了時に、
 /// 録音の停止と残りの文字起こしを待つ時間の上限。
 /// Windows は `WM_ENDSESSION` への応答に 5 秒を超えると強制終了または阻止画面の表示を行うため、
@@ -98,6 +108,7 @@ impl PopupPayload {
 #[derive(Default)]
 pub struct BackgroundState {
     popup: Mutex<Option<PopupPayload>>,
+    pub(crate) companion_window: Mutex<crate::companion::window::CompanionWindowState>,
     tray_auto_item: Mutex<Option<CheckMenuItem<Runtime>>>,
     tray_stop_item: Mutex<Option<MenuItem<Runtime>>>,
     /// 出した Windows の通知の文（テストで確かめる）
@@ -116,7 +127,7 @@ impl BackgroundState {
         self.quitting.load(Ordering::SeqCst)
     }
 
-    fn is_exit_waiting(&self) -> bool {
+    pub(crate) fn is_exit_waiting(&self) -> bool {
         self.exit_waiting.load(Ordering::SeqCst)
     }
 
@@ -215,11 +226,13 @@ fn present_popup(app: &AppHandle, payload: PopupPayload, open: bool) {
     }
 
     // 主モニターの右下（タスクバーの少し上）に出す。位置は、見えている部分の左上で決める
-    let monitor = app.primary_monitor().ok().flatten();
-    let target = monitor.as_ref().map(|m| popup_position(m.position(), m.size(), m.scale_factor()));
+    let monitor = primary_monitor_geometry(app);
+    let target = monitor
+        .as_ref()
+        .map(|m| popup_position(&m.position, &m.size, m.scale));
     let (x, y) = match (&monitor, target) {
         (Some(m), Some(target)) => {
-            let logical = target.to_logical::<f64>(m.scale_factor());
+            let logical = target.to_logical::<f64>(m.scale);
             (logical.x, logical.y)
         }
         _ => (80.0, 80.0),
@@ -242,27 +255,89 @@ fn present_popup(app: &AppHandle, payload: PopupPayload, open: bool) {
     }
     match builder.build() {
         Ok(window) => {
-            // Windows では、ウィンドウの位置は、見えない枠（左右と下に数 px）を含めた外側で決まる。
-            // そのままだと、見えている部分が意図より右下に寄るので、枠のぶんだけ戻す
-            if let (Some(target), Ok(outer), Ok(inner)) = (target, window.outer_position(), window.inner_position()) {
-                let frame = (inner.x - outer.x, inner.y - outer.y);
-                if frame != (0, 0) {
-                    let _ = window.set_position(PhysicalPosition::new(target.x - frame.0, target.y - frame.1));
-                }
+            if let Some(target) = target {
+                set_visible_position(&window, target, true);
             }
         }
         Err(err) => eprintln!("ポップアップを表示できませんでした: {err}"),
     }
 }
 
-/// ポップアップの見えている部分の左上の位置（物理ピクセル）: モニターの右端から 16px、下端から 64px 内側に、
-/// 幅 380px・高さ 128px のポップアップが収まる位置。px は、表示の拡大率を掛ける前の値（拡大率 150% なら 1.5 倍になる）。
-fn popup_position(monitor_position: &PhysicalPosition<i32>, monitor_size: &PhysicalSize<u32>, scale: f64) -> PhysicalPosition<i32> {
-    let from_right = ((POPUP_WIDTH + POPUP_MARGIN_RIGHT) * scale).round() as i32;
-    let from_bottom = ((POPUP_HEIGHT + POPUP_MARGIN_BOTTOM) * scale).round() as i32;
+/// 主モニターの物理領域・作業領域・拡大率を取得する。
+pub(crate) fn primary_monitor_geometry(app: &AppHandle) -> Option<MonitorGeometry> {
+    // テスト用の MockRuntime は primary_monitor() を未実装のため、位置計算の単体テスト以外では既定値を使う。
+    #[cfg(test)]
+    {
+        let _ = app;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let monitor = app.primary_monitor().ok().flatten()?;
+        let work = monitor.work_area();
+        Some(MonitorGeometry {
+            position: *monitor.position(),
+            size: *monitor.size(),
+            work_position: work.position,
+            work_size: work.size,
+            scale: monitor.scale_factor(),
+        })
+    }
+}
+
+/// 見えている部分の左上が `target`（物理ピクセル）になるようウィンドウの位置を合わせる。
+/// Windows ではウィンドウの位置が見えない枠（左右と下に数 px）を含めた外側で決まるため、
+/// その枠のぶんだけ戻す。`only_if_framed` が真なら枠が無いときは位置を変えない。
+pub(crate) fn set_visible_position(
+    window: &tauri::WebviewWindow<Runtime>,
+    target: PhysicalPosition<i32>,
+    only_if_framed: bool,
+) {
+    let frame = match (window.outer_position(), window.inner_position()) {
+        (Ok(outer), Ok(inner)) => (inner.x - outer.x, inner.y - outer.y),
+        _ => (0, 0),
+    };
+    if only_if_framed && frame == (0, 0) {
+        return;
+    }
+    let _ = window.set_position(PhysicalPosition::new(target.x - frame.0, target.y - frame.1));
+}
+
+/// 主モニターの右端から `margin_right`、下端から `margin_bottom` 内側に、
+/// 論理サイズ `(width, height)` のウィンドウを置いたときの左上（物理ピクセル）。
+/// px は表示の拡大率を掛ける前の値（拡大率 150% なら 1.5 倍になる）。
+pub(crate) fn bottom_right_position(
+    monitor_position: &PhysicalPosition<i32>,
+    monitor_size: &PhysicalSize<u32>,
+    scale: f64,
+    width: f64,
+    height: f64,
+    margin_right: f64,
+    margin_bottom: f64,
+) -> PhysicalPosition<i32> {
+    let from_right = ((width + margin_right) * scale).round() as i32;
+    let from_bottom = ((height + margin_bottom) * scale).round() as i32;
     PhysicalPosition::new(
         monitor_position.x + monitor_size.width as i32 - from_right,
         monitor_position.y + monitor_size.height as i32 - from_bottom,
+    )
+}
+
+/// ポップアップの見えている部分の左上の位置（物理ピクセル）: モニターの右端から 16px、下端から 64px 内側に、
+/// 幅 380px・高さ 128px のポップアップが収まる位置。px は、表示の拡大率を掛ける前の値（拡大率 150% なら 1.5 倍になる）。
+pub(crate) fn popup_position(
+    monitor_position: &PhysicalPosition<i32>,
+    monitor_size: &PhysicalSize<u32>,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    bottom_right_position(
+        monitor_position,
+        monitor_size,
+        scale,
+        POPUP_WIDTH,
+        POPUP_HEIGHT,
+        POPUP_MARGIN_RIGHT,
+        POPUP_MARGIN_BOTTOM,
     )
 }
 
@@ -383,11 +458,16 @@ struct OpenNoteEvent {
     enhance: bool,
 }
 
+/// メインウィンドウを表示し、指定したノートを開く通知を送る。
+pub(crate) fn open_note_in_main(app: &AppHandle, note_id: String, enhance: bool) {
+    show_main(app);
+    let _ = app.emit_to(MAIN_LABEL, EVENT_OPEN_NOTE, OpenNoteEvent { note_id, enhance });
+}
+
 /// ポップアップからノートを開く（`enhance` なら議事録の作成も始める）。
 #[tauri::command]
 pub fn open_note_from_popup(app: AppHandle, note_id: String, enhance: bool) {
-    show_main(&app);
-    let _ = app.emit_to(MAIN_LABEL, EVENT_OPEN_NOTE, OpenNoteEvent { note_id, enhance });
+    open_note_in_main(&app, note_id, enhance);
     close_popup_window(&app);
 }
 
@@ -493,6 +573,7 @@ pub(crate) async fn prepare_quit(app: &AppHandle) {
     mark_quitting(app);
     crate::lifecycle::set_exit_reason(app, ExitReason::TrayQuit);
     crate::meeting_watch::shutdown(app);
+    crate::companion::window::close_on_quit(app);
     stop_now(app, StopReason::AppQuit).await;
 }
 

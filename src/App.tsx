@@ -87,19 +87,34 @@ export function App() {
     [backend],
   );
 
-  // ポップアップから「ノートを開く」「議事録を作成」「設定を開く」
+  // ポップアップ・相棒ウィンドウから「ノートを開く」「議事録を作成」「設定を開く」「詳細」
   const [enhanceRequestId, setEnhanceRequestId] = useState<string | null>(null);
+  const [companionDetailRequest, setCompanionDetailRequest] = useState<{
+    noteId: string;
+    segmentId: number;
+    seq: number;
+  } | null>(null);
   useEffect(() => {
     const offOpen = backend.onOpenNote(({ noteId, enhance }) => {
+      setSettingsOpen(false);
       setQuery("");
       setSelectedId(noteId);
       setEnhanceRequestId(enhance ? noteId : null);
       // 一覧にまだなければ読み直す
       void backend.listNotes().then(setNotes);
     });
+    const offCompanionDetail = backend.onOpenCompanionDetail(({ noteId, segmentId }) => {
+      setSettingsOpen(false);
+      setHelpTab(null);
+      setQuery("");
+      setSelectedId(noteId);
+      setCompanionDetailRequest((prev) => ({ noteId, segmentId, seq: (prev?.seq ?? 0) + 1 }));
+      void backend.listNotes().then(setNotes);
+    });
     const offSettings = backend.onOpenSettings(() => setSettingsOpen(true));
     return () => {
       offOpen();
+      offCompanionDetail();
       offSettings();
     };
   }, [backend]);
@@ -244,6 +259,12 @@ export function App() {
             onError={(message) => setNotice(toNotice(message))}
             autoEnhance={enhanceRequestId === selectedId}
             onAutoEnhanceHandled={() => setEnhanceRequestId(null)}
+            openCompanionDetail={
+              companionDetailRequest?.noteId === selectedId
+                ? { segmentId: companionDetailRequest.segmentId, seq: companionDetailRequest.seq }
+                : null
+            }
+            onCompanionDetailHandled={() => setCompanionDetailRequest(null)}
           />
         ) : (
           !loading && (

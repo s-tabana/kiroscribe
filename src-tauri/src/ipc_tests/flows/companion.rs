@@ -690,3 +690,447 @@ fn companion_stops_new_calls_after_the_hundredth_judgement() {
         "limit"
     );
 }
+
+// [CMP-046][CMP-050][CMP-052][CMP-053][LOG-009][LOG-012]
+#[test]
+fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_without_content() {
+    let h = Harness::new();
+    let (_dir, file) = folder(&h);
+    let past = h.note("交通費の規程", "交通費の上限は 5000 円。");
+    let index = &h.app.state::<CompanionState>().indexer;
+    wait_until("過去ノートの索引", || {
+        (!index.search(&["交通費".into()], None, 1).1.is_empty()).then_some(())
+    });
+
+    // 相棒がオフのときは手動録音でもウィンドウを出さない
+    h.save_settings(|s| s.companion = false);
+    let off_note = h.note("相棒オフ", "");
+    h.ok("start_recording", json!({ "noteId": off_note }));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    assert!(h.app.get_webview_window(crate::companion::COMPANION_LABEL).is_none());
+    h.ok("stop_recording", json!({}));
+
+    // 相棒をオンに戻して手動録音を始めると帯で開く
+    h.save_settings(|s| s.companion = true);
+    wait_until("フォルダ索引の再作成", || {
+        (h.ok("get_search_index_status", json!({}))["files"] == 1).then_some(())
+    });
+    wait_until("過去ノートの再索引", || {
+        (!index.search(&["交通費".into()], None, 1).1.is_empty()).then_some(())
+    });
+    let note = h.note("手動録音の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let initial = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(initial["mode"], "pill");
+    assert_eq!(initial["found"], json!([]));
+    assert!(h.app.get_webview_window(crate::companion::COMPANION_LABEL).is_some());
+
+    // 1 件目が見つかり自動展開する
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement("経費精算の手順")
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    let badge1 = wait_badge(&h, &note, "found");
+    let seg1 = badge1["result"]["segmentId"].as_i64().unwrap();
+    let expanded = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(expanded["mode"], "expanded");
+    assert_eq!(expanded["found"].as_array().unwrap().len(), 1);
+
+    // 詳細・ノートを開くの検証
+    assert_eq!(
+        h.ok("open_companion_detail", json!({ "noteId": note, "segmentId": seg1 })),
+        Value::Null
+    );
+    let detail_events = h.events("open-companion-detail");
+    assert_eq!(detail_events.last(), Some(&json!({ "noteId": note, "segmentId": seg1 })));
+    assert!(h
+        .call("open_companion_note_in_main", json!({ "noteId": note, "segmentId": seg1 }))
+        .is_err());
+
+    // 畳んで閉じたあとに 2 件目（過去ノート）が見つかると、自動展開せず新着の帯で出す
+    assert_eq!(h.ok("collapse_companion_window", json!({}))["mode"], "pill");
+    assert_eq!(h.ok("close_companion_window", json!({})), Value::Null);
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            companion_response(json!({
+                "requested": true, "target": "交通費の上限", "terms": ["交通費", "上限", "規程"], "period": "なし"
+            }))
+        } else {
+            companion_response(json!({ "choice": 1, "passage": "交通費の上限は 5000 円。", "clues": ["交通費"] }))
+        }
+    });
+    utter(&h, Speaker::Me, "交通費の上限の資料はどこですか？");
+    let seg2 = wait_until("2 件目の発見", || {
+        let items = view(&h, &note)["results"].as_array()?.clone();
+        (items.len() == 2).then(|| items[1]["segmentId"].as_i64().unwrap())
+    });
+    let pill_new = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(pill_new["mode"], "pill");
+    assert_eq!(pill_new["hasUnreadNew"], true);
+    assert_eq!(pill_new["freshSegmentId"], seg2);
+    assert_eq!(
+        h.ok("open_companion_note_in_main", json!({ "noteId": note, "segmentId": seg2 })),
+        Value::Null
+    );
+    assert_eq!(
+        h.events("open-note").last(),
+        Some(&json!({ "noteId": past, "enhance": false }))
+    );
+
+    // 録音を止めるとウィンドウを閉じる
+    h.ok("stop_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+
+    // 保護状態・状態変化がログに記録され、資料名・パス・発言・探した言葉は含まれない
+    let state_logs = h.debug_log_events("companion.window.state");
+    assert!(
+        state_logs.iter().any(|e| e["fields"]["state"] == "pill" && e["fields"]["trigger"] == "recordingStarted"),
+        "{state_logs:?}"
+    );
+    assert!(
+        state_logs.iter().any(|e| e["fields"]["state"] == "expanded" && e["fields"]["trigger"] == "found"),
+        "{state_logs:?}"
+    );
+    assert!(
+        state_logs.iter().any(|e| e["fields"]["state"] == "hidden" && e["fields"]["trigger"] == "userClose"),
+        "{state_logs:?}"
+    );
+    assert!(
+        state_logs.iter().any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "recordingStopped"),
+        "{state_logs:?}"
+    );
+    let prot_logs = h.debug_log_events("companion.window.protection");
+    assert!(!prot_logs.is_empty(), "画面取り込み除外の記録が残る");
+
+    let out = h.fixture.file("companion-window-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(out).unwrap()).unwrap();
+    let mut all_logs = String::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        if entry.name().unwrap().starts_with("logs/") {
+            entry.read_to_string(&mut all_logs).unwrap();
+        }
+    }
+    assert!(all_logs.contains("companion.window.state"));
+    assert!(all_logs.contains("companion.window.protection"));
+    for (label, forbidden) in [
+        ("TITLE", TITLE),
+        ("PASSAGE", PASSAGE),
+        ("REQUEST", REQUEST),
+        ("探した言葉", "交通費の上限"),
+        ("資料のパス", file.to_str().unwrap()),
+    ] {
+        assert!(!all_logs.contains(forbidden), "ログに本文が混入しています: {label}");
+    }
+}
+
+// [CMP-046][LOG-012]
+#[test]
+fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
+    let h = Harness::new();
+
+    // Anthropic API キーが無いときはウィンドウを出さない
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    let note1 = h.note("キー未設定", "");
+    h.ok("start_recording", json!({ "noteId": note1 }));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    h.ok("stop_recording", json!({}));
+
+    // キーを入れて録音開始 → マイク異常（録音失敗による停止）で閉じる
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    let note2 = h.note("録音失敗で終了", "");
+    h.ok("start_recording", json!({ "noteId": note2 }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    tauri::async_runtime::block_on(crate::recording::stop_now(h.app.handle(), StopReason::DeviceLost));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+
+    // 録音中にアプリ終了処理に入ると閉じる
+    let note3 = h.note("アプリ終了", "");
+    h.ok("start_recording", json!({ "noteId": note3 }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    tauri::async_runtime::block_on(crate::background::prepare_quit(h.app.handle()));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    let state_logs = h.debug_log_events("companion.window.state");
+    assert!(
+        state_logs.iter().any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "appQuit"),
+        "{state_logs:?}"
+    );
+}
+
+// [CMP-046][CMP-052][LOG-012]
+#[test]
+fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("各閉じる経路の確認", "");
+
+    h.ok("start_recording", json!({ "noteId": note }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+
+    // 利用者が手動で広げる（userExpand）→ OS 側から閉じられたときは hidden になり windowClosed を記録する
+    assert_eq!(h.ok("expand_companion_window", json!({}))["mode"], "expanded");
+    crate::companion::window::on_window_close_requested(h.app.handle());
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    crate::companion::window::on_window_destroyed(h.app.handle());
+    h.ok("stop_recording", json!({}));
+
+    // 録音の一時停止で閉じ、再開で戻る（paused・companionResumed）
+    let note2 = h.note("一時停止と設定とキーの確認", "");
+    h.ok("start_recording", json!({ "noteId": note2 }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    h.ok("pause_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    h.ok("resume_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+
+    // 実行中の検索がある状態で設定をオフにすると閉じ、オフ前の遅延応答でも再び開かない（disabled）
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement("遅延する手順")
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
+                .set_delay(Duration::from_millis(500))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("選択が始まった状態", || (selections(&h) == 1).then_some(()));
+    h.save_settings(|s| s.companion = false);
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+
+    // 設定をオンに戻すと再表示する（companionResumed）
+    h.save_settings(|s| s.companion = true);
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+
+    // 録音中に API キーを削除すると閉じ、入れ直すと再表示する（missingApiKey・companionResumed）
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    h.ok("stop_recording", json!({}));
+
+    // 判定（401）と選択（403）の認証エラーでウィンドウを閉じ、authError を記録する
+    for status in [401, 403] {
+        let auth_note = h.note(&format!("認証エラー {status}"), "");
+        h.ok("start_recording", json!({ "noteId": auth_note }));
+        h.clear_events();
+        assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+        let target = format!("認証確認{status}");
+        h.fixture.api.companion_reply(move |body| {
+            if status == 403 && body["max_tokens"] == JUDGE_MAX_TOKENS {
+                return judgement(&target);
+            }
+            ResponseTemplate::new(status)
+                .set_body_json(json!({ "error": { "message": "記録しないエラー本文" } }))
+        });
+        utter(&h, Speaker::Them, REQUEST);
+        wait_until("認証エラーの通知", || {
+            h.events("companion-notice")
+                .into_iter()
+                .find(|notice| notice["openSettings"] == true)
+        });
+        assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+        h.ok("stop_recording", json!({}));
+    }
+
+    let state_logs = h.debug_log_events("companion.window.state");
+    for (expected_state, expected_trigger) in [
+        ("expanded", "userExpand"),
+        ("closed", "paused"),
+        ("pill", "companionResumed"),
+        ("closed", "disabled"),
+        ("closed", "missingApiKey"),
+        ("hidden", "windowClosed"),
+        ("closed", "authError"),
+    ] {
+        assert!(
+            state_logs.iter().any(|e| {
+                e["fields"]["state"] == expected_state && e["fields"]["trigger"] == expected_trigger
+            }),
+            "ログに ({expected_state}, {expected_trigger}) がありません: {state_logs:?}"
+        );
+    }
+    let auth_closes = state_logs
+        .iter()
+        .filter(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "authError")
+        .count();
+    assert_eq!(auth_closes, 2, "401 と 403 の両方で authError の閉じる記録が出る");
+}
+
+// [CMP-010][CMP-046][CMP-048][CMP-049][LOG-012]
+#[test]
+fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_searches() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+
+    // 1. 100 回の判定で資料が見つからず 0 件のまま上限に達すると、trigger: limit で閉じる
+    let zero_note = h.note("上限0件", "");
+    let n = AtomicUsize::new(0);
+    h.fixture
+        .api
+        .companion_reply(move |_| match n.fetch_add(1, Ordering::Relaxed) {
+            99 => judgement("百回目の手順"),
+            _ => companion_response(json!({ "requested": false })),
+        });
+    h.ok("start_recording", json!({ "noteId": zero_note }));
+    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    for i in 0..100 {
+        utter(&h, Speaker::Me, &format!("手順の資料 {i} はどこですか？"));
+    }
+    wait_until("100 回目の判定完了", || {
+        let live = &view(&h, &zero_note)["live"];
+        live["badges"]
+            .as_array()?
+            .iter()
+            .find(|badge| badge["target"] == "百回目の手順" && badge["state"] == "notFound")
+            .cloned()
+    });
+    assert_eq!(view(&h, &zero_note)["live"]["status"], "limit");
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    let limit_logs = h.debug_log_events("companion.window.state");
+    assert!(
+        limit_logs
+            .iter()
+            .any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "limit"),
+        "{limit_logs:?}"
+    );
+    h.ok("stop_recording", json!({}));
+
+    // 2. 40 回目の選択で見つかった資料が相棒ウィンドウに表示され、帯に畳むと上限表示になる
+    let fortieth_note = h.note("40回目で発見", "");
+    let judge_n = AtomicUsize::new(0);
+    let select_n = AtomicUsize::new(0);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            let idx = judge_n.fetch_add(1, Ordering::Relaxed);
+            judgement(&format!("単独手順{idx}"))
+        } else {
+            let idx = select_n.fetch_add(1, Ordering::Relaxed);
+            if idx == 39 {
+                companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
+                    .set_delay(Duration::from_millis(200))
+            } else {
+                companion_response(json!({ "choice": 0, "passage": "", "clues": [] }))
+            }
+        }
+    });
+    h.ok("start_recording", json!({ "noteId": fortieth_note }));
+    for i in 0..39 {
+        utter(&h, Speaker::Me, &format!("単独の資料 {i} はどこですか？"));
+    }
+    wait_until("39 回目までの選択完了", || {
+        let badges = view(&h, &fortieth_note)["live"]["badges"].as_array()?.clone();
+        (badges.len() == 39 && badges.iter().all(|b| b["state"] == "notFound")).then_some(())
+    });
+    utter(&h, Speaker::Them, "40 回目の資料はどこですか？");
+    let found_40 = wait_badge(&h, &fortieth_note, "found");
+    let seg_40 = found_40["result"]["segmentId"].as_i64().unwrap();
+    assert_eq!(view(&h, &fortieth_note)["live"]["status"], "limit");
+    let state_40 = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(state_40["mode"], "expanded");
+    assert_eq!(state_40["limitReached"], true);
+    assert_eq!(state_40["freshSegmentId"], seg_40);
+    assert_eq!(state_40["found"].as_array().unwrap().len(), 1);
+    assert_eq!(state_40["found"][0]["segmentId"], seg_40);
+
+    // 帯に畳むと limitReached: true のままになり、一時停止で閉じ、再開しても上限のため開かない
+    let collapsed = h.ok("collapse_companion_window", json!({}));
+    assert_eq!(collapsed["mode"], "pill");
+    assert_eq!(collapsed["limitReached"], true);
+    h.ok("pause_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    h.ok("resume_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+    h.ok("stop_recording", json!({}));
+
+    // 3. 並行して動く 39 回目と 40 回目の検索の両方で見つかった資料が、見つかった順で表示される
+    let concurrent_note = h.note("並行検索の上限", "");
+    let judge_n = AtomicUsize::new(0);
+    h.fixture.api.companion_reply(move |body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            let idx = judge_n.fetch_add(1, Ordering::Relaxed);
+            judgement(&format!("並行手順{idx}"))
+        } else {
+            companion_response(json!({ "choice": 0, "passage": "", "clues": [] }))
+        }
+    });
+    h.ok("start_recording", json!({ "noteId": concurrent_note }));
+    for i in 0..38 {
+        utter(&h, Speaker::Me, &format!("並行の資料 {i} はどこですか？"));
+    }
+    wait_until("38 回目までの選択完了", || {
+        let badges = view(&h, &concurrent_note)["live"]["badges"].as_array()?.clone();
+        (badges.len() == 38 && badges.iter().all(|b| b["state"] == "notFound")).then_some(())
+    });
+
+    // 39 回目は遅く、40 回目は速く終わる設定にして並行実行する
+    let base_selections = selections(&h);
+    let final_judge_n = AtomicUsize::new(0);
+    h.fixture.api.companion_reply(move |body| {
+        let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            if final_judge_n.fetch_add(1, Ordering::Relaxed) == 0 {
+                judgement("並行最終A")
+            } else {
+                judgement("並行最終B")
+            }
+        } else if prompt.contains("並行最終A") {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
+                .set_delay(Duration::from_millis(1_200))
+        } else {
+            companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
+        }
+    });
+    utter(&h, Speaker::Them, "39 回目の並行資料はどこですか？");
+    wait_until("39 回目の選択開始", || {
+        (selections(&h) == base_selections + 1).then_some(())
+    });
+    utter(&h, Speaker::Me, "40 回目の並行資料はどこですか？");
+
+    // 先に 40 回目が終わり、39 回目が検索中の間もウィンドウは閉じずに 40 回目の資料を表示する
+    let seg_first = wait_until("40 回目の先行発見", || {
+        let results = view(&h, &concurrent_note)["results"].as_array()?.clone();
+        (results.len() == 1).then(|| results[0]["segmentId"].as_i64().unwrap())
+    });
+    assert_eq!(view(&h, &concurrent_note)["live"]["status"], "limit");
+    let mid_state = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(mid_state["mode"], "expanded");
+    assert_eq!(mid_state["limitReached"], true);
+    assert_eq!(mid_state["found"].as_array().unwrap().len(), 1);
+    assert_eq!(mid_state["found"][0]["segmentId"], seg_first);
+
+    // 遅れて 39 回目も終わると、両方とも残り、後から見つかった 39 回目が一覧の先頭になる
+    let seg_second = wait_until("39 回目の後続発見", || {
+        let results = view(&h, &concurrent_note)["results"].as_array()?.clone();
+        if results.len() != 2 {
+            return None;
+        }
+        results
+            .iter()
+            .map(|r| r["segmentId"].as_i64().unwrap())
+            .find(|&id| id != seg_first)
+    });
+    let final_state = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(final_state["mode"], "expanded");
+    assert_eq!(final_state["limitReached"], true);
+    assert_eq!(final_state["freshSegmentId"], seg_second);
+    let found_ids: Vec<i64> = final_state["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["segmentId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(found_ids, vec![seg_second, seg_first]);
+
+    h.ok("stop_recording", json!({}));
+    assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+}

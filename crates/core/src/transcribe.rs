@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{api_error_message, CoreError, Result};
 
@@ -139,8 +139,9 @@ pub const CONTEXT_TAIL_CHARS: usize = 200;
 /// この長さ未満で、直前に保存した結果と一致する文字起こしは保存しない。
 pub const SHORT_REPEAT_MS: i64 = 3_000;
 
-/// 文字起こしを保存しない理由。ログには [`TranscriptDrop::as_str`] だけを書く。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 文字起こしを保存しない理由。ログにはこの型のシリアライズ結果だけを書く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TranscriptDrop {
     /// 空白だけ
     Empty,
@@ -155,6 +156,20 @@ pub enum TranscriptDrop {
 }
 
 impl TranscriptDrop {
+    /// 破棄理由の全種別。
+    pub const ALL: [TranscriptDrop; 5] = [
+        TranscriptDrop::Empty,
+        TranscriptDrop::Symbols,
+        TranscriptDrop::Hallucination,
+        TranscriptDrop::UnexpectedScript,
+        TranscriptDrop::RepeatedShort,
+    ];
+
+    /// 破棄理由に対応する文字列を返す。
+    ///
+    /// ログの書式（`transcription.result` の `dropped`）は `serde` の出力（camelCase）で決まる。
+    /// このメソッドの戻り値は `serde` の出力と一致させる必要がある。
+    /// 全種別での一致はテストで確認している。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Empty => "empty",
@@ -583,5 +598,24 @@ mod tests {
             continuation_prompt(true, Some("短い続き")).as_deref(),
             Some("短い続き")
         );
+    }
+
+    // [LOG-010]
+    #[test]
+    fn transcript_drop_serde_matches_as_str_for_all_variants() {
+        for reason in TranscriptDrop::ALL {
+            let expected = match reason {
+                TranscriptDrop::Empty => "empty",
+                TranscriptDrop::Symbols => "symbols",
+                TranscriptDrop::Hallucination => "hallucination",
+                TranscriptDrop::UnexpectedScript => "unexpectedScript",
+                TranscriptDrop::RepeatedShort => "repeatedShort",
+            };
+            assert_eq!(reason.as_str(), expected);
+            let serialized = serde_json::to_value(reason).unwrap();
+            assert_eq!(serialized, serde_json::Value::String(expected.to_string()));
+            let deserialized: TranscriptDrop = serde_json::from_value(serialized).unwrap();
+            assert_eq!(deserialized, reason);
+        }
     }
 }

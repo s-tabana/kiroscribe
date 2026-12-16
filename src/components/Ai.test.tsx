@@ -5,67 +5,7 @@ import { App } from "../App";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend, type StreamContext } from "../lib/memoryBackend";
 import type { Note } from "../lib/types";
-
-interface ActiveStream {
-  text: string;
-  offset: number;
-  emit: (delta: string) => void;
-  resolve: () => void;
-}
-
-/** AI 応答の進み具合を、時刻に依存せずテストから段階ごとに進める */
-function createStreamController() {
-  let active: ActiveStream | null = null;
-
-  const current = (): ActiveStream => {
-    if (!active) throw new Error("進行中の AI ストリームがありません");
-    return active;
-  };
-
-  const handler = (ctx: StreamContext) =>
-    new Promise<void>((resolve) => {
-      const entry: ActiveStream = {
-        text: ctx.text,
-        offset: 0,
-        emit: ctx.emit,
-        resolve,
-      };
-      active = entry;
-      ctx.signal.addEventListener(
-        "abort",
-        () => {
-          if (active === entry) active = null;
-          resolve();
-        },
-        { once: true },
-      );
-    });
-
-  return {
-    handler,
-    /** まだ届けていない部分の先頭から、marker の直後まで届ける */
-    emitThrough(marker: string) {
-      const entry = current();
-      const index = entry.text.indexOf(marker, entry.offset);
-      if (index === -1) throw new Error(`ストリームの残りに "${marker}" が見つかりません`);
-      const end = index + marker.length;
-      const chunk = entry.text.slice(entry.offset, end);
-      entry.offset = end;
-      entry.emit(chunk);
-    },
-    /** 残りの文章をすべて届けて、ストリームを終える */
-    finish() {
-      const entry = current();
-      if (entry.offset < entry.text.length) {
-        const rest = entry.text.slice(entry.offset);
-        entry.offset = entry.text.length;
-        entry.emit(rest);
-      }
-      if (active === entry) active = null;
-      entry.resolve();
-    },
-  };
-}
+import { createStreamController, immediateStream } from "../test/memoryBackendControls";
 
 /** 生成が終わって議事録のツールバーが出るまで待つ */
 async function waitForMinutes() {
@@ -82,8 +22,7 @@ async function setup(opts: { key?: boolean; confirm?: () => boolean; stream?: (c
   const backend = createMemoryBackend({
     seed: true,
     confirm: opts.confirm ?? (() => true),
-    streamDelayMs: 0,
-    stream: opts.stream,
+    stream: opts.stream ?? immediateStream,
   });
   if (opts.key ?? true) await backend.setApiKey("anthropic", "sk-ant-test");
   render(

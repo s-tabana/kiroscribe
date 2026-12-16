@@ -47,6 +47,13 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "open_companion_file",
     "open_companion_note",
     "append_companion_result",
+    "get_companion_window_state",
+    "expand_companion_window",
+    "collapse_companion_window",
+    "close_companion_window",
+    "resize_companion_window",
+    "open_companion_note_in_main",
+    "open_companion_detail",
     "save_markdown",
     "list_audio_devices",
     "list_segments",
@@ -767,6 +774,7 @@ pub enum AutoStopSkipReason {
 pub enum UiView {
     Main,
     Popup,
+    Companion,
     Other,
 }
 
@@ -775,6 +783,7 @@ impl UiView {
         match raw {
             Some("main") => Self::Main,
             Some("popup") => Self::Popup,
+            Some("companion") => Self::Companion,
             _ => Self::Other,
         }
     }
@@ -1272,6 +1281,19 @@ pub enum LogEvent {
     CompanionStopped {
         reason: CompanionStopReason,
     },
+    CompanionWindowState {
+        state: CompanionWindowStateKind,
+        trigger: CompanionWindowTrigger,
+        found_count: usize,
+    },
+    CompanionWindowFailed {
+        kind: CompanionWindowFailureKind,
+        os_error: Option<i32>,
+    },
+    CompanionWindowProtection {
+        status: ContentProtectionStatus,
+        os_error: Option<i32>,
+    },
     MeetingHostRegisterFailed {
         op: HostOp,
         kind: HostFailureKind,
@@ -1396,6 +1418,55 @@ pub enum CompanionStopReason {
     RecordingStopped,
 }
 
+/// 相棒のウィンドウの状態（`companion.window.state` の `state`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionWindowStateKind {
+    Pill,
+    Expanded,
+    Hidden,
+    Closed,
+}
+
+/// 相棒のウィンドウの状態が変わったきっかけ（`companion.window.state` の `trigger`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionWindowTrigger {
+    RecordingStarted,
+    CompanionResumed,
+    Found,
+    UserExpand,
+    UserCollapse,
+    UserClose,
+    WindowClosed,
+    RecordingStopped,
+    Paused,
+    Disabled,
+    MissingApiKey,
+    AuthError,
+    Limit,
+    AppQuit,
+}
+
+/// 相棒のウィンドウを作成できなかった失敗の分類（`companion.window.failed` の `kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionWindowFailureKind {
+    AlreadyExists,
+    Io,
+    Runtime,
+    Other,
+}
+
+/// 相棒のウィンドウの画面取り込み除外の設定結果（`companion.window.protection` の `status`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContentProtectionStatus {
+    Applied,
+    Failed,
+    Unsupported,
+}
+
 impl LogEvent {
     /// IPC（画面）から届いた入力を、許可リストで検証して [`LogEvent`] に変換する。
     /// 定義外のイベント名・欄・自由記述はここで除外する。
@@ -1470,6 +1541,11 @@ impl LogEvent {
             | Self::TranscriptionFailed { .. }
             | Self::AiFailed { .. }
             | Self::CompanionFailed { .. }
+            | Self::CompanionWindowFailed { .. }
+            | Self::CompanionWindowProtection {
+                status: ContentProtectionStatus::Failed,
+                ..
+            }
             | Self::MeetingHostRegisterFailed { .. }
             | Self::MeetingHostCleanupFailed { .. }
             | Self::UiCommandFailed { .. }
@@ -1541,6 +1617,9 @@ impl LogEvent {
             Self::CompanionFailed { .. } => "companion.failed",
             Self::CompanionSuggested => "companion.suggested",
             Self::CompanionStopped { .. } => "companion.stopped",
+            Self::CompanionWindowState { .. } => "companion.window.state",
+            Self::CompanionWindowFailed { .. } => "companion.window.failed",
+            Self::CompanionWindowProtection { .. } => "companion.window.protection",
             Self::MeetingHostRegisterFailed { .. } => "meeting_host.register_failed",
             Self::MeetingHostCleanupRemoved { .. } => "meeting_host.cleanup_removed",
             Self::MeetingHostCleanupDeferred { .. } => "meeting_host.cleanup_deferred",
@@ -1996,12 +2075,7 @@ impl LogEvent {
                 fields.insert("endedAt".into(), json!(ended_at));
                 fields.insert("chars".into(), json!(chars));
                 fields.insert("promptChars".into(), json!(prompt_chars));
-                fields.insert(
-                    "dropped".into(),
-                    dropped
-                        .map(|reason| Value::String(reason.as_str().into()))
-                        .unwrap_or(Value::Null),
-                );
+                fields.insert("dropped".into(), json!(dropped));
             }
             Self::AiStarted {
                 kind,
@@ -2051,6 +2125,27 @@ impl LogEvent {
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
                 fields.insert("reason".into(), json!(reason));
+            }
+            Self::CompanionWindowState {
+                state,
+                trigger,
+                found_count,
+            } => {
+                fields.insert("state".into(), json!(state));
+                fields.insert("trigger".into(), json!(trigger));
+                fields.insert("foundCount".into(), json!(found_count));
+            }
+            Self::CompanionWindowFailed { kind, os_error } => {
+                fields.insert("kind".into(), json!(kind));
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
+            Self::CompanionWindowProtection { status, os_error } => {
+                fields.insert("status".into(), json!(status));
+                if let Some(code) = os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
             }
             Self::MeetingHostRegisterFailed { op, kind } => {
                 fields.insert("op".into(), json!(op));
@@ -2344,6 +2439,9 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.failed"
             | "companion.suggested"
             | "companion.stopped"
+            | "companion.window.state"
+            | "companion.window.failed"
+            | "companion.window.protection"
             | "meeting_host.register_failed"
             | "meeting_host.cleanup_removed"
             | "meeting_host.cleanup_deferred"
@@ -2679,20 +2777,7 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "endedAt");
             copy_u64(raw, &mut out, "chars");
             copy_u64(raw, &mut out, "promptChars");
-            match raw.get("dropped") {
-                Some(Value::Null) => {
-                    out.insert("dropped".into(), Value::Null);
-                }
-                Some(Value::String(s))
-                    if matches!(
-                        s.as_str(),
-                        "empty" | "punctuation" | "hallucination" | "unexpectedScript" | "repeat"
-                    ) =>
-                {
-                    out.insert("dropped".into(), Value::String(s.clone()));
-                }
-                _ => {}
-            }
+            copy_opt_typed::<TranscriptDrop>(raw, &mut out, "dropped");
         }
         "ai.started" => {
             copy_typed::<AiTaskKind>(raw, &mut out, "kind");
@@ -2726,6 +2811,19 @@ fn validate_event_fields(
         }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
+        }
+        "companion.window.state" => {
+            copy_typed::<CompanionWindowStateKind>(raw, &mut out, "state");
+            copy_typed::<CompanionWindowTrigger>(raw, &mut out, "trigger");
+            copy_u64(raw, &mut out, "foundCount");
+        }
+        "companion.window.failed" => {
+            copy_typed::<CompanionWindowFailureKind>(raw, &mut out, "kind");
+            copy_i32(raw, &mut out, "osError");
+        }
+        "companion.window.protection" => {
+            copy_typed::<ContentProtectionStatus>(raw, &mut out, "status");
+            copy_i32(raw, &mut out, "osError");
         }
         "meeting_host.register_failed" => {
             copy_typed::<HostOp>(raw, &mut out, "op");
@@ -3655,5 +3753,95 @@ mod tests {
             false,
         );
         assert_eq!(Value::Object(missing_unknown_event), json!({ "hadPanic": false }));
+    }
+
+    /// 相棒のウィンドウのログは状態・きっかけ・件数・失敗分類・保護結果だけを通し、
+    /// 資料名・パス・発言・探した言葉を含めない。
+    // [LOG-008][LOG-009][LOG-012][CMP-053]
+    #[test]
+    fn companion_window_log_events_validate_strictly_and_drop_content() {
+        assert_eq!(UiView::from_raw(Some("companion")), UiView::Companion);
+        assert!(is_known_event("companion.window.state"));
+        assert!(is_known_event("companion.window.failed"));
+        assert!(is_known_event("companion.window.protection"));
+
+        let state_event = LogEvent::CompanionWindowState {
+            state: CompanionWindowStateKind::Expanded,
+            trigger: CompanionWindowTrigger::Found,
+            found_count: 2,
+        };
+        assert_eq!(state_event.level(), Level::Info);
+        assert_eq!(state_event.event_name(), "companion.window.state");
+        let state_fields = state_event.into_fields();
+        let validated_state = validate_event_fields("companion.window.state", &state_fields, false);
+        assert_eq!(
+            Value::Object(validated_state),
+            json!({ "state": "expanded", "trigger": "found", "foundCount": 2 })
+        );
+
+        // 資料名・パス・発言・探した言葉・未知の列挙値を混ぜても記録・ZIP 出力に通らない
+        let polluted = validate_event_fields(
+            "companion.window.state",
+            json!({
+                "state": "pill",
+                "trigger": "found",
+                "foundCount": 1,
+                "title": "経費精算マニュアル_2026.docx",
+                "location": "D:\\共有資料\\経理\\経費精算マニュアル_2026.docx",
+                "utterance": "経費精算の手順を教えてください",
+                "target": "経費精算の手順"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(polluted),
+            json!({ "state": "pill", "trigger": "found", "foundCount": 1 })
+        );
+
+        let invalid_enum = validate_event_fields(
+            "companion.window.state",
+            json!({ "state": "unknown", "trigger": "secret", "foundCount": -1 })
+                .as_object()
+                .unwrap(),
+            false,
+        );
+        assert_eq!(Value::Object(invalid_enum), json!({}));
+
+        let failed_event = LogEvent::CompanionWindowFailed {
+            kind: CompanionWindowFailureKind::Io,
+            os_error: Some(5),
+        };
+        assert_eq!(failed_event.level(), Level::Error);
+        let validated_failed = validate_event_fields(
+            "companion.window.failed",
+            &failed_event.into_fields(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(validated_failed),
+            json!({ "kind": "io", "osError": 5 })
+        );
+
+        let prot_applied = LogEvent::CompanionWindowProtection {
+            status: ContentProtectionStatus::Applied,
+            os_error: None,
+        };
+        assert_eq!(prot_applied.level(), Level::Info);
+        let prot_failed = LogEvent::CompanionWindowProtection {
+            status: ContentProtectionStatus::Failed,
+            os_error: Some(87),
+        };
+        assert_eq!(prot_failed.level(), Level::Error);
+        let validated_prot = validate_event_fields(
+            "companion.window.protection",
+            &prot_failed.into_fields(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(validated_prot),
+            json!({ "status": "failed", "osError": 87 })
+        );
     }
 }

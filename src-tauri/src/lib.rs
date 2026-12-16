@@ -27,6 +27,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::ai::AiState;
 use crate::background::{BackgroundState, AUTOSTART_ARG, MAIN_LABEL, POPUP_LABEL};
+use crate::companion::COMPANION_LABEL;
 use crate::lifecycle::LifecycleState;
 use crate::meeting_watch::MeetingState;
 use crate::recording::RecorderState;
@@ -156,6 +157,8 @@ pub fn run() {
                         window.app_handle(),
                         ConfirmWithdrawReason::WindowClosed,
                     );
+                } else if window.label() == COMPANION_LABEL {
+                    companion::window::on_window_close_requested(window.app_handle());
                 }
             }
             WindowEvent::Destroyed if window.label() == POPUP_LABEL => {
@@ -163,6 +166,9 @@ pub fn run() {
                     window.app_handle(),
                     ConfirmWithdrawReason::WindowDestroyed,
                 );
+            }
+            WindowEvent::Destroyed if window.label() == COMPANION_LABEL => {
+                companion::window::on_window_destroyed(window.app_handle());
             }
             _ => {}
         });
@@ -209,6 +215,7 @@ fn on_run_event_with_exit_wait(
         let reason = lifecycle::resolve_exit_reason(app);
         let exit_started = std::time::Instant::now();
         background::mark_quitting(app);
+        companion::window::close_on_quit(app);
         let _exit_wait = background::begin_exit_wait(app);
         meeting_watch::shutdown(app);
         // 録音停止の待機と並行して、索引スレッドへ先に停止要求を送る
@@ -249,6 +256,13 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             companion::open_companion_file,
             companion::open_companion_note,
             companion::append_companion_result,
+            companion::window::get_companion_window_state,
+            companion::window::expand_companion_window,
+            companion::window::collapse_companion_window,
+            companion::window::close_companion_window,
+            companion::window::resize_companion_window,
+            companion::open_companion_note_in_main,
+            companion::open_companion_detail,
             commands::save_markdown,
             recording::list_audio_devices,
             recording::list_segments,

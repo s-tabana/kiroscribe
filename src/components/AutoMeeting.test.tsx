@@ -6,13 +6,14 @@ import { MeetingPopup } from "./MeetingPopup";
 import { SettingsDialog } from "./SettingsDialog";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
+import { immediateStream } from "../test/memoryBackendControls";
 
 function renderWith(backend: Backend, ui: React.ReactElement) {
   render(<BackendContext.Provider value={backend}>{ui}</BackendContext.Provider>);
 }
 
 async function meetingBackend(): Promise<MemoryBackend> {
-  const backend = createMemoryBackend({ seed: true, confirm: () => true, streamDelayMs: 0 });
+  const backend = createMemoryBackend({ seed: true, confirm: () => true, stream: immediateStream });
   await backend.setApiKey("openai", "sk-test");
   await backend.setApiKey("anthropic", "sk-ant-test");
   return backend;
@@ -34,7 +35,9 @@ describe("会議検出のポップアップ", () => {
     expect(await within(popup).findByRole("timer")).toBeInTheDocument();
 
     await user.click(within(popup).getByRole("button", { name: "停止" }));
-    expect(await within(popup).findByText(/録音を停止しました/)).toBeInTheDocument();
+    expect(
+      await within(popup).findByText("録音を停止しました。「Google Meet 11/20 15:04」に保存しています。"),
+    ).toBeInTheDocument();
     expect((await backend.getRecordingStatus()).state).toBe("idle");
 
     await user.click(within(popup).getByRole("button", { name: "議事録を作成" }));

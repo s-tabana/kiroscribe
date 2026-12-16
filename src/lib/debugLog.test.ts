@@ -68,4 +68,10 @@ describe("installDebugLogging", () => {
     expect(classifyUiError(new DOMException("aborted", "AbortError"))).toBe("abortError");
     expect(classifyUiError({ nested: "secret" })).toBe("unknown");
   });
+
+  it("[LOG-008] 相棒のウィンドウの種別（companion）を ui.loaded に記録する", () => {
+    const backend = createMemoryBackend();
+    uninstall = installDebugLogging(backend, window, "companion");
+    expect(backend.debugLog).toEqual([{ level: "info", event: "ui.loaded", fields: { view: "companion" } }]);
+  });
 });

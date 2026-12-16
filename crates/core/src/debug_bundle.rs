@@ -1271,6 +1271,248 @@ mod tests {
         assert_eq!(lines[4]["fields"]["reason"], "trayQuit");
     }
 
+    /// `transcription.result` の `dropped` は、保存した場合（`null`）と `TranscriptDrop` の全種別について
+    /// 記録から ZIP 出力まで同じ値で保持され、許可外の値や未定義の欄は除外される。
+    // [LOG-009][LOG-010][LOG-011]
+    #[test]
+    fn transcription_result_dropped_survives_bundle_and_rejects_disallowed_values() {
+        use crate::debug_log::{DebugLog, LogEvent, SafeNoteId, LINE_VERSION, VERBOSE_MS};
+        use crate::transcribe::TranscriptDrop;
+        use crate::transcript::Speaker;
+
+        fn expected_drop_str(reason: TranscriptDrop) -> &'static str {
+            match reason {
+                TranscriptDrop::Empty => "empty",
+                TranscriptDrop::Symbols => "symbols",
+                TranscriptDrop::Hallucination => "hallucination",
+                TranscriptDrop::UnexpectedScript => "unexpectedScript",
+                TranscriptDrop::RepeatedShort => "repeatedShort",
+            }
+        }
+
+        let cases: Vec<(Option<TranscriptDrop>, Value)> = std::iter::once((None, Value::Null))
+            .chain(TranscriptDrop::ALL.into_iter().map(|reason| {
+                let expected = expected_drop_str(reason);
+                assert_eq!(reason.as_str(), expected);
+                (Some(reason), Value::String(expected.to_string()))
+            }))
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00+09:00").unwrap();
+        log.set_verbose_until(Some(at.timestamp_millis() + VERBOSE_MS));
+        let note_id = "11111111-1111-4111-8111-111111111111";
+
+        for (index, (dropped, _)) in cases.iter().enumerate() {
+            let offset_ms = (index as i64) * 1_000;
+            log.record_at(
+                at + chrono::Duration::seconds(index as i64),
+                LogEvent::TranscriptionResult {
+                    note_id: SafeNoteId::from_raw(note_id),
+                    speaker: Speaker::Me,
+                    started_at: 10_000 + offset_ms,
+                    ended_at: 11_500 + offset_ms,
+                    chars: index,
+                    prompt_chars: 12,
+                    dropped: *dropped,
+                },
+            );
+        }
+
+        let log_path = log.files()[0].clone();
+        let raw_text = std::fs::read_to_string(&log_path).unwrap();
+        let raw_lines: Vec<Value> = raw_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(raw_lines.len(), cases.len(), "{raw_text}");
+        for (line, (_, expected)) in raw_lines.iter().zip(&cases) {
+            assert_eq!(line["v"], LINE_VERSION);
+            assert_eq!(line["event"], "transcription.result");
+            assert_eq!(line["fields"].get("dropped"), Some(expected), "{line}");
+        }
+
+        let environment = Environment {
+            app_version: "0.5.10".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-12-01T10:10:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let record = MeetingRecorder::default().export("0.5.10", None);
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: std::slice::from_ref(&log_path),
+            environment: &environment,
+            meeting_record: &record,
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let log_entry = names
+            .iter()
+            .find(|name| name.starts_with(&format!("{LOG_DIR}/")))
+            .unwrap();
+        let mut zipped = String::new();
+        archive
+            .by_name(log_entry)
+            .unwrap()
+            .read_to_string(&mut zipped)
+            .unwrap();
+        let zipped_lines: Vec<Value> = zipped
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(zipped_lines.len(), cases.len(), "{zipped}");
+        for ((zipped_line, raw_line), (_, expected)) in
+            zipped_lines.iter().zip(&raw_lines).zip(&cases)
+        {
+            assert_eq!(zipped_line["v"], LINE_VERSION);
+            assert_eq!(zipped_line["event"], "transcription.result");
+            assert_eq!(
+                zipped_line["fields"].get("dropped"),
+                Some(expected),
+                "ZIP 出力で dropped が失われました: {zipped_line}"
+            );
+            assert_eq!(
+                zipped_line["fields"], raw_line["fields"],
+                "記録値と ZIP 出力の fields が一致しません"
+            );
+        }
+        assert_eq!(
+            String::from_utf8(log_for_bundle(zipped.as_bytes())).unwrap(),
+            zipped
+        );
+
+        // 旧形式（版なし）の行でも全種別と null が保持される
+        let legacy_lines: String = cases
+            .iter()
+            .map(|(_, expected)| {
+                serde_json::json!({
+                    "at": "2026-12-01T10:00:00.000+09:00",
+                    "level": "detail",
+                    "source": "app",
+                    "event": "transcription.result",
+                    "fields": {
+                        "noteId": note_id,
+                        "speaker": "them",
+                        "startedAt": 1000,
+                        "endedAt": 2000,
+                        "chars": 5,
+                        "promptChars": 0,
+                        "dropped": expected,
+                    }
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let legacy_bundled = String::from_utf8(log_for_bundle(legacy_lines.as_bytes())).unwrap();
+        let legacy_parsed: Vec<Value> = legacy_bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(legacy_parsed.len(), cases.len(), "{legacy_bundled}");
+        for (line, (_, expected)) in legacy_parsed.iter().zip(&cases) {
+            assert_eq!(line["fields"].get("dropped"), Some(expected), "{line}");
+        }
+
+        // 許可されていない値と未定義の欄は取り除かれ、他の正常な欄は残る
+        let disallowed: [Value; 8] = [
+            serde_json::json!("punctuation"),
+            serde_json::json!("repeat"),
+            serde_json::json!("unknownReason"),
+            serde_json::json!(r"C:\Users\example\secret"),
+            serde_json::json!("sk-test-secret-123456"),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!(["empty"]),
+        ];
+        let tampered: String = disallowed
+            .iter()
+            .map(|bad| {
+                serde_json::json!({
+                    "v": LINE_VERSION,
+                    "at": "2026-12-01T10:00:00.000+09:00",
+                    "level": "detail",
+                    "source": "app",
+                    "event": "transcription.result",
+                    "fields": {
+                        "noteId": note_id,
+                        "speaker": "me",
+                        "startedAt": 1000,
+                        "endedAt": 2000,
+                        "chars": 8,
+                        "promptChars": 4,
+                        "dropped": bad,
+                        "text": "発言の本文",
+                        "prompt": "直前の発話",
+                    }
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sanitized = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        for forbidden in [
+            "punctuation",
+            "repeat",
+            "unknownReason",
+            "example",
+            "sk-test-secret",
+            "発言の本文",
+            "直前の発話",
+        ] {
+            assert!(
+                !sanitized.contains(forbidden),
+                "許可外の値 {forbidden:?} が ZIP 出力に残っています: {sanitized}"
+            );
+        }
+        let sanitized_lines: Vec<Value> = sanitized
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(sanitized_lines.len(), disallowed.len(), "{sanitized}");
+        for line in &sanitized_lines {
+            assert!(line["fields"].get("dropped").is_none(), "{line}");
+            assert!(line["fields"].get("text").is_none(), "{line}");
+            assert!(line["fields"].get("prompt").is_none(), "{line}");
+            assert_eq!(line["fields"]["noteId"], note_id);
+            assert_eq!(line["fields"]["speaker"], "me");
+            assert_eq!(line["fields"]["startedAt"], 1000);
+            assert_eq!(line["fields"]["endedAt"], 2000);
+            assert_eq!(line["fields"]["chars"], 8);
+            assert_eq!(line["fields"]["promptChars"], 4);
+        }
+
+        // 旧形式（版なし）の行でも許可外の値は取り除かれる
+        let legacy_tampered = serde_json::json!({
+            "at": "2026-12-01T10:00:00.000+09:00",
+            "level": "detail",
+            "source": "app",
+            "event": "transcription.result",
+            "fields": {
+                "noteId": note_id,
+                "speaker": "them",
+                "startedAt": 1000,
+                "endedAt": 2000,
+                "chars": 3,
+                "promptChars": 0,
+                "dropped": "punctuation",
+                "text": "発言の本文",
+            }
+        })
+        .to_string();
+        let legacy_sanitized =
+            String::from_utf8(log_for_bundle(legacy_tampered.as_bytes())).unwrap();
+        let legacy_line: Value = serde_json::from_str(legacy_sanitized.trim()).unwrap();
+        assert!(legacy_line["fields"].get("dropped").is_none(), "{legacy_line}");
+        assert!(legacy_line["fields"].get("text").is_none(), "{legacy_line}");
+        assert_eq!(legacy_line["fields"]["speaker"], "them");
+    }
+
     #[test]
     fn os_description_is_not_empty() {
         assert!(!os_description().trim().is_empty());

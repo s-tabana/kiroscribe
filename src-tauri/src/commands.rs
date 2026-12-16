@@ -74,9 +74,12 @@ pub async fn save_settings(
 ) -> CmdResult<Settings> {
     let _save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
-    let (before, saved) = recorder
+    let (before, saved, companion_sync) = recorder
         .with_companion(|active| crate::companion::live::save_settings(&state, active, settings))
         .await?;
+    if let Some((snapshot, cause)) = companion_sync {
+        crate::companion::window::sync_snapshot(&app, snapshot, cause);
+    }
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
@@ -102,14 +105,18 @@ pub async fn set_api_key(
 ) -> CmdResult<ApiKeyStatus> {
     if provider == Provider::Anthropic {
         let recorder = app.state::<RecorderState>();
-        recorder.with_companion(|active| -> CmdResult<()> {
-            secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
-            if let Some(companion) = active {
-                let key = value.trim();
-                companion.apply_key((!key.is_empty()).then(|| key.to_string()));
-            }
-            Ok(())
-        }).await?;
+        let companion_sync = recorder
+            .with_companion(|active| -> CmdResult<_> {
+                secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+                Ok(active.and_then(|companion| {
+                    let key = value.trim();
+                    companion.apply_key_locked((!key.is_empty()).then(|| key.to_string()))
+                }))
+            })
+            .await?;
+        if let Some((snapshot, cause)) = companion_sync {
+            crate::companion::window::sync_snapshot(&app, snapshot, cause);
+        }
     } else {
         secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
     }

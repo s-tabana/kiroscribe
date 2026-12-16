@@ -6,7 +6,15 @@
 //! （`tao` の `Tao Thread Event Target`）も監視対象とし、複数ウィンドウへの配送順序に
 //! かかわらず終了通知を 1 件ずつ記録する。
 
-use crate::debug_log::{SessionEndFlags, SessionEndPhase};
+use crate::debug_log::{ContentProtectionStatus, SessionEndFlags, SessionEndPhase};
+
+/// Win32 の `WDA_EXCLUDEFROMCAPTURE`（0x11 = 17）。
+pub const WDA_EXCLUDEFROMCAPTURE_FLAG: u32 = 0x11;
+
+/// `GetWindowDisplayAffinity` が返した値から、画面の取り込み除外が適用されているかを判定する。
+pub fn is_capture_excluded_affinity(affinity: u32) -> bool {
+    affinity == WDA_EXCLUDEFROMCAPTURE_FLAG
+}
 
 /// Win32 の `WM_QUERYENDSESSION`（0x0011）。
 pub const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
@@ -339,13 +347,60 @@ mod win {
         // SAFETY: 元のウィンドウプロシージャ（tao）の動作を変えずに処理を委譲する。
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
+
+    /// 指定したウィンドウに `WDA_EXCLUDEFROMCAPTURE` が設定されているかを確認し、
+    /// 未適用なら再設定して結果を返す。
+    pub fn verify_capture_exclusion(hwnd: isize) -> (ContentProtectionStatus, Option<i32>) {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+
+        if hwnd == 0 {
+            return (ContentProtectionStatus::Failed, None);
+        }
+        let raw = hwnd as HWND;
+        let mut affinity: u32 = 0;
+        // SAFETY: `raw` は自プロセスの有効なウィンドウハンドル、`affinity` は書き込み先。
+        let ok = unsafe { GetWindowDisplayAffinity(raw, &mut affinity) };
+        if ok != 0 && is_capture_excluded_affinity(affinity) {
+            return (ContentProtectionStatus::Applied, None);
+        }
+        // SAFETY: `raw` は自プロセスの有効なウィンドウハンドル。
+        let set_ok = unsafe { SetWindowDisplayAffinity(raw, WDA_EXCLUDEFROMCAPTURE) };
+        if set_ok == 0 {
+            // SAFETY: 直前の Win32 API 呼び出しのエラーコードを取得する。
+            let code = unsafe { GetLastError() } as i32;
+            return (ContentProtectionStatus::Failed, Some(code));
+        }
+        affinity = 0;
+        // SAFETY: `raw` は自プロセスの有効なウィンドウハンドル、`affinity` は書き込み先。
+        let verify_ok = unsafe { GetWindowDisplayAffinity(raw, &mut affinity) };
+        if verify_ok != 0 && is_capture_excluded_affinity(affinity) {
+            (ContentProtectionStatus::Applied, None)
+        } else {
+            let code = if verify_ok == 0 {
+                // SAFETY: 直前の Win32 API 呼び出しのエラーコードを取得する。
+                Some(unsafe { GetLastError() } as i32)
+            } else {
+                None
+            };
+            (ContentProtectionStatus::Failed, code)
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
     collect_session_end_targets, find_thread_windows_by_class, install_session_end_subclass,
     install_session_end_subclasses, install_session_end_watchers_for_thread,
+    verify_capture_exclusion,
 };
+
+#[cfg(not(windows))]
+pub fn verify_capture_exclusion(_hwnd: isize) -> (ContentProtectionStatus, Option<i32>) {
+    (ContentProtectionStatus::Unsupported, None)
+}
 
 #[cfg(test)]
 mod tests {
@@ -437,6 +492,19 @@ mod tests {
     fn normalize_target_hwnds_removes_zero_and_duplicates() {
         assert_eq!(normalize_target_hwnds([0, 10, 20, 10, 0, 30]), vec![10, 20, 30]);
         assert!(normalize_target_hwnds([0, 0]).is_empty());
+    }
+
+    // [CMP-053]
+    #[test]
+    fn capture_exclusion_affinity_matches_only_exclude_from_capture() {
+        assert!(is_capture_excluded_affinity(WDA_EXCLUDEFROMCAPTURE_FLAG));
+        assert!(!is_capture_excluded_affinity(0));
+        assert!(!is_capture_excluded_affinity(1));
+        #[cfg(not(windows))]
+        assert_eq!(
+            verify_capture_exclusion(0),
+            (ContentProtectionStatus::Unsupported, None)
+        );
     }
 }
 
