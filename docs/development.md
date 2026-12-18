@@ -337,7 +337,7 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
    できた xpi を、版を上げたコミットに含めます。
    含めないと、ソースと署名した xpi の検査が失敗します。
 
-2. **`CHANGELOG.md` に節を書く。** 見出しは `## 0.3.0 (2026-12-01)` の形です。節の本文は、そのままアプリの「リリースノート」と GitHub のリリース本文になるので、利用者が読む文章として書きます。次のコマンドで、取り出される内容を確かめられます。
+2. **`CHANGELOG.md` に節を書く。** `## 次の版` があるときは、その見出しを `## 0.3.0 (2026-12-01)` の形に書き換えていちばん上に置き、新しい節を別に作らない（`## 次の版` が残っていると、その項目がリリースノートから抜ける）。節の本文は、そのままアプリの「リリースノート」と GitHub のリリース本文になるので、利用者が読む文章として書きます。次のコマンドで、取り出される内容を確かめられます。
 
    ```bash
    node scripts/release-notes.mjs --version 0.3.0
@@ -362,7 +362,7 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
 
 6. **配布のあと、実機で確かめる。** 配布したインストーラで、[実機チェックリスト](release-checklist.md)の「A. 配布のあとの確認」を行います。「Discord の通話の途中のミュート」を行うかは、同じチェックリストのその節に従います。NG があったときは、次の版で直し、自動更新で配ります。配った版の配布は続けます。インストール・アプリ内の更新・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が確かめます。公開の直後の確認は、リリースのワークフローが行います。この 2 つは、チェックリストにはありません。
 
-7. **配布のあと、main を next へ戻す。** `git fetch origin` のあと、next から作業ブランチを作り、`origin/main` をマージします（例: `git switch -c main-into-next-<版> origin/next` のあと `git merge --no-ff origin/main`）。手元の main は、この手順では更新しないため使いません。next へのプルリクエストは、マージコミットで入れます。GitHub では「Create a merge commit」を選びます。squash と rebase は使いません。main のコミットを next の祖先として残すためです。祖先でないと、次に next を main へ取り込むとき、`CHANGELOG.md` と `Cargo.toml` と `package.json` が衝突します。
+7. **配布のあと、main を next へ戻す。** `git fetch origin` のあと、next から作業ブランチを作り、`origin/main` をマージしてプルリクエストを出します（例: `git switch --no-track -c main-into-next-<版> origin/next` のあと `git merge --no-ff origin/main`、`git push -u origin main-into-next-<版>`、`gh pr create --base next`）。手元の main は、この手順では更新しないため使いません。next へのプルリクエストは、マージコミットで入れます。GitHub では「Create a merge commit」を選びます。squash と rebase は使いません。main のコミットを next の祖先として残すためです。祖先でないと、次に next を main へ取り込むとき、`CHANGELOG.md` と `Cargo.toml` と `package.json` が衝突します。
 
 細かい動作は、ワークフローのファイルの中のコメントに書いてあります。
 
