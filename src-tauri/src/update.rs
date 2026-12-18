@@ -923,6 +923,14 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
 
     let status = state.lock().begin_installing();
     emit_status(app, &status);
+    crate::debug::record(
+        app,
+        LogEvent::UpdateInstalling {
+            auto: false,
+            from: app.package_info().version.to_string(),
+            to: update.version.clone(),
+        },
+    );
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
@@ -1134,14 +1142,6 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
-    crate::debug::record(
-        &app,
-        LogEvent::UpdateInstalling {
-            auto: false,
-            from: app.package_info().version.to_string(),
-            to: update.version.clone(),
-        },
-    );
     // 失敗は、段階ごとに download_and_install の中で書く
     if let Err(err) = download_and_install(&app, &update, package).await {
         let status = updates.lock().abort_install();

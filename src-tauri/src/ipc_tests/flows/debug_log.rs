@@ -552,6 +552,10 @@ fn manual_update_failures_are_logged_by_stage() {
     assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
     assert!(h.debug_log_events("update.install_failed").is_empty(), "インストールの段階には進んでいない");
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "ダウンロード失敗時は update.installing を書かない"
+    );
     drop(h);
 
     let h = Harness::with_endpoint("/update-signed-slow/latest.json");
@@ -567,9 +571,16 @@ fn manual_update_failures_are_logged_by_stage() {
     let postponed = h.debug_log_events("update.install_postponed");
     assert_eq!(postponed.len(), 1);
     assert_eq!(postponed[0]["fields"]["reason"], "recording");
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "ダウンロード後に見送ったときは update.installing を書かない"
+    );
     h.ok("stop_recording", json!({}));
 
     assert!(h.call("install_update", json!({})).is_err());
+    let installing_logs = h.debug_log_events("update.installing");
+    assert_eq!(installing_logs.len(), 1, "インストーラ起動直前に 1 回だけ書く");
+    assert_eq!(installing_logs[0]["fields"]["auto"], false);
     let failed = h.debug_log_events("update.install_failed");
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
     assert_eq!(failed[0]["fields"]["auto"], false);
