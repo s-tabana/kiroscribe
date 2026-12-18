@@ -10,6 +10,7 @@ use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
 use kiroscribe_core::help::HelpClient;
 use kiroscribe_core::recorder::{
     run_transcription_worker, AudioFrame, RecorderSink, SourceProcessor, TranscribeJob,
+    TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
 use kiroscribe_core::retry::{is_retryable, retry_async, RetryPolicy};
 use kiroscribe_core::transcribe::{BoxFuture, OpenAiTranscriber, Transcribe};
@@ -642,4 +643,173 @@ async fn a_wrong_api_key_is_shown_like_other_problems_unless_the_receiver_handle
 
     assert_eq!(sink.errors.lock().unwrap().len(), 1);
     assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+}
+
+/// 模擬サーバーが 503 を 1 回返した後に成功する場合、上限まで 503 を返す場合、
+/// 401 で再試行しない場合を、OpenAiTranscriber とワーカーの組み合わせで確かめる。
+// [TRN-013][TRN-014][LOG-007]
+#[tokio::test]
+async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_401() {
+    use std::collections::VecDeque;
+
+    struct ScriptedStatus {
+        statuses: Mutex<VecDeque<u16>>,
+        ok_count: AtomicUsize,
+    }
+
+    impl Respond for ScriptedStatus {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if let Some(status) = self.statuses.lock().unwrap().pop_front() {
+                return ResponseTemplate::new(status).set_body_json(json!({
+                    "error": { "message": format!("status {status}") }
+                }));
+            }
+            let n = self.ok_count.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(json!({ "text": format!("発話{n}。") }))
+        }
+    }
+
+    #[derive(Default)]
+    struct AttemptCollect {
+        transcripts: Mutex<Vec<String>>,
+        errors: Mutex<Vec<String>>,
+        auth_errors: Mutex<Vec<String>>,
+        succeeded: Mutex<Vec<TranscriptionAttemptSuccess>>,
+        failed: Mutex<Vec<TranscriptionAttemptFailure>>,
+    }
+
+    impl RecorderSink for AttemptCollect {
+        fn on_transcript(&self, _: Speaker, _: i64, _: i64, text: String) {
+            self.transcripts.lock().unwrap().push(text);
+        }
+        fn on_level(&self, _: Speaker, _: f32) {}
+        fn on_error(&self, message: String) {
+            self.errors.lock().unwrap().push(message);
+        }
+        fn on_auth_error(&self, message: String) {
+            self.auth_errors.lock().unwrap().push(message);
+        }
+        fn on_transcription_attempt_succeeded(&self, event: TranscriptionAttemptSuccess) {
+            self.succeeded.lock().unwrap().push(event);
+        }
+        fn on_transcription_attempt_failed(&self, event: TranscriptionAttemptFailure) {
+            self.failed.lock().unwrap().push(event);
+        }
+    }
+
+    let policy = RetryPolicy {
+        max_attempts: 4,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(2),
+    };
+
+    // 1. 503 を 1 回返した後に 200 で回復し、次の区間も順番どおり処理される
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([503])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。", "発話2。"]);
+    assert!(sink.errors.lock().unwrap().is_empty());
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(failed, vec![(1, 4, true, Some(503))]);
+    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    assert_eq!(succeeded, vec![2, 1]);
+
+    // 2. 上限（4 回）まで 503 が続くと失敗を知らせ、次の区間は続けて文字起こしする
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([503, 503, 503, 503])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。"]);
+    assert_eq!(sink.errors.lock().unwrap().len(), 1);
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            (1, 4, true, Some(503)),
+            (2, 4, true, Some(503)),
+            (3, 4, true, Some(503)),
+            (4, 4, false, Some(503)),
+        ]
+    );
+    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    assert_eq!(succeeded, vec![1]);
+
+    // 3. 401 は再試行せず、認証エラーとして 1 回だけ知らせて後続を送らない
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([401, 401])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-bad", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(sink.transcripts.lock().unwrap().is_empty());
+    assert!(sink.errors.lock().unwrap().is_empty());
+    assert_eq!(sink.auth_errors.lock().unwrap().len(), 1);
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(failed, vec![(1, 4, false, Some(401))]);
+    assert!(sink.succeeded.lock().unwrap().is_empty());
 }
