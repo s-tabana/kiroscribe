@@ -8,7 +8,7 @@ Windows での会議の自動検出の設計です。
 
 - 画面の文字（UI Automation で読む部品の名前、窓やタブの題）は、検出に使わない。
 - 参加前の画面（Google Meet の待機画面など）も、会議中として扱う。
-- 動作の基準は、基準の Windows の PC とする（Zen・Brave と、Store 版の Slack）。
+- 動作の基準は、開発者が用意する Windows の PC（Zen・Brave と、Store 版の Slack）とし、本文ではこれを基準の PC と呼ぶ。
 
 ほかの PC での確認は、基準の PC で動いてから行います。
 
