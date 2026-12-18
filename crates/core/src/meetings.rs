@@ -86,10 +86,149 @@ pub struct CaptureSignal {
     pub sessions: Vec<CaptureSnap>,
 }
 
-/// 録音セッション 1 件。`name` は実行ファイルの名前（小文字）。
+/// 発生源の置き場所チェック（[`safe_app_name`]）を通過したアプリ名。
+/// 任意の未検査の文字列をそのまま構築できないよう内部文字列を非公開にする。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SafeAppName(String);
+
+impl SafeAppName {
+    /// 発生源のパス・パッケージ ID から安全なアプリ名を生成する。
+    pub fn from_raw(id: &str) -> Self {
+        Self(safe_app_name(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SafeAppName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SafeAppName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SafeAppName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SafeAppName {
+    fn from(raw: &str) -> Self {
+        Self::from_raw(raw)
+    }
+}
+
+impl From<String> for SafeAppName {
+    fn from(raw: String) -> Self {
+        Self::from_raw(&raw)
+    }
+}
+
+impl PartialEq<&str> for SafeAppName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for SafeAppName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<String> for SafeAppName {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// 発生源の置き場所チェック（[`crate::mic_store::safe_capture_name`]）を通過した録音セッション名。
+/// 任意の未検査の文字列をそのまま構築できないよう内部文字列を非公開にする。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SafeCaptureName(String);
+
+impl SafeCaptureName {
+    /// 発生源の実行ファイルパスまたは名前から安全な録音セッション名を生成する。
+    pub fn from_raw(name: &str) -> Self {
+        Self(crate::mic_store::safe_capture_name(name))
+    }
+
+    /// 記録済みデータ（`MeetingRecord`）の再生時に再検証して生成する。
+    pub(crate) fn from_recorded(name: &str) -> Self {
+        Self(crate::mic_store::safe_recorded_capture_name(name))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SafeCaptureName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SafeCaptureName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SafeCaptureName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SafeCaptureName {
+    fn from(raw: &str) -> Self {
+        Self::from_raw(raw)
+    }
+}
+
+impl From<String> for SafeCaptureName {
+    fn from(raw: String) -> Self {
+        Self::from_raw(&raw)
+    }
+}
+
+impl PartialEq<&str> for SafeCaptureName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for SafeCaptureName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<String> for SafeCaptureName {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// 録音セッション 1 件。`name` は発生源チェックを通過した安全な実行ファイル名（小文字）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureSnap {
-    pub name: String,
+    pub name: SafeCaptureName,
     pub state: String,
 }
 
@@ -109,7 +248,7 @@ impl CaptureSignal {
     pub fn from_samples(samples: &[crate::mic_store::CaptureSample], incomplete: bool) -> Self {
         let mut sessions: Vec<CaptureSnap> = Vec::new();
         for sample in samples {
-            let name = crate::mic_store::capture_process_name(sample);
+            let name = SafeCaptureName::from_raw(&crate::mic_store::capture_process_name_raw(sample));
             let state = crate::mic_store::session_state_name(sample.state).to_string();
             if let Some(existing) = sessions.iter_mut().find(|row| row.name == name) {
                 if capture_state_rank(&state) > capture_state_rank(&existing.state) {
@@ -1281,8 +1420,8 @@ impl Verdict {
 /// 窓やタブの題は入れない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnosis {
-    /// いまマイクを使っているアプリ（Kiroscribe 自身を除く）。実行ファイルの名前（小文字）か、ストアアプリのパッケージ名
-    pub mic_in_use: Vec<String>,
+    /// いまマイクを使っているアプリ（Kiroscribe 自身を除く）。発生源チェック済みの名前
+    pub mic_in_use: Vec<SafeAppName>,
     pub verdict: Verdict,
     /// 会議とみなしたなら、その会議アプリ
     pub app: Option<MeetingApp>,
@@ -1300,7 +1439,7 @@ pub fn app_name(id: &str) -> String {
 /// 判定の様子を調べる（判定そのものは [`detect`] と同じ）。
 pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
     let active = active_mic_users(observation, own_exe);
-    let mut mic_in_use: Vec<String> = active.iter().map(|u| app_name(&u.id)).collect();
+    let mut mic_in_use: Vec<SafeAppName> = active.iter().map(|u| SafeAppName::from_raw(&u.id)).collect();
     mic_in_use.sort();
     mic_in_use.dedup();
     let mic_browsers = browsers_in_use(&active);
@@ -2099,10 +2238,8 @@ mod tests {
             },
             None,
         );
-        assert_eq!(
-            (other.verdict, other.mic_in_use.clone()),
-            (Verdict::NoMeetingApp, vec!["other".to_string()])
-        );
+        assert_eq!(other.verdict, Verdict::NoMeetingApp);
+        assert_eq!(other.mic_in_use, vec!["other"]);
 
         let tabs = Observation {
             mic_users: vec![mic(CHROME, true)],

@@ -346,18 +346,22 @@ pub fn safe_recorded_capture_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
+pub(crate) fn capture_process_name_raw(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
         Some(_) => {
             if exe_name(&sample.process).trim().is_empty() {
                 "unknown".to_string()
             } else {
-                safe_app_name(&sample.process)
+                sample.process.clone()
             }
         }
         None => "unknown".to_string(),
     }
+}
+
+pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
+    safe_capture_name(&capture_process_name_raw(sample))
 }
 
 /// 読んだセッションを、名前と状態ごとにまとめてログの形にする。

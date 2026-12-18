@@ -19,7 +19,7 @@ use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserVie
 use crate::meetings::{
     meeting_candidates, safe_app_name, safe_own_exe, safe_recorded_app_name, CaptureSignal,
     CaptureSnap, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
-    MicUser, Observation, SignalSource,
+    MicUser, Observation, SafeCaptureName, SignalSource,
 };
 use crate::mic_store::{safe_recorded_capture_name, MicStore};
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
@@ -261,7 +261,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|snap| RecordedCaptureSession {
-                    name: safe_recorded_capture_name(&snap.name),
+                    name: snap.name.as_str().to_string(),
                     state: sanitize_session_state(&snap.state).to_string(),
                 })
                 .collect(),
@@ -291,7 +291,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|row| CaptureSnap {
-                    name: row.name.clone(),
+                    name: SafeCaptureName::from_recorded(&row.name),
                     state: row.state.clone(),
                 })
                 .collect(),
@@ -914,14 +914,21 @@ mod tests {
         seen.capture = Some(CaptureSignal {
             opened: true,
             complete: true,
-            sessions: vec![CaptureSnap {
-                name: "discord.exe".into(),
-                state: "active".into(),
-            }],
+            sessions: vec![
+                CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "active".into(),
+                },
+                CaptureSnap {
+                    name: "secret-tool.exe".into(),
+                    state: "inactive".into(),
+                },
+            ],
         });
         let recorded = RecordedSignals::from_observation(&seen);
         let json = serde_json::to_string(&recorded).unwrap();
         assert!(json.contains("discord.exe"), "{json}");
+        assert!(!json.contains("secret-tool.exe"), "未検査の単体名は other になる: {json}");
         assert!(!json.contains('\\'), "{json}");
         assert!(
             !json.contains("complete"),

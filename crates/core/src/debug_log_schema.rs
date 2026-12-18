@@ -13,7 +13,7 @@ use crate::debug_log::{
 };
 use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
-use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
+use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, SafeAppName, Verdict};
 use crate::mic_store::{
     safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
     UsageLog,
@@ -912,7 +912,7 @@ pub struct SlackLogFields {
 
 /// `meeting.check` を組み立てるための型付き入力。
 pub struct MeetingCheckFields<'a> {
-    pub mic_in_use: Vec<String>,
+    pub mic_in_use: Vec<SafeAppName>,
     pub verdict: Verdict,
     pub app: Option<MeetingApp>,
     pub phase: &'static str,
@@ -961,10 +961,10 @@ impl MeetingCheckPayload {
 impl MeetingCheckFields<'_> {
     /// 構造化された `meeting.check` の値を組み立て、アプリ名の正規化と値数の上限（1,024）を適用する。
     pub fn to_raw_value(&self) -> Value {
-        let mic_in_use: Vec<String> = self
+        let mic_in_use: Vec<&str> = self
             .mic_in_use
             .iter()
-            .map(|name| safe_recorded_app_name(name))
+            .map(SafeAppName::as_str)
             .collect();
         let usage = crate::mic_store::usage_fields(UsageLog {
             store: self.store,
@@ -4046,6 +4046,39 @@ mod tests {
                 "ms": 300,
                 "bytes": 8000
             })
+        );
+    }
+
+    /// 置き場所を検証していない単体名を MeetingCheckFields に渡しても other になる。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn unverified_bare_app_name_becomes_other_in_meeting_check() {
+        let fields = MeetingCheckFields {
+            mic_in_use: vec![
+                SafeAppName::from_raw("secret-tool.exe"),
+                SafeAppName::from_raw("discord.exe"),
+                SafeAppName::from_raw(r"C:\Program Files\SampleVendor\SampleApp.exe"),
+                SafeAppName::from_raw(r"C:\Users\sample\Apps\private.exe"),
+            ],
+            verdict: Verdict::NoMeetingApp,
+            app: None,
+            phase: "idle",
+            phase_app: None,
+            confirming_ms: None,
+            store: None,
+            now_ms: None,
+            changed_mics: &[],
+            changed_total: 0,
+            consent: None,
+            capture: None,
+            browser: None,
+            slack: None,
+            changed: true,
+        };
+        let raw = fields.to_raw_value();
+        assert_eq!(
+            raw["micInUse"],
+            json!(["other", "discord.exe", "sampleapp.exe", "other"])
         );
     }
 }
