@@ -1513,6 +1513,94 @@ mod tests {
         assert_eq!(legacy_line["fields"]["speaker"], "them");
     }
 
+    /// 文字起こしの再試行・回復・停止時統計の行は ZIP の検証を通過し、未知欄や本文は除外される。
+    // [LOG-007][LOG-009][LOG-011]
+    #[test]
+    fn transcription_retry_and_recovery_events_survive_bundle_validation() {
+        use crate::debug_log::{DebugLog, LogEvent, SafeNoteId, LINE_VERSION};
+        use crate::error::{ErrorDiagnostic, ErrorKind, ServiceName};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
+        log.record(LogEvent::TranscriptionFailed {
+            note_id: note_id.clone(),
+            ms: 376,
+            bytes: 29484,
+            attempt: 1,
+            max_attempts: 4,
+            will_retry: true,
+            diagnostic: ErrorDiagnostic {
+                service: Some(ServiceName::Openai),
+                status: Some(503),
+                ..ErrorDiagnostic::new(ErrorKind::Api)
+            },
+        });
+        log.record(LogEvent::TranscriptionRecovered {
+            note_id: note_id.clone(),
+            attempt: 2,
+            ms: 410,
+            bytes: 29484,
+        });
+        log.record(LogEvent::RecordingStopped {
+            note_id,
+            finish_ms: 131,
+            transcribed: 316,
+            transcription_failed: 0,
+            transcription_retried: 1,
+            transcription_total_ms: 210683,
+            transcription_max_ms: 2986,
+        });
+
+        let raw = std::fs::read(&log.files()[0]).unwrap();
+        let bundled = String::from_utf8(log_for_bundle(&raw)).unwrap();
+        let parsed: Vec<Value> = bundled
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3, "{bundled}");
+        assert!(parsed.iter().all(|line| line["v"] == LINE_VERSION));
+        assert_eq!(parsed[0]["event"], "transcription.failed");
+        assert_eq!(parsed[0]["level"], "error");
+        assert_eq!(parsed[0]["fields"]["attempt"], 1);
+        assert_eq!(parsed[0]["fields"]["maxAttempts"], 4);
+        assert_eq!(parsed[0]["fields"]["willRetry"], true);
+        assert_eq!(parsed[0]["fields"]["status"], 503);
+        assert_eq!(parsed[1]["event"], "transcription.recovered");
+        assert_eq!(parsed[1]["level"], "info");
+        assert_eq!(parsed[1]["fields"]["attempt"], 2);
+        assert_eq!(parsed[1]["fields"]["ms"], 410);
+        assert_eq!(parsed[1]["fields"]["bytes"], 29484);
+        assert_eq!(parsed[2]["event"], "recording.stopped");
+        assert_eq!(parsed[2]["fields"]["transcribed"], 316);
+        assert_eq!(parsed[2]["fields"]["transcriptionFailed"], 0);
+        assert_eq!(parsed[2]["fields"]["transcriptionRetried"], 1);
+
+        // 冪等性と、旧 v2 行（新欄なし）・許可外欄の除去
+        assert_eq!(
+            String::from_utf8(log_for_bundle(bundled.as_bytes())).unwrap(),
+            bundled
+        );
+        let mixed = [
+            r#"{"v":2,"at":"2026-12-18T10:14:12.420+09:00","level":"error","source":"app","event":"transcription.failed","fields":{"bytes":29484,"kind":"api","ms":376,"noteId":"11111111-1111-4111-8111-111111111111","service":"openai","status":503}}"#,
+            r#"{"v":2,"at":"2026-12-18T10:14:13.800+09:00","level":"info","source":"app","event":"transcription.recovered","fields":{"attempt":2,"bytes":29484,"ms":410,"noteId":"11111111-1111-4111-8111-111111111111","text":"秘密の会話","apiKey":"sk-secret1234"}}"#,
+        ]
+        .join("\n");
+        let checked = String::from_utf8(log_for_bundle(mixed.as_bytes())).unwrap();
+        for forbidden in ["秘密の会話", "sk-secret1234", "apiKey"] {
+            assert!(!checked.contains(forbidden), "{checked}");
+        }
+        let rows: Vec<Value> = checked
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["fields"]["status"], 503);
+        assert!(rows[0]["fields"].get("attempt").is_none());
+        assert_eq!(rows[1]["fields"]["attempt"], 2);
+        assert!(rows[1]["fields"].get("text").is_none());
+    }
+
     #[test]
     fn os_description_is_not_empty() {
         assert!(!os_description().trim().is_empty());
