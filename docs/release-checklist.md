@@ -291,7 +291,7 @@ PowerShell で `Remove-Item -LiteralPath 'target\installer-e2e' -Recurse -Force`
 ## Windows のセッション終了時の録音保存（約 10 分）
 
 録音の停止処理や Windows の終了処理を変更したリリースの公開前に行います。
-Windows の確認用ユーザーに公開予定の版をインストールし、録音できる状態にします。
+Windows の確認用ユーザーに、CI（main ブランチ）が保存した公開予定の版のインストーラをインストールし、録音できる状態にします。
 
 1. 確認用のノートで録音し、最後の発話の直後に Windows からサインアウトする。
 2. 同じユーザーでサインインし直し、Kiroscribe でノートを開く。
@@ -300,8 +300,10 @@ Windows の確認用ユーザーに公開予定の版をインストールし、
    ZIP の `logs/` で、サインアウトした回の `recording.stopped` と `app.exit`（`reason` が `sessionEnding`）を確認する。
    サインイン後の起動で `app.previous_exit_missing` が記録されていないことを確認する。
 4. 新しいノートで、最後の発話のあとに「一時停止」を押した場合も同じ確認を行う。
-5. 新しいノートで、最後の発話のあとに「停止」を押した場合も同じ確認を行う。
-   「文字起こしを仕上げています…」の表示中にサインアウトする。
+5. 新しいノートで録音を始め、20 秒ほど話し続ける。
+   別の PowerShell で `Start-Sleep -Seconds 3; shutdown /l` を実行し、3 秒の待ちの間に話し続けたまま「停止」を押す（「文字起こしを仕上げています…」の表示中にサインアウトさせる）。
+   サインイン後にノートを開いて最後の発話が残っていることを確認し、保存した ZIP の `logs/` で `recording.stopping` → `app.session_ending`（`phase` が `query`）→ `recording.stopped` → `app.exit` の順に記録されていることを確認する。
+   `recording.stopped` が `app.session_ending` より先に出ていた場合は、仕上げ完了後のサインアウトになっているため手順 5 をやり直す。
 
 対応する仕様は TRY-012。
 
