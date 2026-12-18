@@ -1525,8 +1525,8 @@ mod tests {
         let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
         log.record(LogEvent::TranscriptionFailed {
             note_id: note_id.clone(),
-            ms: 376,
-            bytes: 29484,
+            ms: 120,
+            bytes: 8000,
             attempt: 1,
             max_attempts: 4,
             will_retry: true,
@@ -1539,17 +1539,17 @@ mod tests {
         log.record(LogEvent::TranscriptionRecovered {
             note_id: note_id.clone(),
             attempt: 2,
-            ms: 410,
-            bytes: 29484,
+            ms: 200,
+            bytes: 8000,
         });
         log.record(LogEvent::RecordingStopped {
             note_id,
-            finish_ms: 131,
-            transcribed: 316,
+            finish_ms: 150,
+            transcribed: 10,
             transcription_failed: 0,
             transcription_retried: 1,
-            transcription_total_ms: 210683,
-            transcription_max_ms: 2986,
+            transcription_total_ms: 2400,
+            transcription_max_ms: 500,
         });
 
         let raw = std::fs::read(&log.files()[0]).unwrap();
@@ -1569,10 +1569,10 @@ mod tests {
         assert_eq!(parsed[1]["event"], "transcription.recovered");
         assert_eq!(parsed[1]["level"], "info");
         assert_eq!(parsed[1]["fields"]["attempt"], 2);
-        assert_eq!(parsed[1]["fields"]["ms"], 410);
-        assert_eq!(parsed[1]["fields"]["bytes"], 29484);
+        assert_eq!(parsed[1]["fields"]["ms"], 200);
+        assert_eq!(parsed[1]["fields"]["bytes"], 8000);
         assert_eq!(parsed[2]["event"], "recording.stopped");
-        assert_eq!(parsed[2]["fields"]["transcribed"], 316);
+        assert_eq!(parsed[2]["fields"]["transcribed"], 10);
         assert_eq!(parsed[2]["fields"]["transcriptionFailed"], 0);
         assert_eq!(parsed[2]["fields"]["transcriptionRetried"], 1);
 
@@ -1582,8 +1582,8 @@ mod tests {
             bundled
         );
         let mixed = [
-            r#"{"v":2,"at":"2026-12-18T10:14:12.420+09:00","level":"error","source":"app","event":"transcription.failed","fields":{"bytes":29484,"kind":"api","ms":376,"noteId":"11111111-1111-4111-8111-111111111111","service":"openai","status":503}}"#,
-            r#"{"v":2,"at":"2026-12-18T10:14:13.800+09:00","level":"info","source":"app","event":"transcription.recovered","fields":{"attempt":2,"bytes":29484,"ms":410,"noteId":"11111111-1111-4111-8111-111111111111","text":"秘密の会話","apiKey":"sk-secret1234"}}"#,
+            r#"{"v":2,"at":"2026-01-01T00:00:00.000+09:00","level":"error","source":"app","event":"transcription.failed","fields":{"bytes":8000,"kind":"api","ms":120,"noteId":"11111111-1111-4111-8111-111111111111","service":"openai","status":503}}"#,
+            r#"{"v":2,"at":"2026-01-01T00:00:01.000+09:00","level":"info","source":"app","event":"transcription.recovered","fields":{"attempt":2,"bytes":8000,"ms":200,"noteId":"11111111-1111-4111-8111-111111111111","text":"秘密の会話","apiKey":"sk-secret1234"}}"#,
         ]
         .join("\n");
         let checked = String::from_utf8(log_for_bundle(mixed.as_bytes())).unwrap();

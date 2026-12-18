@@ -3908,8 +3908,8 @@ mod tests {
 
         let failed = LogEvent::TranscriptionFailed {
             note_id: note_id.clone(),
-            ms: 376,
-            bytes: 29484,
+            ms: 120,
+            bytes: 8000,
             attempt: 1,
             max_attempts: 4,
             will_retry: true,
@@ -3927,8 +3927,8 @@ mod tests {
             Value::Object(validated_failed),
             json!({
                 "noteId": "11111111-1111-4111-8111-111111111111",
-                "ms": 376,
-                "bytes": 29484,
+                "ms": 120,
+                "bytes": 8000,
                 "attempt": 1,
                 "maxAttempts": 4,
                 "willRetry": true,
@@ -3941,8 +3941,8 @@ mod tests {
         let recovered = LogEvent::TranscriptionRecovered {
             note_id: note_id.clone(),
             attempt: 2,
-            ms: 420,
-            bytes: 29484,
+            ms: 200,
+            bytes: 8000,
         };
         assert_eq!(recovered.level(), Level::Info);
         assert_eq!(recovered.event_name(), "transcription.recovered");
@@ -3954,19 +3954,19 @@ mod tests {
             json!({
                 "noteId": "11111111-1111-4111-8111-111111111111",
                 "attempt": 2,
-                "ms": 420,
-                "bytes": 29484
+                "ms": 200,
+                "bytes": 8000
             })
         );
 
         let stopped = LogEvent::RecordingStopped {
             note_id,
-            finish_ms: 131,
-            transcribed: 316,
+            finish_ms: 150,
+            transcribed: 10,
             transcription_failed: 0,
             transcription_retried: 1,
-            transcription_total_ms: 210683,
-            transcription_max_ms: 2986,
+            transcription_total_ms: 2400,
+            transcription_max_ms: 500,
         };
         assert_eq!(stopped.level(), Level::Info);
         let validated_stopped =
@@ -3975,12 +3975,12 @@ mod tests {
             Value::Object(validated_stopped),
             json!({
                 "noteId": "11111111-1111-4111-8111-111111111111",
-                "finishMs": 131,
-                "transcribed": 316,
+                "finishMs": 150,
+                "transcribed": 10,
                 "transcriptionFailed": 0,
                 "transcriptionRetried": 1,
-                "transcriptionTotalMs": 210683,
-                "transcriptionMaxMs": 2986
+                "transcriptionTotalMs": 2400,
+                "transcriptionMaxMs": 500
             })
         );
 
