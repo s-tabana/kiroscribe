@@ -1312,3 +1312,34 @@ fn settings_migration_write_failure_is_logged_without_stored_values() {
     assert!(!bundled.contains("whisper-1"), "{bundled}");
     assert!(!bundled.contains("テスト呼び名"), "{bundled}");
 }
+
+/// マイクの一覧の取得に失敗したとき、cpal のエラーの種類・操作・OS の番号を recording.devices_failed に記録し、自由記述は残さない。
+// [LOG-006][LOG-009]
+#[test]
+fn list_audio_devices_failure_records_audio_diagnostic_fields() {
+    use kiroscribe_core::error::{AudioErrorKind, AudioOp, CoreError};
+
+    let h = Harness::new();
+    let result = crate::recording::list_audio_devices_with(h.app.handle(), || {
+        Err(CoreError::audio_with(
+            r"C:\Users\sample\secret 音声デバイス一覧の取得に失敗しました",
+            AudioOp::ListInputDevices,
+            Some(5),
+            Some(AudioErrorKind::BackendError),
+        ))
+    });
+    assert!(result.is_err());
+
+    let events = h.debug_log_events("recording.devices_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["level"], "error");
+    assert_eq!(events[0]["source"], "app");
+    assert_eq!(events[0]["fields"]["kind"], "audio");
+    assert_eq!(events[0]["fields"]["audioOp"], "listInputDevices");
+    assert_eq!(events[0]["fields"]["audioErrorKind"], "backendError");
+    assert_eq!(events[0]["fields"]["osError"], 5);
+
+    let text = h.debug_log_text();
+    assert!(!text.contains("secret"), "{text}");
+    assert!(!text.contains("sample"), "{text}");
+}

@@ -707,9 +707,24 @@ fn emit_status(app: &AppHandle, status: &RecordingStatus) {
     let _ = app.emit(EVENT_STATUS, status.clone());
 }
 
+pub(crate) fn list_audio_devices_with(
+    app: &AppHandle,
+    fetch: impl FnOnce() -> kiroscribe_core::error::Result<Vec<AudioDevice>>,
+) -> CmdResult<Vec<AudioDevice>> {
+    fetch().map_err(|err| {
+        crate::debug::record(
+            app,
+            LogEvent::RecordingDevicesFailed {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            },
+        );
+        err.into()
+    })
+}
+
 #[tauri::command(async)]
-pub fn list_audio_devices() -> CmdResult<Vec<AudioDevice>> {
-    Ok(capture::list_input_devices()?)
+pub fn list_audio_devices(app: AppHandle) -> CmdResult<Vec<AudioDevice>> {
+    list_audio_devices_with(&app, capture::list_input_devices)
 }
 
 #[tauri::command]

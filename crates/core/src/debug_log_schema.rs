@@ -1167,6 +1167,9 @@ pub enum LogEvent {
         io_kind: Option<IoErrorKind>,
         os_error: Option<i32>,
     },
+    RecordingDevicesFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     RecordingStarted {
         note_id: SafeNoteId,
         auto: Option<MeetingApp>,
@@ -1550,6 +1553,7 @@ impl LogEvent {
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
             | Self::UpdateInstallFailed { .. }
+            | Self::RecordingDevicesFailed { .. }
             | Self::RecordingStartFailed { .. }
             | Self::RecordingError { .. }
             | Self::TranscriptionFailed { .. }
@@ -1609,6 +1613,7 @@ impl LogEvent {
             Self::UpdateCheckFailed { .. } => "update.check_failed",
             Self::UpdateDownloadFailed { .. } => "update.download_failed",
             Self::UpdateInstallFailed { .. } => "update.install_failed",
+            Self::RecordingDevicesFailed { .. } => "recording.devices_failed",
             Self::RecordingStarted { .. } => "recording.started",
             Self::RecordingStartFailed { .. } => "recording.start_failed",
             Self::RecordingPaused { .. } => "recording.paused",
@@ -1933,6 +1938,9 @@ impl LogEvent {
                 if let Some(code) = os_error {
                     fields.insert("osError".into(), json!(code));
                 }
+            }
+            Self::RecordingDevicesFailed { diagnostic } => {
+                insert_diagnostic(&mut fields, "kind", diagnostic);
             }
             Self::RecordingStarted {
                 note_id,
@@ -2455,6 +2463,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "update.check_failed"
             | "update.download_failed"
             | "update.install_failed"
+            | "recording.devices_failed"
             | "recording.started"
             | "recording.start_failed"
             | "recording.paused"
@@ -2704,6 +2713,9 @@ fn validate_event_fields(
             copy_u16(raw, &mut out, "status");
             copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
             copy_i32(raw, &mut out, "osError");
+        }
+        "recording.devices_failed" => {
+            copy_diagnostic(raw, &mut out, "kind");
         }
         "recording.started" => {
             copy_note_id(raw, &mut out, "noteId");
