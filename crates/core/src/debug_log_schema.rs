@@ -719,6 +719,8 @@ pub enum AutoRecordSkipReason {
     AppQuit,
     NoOpenAiKey,
     UserDeclined,
+    ConfirmSuppressed,
+    ConfirmTimedOut,
     NoteFailed,
     StartFailed,
 }

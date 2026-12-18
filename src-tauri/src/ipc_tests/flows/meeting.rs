@@ -1424,6 +1424,11 @@ fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption()
         .iter()
         .filter(|line| line["fields"]["reason"] == "userDeclined")
         .count();
+    let suppressed_logs_before = h
+        .debug_log_events("meeting.auto_record.skipped")
+        .iter()
+        .filter(|line| line["fields"]["reason"] == "confirmSuppressed")
+        .count();
 
     run_slack_while_discord_active(&mut tracker, &mut t);
     assert_eq!(h.popup()["kind"], "stopped", "断った Discord の確認を出し直している");
@@ -1437,7 +1442,13 @@ fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption()
         .iter()
         .filter(|line| line["fields"]["reason"] == "userDeclined")
         .count();
-    assert_eq!(declined_logs_after, declined_logs_before + 1);
+    let suppressed_logs_after = h
+        .debug_log_events("meeting.auto_record.skipped")
+        .iter()
+        .filter(|line| line["fields"]["reason"] == "confirmSuppressed")
+        .count();
+    assert_eq!(declined_logs_after, declined_logs_before, "抑止による見送りでは userDeclined を増やさない");
+    assert_eq!(suppressed_logs_after, suppressed_logs_before + 1);
 
     // 2 回目の Slack ハドルを挟んでも出し直さない
     run_slack_while_discord_active(&mut tracker, &mut t);
@@ -2601,6 +2612,19 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
     h.meeting_at(resumed_discord, t);
     assert_eq!(h.popup()["kind"], "stopped", "60 秒で取り下げた Discord の確認を出し直している");
     assert_eq!(h.recording_state(), "idle");
+    assert!(
+        h.debug_log_events("meeting.auto_record.skipped")
+            .iter()
+            .any(|line| line["fields"]["app"] == "discord"
+                && line["fields"]["reason"] == "confirmTimedOut"),
+        "時間切れ抑止の見送り理由が confirmTimedOut として残る"
+    );
+    assert!(
+        !h.debug_log_events("meeting.auto_record.skipped")
+            .iter()
+            .any(|line| line["fields"]["reason"] == "userDeclined"),
+        "利用者が答えていないため userDeclined は書かない"
+    );
 
     // 5. 同じ会議のあいだに自動検出をオフ→オンにすると抑止が片づき、確認を出し直して新たに 60 秒を数える
     h.save_settings(|settings| settings.auto_record_meetings = false);
