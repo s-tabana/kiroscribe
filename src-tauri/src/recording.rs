@@ -812,7 +812,7 @@ async fn start_inner(
             command: err.into(),
             op: RecordingStartOp::LoadNote,
         })?;
-        let settings = db.load_settings().map_err(|err| StartFailure {
+        let settings = crate::debug::load_settings(app, &db).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadSettings,

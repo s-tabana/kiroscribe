@@ -1262,3 +1262,53 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
         assert!(!text.contains(TRANSCRIPT));
     }
 }
+
+/// 文字起こしモデルの移行書き込みに失敗したとき、読み込みを続けつつ
+/// エラー分類だけをデバッグ用のログ（settings.migration_failed）に記録し、保存値の中身は書かない。
+// [SET-008][LOG-003][LOG-009]
+#[test]
+fn settings_migration_write_failure_is_logged_without_stored_values() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("readonly-settings.db");
+    let original = r#"{"transcriptionModel":"whisper-1","myName":"テスト呼び名"}"#;
+    {
+        let writable = kiroscribe_core::Database::open(&db_path).unwrap();
+        writable.set_value("app", original).unwrap();
+    }
+    let read_only = kiroscribe_core::Database::open_read_only(&db_path).unwrap();
+
+    let loaded = crate::debug::load_settings(h.app.handle(), &read_only).unwrap();
+    assert_eq!(
+        loaded.transcription_model,
+        kiroscribe_core::settings::DEFAULT_TRANSCRIPTION_MODEL
+    );
+    assert_eq!(loaded.my_name, "テスト呼び名");
+
+    let events = h.debug_log_events("settings.migration_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["level"], "error");
+    assert_eq!(events[0]["source"], "app");
+    assert_eq!(events[0]["fields"]["kind"], "database");
+    assert!(events[0]["fields"]["sqliteCode"].is_number(), "{events:?}");
+
+    let text = h.debug_log_text();
+    assert!(!text.contains("whisper-1"), "{text}");
+    assert!(!text.contains("テスト呼び名"), "{text}");
+
+    // ZIP 出力でも settings.migration_failed の欄が保たれる
+    let out = h.fixture.dir.join("settings-migration-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut bundled = String::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        if file.name().unwrap().starts_with("logs/") {
+            file.read_to_string(&mut bundled).unwrap();
+        }
+    }
+    assert!(bundled.contains("\"settings.migration_failed\""), "{bundled}");
+    assert!(!bundled.contains("whisper-1"), "{bundled}");
+    assert!(!bundled.contains("テスト呼び名"), "{bundled}");
+}

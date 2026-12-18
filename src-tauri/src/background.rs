@@ -532,7 +532,7 @@ pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let settings = {
         let db = state.db();
-        let mut settings = db.load_settings()?;
+        let mut settings = crate::debug::load_settings(app, &db)?;
         settings.auto_record_meetings = !settings.auto_record_meetings;
         db.save_settings(settings)?
     };

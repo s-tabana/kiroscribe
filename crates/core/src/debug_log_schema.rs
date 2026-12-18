@@ -1090,6 +1090,9 @@ pub enum LogEvent {
         had_panic: bool,
         had_session_ending: bool,
     },
+    SettingsMigrationFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     LogFileFull,
     LogVerboseStarted {
         until_ms: Option<i64>,
@@ -1542,6 +1545,7 @@ impl LogEvent {
             Self::AppStartFailed { .. }
             | Self::AppPanic { .. }
             | Self::AppPreviousExitMissing { .. }
+            | Self::SettingsMigrationFailed { .. }
             | Self::LogSubmitFailed { .. }
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
@@ -1589,6 +1593,7 @@ impl LogEvent {
             Self::AppSessionEnding { .. } => "app.session_ending",
             Self::AppPanic { .. } => "app.panic",
             Self::AppPreviousExitMissing { .. } => "app.previous_exit_missing",
+            Self::SettingsMigrationFailed { .. } => "settings.migration_failed",
             Self::LogFileFull => "log.file.full",
             Self::LogVerboseStarted { .. } => "log.verbose.started",
             Self::LogVerboseStopped => "log.verbose.stopped",
@@ -1790,6 +1795,9 @@ impl LogEvent {
                 }
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
+            }
+            Self::SettingsMigrationFailed { diagnostic } => {
+                insert_diagnostic(&mut fields, "kind", diagnostic);
             }
             Self::LogFileFull | Self::LogBundleSaving => {}
             Self::LogVerboseStarted { until_ms } => {
@@ -2431,6 +2439,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "app.session_ending"
             | "app.panic"
             | "app.previous_exit_missing"
+            | "settings.migration_failed"
             | "log.file.full"
             | "log.verbose.started"
             | "log.verbose.stopped"
@@ -2614,6 +2623,9 @@ fn validate_event_fields(
             copy_bool(raw, &mut out, "osRebooted");
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
+        }
+        "settings.migration_failed" => {
+            copy_diagnostic(raw, &mut out, "kind");
         }
         "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
         "log.verbose.started" | "log.verbose.stopped" | "log.verbose.ended" => {

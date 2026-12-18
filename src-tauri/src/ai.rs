@@ -91,14 +91,14 @@ struct Loaded {
     api_key: String,
 }
 
-fn load(state: &AppState, note_id: &str) -> CmdResult<Loaded> {
+fn load(app: &AppHandle, state: &AppState, note_id: &str) -> CmdResult<Loaded> {
     let (note, segments, breaks, settings) = {
         let db = state.db();
         (
             db.get_note(note_id)?,
             db.list_segments(note_id)?,
             db.list_breaks(note_id)?,
-            db.load_settings()?,
+            crate::debug::load_settings(app, &db)?,
         )
     };
     let api_key = require_api_key(state.secrets.as_ref(), Provider::Anthropic)?;
@@ -202,7 +202,7 @@ pub async fn enhance_note(
 ) -> CmdResult<Note> {
     let guard = ai.begin(format!("enhance:{note_id}"), "このノートの議事録を作成中です")?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Enhance);
-    let loaded = load(&state, &note_id)?;
+    let loaded = load(&app, &state, &note_id)?;
     let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
     let result = enhance(&app, &state, &guard, &loaded, &note_id).await;
     log_finished(
@@ -315,7 +315,7 @@ pub async fn send_chat_message(
     }
     let guard = ai.begin(format!("chat:{note_id}"), "回答を作成中です")?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Chat);
-    let loaded = load(&state, &note_id)?;
+    let loaded = load(&app, &state, &note_id)?;
     // 質問は、AI に送る前に履歴へ保存する
     let (question, history) = {
         let db = state.db();

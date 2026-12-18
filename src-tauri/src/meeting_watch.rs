@@ -974,10 +974,7 @@ fn browser_signal_watcher() -> BrowserSignalWatcher {
 
 /// 拡張機能が無いことの知らせを出してよいか。出せないあいだは、1 回に数えない。
 pub(crate) fn extension_notice_allowed(app: &AppHandle) -> bool {
-    let enabled = app
-        .state::<AppState>()
-        .db()
-        .load_settings()
+    let enabled = crate::debug::load_settings(app, &app.state::<AppState>().db())
         .map(|settings| settings.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
@@ -1382,9 +1379,7 @@ async fn on_started(
 ) {
     let meeting = current.app;
     let state = app.state::<AppState>();
-    let enabled = state
-        .db()
-        .load_settings()
+    let enabled = crate::debug::load_settings(app, &state.db())
         .map(|s| s.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
