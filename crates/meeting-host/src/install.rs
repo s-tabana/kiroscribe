@@ -10,7 +10,7 @@ use crate::ids::{chromium_extension_id, firefox_extension_id};
 use crate::registry::HostRegistry;
 use crate::store::{marked_temp, remove_marked_temps, replace_file};
 use crate::{
-    failed, HostError, CHROMIUM_MANIFEST, DATA_DIR, FIREFOX_MANIFEST, HOST_DIR, HOST_EXE_NAME,
+    failed_op, HostError, CHROMIUM_MANIFEST, DATA_DIR, FIREFOX_MANIFEST, HOST_DIR, HOST_EXE_NAME,
     HOST_NAME,
 };
 
@@ -86,13 +86,22 @@ pub fn register(
     registry: &mut dyn HostRegistry,
 ) -> Result<HostCleanup, HostError> {
     if !valid_version(version) {
-        return Err(HostError::message("ホストの版の名前が使えません"));
+        return Err(HostError::with_codes(
+            "validateVersion",
+            "invalidInput",
+            "ホストの版の名前が使えません",
+        ));
     }
     if !bundled_exe.is_file() {
-        return Err(HostError::message("同梱のホストがありません"));
+        return Err(HostError::with_codes(
+            "locateBundledHost",
+            "notFound",
+            "同梱のホストがありません",
+        ));
     }
     let root = host_root(local_app_data);
-    fs::create_dir_all(&root).map_err(|err| failed("ホストのフォルダを作れませんでした", err))?;
+    fs::create_dir_all(&root)
+        .map_err(|err| failed_op("createHostDir", "ホストのフォルダを作れませんでした", err))?;
     remove_marked_temps(&root)?;
     let dest = root.join(version).join(HOST_EXE_NAME);
     copy_exe(bundled_exe, &dest)?;
@@ -125,10 +134,12 @@ pub fn uninstall(local_app_data: &Path, registry: &mut dyn HostRegistry) -> Resu
         remove_file_if_present(&root.join(name))?;
     }
     if root.is_dir() {
-        let entries =
-            fs::read_dir(&root).map_err(|err| failed("ホストのフォルダを読めませんでした", err))?;
+        let entries = fs::read_dir(&root)
+            .map_err(|err| failed_op("readHostDir", "ホストのフォルダを読めませんでした", err))?;
         for entry in entries {
-            let entry = entry.map_err(|err| failed("ホストのフォルダを読めませんでした", err))?;
+            let entry = entry.map_err(|err| {
+                failed_op("readHostDir", "ホストのフォルダを読めませんでした", err)
+            })?;
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 remove_dir_best_effort(&entry.path())?;
             }
@@ -163,7 +174,11 @@ pub fn install_bundled_host(
 /// 登録の書き直しはしない。
 pub fn cleanup_old_hosts(local_app_data: &Path, version: &str) -> Result<HostCleanup, HostError> {
     if !valid_version(version) {
-        return Err(HostError::message("ホストの版の名前が使えません"));
+        return Err(HostError::with_codes(
+            "validateVersion",
+            "invalidInput",
+            "ホストの版の名前が使えません",
+        ));
     }
     remove_old_versions(&host_root(local_app_data), version)
 }
@@ -172,9 +187,13 @@ pub fn cleanup_old_hosts(local_app_data: &Path, version: &str) -> Result<HostCle
 pub fn uninstall_installed_host() -> Result<(), HostError> {
     #[cfg(windows)]
     {
-        let local = dirs::data_local_dir().ok_or(HostError::message(
-            "ローカルのアプリデータの場所が分かりません",
-        ))?;
+        let local = dirs::data_local_dir().ok_or_else(|| {
+            HostError::with_codes(
+                "locateLocalDataDir",
+                "notFound",
+                "ローカルのアプリデータの場所が分かりません",
+            )
+        })?;
         let mut registry = crate::registry::WindowsRegistry;
         uninstall(&local, &mut registry)
     }
@@ -208,10 +227,15 @@ fn copy_exe(src: &Path, dest: &Path) -> Result<(), HostError> {
     if dest.is_file() && same_bytes(src, dest)? {
         return Ok(());
     }
-    let parent = dest
-        .parent()
-        .ok_or(HostError::message("ホストの置き場所が分かりません"))?;
-    fs::create_dir_all(parent).map_err(|err| failed("ホストのフォルダを作れませんでした", err))?;
+    let parent = dest.parent().ok_or_else(|| {
+        HostError::with_codes(
+            "locateHostDir",
+            "notFound",
+            "ホストの置き場所が分かりません",
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| failed_op("createHostDir", "ホストのフォルダを作れませんでした", err))?;
     remove_marked_temps(parent)?;
     let tmp = marked_temp(dest);
     let result = (|| -> std::io::Result<()> {
@@ -222,12 +246,14 @@ fn copy_exe(src: &Path, dest: &Path) -> Result<(), HostError> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map_err(|err| failed("ホストを写せませんでした", err))
+    result.map_err(|err| failed_op("copyHost", "ホストを写せませんでした", err))
 }
 
 fn same_bytes(left: &Path, right: &Path) -> Result<bool, HostError> {
-    let left = fs::read(left).map_err(|err| failed("同梱のホストを読めませんでした", err))?;
-    let right = fs::read(right).map_err(|err| failed("ホストを読めませんでした", err))?;
+    let left = fs::read(left)
+        .map_err(|err| failed_op("readBundledHost", "同梱のホストを読めませんでした", err))?;
+    let right = fs::read(right)
+        .map_err(|err| failed_op("readHost", "ホストを読めませんでした", err))?;
     Ok(left == right)
 }
 
@@ -236,8 +262,13 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), HostError> {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| failed("マニフェストのフォルダを作れませんでした", err))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            failed_op(
+                "createManifestDir",
+                "マニフェストのフォルダを作れませんでした",
+                err,
+            )
+        })?;
         remove_marked_temps(parent)?;
     }
     let tmp = marked_temp(path);
@@ -251,7 +282,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), HostError> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map_err(|err| failed("マニフェストを書けませんでした", err))
+    result.map_err(|err| failed_op("writeManifest", "マニフェストを書けませんでした", err))
 }
 
 fn manifest_bytes(kind: ManifestKind, exe: &Path) -> Result<Vec<u8>, HostError> {
@@ -277,7 +308,9 @@ fn manifest_bytes(kind: ManifestKind, exe: &Path) -> Result<Vec<u8>, HostError> 
             allowed_extensions: Some(vec![firefox_extension_id().to_string()]),
         }),
     }
-    .map_err(|_| HostError::message("マニフェストを作れませんでした"))?;
+    .map_err(|_| {
+        HostError::with_codes("buildManifest", "invalidData", "マニフェストを作れませんでした")
+    })?;
     let mut bytes = body;
     bytes.push(b'\n');
     Ok(bytes)
@@ -314,11 +347,19 @@ fn remove_old_versions_with(
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HostCleanup::default()),
-        Err(err) => return Err(failed("ホストのフォルダを読めませんでした", err)),
+        Err(err) => {
+            return Err(failed_op(
+                "readHostDir",
+                "ホストのフォルダを読めませんでした",
+                err,
+            ))
+        }
     };
     let mut cleanup = HostCleanup::default();
     for entry in entries {
-        let entry = entry.map_err(|err| failed("ホストのフォルダを読めませんでした", err))?;
+        let entry = entry.map_err(|err| {
+            failed_op("readHostDir", "ホストのフォルダを読めませんでした", err)
+        })?;
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -376,7 +417,11 @@ fn remove_dir_best_effort(path: &Path) -> Result<(), HostError> {
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) if is_busy(&err) => Ok(()),
-        Err(err) => Err(failed("古い版のホストを消せませんでした", err)),
+        Err(err) => Err(failed_op(
+            "removeOldHost",
+            "古い版のホストを消せませんでした",
+            err,
+        )),
     }
 }
 
@@ -385,7 +430,11 @@ fn remove_file_if_present(path: &Path) -> Result<(), HostError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) if is_busy(&err) => Ok(()),
-        Err(err) => Err(failed("マニフェストを消せませんでした", err)),
+        Err(err) => Err(failed_op(
+            "removeManifest",
+            "マニフェストを消せませんでした",
+            err,
+        )),
     }
 }
 
@@ -562,6 +611,86 @@ mod tests {
         assert_eq!(asked, vec!["0.5.0".to_string()]);
         assert_eq!(cleanup.removed, vec!["0.5.0".to_string()]);
         assert!(host.join("0.5.1").is_dir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_error_log_codes_match_each_operation() {
+        let root = crate::test_dir("error-codes");
+        let bundled_path = bundled(&root);
+        let mut registry = MemoryRegistry::default();
+
+        // 版名の検証
+        let err = register(&bundled_path, "../bad", &root, &mut registry).unwrap_err();
+        assert_eq!(err.log_codes(), ("validateVersion", "invalidInput"));
+        let err = cleanup_old_hosts(&root, "../bad").unwrap_err();
+        assert_eq!(err.log_codes(), ("validateVersion", "invalidInput"));
+
+        // 同梱ホスト不在
+        let missing_bundled = root.join("missing.exe");
+        let err = register(&missing_bundled, "0.5.1", &root, &mut registry).unwrap_err();
+        assert_eq!(err.log_codes(), ("locateBundledHost", "notFound"));
+
+        // ホストフォルダ作成失敗
+        let blocked_local = root.join("blocked-local");
+        fs::create_dir_all(&blocked_local).unwrap();
+        fs::write(blocked_local.join(DATA_DIR), b"file").unwrap();
+        let err = register(&bundled_path, "0.5.1", &blocked_local, &mut registry).unwrap_err();
+        assert_eq!(err.log_codes().0, "createHostDir");
+
+        // ホスト格納先が空パスで親を取れない
+        let err = copy_exe(&bundled_path, Path::new("")).unwrap_err();
+        assert_eq!(err.log_codes(), ("locateHostDir", "notFound"));
+
+        // 同梱ホストの読み取り失敗 / 既存ホストの読み取り失敗
+        let existing_file = root.join("existing.exe");
+        fs::write(&existing_file, b"old").unwrap();
+        let err = same_bytes(&missing_bundled, &existing_file).unwrap_err();
+        assert_eq!(err.log_codes(), ("readBundledHost", "notFound"));
+        let err = same_bytes(&bundled_path, &root.join("missing-dest.exe")).unwrap_err();
+        assert_eq!(err.log_codes(), ("readHost", "notFound"));
+
+        // ホストのコピー失敗（コピー元が存在しない）
+        let err = copy_exe(&missing_bundled, &root.join("new-host.exe")).unwrap_err();
+        assert_eq!(err.log_codes(), ("copyHost", "notFound"));
+
+        // マニフェストのフォルダ作成失敗 / 書き込み失敗
+        let blocked_manifest_parent = root.join("not-a-dir");
+        fs::write(&blocked_manifest_parent, b"file").unwrap();
+        let err = write_if_changed(&blocked_manifest_parent.join("m.json"), b"{}").unwrap_err();
+        assert_eq!(err.log_codes().0, "createManifestDir");
+        let manifest_dir_as_file = root.join("manifest-dir");
+        fs::create_dir_all(&manifest_dir_as_file).unwrap();
+        let err = write_if_changed(&root.join("bad\0manifest.json"), b"{}").unwrap_err();
+        assert_eq!(err.log_codes().0, "writeManifest");
+
+        // ホストのフォルダ読み取り失敗（ファイルに対して read_dir）
+        let err = remove_old_versions_with(&blocked_manifest_parent, "0.5.1", |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.log_codes().0, "readHostDir");
+
+        // 一時ファイルの削除失敗（ファイルに対して read_dir）
+        let err = remove_marked_temps(&blocked_manifest_parent).unwrap_err();
+        assert_eq!(err.log_codes().0, "removeTemp");
+
+        // マニフェストの削除失敗（ディレクトリに対して remove_file）
+        let err = remove_file_if_present(&manifest_dir_as_file).unwrap_err();
+        assert_eq!(err.log_codes().0, "removeManifest");
+
+        // 古い版のホストの削除失敗（存在しないパス）
+        let err = remove_dir_best_effort(&root.join("no-such-old-host")).unwrap_err();
+        assert_eq!(err.log_codes(), ("removeOldHost", "notFound"));
+
+        // IO エラー分類と文言変更の独立性
+        let custom = HostError::with_codes("buildManifest", "invalidData", "別の文言");
+        assert_eq!(custom.log_codes(), ("buildManifest", "invalidData"));
+        let io_err = crate::failed_op(
+            "writeRegistry",
+            "別の文言",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert_eq!(io_err.log_codes(), ("writeRegistry", "permissionDenied"));
+
         let _ = fs::remove_dir_all(root);
     }
 }

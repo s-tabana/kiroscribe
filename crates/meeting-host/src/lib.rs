@@ -31,76 +31,60 @@ pub const ROTATED_FILE: &str = "signals.1.jsonl";
 /// 登録とホストの失敗。パスは含めません。
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HostError {
-    #[error("{0}")]
-    Message(&'static str),
-    #[error("{what}（{kind}）")]
-    Failed {
-        what: &'static str,
+    #[error("{text}")]
+    Message {
+        op: &'static str,
         kind: &'static str,
+        text: &'static str,
+    },
+    #[error("{what}（{kind_label}）")]
+    Failed {
+        op: &'static str,
+        kind: &'static str,
+        what: &'static str,
+        kind_label: &'static str,
     },
 }
 
 impl HostError {
     pub fn message(text: &'static str) -> Self {
-        Self::Message(text)
+        Self::with_codes("host", "other", text)
+    }
+
+    pub(crate) fn with_codes(op: &'static str, kind: &'static str, text: &'static str) -> Self {
+        Self::Message { op, kind, text }
     }
 
     /// ログに記録するための、操作と失敗種類の固定名。エラー文やパスは含めない。
     pub fn log_codes(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Message(text) => match *text {
-                "ホストの版の名前が使えません" => ("validateVersion", "invalidInput"),
-                "同梱のホストがありません" => ("locateBundledHost", "notFound"),
-                "ホストの置き場所が分かりません" => ("locateHostDir", "notFound"),
-                "マニフェストを作れませんでした" => ("buildManifest", "invalidData"),
-                _ => ("host", "other"),
-            },
-            Self::Failed { what, kind } => {
-                let op = match *what {
-                    "ホストのフォルダを作れませんでした" => "createHostDir",
-                    "ホストのフォルダを読めませんでした" => "readHostDir",
-                    "ホストを写せませんでした" => "copyHost",
-                    "同梱のホストを読めませんでした" => "readBundledHost",
-                    "ホストを読めませんでした" => "readHost",
-                    "マニフェストのフォルダを作れませんでした" => "createManifestDir",
-                    "マニフェストを書けませんでした" => "writeManifest",
-                    "マニフェストを消せませんでした" => "removeManifest",
-                    "古い版のホストを消せませんでした" => "removeOldHost",
-                    "一時ファイルを消せませんでした" => "removeTemp",
-                    "登録を読めませんでした" => "readRegistry",
-                    "登録先を作れませんでした" => "createRegistryKey",
-                    "登録を書けませんでした" => "writeRegistry",
-                    "登録を消せませんでした" => "removeRegistry",
-                    _ => "hostIo",
-                };
-                let code = match *kind {
-                    "見つからない" => "notFound",
-                    "権限がない" => "permissionDenied",
-                    "すでにある" => "alreadyExists",
-                    "形式が違う" => "invalidData",
-                    _ => "ioError",
-                };
-                (op, code)
-            }
+            Self::Message { op, kind, .. } | Self::Failed { op, kind, .. } => (*op, *kind),
         }
     }
 }
 
 fn failed(what: &'static str, err: std::io::Error) -> HostError {
+    failed_op("hostIo", what, err)
+}
+
+fn failed_op(op: &'static str, what: &'static str, err: std::io::Error) -> HostError {
+    let (kind, kind_label) = io_kind_codes(err.kind());
     HostError::Failed {
+        op,
+        kind,
         what,
-        kind: kind_label(err.kind()),
+        kind_label,
     }
 }
 
-fn kind_label(kind: std::io::ErrorKind) -> &'static str {
+fn io_kind_codes(kind: std::io::ErrorKind) -> (&'static str, &'static str) {
     use std::io::ErrorKind;
     match kind {
-        ErrorKind::NotFound => "見つからない",
-        ErrorKind::PermissionDenied => "権限がない",
-        ErrorKind::AlreadyExists => "すでにある",
-        ErrorKind::InvalidData => "形式が違う",
-        _ => "失敗",
+        ErrorKind::NotFound => ("notFound", "見つからない"),
+        ErrorKind::PermissionDenied => ("permissionDenied", "権限がない"),
+        ErrorKind::AlreadyExists => ("alreadyExists", "すでにある"),
+        ErrorKind::InvalidData => ("invalidData", "形式が違う"),
+        _ => ("ioError", "失敗"),
     }
 }
 

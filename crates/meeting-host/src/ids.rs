@@ -9,6 +9,7 @@ use crate::HostError;
 
 const MANIFEST: &str = include_str!("../../../browser-extension/manifest.json");
 
+#[derive(Debug)]
 struct Ids {
     chromium: String,
     firefox: String,
@@ -30,16 +31,29 @@ fn ids() -> &'static Ids {
 }
 
 fn parse_manifest(text: &str) -> Result<Ids, HostError> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| HostError::message("拡張機能のマニフェストが JSON ではありません"))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| {
+        HostError::with_codes(
+            "buildManifest",
+            "invalidData",
+            "拡張機能のマニフェストが JSON ではありません",
+        )
+    })?;
     let key = value
         .get("key")
         .and_then(|key| key.as_str())
-        .ok_or(HostError::message("拡張機能の key がありません"))?;
+        .ok_or_else(|| {
+            HostError::with_codes("buildManifest", "invalidData", "拡張機能の key がありません")
+        })?;
     let firefox = value
         .pointer("/browser_specific_settings/gecko/id")
         .and_then(|id| id.as_str())
-        .ok_or(HostError::message("Firefox 系の拡張機能の ID がありません"))?;
+        .ok_or_else(|| {
+            HostError::with_codes(
+                "buildManifest",
+                "invalidData",
+                "Firefox 系の拡張機能の ID がありません",
+            )
+        })?;
     Ok(Ids {
         chromium: chromium_id_from_key(key)?,
         firefox: firefox.to_string(),
@@ -51,7 +65,9 @@ fn parse_manifest(text: &str) -> Result<Ids, HostError> {
 pub fn chromium_id_from_key(key: &str) -> Result<String, HostError> {
     let der = base64::engine::general_purpose::STANDARD
         .decode(key.trim())
-        .map_err(|_| HostError::message("拡張機能の key を読めません"))?;
+        .map_err(|_| {
+            HostError::with_codes("buildManifest", "invalidData", "拡張機能の key を読めません")
+        })?;
     let digest = Sha256::digest(der);
     let alphabet = b"abcdefghijklmnop";
     let mut id = String::with_capacity(32);
@@ -84,5 +100,24 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json")).unwrap();
         assert_eq!(config["identifier"], crate::DATA_DIR);
+    }
+
+    #[test]
+    fn manifest_parse_errors_report_build_manifest_codes() {
+        let not_json = parse_manifest("{").unwrap_err();
+        assert_eq!(not_json.log_codes(), ("buildManifest", "invalidData"));
+
+        let missing_key = parse_manifest(r#"{"browser_specific_settings":{"gecko":{"id":"a@b"}}}"#)
+            .unwrap_err();
+        assert_eq!(missing_key.log_codes(), ("buildManifest", "invalidData"));
+
+        let missing_firefox = parse_manifest(r#"{"key":"AAAA"}"#).unwrap_err();
+        assert_eq!(
+            missing_firefox.log_codes(),
+            ("buildManifest", "invalidData")
+        );
+
+        let invalid_key = chromium_id_from_key("%%%not-base64%%%").unwrap_err();
+        assert_eq!(invalid_key.log_codes(), ("buildManifest", "invalidData"));
     }
 }

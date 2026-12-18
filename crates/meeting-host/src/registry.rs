@@ -51,10 +51,10 @@ impl HostRegistry for WindowsRegistry {
             Ok(opened) => match opened.get_value::<String, _>("") {
                 Ok(value) => Ok(Some(value)),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(crate::failed("登録を読めませんでした", err)),
+                Err(err) => Err(crate::failed_op("readRegistry", "登録を読めませんでした", err)),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(crate::failed("登録を読めませんでした", err)),
+            Err(err) => Err(crate::failed_op("readRegistry", "登録を読めませんでした", err)),
         }
     }
 
@@ -63,13 +63,13 @@ impl HostRegistry for WindowsRegistry {
         use winreg::RegKey;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (opened, _) = hkcu
-            .create_subkey(key)
-            .map_err(|err| crate::failed("登録先を作れませんでした", err))?;
+        let (opened, _) = hkcu.create_subkey(key).map_err(|err| {
+            crate::failed_op("createRegistryKey", "登録先を作れませんでした", err)
+        })?;
         let value = value.to_string();
         opened
             .set_value("", &value)
-            .map_err(|err| crate::failed("登録を書けませんでした", err))
+            .map_err(|err| crate::failed_op("writeRegistry", "登録を書けませんでした", err))
     }
 
     fn delete_key(&mut self, key: &str) -> Result<(), HostError> {
@@ -80,7 +80,7 @@ impl HostRegistry for WindowsRegistry {
         match hkcu.delete_subkey(key) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(crate::failed("登録を消せませんでした", err)),
+            Err(err) => Err(crate::failed_op("removeRegistry", "登録を消せませんでした", err)),
         }
     }
 }
