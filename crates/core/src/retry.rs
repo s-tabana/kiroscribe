@@ -50,28 +50,63 @@ pub fn is_retryable(err: &CoreError) -> bool {
     }
 }
 
-/// `op` を最大 `policy.max_attempts` 回まで試す。再試行の前に `on_retry(試行回数, エラー)` を呼ぶ。
-pub async fn retry_async<T, F, Fut>(
+/// 再試行における 1 回の試行の文脈。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryAttempt {
+    /// 今回の試行回数（1 始まり）。
+    pub attempt: u32,
+    /// 最初の試行を含む最大回数。
+    pub max_attempts: u32,
+}
+
+impl RetryAttempt {
+    /// このエラーで次の再試行を行うか。
+    pub fn will_retry(self, err: &CoreError) -> bool {
+        self.attempt < self.max_attempts && is_retryable(err)
+    }
+}
+
+/// `op` を最大 `policy.max_attempts` 回まで試す。各試行に 1 始まりの [`RetryAttempt`] を渡し、
+/// 再試行の前に `on_retry(失敗した試行回数, エラー)` を呼ぶ。
+pub async fn retry_async_with_attempt<T, F, Fut>(
     policy: &RetryPolicy,
     mut op: F,
     mut on_retry: impl FnMut(u32, &CoreError),
 ) -> Result<T>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(RetryAttempt) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let mut attempt = 0;
+    let max_attempts = policy.max_attempts.max(1);
+    let mut failure_index = 0;
     loop {
-        match op().await {
+        let info = RetryAttempt {
+            attempt: failure_index + 1,
+            max_attempts,
+        };
+        match op(info).await {
             Ok(value) => return Ok(value),
-            Err(err) if attempt + 1 < policy.max_attempts && is_retryable(&err) => {
-                on_retry(attempt + 1, &err);
-                tokio::time::sleep(policy.delay_after(attempt)).await;
-                attempt += 1;
+            Err(err) if info.will_retry(&err) => {
+                on_retry(info.attempt, &err);
+                tokio::time::sleep(policy.delay_after(failure_index)).await;
+                failure_index += 1;
             }
             Err(err) => return Err(err),
         }
     }
+}
+
+/// `op` を最大 `policy.max_attempts` 回まで試す。再試行の前に `on_retry(試行回数, エラー)` を呼ぶ。
+pub async fn retry_async<T, F, Fut>(
+    policy: &RetryPolicy,
+    mut op: F,
+    on_retry: impl FnMut(u32, &CoreError),
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    retry_async_with_attempt(policy, |_| op(), on_retry).await
 }
 
 #[cfg(test)]
@@ -175,5 +210,91 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    // [ERR-006]
+    #[tokio::test]
+    async fn retry_async_with_attempt_reports_attempt_numbers_and_will_retry() {
+        // 503 を 1 回返した後に成功する
+        let seen = std::sync::Mutex::new(Vec::new());
+        let ok = retry_async_with_attempt(
+            &fast(),
+            |info| {
+                let seen = &seen;
+                async move {
+                    if info.attempt == 1 {
+                        let err = api(503);
+                        seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                        Err(err)
+                    } else {
+                        seen.lock().unwrap().push((info.attempt, info.max_attempts, false));
+                        Ok("recovered")
+                    }
+                }
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, "recovered");
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 3, true), (2, 3, false)]);
+
+        // 上限まで 503 が続くと、最後の試行だけ will_retry が false になる
+        let seen = std::sync::Mutex::new(Vec::new());
+        let err: Result<()> = retry_async_with_attempt(
+            &fast(),
+            |info| {
+                let seen = &seen;
+                async move {
+                    let err = api(503);
+                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    Err(err)
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(err, Err(CoreError::Api { status: 503, .. })));
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 3, true), (2, 3, true), (3, 3, false)]);
+
+        // 401 は 1 回目で will_retry が false になり再試行しない
+        let seen = std::sync::Mutex::new(Vec::new());
+        let err: Result<()> = retry_async_with_attempt(
+            &fast(),
+            |info| {
+                let seen = &seen;
+                async move {
+                    let err = api(401);
+                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    Err(err)
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(err, Err(CoreError::Api { status: 401, .. })));
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 3, false)]);
+
+        // max_attempts が 0 でも 1 回だけ試行し、max_attempts は 1 として扱う
+        let zero = RetryPolicy {
+            max_attempts: 0,
+            ..fast()
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let err: Result<()> = retry_async_with_attempt(
+            &zero,
+            |info| {
+                let seen = &seen;
+                async move {
+                    let err = api(503);
+                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    Err(err)
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 1, false)]);
     }
 }
