@@ -443,6 +443,8 @@ struct Poll<'a> {
     slack_mic: bool,
     processes: &'a [SlackProcess],
     slack_capture_active: bool,
+    /// 前の回から参加中か、会議の終了の猶予の間。
+    continuing: bool,
     switched: Option<SlackFallbackReason>,
 }
 
@@ -549,19 +551,19 @@ impl SlackWatcher {
         processes: &[SlackProcess],
         slack_capture_active: bool,
     ) -> SlackUpdate {
+        let (prev_mode, prev_reason) = (self.mode, self.reason);
         let mut poll = Poll {
             now_ms,
             slack_mic,
             processes,
             slack_capture_active,
+            continuing: prev_mode == SlackMode::Log
+                && (self.view().in_huddle_with_capture(slack_capture_active)
+                    || self
+                        .last_in_huddle_ms
+                        .is_some_and(|at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS)),
             switched: None,
         };
-        let (prev_mode, prev_reason) = (self.mode, self.reason);
-        let continuing = prev_mode == SlackMode::Log
-            && (self.view().in_huddle_with_capture(slack_capture_active)
-                || self
-                    .last_in_huddle_ms
-                    .is_some_and(|at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS));
         self.find_logs(&poll);
         let read: Vec<_> = (0..self.logs.len())
             .filter_map(|index| Some((index, self.read(index, now_ms)?)))
@@ -576,7 +578,7 @@ impl SlackWatcher {
             }
         }
         for index in 0..self.logs.len() {
-            self.refresh_running(index, continuing, processes);
+            self.refresh_running(index, &poll);
             let log = &mut self.logs[index];
             if !log.in_huddle_by_capture(slack_capture_active) {
                 log.room = log.pending_leave.take().or(log.room.take());
@@ -890,7 +892,7 @@ impl SlackWatcher {
             return;
         };
         // 共有の行による参加とは別の Slack が書いたことがあるため、参加の判定に使わない。
-        let after_split = self.is_after_split(&self.logs[index], at_ms, poll.processes);
+        let after_split = self.is_after_split(&self.logs[index], at_ms, poll);
         if !first && self.mode == SlackMode::Log && after_split {
             return;
         }
@@ -998,10 +1000,11 @@ impl SlackWatcher {
 
     /// 共有の行による参加が続いている間に、専用のログができてから書かれた行か。
     /// もう一方の Slack が、参加の前から動いている間に限る。
-    fn is_after_split(&self, log: &SlackLog, at_ms: i64, processes: &[SlackProcess]) -> bool {
+    fn is_after_split(&self, log: &SlackLog, at_ms: i64, poll: &Poll) -> bool {
+        let processes = poll.processes;
         let room = log.room.as_ref().map(|line| line.kind);
         let join_at = log.join_at_ms;
-        let launched = join_at.and_then(|at| self.started_ms(log, at, processes));
+        let launched = join_at.and_then(|at| self.continued_started_ms(log, at, poll));
         if room != Some(SlackLineKind::Join) || launched.is_none() || launched >= join_at {
             return false;
         }
@@ -1036,23 +1039,24 @@ impl SlackWatcher {
             .min()
     }
 
+    /// [`Self::started_ms`] に、パスも起動時刻も読めない Slack がある間は、直前に使った起動時刻を補う。
+    /// 直前の起動時刻は参加の継続に限って使い、マイクからログに戻る根拠にはしない。
+    fn continued_started_ms(&self, log: &SlackLog, at_ms: i64, poll: &Poll) -> Option<i64> {
+        let unreadable = |p: &SlackProcess| p.install.is_none() && p.started_ms.is_none();
+        let previous = log
+            .slack_started_ms
+            .filter(|_| poll.continuing && poll.processes.iter().any(unreadable));
+        self.started_ms(log, at_ms, poll.processes)
+            .into_iter()
+            .chain(previous)
+            .min()
+    }
+
     /// 参加と `huddleState` の行を、`slack.exe` の起動時刻と比べる。
     /// Slack の再起動より前の `huddleState` は、未取得として扱う。
-    fn refresh_running(&mut self, index: usize, continuing: bool, processes: &[SlackProcess]) {
+    fn refresh_running(&mut self, index: usize, poll: &Poll) {
         let log = &self.logs[index];
-        // 直前の起動時刻は参加の継続に限って使い、マイクからログに戻る根拠にはしない。
-        let previous = log.slack_started_ms.filter(|_| {
-            continuing
-                && processes
-                    .iter()
-                    .any(|p| p.install.is_none() && p.started_ms.is_none())
-        });
-        let started = |at_ms| {
-            self.started_ms(log, at_ms, processes)
-                .into_iter()
-                .chain(previous)
-                .min()
-        };
+        let started = |at_ms| self.continued_started_ms(log, at_ms, poll);
         let running_before = |at_ms| started(at_ms).is_some_and(|started| started < at_ms);
         let before_join = log.join_at_ms.is_some_and(running_before);
         let before_state = log.huddle_state_at_ms.is_none_or(running_before);
@@ -5705,6 +5709,28 @@ mod tests {
         let unreadable = vec![(Some(REGULAR_EXE), None), (Some(STORE_EXE), None)];
         let readable = std::mem::replace(&mut s.running, unreadable);
         s.to(32);
+        s.running = readable;
+        s.to(80);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(s.events, [(8, true), (100, false)]);
+    }
+
+    // [MTG-050]
+    /// 2 つの Slack の起動時刻を一時的に読めない間に、ほかの人の退出の行が出ても、聞くだけの参加は途切れない。
+    #[test]
+    fn a_peer_leave_while_the_starts_are_unreadable_does_not_interrupt_the_huddle_after_split() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[]);
+        s.to(20);
+        let readable =
+            std::mem::replace(&mut s.running, vec![(None, None), (Some(STORE_EXE), None)]);
+        s.write(REGULAR, &[("sh_room_leave,", 22)]);
+        s.to(24);
         s.running = readable;
         s.to(80);
         s.leave(STORE);
