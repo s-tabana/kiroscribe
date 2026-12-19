@@ -2534,7 +2534,7 @@ mod tests {
         check_package_rotation(false, true);
     }
 
-    /// 新しいログも元の場所にある場合は監視先を変えない。
+    /// 新しいログも元の場所にある場合は、判定の様子に出すログの場所を変えない。
     // [MTG-050][MTG-051]
     #[test]
     fn package_rotation_keeps_both_files_in_roaming() {
