@@ -122,7 +122,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
-         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけの実行ファイル名\n\
+         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
@@ -300,8 +300,7 @@ mod tests {
     // [LOG-005][LOG-011]
     #[test]
     fn extension_versions_survive_bundle_validation() {
-        for len in std::iter::once(1).chain(33..=64) {
-            let version = "1".repeat(len);
+        fn bundled_process(version: &str) -> Value {
             let line = serde_json::json!({
                 "v": 2, "at": "2026-06-15T12:00:00.000Z", "level": "info",
                 "source": "app", "event": "meeting.check",
@@ -309,7 +308,21 @@ mod tests {
             });
             let bytes = log_for_bundle(line.to_string().as_bytes());
             let bundled: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(bundled["fields"]["browser"]["processes"][0]["helloVersion"], version);
+            bundled["fields"]["browser"]["processes"][0].clone()
+        }
+
+        for len in std::iter::once(1).chain(33..=64) {
+            let version = "1".repeat(len);
+            assert_eq!(bundled_process(&version)["helloVersion"], version);
+        }
+        for invalid in [
+            r"C:\Users\SampleUser\memo",
+            "1 bad",
+            &"1".repeat(65),
+            "sk-test-abc",
+        ] {
+            let process = bundled_process(invalid);
+            assert!(process.get("helloVersion").is_none(), "{process}");
         }
     }
 
@@ -417,6 +430,8 @@ mod tests {
             ..Observation::default()
         };
         recorder.record(0, &meeting, None);
+        recorder.record(2_000, &meeting, None);
+        recorder.record(192_000, &meeting, None);
         let record = recorder.export("0.5.0", None);
         let out = dir.path().join("debug.zip");
         let names = write_bundle(
@@ -462,6 +477,8 @@ mod tests {
             crate::meeting_record::FORMAT,
             "回帰テストの材料と同じ形"
         );
+        assert_eq!(record.entries.len(), 2);
+        assert_eq!(record.entries[1].previous_at, Some(2_000));
         let stored = serde_json::to_string(&record).unwrap();
         assert!(!stored.contains("windowTitles"), "{stored}");
         assert!(stored.contains("meet.google.com"), "{stored}");
@@ -855,7 +872,7 @@ mod tests {
         );
     }
 
-    /// インストール先の ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
+    /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
     /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
     /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
     // [LOG-005][LOG-009][LOG-011][MTG-058][MTG-059]

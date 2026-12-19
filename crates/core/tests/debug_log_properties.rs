@@ -395,7 +395,7 @@ proptest! {
             prop_assert!(!loc.contains(&username) && !loc.contains('\\') && !loc.contains('/'));
         }
 
-        // 2. システムドライブ Program Files / (x86) / WindowsApps 配下の ASCII 安全実行ファイル名は小文字のみ残る。
+        // 2. システムドライブ Program Files / (x86) / WindowsApps 配下の `.exe` で終わる ASCII の実行ファイル名は小文字のみ残る。
         let installed_paths = [
             format!(r"C:\Program Files\Vendor\{safe_installed_exe}"),
             format!(r"C:\Program Files (x86)\Vendor\{safe_installed_exe}"),
@@ -482,6 +482,7 @@ proptest! {
             own_exe: Some(format!(r"C:\Users\{username}\AppData\Local\Kiroscribe\kiroscribe.exe")),
             entries: vec![RecordEntry {
                 at: 2_000,
+                previous_at: None,
                 signals: RecordedSignals {
                     microphone: Some(RecordedMicrophone {
                         users: vec![
@@ -783,6 +784,7 @@ proptest! {
             own_exe: Some(format!(r"C:\Users\{username}\kiroscribe.exe")),
             entries: vec![RecordEntry {
                 at: 0,
+                previous_at: None,
                 signals: RecordedSignals {
                     microphone: Some(RecordedMicrophone {
                         users: vec![RecordedMicUser {

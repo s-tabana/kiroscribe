@@ -1769,9 +1769,9 @@ proptest! {
     fn meeting_record_redacted_replay_invariance_and_validation(
         steps in proptest::collection::vec(
             (
-                arb_step_blueprint().prop_filter("MTG-058: マスク後のホスト名の重複", |step| {
-                    !step.browser.as_ref().is_some_and(has_masked_host_collision)
-                }),
+                arb_step_blueprint(),
+                prop_oneof![1 => Just(0i64), 3 => 0i64..=300],
+                proptest::option::of(11_000i64..=190_000),
                 any::<bool>(),
                 prop_oneof![5 => 1usize..6, 1 => 40usize..55],
             ),
@@ -1789,10 +1789,12 @@ proptest! {
 
         let mut live_events = Vec::new();
         let mut last_obs = Observation::default();
-        for (step, refresh_browser, repeat) in &steps {
+        let mut collision = false;
+        for (step, delay, pause, refresh_browser, repeat) in &steps {
+            collision |= step.browser.as_ref().is_some_and(has_masked_host_collision);
             // 通知時刻を固定したまま 75 秒の有効期間と 20 秒の終了猶予を超える場合も含める。
             let mut obs = step.to_observation(now_ms);
-            for _ in 0..*repeat {
+            for poll in 0..*repeat {
                 obs.at_ms = now_ms;
                 if *refresh_browser {
                     obs.browser = step.browser.as_ref().map(|b| b.materialize(now_ms));
@@ -1802,7 +1804,13 @@ proptest! {
                 live_events.extend(ev.map(event_name));
                 let shown = live_tracker.judged(&obs);
                 recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording_app);
-                now_ms += SPEC_POLL_MS;
+                // 同じ信号が続く区間の途中で、調査が止まる場合も試す。
+                let interval = SPEC_POLL_MS + delay;
+                now_ms += if poll + 1 == repeat / 2 {
+                    pause.unwrap_or(interval)
+                } else {
+                    interval
+                };
             }
             last_obs = obs;
         }
@@ -1826,8 +1834,8 @@ proptest! {
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
 
-        // 先頭が容量超過で失われていない記録は、開始からの全イベントを比較する。
-        if record.entries[0].at == 0 {
+        // 容量超過による先頭の欠落とホスト名の重複は、製品との比較だけを省く。
+        if record.entries[0].at == 0 && !collision {
             prop_assert_eq!(&replayed, &live_events);
         }
 
