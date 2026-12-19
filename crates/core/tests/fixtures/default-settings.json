@@ -1,5 +1,7 @@
 {
   "language": "ja",
+  "transcriptionProvider": "openai",
+  "transcriptionBaseUrl": "",
   "transcriptionModel": "gpt-transcribe",
   "claudeModel": "claude-opus-5-5",
   "inputDeviceId": null,

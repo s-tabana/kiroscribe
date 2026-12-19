@@ -481,7 +481,7 @@ fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker(
     let save_finished = save.is_finished();
     drop(release_search);
     search.join().unwrap();
-    assert!(!runtime.block_on(save).unwrap().unwrap().companion);
+    assert!(!runtime.block_on(save).unwrap().unwrap().settings.companion);
     runtime.block_on(controls).unwrap();
 
     assert!(!save_finished, "検索が続く間は、設定保存が完了しない");

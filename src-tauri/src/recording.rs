@@ -5,19 +5,20 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, ActiveWorkKind, ConfirmWithdrawReason,
+    safe_language, safe_transcription_model_for, ActiveWorkKind, ConfirmWithdrawReason,
     DeferCancelReason, LogEvent, RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recorder::{
     RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
+    TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
-use kiroscribe_core::secrets::{require_api_key, Provider};
+use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
 use kiroscribe_core::time::now_ms;
-use kiroscribe_core::transcribe::{BoxFuture, OpenAiTranscriber, Transcribe};
+use kiroscribe_core::transcribe::OpenAiTranscriber;
 use kiroscribe_core::transcript::{Segment, Speaker, TranscriptBreak};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -435,81 +436,85 @@ impl RecorderState {
 /// 1 回の録音の、文字起こしの回数と時間（デバッグ用のログに書く）。
 #[derive(Default)]
 struct TranscriptionStats {
+    /// 文字起こしに成功した区間数
     ok: AtomicI64,
+    /// 再試行を含め最終的に失敗した区間数
     failed: AtomicI64,
+    /// 一時的なエラーで再試行した回数
+    retried: AtomicI64,
     total_ms: AtomicI64,
     max_ms: AtomicI64,
-}
-
-/// 文字起こしの成否と時間をログに書く（送った音声と、返ってきた文は書かない）。
-struct LoggedTranscriber {
-    inner: OpenAiTranscriber,
-    app: AppHandle,
-    note_id: String,
-    stats: Arc<TranscriptionStats>,
-}
-
-impl Transcribe for LoggedTranscriber {
-    fn language(&self) -> &str {
-        self.inner.language()
-    }
-
-    fn transcribe(&self, wav: Vec<u8>, prompt: Option<String>) -> BoxFuture<'_, kiroscribe_core::Result<String>> {
-        Box::pin(async move {
-            let bytes = wav.len();
-            let started = std::time::Instant::now();
-            let note_id = SafeNoteId::from_raw(&self.note_id);
-            crate::debug::record(
-                &self.app,
-                LogEvent::TranscriptionStarted {
-                    note_id: note_id.clone(),
-                    bytes,
-                },
-            );
-            let result = self.inner.transcribe(wav, prompt).await;
-            let ms = started.elapsed().as_millis() as i64;
-            self.stats.total_ms.fetch_add(ms, Ordering::SeqCst);
-            self.stats.max_ms.fetch_max(ms, Ordering::SeqCst);
-            match &result {
-                Ok(text) => {
-                    self.stats.ok.fetch_add(1, Ordering::SeqCst);
-                    crate::debug::record(
-                        &self.app,
-                        LogEvent::TranscriptionFinished {
-                            note_id,
-                            ms,
-                            chars: text.chars().count(),
-                        },
-                    );
-                }
-                Err(err) => {
-                    self.stats.failed.fetch_add(1, Ordering::SeqCst);
-                    crate::debug::record(
-                        &self.app,
-                        LogEvent::TranscriptionFailed {
-                            note_id,
-                            ms,
-                            bytes,
-                            diagnostic: ErrorDiagnostic::from_core(err),
-                        },
-                    );
-                }
-            }
-            result
-        })
-    }
 }
 
 /// パイプラインからの結果を DB に保存し、画面に通知する。
 struct TauriSink {
     app: AppHandle,
     note_id: String,
+    stats: Arc<TranscriptionStats>,
     last_speech: Arc<AtomicI64>,
     auth_error: Arc<Mutex<Option<String>>>,
     companion: Arc<LiveCompanion>,
 }
 
 impl RecorderSink for TauriSink {
+    fn on_transcription_attempt_started(&self, bytes: usize) {
+        crate::debug::record(
+            &self.app,
+            LogEvent::TranscriptionStarted {
+                note_id: SafeNoteId::from_raw(&self.note_id),
+                bytes,
+            },
+        );
+    }
+
+    fn on_transcription_attempt_succeeded(&self, event: TranscriptionAttemptSuccess) {
+        self.stats.total_ms.fetch_add(event.ms, Ordering::SeqCst);
+        self.stats.max_ms.fetch_max(event.ms, Ordering::SeqCst);
+        self.stats.ok.fetch_add(1, Ordering::SeqCst);
+        let note_id = SafeNoteId::from_raw(&self.note_id);
+        crate::debug::record(
+            &self.app,
+            LogEvent::TranscriptionFinished {
+                note_id: note_id.clone(),
+                ms: event.ms,
+                chars: event.chars,
+            },
+        );
+        if event.attempt >= 2 {
+            crate::debug::record(
+                &self.app,
+                LogEvent::TranscriptionRecovered {
+                    note_id,
+                    attempt: event.attempt,
+                    ms: event.ms,
+                    bytes: event.bytes,
+                },
+            );
+        }
+    }
+
+    fn on_transcription_attempt_failed(&self, event: TranscriptionAttemptFailure) {
+        self.stats.total_ms.fetch_add(event.ms, Ordering::SeqCst);
+        self.stats.max_ms.fetch_max(event.ms, Ordering::SeqCst);
+        if event.will_retry {
+            self.stats.retried.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.stats.failed.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::debug::record(
+            &self.app,
+            LogEvent::TranscriptionFailed {
+                note_id: SafeNoteId::from_raw(&self.note_id),
+                ms: event.ms,
+                bytes: event.bytes,
+                attempt: event.attempt,
+                max_attempts: event.max_attempts,
+                will_retry: event.will_retry,
+                diagnostic: event.diagnostic,
+            },
+        );
+    }
+
     fn on_transcript_observed(&self, observation: TranscriptObservation) {
         crate::debug::record(
             &self.app,
@@ -800,34 +805,41 @@ async fn start_inner(
         });
     }
 
-    let (settings, api_key) = {
+    let settings = {
         let db = state.db();
         db.get_note(&note_id).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadNote,
         })?;
-        let settings = db.load_settings().map_err(|err| StartFailure {
+        db.load_settings().map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?
+    };
+    settings
+        .validate_transcription_target()
+        .map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadSettings,
         })?;
-        let api_key = require_api_key(state.secrets.as_ref(), Provider::OpenAi).map_err(|err| {
-            StartFailure {
-                diagnostic: ErrorDiagnostic::from_core(&err),
-                command: err.into(),
-                op: RecordingStartOp::LoadApiKey,
-            }
-        })?;
-        (settings, api_key)
-    };
+    let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
+        |err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadApiKey,
+        },
+    )?;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?,
+    );
     let stats = Arc::new(TranscriptionStats::default());
-    let transcriber = Arc::new(LoggedTranscriber {
-        inner: OpenAiTranscriber::new(&api_key, &settings.transcription_model, &settings.language),
-        app: app.clone(),
-        note_id: note_id.clone(),
-        stats: stats.clone(),
-    });
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
     let auth_error = Arc::new(Mutex::new(None));
     let companion = Arc::new(LiveCompanion::new(
@@ -837,6 +849,7 @@ async fn start_inner(
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         note_id: note_id.clone(),
+        stats: Arc::clone(&stats),
         last_speech: last_speech.clone(),
         auth_error: Arc::clone(&auth_error),
         companion: companion.clone(),
@@ -886,7 +899,11 @@ async fn start_inner(
             mic_selected: settings.input_device_id.is_some(),
             system_audio: settings.capture_system_audio,
             sources: session.sources().to_vec(),
-            transcription_model: safe_transcription_model(&settings.transcription_model),
+            transcription_provider: settings.transcription_provider,
+            transcription_model: safe_transcription_model_for(
+                settings.transcription_provider,
+                &settings.transcription_model,
+            ),
             language: safe_language(&settings.language),
         },
     );
@@ -1284,6 +1301,7 @@ async fn finish_stop_with_deadline(
                 finish_ms: finishing_since.elapsed().as_millis() as i64,
                 transcribed: stats.ok.load(Ordering::SeqCst),
                 transcription_failed: stats.failed.load(Ordering::SeqCst),
+                transcription_retried: stats.retried.load(Ordering::SeqCst),
                 transcription_total_ms: stats.total_ms.load(Ordering::SeqCst),
                 transcription_max_ms: stats.max_ms.load(Ordering::SeqCst),
             },
