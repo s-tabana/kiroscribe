@@ -1,4 +1,4 @@
-// Windows PowerShell 5.1 から Windows API を使うテストの実行と後処理。
+// Windows PowerShell 5.1 から ドラッグを行うテストの実行と後処理。
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,7 +27,7 @@ export function runStep(command, args, env, timeout) {
   return result.stdout.trim();
 }
 
-export function powershell(script, variables) {
+export function runDrag(script, variables) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kiroscribe-input-"));
   const dll = path.join(dir, "WindowsInput.dll");
   const state = path.join(dir, "mouse");

@@ -7,12 +7,12 @@ using System.Text;
 using System.Threading;
 
 public static class KiroscribeWindow {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
   delegate bool EnumProc(IntPtr hwnd, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder title, int count);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
@@ -52,20 +52,6 @@ public static class KiroscribeWindow {
     if (!GetWindowRect(hwnd, out r)) throw new Win32Exception();
     return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
   }
-
-  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
-  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int max, uint flags);
-  [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr menu, uint item, uint flags);
-  [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint item, out RECT rect);
-
-  public static IntPtr Menu(IntPtr hwnd) {
-    IntPtr menu;
-    // MN_GETHMENU。応答がない場合は SMTO_ABORTIFHUNG で待機を打ち切る。
-    if (SendMessageTimeoutW(hwnd, 0x01E1, IntPtr.Zero, IntPtr.Zero, 2, 5000, out menu) == IntPtr.Zero)
-      throw new InvalidOperationException("SendMessageTimeoutW (MN_GETHMENU)");
-    return menu;
-  }
 }
 
 public static class KiroscribeMouse {
@@ -80,8 +66,8 @@ public static class KiroscribeMouse {
     if (!SetCursorPos(x, y)) throw new Win32Exception();
   }
 
-  static void Release(int x, int y, uint up) {
-    mouse_event(up, 0, 0, 0, UIntPtr.Zero);
+  static void Release(int x, int y) {
+    mouse_event(0x0004u, 0, 0, 0, UIntPtr.Zero);
     Thread.Sleep(100);
     Move(x, y);
     File.Delete(state);
@@ -89,35 +75,21 @@ public static class KiroscribeMouse {
 
   public static void Restore() {
     var saved = File.ReadAllLines(state);
-    Release(Int32.Parse(saved[0]), Int32.Parse(saved[1]), UInt32.Parse(saved[2]));
+    Release(Int32.Parse(saved[0]), Int32.Parse(saved[1]));
   }
 
-  // 強制終了でも親プロセスから復元できるよう、操作前に座標とボタンを保存する。
-  static void Press(int x, int y, bool right, int delay, Action held) {
+  // 強制終了でも親プロセスから復元できるよう、操作前に座標を保存する。
+  public static void Drag(int x, int y, int dx, int dy) {
     POINT p;
     if (!GetCursorPos(out p)) throw new Win32Exception();
-    uint up = right ? 0x0010u : 0x0004u;
-    File.WriteAllLines(state + ".tmp", new[] { p.X.ToString(), p.Y.ToString(), up.ToString() });
+    File.WriteAllLines(state + ".tmp", new[] { p.X.ToString(), p.Y.ToString() });
     File.Move(state + ".tmp", state);
     try {
       Console.Error.WriteLine("SetCursorPos");
       Move(x, y);
-      Thread.Sleep(delay);
-      Console.Error.WriteLine(right ? "RIGHTDOWN" : "LEFTDOWN");
-      mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, UIntPtr.Zero);
-      held();
-    } finally {
-      Console.Error.WriteLine(right ? "RIGHTUP / Restore" : "LEFTUP / Restore");
-      Release(p.X, p.Y, up);
-    }
-  }
-
-  public static void Click(int x, int y, bool right) {
-    Press(x, y, right, 150, delegate { Thread.Sleep(60); });
-  }
-
-  public static void Drag(int x, int y, int dx, int dy) {
-    Press(x, y, false, 200, delegate {
+      Thread.Sleep(200);
+      Console.Error.WriteLine("LEFTDOWN");
+      mouse_event(0x0002u, 0, 0, 0, UIntPtr.Zero);
       Thread.Sleep(200);
       for (int i = 1; i <= 20; i++) {
         Console.Error.WriteLine("Drag {0}/20", i);
@@ -125,6 +97,9 @@ public static class KiroscribeMouse {
         Thread.Sleep(30);
       }
       Thread.Sleep(200);
-    });
+    } finally {
+      Console.Error.WriteLine("LEFTUP / Restore");
+      Release(p.X, p.Y);
+    }
   }
 }

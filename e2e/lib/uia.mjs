@@ -3,14 +3,26 @@
 //
 // Windows PowerShell（5.1。.NET Framework の UI オートメーションのライブラリが使える）から呼ぶ。Windows でだけ使える。
 
-import { powershell } from "./windows-input.mjs";
+import { spawnSync } from "node:child_process";
+import { runDrag } from "./windows-input.mjs";
 
-const UIA = `
-[Console]::Error.WriteLine('Add-Type UI Automation')
+const PRELUDE = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $AE = [System.Windows.Automation.AutomationElement]
 $Scope = [System.Windows.Automation.TreeScope]
+$targetPid = [int]$env:KIROSCRIBE_UIA_PID
+$cond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $targetPid)
+$windows = $AE::RootElement.FindAll($Scope::Children, $cond)
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class KiroscribeWindow {
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+}
+"@
 # 画面に見えているか（隠した内部用のウィンドウ（多重起動の判定・イベントの受け口など）を除く）
 # 見えていても、16 ピクセル四方以下のもの（Tao のイベントの受け口など、内部用のウィンドウ）は数えない
 function Is-Shown($el) {
@@ -22,13 +34,18 @@ function Is-Shown($el) {
 }
 `;
 
-const WINDOWS = UIA + `
-[Console]::Error.WriteLine('FindAll (ProcessId)')
-$targetPid = [int]$env:KIROSCRIBE_UIA_PID
-$cond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $targetPid)
-$windows = $AE::RootElement.FindAll($Scope::Children, $cond)
-[Console]::Error.WriteLine('UI Automation / window properties')
-`;
+function powershell(script, env) {
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + script], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 60_000,
+    env: { ...process.env, ...env },
+  });
+  if (result.status !== 0) {
+    throw new Error(`UI オートメーションに失敗しました（終了コード ${result.status}）: ${result.stderr || result.stdout}`);
+  }
+  return result.stdout.trim();
+}
 
 /**
  * プロセスが出している、画面に見えるウィンドウ（トップレベル）の一覧。
@@ -37,7 +54,7 @@ $windows = $AE::RootElement.FindAll($Scope::Children, $cond)
  */
 export function visibleWindows(pid) {
   const out = powershell(
-    WINDOWS + `
+    `
 $result = @()
 foreach ($w in $windows) {
   if (-not (Is-Shown $w)) { continue }
@@ -61,19 +78,30 @@ ConvertTo-Json -InputObject @($result) -Depth 4 -Compress
 /** プロセスのウィンドウの中で、名前が name のボタンを押す。押せたら true */
 export function pressButton(pid, name) {
   const out = powershell(
-    WINDOWS + `
+    `
 foreach ($w in $windows) {
   $byName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $env:KIROSCRIBE_UIA_BUTTON)
   $button = $w.FindFirst($Scope::Descendants, $byName)
   if ($button -ne $null) {
     $pattern = $null
     if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-      [Console]::Error.WriteLine('InvokePattern.Invoke')
       $pattern.Invoke()
     } else {
       # 押す操作を受け付けない部品（タスク ダイアログのボタンなど）は、本物のマウスでクリックする
+      Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class KiroscribeClick {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+}
+"@
       $r = $button.Current.BoundingRectangle
-      [KiroscribeMouse]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), $false)
+      [KiroscribeClick]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
+      Start-Sleep -Milliseconds 150
+      [KiroscribeClick]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 60
+      [KiroscribeClick]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     }
     'pressed'
     exit 0
@@ -91,27 +119,53 @@ foreach ($w in $windows) {
 // 「隠れているインジケーター」（あふれた分の一覧）に入るので、タスクバーで見つからなければ、その一覧を開いて探す。
 // クリックは、利用者と同じく本物のマウスの操作（カーソルを動かして押す）で行う。
 
-const TRAY = UIA + `
+const TRAY = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class KiroscribeMouse {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  public static void Click(int x, int y, bool right) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(150);
+    mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(60);
+    mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+"@
 $True_ = [System.Windows.Automation.Condition]::TrueCondition
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class KiroscribeMenu {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int max, uint flags);
+  [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr menu, uint item, uint flags);
+  [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint item, out RECT rect);
+}
+"@
 # 見えているポップアップのメニュー（#32768）を、Windows の API で直接読む（UI オートメーションでは項目が見えないことがある）。
 # 項目ごとに 名前・チェック・区切り線か・画面の位置 を返す。メニューが出ていなければ $null
 function Read-OpenMenu {
-  [Console]::Error.WriteLine('FindAll (menu)')
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     if ($w.Current.ClassName -ne '#32768' -or -not (Is-Shown $w)) { continue }
     $hwnd = [IntPtr]$w.Current.NativeWindowHandle
-    [Console]::Error.WriteLine('MN_GETHMENU')
-    $menu = [KiroscribeWindow]::Menu($hwnd)
+    $menu = [KiroscribeMenu]::SendMessage($hwnd, 0x01E1, [IntPtr]::Zero, [IntPtr]::Zero)  # MN_GETHMENU
     if ($menu -eq [IntPtr]::Zero) { continue }
-    $count = [KiroscribeWindow]::GetMenuItemCount($menu)
+    $count = [KiroscribeMenu]::GetMenuItemCount($menu)
     if ($count -le 0) { continue }
     $items = @()
     for ($i = 0; $i -lt $count; $i++) {
       $sb = New-Object System.Text.StringBuilder 512
-      [KiroscribeWindow]::GetMenuString($menu, [uint32]$i, $sb, 512, 0x400) | Out-Null  # MF_BYPOSITION
-      $state = [KiroscribeWindow]::GetMenuState($menu, [uint32]$i, 0x400)
-      $rect = New-Object KiroscribeWindow+RECT
-      [KiroscribeWindow]::GetMenuItemRect([IntPtr]::Zero, $menu, [uint32]$i, [ref]$rect) | Out-Null
+      [KiroscribeMenu]::GetMenuString($menu, [uint32]$i, $sb, 512, 0x400) | Out-Null  # MF_BYPOSITION
+      $state = [KiroscribeMenu]::GetMenuState($menu, [uint32]$i, 0x400)
+      $rect = New-Object KiroscribeMenu+RECT
+      [KiroscribeMenu]::GetMenuItemRect([IntPtr]::Zero, $menu, [uint32]$i, [ref]$rect) | Out-Null
       $items += [pscustomobject]@{
         name = ($sb.ToString() -replace '&', '')
         checked = (($state -band 0x8) -ne 0)
@@ -125,45 +179,37 @@ function Read-OpenMenu {
 }
 function Named($name) { New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name) }
 function Taskbar { $AE::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Shell_TrayWnd'))) }
-function Click-Rect($r, $right) {
+function Click-Element($el, $right) {
+  $r = $el.Current.BoundingRectangle
   [KiroscribeMouse]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), $right)
 }
 # 名前が $name の、画面に見えているアイコンを探す（タスクバー → あふれた分の一覧の順）。見つからなければ $null
 function Find-TrayIcons($name) {
-  [Console]::Error.WriteLine('FindAll (tray icons)')
   $found = @()
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     foreach ($e in $w.FindAll($Scope::Descendants, (Named $name))) {
-      # ツールチップとその中の文字はアイコンと同じ名前になる。
-      if ($w.Current.ControlType -eq [System.Windows.Automation.ControlType]::ToolTip) { continue }
-      if ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::ToolTip) { continue }
       if (-not $e.Current.IsOffscreen) { $found += $e }
     }
   }
   return ,$found
 }
 function Open-Overflow {
-  [Console]::Error.WriteLine('Open-Overflow')
   $bar = Taskbar
   if ($bar -eq $null) { return }
   foreach ($e in $bar.FindAll($Scope::Descendants, $True_)) {
     $id = $e.Current.AutomationId; $n = $e.Current.Name
     if ($id -eq 'SystemTrayIcon' -or $id -eq '1502' -or $n -match 'Hidden Icons|Notification Chevron|隠れているインジケーター') {
-      $r = $e.Current.BoundingRectangle
-      if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { continue }
-      Click-Rect $r $false
+      Click-Element $e $false
       Start-Sleep -Milliseconds 800
       return
     }
   }
 }
-function Find-TrayIconRect($name) {
-  foreach ($icon in (Find-TrayIcons $name)) {
-    # 表示状態の取得後に領域が空になる場合がある。クリックには確認した座標をそのまま使う。
-    $r = $icon.Current.BoundingRectangle
-    if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) { return $r }
-  }
-  return $null
+function Find-TrayIcon($name) {
+  $icons = Find-TrayIcons $name
+  if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $name }
+  if ($icons.Count -eq 0) { return $null }
+  return $icons[0]
 }
 # 見つからないときに、調べるための材料（タスクバーと、あふれた分の一覧にある名前）
 function Describe-Tray {
@@ -181,7 +227,7 @@ function Describe-Tray {
 `;
 
 function trayScript(body, env) {
-  return powershell(TRAY + body, env);
+  return powershell(TRAY + body, { KIROSCRIBE_UIA_PID: "0", ...env });
 }
 
 /** 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す */
@@ -191,28 +237,20 @@ export function trayIcons(name) {
 $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
-if ($icons.Count -gt 1) {
-  foreach ($icon in $icons) {
-    $tray += ('{0} / {1} / {2}' -f $icon.Current.ControlType.ProgrammaticName, $icon.Current.ClassName, $icon.Current.BoundingRectangle)
-  }
-}
 ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($tray) }) -Depth 3 -Compress
 `,
     { KIROSCRIBE_TRAY_NAME: name },
   );
-  const result = JSON.parse(out);
-  if (result.count > 1) console.error("同名のトレイアイコンの種類、クラス、位置", result.tray);
-  return result;
+  return JSON.parse(out);
 }
 
 /** 通知領域のアイコンを、マウスでクリックする（button: "left" | "right"）。押せたら true */
 export function clickTrayIcon(name, button = "left") {
   const out = trayScript(
     `
-$rect = Find-TrayIconRect $env:KIROSCRIBE_TRAY_NAME
-if ($null -eq $rect) { Open-Overflow; $rect = Find-TrayIconRect $env:KIROSCRIBE_TRAY_NAME }
-if ($null -eq $rect) { 'missing'; exit 0 }
-Click-Rect $rect ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
+$icon = Find-TrayIcon $env:KIROSCRIBE_TRAY_NAME
+if ($icon -eq $null) { 'missing'; exit 0 }
+Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
 'clicked'
 `,
     { KIROSCRIBE_TRAY_NAME: name, KIROSCRIBE_TRAY_BUTTON: button },
@@ -255,10 +293,9 @@ if ($null -eq $item) { 'missing'; exit 0 }
 /** プロセスのウィンドウ（題名 title）を最小化する */
 export function minimizeWindow(pid, title) {
   const out = powershell(
-    WINDOWS + `
+    `
 foreach ($w in $windows) {
   if ($w.Current.Name -ne $env:KIROSCRIBE_UIA_TITLE) { continue }
-  [Console]::Error.WriteLine('SetWindowVisualState')
   $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)
   'minimized'; exit 0
 }
@@ -274,7 +311,7 @@ foreach ($w in $windows) {
  * 左上から (grabX, grabY) の所をつかんで (dx, dy) だけドラッグする。動かす前と後の位置を返す: { before, after }（[左, 上, 幅, 高さ]）
  */
 export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY = 16, dx = -200, dy = -150 } = {}) {
-  const out = powershell(
+  const out = runDrag(
     `
 $targetPid = [int]$env:KIROSCRIBE_UIA_PID
 [Console]::Error.WriteLine('EnumWindows')
@@ -310,7 +347,7 @@ ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; afte
 /** 調べるための材料: 画面のいちばん上のウィンドウの一覧（種類・名前・プロセス・見えているか・位置） */
 export function describeTopWindows() {
   return powershell(
-    UIA + `
+    `
 $lines = @()
 foreach ($w in $AE::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
   $r = $w.Current.BoundingRectangle
