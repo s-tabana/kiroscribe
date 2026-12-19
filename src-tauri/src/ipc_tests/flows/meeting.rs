@@ -613,11 +613,34 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
         h.meeting(ended);
         *t += 10_000;
     };
+    let rejoin_within_grace = |tracker: &mut MeetingTracker, t: &mut i64| {
+        let notes_before = note_ids(&h).len();
+        *t += 2_000;
+        assert_eq!(observe_meeting(&h, tracker, &inactive, *t), None);
+        *t += DEFAULT_END_GRACE_MS - 4_000;
+        assert_eq!(observe_meeting(&h, tracker, &inactive, *t), None);
+        *t += 1_000;
+        assert_eq!(
+            observe_meeting(&h, tracker, &active, *t),
+            None,
+            "終了の猶予（20 秒）のうちに再び Active になっても新しい会議の開始を出さない"
+        );
+        *t += 4_000;
+        assert_eq!(
+            observe_meeting(&h, tracker, &active, *t),
+            None,
+            "開始の確定時間がたっても同じ会議の続きとして開始を出さない"
+        );
+        assert_eq!(h.popup(), Value::Null);
+        assert_eq!(h.recording_state(), "idle");
+        assert_eq!(note_ids(&h).len(), notes_before);
+    };
 
-    // 1. 「録音しない」で拒否 → 20 秒で終了 → 5 分以内に通話に入ると再び確認が出て録音できる
+    // 1. 「録音しない」で拒否 → 20 秒未満の非 Active 後に Active へ戻っても再確認しない → 20 秒で終了 → 5 分以内に通話に入ると再び確認が出て録音できる
     let declined_id = start_capture_only(&mut tracker, &mut t);
     h.ok("answer_meeting_confirm", json!({ "requestId": declined_id, "record": false }));
     assert_eq!(h.popup(), Value::Null);
+    rejoin_within_grace(&mut tracker, &mut t);
     end_in_twenty_seconds(&mut tracker, &mut t);
 
     let accepted_id = start_capture_only(&mut tracker, &mut t);
@@ -634,7 +657,7 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
     end_in_twenty_seconds(&mut tracker, &mut t);
     h.ok("close_popup", json!({}));
 
-    // 3. ×（close_popup）で閉じる → 20 秒で終了 → 5 分以内に再び確認が出る
+    // 3. ×（close_popup）で閉じる → 20 秒未満の非 Active 後に Active へ戻っても再確認しない → 20 秒で終了 → 5 分以内に再び確認が出る
     let closed_id = start_capture_only(&mut tracker, &mut t);
     h.ok("close_popup", json!({}));
     assert_eq!(h.popup(), Value::Null);
@@ -642,6 +665,7 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
         .iter()
         .any(|line| line["fields"]["requestId"] == closed_id && line["fields"]["reason"] == "popupClosed"));
+    rejoin_within_grace(&mut tracker, &mut t);
     end_in_twenty_seconds(&mut tracker, &mut t);
 
     // 4. OS 側からポップアップが閉じられた場合 → 20 秒で終了 → 5 分以内に再び確認が出る
