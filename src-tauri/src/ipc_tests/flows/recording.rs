@@ -447,7 +447,7 @@ fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
 
 /// 前のホスト用のキーの削除に失敗したときは設定は保存済みでエラーを返し、
 /// 残ったキーは新しいホストには送らず、次の保存で再試行して成功したときに削除される。
-// [KEY-010][SEC-004]
+// [KEY-010][IPC-003][SEC-004]
 #[test]
 fn custom_key_delete_failure_retries_on_next_save_without_leaking_to_new_host() {
     use kiroscribe_core::settings::TranscriptionProvider;
@@ -505,6 +505,7 @@ fn custom_key_delete_failure_retries_on_next_save_without_leaking_to_new_host() 
     h.set_fail_custom_delete(false);
     let saved = h.save_settings(|_| {});
     assert_eq!(saved["transcriptionBaseUrl"], "https://stt-b.example.com/v1");
+    assert_eq!(saved["deletedCustomKey"], true);
     assert_eq!(h.secrets().get(Provider::Custom).unwrap(), None);
     assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], false);
 
@@ -513,8 +514,9 @@ fn custom_key_delete_failure_retries_on_next_save_without_leaking_to_new_host() 
         h.ok("set_api_key", json!({ "provider": "custom", "value": "sk-custom-b" }))["custom"],
         true
     );
-    h.save_settings(|s| {
+    let saved = h.save_settings(|s| {
         s.my_name = "田花".into();
     });
+    assert!(saved.get("deletedCustomKey").is_none());
     assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], true);
 }

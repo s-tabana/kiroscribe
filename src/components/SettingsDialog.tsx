@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { errorMessage, useBackend, type Backend } from "../lib/backend";
 import { useUpdater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
@@ -61,7 +61,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [keys, setKeys] = useState<ApiKeyStatus | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState<"settings" | "apiKey" | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
@@ -74,9 +74,13 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
       .catch((err) => setDeviceError(errorMessage(err)));
   }, [backend]);
 
-  /** 保存されている設定（画面の外で変わったときに、どの項目が変わったかを知るため） */
+  /** 読み直し中のタスクトレイからの変更を検出する。 */
   const saved = useRef<Settings | null>(null);
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
+  const rememberSavedSettings = useCallback((stored: Settings) => {
+    saved.current = stored;
+    setSavedSettings(stored);
+  }, []);
   /** 接続先を切り替えても、編集中のモデル名を接続先ごとに保つ */
   const modelDrafts = useRef<Record<TranscriptionProvider, string>>({
     openai: TRANSCRIPTION_MODEL,
@@ -87,8 +91,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
   useEffect(() => {
     Promise.all([backend.getSettings(), backend.getApiKeyStatus()])
       .then(([s, k]) => {
-        saved.current = s;
-        setSavedSettings(s);
+        rememberSavedSettings(s);
         modelDrafts.current = {
           openai: TRANSCRIPTION_MODEL,
           openrouter:
@@ -98,30 +101,21 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
           custom: s.transcriptionProvider === "custom" ? s.transcriptionModel : "",
         };
         setSettings(s);
-        setKeys(k);
+        setKeys((current) => current ?? k);
       })
       .catch((err) => setMessage({ kind: "error", text: errorMessage(err) }));
-  }, [backend]);
+  }, [backend, rememberSavedSettings]);
 
-  // 設定画面を開いている間に、タスクトレイのメニューで設定が変わったら、変わった項目だけを表示に反映する
-  // （反映しないと、古い表示のまま「設定を保存」を押したときに、トレイでの切り替えが元に戻ってしまう）。
-  // この画面で書きかけている、ほかの項目は変えない
+  // タスクトレイから変更した自動録音の設定だけを反映する。
   useEffect(
     () =>
       backend.onSettingsChanged((next) => {
         const before = saved.current;
-        saved.current = next;
-        setSavedSettings(next);
-        setSettings((shown) => {
-          if (!shown || !before) return next;
-          const merged = { ...shown };
-          for (const key of Object.keys(next) as (keyof Settings)[]) {
-            if (before[key] !== next[key]) Object.assign(merged, { [key]: next[key] });
-          }
-          return merged;
-        });
+        const { autoRecordMeetings } = next;
+        rememberSavedSettings(before ? { ...before, autoRecordMeetings } : next);
+        setSettings((shown) => (shown ? { ...shown, autoRecordMeetings } : next));
       }),
-    [backend],
+    [backend, rememberSavedSettings],
   );
 
   useEffect(() => {
@@ -159,27 +153,61 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
     });
   };
 
+  const reloadSavedState = async () => {
+    while (true) {
+      const before = saved.current;
+      const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
+      // トレイで設定が変わった場合は、その変更後の設定を読み直す。
+      if (saved.current !== before) continue;
+      rememberSavedSettings(stored);
+      setKeys(status);
+      return;
+    }
+  };
+
+  const refreshApiKeyStatus = () => backend.getApiKeyStatus().then(setKeys).catch(() => undefined);
+
   const save = async () => {
-    if (!settings) return;
-    setSaving(true);
-    const hadCustomKey = keys?.custom ?? false;
+    if (!settings || saving) return;
+    setSaving("settings");
+    const before = saved.current;
     try {
-      const stored = await backend.saveSettings(settings);
-      saved.current = stored;
-      setSavedSettings(stored);
+      const { deletedCustomKey, ...stored } = await backend.saveSettings(settings);
+      const trayChanged = saved.current !== before;
+      rememberSavedSettings(stored);
       modelDrafts.current[stored.transcriptionProvider] = stored.transcriptionModel;
-      setSettings(stored);
-      const nextKeys = await backend.getApiKeyStatus().catch(() => null);
-      if (nextKeys) setKeys(nextKeys);
+      setSettings((shown) =>
+        trayChanged && shown ? { ...stored, autoRecordMeetings: shown.autoRecordMeetings } : stored,
+      );
+      if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
+      if (trayChanged) await reloadSavedState().catch(() => undefined);
+      else await refreshApiKeyStatus();
       const text =
-        hadCustomKey && nextKeys && !nextKeys.custom
+        deletedCustomKey
           ? "設定を保存しました。接続先のホストが変わったため、OpenAI 互換 API のキーを削除しました"
           : "設定を保存しました";
       setMessage({ kind: "ok", text });
     } catch (err) {
+      await reloadSavedState().catch(() => undefined);
       setMessage({ kind: "error", text: errorMessage(err) });
     } finally {
-      setSaving(false);
+      setSaving(null);
+    }
+  };
+
+  const saveApiKey = async (provider: Provider, value: string, message: string) => {
+    if (saving) return false;
+    setSaving("apiKey");
+    try {
+      setKeys(await backend.setApiKey(provider, value));
+      setMessage({ kind: "ok", text: message });
+      return true;
+    } catch (err) {
+      await refreshApiKeyStatus();
+      setMessage({ kind: "error", text: errorMessage(err) });
+      return false;
+    } finally {
+      setSaving(null);
     }
   };
 
@@ -242,10 +270,8 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 issueUrl={API_KEY_PAGES[transcriptionProvider]}
                 configured={transcriptionKeyConfigured}
                 saveDisabledReason={customKeySaveDisabledReason}
-                onSaved={(status, text) => {
-                  setKeys(status);
-                  setMessage({ kind: "ok", text });
-                }}
+                busy={saving !== null}
+                onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />
               <ApiKeyField
@@ -254,10 +280,8 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 purpose="議事録の作成、AI チャット、会議の相棒に使います"
                 issueUrl={API_KEY_PAGES.anthropic}
                 configured={keys?.anthropic ?? false}
-                onSaved={(status, text) => {
-                  setKeys(status);
-                  setMessage({ kind: "ok", text });
-                }}
+                busy={saving !== null}
+                onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />
             </section>
@@ -448,9 +472,9 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               type="button"
               className="button button-primary"
               onClick={save}
-              disabled={!settings || saving}
+              disabled={!settings || saving !== null}
             >
-              {saving ? "保存中…" : "設定を保存"}
+              {saving === "settings" ? "保存中…" : "設定を保存"}
             </button>
           </footer>
         </div>
@@ -824,7 +848,8 @@ interface ApiKeyFieldProps {
   configured: boolean;
   /** 保存を抑止している理由（未保存の URL があるときなど） */
   saveDisabledReason?: string;
-  onSaved(status: ApiKeyStatus, message: string): void;
+  busy: boolean;
+  onSave(provider: Provider, value: string, message: string): Promise<boolean>;
   onError(message: string): void;
 }
 
@@ -835,24 +860,15 @@ function ApiKeyField({
   issueUrl,
   configured,
   saveDisabledReason,
-  onSaved,
+  busy,
+  onSave,
   onError,
 }: ApiKeyFieldProps) {
   const backend = useBackend();
   const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
 
   const submit = async (next: string, doneMessage: string) => {
-    setBusy(true);
-    try {
-      const status = await backend.setApiKey(provider, next);
-      setValue("");
-      onSaved(status, doneMessage);
-    } catch (err) {
-      onError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    if (await onSave(provider, next, doneMessage)) setValue("");
   };
 
   return (
@@ -883,7 +899,7 @@ function ApiKeyField({
         className="api-key-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!saveDisabledReason && value.trim()) void submit(value, `${label} のキーを保存しました`);
+          if (!busy && !saveDisabledReason && value.trim()) void submit(value, `${label} のキーを保存しました`);
         }}
       >
         <input

@@ -804,6 +804,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
           throw "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 削除に失敗しました）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください";
         }
         customKeyOrigin = null;
+        return { ...settings, deletedCustomKey: true };
       }
       return { ...settings };
     },

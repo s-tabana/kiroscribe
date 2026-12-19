@@ -17,12 +17,16 @@ function setup(settings: Partial<Settings> = {}) {
   const setApiKey = vi.spyOn(backend, "setApiKey");
   const saveSettings = vi.spyOn(backend, "saveSettings");
   const onClose = vi.fn();
+  openSettingsDialog(backend, onClose);
+  return { backend, setApiKey, saveSettings, onClose };
+}
+
+function openSettingsDialog(backend: MemoryBackend, onClose: () => void = () => {}) {
   render(
     <BackendContext.Provider value={backend}>
       <SettingsDialog onClose={onClose} />
     </BackendContext.Provider>,
   );
-  return { backend, setApiKey, saveSettings, onClose };
 }
 
 describe("SettingsDialog", () => {
@@ -351,6 +355,30 @@ describe("SettingsDialog: API キーの欄", () => {
     expect(status).toHaveTextContent("資格情報ストアのエラー: アクセスが拒否されました");
     expect(status).toHaveClass("error-text");
     expect(within(field).getByText("未設定")).toBeInTheDocument();
+  });
+
+  it.each(["保存", "削除"])("[KEY-007][KEY-008] キーの%s後にエラーが返ったら、入力を残してキーの有無を読み直す", async (action) => {
+    const user = userEvent.setup();
+    const deleting = action === "削除";
+    const backend = createMemoryBackend({ settings: { transcriptionProvider: "openrouter" } });
+    const writeKey = backend.setApiKey;
+    if (deleting) await writeKey("openrouter", "sk-sample-before");
+    vi.spyOn(backend, "setApiKey").mockImplementationOnce(async (provider, value) => {
+      await writeKey(provider, value);
+      throw "資格情報ストアのエラー: キーの有無を取得できませんでした";
+    });
+    openSettingsDialog(backend);
+
+    const input = await screen.findByLabelText("OpenRouter の API キー");
+    const field = within(input.closest(".api-key") as HTMLElement);
+    expect(field.getByText(deleting ? "設定済み" : "未設定")).toBeInTheDocument();
+    await user.type(input, "sk-sample-draft");
+    await user.click(field.getByRole("button", { name: action }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("資格情報ストアのエラー: キーの有無を取得できませんでした");
+    expect(screen.getByRole("status")).toHaveClass("error-text");
+    expect(field.getByText(deleting ? "未設定" : "設定済み")).toBeInTheDocument();
+    expect(input).toHaveValue("sk-sample-draft");
   });
 
   it("[SEC-003] API キーの入力欄は伏せ字で、保存済みのキーは欄に表示しない", async () => {
@@ -686,6 +714,25 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
 });
 
 describe("SettingsDialog: 文字起こしの接続先", () => {
+  async function openWithCustomKey(failCustomKeyDelete: () => boolean) {
+    const backend = createMemoryBackend({
+      settings: {
+        transcriptionProvider: "custom",
+        transcriptionBaseUrl: "https://api-a.example.com/v1",
+        transcriptionModel: "whisper-1",
+      },
+      failCustomKeyDelete,
+    });
+    await backend.setApiKey("custom", "sk-custom-a");
+    openSettingsDialog(backend);
+
+    const urlInput = await screen.findByLabelText("接続先 URL");
+    const keyInput = screen.getByLabelText("OpenAI 互換 API の API キー");
+    const field = keyInput.closest(".api-key") as HTMLElement;
+    await within(field).findByText("設定済み");
+    return { backend, urlInput, keyInput, field };
+  }
+
   it("[SET-021][KEY-008][KEY-009] OpenRouter を選ぶと固定 URL の説明・モデル入力・発行リンクを表示し、キーを分けて保存できる", async () => {
     const user = userEvent.setup();
     const { backend, setApiKey } = setup();
@@ -756,10 +803,16 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(keyInput).toBeDisabled();
 
     // http:// は断る
+    const getSettings = vi.spyOn(backend, "getSettings");
+    const getApiKeyStatus = vi.spyOn(backend, "getApiKeyStatus");
     await user.type(urlInput, "http://api-a.example.com/v1");
     await user.type(modelInput, "whisper-1");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     expect(await screen.findByRole("status")).toHaveTextContent("https:// で始まる有効な URL");
+    expect(getSettings).toHaveBeenCalledOnce();
+    expect(getApiKeyStatus).toHaveBeenCalledOnce();
+    expect(urlInput).toHaveValue("http://api-a.example.com/v1");
+    expect(keyInput).toBeDisabled();
 
     // https:// の URL（末尾の /audio/transcriptions/ 付き）を正規化して保存する
     await user.clear(urlInput);
@@ -798,30 +851,14 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
   it("[KEY-010] 前のホスト用のキーの削除に失敗しても誤って削除済みと出さず、次の保存で成功したときだけ知らせる", async () => {
     const user = userEvent.setup();
     let failDelete = false;
-    const backend = createMemoryBackend({
-      settings: {
-        transcriptionProvider: "custom",
-        transcriptionBaseUrl: "https://api-a.example.com/v1",
-        transcriptionModel: "whisper-1",
-      },
-      failCustomKeyDelete: () => failDelete,
-    });
-    await backend.setApiKey("custom", "sk-custom-a");
-    render(
-      <BackendContext.Provider value={backend}>
-        <SettingsDialog onClose={() => undefined} />
-      </BackendContext.Provider>,
-    );
-
-    const urlInput = await screen.findByLabelText("接続先 URL");
-    const keyInput = screen.getByLabelText("OpenAI 互換 API の API キー");
-    const field = keyInput.closest(".api-key") as HTMLElement;
-    await within(field).findByText("設定済み");
+    const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => failDelete);
+    const saves = vi.spyOn(backend, "saveSettings");
 
     // 1 回目: ホストを変えて保存するが、前のキーの削除に失敗する
     failDelete = true;
     await user.clear(urlInput);
-    await user.type(urlInput, "https://api-b.example.com/v1");
+    const draftUrl = "https://api-b.example.com/v1/audio/transcriptions/";
+    await user.type(urlInput, draftUrl);
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
 
     const firstStatus = await screen.findByRole("status");
@@ -833,15 +870,26 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect((await backend.getSettings()).transcriptionBaseUrl).toBe("https://api-b.example.com/v1");
     // 残ったキーは新しいホストでは使えない
     expect((await backend.getApiKeyStatus()).custom).toBe(false);
+    expect(within(field).getByText("未設定")).toBeInTheDocument();
+    expect(urlInput).toHaveValue(draftUrl);
+    expect(keyInput).toBeEnabled();
+
+    fireEvent.change(urlInput, { target: { value: "https://api-a.example.com/v1" } });
+    expect(keyInput).toBeDisabled();
+    expect(within(field).getByRole("button", { name: "保存" })).toBeDisabled();
+    fireEvent.change(urlInput, { target: { value: draftUrl } });
+    expect(keyInput).toBeEnabled();
 
     // 2 回目: 削除の失敗が続く間は、もう一度エラーになり「削除しました」を出さない
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    expect(saves).toHaveBeenCalledTimes(2);
     const secondStatus = await screen.findByRole("status");
     expect(secondStatus).toHaveClass("error-text");
     expect(secondStatus).toHaveTextContent(
       "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした",
     );
     expect(secondStatus.textContent).not.toContain("キーを削除しました");
+    expect(keyInput).toBeEnabled();
 
     // 3 回目: 障害が解消して保存に成功したときだけ「削除しました」を出す
     failDelete = false;
@@ -857,5 +905,86 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     // 4 回目: すでに削除済みなので通常の保存完了だけを出す
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     expect(await screen.findByRole("status")).toHaveTextContent(/^設定を保存しました$/);
+  });
+
+  it("[KEY-010] 削除に失敗したキーを新しいホスト用のキーで上書きできる", async () => {
+    const user = userEvent.setup();
+    const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
+    const saveKey = vi.spyOn(backend, "setApiKey");
+    fireEvent.change(urlInput, { target: { value: "https://api-b.example.com/v1" } });
+    const saveSettings = screen.getByRole("button", { name: "設定を保存" });
+    await user.click(saveSettings);
+    expect(await screen.findByRole("status")).toHaveTextContent("キーを削除できませんでした");
+
+    await user.type(keyInput, "sk-custom-b");
+    await user.click(within(field).getByRole("button", { name: "保存" }));
+    expect(saveKey).toHaveBeenCalledExactlyOnceWith("custom", "sk-custom-b");
+    expect(await screen.findByRole("status")).toHaveTextContent("OpenAI 互換 API のキーを保存しました");
+    expect((await backend.getApiKeyStatus()).custom).toBe(true);
+
+    await user.click(saveSettings);
+    expect(await screen.findByRole("status")).toHaveTextContent(/^設定を保存しました$/);
+    expect(within(field).getByText("設定済み")).toBeInTheDocument();
+  });
+
+  it.each(["getSettings", "getApiKeyStatus"] as const)("[SET-002] %s で読み直せないときは元の保存エラーと現在の表示を保つ", async (read) => {
+    const user = userEvent.setup();
+    const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
+    const reload = vi.spyOn(backend, read).mockRejectedValueOnce("状態を読み直せませんでした");
+    fireEvent.change(urlInput, { target: { value: "https://api-b.example.com/v1" } });
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("キーを削除できませんでした");
+    expect(reload).toHaveBeenCalledOnce();
+    expect(urlInput).toHaveValue("https://api-b.example.com/v1");
+    expect(keyInput).toBeDisabled();
+    expect(within(field).getByText("設定済み")).toBeInTheDocument();
+  });
+
+  it("[SET-002] 保存エラー後の読み直し中にトレイから設定を変えても、編集中の接続先を保つ", async () => {
+    const user = userEvent.setup();
+    const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
+    let finishRead!: () => void;
+    const reading = new Promise<void>((resolve) => { finishRead = resolve; });
+    const getSettings = backend.getSettings;
+    const reload = vi.spyOn(backend, "getSettings").mockImplementationOnce(async () => {
+      const settings = await getSettings();
+      await reading;
+      return settings;
+    });
+    fireEvent.change(urlInput, { target: { value: "https://api-b.example.com/v1" } });
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    expect(reload).toHaveBeenCalledOnce();
+
+    const model = screen.getByLabelText("モデル");
+    fireEvent.change(urlInput, { target: { value: "https://api-a.example.com/v1" } });
+    expect(within(field).getByRole("button", { name: "削除" })).toBeDisabled();
+    fireEvent.change(urlInput, { target: { value: "https://api-c.example.com/v1" } });
+    fireEvent.change(model, { target: { value: "whisper-test" } });
+    await act(async () => {
+      await backend.toggleAutoRecordFromTray();
+      finishRead();
+    });
+
+    expect(await screen.findByRole("status")).toHaveTextContent("キーを削除できませんでした");
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText(/会議を検出したら自動で録音/)).not.toBeChecked();
+    expect(urlInput).toHaveValue("https://api-c.example.com/v1");
+    expect(model).toHaveValue("whisper-test");
+    expect(keyInput).toBeDisabled();
+    fireEvent.change(urlInput, { target: { value: "https://api-b.example.com/v1" } });
+    expect(keyInput).toBeEnabled();
+  });
+
+  it("[KEY-010] 削除後にキーの有無を読み直せなくても、削除結果を反映する", async () => {
+    const user = userEvent.setup();
+    const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => false);
+    vi.spyOn(backend, "getApiKeyStatus").mockRejectedValueOnce("キーの有無を取得できませんでした");
+    fireEvent.change(urlInput, { target: { value: "https://api-b.example.com/v1" } });
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("OpenAI 互換 API のキーを削除しました");
+    expect(within(field).getByText("未設定")).toBeInTheDocument();
+    expect(keyInput).toBeEnabled();
   });
 });

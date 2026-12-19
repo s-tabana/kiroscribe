@@ -66,12 +66,21 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
     Ok(state.db().load_settings()?)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsResult {
+    #[serde(flatten)]
+    pub(crate) settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_custom_key: Option<bool>,
+}
+
 #[tauri::command]
 pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
-) -> CmdResult<Settings> {
+) -> CmdResult<SaveSettingsResult> {
     let _save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
     let (before, saved, companion_sync) = recorder
@@ -87,13 +96,16 @@ pub async fn save_settings(
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
-    secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())
+    let deleted = secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())
         .map_err(|err| {
             CommandError(format!(
                 "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（{err}）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください"
             ))
         })?;
-    Ok(saved)
+    Ok(SaveSettingsResult {
+        settings: saved,
+        deleted_custom_key: deleted.then_some(true),
+    })
 }
 
 fn saved_custom_origin(state: &AppState) -> Option<String> {

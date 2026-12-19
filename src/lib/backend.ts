@@ -59,7 +59,8 @@ export interface Backend {
   updateNote(id: string, patch: NotePatch): Promise<Note>;
   deleteNote(id: string): Promise<void>;
   getSettings(): Promise<Settings>;
-  saveSettings(settings: Settings): Promise<Settings>;
+  /** 前のホスト用のキーを削除したときは deletedCustomKey を返す。 */
+  saveSettings(settings: Settings): Promise<Settings & { deletedCustomKey?: true }>;
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
