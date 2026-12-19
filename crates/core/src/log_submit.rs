@@ -145,13 +145,13 @@ pub fn intake() -> Result<Intake> {
 }
 
 /// ログの提出に使う HTTP クライアント。リダイレクトには従わない（許可した入口の外に送らない）
-pub fn client() -> reqwest::Client {
+pub fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(crate::http::CONNECT_TIMEOUT)
         .user_agent(concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("HTTP クライアントの初期化に失敗しました")
+        .map_err(Into::into)
 }
 
 /// 入口が受け付けたときの応答
@@ -514,7 +514,7 @@ mod tests {
     async fn too_large_zip_is_not_sent() {
         let progress: Progress = Arc::new(|_, _| panic!("送っていないのに進み具合を知らせた"));
         let err = submit_logs(
-            &client(),
+            &client().unwrap(),
             &Intake::local("http://127.0.0.1:9", "t").unwrap(),
             "0.0.0",
             "client",

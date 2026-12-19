@@ -385,6 +385,16 @@ describe("会議検出のポップアップ: 表示が変わるとき・閉じ�
     });
   }
 
+  it("[POP-003] 録音セッションだけの会議で確認後に録音中になると「通話を抜けたら停止を押してください」を表示し、通常の録音では出さない", async () => {
+    const backend = await meetingBackend();
+    backend.setPopup({ kind: "recording", app: "Discord", noteId: "n1", title: "Discord 11/20 15:04", captureOnly: true });
+    renderWith(backend, <MeetingPopup />);
+    expect(await screen.findByText("通話を抜けたら停止を押してください")).toBeInTheDocument();
+
+    act(() => backend.setPopup({ kind: "recording", app: "Discord", noteId: "n1", title: "Discord 11/20 15:04" }));
+    expect(screen.queryByText("通話を抜けたら停止を押してください")).not.toBeInTheDocument();
+  });
+
   it("[POP-004] 利用者が停止を押したときの仕上げ中は「録音を停止しました。文字起こしを仕上げています…」と表示する", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();

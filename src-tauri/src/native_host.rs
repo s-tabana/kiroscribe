@@ -150,3 +150,22 @@ fn log_cleanup(app: &AppHandle, previous: &HostCleanup, cleanup: &HostCleanup) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::HostOp;
+    use kiroscribe_meeting_host::REGISTRY_OP_CODES;
+
+    #[test]
+    fn every_registry_operation_code_maps_to_a_specific_host_operation() {
+        assert_eq!(
+            REGISTRY_OP_CODES.map(HostOp::from_code),
+            [
+                HostOp::ReadRegistry,
+                HostOp::CreateRegistryKey,
+                HostOp::WriteRegistry,
+                HostOp::RemoveRegistry,
+            ]
+        );
+    }
+}
