@@ -1907,10 +1907,7 @@ mod tests {
             !polled.view.in_huddle_with_capture(true),
             "前のファイルの STARTED で今のファイルの退出を保留しない"
         );
-        assert_eq!(
-            polled.view.room.as_ref().unwrap().kind,
-            SlackLineKind::Leave
-        );
+        assert_eq!(polled.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
         assert!(polled.view.slack_running_before_join);
     }
 
@@ -2944,10 +2941,7 @@ mod tests {
             .unwrap();
         drop(file);
         let not_started = slack.poll_with_capture(2_000, false, Some(0), true);
-        assert_eq!(
-            not_started.view.huddle_state.as_deref(),
-            Some("NOT_STARTED")
-        );
+        assert_eq!(not_started.view.huddle_state.as_deref(), Some("NOT_STARTED"));
         assert!(!not_started.view.in_huddle_with_capture(false));
         assert!(!not_started.view.in_huddle_with_capture(true));
 
@@ -2979,10 +2973,7 @@ mod tests {
             .unwrap();
         drop(file);
         let after_leave = slack.poll_with_capture(8_000, false, Some(0), false);
-        assert_eq!(
-            after_leave.view.room.as_ref().unwrap().kind,
-            SlackLineKind::Join
-        );
+        assert_eq!(after_leave.view.room.as_ref().unwrap().kind, SlackLineKind::Join);
         assert_eq!(after_leave.view.huddle_state.as_deref(), Some("SURVEY"));
         assert!(!after_leave.view.in_huddle_with_capture(false));
         assert!(!after_leave.view.in_huddle_with_capture(true));
@@ -3155,10 +3146,7 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
 
         // 2 回目の切り替え: 回る直前に退出と NOT_STARTED が書かれていた場合、一時不在のあと残りを読んで終了する。
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&current)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&current).unwrap();
         f.write_all(leave_line().as_bytes()).unwrap();
         f.write_all(state_line_named("NOT_STARTED").as_bytes())
             .unwrap();
@@ -3413,9 +3401,7 @@ mod tests {
     // [MTG-049][MTG-052]
     #[test]
     fn not_found_recovery_continues_active_huddle_and_mic_fallback_holds_log_while_active() {
-        use crate::meetings::{
-            MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation, Phase,
-        };
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation, Phase};
 
         // 1. NotFound 中にマイク使用で開始した会議が、参加中のログの復帰でそのまま続く。
         let folder = dir();
@@ -3659,7 +3645,9 @@ mod tests {
 
         /// `end` 秒まで、2 秒ごとに調べる。
         fn to(&mut self, end: i64) {
-            use crate::meetings::{CaptureSignal, CaptureSnap, MeetingEvent, MicUser, Observation};
+            use crate::meetings::{
+                CaptureSignal, CaptureSnap, MeetingEvent, MicUser, Observation,
+            };
 
             while self.now + 2 <= end {
                 self.now += 2;
@@ -3672,9 +3660,9 @@ mod tests {
                         SlackProcess::from_image_path(*exe, started_ms)
                     })
                     .collect();
-                let update = self
-                    .slack
-                    .poll_with_processes(now_ms, self.mic, &processes, self.mic);
+                let update =
+                    self.slack
+                        .poll_with_processes(now_ms, self.mic, &processes, self.mic);
                 if let Some(location) = update.switched_log_location {
                     self.locations.push((self.now, location));
                 }
@@ -3857,11 +3845,7 @@ mod tests {
                             s.to(400);
                             // 元のファイルが Store 版の場所へ移り、新しいログがまだ無い間は、
                             // 移る直前に書かれた参加の行を読めない。
-                            let start = if moved && (split_at, gap) == (2, 6) {
-                                14
-                            } else {
-                                8
-                            };
+                            let start = if moved && (split_at, gap) == (2, 6) { 14 } else { 8 };
                             assert_eq!(s.events, [(start, true), (220, false)], "{case}");
                         }
                     }
@@ -3878,7 +3862,8 @@ mod tests {
             for moved in [false, true] {
                 for participant_exits in [false, true] {
                     for peer in [false, true] {
-                        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, moved);
+                        let mut s =
+                            Installs::shared_then_split(&[REGULAR, STORE], true, 12, moved);
                         s.write(REGULAR, &[]);
                         s.write(STORE, &[]);
                         s.to(100);
@@ -4269,11 +4254,7 @@ mod tests {
             s.lose(store, 70);
             assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
             s.to(200);
-            assert_eq!(
-                s.slack.mode,
-                SlackMode::Log,
-                "見つけ直したら、ログで判定する"
-            );
+            assert_eq!(s.slack.mode, SlackMode::Log, "見つけ直したら、ログで判定する");
             s.leave(store);
             s.to(260);
             assert_eq!(s.events, [(16, true), (220, false)], "store={store}");
