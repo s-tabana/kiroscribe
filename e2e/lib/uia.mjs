@@ -125,8 +125,7 @@ function Read-OpenMenu {
 }
 function Named($name) { New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name) }
 function Taskbar { $AE::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Shell_TrayWnd'))) }
-function Click-Element($el, $right) {
-  $r = $el.Current.BoundingRectangle
+function Click-Rect($r, $right) {
   [KiroscribeMouse]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), $right)
 }
 # 名前が $name の、画面に見えているアイコンを探す（タスクバー → あふれた分の一覧の順）。見つからなければ $null
@@ -141,22 +140,27 @@ function Find-TrayIcons($name) {
   return ,$found
 }
 function Open-Overflow {
+  [Console]::Error.WriteLine('Open-Overflow')
   $bar = Taskbar
   if ($bar -eq $null) { return }
   foreach ($e in $bar.FindAll($Scope::Descendants, $True_)) {
     $id = $e.Current.AutomationId; $n = $e.Current.Name
     if ($id -eq 'SystemTrayIcon' -or $id -eq '1502' -or $n -match 'Hidden Icons|Notification Chevron|隠れているインジケーター') {
-      Click-Element $e $false
+      $r = $e.Current.BoundingRectangle
+      if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { continue }
+      Click-Rect $r $false
       Start-Sleep -Milliseconds 800
       return
     }
   }
 }
-function Find-TrayIcon($name) {
-  $icons = Find-TrayIcons $name
-  if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $name }
-  if ($icons.Count -eq 0) { return $null }
-  return $icons[0]
+function Find-TrayIconRect($name) {
+  foreach ($icon in (Find-TrayIcons $name)) {
+    # 表示状態の取得後に領域が空になる場合がある。クリックには確認した座標をそのまま使う。
+    $r = $icon.Current.BoundingRectangle
+    if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) { return $r }
+  }
+  return $null
 }
 # 見つからないときに、調べるための材料（タスクバーと、あふれた分の一覧にある名前）
 function Describe-Tray {
@@ -195,9 +199,10 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($
 export function clickTrayIcon(name, button = "left") {
   const out = trayScript(
     `
-$icon = Find-TrayIcon $env:KIROSCRIBE_TRAY_NAME
-if ($icon -eq $null) { 'missing'; exit 0 }
-Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
+$rect = Find-TrayIconRect $env:KIROSCRIBE_TRAY_NAME
+if ($null -eq $rect) { Open-Overflow; $rect = Find-TrayIconRect $env:KIROSCRIBE_TRAY_NAME }
+if ($null -eq $rect) { 'missing'; exit 0 }
+Click-Rect $rect ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
 'clicked'
 `,
     { KIROSCRIBE_TRAY_NAME: name, KIROSCRIBE_TRAY_BUTTON: button },
