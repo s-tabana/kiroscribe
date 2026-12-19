@@ -8,6 +8,8 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use kiroscribe_core::browser_signals::{
@@ -26,8 +28,8 @@ use kiroscribe_core::meetings::{
 };
 use kiroscribe_core::mic_store::{capture_report, CaptureSample};
 use kiroscribe_core::slack_log::{
-    SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView, SlackWatcher,
-    MIC_FALLBACK_MS,
+    SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackProcess, SlackView,
+    SlackWatcher, MIC_FALLBACK_MS,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
@@ -1231,6 +1233,19 @@ fn arb_slack_actions() -> impl Strategy<Value = Vec<SlackLogAction>> {
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
 
+fn roaming_slack_log_dir(app_data: &Path) -> PathBuf {
+    app_data.join("Slack").join("logs").join("default")
+}
+
+fn regular_slack_processes(started_ms: Option<i64>) -> Vec<SlackProcess> {
+    started_ms
+        .map(|started| {
+            SlackProcess::from_image_path(Some(r"C:\Program Files\Slack\slack.exe"), Some(started))
+        })
+        .into_iter()
+        .collect()
+}
+
 proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0105))]
 
@@ -1248,14 +1263,34 @@ proptest! {
         prop_assert_eq!(MIC_FALLBACK_MS, SPEC_MIC_FALLBACK_MS);
 
         let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
-        let log_path = dir.path().join("webapp-console.log");
-        let rotated_path = dir.path().join("webapp-console1.log");
+        let local = dir.path().join("local");
+        let roaming = dir.path().join("roaming");
+        let log_dir = roaming_slack_log_dir(&roaming);
+        fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("webapp-console.log");
+        let rotated_path = log_dir.join("webapp-console1.log");
         fs::write(&log_path, "").expect("空ログ作成");
 
-        let mut watcher = SlackWatcher::override_dir(dir.path());
+        // 別の場所のログも用意し、通常版のログのほうを新しく保つ。
+        let other_log = local.join("Packages").join("91750D7E.Slack_abcd012345678")
+            .join("LocalCache/Roaming/Slack/logs/default/webapp-console.log");
+        fs::create_dir_all(other_log.parent().unwrap()).unwrap();
+        fs::File::create(other_log).unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+        const OTHER_EXE: &str = r"D:\WindowsApps\91750D7E.Slack_5.0.0.0_x64__abcd012345678\app\Slack.exe";
+        let mut other_started_ms = BASE_UNIX_MS - 120_000;
+        let both_installs = |started, other_started| {
+            let mut processes = regular_slack_processes(started);
+            processes.push(SlackProcess::from_image_path(Some(OTHER_EXE), Some(other_started)));
+            processes
+        };
+
+        let mut watcher = SlackWatcher::with_roots(&local, &roaming);
         let mut now_ms = BASE_UNIX_MS;
         // 起動直後の初期キャッチアップを済ませた状態から、稼働中の追記・ローテーションを流す。
-        let _ = watcher.poll_with_capture(now_ms, false, Some(BASE_UNIX_MS - 60_000), false);
+        let _ = watcher.poll_with_processes(
+            now_ms, false, &both_installs(Some(BASE_UNIX_MS - 60_000), other_started_ms), false,
+        );
         let mut last_join_ms: Option<i64> = None;
         let mut last_room: Option<SlackLineKind> = None;
         let mut last_huddle_state: Option<(&'static str, i64)> = None;
@@ -1342,8 +1377,17 @@ proptest! {
                     last_poll_started = started_ms;
                     last_poll_capture = slack_capture_active;
 
-                    let update = watcher.poll_with_capture(now_ms, false, started_ms, slack_capture_active);
+                    let update = watcher.poll_with_processes(
+                        now_ms, false, &both_installs(started_ms, other_started_ms), slack_capture_active,
+                    );
                     let view = &update.view;
+
+                    // MTG-050: 別の場所の Slack だけが再起動しても判定は同じ。
+                    other_started_ms = now_ms;
+                    let other_restarted = watcher.poll_with_processes(
+                        now_ms, false, &both_installs(started_ms, other_started_ms), slack_capture_active,
+                    );
+                    prop_assert_eq!(&other_restarted.view, view);
 
                     // MTG-053: チーム ID・チャンネル ID・本文は SlackView に残らない。
                     let debug_text = format!("{view:?}");
@@ -1390,10 +1434,11 @@ proptest! {
         }
 
         // 最終状態を同期してから再起動（新しい SlackWatcher）と常に一致することを確かめる（MTG-051）。
-        let final_update = watcher.poll_with_capture(now_ms, false, last_poll_started, last_poll_capture);
-        let mut restarted = SlackWatcher::override_dir(dir.path());
+        let processes = both_installs(last_poll_started, other_started_ms);
+        let final_update = watcher.poll_with_processes(now_ms, false, &processes, last_poll_capture);
+        let mut restarted = SlackWatcher::with_roots(local, roaming);
         let restarted_update =
-            restarted.poll_with_capture(now_ms, false, last_poll_started, last_poll_capture);
+            restarted.poll_with_processes(now_ms, false, &processes, last_poll_capture);
         prop_assert_eq!(
             restarted_update.view.in_huddle_with_capture(last_poll_capture),
             final_update.view.in_huddle_with_capture(last_poll_capture),
@@ -1411,13 +1456,17 @@ proptest! {
 
         // MTG-052: 非参加中に 60 秒続けてマイクを使うとマイク判定へ切り替わり、次の参加行でログ判定へ戻る。
         let fb_dir = tempfile::tempdir().expect("フォールバック用一時ディレクトリ");
-        let fb_log = fb_dir.path().join("webapp-console.log");
+        let fb_roaming = fb_dir.path().join("roaming");
+        let fb_log_dir = roaming_slack_log_dir(&fb_roaming);
+        fs::create_dir_all(&fb_log_dir).unwrap();
+        let fb_log = fb_log_dir.join("webapp-console.log");
         fs::write(&fb_log, "").unwrap();
-        let mut fb_watcher = SlackWatcher::override_dir(fb_dir.path());
+        let mut fb_watcher = SlackWatcher::with_roots(fb_dir.path().join("local"), fb_roaming);
         let t0 = BASE_UNIX_MS;
-        let u0 = fb_watcher.poll_with_capture(t0, true, Some(t0 - 60_000), false);
+        let processes = regular_slack_processes(Some(t0 - 60_000));
+        let u0 = fb_watcher.poll_with_processes(t0, true, &processes, false);
         prop_assert_eq!(u0.view.mode, SlackMode::Log);
-        let u1 = fb_watcher.poll_with_capture(t0 + fallback_mic_hold_ms, true, Some(t0 - 60_000), false);
+        let u1 = fb_watcher.poll_with_processes(t0 + fallback_mic_hold_ms, true, &processes, false);
         if fallback_mic_hold_ms >= SPEC_MIC_FALLBACK_MS {
             prop_assert_eq!(u1.view.mode, SlackMode::Microphone);
             prop_assert_eq!(u1.switched_to_microphone, Some(SlackFallbackReason::MicWhileIdle));
@@ -1427,7 +1476,7 @@ proptest! {
                 &fb_log,
                 &format!("{} info: [HUDDLES] ({SYNTH_TEAM_ID}) sh_room_join, channelId: {SYNTH_CHANNEL_ID}", format_slack_stamp(t_join)),
             );
-            let u2 = fb_watcher.poll_with_capture(t_join + 1_000, true, Some(t0 - 60_000), true);
+            let u2 = fb_watcher.poll_with_processes(t_join + 1_000, true, &processes, true);
             prop_assert_eq!(u2.view.mode, SlackMode::Log);
             prop_assert!(u2.returned_to_log);
         } else {

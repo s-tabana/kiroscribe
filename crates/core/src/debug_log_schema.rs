@@ -23,7 +23,7 @@ use crate::recording_check::{CheckAction, EndSign};
 use crate::settings::{
     TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
 };
-use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackMode};
+use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackLogLocation, SlackMode};
 use crate::transcribe::TranscriptDrop;
 use crate::transcript::Speaker;
 
@@ -1354,6 +1354,9 @@ pub enum LogEvent {
         mode: SlackMode,
         reason: Option<SlackFallbackReason>,
     },
+    MeetingSlackLogSwitched {
+        location: SlackLogLocation,
+    },
     MeetingStarted {
         app: MeetingApp,
         capture_only: bool,
@@ -1671,6 +1674,7 @@ impl LogEvent {
             Self::MeetingHostCleanupFailed { .. } => "meeting_host.cleanup_failed",
             Self::MeetingCheck(_) => "meeting.check",
             Self::MeetingSlackSwitched { .. } => "meeting.slack.switched",
+            Self::MeetingSlackLogSwitched { .. } => "meeting.slack.log_switched",
             Self::MeetingStarted { .. } => "meeting.started",
             Self::MeetingCaptureOnlyCleared { .. } => "meeting.capture_only_cleared",
             Self::MeetingEnded { .. } => "meeting.ended",
@@ -2259,6 +2263,9 @@ impl LogEvent {
                     fields.insert("reason".into(), json!(reason.name()));
                 }
             }
+            Self::MeetingSlackLogSwitched { location } => {
+                fields.insert("location".into(), json!(location));
+            }
             Self::MeetingStarted { app, capture_only } => {
                 fields.insert("app".into(), json!(app));
                 fields.insert("captureOnly".into(), json!(capture_only));
@@ -2529,6 +2536,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting_host.cleanup_failed"
             | "meeting.check"
             | "meeting.slack.switched"
+            | "meeting.slack.log_switched"
             | "meeting.started"
             | "meeting.capture_only_cleared"
             | "meeting.ended"
@@ -2985,6 +2993,9 @@ fn validate_event_fields(
             {
                 out.insert("reason".into(), Value::String(reason.name().into()));
             }
+        }
+        "meeting.slack.log_switched" => {
+            copy_typed::<SlackLogLocation>(raw, &mut out, "location");
         }
         "meeting.started" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
@@ -4533,6 +4544,9 @@ mod tests {
                 mode: SlackMode::Microphone,
                 reason: Some(SlackFallbackReason::NotFound),
             },
+            LogEvent::MeetingSlackLogSwitched {
+                location: SlackLogLocation::Store,
+            },
             LogEvent::MeetingStarted {
                 app: MeetingApp::Discord,
                 capture_only: true,
@@ -4665,6 +4679,7 @@ mod tests {
                 LogEvent::MeetingHostCleanupFailed { .. } => "MeetingHostCleanupFailed",
                 LogEvent::MeetingCheck(_) => "MeetingCheck",
                 LogEvent::MeetingSlackSwitched { .. } => "MeetingSlackSwitched",
+                LogEvent::MeetingSlackLogSwitched { .. } => "MeetingSlackLogSwitched",
                 LogEvent::MeetingStarted { .. } => "MeetingStarted",
                 LogEvent::MeetingCaptureOnlyCleared { .. } => "MeetingCaptureOnlyCleared",
                 LogEvent::MeetingEnded { .. } => "MeetingEnded",
