@@ -2913,33 +2913,35 @@ mod tests {
         let folder = dir.path().join("資料");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("連絡事項.txt"), "本文").unwrap();
-        let (scan_started, scanning) = channel();
+        let checkpoints = [(IndexState::Building, 0), (IndexState::Ready, 1)];
+        let pending = checkpoints.map(|(state, _)| state).into_iter().peekable();
+        let (paused_tx, paused_rx) = channel();
         let (resume_tx, resume_rx) = channel();
-        let resume_rx = Mutex::new(Some(resume_rx));
+        let pause = Mutex::new((pending, resume_rx));
         let indexer = Indexer::spawn(path.clone(), move |status| {
-            if status.state != IndexState::Building {
-                return;
-            }
-            if let Some(resume_rx) = resume_rx.lock().unwrap().take() {
-                let _ = scan_started.send(());
+            let (pending, resume_rx) = &mut *pause.lock().unwrap();
+            if pending.next_if_eq(&status.state).is_some() && paused_tx.send(status.clone()).is_ok() {
                 let _ = resume_rx.recv();
             }
         });
-        // テストが失敗した場合も、索引を破棄する前に送信側を閉じて作業スレッドの待機を解除する。
+        // 失敗時も先に送信側を破棄し、作業スレッドの待機を解除する。
         let resume = resume_tx;
         indexer.set_note_source(MemoryNotes::with(vec![note_doc("a", "予算")]));
         indexer.enable(vec![SearchFolder::register(&folder).unwrap()]);
         indexer.set_notes(true);
         let found = || indexer.search(&["予算".to_string()], None, 8).1.into_iter().map(|h| h.note_id).collect::<Vec<_>>();
 
-        // フォルダの走査開始時に停止し、ノートの消去が始まる前の検索結果を検証する。
-        scanning.recv_timeout(INDEX_WAIT).unwrap_or_else(|err| {
-            panic!("フォルダの走査が始まりませんでした（{err}、最後の索引の状態 {:?}）", indexer.status())
-        });
-        assert_eq!(SearchIndex::open_existing(&path).unwrap().note_ids().unwrap(), ["gone"], "消去前の行は索引に残っている");
-        assert!(found().is_empty(), "空にする前の行を出さない");
-        resume.send(()).unwrap();
-        wait_for(&indexer, "フォルダの索引に 1 件", |s| s.state == IndexState::Ready && s.files == 1);
+        // Ready の通知処理が終わるまで、作業スレッドはノートの消去を始めない。
+        for (state, files) in checkpoints {
+            let status = paused_rx.recv_timeout(INDEX_WAIT).unwrap_or_else(|err| {
+                panic!("索引が {state:?} になりませんでした（{err}、最後の索引の状態 {:?}）", indexer.status())
+            });
+            assert_eq!(status.state, state);
+            assert_eq!(status.files, files, "{state:?} の資料の件数");
+            assert_eq!(SearchIndex::open_existing(&path).unwrap().note_ids().unwrap(), ["gone"], "{state:?} で消去前の行が残る");
+            assert!(found().is_empty(), "{state:?} で消去前のノートを検索結果に出さない");
+            resume.send(()).unwrap();
+        }
 
         let start = Instant::now();
         loop {

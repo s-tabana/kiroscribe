@@ -10,6 +10,8 @@ use kiroscribe_core::search::walk::Limits;
 use kiroscribe_core::search::{IndexState, IndexStatus, Indexer, Intervals, SearchFolder, INDEX_FILE};
 
 const INDEX_WAIT: Duration = Duration::from_secs(20);
+// 低速環境での走査（301 件で約 45 秒）に余裕を持たせ、CI の待機を 5 分で打ち切る。
+const INDEX_WAIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 struct Events {
@@ -76,9 +78,11 @@ impl Fixture {
     fn wait_for_event(&self, what: &str, check: impl Fn(&IndexStatus) -> bool) -> IndexStatus {
         let started = self.indexer.status();
         let mut done = started.done;
-        let mut deadline = Instant::now() + INDEX_WAIT;
+        let started_at = Instant::now();
+        let overall_deadline = started_at + INDEX_WAIT_LIMIT;
+        let mut progress_deadline = started_at + INDEX_WAIT;
         let mut events = self.events.statuses.lock().unwrap();
-        loop {
+        while Instant::now() < overall_deadline {
             if let Some((status, _)) = events.last() {
                 if check(status) {
                     return status.clone();
@@ -86,20 +90,21 @@ impl Fixture {
                 // 対象の走査で調べ終えた件数が増えた場合に限り、進捗の待機時間を更新する。
                 if status.revision > started.revision && status.state == IndexState::Building && status.done > done {
                     done = status.done;
-                    deadline = Instant::now() + INDEX_WAIT;
+                    progress_deadline = Instant::now() + INDEX_WAIT;
                 }
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = progress_deadline.min(overall_deadline).saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let last = events.last().map(|(status, _)| status.clone());
-                drop(events);
-                panic!(
-                    "{what} になりませんでした（最後の通知 {last:?}、索引の状態 {:?}）",
-                    self.indexer.status()
-                );
+                break;
             }
             (events, _) = self.events.changed.wait_timeout(events, remaining).unwrap();
         }
+        let last = events.last().map(|(status, _)| status.clone());
+        drop(events);
+        panic!(
+            "{what} になりませんでした（最後の通知 {last:?}、索引の状態 {:?}）",
+            self.indexer.status()
+        );
     }
 }
 
