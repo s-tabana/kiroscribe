@@ -20,7 +20,9 @@ use crate::mic_store::{
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
-use crate::settings::DEFAULT_TRANSCRIPTION_MODEL;
+use crate::settings::{
+    TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
+};
 use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackMode};
 use crate::transcribe::TranscriptDrop;
 use crate::transcript::Speaker;
@@ -105,6 +107,22 @@ pub fn safe_language(value: &str) -> &'static str {
 pub fn safe_transcription_model(value: &str) -> &'static str {
     match value.trim() {
         DEFAULT_TRANSCRIPTION_MODEL => DEFAULT_TRANSCRIPTION_MODEL,
+        _ => "other",
+    }
+}
+
+/// 接続先ごとの、ログ・`SafeSettings` に残す文字起こしモデルの分類。
+/// OpenAI は `gpt-transcribe`、OpenRouter は既定の `openai/gpt-transcribe` のみ残し、
+/// 自由入力の値（特に「その他」のモデル名）は常に `"other"` に置き換える。
+pub fn safe_transcription_model_for(
+    provider: TranscriptionProvider,
+    value: &str,
+) -> &'static str {
+    match (provider, value.trim()) {
+        (TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL) => DEFAULT_TRANSCRIPTION_MODEL,
+        (TranscriptionProvider::OpenRouter, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) => {
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+        }
         _ => "other",
     }
 }
@@ -717,7 +735,10 @@ pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
     AppQuit,
+    /// 旧版のログの読み込み互換用。現行は [`Self::NoApiKey`] を使う。
     NoOpenAiKey,
+    NoApiKey,
+    InvalidTranscriptionSettings,
     UserDeclined,
     ConfirmSuppressed,
     ConfirmTimedOut,
@@ -1178,6 +1199,7 @@ pub enum LogEvent {
         mic_selected: bool,
         system_audio: bool,
         sources: Vec<Speaker>,
+        transcription_provider: TranscriptionProvider,
         transcription_model: &'static str,
         language: &'static str,
     },
@@ -1950,6 +1972,7 @@ impl LogEvent {
                 mic_selected,
                 system_audio,
                 sources,
+                transcription_provider,
                 transcription_model,
                 language,
             } => {
@@ -1959,8 +1982,15 @@ impl LogEvent {
                 fields.insert("systemAudio".into(), json!(system_audio));
                 fields.insert("sources".into(), json!(sources));
                 fields.insert(
+                    "transcriptionProvider".into(),
+                    json!(transcription_provider),
+                );
+                fields.insert(
                     "transcriptionModel".into(),
-                    json!(safe_transcription_model(transcription_model)),
+                    json!(safe_transcription_model_for(
+                        transcription_provider,
+                        transcription_model
+                    )),
                 );
                 fields.insert("language".into(), json!(safe_language(language)));
             }
@@ -2732,10 +2762,15 @@ fn validate_event_fields(
                     .collect();
                 out.insert("sources".into(), Value::Array(sources));
             }
+            copy_typed::<TranscriptionProvider>(raw, &mut out, "transcriptionProvider");
+            let provider = out
+                .get("transcriptionProvider")
+                .and_then(|v| serde_json::from_value::<TranscriptionProvider>(v.clone()).ok())
+                .unwrap_or(TranscriptionProvider::OpenAi);
             if let Some(model) = raw.get("transcriptionModel").and_then(Value::as_str) {
                 out.insert(
                     "transcriptionModel".into(),
-                    Value::String(safe_transcription_model(model).into()),
+                    Value::String(safe_transcription_model_for(provider, model).into()),
                 );
             }
             if let Some(lang) = raw.get("language").and_then(Value::as_str) {
@@ -4209,6 +4244,17 @@ mod tests {
             }),
             changed: true,
         };
+        let recording_started =
+            |transcription_provider, transcription_model| LogEvent::RecordingStarted {
+                note_id: note_id.clone(),
+                auto: Some(MeetingApp::GoogleMeet),
+                mic_selected: true,
+                system_audio: true,
+                sources: vec![Speaker::Me, Speaker::Them],
+                transcription_provider,
+                transcription_model,
+                language: "ja",
+            };
 
         let mut samples: Vec<LogEvent> = vec![
             LogEvent::AppStarted {
@@ -4328,15 +4374,7 @@ mod tests {
                 os_error: Some(5),
             },
             LogEvent::RecordingDevicesFailed { diagnostic: diag },
-            LogEvent::RecordingStarted {
-                note_id: note_id.clone(),
-                auto: Some(MeetingApp::GoogleMeet),
-                mic_selected: true,
-                system_audio: true,
-                sources: vec![Speaker::Me, Speaker::Them],
-                transcription_model: "gpt-transcribe",
-                language: "ja",
-            },
+            recording_started(TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL),
             LogEvent::RecordingStartFailed {
                 note_id: note_id.clone(),
                 auto: Some(MeetingApp::Zoom),
@@ -4711,7 +4749,7 @@ mod tests {
             samples.push(LogEvent::MeetingCheck(payload));
         }
 
-        // captureSessions.error の全値と、ConfirmTimedOut の往復も確かめる
+        // captureSessions.error の全値も確かめる。
         for err_code in ["com", "endpoints", "other"] {
             let unavailable = capture_unavailable(err_code);
             let payload = MeetingCheckFields {
@@ -4734,11 +4772,23 @@ mod tests {
             .prepare();
             samples.push(LogEvent::MeetingCheck(payload));
         }
-        samples.push(LogEvent::MeetingAutoRecordSkipped {
-            app: MeetingApp::Discord,
-            reason: AutoRecordSkipReason::ConfirmTimedOut,
-            diagnostic: None,
-        });
+        for reason in [
+            AutoRecordSkipReason::ConfirmTimedOut,
+            AutoRecordSkipReason::NoApiKey,
+            AutoRecordSkipReason::NoOpenAiKey,
+            AutoRecordSkipReason::InvalidTranscriptionSettings,
+        ] {
+            samples.push(LogEvent::MeetingAutoRecordSkipped {
+                app: MeetingApp::Discord,
+                reason,
+                diagnostic: None,
+            });
+        }
+        samples.push(recording_started(
+            TranscriptionProvider::OpenRouter,
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+        ));
+        samples.push(recording_started(TranscriptionProvider::Custom, "sample-model"));
 
         let at = "2026-12-16T09:30:00.000+09:00";
         let expected: Vec<Line> = samples

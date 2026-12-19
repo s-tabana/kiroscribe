@@ -147,7 +147,7 @@ impl HelpClient {
     pub fn new() -> Self {
         let (raw_base_url, api_base_url) = default_base_urls();
         Self {
-            client: crate::http::SharedClient::new(),
+            client: crate::http::SharedClient::with_redirects(),
             raw_base_url,
             api_base_url,
         }

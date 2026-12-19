@@ -4,15 +4,134 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::error::{CoreError, Result};
+use crate::error::{CoreError, Result, ServiceName};
+use crate::secrets::Provider;
 
 pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
+/// OpenRouter 選択時の文字起こしモデルの初期値。
+pub const DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL: &str = "openai/gpt-transcribe";
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_LANGUAGE: &str = "ja";
 /// 会議の相棒の判定と選択に使う Claude のモデルの初期値。
 pub const DEFAULT_COMPANION_MODEL: &str = "claude-haiku-5-5";
+/// 「その他（OpenAI 互換）」の接続先 URL の最大文字数。
+pub const CUSTOM_URL_MAX_LEN: usize = 2048;
+
+pub const MSG_INVALID_CUSTOM_URL: &str =
+    "接続先 URL は https:// で始まる有効な URL を入力してください（ユーザー名・パスワード・クエリ・フラグメントは含められません）";
+pub const MSG_MISSING_CUSTOM_MODEL: &str = "文字起こしのモデル名を入力してください";
 
 const SETTINGS_KEY: &str = "app";
+
+/// 文字起こしの接続先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionProvider {
+    /// OpenAI（`https://api.openai.com/v1`）
+    #[default]
+    OpenAi,
+    /// OpenRouter（`https://openrouter.ai/api/v1`）
+    OpenRouter,
+    /// その他（OpenAI 互換 API）
+    Custom,
+}
+
+impl TranscriptionProvider {
+    pub const ALL: [TranscriptionProvider; 3] = [
+        TranscriptionProvider::OpenAi,
+        TranscriptionProvider::OpenRouter,
+        TranscriptionProvider::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// 画面のエラー文や API キー表示で使う接続先名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::OpenRouter => "OpenRouter",
+            Self::Custom => "OpenAI 互換 API",
+        }
+    }
+
+    /// 対応する API キーの保存先区分。
+    pub fn secret_provider(self) -> Provider {
+        match self {
+            Self::OpenAi => Provider::OpenAi,
+            Self::OpenRouter => Provider::OpenRouter,
+            Self::Custom => Provider::Custom,
+        }
+    }
+
+    /// デバッグ用のログに残す固定のサービス区分。
+    pub fn service_name(self) -> ServiceName {
+        match self {
+            Self::OpenAi => ServiceName::Openai,
+            Self::OpenRouter => ServiceName::Openrouter,
+            Self::Custom => ServiceName::Custom,
+        }
+    }
+}
+
+/// 「その他（OpenAI 互換）」の接続先 URL を検証し、末尾の `/` と `/audio/transcriptions` を除いて返す。
+///
+/// `https://` のみ受け付け、ユーザー名・パスワード・クエリ・フラグメント・空白・制御文字・
+/// 2048 文字超はエラーにする。
+pub fn normalize_custom_base_url(raw: &str) -> Result<String> {
+    let invalid = || CoreError::Other(MSG_INVALID_CUSTOM_URL.into());
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(invalid());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > CUSTOM_URL_MAX_LEN
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['?', '#'])
+    {
+        return Err(invalid());
+    }
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return Err(invalid());
+    }
+    let authority = trimmed[8..].split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| invalid())?;
+    let valid = url.scheme() == "https"
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !valid {
+        return Err(invalid());
+    }
+    let mut normalized = url.as_str().trim_end_matches('/').to_string();
+    if let Some(stripped) = normalized.strip_suffix("/audio/transcriptions") {
+        normalized = stripped.trim_end_matches('/').to_string();
+    }
+    Ok(normalized)
+}
+
+/// 有効な「その他（OpenAI 互換）」接続先 URL から、オリジン（`https://<ホスト>[:<ポート>]`）を返す。
+pub fn custom_base_url_origin(raw: &str) -> Option<String> {
+    let normalized = normalize_custom_base_url(raw).ok()?;
+    let url = reqwest::Url::parse(&normalized).ok()?;
+    Some(url.origin().ascii_serialization())
+}
 
 /// ユーザ設定。項目を増やしても古い保存データを読めるよう、欠けた項目は既定値で補う。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,7 +139,12 @@ const SETTINGS_KEY: &str = "app";
 pub struct Settings {
     /// 文字起こしの言語（ISO-639-1）。
     pub language: String,
-    /// 文字起こしのモデル。使う値は [`DEFAULT_TRANSCRIPTION_MODEL`] だけ。
+    /// 文字起こしの接続先（OpenAI・OpenRouter・その他）。
+    pub transcription_provider: TranscriptionProvider,
+    /// 「その他（OpenAI 互換）」の接続先ベース URL（`https://...`）。
+    pub transcription_base_url: String,
+    /// 文字起こしのモデル。OpenAI では [`DEFAULT_TRANSCRIPTION_MODEL`]、
+    /// OpenRouter の初期値は [`DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL`]。
     pub transcription_model: String,
     /// 議事録生成・チャットに使う Claude のモデル。
     pub claude_model: String,
@@ -48,6 +172,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: DEFAULT_LANGUAGE.to_string(),
+            transcription_provider: TranscriptionProvider::OpenAi,
+            transcription_base_url: String::new(),
             transcription_model: DEFAULT_TRANSCRIPTION_MODEL.to_string(),
             claude_model: DEFAULT_CLAUDE_MODEL.to_string(),
             input_device_id: None,
@@ -72,8 +198,26 @@ impl Settings {
             *value = if trimmed.is_empty() { default } else { trimmed };
         };
         fix(&mut self.language, defaults.language);
-        // 文字起こしのモデルは gpt-transcribe だけを使う。
-        self.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
+        match self.transcription_provider {
+            TranscriptionProvider::OpenAi => {
+                // OpenAI を選んでいるときは gpt-transcribe だけを使う（SET-008）。
+                self.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
+            }
+            TranscriptionProvider::OpenRouter => {
+                fix(
+                    &mut self.transcription_model,
+                    DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL.to_string(),
+                );
+            }
+            TranscriptionProvider::Custom => {
+                self.transcription_model = self.transcription_model.trim().to_string();
+            }
+        }
+        self.transcription_base_url = match normalize_custom_base_url(&self.transcription_base_url)
+        {
+            Ok(url) => url,
+            Err(_) => self.transcription_base_url.trim().to_string(),
+        };
         fix(&mut self.claude_model, defaults.claude_model);
         fix(&mut self.companion_model, defaults.companion_model);
         self.my_name = self.my_name.trim().to_string();
@@ -83,14 +227,54 @@ impl Settings {
             .filter(|id| !id.is_empty());
         self
     }
+
+    /// 録音開始・保存の前に、文字起こしの接続先の設定が使えるかを確かめる。
+    pub fn validate_transcription_target(&self) -> Result<()> {
+        if self.transcription_provider == TranscriptionProvider::Custom {
+            normalize_custom_base_url(&self.transcription_base_url)?;
+            if self.transcription_model.trim().is_empty() {
+                return Err(CoreError::Other(MSG_MISSING_CUSTOM_MODEL.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// 保存前の検証と正規化を行う。「その他」で URL が不正またはモデルが空ならエラーにする。
+    pub fn validated(mut self) -> Result<Self> {
+        match self.transcription_provider {
+            TranscriptionProvider::Custom => {
+                self.transcription_base_url =
+                    normalize_custom_base_url(&self.transcription_base_url)?;
+                let model = self.transcription_model.trim().to_string();
+                if model.is_empty() {
+                    return Err(CoreError::Other(MSG_MISSING_CUSTOM_MODEL.into()));
+                }
+                self.transcription_model = model;
+            }
+            TranscriptionProvider::OpenAi | TranscriptionProvider::OpenRouter => {
+                self.transcription_base_url =
+                    normalize_custom_base_url(&self.transcription_base_url).unwrap_or_default();
+            }
+        }
+        Ok(self.normalized())
+    }
 }
 
-/// 保存された文字起こしのモデルが、前後の空白を除いて gpt-transcribe でないとき。
-/// 項目が無いときと、文字列でないときは対象にしない（読み込み側が既定値にするか、エラーにする）。
+/// OpenAI 選択時に、保存された文字起こしのモデルが前後の空白を除いて gpt-transcribe でないか。
+/// 接続先が OpenRouter または「その他」のときは対象にしない（SET-008）。
+/// 項目が無いときと、文字列でないときも対象にしない（読み込み側が既定値にするか、エラーにする）。
 fn stored_transcription_model_is_unsupported(json: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
     };
+    let is_openai = match value.get("transcriptionProvider") {
+        None => true,
+        Some(serde_json::Value::String(provider)) => provider == "openai",
+        _ => false,
+    };
+    if !is_openai {
+        return false;
+    }
     match value.get("transcriptionModel") {
         Some(serde_json::Value::String(model)) => model.trim() != DEFAULT_TRANSCRIPTION_MODEL,
         _ => false,
@@ -111,7 +295,7 @@ fn with_supported_transcription_model(json: &str) -> Result<String> {
 }
 
 impl Database {
-    /// 設定を読み込む。文字起こしモデルの移行書き込みに失敗したときは、
+    /// 設定を読み込む。OpenAI の文字起こしモデルの移行書き込みに失敗したときは、
     /// 保存値を変えずに正規化済みの設定と移行失敗のエラーを返す。
     pub fn load_settings_with_migration_error(&self) -> Result<(Settings, Option<CoreError>)> {
         let Some(json) = self.settings_json()? else {
@@ -147,7 +331,7 @@ impl Database {
             .optional()?)
     }
 
-    /// 保存された文字起こしのモデルが gpt-transcribe でなければ、その項目だけを置き換えて保存する。
+    /// OpenAI の文字起こしモデルが gpt-transcribe でなければ、その項目だけを置き換える。
     /// トランザクションの中で読み直す。失敗したときは書き込まずにエラーを返す。
     /// 呼び出し側は、そのエラーをログに残し、正規化済みの設定で読み込みを続ける。
     fn migrate_unsupported_transcription_model(&self) -> Result<()> {
@@ -173,7 +357,7 @@ impl Database {
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
-        let settings = settings.normalized();
+        let settings = settings.validated()?;
         let json = serde_json::to_string(&settings)?;
         self.conn().execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -517,6 +701,8 @@ mod tests {
         for raw in [
             "{broken-json",
             r#"{"transcriptionModel":"whisper-1","autoUpdate":"yes"}"#,
+            r#"{"transcriptionProvider":"openrouter","autoUpdate":"yes"}"#,
+            r#"{"transcriptionProvider":"custom","autoUpdate":"yes"}"#,
         ] {
             let db = Database::open_in_memory().unwrap();
             db.set_value(SETTINGS_KEY, raw).unwrap();
@@ -528,5 +714,185 @@ mod tests {
                 "保存値は書き換えない: {raw}"
             );
         }
+    }
+
+    /// 接続先の選択肢（openai・openrouter・custom）の保存・読み込みと、SET-008 の対象範囲を確かめる。
+    // [SET-001][SET-004][SET-008][SET-021][IPC-004]
+    #[test]
+    fn transcription_provider_settings_and_migration_scope() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.transcription_provider, TranscriptionProvider::OpenAi);
+        assert_eq!(defaults.transcription_base_url, "");
+        assert_eq!(defaults.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+
+        // 古い設定（transcriptionProvider なし）は OpenAI として読み込まれる
+        let db = Database::open_in_memory().unwrap();
+        db.set_value(SETTINGS_KEY, r#"{"language":"ja","transcriptionModel":"gpt-transcribe"}"#)
+            .unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_provider, TranscriptionProvider::OpenAi);
+        assert_eq!(loaded.transcription_base_url, "");
+        assert_eq!(loaded.transcription_model, "gpt-transcribe");
+
+        // OpenRouter: 空のモデルは初期値 openai/gpt-transcribe、入力したモデルはそのまま保存・読み込みされ SET-008 で書き換わらない
+        let saved = db
+            .save_settings(Settings {
+                transcription_provider: TranscriptionProvider::OpenRouter,
+                transcription_model: "  ".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.transcription_provider, TranscriptionProvider::OpenRouter);
+        assert_eq!(saved.transcription_model, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL);
+
+        let saved = db
+            .save_settings(Settings {
+                transcription_provider: TranscriptionProvider::OpenRouter,
+                transcription_model: " openai/whisper-large-v3 ".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.transcription_model, "openai/whisper-large-v3");
+        let raw_before = db.get_value(SETTINGS_KEY).unwrap();
+        let reloaded = db.load_settings().unwrap();
+        assert_eq!(reloaded.transcription_provider, TranscriptionProvider::OpenRouter);
+        assert_eq!(reloaded.transcription_model, "openai/whisper-large-v3");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), raw_before, "OpenRouter のモデルは書き換えない");
+
+        // その他（OpenAI 互換）: URL は正規化され、モデル名は SET-008 で書き換わらない
+        let saved = db
+            .save_settings(Settings {
+                transcription_provider: TranscriptionProvider::Custom,
+                transcription_base_url: " https://API.Example.com/v1/audio/transcriptions/ ".into(),
+                transcription_model: " custom-stt-v2 ".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.transcription_provider, TranscriptionProvider::Custom);
+        assert_eq!(saved.transcription_base_url, "https://api.example.com/v1");
+        assert_eq!(saved.transcription_model, "custom-stt-v2");
+        let raw_custom = db.get_value(SETTINGS_KEY).unwrap();
+        let reloaded = db.load_settings().unwrap();
+        assert_eq!(reloaded.transcription_provider, TranscriptionProvider::Custom);
+        assert_eq!(reloaded.transcription_base_url, "https://api.example.com/v1");
+        assert_eq!(reloaded.transcription_model, "custom-stt-v2");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), raw_custom, "その他のモデルは書き換えない");
+
+        // OpenAI を明示した設定で gpt-transcribe でないモデルは SET-008 で移す
+        db.set_value(
+            SETTINGS_KEY,
+            r#"{"transcriptionProvider":"openai","transcriptionModel":"whisper-1"}"#,
+        )
+        .unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.transcription_provider, TranscriptionProvider::OpenAi);
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+        let stored: serde_json::Value =
+            serde_json::from_str(&db.get_value(SETTINGS_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(stored["transcriptionModel"], DEFAULT_TRANSCRIPTION_MODEL);
+    }
+
+    /// 「その他（OpenAI 互換）」の接続先 URL とモデル名の検証と正規化を確かめる。
+    // [SET-021][SEC-005]
+    #[test]
+    fn custom_base_url_validation_and_normalization() {
+        for (input, expected, origin) in [
+            ("https://api.example.com/v1", "https://api.example.com/v1", "https://api.example.com"),
+            ("https://api.example.com/v1/", "https://api.example.com/v1", "https://api.example.com"),
+            ("https://api.example.com/v1///", "https://api.example.com/v1", "https://api.example.com"),
+            (" https://API.Example.com:443/v1/ ", "https://api.example.com/v1", "https://api.example.com"),
+            ("https://api.example.com:8443/v1/", "https://api.example.com:8443/v1", "https://api.example.com:8443"),
+            ("https://api.example.com/", "https://api.example.com", "https://api.example.com"),
+            (
+                "https://api.example.com/v1/audio/transcriptions",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                "https://api.example.com/v1/audio/transcriptions/",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                "https://api.example.com/audio/transcriptions",
+                "https://api.example.com",
+                "https://api.example.com",
+            ),
+        ] {
+            assert_eq!(normalize_custom_base_url(input).unwrap(), expected, "{input}");
+            assert_eq!(custom_base_url_origin(input).as_deref(), Some(origin), "{input}");
+        }
+
+        let too_long = format!("https://api.example.com/{}", "a".repeat(CUSTOM_URL_MAX_LEN));
+        for invalid in [
+            "",
+            "   ",
+            "http://api.example.com/v1",
+            "http://127.0.0.1:8080/v1",
+            "file:///etc/passwd",
+            "ftp://api.example.com/v1",
+            "api.example.com/v1",
+            "https://",
+            "https:///v1",
+            "https://user@api.example.com/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://@api.example.com/v1",
+            "https://api.example.com/v1?key=1",
+            "https://api.example.com/v1?",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1#",
+            "https://api.example.com/v1 path",
+            "https://api.example.com/v1\u{0007}",
+            "https://evil.example\\@good.example/v1",
+            too_long.as_str(),
+        ] {
+            assert!(normalize_custom_base_url(invalid).is_err(), "通ってしまった: {invalid:?}");
+            assert_eq!(custom_base_url_origin(invalid), None, "{invalid:?}");
+        }
+
+        // その他で URL 不正またはモデル空のときは保存を断る
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(
+            db.save_settings(Settings {
+                transcription_provider: TranscriptionProvider::Custom,
+                transcription_base_url: "http://example.com/v1".into(),
+                transcription_model: "whisper-1".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string(),
+            MSG_INVALID_CUSTOM_URL
+        );
+        assert_eq!(
+            db.save_settings(Settings {
+                transcription_provider: TranscriptionProvider::Custom,
+                transcription_base_url: "https://api.example.com/v1".into(),
+                transcription_model: "  ".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string(),
+            MSG_MISSING_CUSTOM_MODEL
+        );
+        // 断ったときは設定を書き込まない
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), None);
+    }
+
+    /// 保存された接続先が 3 種以外のときは OpenAI に置き換えず、設定の読み込みの失敗とする。
+    // [SET-021]
+    #[test]
+    fn unknown_transcription_provider_fails_to_load_without_fallback() {
+        let db = Database::open_in_memory().unwrap();
+        let stored = r#"{"transcriptionProvider":"future-provider","transcriptionModel":"future-model"}"#;
+        db.set_value(SETTINGS_KEY, stored).unwrap();
+
+        let err = db.load_settings().unwrap_err();
+        assert!(matches!(err, CoreError::Serde(_)), "{err:?}");
+        assert_eq!(err.diagnostic().kind, crate::error::ErrorKind::InvalidJson);
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(stored),
+            "失敗時に保存済みの JSON を書き換えない"
+        );
     }
 }

@@ -145,6 +145,8 @@ impl From<std::io::ErrorKind> for IoErrorKind {
 #[serde(rename_all = "camelCase")]
 pub enum ServiceName {
     Openai,
+    Openrouter,
+    Custom,
     Anthropic,
     Github,
     LogIntake,
@@ -154,6 +156,8 @@ impl ServiceName {
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "OpenAI" | "openai" => Some(Self::Openai),
+            "OpenRouter" | "openrouter" => Some(Self::Openrouter),
+            "OpenAI 互換 API" | "custom" => Some(Self::Custom),
             "Anthropic" | "anthropic" => Some(Self::Anthropic),
             "GitHub" | "github" => Some(Self::Github),
             "logIntake" => Some(Self::LogIntake),
@@ -247,6 +251,11 @@ pub enum CoreError {
         message: String,
     },
 
+    #[error("{}", invalid_response_display(*service))]
+    InvalidResponse {
+        service: ServiceName,
+    },
+
     #[error("音声デバイスのエラー: {0}")]
     Audio(AudioFailure),
 
@@ -301,6 +310,7 @@ impl CoreError {
             },
             CoreError::Secret(_) => ErrorDiagnostic::new(ErrorKind::SecretStore),
             CoreError::Http(failure) => ErrorDiagnostic {
+                service: failure.service,
                 status: failure.status,
                 os_error: failure.os_error,
                 ..ErrorDiagnostic::new(failure.kind)
@@ -311,6 +321,10 @@ impl CoreError {
                 service: ServiceName::from_label(service),
                 status: Some(*status),
                 ..ErrorDiagnostic::new(ErrorKind::Api)
+            },
+            CoreError::InvalidResponse { service } => ErrorDiagnostic {
+                service: Some(*service),
+                ..ErrorDiagnostic::new(ErrorKind::InvalidJson)
             },
             CoreError::Audio(failure) => {
                 let kind = if failure.message == crate::audio::capture::MSG_MIC_ACCESS_DENIED {
@@ -348,6 +362,25 @@ impl CoreError {
         CoreError::Http(HttpFailure {
             message: message.into(),
             kind,
+            service: None,
+            os_error,
+            status,
+        })
+    }
+
+    /// 特定のサービスへの通信エラー。画面の文にはサービス名を添え、ログには固定のサービス区分を残す。
+    pub fn http_for_service(
+        service_label: &'static str,
+        service_name: ServiceName,
+        err: reqwest::Error,
+    ) -> Self {
+        let (kind, os_error, status) = classify_reqwest(&err);
+        let detail = redact_api_keys(&reqwest_detail(&err));
+        let message = format!("{}（{service_label}: {detail}）", reqwest_summary(&err));
+        CoreError::Http(HttpFailure {
+            message,
+            kind,
+            service: Some(service_name),
             os_error,
             status,
         })
@@ -384,6 +417,7 @@ impl CoreError {
 pub struct HttpFailure {
     message: String,
     pub kind: ErrorKind,
+    pub service: Option<ServiceName>,
     pub os_error: Option<i32>,
     pub status: Option<u16>,
 }
@@ -507,6 +541,19 @@ pub fn redact_api_keys(text: &str) -> String {
         index += c.len_utf8();
     }
     out
+}
+
+fn invalid_response_display(service: ServiceName) -> &'static str {
+    match service {
+        ServiceName::Openai => "OpenAI の応答を読み取れませんでした",
+        ServiceName::Openrouter => "OpenRouter の応答を読み取れませんでした",
+        ServiceName::Custom => {
+            "OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください"
+        }
+        ServiceName::Anthropic => "Anthropic の応答を読み取れませんでした",
+        ServiceName::Github => "GitHub の応答を読み取れませんでした",
+        ServiceName::LogIntake => "ログの送り先の応答を読み取れませんでした",
+    }
 }
 
 fn api_display(service: &str, status: u16, message: &str) -> String {

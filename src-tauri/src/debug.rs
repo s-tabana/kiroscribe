@@ -8,7 +8,8 @@ use std::path::Path;
 use chrono::{DateTime, Local};
 use kiroscribe_core::debug_bundle::{self, BundleInput, Environment, SafeSettings};
 use kiroscribe_core::debug_log::{self, format_ms, DebugLog, LogEvent, VERBOSE_MS};
-use kiroscribe_core::secrets::api_key_status;
+use kiroscribe_core::secrets::api_key_status_for_origin;
+use kiroscribe_core::settings::custom_base_url_origin;
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::Database;
 use serde::Serialize;
@@ -82,7 +83,7 @@ pub fn record(app: &AppHandle, event: LogEvent) {
     }
 }
 
-/// 設定を読み込む。文字起こしモデルの移行書き込みに失敗したときは、
+/// 設定を読み込む。OpenAI の文字起こしモデルの移行書き込みに失敗したときは、
 /// 読み込みを続けつつエラー分類だけをデバッグ用のログに記録する（SET-008）。
 pub fn load_settings(
     app: &AppHandle,
@@ -166,7 +167,10 @@ pub fn write_debug_log(app: AppHandle, level: String, event: String, fields: Opt
 fn environment(app: &AppHandle) -> Environment {
     let state = app.state::<AppState>();
     let settings = load_settings(app, &state.db()).ok();
-    let keys = api_key_status(state.secrets.as_ref()).ok();
+    let custom_origin = settings
+        .as_ref()
+        .and_then(|s| custom_base_url_origin(&s.transcription_base_url));
+    let keys = api_key_status_for_origin(state.secrets.as_ref(), custom_origin.as_deref()).ok();
     let now = now_ms();
     Environment {
         app_version: app.package_info().version.to_string(),

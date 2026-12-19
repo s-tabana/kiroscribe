@@ -6,11 +6,12 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use kiroscribe_core::e2e as core;
+use kiroscribe_core::error::{CoreError, Result as CoreResult};
 use kiroscribe_core::meetings::MeetingEvent;
 use kiroscribe_core::secrets::{MemorySecretStore, Provider, SecretStore};
 use kiroscribe_core::settings::Settings;
@@ -272,6 +273,16 @@ async fn start_server(api: Arc<Api>) -> MockServer {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(path("/openrouter/v1/audio/transcriptions"))
+        .respond_with(Transcription(api.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/custom/v1/audio/transcriptions"))
+        .respond_with(Transcription(api.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .and(path("/anthropic/v1/messages"))
         .respond_with(Claude(api.clone()))
         .mount(&server)
@@ -402,6 +413,8 @@ pub(super) fn fixture() -> &'static Fixture {
         let dir = work_dir();
         let config = core::Config {
             openai_base_url: Some(format!("{server_uri}/openai/v1")),
+            openrouter_base_url: Some(format!("{server_uri}/openrouter/v1")),
+            custom_transcription_base_url: Some(format!("{server_uri}/custom/v1")),
             anthropic_base_url: Some(format!("{server_uri}/anthropic/v1")),
             github_raw_base_url: Some(format!("{server_uri}/raw")),
             github_api_base_url: Some(format!("{server_uri}/api")),
@@ -490,6 +503,32 @@ pub(super) fn record_events(app: &tauri::App<MockRuntime>) -> Events {
     events
 }
 
+struct TestSecretStore {
+    inner: MemorySecretStore,
+    fail_custom_delete: Arc<AtomicBool>,
+}
+
+impl SecretStore for TestSecretStore {
+    fn get(&self, provider: Provider) -> CoreResult<Option<String>> {
+        self.inner.get(provider)
+    }
+
+    fn set(&self, provider: Provider, value: &str) -> CoreResult<()> {
+        self.inner.set(provider, value)
+    }
+
+    fn delete(&self, provider: Provider) -> CoreResult<()> {
+        if provider == Provider::Custom && self.fail_custom_delete.load(Ordering::SeqCst) {
+            return Err(CoreError::Secret("テスト用の削除失敗".into()));
+        }
+        self.inner.delete(provider)
+    }
+
+    fn description(&self) -> &'static str {
+        self.inner.description()
+    }
+}
+
 /// テスト 1 件ぶんの模擬のアプリ: 製品と同じコマンドと状態を、模擬のランタイムの上に用意したもの。
 /// データベースはメモリの上、API キーはメモリの上のストアに置く（テストごとに別）。
 pub(super) struct Harness {
@@ -497,6 +536,7 @@ pub(super) struct Harness {
     pub app: tauri::App<MockRuntime>,
     pub window: WebviewWindow<MockRuntime>,
     events: Events,
+    fail_custom_delete: Arc<AtomicBool>,
     first_request: usize,
     // 最後に手放す（アプリを片づけ終えるまで、次のテストを始めない）
     _serial: MutexGuard<'static, ()>,
@@ -520,9 +560,13 @@ impl Harness {
     pub fn with_endpoint(update_path: &str) -> Self {
         let (fixture, serial) = exclusive();
         let (app, window) = mock_app(&format!("{}{update_path}", fixture.server_uri));
+        let fail_custom_delete = Arc::new(AtomicBool::new(false));
         app.manage(AppState::new(
             Database::open_in_memory().unwrap(),
-            Box::new(MemorySecretStore::default()),
+            Box::new(TestSecretStore {
+                inner: MemorySecretStore::default(),
+                fail_custom_delete: fail_custom_delete.clone(),
+            }),
         ));
         // ポップアップのウィンドウは先に作っておく。模擬のランタイムはモニターの情報を返せないので、
         // ウィンドウを作る経路（表示位置の計算）は通せない。ここでは内容の差し替え（イベント）だけを確かめる
@@ -536,8 +580,13 @@ impl Harness {
             app,
             window,
             events,
+            fail_custom_delete,
             _serial: serial,
         }
+    }
+
+    pub fn set_fail_custom_delete(&self, fail: bool) {
+        self.fail_custom_delete.store(fail, Ordering::SeqCst);
     }
 
     pub fn state(&self) -> tauri::State<'_, AppState> {

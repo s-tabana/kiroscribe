@@ -1,4 +1,4 @@
-//! OpenAI の音声文字起こし API（`POST /v1/audio/transcriptions`）。
+//! 音声文字起こし API（OpenAI・OpenRouter・その他 OpenAI 互換 API の `POST /audio/transcriptions`）。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -7,6 +7,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{api_error_message, CoreError, Result};
+use crate::settings::{
+    normalize_custom_base_url, Settings, TranscriptionProvider, MSG_MISSING_CUSTOM_MODEL,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -21,11 +24,13 @@ pub trait Transcribe: Send + Sync {
 }
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// 1 回の送信を打ち切るまでの時間
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct OpenAiTranscriber {
     client: crate::http::SharedClient,
+    provider: TranscriptionProvider,
     base_url: String,
     api_key: String,
     model: String,
@@ -38,20 +43,87 @@ struct TranscriptionResponse {
     text: String,
 }
 
+fn normalize_language(language: &str) -> Option<String> {
+    Some(language.trim())
+        .filter(|l| !l.is_empty() && *l != "auto")
+        .map(str::to_string)
+}
+
 impl OpenAiTranscriber {
+    /// OpenAI（`https://api.openai.com/v1`）向けの文字起こしクライアント。
     /// `language` が "auto" または空なら言語を指定せず自動判定させる。
     pub fn new(api_key: &str, model: &str, language: &str) -> Self {
-        let language = Some(language.trim())
-            .filter(|l| !l.is_empty() && *l != "auto")
-            .map(str::to_string);
         Self {
             client: crate::http::SharedClient::new(),
-            base_url: default_base_url(),
+            provider: TranscriptionProvider::OpenAi,
+            base_url: default_openai_base_url(),
             api_key: api_key.to_string(),
             model: model.to_string(),
-            language,
+            language: normalize_language(language),
             timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// OpenRouter（`https://openrouter.ai/api/v1`）向けの文字起こしクライアント。
+    pub fn openrouter(api_key: &str, model: &str, language: &str) -> Self {
+        Self {
+            client: crate::http::SharedClient::new(),
+            provider: TranscriptionProvider::OpenRouter,
+            base_url: default_openrouter_base_url(),
+            api_key: api_key.to_string(),
+            model: model.trim().to_string(),
+            language: normalize_language(language),
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    /// その他（OpenAI 互換 API）向けの文字起こしクライアント。
+    /// `base_url` は `https://` のみ受け付け、末尾の `/` と `/audio/transcriptions` を除いて使う。
+    pub fn custom(base_url: &str, api_key: &str, model: &str, language: &str) -> Result<Self> {
+        let normalized = normalize_custom_base_url(base_url)?;
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(CoreError::Other(MSG_MISSING_CUSTOM_MODEL.into()));
+        }
+        Ok(Self {
+            client: crate::http::SharedClient::new(),
+            provider: TranscriptionProvider::Custom,
+            base_url: resolve_custom_base_url(normalized),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            language: normalize_language(language),
+            timeout: REQUEST_TIMEOUT,
+        })
+    }
+
+    /// 保存済みの設定と、その接続先用の API キーから文字起こしクライアントを作る。
+    pub fn from_settings(settings: &Settings, api_key: &str) -> Result<Self> {
+        match settings.transcription_provider {
+            TranscriptionProvider::OpenAi => Ok(Self::new(
+                api_key,
+                &settings.transcription_model,
+                &settings.language,
+            )),
+            TranscriptionProvider::OpenRouter => Ok(Self::openrouter(
+                api_key,
+                &settings.transcription_model,
+                &settings.language,
+            )),
+            TranscriptionProvider::Custom => Self::custom(
+                &settings.transcription_base_url,
+                api_key,
+                &settings.transcription_model,
+                &settings.language,
+            ),
+        }
+    }
+
+    pub fn provider(&self) -> TranscriptionProvider {
+        self.provider
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn with_base_url(mut self, base_url: &str) -> Self {
@@ -74,8 +146,16 @@ impl OpenAiTranscriber {
             .text("model", self.model.clone())
             .text("response_format", "json");
         if let Some(language) = &self.language {
-            // gpt-transcribe は言語を `languages[]` で受け取る。自動判定のときは送らない。
-            form = form.text("languages[]", language.clone());
+            match self.provider {
+                TranscriptionProvider::OpenAi => {
+                    // OpenAI の gpt-transcribe は言語を `languages[]` で受け取る。自動判定のときは送らない。
+                    form = form.text("languages[]", language.clone());
+                }
+                TranscriptionProvider::OpenRouter | TranscriptionProvider::Custom => {
+                    // OpenRouter と OpenAI 互換 API には言語を `language` で 1 つだけ送る。自動判定のときは送らない。
+                    form = form.text("language", language.clone());
+                }
+            }
         }
         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
             form = form.text("prompt", prompt);
@@ -88,17 +168,30 @@ impl OpenAiTranscriber {
             .multipart(form)
             .timeout(self.timeout)
             .send()
-            .await?;
+            .await
+            .map_err(|err| {
+                CoreError::http_for_service(
+                    self.provider.label(),
+                    self.provider.service_name(),
+                    err,
+                )
+            })?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = response.text().await.map_err(|err| {
+            CoreError::http_for_service(self.provider.label(), self.provider.service_name(), err)
+        })?;
         if !status.is_success() {
             return Err(CoreError::Api {
-                service: "OpenAI",
+                service: self.provider.label(),
                 status: status.as_u16(),
                 message: api_error_message(&body),
             });
         }
-        let parsed: TranscriptionResponse = serde_json::from_str(&body)?;
+        let parsed: TranscriptionResponse = serde_json::from_str(&body).map_err(|_| {
+            CoreError::InvalidResponse {
+                service: self.provider.service_name(),
+            }
+        })?;
         Ok(parsed.text)
     }
 }
@@ -113,13 +206,31 @@ impl Transcribe for OpenAiTranscriber {
     }
 }
 
-/// 接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
-fn default_base_url() -> String {
+/// OpenAI の接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
+fn default_openai_base_url() -> String {
     #[cfg(feature = "e2e")]
     if let Some(url) = crate::e2e::openai_base_url() {
         return url;
     }
     OPENAI_BASE_URL.to_string()
+}
+
+/// OpenRouter の接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
+fn default_openrouter_base_url() -> String {
+    #[cfg(feature = "e2e")]
+    if let Some(url) = crate::e2e::openrouter_base_url() {
+        return url;
+    }
+    OPENROUTER_BASE_URL.to_string()
+}
+
+/// その他（OpenAI 互換）の接続先。E2E テスト用のビルド（feature `e2e`）で作業フォルダを使っている間だけ差し替える。
+fn resolve_custom_base_url(normalized: String) -> String {
+    #[cfg(feature = "e2e")]
+    if let Some(url) = crate::e2e::custom_transcription_base_url() {
+        return url;
+    }
+    normalized
 }
 
 /// 無音や雑音に対して音声認識モデルが出しがちな定型文。これだけの結果は捨てる。
@@ -616,6 +727,276 @@ mod tests {
             assert_eq!(serialized, serde_json::Value::String(expected.to_string()));
             let deserialized: TranscriptDrop = serde_json::from_value(serialized).unwrap();
             assert_eq!(deserialized, reason);
+        }
+    }
+
+    // [TRN-008][TRN-009][ERR-003][SEC-004]
+    #[tokio::test]
+    async fn openrouter_and_custom_send_singular_language_and_provider_label() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "こんにちは"})),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let base = format!("{}/v1", server.uri());
+
+        // 1. OpenRouter（言語指定あり）: language を 1 件だけ送り、languages[] は送らない
+        let or_ja = OpenAiTranscriber::openrouter("sk-or-test", "openai/gpt-transcribe", "ja")
+            .with_base_url(&base);
+        assert_eq!(or_ja.provider(), TranscriptionProvider::OpenRouter);
+        assert_eq!(or_ja.transcribe(b"RIFFfake".to_vec(), Some("文脈".into())).await.unwrap(), "こんにちは");
+
+        // 2. OpenRouter（自動判定）: language も languages[] も送らない
+        let or_auto = OpenAiTranscriber::openrouter("sk-or-test", "openai/whisper-large-v3", "auto")
+            .with_base_url(&base);
+        assert_eq!(or_auto.transcribe(b"RIFFfake".to_vec(), None).await.unwrap(), "こんにちは");
+
+        // 3. その他（言語指定あり）: /audio/transcriptions 付き URL を正規化して language を 1 件だけ送る
+        let custom_en = OpenAiTranscriber::custom(
+            "https://api.example.com/v1/audio/transcriptions/",
+            "sk-custom-test",
+            "whisper-large-v3",
+            "en",
+        )
+        .unwrap();
+        assert_eq!(custom_en.provider(), TranscriptionProvider::Custom);
+        assert_eq!(custom_en.base_url(), "https://api.example.com/v1");
+        assert_eq!(
+            custom_en.with_base_url(&base).transcribe(b"RIFFfake".to_vec(), None).await.unwrap(),
+            "こんにちは"
+        );
+
+        // 4. その他（自動判定）: どちらも送らない
+        let custom_auto = OpenAiTranscriber::custom(
+            "https://api.example.com/v1",
+            "sk-custom-test",
+            "whisper-large-v3",
+            "auto",
+        )
+        .unwrap()
+        .with_base_url(&base);
+        assert_eq!(custom_auto.transcribe(b"RIFFfake".to_vec(), None).await.unwrap(), "こんにちは");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+
+        let body0 = String::from_utf8_lossy(&requests[0].body);
+        assert_eq!(requests[0].headers.get("authorization").unwrap(), "Bearer sk-or-test");
+        assert!(body0.contains("openai/gpt-transcribe"));
+        assert_eq!(form_field_count(&body0, "language"), 1);
+        assert_eq!(form_field_count(&body0, "languages[]"), 0);
+        assert!(body0.contains("文脈"));
+
+        let body1 = String::from_utf8_lossy(&requests[1].body);
+        assert!(body1.contains("openai/whisper-large-v3"));
+        assert_eq!(form_field_count(&body1, "language"), 0);
+        assert_eq!(form_field_count(&body1, "languages[]"), 0);
+
+        let body2 = String::from_utf8_lossy(&requests[2].body);
+        assert_eq!(requests[2].headers.get("authorization").unwrap(), "Bearer sk-custom-test");
+        assert!(body2.contains("whisper-large-v3"));
+        assert_eq!(form_field_count(&body2, "language"), 1);
+        assert_eq!(form_field_count(&body2, "languages[]"), 0);
+
+        let body3 = String::from_utf8_lossy(&requests[3].body);
+        assert_eq!(form_field_count(&body3, "language"), 0);
+        assert_eq!(form_field_count(&body3, "languages[]"), 0);
+
+        // エラー文に選んだ接続先名が入る
+        let err_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": { "code": 401, "message": "Invalid key" }
+            })))
+            .mount(&err_server)
+            .await;
+
+        let err_or = OpenAiTranscriber::openrouter("sk-or-bad", "openai/gpt-transcribe", "ja")
+            .with_base_url(&err_server.uri())
+            .transcribe(b"RIFFfake".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert!(err_or.to_string().starts_with("OpenRouter の API キーが正しくないか、権限がありません（HTTP 401"), "{err_or}");
+        assert_eq!(err_or.diagnostic().service, Some(crate::error::ServiceName::Openrouter));
+
+        let err_custom = OpenAiTranscriber::custom("https://api.example.com/v1", "sk-bad", "m", "ja")
+            .unwrap()
+            .with_base_url(&err_server.uri())
+            .transcribe(b"RIFFfake".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert!(err_custom.to_string().starts_with("OpenAI 互換 API の API キーが正しくないか、権限がありません（HTTP 401"), "{err_custom}");
+        assert_eq!(err_custom.diagnostic().service, Some(crate::error::ServiceName::Custom));
+    }
+
+    // [SEC-004][TRN-008]
+    #[tokio::test]
+    async fn redirects_with_api_key_are_not_followed() {
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "漏えい"})))
+            .mount(&target)
+            .await;
+
+        for status in [301, 302, 307, 308] {
+            let source = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/audio/transcriptions", target.uri())),
+                )
+                .expect(1)
+                .mount(&source)
+                .await;
+
+            let t = OpenAiTranscriber::openrouter("sk-or-secret", "openai/gpt-transcribe", "ja")
+                .with_base_url(&source.uri());
+            let err = t.transcribe(b"RIFFfake".to_vec(), None).await.unwrap_err();
+            assert!(
+                matches!(err, CoreError::Api { service: "OpenRouter", status: s, .. } if s == status),
+                "status {status}: {err:?}"
+            );
+        }
+        assert!(
+            target.received_requests().await.unwrap().is_empty(),
+            "別ホストのリダイレクト先へキー付き要求を送っている"
+        );
+    }
+
+    /// 応答が JSON でないときは、接続先名入りの文（「その他」は URL 確認案内付き）にし、
+    /// 診断に接続先の区分を付け、URL・ホスト名・応答の本文は文にもログにも入れない。再試行もしない。
+    // [ERR-003][ERR-006][TRN-008][LOG-007][LOG-009]
+    #[tokio::test]
+    async fn non_json_response_reports_provider_without_leaking_url_or_body() {
+        use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};
+        use crate::error::{ErrorDiagnostic, ErrorKind, ServiceName};
+        use crate::retry::{is_retryable, retry_async, RetryPolicy};
+
+        let html_body = "<html><title>secret-gateway.internal</title><body>sk-secret-body-token</body></html>";
+        let missing_text_body = r#"{"ok":true,"host":"secret-gateway.internal"}"#;
+
+        let cases = [
+            (
+                TranscriptionProvider::OpenAi,
+                ServiceName::Openai,
+                "openai",
+                "OpenAI の応答を読み取れませんでした",
+            ),
+            (
+                TranscriptionProvider::OpenRouter,
+                ServiceName::Openrouter,
+                "openrouter",
+                "OpenRouter の応答を読み取れませんでした",
+            ),
+            (
+                TranscriptionProvider::Custom,
+                ServiceName::Custom,
+                "custom",
+                "OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください",
+            ),
+        ];
+
+        for body in [html_body, missing_text_body] {
+            for (provider, expected_service, expected_service_str, expected_message) in cases {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path("/audio/transcriptions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let transcriber = match provider {
+                    TranscriptionProvider::OpenAi => {
+                        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
+                    }
+                    TranscriptionProvider::OpenRouter => {
+                        OpenAiTranscriber::openrouter("sk-or-test", "openai/gpt-transcribe", "ja")
+                    }
+                    TranscriptionProvider::Custom => OpenAiTranscriber::custom(
+                        "https://custom-secret.example.com/v1",
+                        "sk-custom-test",
+                        "custom-model",
+                        "ja",
+                    )
+                    .unwrap(),
+                }
+                .with_base_url(&server.uri());
+
+                let policy = RetryPolicy {
+                    max_attempts: 4,
+                    base_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(2),
+                };
+                let err = retry_async(
+                    &policy,
+                    || transcriber.transcribe(b"RIFFfake".to_vec(), None),
+                    |_, _| panic!("JSON でない応答は再試行しない"),
+                )
+                .await
+                .unwrap_err();
+
+                assert!(!is_retryable(&err), "{provider:?}");
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+                let message = err.to_string();
+                assert_eq!(message, expected_message, "{provider:?}");
+                for forbidden in [
+                    "custom-secret.example.com",
+                    "secret-gateway.internal",
+                    "sk-secret-body-token",
+                    "<html>",
+                    &server.uri(),
+                ] {
+                    assert!(
+                        !message.contains(forbidden),
+                        "エラー文に禁止文字列が含まれています ({provider:?}): {forbidden} in {message}"
+                    );
+                }
+
+                let diag = ErrorDiagnostic::from_core(&err);
+                assert_eq!(diag.kind, ErrorKind::InvalidJson, "{provider:?}");
+                assert_eq!(diag.service, Some(expected_service), "{provider:?}");
+                assert_eq!(diag.status, None, "{provider:?}");
+
+                let dir = tempfile::tempdir().unwrap();
+                let log = DebugLog::open(dir.path()).unwrap();
+                log.record(LogEvent::TranscriptionFailed {
+                    note_id: SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111"),
+                    ms: 42,
+                    bytes: 128,
+                    attempt: 1,
+                    max_attempts: 4,
+                    will_retry: false,
+                    diagnostic: diag,
+                });
+                let files = log.files();
+                let log_text = std::fs::read_to_string(&files[0]).unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(log_text.lines().next().unwrap()).unwrap();
+                assert_eq!(parsed["event"], "transcription.failed");
+                assert_eq!(parsed["fields"]["kind"], "invalidJson");
+                assert_eq!(parsed["fields"]["service"], expected_service_str);
+                assert_eq!(parsed["fields"]["willRetry"], false);
+                for forbidden in [
+                    "custom-secret.example.com",
+                    "secret-gateway.internal",
+                    "sk-secret-body-token",
+                    "<html>",
+                    "custom-model",
+                ] {
+                    assert!(
+                        !log_text.contains(forbidden),
+                        "ログに禁止文字列が含まれています ({provider:?}): {forbidden}"
+                    );
+                }
+            }
         }
     }
 }

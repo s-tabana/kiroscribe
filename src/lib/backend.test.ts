@@ -129,6 +129,38 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     expect(
       classifyCommandError("OpenAI の API キーが正しくないか、権限がありません（HTTP 401: 詳細）"),
     ).toBe("authError");
+    expect(
+      classifyCommandError("OpenRouter の API キーが正しくないか、権限がありません（HTTP 401: 詳細）"),
+    ).toBe("authError");
+    expect(
+      classifyCommandError("OpenAI 互換 API の API キーが正しくないか、権限がありません（HTTP 403: 詳細）"),
+    ).toBe("authError");
+    expect(classifyCommandError("OpenRouter の利用上限に達しました。しばらく待ってから試してください（HTTP 429: 詳細）")).toBe(
+      "rateLimit",
+    );
+    expect(classifyCommandError("OpenAI 互換 API がエラーを返しました（HTTP 500）: 詳細")).toBe("apiError");
+    expect(classifyCommandError("OpenAI の応答を読み取れませんでした")).toBe("apiError");
+    expect(classifyCommandError("OpenRouter の応答を読み取れませんでした")).toBe("apiError");
+    expect(
+      classifyCommandError("OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください"),
+    ).toBe("apiError");
+    expect(
+      classifyCommandError(
+        "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 詳細）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください",
+      ),
+    ).toBe("secretStore");
+    expect(classifyCommandError("API キーが設定されていません（OpenRouter）。設定画面から入力してください")).toBe(
+      "missingApiKey",
+    );
+    expect(
+      classifyCommandError(
+        "接続先 URL は https:// で始まる有効な URL を入力してください（ユーザー名・パスワード・クエリ・フラグメントは含められません）",
+      ),
+    ).toBe("invalidInput");
+    expect(classifyCommandError("文字起こしのモデル名を入力してください")).toBe("invalidInput");
+    expect(classifyCommandError("接続先 URL を保存してから、OpenAI 互換 API のキーを保存してください")).toBe(
+      "invalidInput",
+    );
     expect(classifyCommandError("ログを送れませんでした: 提出が多すぎます。1 時間ほど待ってください（HTTP 429）")).toBe(
       "rateLimit",
     );
