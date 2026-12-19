@@ -1199,6 +1199,10 @@ impl SlackWatcher {
         self.room = Some(kept.clone());
         self.last_line = Some(kept);
         self.join_at_ms = Some(at_ms);
+        // 再検索で読み直した過去の参加行では、マイクの継続時間を消さない。
+        if self.caught_up {
+            self.mic_since_ms = None;
+        }
     }
 
     fn switch_to_mic(&mut self, reason: SlackFallbackReason, flags: &mut PollFlags) {
@@ -1211,7 +1215,6 @@ impl SlackWatcher {
         flags.switched = Some(reason);
     }
 
-    /// 古い参加の行を読み直しても、全行を読んだ後の参加状態で継続時間を判定する。
     fn consider_mic(
         &mut self,
         now_ms: i64,
