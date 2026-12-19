@@ -1579,6 +1579,7 @@ mod tests {
 
         // 失敗した確認（begin_check だけで結果が記録されない）のあとは 30 分後に試す
         assert!(tracker.begin_check(0).is_some());
+        assert!(!tracker.check_due(20_000), "手動確認後は起動の 20 秒後に再確認しない");
         assert!(!tracker.check_due(29 * 60 * 1000));
         assert!(tracker.check_due(30 * 60 * 1000));
 
@@ -1589,7 +1590,7 @@ mod tests {
         assert!(tracker.check_due(0), "時計が戻されても確認が止まらない");
     }
 
-    // [UPD-014][UPD-015][UPD-032]
+    // [UPD-001][UPD-014][UPD-015][UPD-032]
     #[test]
     fn install_needs_a_found_update_and_runs_one_at_a_time() {
         let mut tracker = Tracker::<&str>::default();
@@ -1612,6 +1613,10 @@ mod tests {
         let status = tracker.abort_install();
         assert_eq!(status.phase, UpdatePhase::Idle);
         assert_eq!(status.available, Some(available("0.3.0")));
+
+        // 更新中に終わった確認の結果は使わず、その開始から 30 分後に再確認する。
+        assert!(!tracker.check_due(1_500 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(1_500 + RETRY_INTERVAL_MS));
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
