@@ -295,17 +295,27 @@ fn with_supported_transcription_model(json: &str) -> Result<String> {
 }
 
 impl Database {
-    pub fn load_settings(&self) -> Result<Settings> {
+    /// 設定を読み込む。OpenAI の文字起こしモデルの移行書き込みに失敗したときは、
+    /// 保存値を変えずに正規化済みの設定と移行失敗のエラーを返す。
+    pub fn load_settings_with_migration_error(&self) -> Result<(Settings, Option<CoreError>)> {
         let Some(json) = self.settings_json()? else {
-            return Ok(Settings::default());
+            return Ok((Settings::default(), None));
         };
         let settings = serde_json::from_str::<Settings>(&json)?.normalized();
-        if stored_transcription_model_is_unsupported(&json) {
-            if let Err(err) = self.migrate_unsupported_transcription_model() {
-                eprintln!(
-                    "文字起こしのモデルを {DEFAULT_TRANSCRIPTION_MODEL} へ移して保存できませんでした。次に設定を保存するときに書き込みます: {err}"
-                );
-            }
+        let migration_error = if stored_transcription_model_is_unsupported(&json) {
+            self.migrate_unsupported_transcription_model().err()
+        } else {
+            None
+        };
+        Ok((settings, migration_error))
+    }
+
+    pub fn load_settings(&self) -> Result<Settings> {
+        let (settings, migration_error) = self.load_settings_with_migration_error()?;
+        if let Some(err) = migration_error {
+            eprintln!(
+                "文字起こしのモデルを {DEFAULT_TRANSCRIPTION_MODEL} へ移して保存できませんでした。次に設定を保存するときに書き込みます: {err}"
+            );
         }
         Ok(settings)
     }
@@ -321,7 +331,7 @@ impl Database {
             .optional()?)
     }
 
-    /// 保存された文字起こしのモデルが gpt-transcribe でなければ、その項目だけを置き換えて保存する。
+    /// OpenAI の文字起こしモデルが gpt-transcribe でなければ、その項目だけを置き換える。
     /// トランザクションの中で読み直す。失敗したときは書き込まずにエラーを返す。
     /// 呼び出し側は、そのエラーをログに残し、正規化済みの設定で読み込みを続ける。
     fn migrate_unsupported_transcription_model(&self) -> Result<()> {
@@ -629,10 +639,18 @@ mod tests {
                  END;",
             )
             .unwrap();
-        let loaded = db.load_settings().unwrap();
+        let (loaded, migration_error) = db.load_settings_with_migration_error().unwrap();
+        assert!(db.conn().is_autocommit(), "移行書き込みの失敗後にトランザクションが戻っている");
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
         assert_eq!(loaded.my_name, "田花");
+        assert!(migration_error.is_some(), "移行書き込みの失敗が返る");
+        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+
+        // 通常の load_settings も引き続き設定を返す
+        let loaded = db.load_settings().unwrap();
+        assert!(db.conn().is_autocommit(), "load_settings の直後もトランザクションが残らない");
+        assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
 
         db.conn().execute_batch("DROP TRIGGER settings_app_update_fails;").unwrap();
@@ -674,6 +692,28 @@ mod tests {
         assert_eq!(db.load_settings().unwrap().claude_model, "claude-sonnet-5-5");
         let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
         assert!(!stored.contains("whisper-1"), "{stored}");
+    }
+
+    /// 壊れた JSON や型の合わない保存値は書き換えず、読み込みを失敗させる。
+    // [SET-008]
+    #[test]
+    fn invalid_settings_json_fails_without_rewriting_stored_value() {
+        for raw in [
+            "{broken-json",
+            r#"{"transcriptionModel":"whisper-1","autoUpdate":"yes"}"#,
+            r#"{"transcriptionProvider":"openrouter","autoUpdate":"yes"}"#,
+            r#"{"transcriptionProvider":"custom","autoUpdate":"yes"}"#,
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            db.set_value(SETTINGS_KEY, raw).unwrap();
+            assert!(db.load_settings().is_err(), "{raw}");
+            assert!(db.conn().is_autocommit(), "{raw}");
+            assert_eq!(
+                db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+                Some(raw),
+                "保存値は書き換えない: {raw}"
+            );
+        }
     }
 
     /// 接続先の選択肢（openai・openrouter・custom）の保存・読み込みと、SET-008 の対象範囲を確かめる。

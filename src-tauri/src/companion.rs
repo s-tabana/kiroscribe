@@ -477,7 +477,7 @@ pub fn rebuild_search_index(
     state: State<'_, AppState>,
     companion: State<'_, CompanionState>,
 ) -> CmdResult<IndexStatus> {
-    let settings = state.db().load_settings()?;
+    let settings = crate::debug::load_settings(&app, &state.db())?;
     let rebuilt = if settings.companion { companion.indexer.rebuild() } else { None };
     let status = rebuilt.ok_or_else(|| CommandError("会議の相棒がオフのときは、索引を作り直せません".into()))?;
     // 過去のノートも、両方がオンなら入れ直す

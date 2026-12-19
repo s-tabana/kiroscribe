@@ -1841,4 +1841,145 @@ mod tests {
         assert!(matches!(action, WindowAction::None));
         assert!(log.is_none());
     }
+
+    /// OS の閉じる操作で閉じたあとも、回数上限の前後を問わず、見つからなかっただけでは再表示せず、
+    /// 新着の資料が見つかると自動展開せずに新着の帯として再び開く。
+    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    #[test]
+    fn external_close_reopens_as_pill_on_new_found_before_and_after_limit() {
+        // 回数上限より前に OS の閉じる操作で閉じた場合
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            1_000,
+            false,
+        );
+        state.opening = false;
+
+        let (reopen, log) = state.on_external_closed(false);
+        assert!(!reopen);
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Hidden);
+        assert_eq!(log.trigger, CompanionWindowTrigger::WindowClosed);
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                2,
+                Some(Listening::Listening),
+                vec![(1, Badge::NotFound { target: "経費精算の手順".into() })],
+            ),
+            SyncCause::Update,
+            2_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        let r1 = sample_result(2, "経費精算マニュアル_2026.docx");
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                3,
+                Some(Listening::Listening),
+                vec![
+                    (1, Badge::NotFound { target: "経費精算の手順".into() }),
+                    (2, Badge::Found { result: r1.clone() }),
+                ],
+            ),
+            SyncCause::Update,
+            3_000,
+            false,
+        );
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Pill);
+        assert_eq!(log.trigger, CompanionWindowTrigger::Found);
+        assert_eq!(log.found_count, 1);
+        match action {
+            WindowAction::Open { payload, height, .. } => {
+                assert_eq!(height, 40.0);
+                assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
+                assert!(payload.has_unread_new);
+                assert!(!payload.limit_reached);
+                assert_eq!(payload.fresh_segment_id, Some(2));
+                assert_eq!(payload.found.len(), 1);
+            }
+            _ => panic!("上限前に OS 操作で閉じた状態でも新着があれば帯として再表示されるはず"),
+        }
+        state.opening = false;
+
+        // 回数上限に達したあとに OS の閉じる操作で閉じた場合
+        let _ = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                4,
+                Some(Listening::Limit),
+                vec![
+                    (2, Badge::Found { result: r1.clone() }),
+                    (3, Badge::Searching { target: "交通費の上限".into() }),
+                    (4, Badge::Searching { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Limit,
+            4_000,
+            true,
+        );
+        let (reopen, log) = state.on_external_closed(false);
+        assert!(!reopen);
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Hidden);
+        assert_eq!(log.trigger, CompanionWindowTrigger::WindowClosed);
+
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                5,
+                Some(Listening::Limit),
+                vec![
+                    (2, Badge::Found { result: r1.clone() }),
+                    (3, Badge::Searching { target: "交通費の上限".into() }),
+                    (4, Badge::NotFound { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Update,
+            5_000,
+            false,
+        );
+        assert!(matches!(action, WindowAction::None));
+        assert!(log.is_none());
+
+        let r2 = sample_result(3, "交通費申請の手順.pdf");
+        let (action, log) = state.apply_snapshot(
+            snapshot_of(
+                "note-1",
+                6,
+                Some(Listening::Limit),
+                vec![
+                    (2, Badge::Found { result: r1 }),
+                    (3, Badge::Found { result: r2 }),
+                    (4, Badge::NotFound { target: "出張の日当の規程".into() }),
+                ],
+            ),
+            SyncCause::Update,
+            6_000,
+            false,
+        );
+        let log = log.unwrap();
+        assert_eq!(log.state, CompanionWindowStateKind::Pill);
+        assert_eq!(log.trigger, CompanionWindowTrigger::Found);
+        assert_eq!(log.found_count, 2);
+        match action {
+            WindowAction::Open { payload, height, .. } => {
+                assert_eq!(height, 40.0);
+                assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
+                assert!(payload.has_unread_new);
+                assert!(payload.limit_reached);
+                assert_eq!(payload.fresh_segment_id, Some(3));
+                assert_eq!(payload.found.len(), 2);
+                assert_eq!(payload.found[0].segment_id, 3);
+            }
+            _ => panic!("上限後に OS 操作で閉じた状態でも新着があれば帯として再表示されるはず"),
+        }
+    }
 }
