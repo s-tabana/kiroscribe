@@ -1526,13 +1526,14 @@ pub struct MeetingTracker {
     active: Option<Detection>,
     /// 自動検出でいま録音中の会議アプリ（録音セッションだけを根拠にした会議の 5 分の猶予を当てはめる対象）。
     recording_app: Option<MeetingApp>,
-    last_seen_ms: i64,
+    /// 終了の猶予の起点。
+    grace_since_ms: i64,
+    /// 時計が戻った回も、会議を検出できたかどうかで段階を区別する。
+    fading: bool,
     /// 最後に調べた時刻
     last_tick_ms: i64,
-    /// 直前に読み切れた録音セッション。
-    last_capture: Option<CaptureSignal>,
-    /// [`last_capture`] を読んだ時刻。これより [`CAPTURE_HOLD_MS`] を過ぎた一覧は使わない。
-    last_capture_at: Option<i64>,
+    /// 直前に読み切れた録音セッションと、保持期間の起点。
+    last_capture: Option<(CaptureSignal, i64)>,
     /// 直前の [`observe`] が判定に使った録音セッション。
     /// 外側の `None` は、まだ調べていないこと。内側の `None` は、分からないこと。
     judged_capture: Option<Option<CaptureSignal>>,
@@ -1547,10 +1548,10 @@ impl Default for MeetingTracker {
             candidate: None,
             active: None,
             recording_app: None,
-            last_seen_ms: 0,
+            grace_since_ms: 0,
+            fading: false,
             last_tick_ms: 0,
             last_capture: None,
-            last_capture_at: None,
             judged_capture: None,
         }
     }
@@ -1587,6 +1588,26 @@ impl MeetingTracker {
             .map_or(self.end_grace_ms, |active| self.grace_for(active))
     }
 
+    /// PC の時計が戻ったら、判定中の時間を今回の調査時刻から数え直す。
+    fn update_clock(&mut self, now_ms: i64) {
+        if now_ms < self.last_tick_ms {
+            self.grace_since_ms = now_ms;
+            if let Some((_, since)) = &mut self.candidate {
+                *since = now_ms;
+            }
+            if let Some((_, since)) = &mut self.last_capture {
+                *since = now_ms;
+            }
+        }
+        self.last_tick_ms = now_ms;
+        // 期限切れの一覧は、時計が戻っても再利用しない。
+        if let Some((_, since)) = &self.last_capture {
+            if now_ms.saturating_sub(*since) > CAPTURE_HOLD_MS {
+                self.last_capture = None;
+            }
+        }
+    }
+
     /// `detected` はいま検出した会議、`continuing` は進行中の会議がまだ続いているか。
     /// 観測から呼ぶときは、[`still_active`] と [`same_service_continues`] のどちらが真でも真にする。
     pub fn tick(
@@ -1595,6 +1616,7 @@ impl MeetingTracker {
         continuing: bool,
         now_ms: i64,
     ) -> Option<MeetingEvent> {
+        self.update_clock(now_ms);
         self.tick_inner(detected, continuing, false, now_ms)
     }
 
@@ -1605,7 +1627,7 @@ impl MeetingTracker {
         non_capture_confirmed: bool,
         now_ms: i64,
     ) -> Option<MeetingEvent> {
-        self.last_tick_ms = now_ms;
+        self.fading = false;
         if let Some(active) = self.active {
             // 進行中の会議が続いている（同じアプリの会議がまた見えたときも、続きとみなす）。
             // その間に別の会議が見えても、原則として新しい会議の開始にはしない。
@@ -1622,7 +1644,7 @@ impl MeetingTracker {
                         current.capture_only = false;
                     }
                 }
-                self.last_seen_ms = now_ms;
+                self.grace_since_ms = now_ms;
                 if cleared {
                     self.candidate = None;
                     return Some(MeetingEvent::CaptureOnlyCleared(active.app));
@@ -1664,13 +1686,14 @@ impl MeetingTracker {
                 (Some(detection), _) => self.candidate = Some((detection, now_ms)),
                 (None, _) => self.candidate = None,
             }
-            if now_ms - self.last_seen_ms >= self.grace_for(active) {
+            if now_ms - self.grace_since_ms >= self.grace_for(active) {
                 self.active = None;
                 if self.recording_app == Some(active.app) {
                     self.recording_app = None;
                 }
                 return Some(MeetingEvent::Ended(active.app));
             }
+            self.fading = true;
             return None;
         }
 
@@ -1679,7 +1702,7 @@ impl MeetingTracker {
                 Some((candidate, since)) if candidate.app == detection.app => {
                     if now_ms - since >= self.start_confirm_ms {
                         self.active = Some(detection);
-                        self.last_seen_ms = now_ms;
+                        self.grace_since_ms = now_ms;
                         self.candidate = None;
                         return Some(MeetingEvent::Started {
                             app: detection.app,
@@ -1711,10 +1734,8 @@ impl MeetingTracker {
     /// いまの段階（デバッグ用のログに書く）。
     pub fn phase(&self) -> Phase {
         match (self.active, self.candidate) {
-            (Some(active), _) if self.last_seen_ms == self.last_tick_ms => {
-                Phase::Active(active.app)
-            }
-            (Some(active), _) => Phase::Fading(active.app),
+            (Some(active), _) if self.fading => Phase::Fading(active.app),
+            (Some(active), _) => Phase::Active(active.app),
             (None, Some((candidate, _))) => Phase::Confirming(candidate.app),
             (None, None) => Phase::Idle,
         }
@@ -1785,28 +1806,17 @@ impl MeetingTracker {
         incoming: Option<CaptureSignal>,
         now_ms: i64,
     ) -> Option<CaptureSignal> {
-        let Some(incoming) = incoming else {
-            return None;
-        };
+        self.update_clock(now_ms);
+        let incoming = incoming?;
         if incoming.opened && incoming.complete {
-            self.last_capture = Some(incoming.clone());
-            self.last_capture_at = Some(now_ms);
+            self.last_capture = Some((incoming.clone(), now_ms));
             return Some(incoming);
         }
-        let held = self.fresh_capture(now_ms);
+        let held = self.last_capture.as_ref().map(|(capture, _)| capture);
         if !incoming.opened {
-            return held;
+            return held.cloned();
         }
-        Some(hold_capture(held.as_ref(), &incoming))
-    }
-
-    /// 期限の内にある、直前の読み切り。
-    fn fresh_capture(&self, now_ms: i64) -> Option<CaptureSignal> {
-        let at = self.last_capture_at?;
-        if now_ms.saturating_sub(at) > CAPTURE_HOLD_MS {
-            return None;
-        }
-        self.last_capture.clone()
+        Some(hold_capture(held, &incoming))
     }
 }
 
@@ -2579,6 +2589,156 @@ mod tests {
             t.tick(slack, false, 8_000),
             Some(MeetingEvent::started(MeetingApp::SlackHuddle))
         );
+    }
+
+    // [MTG-008][MTG-040]
+    #[test]
+    fn clock_rollback_after_leaving_ends_recording_within_28_seconds() {
+        for app in [MeetingApp::SlackHuddle, MeetingApp::Zoom] {
+            let mut tracker = MeetingTracker::default();
+            let meeting = found(app, false);
+            tracker.tick(meeting, false, 56_000);
+            assert_eq!(
+                tracker.tick(meeting, false, 60_000),
+                Some(MeetingEvent::started(app))
+            );
+            tracker.set_recording_app(Some(app));
+
+            // 退出直後に時計が 30 秒戻り、退出の 2 秒後に初めて不在を検出する。
+            let ended_after = (2_000..=60_000).step_by(2_000).find(|elapsed| {
+                tracker.tick(None, false, 60_000 - 30_000 + elapsed)
+                    == Some(MeetingEvent::Ended(app))
+            });
+            assert_eq!(ended_after, Some(22_000), "{app:?}");
+            assert_eq!(tracker.recording_app(), None);
+        }
+    }
+
+    // [MTG-008][MTG-064]
+    #[test]
+    fn clock_advance_counts_toward_end_grace() {
+        for (meeting, jump) in [
+            (Detection::desktop(MeetingApp::SlackHuddle), 30_000),
+            (Detection::capture_only(MeetingApp::Discord), 3_600_000),
+        ] {
+            let mut tracker = MeetingTracker::default();
+            tracker.tick(Some(meeting), false, 0);
+            tracker.tick(Some(meeting), false, 4_000);
+            tracker.set_recording_app(Some(meeting.app));
+            assert_eq!(
+                tracker.tick(None, false, 4_000 + jump),
+                Some(MeetingEvent::Ended(meeting.app))
+            );
+        }
+    }
+
+    // [MTG-008][MTG-064]
+    #[test]
+    fn clock_rollback_restarts_each_grace_period_without_marking_the_meeting_active() {
+        let zoom = Observation {
+            zoom_meeting_window: true,
+            ..Observation::default()
+        };
+        let discord = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let absent = with_capture(opened(vec![]));
+        for (meeting, app, grace) in [
+            (zoom, MeetingApp::Zoom, 20_000),
+            (discord, MeetingApp::Discord, 300_000),
+        ] {
+            let mut tracker = MeetingTracker::default();
+            tracker.observe(&meeting, None, 96_000);
+            tracker.observe(&meeting, None, 100_000);
+            tracker.set_recording_app(Some(app));
+            for now in [70_000, 80_000, 75_000] {
+                tracker.slack_capture_active(absent.capture.as_ref(), now);
+                assert_eq!(tracker.observe(&absent, None, now), None);
+                assert_eq!(tracker.phase(), Phase::Fading(app));
+            }
+            assert_eq!(tracker.observe(&absent, None, 75_000 + grace - 1), None);
+            tracker.slack_capture_active(absent.capture.as_ref(), 75_000 + grace);
+            assert_eq!(
+                tracker.observe(&absent, None, 75_000 + grace),
+                Some(MeetingEvent::Ended(app))
+            );
+        }
+    }
+
+    // [MTG-007][MTG-010]
+    #[test]
+    fn clock_rollback_restarts_start_and_switch_confirmation() {
+        // 開始、終了猶予中の切り替え、録音していない会議からの切り替え。
+        for (switching, continuing) in [(false, false), (true, false), (true, true)] {
+            let mut tracker = MeetingTracker::default();
+            if switching {
+                let discord = Some(Detection::capture_only(MeetingApp::Discord));
+                tracker.tick(discord, false, 54_000);
+                tracker.tick(discord, false, 58_000);
+            }
+            let zoom = found(MeetingApp::Zoom, false);
+            for now in [60_000, 30_000, 33_999] {
+                assert_eq!(tracker.tick(zoom, continuing, now), None);
+            }
+            if switching {
+                assert_eq!(
+                    tracker.tick(zoom, continuing, 34_000),
+                    Some(MeetingEvent::Ended(MeetingApp::Discord))
+                );
+            }
+            assert_eq!(tracker.confirming_since(), Some(30_000));
+            let start = if switching { 36_000 } else { 34_000 };
+            assert_eq!(
+                tracker.tick(zoom, false, start),
+                Some(MeetingEvent::started(MeetingApp::Zoom))
+            );
+        }
+    }
+
+    // [MTG-064][MTG-040]
+    #[test]
+    fn clock_rollback_restarts_only_an_unexpired_capture_hold() {
+        let active = opened(vec![snap("slack.exe", "active")]);
+        let failed = CaptureSignal::failed();
+        let mut tracker = MeetingTracker::default();
+        assert!(tracker.slack_capture_active(Some(&active), 60_000));
+        assert!(tracker.slack_capture_active(Some(&failed), 30_000));
+        assert!(tracker.slack_capture_active(Some(&failed), 90_000));
+        assert!(!tracker.slack_capture_active(Some(&failed), 90_001));
+        assert!(!tracker.slack_capture_active(Some(&failed), 60_001));
+
+        let mut tracker = MeetingTracker::default();
+        let failed = with_capture(failed);
+        tracker.observe(&with_capture(active), None, 60_000);
+        tracker.observe(&failed, None, 30_000);
+        tracker.observe(&failed, None, 90_000);
+        assert!(tracker.judged(&failed).capture.is_some());
+        tracker.observe(&failed, None, 90_001);
+        assert!(tracker.judged(&failed).capture.is_none());
+    }
+
+    // [MTG-007][MTG-010][MTG-064]
+    #[test]
+    fn clock_advance_counts_toward_confirmation_and_capture_expiry() {
+        let mut tracker = MeetingTracker::default();
+        let discord = Some(Detection::capture_only(MeetingApp::Discord));
+        let teams = found(MeetingApp::Teams, false);
+        tracker.tick(discord, false, 0);
+        assert_eq!(
+            tracker.tick(discord, false, 30_000),
+            Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+        );
+        tracker.set_recording_app(Some(MeetingApp::Discord));
+        tracker.tick(teams, false, 32_000);
+        assert_eq!(
+            tracker.tick(teams, false, 62_000),
+            Some(MeetingEvent::Ended(MeetingApp::Discord))
+        );
+        assert_eq!(
+            tracker.tick(teams, false, 64_000),
+            Some(MeetingEvent::started(MeetingApp::Teams))
+        );
+        let active = opened(vec![snap("slack.exe", "active")]);
+        assert!(tracker.slack_capture_active(Some(&active), 64_000));
+        assert!(!tracker.slack_capture_active(Some(&CaptureSignal::failed()), 3_664_000));
     }
 
     // [MTG-008]
