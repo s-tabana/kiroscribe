@@ -304,8 +304,8 @@ export interface OpenNoteRequest {
 /** ブラウザの拡張機能の接続。connected = 接続済み、missing = 未接続、outdated = 同梱より古い */
 export type BrowserExtensionState = "connected" | "missing" | "outdated";
 
-/** Slack の検出。log = ログ、logMissing = ログが見つからない、logShapeChanged = ログの形が変わった */
-export type SlackSignalMode = "log" | "logMissing" | "logShapeChanged";
+/** Slack の検出方法とマイクで判定する理由。 */
+export type SlackSignalMode = "log" | "logMissing" | "startUnavailable" | "logShapeChanged";
 
 /** マイクの使用の欄に出す、デスクトップの会議アプリ */
 export type MeetingSignalApp = "slackHuddle" | "zoom" | "teams" | "discord";

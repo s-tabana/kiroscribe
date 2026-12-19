@@ -54,6 +54,8 @@ pub enum SlackSignalMode {
     Log,
     /// ログが見つからないため、マイクの使用で判定している。
     LogMissing,
+    /// 起動時刻を確認できないため、マイクの使用で判定している。
+    StartUnavailable,
     /// ログの形が変わったため、マイクの使用で判定している。
     LogShapeChanged,
 }
@@ -272,6 +274,9 @@ fn slack_mode(slack: Option<&SlackView>) -> SlackSignalMode {
         Some((SlackMode::Microphone, Some(SlackFallbackReason::NotFound))) => {
             SlackSignalMode::LogMissing
         }
+        Some((SlackMode::Microphone, Some(SlackFallbackReason::StartUnavailable))) => {
+            SlackSignalMode::StartUnavailable
+        }
         Some((SlackMode::Microphone, _)) => SlackSignalMode::LogShapeChanged,
     }
 }
@@ -328,6 +333,16 @@ mod tests {
     use crate::meetings::{CaptureSignal, CaptureSnap, MicUser};
     use crate::slack_log::SlackFallbackReason;
     use std::fs;
+
+    // [MTG-062][IPC-004]
+    #[test]
+    fn slack_start_unavailable_has_a_distinct_status() {
+        let view = SlackView::microphone(SlackFallbackReason::StartUnavailable);
+        assert_eq!(
+            serde_json::to_value(slack_mode(Some(&view))).unwrap(),
+            "startUnavailable"
+        );
+    }
 
     fn process(exe: &str, version: Option<&str>, ended: bool) -> BrowserProcessSnap {
         BrowserProcessSnap {

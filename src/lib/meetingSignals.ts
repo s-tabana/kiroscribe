@@ -48,6 +48,8 @@ export function slackStatusText(mode: SlackSignalMode): string {
       return "ログで検出中";
     case "logMissing":
       return "ログが見つからないため、マイクの使用で検出中";
+    case "startUnavailable":
+      return "Slack の起動時刻を確認できないため、マイクの使用で検出中";
     case "logShapeChanged":
       return "ログの形が変わったため、マイクの使用で検出中";
   }

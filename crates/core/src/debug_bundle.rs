@@ -872,12 +872,56 @@ mod tests {
         );
     }
 
+    // [LOG-005][LOG-009][MTG-052]
+    #[test]
+    fn slack_fallback_reasons_survive_bundle_validation_and_replay() {
+        use crate::meeting_record::{load_record, replay};
+        use crate::slack_log::{SlackFallbackReason, SlackView};
+
+        for reason in [
+            SlackFallbackReason::NotFound,
+            SlackFallbackReason::StartUnavailable,
+        ] {
+            let line = serde_json::json!({
+                "v": 2, "at": "2026-12-06T12:00:03.000+09:00", "level": "info",
+                "source": "app", "event": "meeting.slack.switched",
+                "fields": {"mode": "microphone", "reason": reason.name()}
+            });
+            let cleaned: Value =
+                serde_json::from_slice(&log_for_bundle(line.to_string().as_bytes())).unwrap();
+            assert_eq!(cleaned["fields"], line["fields"]);
+
+            let mut recorder = MeetingRecorder::default();
+            recorder.record(
+                0,
+                &Observation {
+                    slack: Some(SlackView::microphone(reason)),
+                    ..Observation::default()
+                },
+                None,
+            );
+            let record = recorder.export("0.5.11", None).redacted();
+            let loaded = load_record(&serde_json::to_string(&record).unwrap()).unwrap();
+            assert_eq!(
+                loaded.entries[0]
+                    .signals
+                    .slack
+                    .as_ref()
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some(reason.name())
+            );
+            assert!(replay(&loaded).unwrap().is_empty());
+        }
+    }
+
     /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
     // [LOG-005][LOG-009][LOG-011][MTG-049]
     #[test]
     fn slack_log_switches_survive_zip_without_paths_or_user_names() {
         use crate::debug_log::{DebugLog, LogEvent};
-        use crate::slack_log::{SlackWatcher, SEARCH_INTERVAL_MS};
+        use crate::slack_log::{SlackProcess, SlackWatcher, SEARCH_INTERVAL_MS};
         use std::time::{Duration, SystemTime};
 
         let dir = tempfile::tempdir().unwrap();
@@ -915,10 +959,23 @@ mod tests {
                 .switched_log_location,
             None
         );
+        // 判定の様子に出すログの場所が変わった回に記録する。
+        let exes = [
+            r"C:\Program Files\WindowsApps\91750D7E.Slack_5.0.0.0_x64__abcd012345678\app\Slack.exe",
+            r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_5.0.0.0_x64__fedc765432109\app\Slack.exe",
+            r"C:\Program Files\Slack\slack.exe",
+        ];
         for (index, path) in [&store, &msix, &regular].into_iter().enumerate() {
             write_log(path, index as u64 + 2);
+            std::fs::write(
+                path,
+                "[11/28/26, 13:00:00:000] [HUDDLES] huddleState STARTED,\n\
+                 [11/28/26, 13:00:01:000] [HUDDLES] sh_room_join,\n",
+            )
+            .unwrap();
             let now_ms = (index as i64 + 1) * SEARCH_INTERVAL_MS;
-            let update = slack.poll_with_processes(now_ms, false, &[], false);
+            let running = [SlackProcess::from_image_path(Some(exes[index]), Some(0))];
+            let update = slack.poll_with_processes(now_ms, false, &running, false);
             log.record(LogEvent::MeetingSlackLogSwitched {
                 location: update.switched_log_location.unwrap(),
             });

@@ -1,7 +1,7 @@
 //! 会議の自動検出 → ノート作成と自動録音 → 会議が終わったら自動停止。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -231,8 +231,6 @@ impl CaptureSuppression {
 /// 会議の検出の状態。
 #[derive(Default)]
 pub struct MeetingState {
-    /// 自動検出をオフにした後、検出スレッドで Slack のログの対応を消す。
-    clear_slack_package_logs: AtomicBool,
     /// いま続いている会議（自動検出がオフのあいだに始まったものも含む）
     current: Mutex<Option<CurrentMeeting>>,
     /// 録音前の確認で答えを待っている会議
@@ -526,9 +524,6 @@ pub fn settings_changed(app: &AppHandle, was_enabled: bool, settings: &Settings)
     if !was_enabled && settings.auto_record_meetings {
         enqueue(app, Job::AutoRecordEnabled);
     } else if was_enabled && !settings.auto_record_meetings {
-        app.state::<MeetingState>()
-            .clear_slack_package_logs
-            .store(true, Ordering::Relaxed);
         enqueue(app, Job::AutoRecordDisabled);
     }
 }
@@ -830,12 +825,6 @@ pub fn spawn(app: AppHandle) {
                             &slack_processes(),
                             slack_exe_capture_active(reading.as_ref().map(|(signal, _)| signal)),
                         );
-                        let state = app.state::<MeetingState>();
-                        if state.clear_slack_package_logs.load(Ordering::Relaxed)
-                            && slack.clear_package_logs_if_idle()
-                        {
-                            state.clear_slack_package_logs.store(false, Ordering::Relaxed);
-                        }
                         if let Some(reason) = update.switched_to_microphone {
                             crate::debug::record(
                                 &app,
