@@ -438,13 +438,11 @@ struct Poll<'a> {
 }
 
 impl Poll<'_> {
-    /// 起動してから 20 秒未満の `slack.exe`。
-    fn launching(&self) -> impl Iterator<Item = &SlackProcess> {
-        self.processes.iter().filter(|process| {
-            process
-                .started_ms
-                .is_some_and(|at| self.now_ms.saturating_sub(at) < MISSING_GRACE_MS)
-        })
+    /// `process` が、起動してから 20 秒未満か。
+    fn is_launching(&self, process: &SlackProcess) -> bool {
+        process
+            .started_ms
+            .is_some_and(|at| self.now_ms.saturating_sub(at) < MISSING_GRACE_MS)
     }
 }
 
@@ -765,13 +763,14 @@ impl SlackWatcher {
     ///
     /// これから作るログを待つのは、もう一方の Slack のログが使われていたときに限る。
     fn has_log(&self, poll: &Poll) -> bool {
-        let launching = poll.launching().next().is_some();
+        let launching = poll.processes.iter().any(|p| poll.is_launching(p));
         self.logs
             .iter()
             .any(|log| self.is_in_use(log, poll.processes) || (launching && log.used))
     }
 
     /// 専用のログのフォルダが無いパッケージ版が、起動した直後で、通常版の場所の `log` にこれから書くか。
+    /// `log` が一時的に見つからない間は、起動から 20 秒を過ぎても待つ。
     fn awaits_first_row(&self, log: &SlackLog, poll: &Poll) -> bool {
         let LogRoots::System { local_app_data, .. } = &self.roots else {
             return false;
@@ -779,7 +778,9 @@ impl SlackWatcher {
         let packages = local_app_data.join("Packages");
         log.install == Some(SlackInstall::Regular)
             && poll
-                .launching()
+                .processes
+                .iter()
+                .filter(|p| poll.is_launching(p) || log.missing_since_ms.is_some())
                 .filter_map(|process| process.install.as_ref()?.dedicated_log(&packages))
                 .any(|dedicated| !dedicated.with_file_name("").is_dir())
     }
@@ -4715,6 +4716,21 @@ mod tests {
             s.to(at);
             assert_eq!(s.slack.reason, None, "{at} 秒");
         }
+
+        // 行を書く前に、ログが 18 秒見つからない。
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(10)));
+        s.to(18);
+        s.mic = true;
+        s.lose(REGULAR, 18);
+        s.write(REGULAR, &[]);
+        s.to(60);
+        s.mic = false;
+        s.to(100);
+        assert_eq!(s.events, []);
 
         // 20 秒たっても書かないときは、使っていないログとする。
         let mut s = Installs::running(&[]);
