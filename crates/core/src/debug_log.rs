@@ -2252,4 +2252,18 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("kiroscribe-20261210.log")).unwrap();
         assert_eq!(text.lines().count(), 2);
     }
+
+    // [SEC-014][LOG-009]
+    #[test]
+    fn sanitize_text_and_os_description_are_idempotent_at_truncation_boundary() {
+        let raw_text = format!("{}sk- end", " ".repeat(MAX_TEXT_CHARS - 3));
+        let once_text = sanitize_text(&raw_text);
+        assert!(once_text.ends_with("sk-…"), "{once_text}");
+        assert_eq!(sanitize_text(&once_text), once_text);
+
+        let raw_os = format!("{} sk- extra", "x".repeat(96));
+        let once_os = sanitize_os_description(&raw_os);
+        assert!(once_os.ends_with("sk-…"), "{once_os}");
+        assert_eq!(sanitize_os_description(&once_os), once_os);
+    }
 }

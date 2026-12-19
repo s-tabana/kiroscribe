@@ -13,12 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use kiroscribe_core::browser_signals::{
-    active_tabs, extension_connected, BrowserFrameSnap, BrowserProcessSnap, BrowserSignalWatcher,
-    BrowserSignals, BrowserTabSnap, BrowserView, ExtensionNotices, RunningProcess, NOTICE_BROWSERS,
-    STALE_MS,
+    active_tabs, extension_connected, is_target_host, safe_host, BrowserFrameSnap, BrowserProcessSnap,
+    BrowserSignalWatcher, BrowserSignals, BrowserTabSnap, BrowserView, ExtensionNotices,
+    RunningProcess, NOTICE_BROWSERS, STALE_MS,
 };
 use kiroscribe_core::meeting_record::{
-    load_record, replay, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
+    event_name, load_record, replay, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
 };
 use kiroscribe_core::meetings::{
     choose_candidate, detect, diagnose, meeting_candidates, same_service_continues,
@@ -29,7 +29,7 @@ use kiroscribe_core::meetings::{
 use kiroscribe_core::mic_store::{capture_report, CaptureSample};
 use kiroscribe_core::slack_log::{
     SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackProcess, SlackView,
-    SlackWatcher, MIC_FALLBACK_MS,
+    SlackWatcher, MIC_FALLBACK_MS, MISSING_GRACE_MS,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
@@ -1186,6 +1186,9 @@ fn arb_slack_action() -> impl Strategy<Value = SlackLogAction> {
             Just("STARTED"),
             Just("NOT_STARTED"),
             Just("ENDED"),
+            Just("PENDING"),
+            Just("ENDING"),
+            Just("SURVEY"),
         ]
         .prop_map(SlackLogAction::HuddleState),
         1 => Just(SlackLogAction::Noise),
@@ -1419,11 +1422,31 @@ proptest! {
                                 prop_assert_eq!(view.in_huddle_with_capture(slack_capture_active), expected);
                             }
                             Some(SlackLineKind::Join) => {
-                                // 参加の行があり huddleState が STARTED、または未取得かつ録音セッションが Active なら参加中とする。
-                                if effective_huddle_state == Some("STARTED")
-                                    || (effective_huddle_state.is_none() && slack_capture_active)
-                                {
-                                    prop_assert!(view.in_huddle_with_capture(slack_capture_active));
+                                let expected = match effective_huddle_state {
+                                    Some(state) => state == "STARTED",
+                                    None => slack_capture_active,
+                                };
+                                prop_assert_eq!(view.in_huddle_with_capture(slack_capture_active), expected);
+
+                                // Slack の信号だけを 4 秒間観測し、会議の開始も確かめる。
+                                let mut tracker = MeetingTracker::default();
+                                let mut obs = Observation {
+                                    slack: Some(view.clone()),
+                                    capture: Some(CaptureSignal {
+                                        opened: true,
+                                        complete: true,
+                                        sessions: vec![CaptureSnap {
+                                            name: "slack.exe".into(),
+                                            state: if slack_capture_active { "active" } else { "inactive" }.into(),
+                                        }],
+                                    }),
+                                    ..Observation::default()
+                                };
+                                for elapsed in [0, SPEC_POLL_MS, SPEC_START_CONFIRM_MS] {
+                                    obs.at_ms = now_ms + elapsed;
+                                    let event = tracker.observe(&obs, None, obs.at_ms);
+                                    let starts = expected && elapsed == SPEC_START_CONFIRM_MS;
+                                    prop_assert_eq!(event, starts.then(|| MeetingEvent::started(MeetingApp::SlackHuddle)));
                                 }
                             }
                             _ => prop_assert!(!view.in_huddle_with_capture(slack_capture_active)),
@@ -1482,6 +1505,68 @@ proptest! {
         } else {
             prop_assert_eq!(u1.view.mode, SlackMode::Log);
             prop_assert_eq!(u1.switched_to_microphone, None);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0108))]
+
+    // [MTG-050][MTG-051][MTG-052]
+    #[test]
+    fn slack_rotation_preserves_unread_lines_until_missing_timeout(
+        gap_ms in prop_oneof![0i64..40_000, Just(19_999), Just(20_000)],
+        leave_in_tail in any::<bool>(),
+        rejoin in any::<bool>(),
+    ) {
+        prop_assert_eq!(MISSING_GRACE_MS, 20_000);
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("webapp-console.log");
+        let previous = dir.path().join("webapp-console1.log");
+        let start = BASE_UNIX_MS;
+        let running = regular_slack_processes(Some(start - 60_000));
+        let join = |at| format!("{} info: [HUDDLES] sh_room_join,\n", format_slack_stamp(at));
+        let state = format!("{} info: [HUDDLES] huddleState STARTED,\n", format_slack_stamp(start));
+        fs::write(&current, format!("{state}{}", join(start + 1_000))).unwrap();
+        let mut watcher = SlackWatcher::override_dir(dir.path());
+        let first = watcher.poll_with_processes(start + 2_000, false, &running, false);
+        prop_assert!(first.view.in_huddle_with_capture(false));
+
+        if leave_in_tail {
+            let mut file = OpenOptions::new().append(true).open(&current).unwrap();
+            writeln!(file, "{} info: [HUDDLES] sh_room_leave,", format_slack_stamp(start + 3_000)).unwrap();
+        }
+        fs::rename(&current, &previous).unwrap();
+        let missing = start + 4_000;
+        let held = watcher.poll_with_processes(missing, false, &running, false);
+        prop_assert_eq!(&held.view, &first.view);
+        let now = missing + gap_ms;
+        let update = watcher.poll_with_processes(now, false, &running, false);
+        if gap_ms < 20_000 {
+            prop_assert_eq!(update.view, first.view);
+            prop_assert_eq!(update.switched_to_microphone, None);
+
+            // 前のファイルの未読の退出を処理してから、新しい参加を反映する。
+            fs::write(&current, if rejoin { join(now) } else { String::new() }).unwrap();
+            let resumed = watcher.poll_with_processes(now + SPEC_POLL_MS, false, &running, false);
+            prop_assert_eq!(resumed.view.mode, SlackMode::Log);
+            prop_assert_eq!(resumed.view.in_huddle_with_capture(false), rejoin || !leave_in_tail);
+            let mut restarted = SlackWatcher::override_dir(dir.path());
+            let restored = restarted.poll_with_processes(now + SPEC_POLL_MS, false, &running, false);
+            prop_assert_eq!(restored.view, resumed.view);
+        } else {
+            prop_assert_eq!(update.switched_to_microphone, Some(SlackFallbackReason::NotFound));
+            prop_assert_eq!(update.view.mode, SlackMode::Microphone);
+            prop_assert_eq!(update.view.room, None);
+            prop_assert_eq!(update.view.huddle_state, None);
+
+            // 再検索で参加の行がないログに戻っても、以前の参加状態を引き継がない。
+            fs::remove_file(&previous).unwrap();
+            fs::write(&current, "info: ready").unwrap();
+            let recovered = watcher.poll_with_processes(now + 60_000, false, &running, false);
+            prop_assert!(recovered.returned_to_log);
+            prop_assert_eq!(recovered.view.mode, SlackMode::Log);
+            prop_assert!(!recovered.view.in_huddle_with_capture(true));
         }
     }
 }
@@ -1702,25 +1787,42 @@ proptest! {
 }
 
 // =============================================================================
-// 7. 記録の伏せ字後再生の一致と形式検証（MTG-058・MTG-059）
+// 7. 元の判定と記録の再生の一致、伏せ字と形式の検証（MTG-046・MTG-058・MTG-059）
 // =============================================================================
+
+// MTG-058: 最上位のホストで判定できず、異なる通知元がマスクで同名になると、
+// 記録からは製品がホストを一意に決められなかったことを復元できない。
+fn has_masked_host_collision(tab: &BrowserBlueprint) -> bool {
+    let top = tab.frames.iter().find(|f| f.frame_id == 0);
+    if tab.ended || top.is_some_and(|f| is_target_host(&f.host)) {
+        return false;
+    }
+    let mut hosts = std::collections::BTreeMap::new();
+    for frame in &tab.frames {
+        if frame.mic_count == 0 || frame.age_ms > SPEC_STALE_MS || !is_target_host(&frame.host) {
+            continue;
+        }
+        let previous = hosts.insert(safe_host(&frame.host), &frame.host);
+        if previous.is_some_and(|host| host != &frame.host) {
+            return true;
+        }
+    }
+    false
+}
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0107))]
 
-    // [MTG-058][MTG-059]
-    // 仕様: docs/spec/mtg.md MTG-058・MTG-059（ZIP 用に伏せ字化した記録を再生しても結果が変わらず、不正形式・未知の源を拒否すること）
+    // [MTG-046][MTG-058][MTG-059]
     #[test]
     fn meeting_record_redacted_replay_invariance_and_validation(
         steps in proptest::collection::vec(
             (
-                proptest::collection::vec((arb_mic_id(), any::<bool>()), 0..3),
-                arb_slack_view(),
+                arb_step_blueprint(),
+                prop_oneof![1 => Just(0i64), 3 => 0i64..=300],
+                proptest::option::of(11_000i64..=190_000),
                 any::<bool>(),
-                arb_browser_blueprint(),
-                arb_capture_signal(),
-                proptest::option::of(arb_meeting_app()),
-                1usize..5,
+                prop_oneof![5 => 1usize..6, 1 => 40usize..55],
             ),
             1..12,
         ),
@@ -1734,32 +1836,45 @@ proptest! {
         let own = Some(OWN_EXE_PATH);
         let mut now_ms = 0i64;
 
-        for (mic_users, slack, zoom_window, browser, capture, rec, repeat) in &steps {
-            for _ in 0..*repeat {
-                let obs = Observation {
-                    mic_users: mic_users
-                        .iter()
-                        .map(|(id, in_use)| MicUser {
-                            id: id.clone(),
-                            in_use: *in_use,
-                        })
-                        .collect(),
-                    slack: slack.clone(),
-                    zoom_meeting_window: *zoom_window,
-                    browser: browser.as_ref().map(|b| b.materialize(now_ms)),
-                    at_ms: now_ms,
-                    capture: capture.clone(),
-                };
-                live_tracker.set_recording_app(*rec);
+        let mut live_events = Vec::new();
+        let mut last_obs = Observation::default();
+        let mut collision = false;
+        for (step, delay, pause, refresh_browser, repeat) in &steps {
+            collision |= step.browser.as_ref().is_some_and(has_masked_host_collision);
+            // 通知時刻を固定したまま 75 秒の有効期間と 20 秒の終了猶予を超える場合も含める。
+            let mut obs = step.to_observation(now_ms);
+            for poll in 0..*repeat {
+                obs.at_ms = now_ms;
+                if *refresh_browser {
+                    obs.browser = step.browser.as_ref().map(|b| b.materialize(now_ms));
+                }
+                live_tracker.set_recording_app(step.recording_app);
                 let ev = live_tracker.observe(&obs, own, now_ms);
+                live_events.extend(ev.map(event_name));
                 let shown = live_tracker.judged(&obs);
-                recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, *rec);
-                now_ms += SPEC_POLL_MS;
+                recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording_app);
+                // 同じ信号が続く区間の途中で、調査が止まる場合も試す。
+                let interval = SPEC_POLL_MS + delay;
+                now_ms += if poll + 1 == repeat / 2 {
+                    pause.unwrap_or(interval)
+                } else {
+                    interval
+                };
             }
+            last_obs = obs;
         }
 
         prop_assert!(recorder.len() <= SPEC_RECORD_CAPACITY);
         let record = recorder.export("0.5.11", own);
+        // 最後の記録から 2 秒刻みで、製品の最終調査より後の時刻を再生とそろえる。
+        let last_at = record.entries.last().unwrap().at;
+        let elapsed = last_obs.at_ms - last_at;
+        now_ms = last_at + (elapsed / SPEC_POLL_MS + 1) * SPEC_POLL_MS;
+        while now_ms <= last_at + live_tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
+            last_obs.at_ms = now_ms;
+            live_events.extend(live_tracker.observe(&last_obs, own, now_ms).map(event_name));
+            now_ms += SPEC_POLL_MS;
+        }
         let redacted = record.redacted();
 
         // JSON 往復でも形式が保たれ、不正な形式や未知の源は拒否される（MTG-058）。
@@ -1769,6 +1884,14 @@ proptest! {
 
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
+
+        // 省いた調査の時刻は復元できず、遅れによっては境界で判定が異なる。
+        // 最初に異なる出来事の前後で、両方の調査時刻と通知期限（75 秒）を比べる。
+        // 開始確定の 4 秒か終了猶予の 20 秒を片方だけが満たしたかを確かめる。
+        // 容量超過による先頭の欠落とホスト名の重複は、製品との比較だけを省く。
+        if record.entries[0].at == 0 && !collision {
+            prop_assert_eq!(&replayed, &live_events);
+        }
 
         // MTG-059: ZIP 用に伏せ字化した記録を再生しても結果が変わらない。
         prop_assert_eq!(&replayed_redacted, &replayed);
