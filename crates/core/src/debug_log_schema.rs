@@ -3681,6 +3681,26 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
+    // [LOG-005][MTG-052]
+    #[test]
+    fn slack_check_accepts_only_known_reasons() {
+        for reason in [
+            "notFound",
+            "startUnavailable",
+            "badTimestamp",
+            "micWhileIdle",
+            "unknown",
+        ] {
+            let input = json!({"reason": reason});
+            let fields = validate_slack_object(input.as_object().unwrap());
+            if reason == "unknown" {
+                assert!(!fields.contains_key("reason"));
+            } else {
+                assert_eq!(fields["reason"], reason);
+            }
+        }
+    }
+
     // [LOG-009][LOG-012]
     #[test]
     fn companion_zip_fields_accept_only_fixed_values_and_numbers() {
