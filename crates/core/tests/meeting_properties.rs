@@ -250,6 +250,7 @@ fn arb_slack_view() -> impl Strategy<Value = Option<SlackView>> {
         }),
         2 => prop_oneof![
             Just(SlackFallbackReason::NotFound),
+            Just(SlackFallbackReason::StartUnavailable),
             Just(SlackFallbackReason::BadTimestamp),
             Just(SlackFallbackReason::MicWhileIdle),
         ]
@@ -1298,6 +1299,7 @@ proptest! {
         let mut last_room: Option<SlackLineKind> = None;
         let mut last_huddle_state: Option<(&'static str, i64)> = None;
         let mut rotations = 0usize;
+        let mut join_in_previous_only = false;
         let mut last_poll_started: Option<i64> = None;
         let mut last_poll_capture = false;
 
@@ -1320,6 +1322,7 @@ proptest! {
                         &format!("{stamp} info: [HUDDLES] ({SYNTH_TEAM_ID}) sh_room_join, channelId: {SYNTH_CHANNEL_ID}, participants: 2"),
                     );
                     last_join_ms = Some(now_ms);
+                    join_in_previous_only = false;
                     last_room = Some(SlackLineKind::Join);
                 }
                 SlackLogAction::Leave => {
@@ -1351,6 +1354,7 @@ proptest! {
                         fs::rename(&log_path, &rotated_path).unwrap();
                         fs::write(&log_path, "").unwrap();
                         rotations += 1;
+                        join_in_previous_only = last_join_ms.is_some();
                     }
                 }
                 SlackLogAction::Poll {
@@ -1456,19 +1460,37 @@ proptest! {
             }
         }
 
-        // 最終状態を同期してから再起動（新しい SlackWatcher）と常に一致することを確かめる（MTG-051）。
+        // MTG-051: 両方の Slack が動いていて、前のファイルにだけ参加が残る場合を区別する。
         let processes = both_installs(last_poll_started, other_started_ms);
         let final_update = watcher.poll_with_processes(now_ms, false, &processes, last_poll_capture);
-        let mut restarted = SlackWatcher::with_roots(local, roaming);
+        let mut restarted = SlackWatcher::with_roots(&local, &roaming);
         let restarted_update =
             restarted.poll_with_processes(now_ms, false, &processes, last_poll_capture);
-        prop_assert_eq!(
-            restarted_update.view.in_huddle_with_capture(last_poll_capture),
-            final_update.view.in_huddle_with_capture(last_poll_capture),
-            "再起動後のハドル判定が継続読み取りと食い違った: restarted={:?}, live={:?}",
-            restarted_update.view,
-            final_update.view
-        );
+        // 入力から、参加後に退出せず STARTED が続いている場合を特定する。
+        let ongoing = last_room == Some(SlackLineKind::Join)
+            && last_poll_started.is_some_and(|start| {
+                last_join_ms.is_some_and(|join| start < join)
+                    && last_huddle_state.is_some_and(|(state, at)| state == "STARTED" && start < at)
+            });
+        if ongoing && join_in_previous_only && !last_poll_capture {
+            prop_assert!(final_update.view.in_huddle_with_capture(false));
+            prop_assert!(!restarted_update.view.in_huddle_with_capture(false));
+
+            // 同じ参加中にマイクを使っている場合は、再起動後も検出する。
+            let mut with_mic = SlackWatcher::with_roots(&local, &roaming);
+            let live = watcher.poll_with_processes(now_ms, true, &processes, false);
+            let resumed = with_mic.poll_with_processes(now_ms, true, &processes, false);
+            prop_assert!(live.view.in_huddle_with_capture(false));
+            prop_assert!(resumed.view.in_huddle_with_capture(false));
+        } else {
+            prop_assert_eq!(
+                restarted_update.view.in_huddle_with_capture(last_poll_capture),
+                final_update.view.in_huddle_with_capture(last_poll_capture),
+                "再起動後のハドル判定が継続読み取りと食い違った: restarted={:?}, live={:?}",
+                restarted_update.view,
+                final_update.view
+            );
+        }
         prop_assert_eq!(
             &restarted_update.view.huddle_state,
             &final_update.view.huddle_state,

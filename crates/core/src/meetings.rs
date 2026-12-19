@@ -1199,7 +1199,7 @@ pub fn slack_mic_usage(observation: &Observation, own_exe: Option<&str>) -> Slac
             continue;
         }
         let location = if exe_name(&user.id) == "slack.exe" {
-            SlackLogLocation::Regular
+            SlackLogLocation::from_image_path(&normalize_path_separators(&user.id))
         } else if user.id.to_ascii_lowercase().starts_with("91750d7e.slack_") {
             SlackLogLocation::Store
         } else {
@@ -2197,6 +2197,26 @@ mod tests {
         assert_eq!(usage(&[store]), SlackMic::Only(SlackLogLocation::Store));
         assert_eq!(usage(&[msix]), SlackMic::Only(SlackLogLocation::Msix));
         assert_eq!(usage(&[store, regular]), SlackMic::Unspecified);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn slack_mic_uses_the_package_from_windows_apps_paths() {
+        for (family, location) in [
+            ("91750D7E.Slack", SlackLogLocation::Store),
+            ("com.tinyspeck.slackdesktop", SlackLogLocation::Msix),
+        ] {
+            let path = format!(
+                r"C:\Program Files\WindowsApps\{family}_5.0.0.0_x64__publisher\app\Slack.exe"
+            );
+            for id in [path.clone(), path.replace('\\', "#")] {
+                let obs = Observation {
+                    mic_users: vec![mic(&id, true)],
+                    ..Observation::default()
+                };
+                assert_eq!(slack_mic_usage(&obs, None), SlackMic::Only(location));
+            }
+        }
     }
 
     fn mic(id: &str, in_use: bool) -> MicUser {
