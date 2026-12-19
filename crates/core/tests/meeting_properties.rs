@@ -1817,8 +1817,10 @@ proptest! {
 
         prop_assert!(recorder.len() <= SPEC_RECORD_CAPACITY);
         let record = recorder.export("0.5.11", own);
-        // 再生と同じ時刻まで、最後の観測内容で製品の判定を続ける。
+        // 最後の記録から 2 秒刻みで、製品の最終調査より後の時刻を再生とそろえる。
         let last_at = record.entries.last().unwrap().at;
+        let elapsed = last_obs.at_ms - last_at;
+        now_ms = last_at + (elapsed / SPEC_POLL_MS + 1) * SPEC_POLL_MS;
         while now_ms <= last_at + live_tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
             last_obs.at_ms = now_ms;
             live_events.extend(live_tracker.observe(&last_obs, own, now_ms).map(event_name));
@@ -1834,6 +1836,9 @@ proptest! {
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
 
+        // 省いた調査の時刻は復元できず、遅れによっては境界で判定が異なる。
+        // 最初に異なる出来事の前後で、両方の調査時刻と通知期限（75 秒）を比べる。
+        // 開始確定の 4 秒か終了猶予の 20 秒を片方だけが満たしたかを確かめる。
         // 容量超過による先頭の欠落とホスト名の重複は、製品との比較だけを省く。
         if record.entries[0].at == 0 && !collision {
             prop_assert_eq!(&replayed, &live_events);
