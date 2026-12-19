@@ -108,7 +108,7 @@ pub struct Tracker<U> {
     package: Option<Package>,
     /// 設定「新しいバージョンを自動でインストールする」
     auto_update: bool,
-    /// 自動のダウンロードかインストールに失敗した（次に確認できるまで、自動では試さない）
+    /// ダウンロードかインストールに失敗したため、次の確認が成功するまで自動では再試行しない
     auto_failed: bool,
     /// 自動では入れないバージョン（前に自動でインストールして、更新できていなかった）
     auto_skip: Option<String>,
@@ -267,8 +267,7 @@ impl<U: Clone> Tracker<U> {
 
     /// 自動のダウンロードかインストールに失敗した。次に確認できるまで、自動では試さない（利用者の操作では試せる）。
     pub fn fail_auto(&mut self) -> UpdateStatus {
-        self.auto_failed = true;
-        self.set_package(None);
+        self.record_failure();
         self.abort_install()
     }
 
@@ -277,7 +276,7 @@ impl<U: Clone> Tracker<U> {
         self.auto_update
     }
 
-    /// 自動のダウンロードかインストールに失敗して、次の確認まで自動では試さないか。
+    /// 更新の失敗後、次の確認まで自動での再試行を止めているか。
     pub fn auto_failed(&self) -> bool {
         self.auto_failed
     }
@@ -323,8 +322,9 @@ impl<U: Clone> Tracker<U> {
         Ok((update, self.package.clone()))
     }
 
-    /// ダウンロードしてあるファイルを捨てる（インストールできなかったファイルを使い回さない）。
-    pub fn discard_package(&mut self) {
+    /// 手動・自動ともに失敗したファイルを破棄し、次の確認が成功するまで自動での再試行を止める。
+    fn record_failure(&mut self) {
+        self.auto_failed = true;
         self.set_package(None);
     }
 
@@ -628,7 +628,7 @@ fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<
 /// インストールする。よくなければ何もせず、次に呼ばれたときに判定し直す。
 /// 入れるか見送るかは、理由が変わったときにログへ書く。
 /// 失敗は画面に出さない（次に確認できたときに、ダウンロードからやり直す）。
-async fn auto_update_step(app: &AppHandle) {
+pub(crate) async fn auto_update_step(app: &AppHandle) {
     let state = app.state::<UpdateState>();
     let to_download = state.lock().begin_background_download();
     if let Some(mut update) = to_download {
@@ -876,6 +876,7 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
         Some(package) => package,
         None => download(app, update).await.map_err(|err| {
             log_failure(app, UpdateFailureStage::Download, Some(false), &err);
+            state.lock().record_failure();
             CommandError(install_error_message(&err))
         })?,
     };
@@ -906,7 +907,7 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
         handle_install_failure(app, Restart::Manual, &err);
-        state.lock().discard_package();
+        state.lock().record_failure();
         CommandError(install_error_message(&err))
     })
 }
@@ -1234,8 +1235,9 @@ mod tests {
 
         // インストールできなかったファイルは捨てて、次はダウンロードからやり直す
         tracker.begin_install().unwrap();
-        tracker.discard_package();
+        tracker.record_failure();
         assert!(!tracker.abort_install().ready);
+        assert_eq!(tracker.begin_background_download(), None, "失敗後の定期処理では再取得しない");
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
