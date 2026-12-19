@@ -2278,17 +2278,21 @@ mod tests {
         );
         let renamed = registered.reselected(&chosen).unwrap();
         assert_ne!(renamed.place, registered.place);
-        wait_until("定期確認での設定の更新", || list() == [renamed.clone()]);
+        wait_for(&first, "定期確認での設定の更新", |_| list() == [renamed.clone()]);
         assert_eq!(binding(), original_binding, "設定の表記が変わっても索引は同じ実体を参照する");
         assert_open(&first, &renamed_root);
         std::fs::write(renamed_root.join("a.txt"), "給与の資料を更新").unwrap();
-        wait_until("登録フォルダの改名後に届いた変更", || first.search(&["給与".into()], None, 10).0.len() == 1);
+        wait_for(&first, "登録フォルダの改名後に届いた変更", |_| first.search(&["給与".into()], None, 10).0.len() == 1);
         assert!(first.shutdown_and_wait(Duration::from_secs(5)));
         drop(first);
 
         // Windows は子フォルダを開いていると親の改名を拒むことがある。見張りを閉じてから改名する。
         let renamed_parent = dir.path().join("parent");
-        wait_until("親フォルダの改名", || std::fs::rename(&parent, &renamed_parent).is_ok());
+        let rename_started = Instant::now();
+        while let Err(err) = std::fs::rename(&parent, &renamed_parent) {
+            assert!(rename_started.elapsed() < INDEX_WAIT, "親フォルダを改名できませんでした（{err}）");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let renamed_root = renamed_parent.join("ädocs");
         let second = start();
         wait_for(&second, "親の改名後の索引", |s| s.state == IndexState::Ready && s.files == 1);
@@ -2299,7 +2303,7 @@ mod tests {
         let rebuilding = second.rebuild().unwrap();
         wait_for(&second, "索引の作り直し", |s| s.state == IndexState::Ready && s.files == 1 && s.revision > rebuilding.revision);
         std::fs::write(renamed_root.join("c.txt"), "予算の資料").unwrap();
-        wait_until("親の改名後に届いた変更", || second.search(&["予算".into()], None, 10).0.len() == 1);
+        wait_for(&second, "親の改名後に届いた変更", |_| second.search(&["予算".into()], None, 10).0.len() == 1);
         assert_open(&second, &renamed_root);
         assert!(seen.lock().unwrap().iter().all(|missing| !missing));
 
