@@ -755,7 +755,11 @@ fn safe_app_name_with(id: &str, roots: &InstallRoots) -> String {
     if let Some(known) = known_exe_name(&base) {
         return known.to_string();
     }
-    if install_location_with(&normalized, roots).is_some() && is_safe_app_chars(&base) {
+    if install_location_with(&normalized, roots).is_some()
+        && base.ends_with(".exe")
+        && base.len() > ".exe".len()
+        && is_safe_app_chars(&base)
+    {
         return base;
     }
     "other".to_string()
@@ -3906,6 +3910,32 @@ mod tests {
         assert_eq!(
             safe_recorded_app_name("devsample.meetapp_publisher"),
             "devsample.meetapp_publisher"
+        );
+
+        // インストール先配下でも拡張子 .exe の無い名前は実行ファイル名ではないため other とし、
+        // 再検証（safe_recorded_app_name）でストアアプリ名と誤判定されないようにする。
+        for extensionless in [
+            r"C:\Program Files\Vendor\MyApp_abcdefghijklm",
+            r"C:\Program Files\Vendor\91750D7E.Slack_foo",
+            r"C:\Program Files\Vendor\system",
+            r"C:\Program Files\Vendor\.exe",
+            r"C:#Program Files#Vendor#MyApp_abcdefghijklm",
+        ] {
+            let app = safe_app_name_with(extensionless, &roots);
+            assert_eq!(app, "other", "{extensionless}");
+            assert_eq!(safe_recorded_app_name(&app), app, "{extensionless}");
+        }
+        // .exe を持つ実行ファイル名は、名前にアンダースコアと 13 文字を含んでもそのまま保たれる。
+        let installed_exe = safe_app_name_with(
+            r"C:\Program Files\Vendor\MyApp_abcdefghijklm.exe",
+            &roots,
+        );
+        assert_eq!(installed_exe, "myapp_abcdefghijklm.exe");
+        assert_eq!(safe_recorded_app_name(&installed_exe), installed_exe);
+        // 既知名 kiroscribe は拡張子が無くても既知判定で残る。
+        assert_eq!(
+            safe_app_name_with(r"C:\Program Files\Kiroscribe\kiroscribe", &roots),
+            "kiroscribe"
         );
 
         // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・

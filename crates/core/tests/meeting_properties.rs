@@ -16,7 +16,7 @@ use kiroscribe_core::browser_signals::{
     STALE_MS,
 };
 use kiroscribe_core::meeting_record::{
-    load_record, replay, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
+    event_name, load_record, replay, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
 };
 use kiroscribe_core::meetings::{
     choose_candidate, detect, diagnose, meeting_candidates, same_service_continues,
@@ -1499,56 +1499,124 @@ proptest! {
 }
 
 // =============================================================================
-// 7. 記録の伏せ字後再生の一致と形式検証（MTG-058・MTG-059）
+// 7. 記録の再生と元の判断・伏せ字後再生の一致と形式検証（MTG-046・MTG-058・MTG-059）
 // =============================================================================
+
+#[derive(Debug, Clone)]
+struct ReplayStep {
+    mic_users: Vec<(String, bool)>,
+    slack: Option<SlackView>,
+    zoom_window: bool,
+    browser: Option<BrowserBlueprint>,
+    refresh_browser_time: bool,
+    capture: Option<CaptureSignal>,
+    recording: Option<MeetingApp>,
+    ticks: usize,
+}
+
+fn arb_replay_step() -> impl Strategy<Value = ReplayStep> {
+    (
+        proptest::collection::vec((arb_mic_id(), any::<bool>()), 0..4),
+        arb_slack_view(),
+        any::<bool>(),
+        arb_browser_blueprint(),
+        any::<bool>(),
+        arb_capture_signal(),
+        proptest::option::of(arb_meeting_app()),
+        prop_oneof![
+            5 => 1usize..6,
+            // 75 秒のブラウザ通知鮮度期限と 20 秒終了猶予を超える長間隔を含める（MTG-046）。
+            1 => 40usize..55,
+        ],
+    )
+        .prop_map(
+            |(mic_users, slack, zoom_window, browser, refresh_browser_time, capture, recording, ticks)| {
+                ReplayStep {
+                    mic_users,
+                    slack,
+                    zoom_window,
+                    browser,
+                    refresh_browser_time,
+                    capture,
+                    recording,
+                    ticks,
+                }
+            },
+        )
+}
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0107))]
 
-    // [MTG-058][MTG-059]
-    // 仕様: docs/spec/mtg.md MTG-058・MTG-059（ZIP 用に伏せ字化した記録を再生しても結果が変わらず、不正形式・未知の源を拒否すること）
+    // [MTG-046][MTG-058][MTG-059]
+    // 仕様: docs/spec/mtg.md MTG-046・MTG-058・MTG-059（記録の再生結果が元の判断・伏せ字後再生と一致し、不正形式・未知の源を拒否すること）
     #[test]
     fn meeting_record_redacted_replay_invariance_and_validation(
-        steps in proptest::collection::vec(
-            (
-                proptest::collection::vec((arb_mic_id(), any::<bool>()), 0..3),
-                arb_slack_view(),
-                any::<bool>(),
-                arb_browser_blueprint(),
-                arb_capture_signal(),
-                proptest::option::of(arb_meeting_app()),
-                1usize..5,
-            ),
-            1..12,
-        ),
+        steps in proptest::collection::vec(arb_replay_step(), 1..8),
     ) {
         let mut live_tracker = MeetingTracker::default();
         let mut recorder = MeetingRecorder::default();
         let own = Some(OWN_EXE_PATH);
         let mut now_ms = 0i64;
+        let mut live_events = Vec::new();
+        let mut last_obs = Observation::default();
+        let mut last_rec = None;
+        let mut last_recorded_at = 0i64;
+        let mut total_recorded = 0usize;
 
-        for (mic_users, slack, zoom_window, browser, capture, rec, repeat) in &steps {
-            for _ in 0..*repeat {
+        for step in &steps {
+            // 通知時刻を固定する塊では先頭時刻で一度だけ生成し、同じ通知のまま時間経過させる。
+            let fixed_browser = step.browser.as_ref().map(|b| b.materialize(now_ms));
+            for _ in 0..step.ticks {
+                let browser = if step.refresh_browser_time {
+                    step.browser.as_ref().map(|b| b.materialize(now_ms))
+                } else {
+                    fixed_browser.clone()
+                };
                 let obs = Observation {
-                    mic_users: mic_users
+                    mic_users: step
+                        .mic_users
                         .iter()
                         .map(|(id, in_use)| MicUser {
                             id: id.clone(),
                             in_use: *in_use,
                         })
                         .collect(),
-                    slack: slack.clone(),
-                    zoom_meeting_window: *zoom_window,
-                    browser: browser.as_ref().map(|b| b.materialize(now_ms)),
+                    slack: step.slack.clone(),
+                    zoom_meeting_window: step.zoom_window,
+                    browser,
                     at_ms: now_ms,
-                    capture: capture.clone(),
+                    capture: step.capture.clone(),
                 };
-                live_tracker.set_recording_app(*rec);
+                live_tracker.set_recording_app(step.recording);
                 let ev = live_tracker.observe(&obs, own, now_ms);
+                if let Some(e) = ev {
+                    live_events.push(event_name(e));
+                }
                 let shown = live_tracker.judged(&obs);
-                recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, *rec);
+                let before_len = recorder.len();
+                recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording);
+                if recorder.len() > before_len || (before_len == CAPACITY && ev.is_some()) {
+                    last_recorded_at = now_ms;
+                    total_recorded += 1;
+                }
+                last_obs = obs;
+                last_rec = step.recording;
                 now_ms += POLL_MS;
             }
+        }
+
+        // replay と同じ終了条件（最後の記録時刻 + active_end_grace_ms + POLL_MS * 2）まで
+        // 最後の信号を維持して進め、元の判断と再生の比較範囲を一致させる。
+        while now_ms <= last_recorded_at + live_tracker.active_end_grace_ms() + POLL_MS * 2 {
+            let mut obs = last_obs.clone();
+            obs.at_ms = now_ms;
+            live_tracker.set_recording_app(last_rec);
+            let ev = live_tracker.observe(&obs, own, now_ms);
+            if let Some(e) = ev {
+                live_events.push(event_name(e));
+            }
+            now_ms += POLL_MS;
         }
 
         prop_assert!(recorder.len() <= CAPACITY);
@@ -1562,6 +1630,11 @@ proptest! {
 
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
+
+        // MTG-058・MTG-046: 上限から古い記録が溢れていない限り、再生の結果は元の判断と一致する。
+        if total_recorded <= CAPACITY {
+            prop_assert_eq!(&replayed, &live_events);
+        }
 
         // MTG-059: ZIP 用に伏せ字化した記録を再生しても結果が変わらない。
         prop_assert_eq!(&replayed_redacted, &replayed);

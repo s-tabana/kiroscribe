@@ -306,33 +306,25 @@ impl RecordedSignals {
     }
 
     /// [`from_observation`] に、マイクの使用状況の生の値を足す。判定は `in_use` のまま。
+    /// マイクを使うアプリの並び順は、元の観測と同じ初出順を保つ。
     pub fn from_observation_with_store(
         observation: &Observation,
         store: Option<&MicStore>,
     ) -> Self {
-        let mut users: Vec<RecordedMicUser> = observation
-            .mic_users
-            .iter()
-            .map(|user| {
-                let matched =
-                    store.and_then(|store| store.entries.iter().find(|entry| entry.id == user.id));
-                RecordedMicUser {
-                    app: app_name(&user.id),
-                    in_use: user.in_use,
-                    start: matched.map(|entry| entry.last_start.to_string()),
-                    stop: matched.and_then(|entry| entry.last_stop.map(|stop| stop.to_string())),
-                }
-            })
-            .collect();
-        users.sort_by(|left, right| {
-            (&left.app, left.in_use, &left.start, &left.stop).cmp(&(
-                &right.app,
-                right.in_use,
-                &right.start,
-                &right.stop,
-            ))
-        });
-        users.dedup();
+        let mut users: Vec<RecordedMicUser> = Vec::new();
+        for user in &observation.mic_users {
+            let matched =
+                store.and_then(|store| store.entries.iter().find(|entry| entry.id == user.id));
+            let item = RecordedMicUser {
+                app: app_name(&user.id),
+                in_use: user.in_use,
+                start: matched.map(|entry| entry.last_start.to_string()),
+                stop: matched.and_then(|entry| entry.last_stop.map(|stop| stop.to_string())),
+            };
+            if !users.contains(&item) {
+                users.push(item);
+            }
+        }
         Self {
             microphone: Some(RecordedMicrophone { users }),
             browser: observation.browser.as_ref().map(sanitize_browser_view),
@@ -347,10 +339,9 @@ impl RecordedSignals {
 
     fn redacted(&self) -> Self {
         let microphone = self.microphone.as_ref().map(|mic| {
-            let mut users: Vec<RecordedMicUser> = mic
-                .users
-                .iter()
-                .map(|user| RecordedMicUser {
+            let mut users: Vec<RecordedMicUser> = Vec::new();
+            for user in &mic.users {
+                let item = RecordedMicUser {
                     app: safe_recorded_app_name(&user.app),
                     in_use: user.in_use,
                     start: user
@@ -363,17 +354,11 @@ impl RecordedSignals {
                         .as_deref()
                         .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
                         .map(str::to_string),
-                })
-                .collect();
-            users.sort_by(|left, right| {
-                (&left.app, left.in_use, &left.start, &left.stop).cmp(&(
-                    &right.app,
-                    right.in_use,
-                    &right.start,
-                    &right.stop,
-                ))
-            });
-            users.dedup();
+                };
+                if !users.contains(&item) {
+                    users.push(item);
+                }
+            }
             RecordedMicrophone { users }
         });
         Self {
@@ -398,8 +383,8 @@ impl RecordedSignals {
                 id: user.app.clone(),
                 in_use: user.in_use,
             };
-            // 同じアプリの Start と Stop が複数あっても、判定に渡す使用中かは 1 件にする。
-            if mic_users.last() != Some(&next) {
+            // 同じアプリの Start と Stop が複数あっても、判定に渡す使用中かは初出の 1 件にする。
+            if !mic_users.contains(&next) {
                 mic_users.push(next);
             }
         }
@@ -743,11 +728,11 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
     while now <= last_at + tracker.active_end_grace_ms() + POLL_MS * 2 {
         while index + 1 < record.entries.len() && record.entries[index + 1].at <= now {
             index += 1;
-            current = record.entries[index]
-                .signals
-                .to_observation(record.entries[index].at)?;
+            current = record.entries[index].signals.to_observation(now)?;
             current_recording = record.entries[index].recording;
         }
+        // 記録のあいだも時刻を進めることで、ブラウザ拡張機能の鮮度期限（75 秒）を製品どおりに判定する。
+        current.at_ms = now;
         tracker.set_recording_app(current_recording);
         if let Some(event) = tracker.observe(&current, own_exe, now) {
             events.push(event_name(event));
@@ -852,13 +837,13 @@ mod tests {
                     stop: None,
                 },
                 RecordedMicUser {
-                    app: "msteams_package".into(),
+                    app: "zoom.exe".into(),
                     in_use: false,
                     start: None,
                     stop: None,
                 },
                 RecordedMicUser {
-                    app: "zoom.exe".into(),
+                    app: "msteams_package".into(),
                     in_use: false,
                     start: None,
                     stop: None,
@@ -1524,11 +1509,11 @@ mod tests {
         assert_eq!(
             users,
             vec![
+                "newmeet.exe",
+                "helper_1-2.exe",
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
                 "devsample.meetapp_publisher",
-                "helper_1-2.exe",
                 "msteams_package",
-                "newmeet.exe",
                 "other",
             ]
         );
@@ -1562,5 +1547,107 @@ mod tests {
         ] {
             assert!(!json.contains(forbidden), "{forbidden} が記録に残っています: {json}");
         }
+    }
+
+    /// マイクを使うアプリの並び順を記録と伏せ字化で維持し、再生で製品と同じ会議アプリになる。
+    // [MTG-058][MTG-059]
+    #[test]
+    fn microphone_user_order_is_preserved_in_record_and_replay() {
+        let mut live = MeetingTracker::default();
+        let mut recorder = MeetingRecorder::default();
+        let own = Some(r"C:\Users\SampleUser\AppData\Local\Kiroscribe\kiroscribe.exe");
+        let both = observation(
+            &[
+                (r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe", true),
+                (r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\CptHost.exe", true),
+                ("ms-teams.exe", true),
+            ],
+            &[],
+        );
+        let quiet = observation(&[], &[]);
+
+        let mut live_events = Vec::new();
+        for at in [0, 2_000, 4_000] {
+            let mut obs = both.clone();
+            obs.at_ms = at;
+            let ev = live.observe(&obs, own, at);
+            if let Some(e) = ev {
+                live_events.push(event_name(e));
+            }
+            recorder.record_parts(at, &obs, live.judged(&obs).as_ref(), ev, None, None);
+        }
+        for step in 0..=12 {
+            let at = 6_000 + step * POLL_MS;
+            let mut obs = quiet.clone();
+            obs.at_ms = at;
+            let ev = live.observe(&obs, own, at);
+            if let Some(e) = ev {
+                live_events.push(event_name(e));
+            }
+            recorder.record_parts(at, &obs, live.judged(&obs).as_ref(), ev, None, None);
+        }
+
+        assert_eq!(live_events, vec!["started:teams", "ended:teams"]);
+        let record = recorder.export("0.5.11", own);
+        let recorded_apps: Vec<&str> = record.entries[0]
+            .signals
+            .microphone
+            .as_ref()
+            .unwrap()
+            .users
+            .iter()
+            .map(|u| u.app.as_str())
+            .collect();
+        assert_eq!(recorded_apps, vec!["ms-teams.exe", "cpthost.exe"]);
+        assert_eq!(replay(&record).unwrap(), live_events);
+        assert_eq!(replay(&record.redacted()).unwrap(), live_events);
+    }
+
+    /// 記録の再生中でもブラウザ拡張機能の鮮度期限（75 秒）が進み、製品と同じ出来事になる。
+    // [MTG-046][MTG-058]
+    #[test]
+    fn browser_notification_staleness_advances_during_replay() {
+        let mut live = MeetingTracker::default();
+        let mut recorder = MeetingRecorder::default();
+        let mut live_events = Vec::new();
+
+        // 0ms の通知のまま 96,000ms まで更新が途絶えると、76,000ms で期限切れになり 96,000ms で終了する。
+        let first_tab = with_tab(observation(&[], &[]), "meet.google.com", 1, 0);
+        for step in 0..=48 {
+            let at = step * POLL_MS;
+            let mut obs = first_tab.clone();
+            obs.at_ms = at;
+            let ev = live.observe(&obs, None, at);
+            if let Some(e) = ev {
+                live_events.push(event_name(e));
+            }
+            recorder.record_parts(at, &obs, live.judged(&obs).as_ref(), ev, None, None);
+        }
+        // 98,000ms から新しい通知が届き、102,000ms で再開始する。
+        let second_tab = with_tab(observation(&[], &[]), "meet.google.com", 1, 98_000);
+        for at in [98_000, 100_000, 102_000] {
+            let mut obs = second_tab.clone();
+            obs.at_ms = at;
+            let ev = live.observe(&obs, None, at);
+            if let Some(e) = ev {
+                live_events.push(event_name(e));
+            }
+            recorder.record_parts(at, &obs, live.judged(&obs).as_ref(), ev, None, None);
+        }
+
+        let expected = vec![
+            "started:googleMeet".to_string(),
+            "ended:googleMeet".to_string(),
+            "started:googleMeet".to_string(),
+        ];
+        assert_eq!(live_events, expected);
+        let record = recorder.export("0.5.11", None);
+        assert_eq!(replay(&record).unwrap(), expected);
+
+        // 途中の終了イベント行が無い 2 件だけの記録でも、再生で 75 秒期限切れが進む。
+        let mut minimal = MeetingRecorder::default();
+        minimal.record(0, &first_tab, None);
+        minimal.record(98_000, &second_tab, None);
+        assert_eq!(replay(&minimal.export("0.5.11", None)).unwrap(), expected);
     }
 }

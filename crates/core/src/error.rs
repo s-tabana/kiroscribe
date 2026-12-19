@@ -494,8 +494,8 @@ pub fn redact_api_keys(text: &str) -> String {
                 .char_indices()
                 .find(|(_, c)| !is_key_char(*c))
                 .map_or(rest.len(), |(at, _)| at);
-            // 文末のピリオドは文の一部として残す
-            let key = rest[..end].trim_end_matches('.');
+            // 文末のピリオドと切り詰め記号は文の一部として残す
+            let key = rest[..end].trim_end_matches(['.', '…']);
             if key.len() > "sk-".len() {
                 out.push_str(REDACTED_API_KEY);
                 index += key.len();
@@ -578,6 +578,30 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(redact_api_keys(input), expected, "入力: {input}");
         }
+    }
+
+    // [SEC-014][LOG-009]
+    #[test]
+    fn redact_api_keys_handles_trailing_ellipsis_without_weakening_masking() {
+        // 切り詰め記号「…」が直後に付いただけの「sk-」はキー本体が無いため置換しない。
+        assert_eq!(redact_api_keys("sk-…"), "sk-…");
+        assert_eq!(redact_api_keys("sk-.…"), "sk-.…");
+        assert_eq!(redact_api_keys("sk-…."), "sk-….");
+
+        // 途中で「…」に切られた API キーの断片は、必ずマスク対象として残さない。
+        assert_eq!(redact_api_keys("sk-a…"), format!("{REDACTED_API_KEY}…"));
+        assert_eq!(
+            redact_api_keys("sk-proj-123…"),
+            format!("{REDACTED_API_KEY}…")
+        );
+        assert_eq!(redact_api_keys("sk-a…."), format!("{REDACTED_API_KEY}…."));
+
+        // 先頭や途中に「…」を含む伏せ字キーは従来どおり全体をマスクする。
+        assert_eq!(redact_api_keys("sk-…abcd"), REDACTED_API_KEY);
+        assert_eq!(
+            redact_api_keys("sk-abc…wxyz."),
+            format!("{REDACTED_API_KEY}.")
+        );
     }
 
     // [SEC-014]
