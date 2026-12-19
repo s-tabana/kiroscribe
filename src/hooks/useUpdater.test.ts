@@ -92,6 +92,22 @@ it("[UPD-006][UPD-031] 新しい版がない通知が手動の確認の応答よ
   expect(result.current.message?.text).toBe("最新のバージョンです");
 });
 
+it("[UPD-006][UPD-032] 手動の確認に通知と同じ状態が返ると「確認中…」の表示が終わる", async () => {
+  const { backend, result, notify } = setup();
+  const current = { ...NO_UPDATE, available, revision: 1, checkedAt: 2_000 };
+  vi.spyOn(backend, "checkForUpdate").mockResolvedValueOnce(current);
+  let checking!: Promise<void>;
+  act(() => {
+    checking = result.current.check();
+    notify(current);
+  });
+  expect(result.current.checking).toBe(true);
+  await act(async () => checking);
+  expect(result.current.checking).toBe(false);
+  expect(result.current.status).toEqual(current);
+  expect(result.current.message).toBeNull();
+});
+
 it("[UPD-031] 再起動後は前回より小さい番号の通知も反映する", async () => {
   const first = setup();
   act(() => first.notify({ ...NO_UPDATE, revision: 10 }));

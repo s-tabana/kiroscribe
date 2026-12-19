@@ -101,6 +101,11 @@ pub struct UpdateStatus {
 /// ダウンロードして署名を確かめた更新のファイル。
 type Package = Arc<Vec<u8>>;
 
+struct CheckOutcome {
+    status: UpdateStatus,
+    recorded: bool,
+}
+
 /// 更新の状態と、見つけた更新（`U`。実際は `tauri_plugin_updater::Update`）を持つ。
 /// テストでは `U` を別の型にして、状態の移り変わりだけを確かめる。
 pub struct Tracker<U> {
@@ -114,6 +119,10 @@ pub struct Tracker<U> {
     auto_failed: bool,
     /// 自動では入れないバージョン（前に自動でインストールして、更新できていなかった）
     auto_skip: Option<String>,
+    /// 確認の開始順。時計の変更や同時刻の開始に影響されない。
+    last_started_check: u64,
+    /// 結果を記録した確認の開始番号。失敗した確認では進めない。
+    last_recorded_check: u64,
     last_attempt_ms: Option<i64>,
     last_attempt_ok: bool,
     /// 最後に画面へ知らせた進み具合（割合、または PROGRESS_STEP_BYTES 単位）
@@ -137,6 +146,8 @@ impl<U> Default for Tracker<U> {
             auto_update: false,
             auto_failed: false,
             auto_skip: None,
+            last_started_check: 0,
+            last_recorded_check: 0,
             last_attempt_ms: None,
             last_attempt_ok: false,
             last_progress_step: 0,
@@ -212,20 +223,23 @@ impl<U: Clone> Tracker<U> {
         }
     }
 
-    /// 確認を始める。インストール中なら始めない（`false`）。
-    pub fn begin_check(&mut self, now_ms: i64) -> bool {
+    /// 確認を始め、開始順に番号を返す。インストール中は始めない。
+    fn begin_check(&mut self, now_ms: i64) -> Option<u64> {
         if self.installing() {
-            return false;
+            return None;
         }
+        self.last_started_check += 1;
         self.last_attempt_ms = Some(now_ms);
         self.last_attempt_ok = false;
-        true
+        Some(self.last_started_check)
     }
 
-    /// 確認の結果を記録する。インストール中に届いた結果は捨てる（ダウンロード中の更新を差し替えない）。
-    pub fn record_check(&mut self, found: Option<(AvailableUpdate, U)>, now_ms: i64) -> UpdateStatus {
-        if !self.installing() {
-            self.last_attempt_ok = true;
+    /// インストール中や、後から始めた確認の結果を記録済みの場合は、現在の状態だけを返す。
+    fn record_check(&mut self, check_id: u64, found: Option<(AvailableUpdate, U)>, now_ms: i64) -> CheckOutcome {
+        let recorded = !self.installing() && check_id > self.last_recorded_check;
+        if recorded {
+            self.last_recorded_check = check_id;
+            self.last_attempt_ok = check_id == self.last_started_check;
             self.auto_failed = false;
             self.status.revision += 1;
             self.status.checked_at = Some(now_ms);
@@ -248,7 +262,7 @@ impl<U: Clone> Tracker<U> {
                 }
             }
         }
-        self.status()
+        CheckOutcome { status: self.status(), recorded }
     }
 
     /// 自動のダウンロードを始める。設定がオンで、まだダウンロードしていない更新があるときだけ、その更新を返す。
@@ -460,14 +474,15 @@ pub(crate) fn first_check_delay() -> Duration {
 }
 
 /// 新しい版があるか確認して、状態を更新する。
-async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<UpdateStatus> {
+async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<CheckOutcome> {
     let state = app.state::<UpdateState>();
-    {
+    let check_id = {
         let mut tracker = state.lock();
-        if !tracker.begin_check(now_ms()) {
-            return Ok(tracker.status());
+        match tracker.begin_check(now_ms()) {
+            Some(id) => id,
+            None => return Ok(CheckOutcome { status: tracker.status(), recorded: false }),
         }
-    }
+    };
     let current = app.package_info().version.to_string();
     let found = match build_updater(app) {
         Ok(updater) => updater.check().await,
@@ -487,11 +502,12 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<UpdateStatus> {
             available: found.as_ref().map(|update| update.version.clone()),
         },
     );
-    let status = state
-        .lock()
-        .record_check(found.map(|update| (describe(&update), update)), now_ms());
-    emit_status(app, &status);
-    Ok(status)
+    let found = found.map(|update| (describe(&update), update));
+    let outcome = state.lock().record_check(check_id, found, now_ms());
+    if outcome.recorded {
+        emit_status(app, &outcome.status);
+    }
+    Ok(outcome)
 }
 
 /// 起動の少し後と、その後は 6 時間ごとに新しい版を確認する。設定がオンなら、見つけた更新の
@@ -1109,12 +1125,14 @@ pub fn take_update_notice(app: AppHandle, state: State<'_, AppState>) -> Option<
 /// 手動の確認。失敗したら理由を返す（自動確認と違い、黙って無視しない）。
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> CmdResult<UpdateStatus> {
-    let status = check(&app)
+    let outcome = check(&app)
         .await
         .map_err(|err| CommandError(check_error_message(&err)))?;
     // 設定がオンなら、見つけた更新のダウンロードをすぐ始める
-    app.state::<UpdateState>().wake.notify_one();
-    Ok(status)
+    if outcome.recorded {
+        app.state::<UpdateState>().wake.notify_one();
+    }
+    Ok(outcome.status)
 }
 
 /// 見つけてある更新をインストールする（まだならダウンロードしてから）。進み具合は `update-status` イベントで知らせる。
@@ -1144,6 +1162,15 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
 mod tests {
     use super::*;
 
+    impl<U: Clone> Tracker<U> {
+        fn check_now(&mut self, found: Option<(AvailableUpdate, U)>, now_ms: i64) -> UpdateStatus {
+            let id = self.begin_check(now_ms).unwrap();
+            let outcome = self.record_check(id, found, now_ms);
+            assert!(outcome.recorded);
+            outcome.status
+        }
+    }
+
     fn available(version: &str) -> AvailableUpdate {
         AvailableUpdate {
             version: version.into(),
@@ -1163,7 +1190,7 @@ mod tests {
     /// 自動更新がオンで、0.3.0 を見つけてダウンロードまで済ませた状態
     fn downloaded() -> Tracker<&'static str> {
         let mut tracker = Tracker::new(true, None);
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_background_download().expect("ダウンロードを始める");
         tracker.finish_background_download(package());
         tracker
@@ -1178,23 +1205,121 @@ mod tests {
         assert_eq!(tracker.status().available, None);
         assert_eq!(tracker.status().checked_at, None);
 
-        let status = tracker.record_check(found("0.3.0"), 1_000);
+        let status = tracker.check_now(found("0.3.0"), 1_000);
         assert_eq!(status.available, Some(available("0.3.0")));
         assert_eq!(status.checked_at, Some(1_000));
         assert_eq!(status.phase, UpdatePhase::Idle);
 
         // その後の確認で見つからなければ（リリースが取り下げられた等）消す
-        let status = tracker.record_check(None, 2_000);
+        let status = tracker.check_now(None, 2_000);
         assert_eq!(status.available, None);
         assert_eq!(status.checked_at, Some(2_000));
         assert_eq!(tracker.begin_install(), Err(MSG_NO_UPDATE.to_string()));
+    }
+
+    // [UPD-032][UPD-001]
+    #[test]
+    fn older_check_cannot_clear_a_newly_found_update() {
+        let mut tracker = Tracker::default();
+        let older = tracker.begin_check(1_000).unwrap();
+        let newer = tracker.begin_check(2_000).unwrap();
+        let current = tracker.record_check(newer, found("0.3.0"), 3_000);
+        let ignored = tracker.record_check(older, None, 4_000);
+        assert_eq!(tracker.status().available, Some(available("0.3.0")));
+        assert!(current.recorded);
+        assert!(!ignored.recorded);
+        assert_eq!(ignored.status, current.status);
+        assert_eq!(tracker.status(), current.status);
+        assert_eq!(tracker.last_attempt_ms, Some(2_000));
+        assert!(tracker.last_attempt_ok);
+        assert!(!tracker.check_due(2_000 + 6 * HOUR - 1));
+        assert!(tracker.check_due(2_000 + 6 * HOUR));
+    }
+
+    // [UPD-032]
+    #[test]
+    fn later_check_replaces_an_earlier_result() {
+        let mut tracker = Tracker::default();
+        let older = tracker.begin_check(1_000).unwrap();
+        let newer = tracker.begin_check(1_000).unwrap();
+        let first = tracker.record_check(older, found("0.3.0"), 2_000);
+        assert!(first.recorded);
+        let second = tracker.record_check(newer, None, 3_000);
+        assert!(second.recorded);
+        assert!(second.status.revision > first.status.revision);
+        assert_eq!(tracker.status().available, None);
+        assert_eq!(tracker.status().checked_at, Some(3_000));
+    }
+
+    // [UPD-032][UPD-001]
+    #[test]
+    fn retries_after_a_later_check_fails_despite_an_earlier_success() {
+        let mut tracker = Tracker::<&str>::default();
+        let older = tracker.begin_check(1_000).unwrap();
+        tracker.begin_check(2_000).unwrap();
+        assert!(tracker.record_check(older, None, 3_000).recorded);
+
+        // 後の確認が応答を待つ間は、自動確認を始めない。
+        assert!(!tracker.check_due(2_000 + CHECK_TIMEOUT.as_millis() as i64));
+        // 後の確認はタイムアウトし、結果を記録しない。
+        assert!(!tracker.check_due(2_000 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
+    }
+
+    // [UPD-032][UPD-001]
+    #[test]
+    fn failed_later_check_does_not_block_an_earlier_result() {
+        let mut tracker = Tracker::default();
+        let older = tracker.begin_check(1_000).unwrap();
+        // 後から始めた確認は通信に失敗し、結果を記録しない。
+        tracker.begin_check(2_000).unwrap();
+        let outcome = tracker.record_check(older, found("0.3.0"), 3_000);
+        assert!(outcome.recorded);
+        assert_eq!(tracker.status().available, Some(available("0.3.0")));
+        assert_eq!(tracker.status().checked_at, Some(3_000));
+        assert!(!tracker.check_due(2_000 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
+    }
+
+    // [UPD-032][UPD-021]
+    #[test]
+    fn ignored_check_returns_the_current_downloaded_status() {
+        let mut tracker = Tracker::new(true, None);
+        let older = tracker.begin_check(1_000).unwrap();
+        tracker.check_now(found("0.3.0"), 2_000);
+        tracker.begin_background_download().unwrap();
+        let ready = tracker.finish_background_download(package());
+        let ignored = tracker.record_check(older, None, 3_000);
+        assert!(!ignored.recorded);
+        assert_eq!(ignored.status, ready);
+        assert_eq!(tracker.status(), ready);
+        assert_eq!(tracker.begin_install(), Ok(("更新の本体", Some(package()))));
+    }
+
+    // [UPD-032][UPD-001][UPD-021]
+    #[test]
+    fn ignored_check_preserves_retry_delays_after_failures() {
+        let mut tracker = Tracker::new(true, None);
+        let older = tracker.begin_check(1_000).unwrap();
+        tracker.check_now(found("0.3.0"), 2_000);
+        tracker.begin_background_download().unwrap();
+        let failed = tracker.fail_auto();
+        // 直近の確認も失敗し、30 分後に再確認する。
+        tracker.begin_check(3_000).unwrap();
+        let ignored = tracker.record_check(older, found("0.3.1"), 4_000);
+        assert!(!ignored.recorded);
+        assert_eq!(ignored.status, failed);
+        assert!(!tracker.check_due(3_000 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(3_000 + RETRY_INTERVAL_MS));
+        assert!(tracker.auto_failed());
+        assert_eq!(tracker.begin_background_download(), None);
     }
 
     // [UPD-020]
     #[test]
     fn with_auto_update_off_nothing_is_downloaded_or_installed_automatically() {
         let mut tracker = Tracker::<&str>::default();
-        let status = tracker.record_check(found("0.3.0"), 1_000);
+        let status = tracker.check_now(found("0.3.0"), 1_000);
         assert!(!status.ready);
         assert_eq!(tracker.begin_background_download(), None);
         assert!(!tracker.auto_update());
@@ -1212,7 +1337,7 @@ mod tests {
         let mut tracker = Tracker::<&str>::new(true, None);
         assert_eq!(tracker.begin_background_download(), None, "更新が見つかっていなければ何もしない");
 
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         assert!(tracker.auto_update());
         assert!(!tracker.downloaded(), "ダウンロードが済むまではインストールしない");
         assert_eq!(tracker.begin_auto_install(), None);
@@ -1285,7 +1410,7 @@ mod tests {
     #[test]
     fn a_failed_automatic_attempt_waits_for_the_next_check() {
         let mut tracker = Tracker::<&str>::new(true, None);
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_background_download().unwrap();
         let status = tracker.fail_auto();
         assert_eq!(status.phase, UpdatePhase::Idle);
@@ -1297,7 +1422,7 @@ mod tests {
         tracker.abort_install();
 
         // 次に確認できたら、もう一度ダウンロードする
-        tracker.record_check(found("0.3.0"), 2_000);
+        tracker.check_now(found("0.3.0"), 2_000);
         assert_eq!(tracker.begin_background_download(), Some("更新の本体"));
         tracker.finish_background_download(package());
 
@@ -1312,16 +1437,16 @@ mod tests {
     #[test]
     fn downloaded_package_is_kept_only_for_the_same_version() {
         let mut tracker = downloaded();
-        assert!(tracker.record_check(found("0.3.0"), 2_000).ready, "同じバージョンなら持ったまま");
+        assert!(tracker.check_now(found("0.3.0"), 2_000).ready, "同じバージョンなら持ったまま");
 
-        let status = tracker.record_check(found("0.3.1"), 3_000);
+        let status = tracker.check_now(found("0.3.1"), 3_000);
         assert!(!status.ready, "別のバージョンが出たら、前のファイルは使わない");
         assert_eq!(tracker.begin_auto_install(), None);
         assert_eq!(tracker.begin_background_download(), Some("更新の本体"));
         tracker.finish_background_download(package());
 
         // リリースが取り下げられたら捨てる
-        assert!(!tracker.record_check(None, 4_000).ready);
+        assert!(!tracker.check_now(None, 4_000).ready);
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
@@ -1329,13 +1454,13 @@ mod tests {
     #[test]
     fn a_version_that_failed_to_install_automatically_is_left_to_the_user() {
         let mut tracker = Tracker::<&str>::new(true, Some("0.3.0".into()));
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         assert_eq!(tracker.begin_background_download(), None);
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)), "知らせと手動の更新はそのまま");
         tracker.abort_install();
 
         // その次のバージョンは、また自動で入れる
-        tracker.record_check(found("0.3.1"), 2_000);
+        tracker.check_now(found("0.3.1"), 2_000);
         assert_eq!(tracker.begin_background_download(), Some("更新の本体"));
     }
 
@@ -1434,7 +1559,7 @@ mod tests {
     #[test]
     fn a_download_or_install_in_progress_is_not_ready_to_install() {
         let mut tracker = Tracker::<&str>::new(true, None);
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_background_download().unwrap();
         assert!(!tracker.downloaded(), "ダウンロード中");
         tracker.finish_background_download(package());
@@ -1453,33 +1578,34 @@ mod tests {
         assert!(tracker.check_due(0), "起動後の最初の確認");
 
         // 失敗した確認（begin_check だけで結果が記録されない）のあとは 30 分後に試す
-        assert!(tracker.begin_check(0));
+        assert!(tracker.begin_check(0).is_some());
+        assert!(!tracker.check_due(20_000), "手動確認後は起動の 20 秒後に再確認しない");
         assert!(!tracker.check_due(29 * 60 * 1000));
         assert!(tracker.check_due(30 * 60 * 1000));
 
         // 成功したら 6 時間後
-        assert!(tracker.begin_check(HOUR));
-        tracker.record_check(None, HOUR);
+        tracker.check_now(None, HOUR);
         assert!(!tracker.check_due(HOUR + 6 * HOUR - 1));
         assert!(tracker.check_due(HOUR + 6 * HOUR));
         assert!(tracker.check_due(0), "時計が戻されても確認が止まらない");
     }
 
-    // [UPD-014][UPD-015]
+    // [UPD-001][UPD-014][UPD-015][UPD-032]
     #[test]
     fn install_needs_a_found_update_and_runs_one_at_a_time() {
         let mut tracker = Tracker::<&str>::default();
         assert_eq!(tracker.begin_install(), Err(MSG_NO_UPDATE.to_string()));
 
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
+        let pending = tracker.begin_check(1_500).unwrap();
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
         assert_eq!(tracker.status().phase, UpdatePhase::Downloading);
         assert_eq!(tracker.begin_install(), Err(MSG_IN_PROGRESS.to_string()));
 
         // インストール中は確認しない。途中で届いた確認の結果で、ダウンロード中の更新を差し替えない
         assert!(!tracker.check_due(100 * HOUR));
-        assert!(!tracker.begin_check(100 * HOUR));
-        let status = tracker.record_check(None, 2_000);
+        assert!(tracker.begin_check(100 * HOUR).is_none());
+        let status = tracker.record_check(pending, None, 2_000).status;
         assert_eq!(status.available, Some(available("0.3.0")));
         assert_eq!(status.checked_at, Some(1_000));
 
@@ -1487,6 +1613,10 @@ mod tests {
         let status = tracker.abort_install();
         assert_eq!(status.phase, UpdatePhase::Idle);
         assert_eq!(status.available, Some(available("0.3.0")));
+
+        // 更新中に終わった確認の結果は使わず、その開始から 30 分後に再確認する。
+        assert!(!tracker.check_due(1_500 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(1_500 + RETRY_INTERVAL_MS));
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
@@ -1494,7 +1624,7 @@ mod tests {
     #[test]
     fn download_progress_is_reported_once_per_percent() {
         let mut tracker = Tracker::<&str>::default();
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         assert_eq!(tracker.add_progress(10, Some(1_000)), None, "ダウンロード中でなければ数えない");
         tracker.begin_install().unwrap();
 
@@ -1527,7 +1657,7 @@ mod tests {
     #[test]
     fn progress_without_total_size_is_reported_by_bytes() {
         let mut tracker = Tracker::<&str>::default();
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_install().unwrap();
         assert_eq!(tracker.add_progress(PROGRESS_STEP_BYTES - 1, None), None);
         let status = tracker.add_progress(1, Some(0)).expect("512KB ごとに知らせる");
@@ -1539,15 +1669,16 @@ mod tests {
     fn revisions_follow_changes_even_between_progress_events() {
         let mut tracker = Tracker::<&str>::default();
         assert_eq!(tracker.status().revision, 0);
-        let found = tracker.record_check(found("0.3.0"), 1_000);
+        let found = tracker.check_now(found("0.3.0"), 1_000);
         assert!(found.revision > 0);
+        let pending = tracker.begin_check(1_500).unwrap();
         tracker.begin_install().unwrap();
         let started = tracker.status();
         assert!(started.revision > found.revision);
         assert_eq!(tracker.add_progress(1, Some(1_000)), None);
         let progress = tracker.status();
         assert!(progress.revision > started.revision);
-        assert_eq!(tracker.record_check(None, 2_000), progress);
+        assert_eq!(tracker.record_check(pending, None, 2_000).status, progress);
         let installing = tracker.begin_installing();
         assert!(installing.revision > progress.revision);
         let failed = tracker.abort_install();
@@ -1559,7 +1690,7 @@ mod tests {
     #[test]
     fn automatic_updates_advance_the_same_revision() {
         let mut tracker = Tracker::new(true, None);
-        let checked = tracker.record_check(found("0.3.0"), 1_000);
+        let checked = tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_background_download().unwrap();
         let downloading = tracker.status();
         assert!(downloading.revision > checked.revision);
@@ -1580,7 +1711,7 @@ mod tests {
     #[test]
     fn status_is_serialized_for_the_frontend() {
         let mut tracker = Tracker::<&str>::default();
-        tracker.record_check(found("0.3.0"), 1_000);
+        tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_install().unwrap();
         tracker.add_progress(500, Some(1_000));
         assert_eq!(
