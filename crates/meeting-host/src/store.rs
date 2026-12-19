@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::message::Message;
 use crate::process::BrowserProcess;
-use crate::{failed, HostError, DATA_DIR, ROTATED_FILE, SIGNALS_FILE, SIGNAL_DIR};
+use crate::{failed, failed_op, HostError, DATA_DIR, ROTATED_FILE, SIGNALS_FILE, SIGNAL_DIR};
 
 pub const ROTATE_BYTES: u64 = 1024 * 1024;
 
@@ -215,10 +215,11 @@ pub(crate) fn remove_marked_temps(dir: &Path) -> Result<(), HostError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(failed("一時ファイルを消せませんでした", err)),
+        Err(err) => return Err(failed_op("removeTemp", "一時ファイルを消せませんでした", err)),
     };
     for entry in entries {
-        let entry = entry.map_err(|err| failed("一時ファイルを消せませんでした", err))?;
+        let entry = entry
+            .map_err(|err| failed_op("removeTemp", "一時ファイルを消せませんでした", err))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(".kiroscribe-") {

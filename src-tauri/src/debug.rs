@@ -83,6 +83,28 @@ pub fn record(app: &AppHandle, event: LogEvent) {
     }
 }
 
+/// 設定を読み込む。OpenAI の文字起こしモデルの移行書き込みに失敗したときは、
+/// 読み込みを続けつつエラー分類だけをデバッグ用のログに記録する（SET-008）。
+pub fn load_settings(
+    app: &AppHandle,
+    db: &Database,
+) -> kiroscribe_core::error::Result<kiroscribe_core::settings::Settings> {
+    let (settings, migration_error) = db.load_settings_with_migration_error()?;
+    if let Some(err) = migration_error {
+        record(
+            app,
+            LogEvent::SettingsMigrationFailed {
+                diagnostic: kiroscribe_core::error::ErrorDiagnostic::from_core(&err),
+            },
+        );
+        eprintln!(
+            "文字起こしのモデルを {} へ移して保存できませんでした。次に設定を保存するときに書き込みます: {err}",
+            kiroscribe_core::settings::DEFAULT_TRANSCRIPTION_MODEL
+        );
+    }
+    Ok(settings)
+}
+
 /// 「詳しい記録」がオンか。
 pub fn verbose(app: &AppHandle) -> bool {
     app.try_state::<DebugLog>()
@@ -144,7 +166,7 @@ pub fn write_debug_log(app: AppHandle, level: String, event: String, fields: Opt
 /// 書き出す環境の情報。
 fn environment(app: &AppHandle) -> Environment {
     let state = app.state::<AppState>();
-    let settings = state.db().load_settings().ok();
+    let settings = load_settings(app, &state.db()).ok();
     let custom_origin = settings
         .as_ref()
         .and_then(|s| custom_base_url_origin(&s.transcription_base_url));

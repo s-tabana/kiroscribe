@@ -246,9 +246,9 @@ struct Inner {
 impl Drop for Inner {
     /// 最後の窓口がなくなったら、作業用のスレッドを止めて、終わるまで待つ。
     fn drop(&mut self) {
-        self.shared.lock().unwrap().generation += 1;
+        self.shared.lock().unwrap_or_else(|err| err.into_inner()).generation += 1;
         let _ = self.tx.send(Message::Shutdown);
-        if let Some(thread) = self.thread.lock().unwrap().take() {
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|err| err.into_inner()).take() {
             let _ = thread.join();
         }
     }
