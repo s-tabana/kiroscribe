@@ -285,7 +285,7 @@ export function App() {
         )}
       </main>
 
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog updater={updater} onClose={() => setSettingsOpen(false)} />}
       {helpTab && <HelpDialog initialTab={helpTab} onClose={() => setHelpTab(null)} />}
     </div>
   );

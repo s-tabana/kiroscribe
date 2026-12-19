@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { errorMessage, useBackend, type Backend } from "../lib/backend";
-import { useUpdater } from "../hooks/useUpdater";
+import { useUpdateActions, type Updater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
 import {
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
@@ -26,6 +26,7 @@ import { UpdateProgress } from "./UpdateBanner";
 import { CloseIcon, ExternalLinkIcon, KeyIcon, LogoMark } from "./icons";
 
 interface SettingsDialogProps {
+  updater: Updater;
   onClose(): void;
 }
 
@@ -56,7 +57,7 @@ const LANGUAGES = [
   { value: "auto", label: "自動判定" },
 ];
 
-export function SettingsDialog({ onClose }: SettingsDialogProps) {
+export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const backend = useBackend();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [keys, setKeys] = useState<ApiKeyStatus | null>(null);
@@ -453,6 +454,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
             )}
 
             <AboutSection
+              updater={updater}
               autoUpdate={settings?.autoUpdate ?? null}
               onAutoUpdateChange={(value) => update("autoUpdate", value)}
               onOpenHelp={setHelpTab}
@@ -505,6 +507,7 @@ function ModelSelect({ options, value, onChange }: ModelSelectProps) {
 }
 
 interface AboutSectionProps {
+  updater: Updater;
   /** 設定「新しいバージョンを自動でインストールする」（設定を読み込むまでは null） */
   autoUpdate: boolean | null;
   onAutoUpdateChange(value: boolean): void;
@@ -512,11 +515,11 @@ interface AboutSectionProps {
 }
 
 /** バージョンの表示、更新の確認と実行、自動更新の設定、ヘルプへのリンク */
-function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSectionProps) {
+function AboutSection({ updater, autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSectionProps) {
   const backend = useBackend();
-  const updater = useUpdater(backend);
   const [version, setVersion] = useState<string | null>(null);
-  const { status, message } = updater;
+  const { status } = updater;
+  const { checking, message, check, install } = useUpdateActions(updater);
   const available = status.available;
   const idle = status.phase === "idle";
 
@@ -537,10 +540,10 @@ function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSecti
         <button
           type="button"
           className="button"
-          onClick={() => void updater.check()}
-          disabled={updater.checking || !idle}
+          onClick={() => void check()}
+          disabled={checking || !idle}
         >
-          {updater.checking ? "確認中…" : "更新を確認"}
+          {checking ? "確認中…" : "更新を確認"}
         </button>
       </div>
 
@@ -551,12 +554,13 @@ function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSecti
               新しいバージョン <strong>{available.version}</strong>{" "}
               {status.ready ? "の準備ができました。ウィンドウを閉じると更新します" : "があります"}
             </p>
-            <button type="button" className="button button-primary" onClick={() => void updater.install()}>
+            <button type="button" className="button button-primary" onClick={() => void install()}>
               {status.ready ? "今すぐ更新" : "更新して再起動"}
             </button>
           </div>
         )}
         {!idle && <UpdateProgress updater={updater} />}
+        {updater.installError && <p className="error-text">{updater.installError}</p>}
         {message && <p className={message.kind === "ok" ? "ok-text" : "error-text"}>{message.text}</p>}
       </div>
 
