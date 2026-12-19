@@ -302,10 +302,13 @@ pub fn sanitize_browser_view(view: &BrowserView) -> BrowserView {
     }
 }
 
-fn is_safe_extension_version(version: &str) -> bool {
-    valid_version(version)
+/// 拡張機能の版は数字で始まる ASCII 64 文字以内とし、点のない版も許可する。
+pub(crate) fn is_safe_extension_version(version: &str) -> bool {
+    version.len() <= 64
         && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && !version.to_ascii_lowercase().starts_with("sk-")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
 }
 
 /// 対象のサイトのホスト名か。`zoom.us` そのものは対象にしない。
@@ -556,7 +559,7 @@ fn parse_message(value: &Value) -> Option<ParsedMessage> {
         "hello" => {
             exact_keys(object, &["kind", "version"])?;
             let version = object.get("version")?.as_str()?;
-            valid_version(version).then(|| ParsedMessage::Hello {
+            is_safe_extension_version(version).then(|| ParsedMessage::Hello {
                 version: version.to_string(),
             })
         }
@@ -628,10 +631,6 @@ fn browser_exe(name: &str) -> Option<String> {
         return None;
     }
     Some(name.to_lowercase())
-}
-
-fn valid_version(version: &str) -> bool {
-    crate::debug_log_schema::is_safe_version(version)
 }
 
 pub fn parse_time(text: &str) -> Option<i64> {
@@ -1056,6 +1055,25 @@ mod tests {
         );
         apply(&mut signals, &zero, now, false);
         assert!(meet(&signals, now).is_empty(), "マイクの合計が 0 なら候補にしない");
+    }
+
+    // [MTG-047][LOG-005]
+    #[test]
+    fn hello_versions_survive_startup_and_incremental_reads() {
+        for len in std::iter::once(1).chain(33..=64) {
+            let version = "1".repeat(len);
+            let message = serde_json::json!({"kind": "hello", "version": version});
+            let hello = line(&at_ms(0), &message.to_string());
+            for startup in [true, false] {
+                let mut signals = BrowserSignals::default();
+                apply(&mut signals, &hello, parse_time(STARTED).unwrap(), startup);
+                let view = sanitize_browser_view(&signals.view(&[]));
+                assert_eq!(view.processes[0].hello_version.as_ref(), Some(&version));
+            }
+        }
+        for invalid in ["", "sk-example", "1/2", "1 2", "1.あ", &"1".repeat(65)] {
+            assert!(!is_safe_extension_version(invalid));
+        }
     }
 
     /// 起動時の復元と、続きからの読みは、同じ行の適用で同じタブの状態になる。
