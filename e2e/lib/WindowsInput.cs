@@ -90,7 +90,12 @@ public static class KiroscribeMouse {
   public static void Restore() {
     var saved = File.ReadAllLines(state);
     Release(Int32.Parse(saved[0]), Int32.Parse(saved[1]), UInt32.Parse(saved[2]));
+    POINT actual;
+    if (!GetCursorPos(out actual) || actual.X != Int32.Parse(saved[0]) || actual.Y != Int32.Parse(saved[1]) || GetAsyncKeyState(1) < 0)
+      throw new InvalidOperationException("マウスの状態が元に戻っていません。");
   }
+
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
 
   // 強制終了でも親プロセスから復元できるよう、操作前に座標とボタンを保存する。
   static void Press(int x, int y, bool right, int delay, Action held) {
@@ -121,6 +126,10 @@ public static class KiroscribeMouse {
       Thread.Sleep(200);
       for (int i = 1; i <= 20; i++) {
         Console.Error.WriteLine("Drag {0}/20", i);
+        if (i == 3 && Environment.GetEnvironmentVariable("KIROSCRIBE_PAUSE_DRAG") == "1") {
+          Console.WriteLine("sample output");
+          Thread.Sleep(90000);
+        }
         Move(x + Convert.ToInt32(dx * i / 20.0), y + Convert.ToInt32(dy * i / 20.0));
         Thread.Sleep(30);
       }

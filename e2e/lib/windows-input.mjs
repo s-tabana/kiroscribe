@@ -37,7 +37,7 @@ export function powershell(script, variables) {
   try {
     // コンパイラを直接起動し、PowerShell の強制終了時に子プロセスが残るのを防ぐ。
     const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
-    const deadline = performance.now() + 60_000;
+    const deadline = performance.now() + (env.KIROSCRIBE_PAUSE_DRAG ? 10000 : 60_000);
     runStep(compiler, ["/nologo", "/target:library", "/codepage:65001", `/out:${dll}`, INPUT], env, 60_000);
     return invoke(script, Math.max(1, Math.floor(deadline - performance.now())));
   } catch (error) {
@@ -45,6 +45,7 @@ export function powershell(script, variables) {
     if (fs.existsSync(state)) {
       try {
         invoke("[KiroscribeMouse]::Restore()", 10_000);
+        error.message += "\nマウスの復元を確認しました。";
       } catch (restoreError) {
         error.message += `\nマウスの復元に失敗しました。\n${restoreError.message}`;
       }
