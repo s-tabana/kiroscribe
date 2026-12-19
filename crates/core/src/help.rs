@@ -132,7 +132,7 @@ fn default_base_urls() -> (String, String) {
 
 /// GitHub からヘルプの内容を取得するクライアント。
 pub struct HelpClient {
-    client: reqwest::Client,
+    client: crate::http::LazyClient,
     raw_base_url: String,
     api_base_url: String,
 }
@@ -147,7 +147,7 @@ impl HelpClient {
     pub fn new() -> Self {
         let (raw_base_url, api_base_url) = default_base_urls();
         Self {
-            client: crate::http::client(),
+            client: crate::http::LazyClient::new(),
             raw_base_url,
             api_base_url,
         }
@@ -161,8 +161,8 @@ impl HelpClient {
     }
 
     async fn get_text(&self, url: String, accept: &str) -> Result<String> {
-        let response = self
-            .client
+        let http = self.client.get_or_init()?;
+        let response = http
             .get(url)
             .header(reqwest::header::ACCEPT, accept)
             .timeout(REQUEST_TIMEOUT)

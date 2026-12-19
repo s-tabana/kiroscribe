@@ -25,7 +25,7 @@ pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct OpenAiTranscriber {
-    client: reqwest::Client,
+    client: crate::http::LazyClient,
     base_url: String,
     api_key: String,
     model: String,
@@ -45,7 +45,7 @@ impl OpenAiTranscriber {
             .filter(|l| !l.is_empty() && *l != "auto")
             .map(str::to_string);
         Self {
-            client: crate::http::client(),
+            client: crate::http::LazyClient::new(),
             base_url: default_base_url(),
             api_key: api_key.to_string(),
             model: model.to_string(),
@@ -81,8 +81,8 @@ impl OpenAiTranscriber {
             form = form.text("prompt", prompt);
         }
 
-        let response = self
-            .client
+        let http = self.client.get_or_init()?;
+        let response = http
             .post(format!("{}/audio/transcriptions", self.base_url))
             .bearer_auth(&self.api_key)
             .multipart(form)

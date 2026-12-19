@@ -119,7 +119,7 @@ enum Credential {
 }
 
 pub struct ClaudeClient {
-    client: reqwest::Client,
+    client: crate::http::LazyClient,
     base_url: String,
     credential: Credential,
     model: String,
@@ -137,7 +137,7 @@ impl ClaudeClient {
 
     fn with_credential(credential: Credential, model: &str) -> Self {
         Self {
-            client: crate::http::client(),
+            client: crate::http::LazyClient::new(),
             base_url: default_base_url(),
             credential,
             model: model.to_string(),
@@ -180,7 +180,8 @@ impl ClaudeClient {
         on_text: &mut (dyn FnMut(&str) + Send),
         cancel: &AtomicBool,
     ) -> Result<StreamResult> {
-        let request = self.client.post(format!("{}/messages", self.base_url));
+        let http = self.client.get_or_init()?;
+        let request = http.post(format!("{}/messages", self.base_url));
         let request = match &self.credential {
             Credential::ApiKey(key) => request.header("x-api-key", key),
             Credential::AccessToken(token) => request.bearer_auth(token),
@@ -273,7 +274,8 @@ impl ClaudeClient {
     /// `body` の `model` は、このクライアントのモデルにする。`timeout` で打ち切る。
     pub async fn create_message(&self, mut body: Value, timeout: Duration) -> Result<Value> {
         body["model"] = json!(self.model);
-        let request = self.client.post(format!("{}/messages", self.base_url));
+        let http = self.client.get_or_init()?;
+        let request = http.post(format!("{}/messages", self.base_url));
         let request = match &self.credential {
             Credential::ApiKey(key) => request.header("x-api-key", key),
             Credential::AccessToken(token) => request.bearer_auth(token),

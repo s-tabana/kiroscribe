@@ -52,13 +52,17 @@ struct RunGuard<'a> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        self.state.running.lock().unwrap().remove(&self.key);
+        self.state.lock_running().remove(&self.key);
     }
 }
 
 impl AiState {
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.running.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn begin(&self, key: String, busy_message: &str) -> CmdResult<RunGuard<'_>> {
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.lock_running();
         if running.contains_key(&key) {
             return Err(CommandError(busy_message.to_string()));
         }
@@ -72,14 +76,14 @@ impl AiState {
     }
 
     fn cancel(&self, key: &str) {
-        if let Some(flag) = self.running.lock().unwrap().get(key) {
+        if let Some(flag) = self.lock_running().get(key) {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     /// 議事録やチャットの回答を生成中か（アプリの更新など、途中で終了させたくない処理の前に確かめる）。
     pub fn is_busy(&self) -> bool {
-        !self.running.lock().unwrap().is_empty()
+        !self.lock_running().is_empty()
     }
 }
 
@@ -448,5 +452,23 @@ mod tests {
         drop(guard);
         assert!(!state.is_busy());
         assert!(state.begin("enhance:a".into(), "busy").is_ok(), "終わったら次を始められる");
+    }
+
+    #[test]
+    fn ai_state_recovers_from_poisoned_lock() {
+        let state = Arc::new(AiState::default());
+        let cloned = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = cloned.running.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(!state.is_busy());
+        let guard = state.begin("enhance:a".into(), "busy").unwrap();
+        assert!(state.is_busy());
+        state.cancel("enhance:a");
+        assert!(guard.cancel.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!state.is_busy());
     }
 }
