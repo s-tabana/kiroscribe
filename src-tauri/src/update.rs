@@ -4,7 +4,7 @@
 //! 確認とダウンロードは `tauri-plugin-updater` に任せる（配布元と公開鍵は `tauri.conf.json`）。
 //!
 //! 設定「新しいバージョンを自動でインストールする」がオンのときは、見つけた更新を先にダウンロードして
-//! 署名を確かめておき、邪魔にならないとき（[`InstallConditions`]）にインストールする。
+//! 署名を確かめておき、邪魔にならないとき（[`AutoInstallInput`]）にインストールする。
 //! オフのときに自動で行うのは確認までで、インストールは利用者の操作（`install_update`）で始める。
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -356,35 +356,6 @@ impl<U: Clone> Tracker<U> {
         self.status.phase = UpdatePhase::Idle;
         self.reset_progress();
         self.status()
-    }
-}
-
-/// 自動でインストールしてよいかを決める材料。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InstallConditions {
-    /// 設定「新しいバージョンを自動でインストールする」がオン
-    pub auto_update: bool,
-    /// 更新のダウンロードと署名の確認が済んでいる
-    pub downloaded: bool,
-    /// 録音中（文字起こしの仕上げ中を含む）
-    pub recording: bool,
-    /// AI が議事録や回答を作成している
-    pub ai_busy: bool,
-    /// メインウィンドウを表示している（閉じてトレイにいる間は false）
-    pub window_visible: bool,
-    /// 会議検出のポップアップを表示している
-    pub popup_open: bool,
-}
-
-impl InstallConditions {
-    /// いまインストールしてよいか。インストールはアプリを終了させるので、使っている最中には始めない。
-    pub fn allows_install(&self) -> bool {
-        self.auto_update
-            && self.downloaded
-            && !self.recording
-            && !self.ai_busy
-            && !self.window_visible
-            && !self.popup_open
     }
 }
 
@@ -1355,50 +1326,40 @@ mod tests {
     // [UPD-022]
     #[test]
     fn installs_automatically_only_when_nothing_is_in_use() {
-        let quiet = InstallConditions {
+        let quiet = AutoInstallInput {
+            has_update: true,
             auto_update: true,
+            version_skipped: false,
+            auto_failed: false,
+            downloading: false,
             downloaded: true,
             recording: false,
             ai_busy: false,
-            window_visible: false,
+            window_visible: Some(false),
             popup_open: false,
         };
-        assert!(quiet.allows_install(), "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない");
+        assert!(quiet.decide().install, "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない");
 
-        assert!(!InstallConditions { auto_update: false, ..quiet }.allows_install(), "設定がオフ");
-        assert!(!InstallConditions { downloaded: false, ..quiet }.allows_install(), "ダウンロードがまだ");
-        assert!(!InstallConditions { recording: true, ..quiet }.allows_install(), "録音中");
-        assert!(!InstallConditions { ai_busy: true, ..quiet }.allows_install(), "AI の生成中");
-        assert!(!InstallConditions { window_visible: true, ..quiet }.allows_install(), "ウィンドウを表示中");
-        assert!(!InstallConditions { popup_open: true, ..quiet }.allows_install(), "ポップアップを表示中");
+        assert!(!AutoInstallInput { auto_update: false, ..quiet }.decide().install, "設定がオフ");
+        assert!(!AutoInstallInput { downloaded: false, ..quiet }.decide().install, "ダウンロードがまだ");
+        assert!(!AutoInstallInput { recording: true, ..quiet }.decide().install, "録音中");
+        assert!(!AutoInstallInput { ai_busy: true, ..quiet }.decide().install, "AI の生成中");
+        assert!(!AutoInstallInput { window_visible: Some(true), ..quiet }.decide().install, "ウィンドウを表示中");
+        assert!(!AutoInstallInput { popup_open: true, ..quiet }.decide().install, "ポップアップを表示中");
 
         // 組み合わせをすべて確かめる: 1 つでも当てはまれば待つ
         for bits in 0..64_u8 {
             let flag = |bit: u8| bits & (1 << bit) != 0;
-            let conditions = InstallConditions {
+            let input = AutoInstallInput {
                 auto_update: flag(0),
                 downloaded: flag(1),
                 recording: flag(2),
                 ai_busy: flag(3),
-                window_visible: flag(4),
+                window_visible: Some(flag(4)),
                 popup_open: flag(5),
+                ..quiet
             };
-            assert_eq!(conditions.allows_install(), conditions == quiet, "{conditions:?}");
-            // ログに残す判断と、インストールしてよいかの判定は、同じ条件で一致する
-            let decision = AutoInstallInput {
-                has_update: true,
-                auto_update: conditions.auto_update,
-                version_skipped: false,
-                auto_failed: false,
-                downloading: false,
-                downloaded: conditions.downloaded,
-                recording: conditions.recording,
-                ai_busy: conditions.ai_busy,
-                window_visible: Some(conditions.window_visible),
-                popup_open: conditions.popup_open,
-            }
-            .decide();
-            assert_eq!(decision.install, conditions.allows_install(), "{conditions:?}");
+            assert_eq!(input.decide().install, input == quiet, "{input:?}");
         }
     }
 

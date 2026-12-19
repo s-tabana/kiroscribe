@@ -1,7 +1,7 @@
 //! 常駐まわり: タスクトレイ、閉じてもトレイに残る動作、Windows 起動時の自動起動、会議検出のポップアップ。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(test)]
+#[cfg(all(test, feature = "e2e"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
@@ -136,7 +136,7 @@ pub struct BackgroundState {
     /// トレイの「録音を停止」を選べるようにしているか（トレイを作れない環境とテストでも、録音の状態に合わせて持つ）
     tray_stop_enabled: AtomicBool,
     /// ポップアップのウィンドウを閉じた回数（テストで close_popup_window の呼び出しを確かめる）
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     popup_close_count: AtomicUsize,
     quitting: AtomicBool,
     exit_waiting: AtomicBool,
@@ -152,13 +152,13 @@ impl BackgroundState {
     }
 
     /// これまでに出した Windows の通知の文。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub fn notices(&self) -> Vec<String> {
         self.notices.lock().unwrap().clone()
     }
 
     /// トレイの「録音を停止」を選べるようにしているか。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub fn tray_stop_enabled(&self) -> bool {
         self.tray_stop_enabled.load(Ordering::SeqCst)
     }
@@ -479,7 +479,7 @@ pub fn withdraw_confirm_start(app: &AppHandle, request_id: u64) {
 pub fn close_popup_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         let _ = window.close();
-        #[cfg(test)]
+        #[cfg(all(test, feature = "e2e"))]
         if let Some(background) = app.try_state::<BackgroundState>() {
             background.popup_close_count.fetch_add(1, Ordering::SeqCst);
         }

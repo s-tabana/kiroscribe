@@ -107,7 +107,7 @@ struct ActiveRecording {
     /// 録音中の区分をパニック記録用に保持するガード
     work_guard: Option<crate::lifecycle::ActiveWorkGuard>,
     /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     sink: Arc<TauriSink>,
 }
 
@@ -395,7 +395,7 @@ impl RecorderState {
     }
 
     /// 録音を `ms` だけ前に始めたことにする（長い録音を確かめるテスト用。話した時刻は動かさない）。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub async fn backdate(&self, ms: i64) {
         if let Some(recording) = self.active.lock().await.as_mut() {
             recording.elapsed_before_ms += ms;
@@ -403,7 +403,7 @@ impl RecorderState {
     }
 
     /// 最後に話した時刻を `at_ms` にする（長い録音を確かめるテスト用。先の時刻なら、話し声が戻ったことになる）。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub async fn set_last_speech(&self, at_ms: i64) {
         if let Some(recording) = self.active.lock().await.as_ref() {
             recording.last_speech.store(at_ms, Ordering::SeqCst);
@@ -861,7 +861,7 @@ async fn start_inner(
         auth_error: Arc::clone(&auth_error),
         companion: companion.clone(),
     });
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     let sink_for_test = Arc::clone(&sink);
     // 文字起こしのあるノートで始めるときは、始める位置に区切りを付ける（新しい発話は、この時刻より後に始まる）
     let resumed_break = state
@@ -923,7 +923,7 @@ async fn start_inner(
         auth_error,
         companion,
         work_guard: crate::lifecycle::track_work(app, ActiveWorkKind::Recording),
-        #[cfg(test)]
+        #[cfg(all(test, feature = "e2e"))]
         sink: sink_for_test,
     };
     let status = recording.status();
@@ -1443,7 +1443,7 @@ pub async fn transcript_for_test(app: &AppHandle, speaker: Speaker, text: &str) 
 }
 
 /// マイクを開き直せなかったときと同じ受け口で、録音を止める。
-#[cfg(test)]
+#[cfg(all(test, feature = "e2e"))]
 pub async fn lose_microphone_for_test(app: &AppHandle) {
     let sink = {
         let recorder = app.state::<RecorderState>();
