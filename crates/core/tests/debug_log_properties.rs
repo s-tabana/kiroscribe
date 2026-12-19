@@ -31,7 +31,7 @@ use kiroscribe_core::mic_store::{
     ChangedMic, MicEntry, MicStore,
 };
 use kiroscribe_core::secrets::ApiKeyStatus;
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::settings::{Settings, TranscriptionProvider};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use serde_json::{json, Value};
@@ -578,6 +578,9 @@ proptest! {
         let window_title = "CanarySecretWindowTitle";
         let my_name_canary = "CanaryMyDisplayName";
         let mic_id_canary = "CanaryMicDeviceId99";
+        let transcription_host = "canary-stt.example.com";
+        let transcription_url = format!("https://{transcription_host}/v1");
+        let transcription_model = "canary-stt-model-99";
         let secret_model = "custom-canary-model-99";
         let secret_lang = "xx-canary-lang";
 
@@ -706,7 +709,9 @@ proptest! {
 
         let settings = Settings {
             language: secret_lang.to_string(),
-            transcription_model: secret_model.to_string(),
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: transcription_url.clone(),
+            transcription_model: transcription_model.to_string(),
             claude_model: secret_model.to_string(),
             companion_model: secret_model.to_string(),
             input_device_id: Some(mic_id_canary.to_string()),
@@ -724,6 +729,8 @@ proptest! {
                 &settings,
                 Some(&ApiKeyStatus {
                     openai: true,
+                    openrouter: true,
+                    custom: true,
                     anthropic: true,
                     storage: "memory".to_string(),
                 }),
@@ -775,6 +782,9 @@ proptest! {
             window_title,
             my_name_canary,
             mic_id_canary,
+            transcription_url.as_str(),
+            transcription_host,
+            transcription_model,
             secret_model,
             secret_lang,
             "秘密の発言本文",
