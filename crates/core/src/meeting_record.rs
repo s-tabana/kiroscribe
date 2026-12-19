@@ -1051,11 +1051,10 @@ mod tests {
     fn slack_log_and_microphone_fallback_replay() {
         let mut recorder = MeetingRecorder::default();
         let mut joined = observation(&[], &[]);
-        joined.slack = Some(SlackView::log_room(
-            SlackLineKind::Join,
-            "[11/28/26, 13:22:33:760]",
-            true,
-        ));
+        joined.slack = Some(
+            SlackView::log_room(SlackLineKind::Join, "[11/28/26, 13:22:33:760]", true)
+                .with_huddle_state("STARTED"),
+        );
         let mut left = observation(&[], &[]);
         left.slack = Some(SlackView::log_room(
             SlackLineKind::Leave,

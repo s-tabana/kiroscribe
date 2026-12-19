@@ -1,0 +1,79 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 10:00:00:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 10:00:00:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 10:00:00:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 10:00:00:000]"
+        },
+        "captureSessions": {
+          "opened": false
+        }
+      }
+    },
+    {
+      "at": 20000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 10:00:20:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 10:00:20:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "active" }]
+        }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 10:00:40:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "leave",
+          "lineAt": "[11/28/26, 10:00:40:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    }
+  ],
+  "expected": ["started:slackHuddle", "ended:slackHuddle"],
+  "description": "huddleState が未取得の参加の行では、slack.exe の録音セッションが非 Active または一覧を開けないあいだは開始せず、Active になったときだけ開始し、退出で終わる"
+}

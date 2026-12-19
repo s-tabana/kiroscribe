@@ -290,7 +290,11 @@ test(
     const log = path.join(dir, "webapp-console.log");
     fs.writeFileSync(log, "");
     const session = await ctx.launch();
-    fs.appendFileSync(log, "[11/28/26, 13:22:33:760] info: [HUDDLES] (T…) sh_room_join, channelId: C…, participants: 1\n");
+    fs.appendFileSync(
+      log,
+      "[11/28/26, 13:22:33:500] info: [HUDDLES] updateActiveHuddleReference huddleState STARTED, substate OTHER, optimisticState NONE\n"
+        + "[11/28/26, 13:22:33:760] info: [HUDDLES] (T…) sh_room_join, channelId: C…, participants: 1\n",
+    );
     await ctx.app.popup({ timeout: 20_000 });
     const started = await session.waitForText(sel.popup, "自動で録音・文字起こしを始めました");
     assert.ok(started.includes("Slack ハドル"), started);

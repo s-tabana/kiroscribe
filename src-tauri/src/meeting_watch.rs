@@ -2522,11 +2522,10 @@ mod tests {
                 id: r"C:\Program Files\Discord\Discord.exe".into(),
                 in_use: true,
             }],
-            slack: Some(SlackView::log_room(
-                SlackLineKind::Join,
-                "2026-12-04T00:00:00.000Z",
-                true,
-            )),
+            slack: Some(
+                SlackView::log_room(SlackLineKind::Join, "2026-12-04T00:00:00.000Z", true)
+                    .with_huddle_state("STARTED"),
+            ),
             browser: Some(BrowserView {
                 processes: vec![BrowserProcessSnap {
                     exe: "chrome.exe".into(),
