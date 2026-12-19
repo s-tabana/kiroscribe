@@ -3640,6 +3640,31 @@ mod tests {
         }
     }
 
+    // [MTG-049][MTG-050][MTG-052]
+    /// もう一方のログに、ほかの人の参加の行が続いても、参加中の会議は途切れない。
+    #[test]
+    fn peer_joins_in_the_other_log_do_not_interrupt_the_huddle() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(store, &[]);
+            s.write(!store, &[("huddleState NOT_STARTED,", -10)]);
+            s.to(48);
+            s.join(store, true);
+            s.to(56);
+            s.write(!store, &[]);
+            for at in [72, 126, 156, 186, 240, 300] {
+                s.to(at);
+                s.write(!store, &[("sh_room_join,", at)]);
+                s.to(at + 8);
+                s.write(store, &[]);
+            }
+            s.to(400);
+            s.leave(store);
+            s.to(500);
+            assert_eq!(s.events, [(54, true), (420, false)], "store={store}");
+        }
+    }
+
     // [MTG-050][MTG-051]
     /// 参加中にログが回り、新しいファイルが 24 秒見つからなくても、戻ってから検出する。
     #[test]
