@@ -35,10 +35,13 @@ export function useUpdater(backend: Backend): Updater {
 
   // 同じ版の進行通知は、失敗の応答より遅れて届いても理由を消さない。
   const setStatus = useCallback((next: UpdateStatus) => {
-    setUpdate((current) => ({
-      status: next,
-      installError: current.status.available?.version === next.available?.version ? current.installError : null,
-    }));
+    setUpdate((current) => {
+      if (current.status.revision > next.revision) return current;
+      return {
+        status: next,
+        installError: current.status.available?.version === next.available?.version ? current.installError : null,
+      };
+    });
   }, []);
 
   useEffect(() => {
@@ -134,7 +137,8 @@ export function useUpdateActions(updater: Updater) {
     if (reason) setMessage({ kind: "error", text: reason });
   }
 
-  return { checking, message, check, install };
+  const stale = message?.kind === "ok" && status.available !== null;
+  return { checking, message: stale ? null : message, check, install };
 }
 
 /**
