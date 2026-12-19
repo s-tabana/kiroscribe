@@ -302,29 +302,32 @@ foreach ($w in $windows) {
 
 /**
  * 幅が maxWidth 論理ピクセル以下のウィンドウを本物のマウスでドラッグする。
- * 左上からの位置 (grabX, grabY) と移動量 (dx, dy) は物理ピクセルで指定する。
+ * 左上からつかむ位置までの距離 (grabX, grabY) は論理ピクセルで指定する。
+ * 移動量 (dx, dy) は物理ピクセルで指定する。
  * before と after は移動前後の [左, 上, 幅, 高さ] を物理ピクセルで返す。
  */
 export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY = 16, dx = -200, dy = -150 } = {}) {
   const out = runDrag(
     `
 $targetPid = [int]$env:KIROSCRIBE_UIA_PID
-[KiroscribeMouse]::Log($timer, 'EnumWindows')
+[KiroscribeMouse]::Log($startedAt, 'EnumWindows')
 $target = [KiroscribeWindow]::Find($targetPid, $env:KIROSCRIBE_TITLE, [int]$env:KIROSCRIBE_MAX_WIDTH)
 if ($target -eq [IntPtr]::Zero) { 'null'; exit 0 }
-[KiroscribeMouse]::Log($timer, 'GetWindowRect (before)')
+[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (before)')
 $before = [KiroscribeWindow]::ReadRect($target, $targetPid)
-$x = $before[0] + [int]$env:KIROSCRIBE_GRAB_X; $y = $before[1] + [int]$env:KIROSCRIBE_GRAB_Y
+[KiroscribeMouse]::Log($startedAt, 'GetDpiForWindow')
+$dpi = [KiroscribeWindow]::GetDpiForWindow($target)
+$point = [KiroscribeWindow]::GrabPoint($before, [int]$env:KIROSCRIBE_GRAB_X, [int]$env:KIROSCRIBE_GRAB_Y, $dpi)
 $dx = [int]$env:KIROSCRIBE_DX; $dy = [int]$env:KIROSCRIBE_DY
-[KiroscribeMouse]::Log($timer, 'GetCursorPos')
-[KiroscribeMouse]::Drag($x, $y, $dx, $dy, $timer)
-[KiroscribeMouse]::Log($timer, 'Wait after release')
+[KiroscribeMouse]::Log($startedAt, 'GetCursorPos')
+[KiroscribeMouse]::Drag($point[0], $point[1], $dx, $dy, $startedAt)
+[KiroscribeMouse]::Log($startedAt, 'Wait after release')
 Start-Sleep -Milliseconds 500
-[KiroscribeMouse]::Log($timer, 'GetWindowRect (after)')
+[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (after)')
 $after = [KiroscribeWindow]::ReadRect($target, $targetPid)
-[KiroscribeMouse]::Log($timer, 'ConvertTo-Json')
+[KiroscribeMouse]::Log($startedAt, 'ConvertTo-Json')
 ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; after = $after })
-[KiroscribeMouse]::Log($timer, 'PowerShell exit')
+[KiroscribeMouse]::Log($startedAt, 'PowerShell exit')
 `,
     {
       KIROSCRIBE_UIA_PID: String(pid),
