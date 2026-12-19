@@ -66,10 +66,20 @@ fn wait_badge(h: &Harness, note: &str, state: &str) -> Value {
 }
 
 fn wait_folder_index(h: &Harness, expected_files: usize) {
-    wait_until("資料の索引", || {
+    let started = Instant::now();
+    loop {
         let status = h.ok("get_search_index_status", json!({}));
-        (status["state"] == "ready" && status["files"] == expected_files).then_some(())
-    });
+        if status["state"] == "ready" && status["files"] == expected_files {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "資料の索引が {expected_files} 件で完了しませんでした（最後の状態 {}、件数 {}）",
+            status["state"],
+            status["files"]
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
