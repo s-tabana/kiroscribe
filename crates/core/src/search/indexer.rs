@@ -1881,7 +1881,7 @@ impl Worker {
                 drop(opened);
                 if handled {
                     if !roots.is_empty() {
-                        self.emit(generation, IndexState::Ready, (0, 0), false, None);
+                        self.emit_file_counts(generation);
                     }
                 } else if !self.scan_folder(&root, false, generation, &mut done, &mut total) {
                     return;
@@ -1947,7 +1947,7 @@ impl Worker {
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
             if !files.is_empty() {
-                self.emit(generation, IndexState::Ready, (0, 0), false, None);
+                self.emit_file_counts(generation);
             }
         }
         for (i, file) in files.iter().enumerate() {
@@ -1971,7 +1971,7 @@ impl Worker {
             self.index_file_content(opened, file, &mut removals, generation);
             // 書き込みに失敗した資料も検索から外れ、件数が変わる。
             if i + 1 < files.len() {
-                self.emit(generation, IndexState::Ready, (0, 0), false, None);
+                self.emit_file_counts(generation);
             }
         }
         if self.stale(generation) {
@@ -2190,6 +2190,18 @@ impl Worker {
             }
         }
         moved
+    }
+
+    /// ファイルの変更を反映する途中は、索引の作成中の表示と進捗を保って件数を知らせる。
+    fn emit_file_counts(&mut self, generation: u64) {
+        let (state, progress) = {
+            let shared = self.shared.lock().unwrap();
+            match shared.status.state {
+                IndexState::Building => (IndexState::Building, (shared.status.done, shared.status.total)),
+                _ => (IndexState::Ready, (0, 0)),
+            }
+        };
+        self.emit(generation, state, progress, false, None);
     }
 
     /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
@@ -3155,6 +3167,30 @@ mod tests {
             assert_eq!(counts.first(), Some(&(IndexState::Ready, 1)), "再試行の有無 {retry}");
             assert_eq!(counts.last(), Some(&(IndexState::Ready, 2)), "再試行の有無 {retry}");
         }
+    }
+
+    // [IDX-009][IDX-035]
+    #[test]
+    fn file_updates_preserve_build_progress_until_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state, Arc::default());
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let files = [root.join("a.txt"), root.join("b.txt")];
+        for file in &files {
+            std::fs::write(file, "資料の内容").unwrap();
+        }
+
+        worker.emit(1, IndexState::Building, (3, 5), true, None);
+        let (tx, rx) = channel();
+        worker.on_status = Arc::new(move |s| tx.send((s.state, s.done, s.total, s.files)).unwrap());
+        worker.last_emit -= Duration::from_millis(300);
+        worker.apply_changes(BTreeSet::from(files));
+        assert_eq!(rx.try_recv().unwrap(), (IndexState::Building, 3, 5, 1));
+        assert_eq!(rx.try_recv().unwrap(), (IndexState::Ready, 0, 0, 2));
     }
 
     // [IDX-035]
