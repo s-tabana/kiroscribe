@@ -20,7 +20,9 @@ use crate::mic_store::{
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
-use crate::settings::DEFAULT_TRANSCRIPTION_MODEL;
+use crate::settings::{
+    TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
+};
 use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackLogLocation, SlackMode};
 use crate::transcribe::TranscriptDrop;
 use crate::transcript::Speaker;
@@ -105,6 +107,22 @@ pub fn safe_language(value: &str) -> &'static str {
 pub fn safe_transcription_model(value: &str) -> &'static str {
     match value.trim() {
         DEFAULT_TRANSCRIPTION_MODEL => DEFAULT_TRANSCRIPTION_MODEL,
+        _ => "other",
+    }
+}
+
+/// 接続先ごとの、ログ・`SafeSettings` に残す文字起こしモデルの分類。
+/// OpenAI は `gpt-transcribe`、OpenRouter は既定の `openai/gpt-transcribe` のみ残し、
+/// 自由入力の値（特に「その他」のモデル名）は常に `"other"` に置き換える。
+pub fn safe_transcription_model_for(
+    provider: TranscriptionProvider,
+    value: &str,
+) -> &'static str {
+    match (provider, value.trim()) {
+        (TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL) => DEFAULT_TRANSCRIPTION_MODEL,
+        (TranscriptionProvider::OpenRouter, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) => {
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+        }
         _ => "other",
     }
 }
@@ -717,7 +735,10 @@ pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
     AppQuit,
+    /// 旧版のログの読み込み互換用。現行は [`Self::NoApiKey`] を使う。
     NoOpenAiKey,
+    NoApiKey,
+    InvalidTranscriptionSettings,
     UserDeclined,
     NoteFailed,
     StartFailed,
@@ -1170,6 +1191,7 @@ pub enum LogEvent {
         mic_selected: bool,
         system_audio: bool,
         sources: Vec<Speaker>,
+        transcription_provider: TranscriptionProvider,
         transcription_model: &'static str,
         language: &'static str,
     },
@@ -1196,6 +1218,7 @@ pub enum LogEvent {
         finish_ms: i64,
         transcribed: i64,
         transcription_failed: i64,
+        transcription_retried: i64,
         transcription_total_ms: i64,
         transcription_max_ms: i64,
     },
@@ -1230,10 +1253,19 @@ pub enum LogEvent {
         ms: i64,
         chars: usize,
     },
+    TranscriptionRecovered {
+        note_id: SafeNoteId,
+        attempt: u32,
+        ms: i64,
+        bytes: usize,
+    },
     TranscriptionFailed {
         note_id: SafeNoteId,
         ms: i64,
         bytes: usize,
+        attempt: u32,
+        max_attempts: u32,
+        will_retry: bool,
         diagnostic: ErrorDiagnostic,
     },
     TranscriptionResult {
@@ -1609,6 +1641,7 @@ impl LogEvent {
             Self::RecordingCheckAnswered { .. } => "recording.check.answered",
             Self::TranscriptionStarted { .. } => "transcription.started",
             Self::TranscriptionFinished { .. } => "transcription.finished",
+            Self::TranscriptionRecovered { .. } => "transcription.recovered",
             Self::TranscriptionFailed { .. } => "transcription.failed",
             Self::TranscriptionResult { .. } => "transcription.result",
             Self::AiStarted { .. } => "ai.started",
@@ -1925,6 +1958,7 @@ impl LogEvent {
                 mic_selected,
                 system_audio,
                 sources,
+                transcription_provider,
                 transcription_model,
                 language,
             } => {
@@ -1934,8 +1968,15 @@ impl LogEvent {
                 fields.insert("systemAudio".into(), json!(system_audio));
                 fields.insert("sources".into(), json!(sources));
                 fields.insert(
+                    "transcriptionProvider".into(),
+                    json!(transcription_provider),
+                );
+                fields.insert(
                     "transcriptionModel".into(),
-                    json!(safe_transcription_model(transcription_model)),
+                    json!(safe_transcription_model_for(
+                        transcription_provider,
+                        transcription_model
+                    )),
                 );
                 fields.insert("language".into(), json!(safe_language(language)));
             }
@@ -1969,6 +2010,7 @@ impl LogEvent {
                 finish_ms,
                 transcribed,
                 transcription_failed,
+                transcription_retried,
                 transcription_total_ms,
                 transcription_max_ms,
             } => {
@@ -1976,6 +2018,7 @@ impl LogEvent {
                 fields.insert("finishMs".into(), json!(finish_ms));
                 fields.insert("transcribed".into(), json!(transcribed));
                 fields.insert("transcriptionFailed".into(), json!(transcription_failed));
+                fields.insert("transcriptionRetried".into(), json!(transcription_retried));
                 fields.insert("transcriptionTotalMs".into(), json!(transcription_total_ms));
                 fields.insert("transcriptionMaxMs".into(), json!(transcription_max_ms));
             }
@@ -2053,15 +2096,32 @@ impl LogEvent {
                 fields.insert("ms".into(), json!(ms));
                 fields.insert("chars".into(), json!(chars));
             }
+            Self::TranscriptionRecovered {
+                note_id,
+                attempt,
+                ms,
+                bytes,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("attempt".into(), json!(attempt));
+                fields.insert("ms".into(), json!(ms));
+                fields.insert("bytes".into(), json!(bytes));
+            }
             Self::TranscriptionFailed {
                 note_id,
                 ms,
                 bytes,
+                attempt,
+                max_attempts,
+                will_retry,
                 diagnostic,
             } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
                 fields.insert("ms".into(), json!(ms));
                 fields.insert("bytes".into(), json!(bytes));
+                fields.insert("attempt".into(), json!(attempt));
+                fields.insert("maxAttempts".into(), json!(max_attempts));
+                fields.insert("willRetry".into(), json!(will_retry));
                 insert_diagnostic(&mut fields, "kind", diagnostic);
             }
             Self::TranscriptionResult {
@@ -2435,6 +2495,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "recording.check.answered"
             | "transcription.started"
             | "transcription.finished"
+            | "transcription.recovered"
             | "transcription.failed"
             | "transcription.result"
             | "ai.started"
@@ -2683,10 +2744,15 @@ fn validate_event_fields(
                     .collect();
                 out.insert("sources".into(), Value::Array(sources));
             }
+            copy_typed::<TranscriptionProvider>(raw, &mut out, "transcriptionProvider");
+            let provider = out
+                .get("transcriptionProvider")
+                .and_then(|v| serde_json::from_value::<TranscriptionProvider>(v.clone()).ok())
+                .unwrap_or(TranscriptionProvider::OpenAi);
             if let Some(model) = raw.get("transcriptionModel").and_then(Value::as_str) {
                 out.insert(
                     "transcriptionModel".into(),
-                    Value::String(safe_transcription_model(model).into()),
+                    Value::String(safe_transcription_model_for(provider, model).into()),
                 );
             }
             if let Some(lang) = raw.get("language").and_then(Value::as_str) {
@@ -2713,6 +2779,7 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "finishMs");
             copy_i64(raw, &mut out, "transcribed");
             copy_i64(raw, &mut out, "transcriptionFailed");
+            copy_i64(raw, &mut out, "transcriptionRetried");
             copy_i64(raw, &mut out, "transcriptionTotalMs");
             copy_i64(raw, &mut out, "transcriptionMaxMs");
         }
@@ -2772,10 +2839,19 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "ms");
             copy_u64(raw, &mut out, "chars");
         }
+        "transcription.recovered" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_u32(raw, &mut out, "attempt");
+            copy_i64(raw, &mut out, "ms");
+            copy_u64(raw, &mut out, "bytes");
+        }
         "transcription.failed" => {
             copy_note_id(raw, &mut out, "noteId");
             copy_i64(raw, &mut out, "ms");
             copy_u64(raw, &mut out, "bytes");
+            copy_u32(raw, &mut out, "attempt");
+            copy_u32(raw, &mut out, "maxAttempts");
+            copy_bool(raw, &mut out, "willRetry");
             copy_diagnostic(raw, &mut out, "kind");
         }
         "transcription.result" => {
@@ -3427,6 +3503,16 @@ fn copy_u16(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     }
 }
 
+fn copy_u32(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        out.insert(key.into(), json!(val));
+    }
+}
+
 fn copy_i32(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     if let Some(val) = raw
         .get(key)
@@ -3853,6 +3939,147 @@ mod tests {
         assert_eq!(
             Value::Object(validated_prot),
             json!({ "status": "failed", "osError": 87 })
+        );
+    }
+
+    /// 文字起こしの再試行・回復・停止時統計のログは定義済み欄だけを検証して通し、
+    /// 本文・エラー文・API キー断片を含めない。
+    // [LOG-007][LOG-009]
+    #[test]
+    fn transcription_retry_and_recovery_log_events_validate_strictly() {
+        let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
+        assert!(is_known_event("transcription.failed"));
+        assert!(is_known_event("transcription.recovered"));
+        assert!(is_known_event("recording.stopped"));
+
+        let failed = LogEvent::TranscriptionFailed {
+            note_id: note_id.clone(),
+            ms: 120,
+            bytes: 8000,
+            attempt: 1,
+            max_attempts: 4,
+            will_retry: true,
+            diagnostic: ErrorDiagnostic {
+                service: Some(ServiceName::Openai),
+                status: Some(503),
+                ..ErrorDiagnostic::new(ErrorKind::Api)
+            },
+        };
+        assert_eq!(failed.level(), Level::Error);
+        assert_eq!(failed.event_name(), "transcription.failed");
+        let failed_fields = failed.into_fields();
+        let validated_failed = validate_event_fields("transcription.failed", &failed_fields, false);
+        assert_eq!(
+            Value::Object(validated_failed),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "attempt": 1,
+                "maxAttempts": 4,
+                "willRetry": true,
+                "kind": "api",
+                "service": "openai",
+                "status": 503
+            })
+        );
+
+        let recovered = LogEvent::TranscriptionRecovered {
+            note_id: note_id.clone(),
+            attempt: 2,
+            ms: 200,
+            bytes: 8000,
+        };
+        assert_eq!(recovered.level(), Level::Info);
+        assert_eq!(recovered.event_name(), "transcription.recovered");
+        let recovered_fields = recovered.into_fields();
+        let validated_recovered =
+            validate_event_fields("transcription.recovered", &recovered_fields, false);
+        assert_eq!(
+            Value::Object(validated_recovered),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 200,
+                "bytes": 8000
+            })
+        );
+
+        let stopped = LogEvent::RecordingStopped {
+            note_id,
+            finish_ms: 150,
+            transcribed: 10,
+            transcription_failed: 0,
+            transcription_retried: 1,
+            transcription_total_ms: 2400,
+            transcription_max_ms: 500,
+        };
+        assert_eq!(stopped.level(), Level::Info);
+        let validated_stopped =
+            validate_event_fields("recording.stopped", &stopped.into_fields(), false);
+        assert_eq!(
+            Value::Object(validated_stopped),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "finishMs": 150,
+                "transcribed": 10,
+                "transcriptionFailed": 0,
+                "transcriptionRetried": 1,
+                "transcriptionTotalMs": 2400,
+                "transcriptionMaxMs": 500
+            })
+        );
+
+        // 許可外の欄や不正な型の値は取り除かれる
+        let polluted_failed = validate_event_fields(
+            "transcription.failed",
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "attempt": -1,
+                "maxAttempts": "four",
+                "willRetry": "yes",
+                "kind": "api",
+                "reason": "sk-secret-key C:\\Users\\taro\\audio.wav",
+                "text": "会議の本文"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(polluted_failed),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "kind": "api"
+            })
+        );
+
+        let polluted_recovered = validate_event_fields(
+            "transcription.recovered",
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 300,
+                "bytes": 8000,
+                "text": "会議の本文",
+                "prompt": "前回の続き"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(polluted_recovered),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 300,
+                "bytes": 8000
+            })
         );
     }
 }
