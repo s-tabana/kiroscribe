@@ -406,6 +406,31 @@ fn hold_note_search(indexer: &Indexer, terms: &[String]) -> (mpsc::Sender<()>, J
     (release_search, search)
 }
 
+// [IDX-008]
+#[test]
+fn enabling_companion_notifies_the_index_status_at_acceptance() {
+    let h = Harness::without_keys();
+    let events = || h.events(crate::companion::EVENT_SEARCH_INDEX_STATUS);
+    for _ in 0..10 {
+        h.save_settings(|settings| settings.companion = false);
+        let off = wait_until("索引の消去完了", || {
+            let status = h.ok("get_search_index_status", json!({}));
+            (status["state"] == "off").then_some(status)
+        });
+        let accepted = off["revision"].as_u64().unwrap() + 1;
+        h.save_settings(|settings| settings.companion = true);
+        // 作業用のスレッドが最初に送る通知は、受け付け時よりも番号が大きい。
+        assert!(events().iter().any(|s| s["revision"] == accepted && s["state"] == "building"));
+        wait_until("作成完了の通知", || {
+            events().iter().any(|s| s["state"] == "ready" && s["revision"].as_u64().unwrap() > accepted).then_some(())
+        });
+
+        h.clear_events();
+        h.save_settings(|settings| settings.companion_notes = !settings.companion_notes);
+        assert!(events().is_empty(), "ノートの設定だけを変えても、資料の索引の状態を通知しない");
+    }
+}
+
 // [CMP-038][IDX-008]
 #[test]
 fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {

@@ -379,6 +379,7 @@ impl Worker {
             intervals,
             index: None,
             handled_generation,
+            rebuild_pending: false,
             shared,
             order,
             on_status,
@@ -436,13 +437,15 @@ impl Indexer {
         Some(shared.status.clone())
     }
 
-    pub fn enable(&self, folders: Vec<SearchFolder>) {
+    /// 索引の作成を開始し、命令を出した直後の状態を返す。
+    pub fn enable(&self, folders: Vec<SearchFolder>) -> IndexStatus {
         self.command(|shared| {
             shared.enabled = true;
             shared.folders = folders.clone();
             list_folders(shared);
             Some(Command::Enable(folders))
-        });
+        })
+        .expect("オンにする命令は、必ず出す")
     }
 
     /// 止めて、索引の中身を消す。消し終えるまでの状態は「消している」で、作業用のスレッドが消し終えてから「オフ」になる。
@@ -742,6 +745,8 @@ struct Worker {
     index: Option<SearchIndex>,
     /// 最後に処理した命令の世代。処理待ちの命令がある間は、変更の反映と再試行を見送る。
     handled_generation: u64,
+    /// 後の命令に引き継いだ作り直しがある間は、検索用の接続を止めておく。
+    rebuild_pending: bool,
     shared: Arc<Mutex<Shared>>,
     order: Arc<Mutex<()>>,
     on_status: StatusCallback,
@@ -919,7 +924,10 @@ impl Worker {
                 last_change = Instant::now();
             }
             let flush = match received {
-                Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    self.set_rebuild_pending(false);
+                    return;
+                }
                 Ok(Message::Rescan) => {
                     pending.extend(self.folders().iter().map(|folder| PathBuf::from(&folder.path)));
                     pending_since.get_or_insert_with(Instant::now).elapsed() >= MAX_CHANGE_DELAY
@@ -1171,7 +1179,7 @@ impl Worker {
                     self.retire(&folders);
                 }
             }
-            Command::Rebuild if self.stale(generation) => {}
+            Command::Rebuild if self.stale(generation) => self.set_rebuild_pending(true),
             // オフのあいだは、索引を作らない。一覧を変えた状態を知らせる（消し終えていなければ「消している」）
             Command::Enable(_) | Command::SetFolders(_) | Command::Rebuild if !self.enabled() => {
                 // 消し終えていなければ消す（前回の起動の索引が残っているかもしれないときも、消してから「オフ」にする）
@@ -1181,7 +1189,7 @@ impl Worker {
                 let state = if self.erasure == Erasure::Erased { IndexState::Off } else { IndexState::Erasing };
                 self.emit(generation, state, (0, 0), true, None);
             }
-            Command::Enable(folders) | Command::SetFolders(folders) => {
+            Command::Enable(folders) | Command::SetFolders(folders) if !self.rebuild_pending => {
                 let changes = self.changes;
                 if self.suspended {
                     self.invalidate_all();
@@ -1190,28 +1198,50 @@ impl Worker {
                 self.rescan = false;
                 self.build(generation, false, changes);
             }
-            Command::Rebuild => {
+            Command::Rebuild | Command::Enable(_) | Command::SetFolders(_) => {
                 if !self.reset_index() {
                     self.invalidate_all();
+                } else if self.rebuild_pending {
+                    self.clear_folder_status();
+                    // 待っている間に入れ直したノートも空になったので、原本から読み直す。
+                    self.notes_lost();
                 }
                 self.rescan = false;
                 self.build(generation, true, self.changes);
+                self.set_rebuild_pending(false);
             }
             Command::Disable => {
+                self.set_rebuild_pending(false);
                 self.watcher = None;
                 self.watched.clear();
                 self.polled.clear();
-                self.truncated.clear();
-                self.missing.clear();
-                self.incomplete.clear();
-                self.unverified.clear();
-                self.unplaced.clear();
+                self.clear_folder_status();
                 self.rescan = false;
                 self.purge();
                 // 消し終えてから「オフ」を知らせる。消せなかったときは、作成と見張りは止めたまま「消している」を知らせ、
                 // 消し直せたときに「オフ」を知らせる
                 let state = if self.erasure == Erasure::Erased { IndexState::Off } else { IndexState::Erasing };
                 self.emit(generation, state, (0, 0), true, None);
+            }
+        }
+    }
+
+    fn clear_folder_status(&mut self) {
+        self.truncated.clear();
+        self.missing.clear();
+        self.incomplete.clear();
+        self.unverified.clear();
+        self.unplaced.clear();
+    }
+
+    /// 作り直しの命令ごとの制限とは別に、何度引き継いでも 1 回分だけ接続を止める。
+    fn set_rebuild_pending(&mut self, pending: bool) {
+        if self.rebuild_pending != pending {
+            self.rebuild_pending = pending;
+            if pending {
+                self.block_reader();
+            } else {
+                self.unblock_reader();
             }
         }
     }
@@ -3307,6 +3337,206 @@ mod tests {
             std::fs::write(file, "補足資料").unwrap();
         }
         check(BTreeSet::from(files), 1, 2, 3);
+    }
+
+    // [IDX-008][IDX-011][IDX-035]
+    #[test]
+    fn file_retry_due_before_rebuild_does_not_report_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let seen = Arc::default();
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::clone(&seen));
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let file = root.join("a.txt");
+        std::fs::write(&file, "再試行を待つ資料").unwrap();
+        worker.index.as_ref().unwrap().set_query_only(true);
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        worker.index.as_ref().unwrap().set_query_only(false);
+        assert!(state.lock().unwrap().file_retry[&root].contains(&file));
+
+        // 再試行の期限に、作り直しの命令より先にログの設定を受け取る。
+        seen.lock().unwrap().clear();
+        worker.last_file_retry -= worker.intervals.purge_retry;
+        set(&state, true, 2);
+        list_folders(&mut state.lock().unwrap());
+        worker.block_reader();
+        let (tx, rx) = channel();
+        tx.send(Message::SetDebugLog(DebugLog::open(dir.path().join("logs")).unwrap())).unwrap();
+        tx.send(Message::Command(2, Command::Rebuild)).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        assert_eq!(seen.lock().unwrap().first(), Some(&IndexState::Building));
+        assert_eq!(seen.lock().unwrap().last(), Some(&IndexState::Ready));
+        assert_eq!(state.lock().unwrap().status.files, 1);
+    }
+
+    /// 更新日時と大きさを保って本文を変える。差分だけを反映すると、前の本文が残る。
+    fn replace_text(file: &Path, text: &str) {
+        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, text).unwrap();
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(modified).unwrap();
+    }
+
+    // [IDX-011]
+    #[test]
+    fn queued_rebuild_rereads_remaining_files_after_folder_changes() {
+        for counts in [&[2, 3][..], &[3, 2], &[2, 3, 2]] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = ["資料", "配布物", "議事録"].map(|name| {
+                let root = dir.path().join(name);
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("a.txt"), "予算はＡ案").unwrap();
+                SearchFolder::register(&root).unwrap()
+            });
+            let path = dir.path().join(INDEX_FILE_FOR_TEST);
+            let state = shared(true, 1);
+            let initial = folders[..counts[0]].to_vec();
+            state.lock().unwrap().folders = initial.clone();
+            let mut worker = worker(path.clone(), state.clone(), Arc::default());
+            worker.handle(1, Command::Enable(initial.clone()));
+            for folder in &initial {
+                replace_text(&Path::new(&folder.path).join("a.txt"), "予算はＢ案");
+            }
+
+            let (tx, rx) = channel();
+            worker.block_reader();
+            tx.send(Message::Command(2, Command::Rebuild)).unwrap();
+            for (generation, &count) in (3..).zip(&counts[1..]) {
+                let current = folders[..count].to_vec();
+                set(&state, true, generation);
+                state.lock().unwrap().folders = current.clone();
+                tx.send(Message::Command(generation, Command::SetFolders(current))).unwrap();
+            }
+            tx.send(Message::Shutdown).unwrap();
+            let reader = worker.reader.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let seen = events.clone();
+            worker.on_status = Arc::new(move |status| seen.lock().unwrap().push((status.state, status.files)));
+            worker.run(rx);
+
+            let remaining = *counts.last().unwrap();
+            let events = events.lock().unwrap();
+            assert_eq!(events.first(), Some(&(IndexState::Building, 0)), "読み直す前に索引を空にする");
+            assert_eq!(events.last(), Some(&(IndexState::Ready, remaining)));
+            assert_eq!(reader.lock().unwrap().blocks, 0);
+            let index = SearchIndex::open_existing(&path).unwrap();
+            assert_eq!(index.search(&["b案".into()], 8).unwrap().len(), remaining.min(counts[0]));
+            assert_eq!(index.search(&["a案".into()], 8).unwrap().len(), remaining.saturating_sub(counts[0]));
+        }
+    }
+
+    // [IDX-009][IDX-011][IDX-028]
+    #[test]
+    fn queued_rebuild_is_cleared_by_disable_before_enabling_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        let other = dir.path().join("配布物");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "予算はＡ案").unwrap();
+        let mut folders = vec![SearchFolder::register(&root).unwrap()];
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = folders.clone();
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+        worker.handle(1, Command::Enable(folders.clone()));
+        replace_text(&file, "予算はＢ案");
+
+        // 通常のフォルダ追加では、更新日時と大きさが同じ資料は読み直さない。
+        folders.push(SearchFolder::register(&other).unwrap());
+        set(&state, true, 2);
+        state.lock().unwrap().folders = folders.clone();
+        worker.handle(2, Command::SetFolders(folders.clone()));
+        assert_eq!(worker.index.as_ref().unwrap().search(&["a案".into()], 8).unwrap().len(), 1);
+
+        set(&state, true, 5);
+        worker.handle(3, Command::Rebuild);
+        worker.handle(4, Command::Disable);
+        assert!(!worker.rebuild_pending, "オフで消去した後は、作り直しを引き継がない");
+        assert_eq!(worker.reader.lock().unwrap().blocks, 0);
+        worker.handle(5, Command::Enable(folders));
+        assert_eq!(worker.index.as_ref().unwrap().search(&["b案".into()], 8).unwrap().len(), 1);
+        assert_eq!(state.lock().unwrap().status.state, IndexState::Ready);
+    }
+
+    // [IDX-011][IDX-017]
+    #[test]
+    fn queued_rebuild_keeps_notes_and_finishes_after_another_folder_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "予算はＡ案").unwrap();
+        let folders = vec![SearchFolder::register(&root).unwrap()];
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = folders.clone();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let mut worker = worker(path.clone(), state.clone(), Arc::default());
+        worker.handle(1, Command::Enable(folders.clone()));
+        replace_text(&file, "予算はＢ案");
+        *worker.note_source.lock().unwrap() = Some(MemoryNotes::with(vec![note_doc("a", "出張費")]));
+        state.lock().unwrap().notes = true;
+        state.lock().unwrap().notes_generation = 1;
+
+        let (tx, rx) = channel();
+        worker.block_reader();
+        set(&state, true, 3);
+        tx.send(Message::Command(2, Command::Rebuild)).unwrap();
+        tx.send(Message::ResetNotes(1)).unwrap();
+        tx.send(Message::Command(3, Command::SetFolders(folders.clone()))).unwrap();
+        tx.send(Message::Command(4, Command::SetFolders(folders))).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        // 索引を空にした直後に、次の命令を受け付けた状態にする。
+        let next = state.clone();
+        let reader = worker.reader.clone();
+        worker.on_status = Arc::new(move |status| {
+            if next.lock().unwrap().generation == 3 {
+                assert_eq!((status.state, status.files), (IndexState::Building, 0));
+                assert_eq!(reader.lock().unwrap().blocks, 1);
+                set(&next, true, 4);
+            }
+        });
+        worker.run(rx);
+        assert_eq!(state.lock().unwrap().generation, 4);
+        assert_eq!(state.lock().unwrap().status.state, IndexState::Ready);
+        let index = SearchIndex::open_existing(&path).unwrap();
+        assert_eq!(index.search(&["b案".into()], 8).unwrap().len(), 1);
+        assert_eq!(index.note_ids().unwrap(), ["a"]);
+    }
+
+    // [IDX-011][IDX-027]
+    #[test]
+    fn queued_rebuild_suspends_search_when_the_index_cannot_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        std::fs::create_dir_all(path.join("中")).unwrap();
+        let state = shared(true, 3);
+        let mut worker = worker(path.clone(), state, Arc::default());
+        worker.handle(1, Command::Rebuild);
+        worker.handle(2, Command::Rebuild);
+        assert_eq!(worker.reader.lock().unwrap().blocks, 1);
+        worker.handle(3, Command::SetFolders(Vec::new()));
+        assert!(worker.suspended && is_search_suspended(&path));
+        assert_eq!(worker.reader.lock().unwrap().blocks, 0);
+        assert!(!worker.rebuild_pending);
+    }
+
+    // [IDX-011]
+    #[test]
+    fn queued_rebuild_releases_its_reader_block_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), shared(true, 2), Arc::default());
+        let reader = worker.reader.clone();
+        worker.block_reader();
+        worker.block_reader();
+        let (tx, rx) = channel();
+        tx.send(Message::Command(1, Command::Rebuild)).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        assert_eq!(reader.lock().unwrap().blocks, 1, "作り直しの分だけ解除する");
     }
 
     // [IDX-035]
