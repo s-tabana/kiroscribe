@@ -43,6 +43,10 @@ const PURE_CASES: u32 = 256;
 const IO_CASES: u32 = 64;
 /// `LOG-009` が定める 1 イベントあたりの値数上限。
 const VALUE_BUDGET: usize = 1024;
+/// `LOG-009` が定める文字列の長さ上限（300 文字）。
+const SPEC_MAX_TEXT_CHARS: usize = 300;
+/// `LOG-001` が定める現行ログ行の書式の版（2）。
+const SPEC_LINE_VERSION: u8 = 2;
 
 /// 乱数の種と件数を固定した設定を返す。環境変数での上書きを許す。
 fn prop_config(default_cases: u32, default_seed: u64) -> ProptestConfig {
@@ -240,39 +244,52 @@ proptest! {
         raw_text in ".{0,120}",
         status in prop_oneof![Just(401u16), Just(403u16), Just(429u16), Just(500u16)],
     ) {
-        let combined = format!("{prefix}{key}{suffix}");
+        // LOG-009: 文字列の長さ上限（300 文字）が仕様値と一致することを確かめる。
+        prop_assert_eq!(MAX_TEXT_CHARS, SPEC_MAX_TEXT_CHARS);
 
-        // 1. redact_api_keys: 前後にどんな非英数字接頭辞・接尾辞が付いてもキー本体が残らない。
+        let combined = format!("{prefix}{key}{suffix}");
+        let expected_redacted = format!("{prefix}{REDACTED_API_KEY}{suffix}");
+
+        // 1. redact_api_keys: 前後の文字によらず、キー全体を置換文に置き換える（SEC-014）。
         let redacted = redact_api_keys(&combined);
-        prop_assert!(!redacted.contains(&key), "キーが残った: {redacted}");
-        prop_assert!(redacted.contains(REDACTED_API_KEY), "置換文が無い: {redacted}");
+        prop_assert_eq!(
+            &redacted,
+            &expected_redacted,
+            "マスク結果が一致しない: combined={:?}",
+            combined
+        );
 
         // 2. redact_api_keys は任意の文字列に対して冪等である。
         prop_assert_eq!(redact_api_keys(&redacted), redacted);
         let raw_redacted = redact_api_keys(&raw_text);
         prop_assert_eq!(redact_api_keys(&raw_redacted), raw_redacted);
 
-        // 3. sanitize_text: 長さ制限（300 文字）を適用する前にキーをマスクし、上限を守る。
+        // 3. sanitize_text: 長さ制限の前にマスク処理し、上限を守る（SEC-014・LOG-009）。
         let sanitized = sanitize_text(&combined);
-        prop_assert!(!sanitized.contains(&key), "sanitize_text にキーが残った: {sanitized}");
         prop_assert!(
-            sanitized.chars().count() <= MAX_TEXT_CHARS + 1,
+            sanitized.chars().count() <= SPEC_MAX_TEXT_CHARS + 1,
             "文字数上限超過: {}",
             sanitized.chars().count()
         );
-        if redact_api_keys(&combined).chars().count() <= MAX_TEXT_CHARS {
-            prop_assert_eq!(&sanitized, &redact_api_keys(&combined));
+        if expected_redacted.chars().count() <= SPEC_MAX_TEXT_CHARS {
+            prop_assert_eq!(&sanitized, &expected_redacted);
         } else {
-            prop_assert!(sanitized.ends_with('…'));
+            let expected_cut: String = expected_redacted.chars().take(SPEC_MAX_TEXT_CHARS).collect();
+            prop_assert_eq!(&sanitized, &format!("{expected_cut}…"));
         }
 
-        // 4. api_error_message と CoreError::Api 表示でもキーが残らない。
+        // 4. api_error_message と CoreError::Api 表示でもキーの全体・一部が残らない（SEC-014）。
         let json_body = json!({ "error": { "message": combined } }).to_string();
         let from_json = api_error_message(&json_body);
-        prop_assert!(!from_json.contains(&key), "JSON エラー本文にキーが残った: {from_json}");
+        prop_assert_eq!(&from_json, &expected_redacted);
         let from_raw = api_error_message(&combined);
-        prop_assert!(!from_raw.contains(&key), "生エラー本文にキーが残った: {from_raw}");
-        prop_assert!(from_raw.chars().count() <= MAX_TEXT_CHARS);
+        let expected_raw: String = expected_redacted
+            .trim()
+            .chars()
+            .take(SPEC_MAX_TEXT_CHARS)
+            .collect();
+        prop_assert_eq!(&from_raw, &expected_raw);
+        prop_assert!(from_raw.chars().count() <= SPEC_MAX_TEXT_CHARS);
 
         let display = CoreError::Api {
             service: "OpenAI",
@@ -280,7 +297,13 @@ proptest! {
             message: combined,
         }
         .to_string();
-        prop_assert!(!display.contains(&key), "CoreError::Api 表示にキーが残った: {display}");
+        let expected_display = CoreError::Api {
+            service: "OpenAI",
+            status,
+            message: expected_redacted,
+        }
+        .to_string();
+        prop_assert_eq!(&display, &expected_display);
 
         // 5. 単語の途中の sk-（task-1 など）は誤って置換しない。
         prop_assert_eq!(redact_api_keys("task-1 ask-me"), "task-1 ask-me");
@@ -529,8 +552,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0204))]
 
-    // [LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
-    // 仕様: docs/spec/log.md LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
+    // [LOG-001][LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
+    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
     #[test]
     fn debug_bundle_strips_legacy_unknown_corrupt_and_sensitive_data(
         username in arb_username(),
@@ -545,6 +568,9 @@ proptest! {
         ],
         large_entry_count in 115usize..130,
     ) {
+        // LOG-001: 現行ログ行の書式の版（2）が仕様値と一致することを確かめる。
+        prop_assert_eq!(LINE_VERSION, SPEC_LINE_VERSION);
+
         let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
         let log_path = dir.path().join("kiroscribe-20260615.log");
 
