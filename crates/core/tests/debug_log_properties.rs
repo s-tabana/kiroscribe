@@ -35,7 +35,7 @@ use kiroscribe_core::error::{
 };
 use kiroscribe_core::log_submit::SubmitFailureKind;
 use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
-use kiroscribe_core::slack_log::{SlackFallbackReason, SlackMode};
+use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
 use kiroscribe_core::transcribe::TranscriptDrop;
 use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::meeting_record::{
@@ -1643,6 +1643,9 @@ proptest! {
                 mode: SlackMode::Microphone,
                 reason: Some(SlackFallbackReason::MicWhileIdle),
             },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Store },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Msix },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Regular },
             LogEvent::MeetingStarted {
                 app,
                 capture_only: true,
