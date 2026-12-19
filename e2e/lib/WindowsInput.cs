@@ -73,7 +73,7 @@ public static class KiroscribeWindow {
   }
 }
 
-public sealed class KiroscribeMouse {
+public static class KiroscribeMouse {
   [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll", SetLastError = true)] static extern bool SetCursorPos(int x, int y);
@@ -97,39 +97,32 @@ public sealed class KiroscribeMouse {
     Release(Int32.Parse(saved[0]), Int32.Parse(saved[1]));
   }
 
-  readonly long startupMs;
-  readonly Stopwatch timer;
-
-  public KiroscribeMouse(long startupMs, Stopwatch timer) {
-    this.startupMs = startupMs;
-    this.timer = timer;
-  }
-
-  public void Log(string stage) {
-    Console.Error.WriteLine("{0} ms: {1}", startupMs + timer.ElapsedMilliseconds, stage);
+  public static void Log(long startedAt, string stage) {
+    long now = (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+    Console.Error.WriteLine("{0} ms: {1}", now - startedAt, stage);
   }
 
   // 強制終了でも親プロセスから復元できるよう、操作前に座標を保存する。
-  public void Drag(int x, int y, int dx, int dy) {
+  public static void Drag(int x, int y, int dx, int dy, long startedAt) {
     POINT p;
     if (!GetCursorPos(out p)) throw new Win32Exception();
     File.WriteAllLines(state + ".tmp", new[] { p.X.ToString(), p.Y.ToString() });
     File.Move(state + ".tmp", state);
     try {
-      Log("SetCursorPos");
+      Log(startedAt, "SetCursorPos");
       Move(x, y);
       Thread.Sleep(200);
-      Log("LEFTDOWN");
+      Log(startedAt, "LEFTDOWN");
       mouse_event(0x0002u, 0, 0, 0, UIntPtr.Zero);
       Thread.Sleep(200);
       for (int i = 1; i <= 20; i++) {
-        Log("Drag " + i + "/20");
+        Log(startedAt, "Drag " + i + "/20");
         Move(x + Convert.ToInt32(dx * i / 20.0), y + Convert.ToInt32(dy * i / 20.0));
         Thread.Sleep(30);
       }
       Thread.Sleep(200);
     } finally {
-      Log("LEFTUP / Restore");
+      Log(startedAt, "LEFTUP / Restore");
       Release(p.X, p.Y);
     }
   }

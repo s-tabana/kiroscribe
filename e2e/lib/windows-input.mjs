@@ -11,13 +11,11 @@ const PRELUDE = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $startedAt = [long]$env:KIROSCRIBE_PS_START_MS
-# 起動時間だけをシステム時刻の差で求め、以降は時計の補正の影響を受けないようにする。
-$elapsed = [Math]::Max([long]0, [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt)
-$timer = [System.Diagnostics.Stopwatch]::StartNew()
+$ticks = [System.Diagnostics.Stopwatch]::GetTimestamp()
+$elapsed = [Math]::Floor($ticks * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency) - $startedAt
 [Console]::Error.WriteLine("$elapsed ms: Add-Type WindowsInput")
 Add-Type -LiteralPath $env:KIROSCRIBE_INPUT_DLL
-$mouse = [KiroscribeMouse]::new($elapsed, $timer)
-$mouse.Log('UsePhysicalPixels')
+[KiroscribeMouse]::Log($startedAt, 'UsePhysicalPixels')
 [KiroscribeWindow]::UsePhysicalPixels()
 `;
 
@@ -25,7 +23,8 @@ export function runStep(command, args, env, timeout, { dragTimings, operation } 
   const timings = dragTimings ?? [];
   const stages = dragTimings && command === "powershell.exe";
   const start = performance.now();
-  if (stages) env = { ...env, KIROSCRIBE_PS_START_MS: String(Date.now()) };
+  // Windows では Node.js と Stopwatch が共通の QueryPerformanceCounter を使う。
+  if (stages) env = { ...env, KIROSCRIBE_PS_START_MS: String(process.hrtime.bigint() / 1_000_000n) };
   const result = childProcess.spawnSync(command, args, { encoding: "utf8", windowsHide: true, timeout, env });
   const elapsed = performance.now() - start;
   const label = operation ? `${operation} / ${path.basename(command)}` : path.basename(command);

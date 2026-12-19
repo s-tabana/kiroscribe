@@ -318,24 +318,24 @@ export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY 
   const out = runDrag(
     `
 $targetPid = [int]$env:KIROSCRIBE_UIA_PID
-$mouse.Log('EnumWindows')
+[KiroscribeMouse]::Log($startedAt, 'EnumWindows')
 $target = [KiroscribeWindow]::Find($targetPid, $env:KIROSCRIBE_TITLE, [int]$env:KIROSCRIBE_MAX_WIDTH)
 if ($target -eq [IntPtr]::Zero) { 'null'; exit 0 }
-$mouse.Log('GetWindowRect (before)')
+[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (before)')
 $before = [KiroscribeWindow]::ReadRect($target, $targetPid)
-$mouse.Log('GetDpiForWindow')
+[KiroscribeMouse]::Log($startedAt, 'GetDpiForWindow')
 $dpi = [KiroscribeWindow]::GetDpiForWindow($target)
 $point = [KiroscribeWindow]::GrabPoint($before, [int]$env:KIROSCRIBE_GRAB_X, [int]$env:KIROSCRIBE_GRAB_Y, $dpi)
 $dx = [int]$env:KIROSCRIBE_DX; $dy = [int]$env:KIROSCRIBE_DY
-$mouse.Log('GetCursorPos')
-$mouse.Drag($point[0], $point[1], $dx, $dy)
-$mouse.Log('Wait after release')
+[KiroscribeMouse]::Log($startedAt, 'GetCursorPos')
+[KiroscribeMouse]::Drag($point[0], $point[1], $dx, $dy, $startedAt)
+[KiroscribeMouse]::Log($startedAt, 'Wait after release')
 Start-Sleep -Milliseconds 500
-$mouse.Log('GetWindowRect (after)')
+[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (after)')
 $after = [KiroscribeWindow]::ReadRect($target, $targetPid)
-$mouse.Log('ConvertTo-Json')
+[KiroscribeMouse]::Log($startedAt, 'ConvertTo-Json')
 ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; after = $after })
-$mouse.Log('PowerShell exit')
+[KiroscribeMouse]::Log($startedAt, 'PowerShell exit')
 `,
     {
       KIROSCRIBE_UIA_PID: String(pid),
