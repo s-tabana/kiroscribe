@@ -1,0 +1,136 @@
+{
+  "format": "kiroscribe-meeting-signals/1",
+  "appVersion": "0.0.0",
+  "entries": [
+    {
+      "at": 0,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 09:00:00:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 09:00:00:000]",
+          "huddleState": "NOT_STARTED"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 10000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 09:00:10:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 09:00:10:000]",
+          "huddleState": "NOT_STARTED"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 40000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 09:00:40:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "leave",
+          "lineAt": "[11/28/26, 09:00:40:000]",
+          "huddleState": "NOT_STARTED"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 80000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 09:01:20:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 09:01:20:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 90000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 09:01:30:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 09:01:30:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 120000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "leave",
+          "roomAt": "[11/28/26, 09:02:00:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "leave",
+          "lineAt": "[11/28/26, 09:02:00:000]"
+        },
+        "captureSessions": {
+          "opened": true,
+          "sessions": [{ "name": "slack.exe", "state": "inactive" }]
+        }
+      }
+    },
+    {
+      "at": 160000,
+      "signals": {
+        "microphone": { "users": [] },
+        "slack": {
+          "mode": "log",
+          "room": "join",
+          "roomAt": "[11/28/26, 09:02:40:000]",
+          "slackRunningBeforeJoin": true,
+          "lineKind": "join",
+          "lineAt": "[11/28/26, 09:02:40:000]"
+        },
+        "captureSessions": {
+          "opened": false
+        }
+      }
+    }
+  ],
+  "expected": [],
+  "description": "参加の行が続いて退出まで進んでも、huddleState が NOT_STARTED のまま・または未取得のまま録音セッションが非 Active・取得不可のあいだは、会議を一度も開始しない"
+}
