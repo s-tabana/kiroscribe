@@ -3,7 +3,7 @@
 //! 信号の源ごとに、いま参加中の会議の候補を作る。
 //! - Slack のログ: 参加の行があり、その時刻より前から slack.exe が動いていて、`huddleState` が `STARTED`
 //!   （または `huddleState` が未取得で slack.exe の録音セッションが Active）の間、Slack ハドルの候補。
-//!   退出の行があっても、`huddleState` が `STARTED` か未取得で、slack.exe の録音セッションが Active の間は候補を残す
+//!   退出の行があっても、`huddleState` が `STARTED` で slack.exe の録音セッションが Active の間は候補を残す
 //! - マイクの使用: Zoom・Teams・Discord が使っている間、そのアプリの候補。Slack は、ログが使えないときに限る
 //! - 録音セッション: 同じアプリの入力セッションが Active の間、そのアプリの候補。Slack は含めない
 //! - Zoom の会議の窓: zoom.exe の見えている窓のクラス名が会議の窓のとき、Zoom の候補（題は読まない）
@@ -273,6 +273,9 @@ impl CaptureSignal {
 /// 調査は 2 秒ごとである。60 秒は、その 30 回分にあたる。
 /// 短い失敗では会議を終わらせず、失敗が続くときに直前の Active を使い続けて録音が止まらなくなることを防ぐ。
 pub const CAPTURE_HOLD_MS: i64 = 60_000;
+
+/// 会議が見え始めてから開始を確定するまでの時間（4 秒）。
+pub const DEFAULT_START_CONFIRM_MS: i64 = 4_000;
 
 /// 会議が見えなくなってから終了を確定するまでの通常の猶予（20 秒）。
 pub const DEFAULT_END_GRACE_MS: i64 = 20_000;
@@ -1177,7 +1180,7 @@ pub fn slack_exe_capture_active(capture: Option<&CaptureSignal>) -> bool {
 /// Slack のログがハドルへの参加を示しているとき、その候補。
 ///
 /// 参加の行は `huddleState` が `STARTED` のとき（または未取得で slack.exe の録音セッションが Active のとき）候補にする。
-/// 退出の行のあとは、`huddleState` が `STARTED` か未取得で、slack.exe の録音セッションが Active の間だけ残す。
+/// 退出の行のあとは、`huddleState` が `STARTED` で slack.exe の録音セッションが Active の間だけ残す。
 fn slack_log_candidate(
     slack: Option<&SlackView>,
     capture: Option<&CaptureSignal>,
@@ -1538,7 +1541,7 @@ pub struct MeetingTracker {
 impl Default for MeetingTracker {
     fn default() -> Self {
         Self {
-            start_confirm_ms: 4_000,
+            start_confirm_ms: DEFAULT_START_CONFIRM_MS,
             end_grace_ms: DEFAULT_END_GRACE_MS,
             capture_only_end_grace_ms: CAPTURE_ONLY_END_GRACE_MS,
             candidate: None,

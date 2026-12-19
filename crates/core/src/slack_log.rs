@@ -6,7 +6,7 @@
 //! チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てる。
 //! `huddleState` の状態の名前は、参加中の判定に使う（退出の行のあとと、マイクへの切り替えを含む）。
 
-use crate::meetings::DEFAULT_END_GRACE_MS;
+use crate::meetings::{DEFAULT_END_GRACE_MS, DEFAULT_START_CONFIRM_MS};
 use chrono::{Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -127,7 +127,7 @@ impl SlackFallbackReason {
 pub struct SlackView {
     pub mode: SlackMode,
     pub reason: Option<SlackFallbackReason>,
-    /// 最後の参加または退出。`huddleState` では置き換えない。
+    /// 最後の参加または退出。`huddleState` では置き換えない。参加中に保留している退出は含まない。
     pub room: Option<SlackKept>,
     /// 直近に残した行（参加、退出、`huddleState` のどれか）。
     pub last_line: Option<SlackKept>,
@@ -189,18 +189,19 @@ impl SlackView {
     ///
     /// `STARTED` 以外の状態が観測されているときは参加中にしない。
     /// 退出の行があるときは、参加の行の時刻より前から slack.exe が動いていて、
-    /// `huddleState` が `STARTED` か未取得で、`slack_capture_active` が真のときだけ参加中とする。
+    /// `huddleState` が `STARTED` で `slack_capture_active` が真のときだけ参加中とする。
     pub fn in_huddle_with_capture(&self, slack_capture_active: bool) -> bool {
         if self.mode != SlackMode::Log || !self.slack_running_before_join {
             return false;
         }
-        let Some(room) = &self.room else {
-            return false;
-        };
-        match (room.kind, self.huddle_state.as_deref()) {
-            (SlackLineKind::Join, Some("STARTED")) => true,
-            (SlackLineKind::Join | SlackLineKind::Leave, Some("STARTED") | None) => {
-                slack_capture_active
+        match self.room.as_ref().map(|line| line.kind) {
+            Some(SlackLineKind::Join) => match self.huddle_state.as_deref() {
+                Some("STARTED") => true,
+                Some(_) => false,
+                None => slack_capture_active,
+            },
+            Some(SlackLineKind::Leave) => {
+                slack_capture_active && self.huddle_state.as_deref() == Some("STARTED")
             }
             _ => false,
         }
@@ -343,6 +344,8 @@ struct SlackLog {
     /// ファイルが最初に見つからなくなった時刻（UNIX ミリ秒）。
     missing_since_ms: Option<i64>,
     room: Option<SlackKept>,
+    /// 参加中に読んだ、自分の退出かほかの人の退出かが分からない行。参加中でなくなったら `room` にする。
+    pending_leave: Option<SlackKept>,
     last_line: Option<SlackKept>,
     huddle_state: Option<String>,
     /// 直近の `huddleState` の行の時刻（UNIX ミリ秒）。時刻の無い行では `None`。
@@ -367,6 +370,7 @@ impl SlackLog {
             offset: 0,
             missing_since_ms: None,
             room: None,
+            pending_leave: None,
             last_line: None,
             huddle_state: None,
             huddle_state_at_ms: None,
@@ -396,6 +400,12 @@ impl SlackLog {
         self.view(SlackMode::Log, None)
             .in_huddle_with_capture(slack_capture_active)
     }
+
+    /// `huddleState` が未取得で、録音セッションから参加中とみなしているか。
+    fn in_huddle_by_capture(&self, slack_capture_active: bool) -> bool {
+        let view = self.view(SlackMode::Log, None);
+        view.huddle_state.is_none() && view.in_huddle_with_capture(slack_capture_active)
+    }
 }
 
 /// 1 回の読み取りの入力と、その回に起きたこと。
@@ -403,6 +413,7 @@ struct Poll<'a> {
     now_ms: i64,
     slack_mic: bool,
     processes: &'a [SlackProcess],
+    slack_capture_active: bool,
     switched: Option<SlackFallbackReason>,
 }
 
@@ -420,6 +431,8 @@ pub struct SlackWatcher {
     /// ログで最後に参加中と判定した時刻（UNIX ミリ秒）。
     /// 起動時刻を読めないプロセスがあるときに、直前の起動時刻を終了の猶予（20 秒）まで使うために持つ。
     last_in_huddle_ms: Option<i64>,
+    /// ログで参加中になった時刻（UNIX ミリ秒）。参加中でなくなったら消す。
+    in_huddle_since_ms: Option<i64>,
     mic_since_ms: Option<i64>,
 }
 
@@ -452,6 +465,7 @@ impl SlackWatcher {
             mode: SlackMode::Log,
             reason: None,
             last_in_huddle_ms: None,
+            in_huddle_since_ms: None,
             mic_since_ms: None,
         }
     }
@@ -484,7 +498,7 @@ impl SlackWatcher {
 
     /// ログを 1 回読む。`slack_capture_active` は、その回の読み取りで slack.exe の録音セッションが Active か。
     ///
-    /// 真のときは、`huddleState` が `STARTED` か未取得なら、退出の行だけでは参加中をやめない。
+    /// 真のときは、`huddleState` が `STARTED` か、未取得ですでに参加中なら、退出の行だけでは参加中をやめない。
     pub fn poll_with_processes(
         &mut self,
         now_ms: i64,
@@ -496,6 +510,7 @@ impl SlackWatcher {
             now_ms,
             slack_mic,
             processes,
+            slack_capture_active,
             switched: None,
         };
         let (prev_mode, prev_reason) = (self.mode, self.reason);
@@ -516,6 +531,10 @@ impl SlackWatcher {
         }
         for index in 0..self.logs.len() {
             self.refresh_running(index, continuing, processes);
+            let log = &mut self.logs[index];
+            if !log.in_huddle_by_capture(slack_capture_active) {
+                log.room = log.pending_leave.take().or(log.room.take());
+            }
         }
         if !slack_mic && !slack_capture_active {
             self.end_shared_huddles(processes);
@@ -527,6 +546,9 @@ impl SlackWatcher {
         let in_huddle = joined.is_some() && self.mode == SlackMode::Log;
         if in_huddle {
             self.last_in_huddle_ms = Some(now_ms);
+            self.in_huddle_since_ms.get_or_insert(now_ms);
+        } else {
+            self.in_huddle_since_ms = None;
         }
         self.show(joined);
         self.consider_mic(in_huddle, &mut poll);
@@ -690,7 +712,20 @@ impl SlackWatcher {
             }
             self.return_to_log();
         }
+        // 会議の開始が確定する前の退出の行を保留すると、参加していない録音で会議が始まる。
+        let confirmed = self
+            .in_huddle_since_ms
+            .zip(self.last_in_huddle_ms)
+            .is_some_and(|(since, last)| last.saturating_sub(since) >= DEFAULT_START_CONFIRM_MS);
         let log = &mut self.logs[index];
+        if kind == SlackLineKind::Leave
+            && confirmed
+            && log.in_huddle_by_capture(poll.slack_capture_active)
+        {
+            log.pending_leave = Some(kept);
+            return;
+        }
+        log.pending_leave = None;
         log.room = Some(kept);
         if kind == SlackLineKind::Join {
             log.join_at_ms = Some(at_ms);
@@ -3756,6 +3791,113 @@ mod tests {
                 [(56, true), (320, false)],
                 "own_leave={own_leave}"
             );
+        }
+    }
+
+    // [MTG-050][MTG-007]
+    /// `huddleState` の行を読めず、最後の行が退出のときは、ハドルの外の短い録音では始まらない。
+    /// 参加中に Kiroscribe を起動し直した場合は、マイクを 60 秒使うと始まる。
+    #[test]
+    fn a_recording_after_a_leave_row_does_not_start_while_the_state_is_missing() {
+        for (seconds, expected) in [(10, vec![]), (100, vec![(370, true), (424, false)])] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(60);
+            s.write(REGULAR, &[("sh_room_leave,", 60)]);
+            s.to(200);
+            s.restart_app();
+            s.to(304);
+            s.mic = true;
+            s.to(304 + seconds);
+            s.mic = false;
+            s.to(500);
+            assert_eq!(s.events, expected, "seconds={seconds}");
+        }
+    }
+
+    // [MTG-050][MTG-007]
+    /// ハドルの外の録音が始まり、会議の開始が確定する前に退出の行が出たら、会議は始まらない。
+    #[test]
+    fn a_leave_row_before_the_start_is_confirmed_cancels_the_meeting() {
+        for seconds in [0, 2] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(100);
+            s.mic = true;
+            s.to(100 + seconds);
+            s.write(REGULAR, &[("sh_room_leave,", 100 + seconds)]);
+            s.to(130);
+            s.mic = false;
+            s.to(200);
+            assert_eq!(s.events, [], "seconds={seconds}");
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// ほかの人の退出の後も続けた参加は、その後の出来事で終わり、次の短い録音では始まらない。
+    #[test]
+    fn a_huddle_kept_after_a_leave_row_does_not_remain_after_it_ends() {
+        for end in [
+            "capture",
+            "own_leave",
+            "state",
+            "started",
+            "exit",
+            "restart",
+            "rotate",
+            "missing",
+        ] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(4);
+            s.mic = true;
+            s.to(50);
+            s.write(REGULAR, &[("sh_room_leave,", 50)]);
+            s.to(100);
+            assert_eq!(s.events, [(10, true)], "{end}");
+            let path = s.path(REGULAR);
+            let mut ended = 120;
+            match end {
+                // 状態の行を読めたら、録音セッションが続いていても状態で決める。
+                "state" => {
+                    s.write(REGULAR, &[("huddleState NOT_STARTED,", 100)]);
+                    s.to(110);
+                }
+                // `STARTED` でも、退出の行の後は、録音セッションが終わったら終わる。
+                "started" => {
+                    s.write(REGULAR, &[("huddleState STARTED,", 100)]);
+                    s.to(102);
+                    ended = 122;
+                }
+                "own_leave" => s.write(REGULAR, &[("sh_room_leave,", 100)]),
+                "exit" | "restart" => s.running.clear(),
+                // ログが回っただけでは終わらない。
+                "rotate" => {
+                    s.rotate(REGULAR, REGULAR);
+                    s.write(REGULAR, &[]);
+                    s.to(200);
+                    ended = 220;
+                }
+                "missing" => fs::rename(&path, path.with_extension("kept")).unwrap(),
+                _ => {}
+            }
+            s.mic = false;
+            s.to(250);
+            if end == "missing" {
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+            }
+            if end == "restart" {
+                s.running = vec![(Some(REGULAR_EXE), Some(250))];
+            }
+            if end == "started" {
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", 250)]);
+            }
+            s.to(330);
+            s.mic = true;
+            s.to(340);
+            s.mic = false;
+            s.to(400);
+            assert_eq!(s.events, [(10, true), (ended, false)], "{end}");
         }
     }
 
