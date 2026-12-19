@@ -1,15 +1,23 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { errorMessage, useBackend, type Backend } from "../lib/backend";
-import { useUpdater } from "../hooks/useUpdater";
+import { useUpdateActions, type Updater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
 import {
+  DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   TRANSCRIPTION_MODEL,
   type ApiKeyStatus,
   type AudioDevice,
   type HelpTab,
   type Provider,
   type Settings,
+  type TranscriptionProvider,
 } from "../lib/types";
+import {
+  OPENROUTER_BASE_URL,
+  TRANSCRIPTION_PROVIDERS,
+  TRANSCRIPTION_PROVIDER_LABEL,
+  customBaseUrlOrigin,
+} from "../lib/transcription";
 import { CompanionSection } from "./CompanionSection";
 import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
@@ -18,6 +26,7 @@ import { UpdateProgress } from "./UpdateBanner";
 import { CloseIcon, ExternalLinkIcon, KeyIcon, LogoMark } from "./icons";
 
 interface SettingsDialogProps {
+  updater: Updater;
   onClose(): void;
 }
 
@@ -36,9 +45,10 @@ const CLAUDE_MODELS: ModelOption[] = [
 const TRANSCRIPTION_MODELS: ModelOption[] = [
   { value: "gpt-transcribe" satisfies typeof TRANSCRIPTION_MODEL, label: "gpt-transcribe（標準）" },
 ];
-/** API キーを発行するページ */
-const API_KEY_PAGES: Record<Provider, string> = {
+/** API キーを発行するページ（「その他」では表示しない） */
+const API_KEY_PAGES: Partial<Record<Provider, string>> = {
   openai: "https://platform.openai.com/api-keys",
+  openrouter: "https://openrouter.ai/keys",
   anthropic: "https://platform.claude.com/settings/keys",
 };
 const LANGUAGES = [
@@ -47,12 +57,12 @@ const LANGUAGES = [
   { value: "auto", label: "自動判定" },
 ];
 
-export function SettingsDialog({ onClose }: SettingsDialogProps) {
+export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const backend = useBackend();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [keys, setKeys] = useState<ApiKeyStatus | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState<"settings" | "apiKey" | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
@@ -65,37 +75,48 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
       .catch((err) => setDeviceError(errorMessage(err)));
   }, [backend]);
 
-  /** 保存されている設定（画面の外で変わったときに、どの項目が変わったかを知るため） */
+  /** 読み直し中のタスクトレイからの変更を検出する。 */
   const saved = useRef<Settings | null>(null);
+  const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
+  const rememberSavedSettings = useCallback((stored: Settings) => {
+    saved.current = stored;
+    setSavedSettings(stored);
+  }, []);
+  /** 接続先を切り替えても、編集中のモデル名を接続先ごとに保つ */
+  const modelDrafts = useRef<Record<TranscriptionProvider, string>>({
+    openai: TRANSCRIPTION_MODEL,
+    openrouter: DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+    custom: "",
+  });
 
   useEffect(() => {
     Promise.all([backend.getSettings(), backend.getApiKeyStatus()])
       .then(([s, k]) => {
-        saved.current = s;
+        rememberSavedSettings(s);
+        modelDrafts.current = {
+          openai: TRANSCRIPTION_MODEL,
+          openrouter:
+            s.transcriptionProvider === "openrouter"
+              ? s.transcriptionModel
+              : DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+          custom: s.transcriptionProvider === "custom" ? s.transcriptionModel : "",
+        };
         setSettings(s);
-        setKeys(k);
+        setKeys((current) => current ?? k);
       })
       .catch((err) => setMessage({ kind: "error", text: errorMessage(err) }));
-  }, [backend]);
+  }, [backend, rememberSavedSettings]);
 
-  // 設定画面を開いている間に、タスクトレイのメニューで設定が変わったら、変わった項目だけを表示に反映する
-  // （反映しないと、古い表示のまま「設定を保存」を押したときに、トレイでの切り替えが元に戻ってしまう）。
-  // この画面で書きかけている、ほかの項目は変えない
+  // タスクトレイから変更した自動録音の設定だけを反映する。
   useEffect(
     () =>
       backend.onSettingsChanged((next) => {
         const before = saved.current;
-        saved.current = next;
-        setSettings((shown) => {
-          if (!shown || !before) return next;
-          const merged = { ...shown };
-          for (const key of Object.keys(next) as (keyof Settings)[]) {
-            if (before[key] !== next[key]) Object.assign(merged, { [key]: next[key] });
-          }
-          return merged;
-        });
+        const { autoRecordMeetings } = next;
+        rememberSavedSettings(before ? { ...before, autoRecordMeetings } : next);
+        setSettings((shown) => (shown ? { ...shown, autoRecordMeetings } : next));
       }),
-    [backend],
+    [backend, rememberSavedSettings],
   );
 
   useEffect(() => {
@@ -113,20 +134,104 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
 
-  const save = async () => {
-    if (!settings) return;
-    setSaving(true);
-    try {
-      const stored = await backend.saveSettings(settings);
-      saved.current = stored;
-      setSettings(stored);
-      setMessage({ kind: "ok", text: "設定を保存しました" });
-    } catch (err) {
-      setMessage({ kind: "error", text: errorMessage(err) });
-    } finally {
-      setSaving(false);
+  const changeTranscriptionProvider = (next: TranscriptionProvider) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      modelDrafts.current[prev.transcriptionProvider] = prev.transcriptionModel;
+      return {
+        ...prev,
+        transcriptionProvider: next,
+        transcriptionModel: modelDrafts.current[next],
+      };
+    });
+  };
+
+  const updateTranscriptionModel = (value: string) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      modelDrafts.current[prev.transcriptionProvider] = value;
+      return { ...prev, transcriptionModel: value };
+    });
+  };
+
+  const reloadSavedState = async () => {
+    while (true) {
+      const before = saved.current;
+      const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
+      // トレイで設定が変わった場合は、その変更後の設定を読み直す。
+      if (saved.current !== before) continue;
+      rememberSavedSettings(stored);
+      setKeys(status);
+      return;
     }
   };
+
+  const refreshApiKeyStatus = () => backend.getApiKeyStatus().then(setKeys).catch(() => undefined);
+
+  const save = async () => {
+    if (!settings || saving) return;
+    setSaving("settings");
+    const before = saved.current;
+    try {
+      const { deletedCustomKey, ...stored } = await backend.saveSettings(settings);
+      const trayChanged = saved.current !== before;
+      rememberSavedSettings(stored);
+      modelDrafts.current[stored.transcriptionProvider] = stored.transcriptionModel;
+      setSettings((shown) =>
+        trayChanged && shown ? { ...stored, autoRecordMeetings: shown.autoRecordMeetings } : stored,
+      );
+      if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
+      if (trayChanged) await reloadSavedState().catch(() => undefined);
+      else await refreshApiKeyStatus();
+      const text =
+        deletedCustomKey
+          ? "設定を保存しました。接続先のホストが変わったため、OpenAI 互換 API のキーを削除しました"
+          : "設定を保存しました";
+      setMessage({ kind: "ok", text });
+    } catch (err) {
+      await reloadSavedState().catch(() => undefined);
+      setMessage({ kind: "error", text: errorMessage(err) });
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  const saveApiKey = async (provider: Provider, value: string, message: string) => {
+    if (saving) return false;
+    setSaving("apiKey");
+    try {
+      setKeys(await backend.setApiKey(provider, value));
+      setMessage({ kind: "ok", text: message });
+      return true;
+    } catch (err) {
+      await refreshApiKeyStatus();
+      setMessage({ kind: "error", text: errorMessage(err) });
+      return false;
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  const transcriptionProvider: TranscriptionProvider = settings?.transcriptionProvider ?? "openai";
+  const transcriptionLabel = TRANSCRIPTION_PROVIDER_LABEL[transcriptionProvider];
+  const transcriptionKeyConfigured =
+    transcriptionProvider === "openai"
+      ? (keys?.openai ?? false)
+      : transcriptionProvider === "openrouter"
+        ? (keys?.openrouter ?? false)
+        : (keys?.custom ?? false);
+  const savedCustomOrigin = customBaseUrlOrigin(savedSettings?.transcriptionBaseUrl ?? "");
+  const draftCustomOrigin = customBaseUrlOrigin(settings?.transcriptionBaseUrl ?? "");
+  const customKeySaveDisabledReason =
+    transcriptionProvider !== "custom"
+      ? undefined
+      : !savedCustomOrigin
+        ? "下の「録音・文字起こし」で接続先 URL とモデルを「設定を保存」してから、キーを保存してください。"
+        : draftCustomOrigin !== savedCustomOrigin
+          ? keys?.custom
+            ? "接続先のホストが変わるため、「設定を保存」を押すと前のホスト用のキーは削除されます。保存後に新しいキーを入力してください。"
+            : "変更した接続先 URL を「設定を保存」してから、キーを保存してください。"
+          : undefined;
 
   return (
     <>
@@ -155,15 +260,19 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 に保存され、画面には表示されません。
               </p>
               <ApiKeyField
-                provider="openai"
-                label="OpenAI"
-                purpose="会議音声の文字起こしに使います"
-                issueUrl={API_KEY_PAGES.openai}
-                configured={keys?.openai ?? false}
-                onSaved={(status, text) => {
-                  setKeys(status);
-                  setMessage({ kind: "ok", text });
-                }}
+                key={transcriptionProvider}
+                provider={transcriptionProvider}
+                label={transcriptionLabel}
+                purpose={
+                  transcriptionProvider === "openrouter"
+                    ? `会議音声の文字起こしに使います（送り先: ${OPENROUTER_BASE_URL}）`
+                    : "会議音声の文字起こしに使います"
+                }
+                issueUrl={API_KEY_PAGES[transcriptionProvider]}
+                configured={transcriptionKeyConfigured}
+                saveDisabledReason={customKeySaveDisabledReason}
+                busy={saving !== null}
+                onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />
               <ApiKeyField
@@ -172,10 +281,8 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 purpose="議事録の作成、AI チャット、会議の相棒に使います"
                 issueUrl={API_KEY_PAGES.anthropic}
                 configured={keys?.anthropic ?? false}
-                onSaved={(status, text) => {
-                  setKeys(status);
-                  setMessage({ kind: "ok", text });
-                }}
+                busy={saving !== null}
+                onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />
             </section>
@@ -184,7 +291,87 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               <>
                 <section className="settings-section">
                   <h3>録音・文字起こし</h3>
-                  <label className="field field-full">
+                  <div className="field-full">
+                    <label className="field">
+                      <span>接続先</span>
+                      <select
+                        value={settings.transcriptionProvider}
+                        aria-describedby={
+                          settings.transcriptionProvider === "openrouter" ? "openrouter-url-hint" : undefined
+                        }
+                        onChange={(e) => changeTranscriptionProvider(e.target.value as TranscriptionProvider)}
+                      >
+                        {TRANSCRIPTION_PROVIDERS.map((p) => (
+                          <option key={p.value} value={p.value}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {settings.transcriptionProvider === "openrouter" && (
+                      <p id="openrouter-url-hint" className="hint">
+                        送り先は {OPENROUTER_BASE_URL} に固定されます。
+                      </p>
+                    )}
+                  </div>
+                  {settings.transcriptionProvider === "custom" && (
+                    <div className="field-full">
+                      <label className="field">
+                        <span>接続先 URL</span>
+                        <input
+                          type="text"
+                          value={settings.transcriptionBaseUrl}
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder="https://example.com/v1"
+                          aria-describedby="custom-url-hint"
+                          onChange={(e) => update("transcriptionBaseUrl", e.target.value)}
+                        />
+                      </label>
+                      <p id="custom-url-hint" className="hint">
+                        https:// で始まるベース URL を入力します（末尾の / や /audio/transcriptions は自動で除きます）。
+                      </p>
+                    </div>
+                  )}
+                  <div className="field-row field-full">
+                    <label className="field">
+                      <span>言語</span>
+                      <select
+                        value={settings.language}
+                        onChange={(e) => update("language", e.target.value)}
+                      >
+                        {LANGUAGES.map((l) => (
+                          <option key={l.value} value={l.value}>
+                            {l.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>モデル</span>
+                      {settings.transcriptionProvider === "openai" ? (
+                        <ModelSelect
+                          options={TRANSCRIPTION_MODELS}
+                          value={settings.transcriptionModel}
+                          onChange={updateTranscriptionModel}
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          value={settings.transcriptionModel}
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder={
+                            settings.transcriptionProvider === "openrouter"
+                              ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+                              : "例: whisper-1"
+                          }
+                          onChange={(e) => updateTranscriptionModel(e.target.value)}
+                        />
+                      )}
+                    </label>
+                  </div>
+                  <label className="field">
                     <span>マイク</span>
                     <select
                       value={settings.inputDeviceId ?? ""}
@@ -205,29 +392,6 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                     </select>
                     {deviceError && <small className="error-text">{deviceError}</small>}
                   </label>
-                  <div className="field-row">
-                    <label className="field">
-                      <span>言語</span>
-                      <select
-                        value={settings.language}
-                        onChange={(e) => update("language", e.target.value)}
-                      >
-                        {LANGUAGES.map((l) => (
-                          <option key={l.value} value={l.value}>
-                            {l.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="field">
-                      <span>モデル</span>
-                      <ModelSelect
-                        options={TRANSCRIPTION_MODELS}
-                        value={settings.transcriptionModel}
-                        onChange={(value) => update("transcriptionModel", value)}
-                      />
-                    </label>
-                  </div>
                   <label className="check">
                     <input
                       type="checkbox"
@@ -290,6 +454,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
             )}
 
             <AboutSection
+              updater={updater}
               autoUpdate={settings?.autoUpdate ?? null}
               onAutoUpdateChange={(value) => update("autoUpdate", value)}
               onOpenHelp={setHelpTab}
@@ -309,9 +474,9 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               type="button"
               className="button button-primary"
               onClick={save}
-              disabled={!settings || saving}
+              disabled={!settings || saving !== null}
             >
-              {saving ? "保存中…" : "設定を保存"}
+              {saving === "settings" ? "保存中…" : "設定を保存"}
             </button>
           </footer>
         </div>
@@ -342,6 +507,7 @@ function ModelSelect({ options, value, onChange }: ModelSelectProps) {
 }
 
 interface AboutSectionProps {
+  updater: Updater;
   /** 設定「新しいバージョンを自動でインストールする」（設定を読み込むまでは null） */
   autoUpdate: boolean | null;
   onAutoUpdateChange(value: boolean): void;
@@ -349,11 +515,11 @@ interface AboutSectionProps {
 }
 
 /** バージョンの表示、更新の確認と実行、自動更新の設定、ヘルプへのリンク */
-function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSectionProps) {
+function AboutSection({ updater, autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSectionProps) {
   const backend = useBackend();
-  const updater = useUpdater(backend);
   const [version, setVersion] = useState<string | null>(null);
-  const { status, message } = updater;
+  const { status } = updater;
+  const { checking, message, check, install } = useUpdateActions(updater);
   const available = status.available;
   const idle = status.phase === "idle";
 
@@ -374,10 +540,10 @@ function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSecti
         <button
           type="button"
           className="button"
-          onClick={() => void updater.check()}
-          disabled={updater.checking || !idle}
+          onClick={() => void check()}
+          disabled={checking || !idle}
         >
-          {updater.checking ? "確認中…" : "更新を確認"}
+          {checking ? "確認中…" : "更新を確認"}
         </button>
       </div>
 
@@ -388,12 +554,13 @@ function AboutSection({ autoUpdate, onAutoUpdateChange, onOpenHelp }: AboutSecti
               新しいバージョン <strong>{available.version}</strong>{" "}
               {status.ready ? "の準備ができました。ウィンドウを閉じると更新します" : "があります"}
             </p>
-            <button type="button" className="button button-primary" onClick={() => void updater.install()}>
+            <button type="button" className="button button-primary" onClick={() => void install()}>
               {status.ready ? "今すぐ更新" : "更新して再起動"}
             </button>
           </div>
         )}
         {!idle && <UpdateProgress updater={updater} />}
+        {updater.installError && <p className="error-text">{updater.installError}</p>}
         {message && <p className={message.kind === "ok" ? "ok-text" : "error-text"}>{message.text}</p>}
       </div>
 
@@ -516,7 +683,7 @@ function DebugLogSave() {
         {"不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。" +
           "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）、" +
           "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-          "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）です。" +
+          "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）です。" +
           DEBUG_LOG_EXIT_DETAILS +
           "ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
           "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけの実行ファイル名、" +
@@ -537,7 +704,7 @@ function DebugLogSave() {
 export const DEBUG_LOG_SUBMIT_CONFIRM =
   "デバッグ用のログを開発者に送ります。\n\n" +
   "送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-  "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n" +
+  "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n" +
   DEBUG_LOG_EXIT_DETAILS + "\n" +
   "ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
   "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけの実行ファイル名、" +
@@ -680,29 +847,32 @@ interface ApiKeyFieldProps {
   provider: Provider;
   label: string;
   purpose: string;
-  /** キーを発行するページ（既定のブラウザで開く） */
-  issueUrl: string;
+  /** キーを発行するページ（既定のブラウザで開く）。未指定のときはリンクを出さない */
+  issueUrl?: string;
   configured: boolean;
-  onSaved(status: ApiKeyStatus, message: string): void;
+  /** 保存を抑止している理由（未保存の URL があるときなど） */
+  saveDisabledReason?: string;
+  busy: boolean;
+  onSave(provider: Provider, value: string, message: string): Promise<boolean>;
   onError(message: string): void;
 }
 
-function ApiKeyField({ provider, label, purpose, issueUrl, configured, onSaved, onError }: ApiKeyFieldProps) {
+function ApiKeyField({
+  provider,
+  label,
+  purpose,
+  issueUrl,
+  configured,
+  saveDisabledReason,
+  busy,
+  onSave,
+  onError,
+}: ApiKeyFieldProps) {
   const backend = useBackend();
   const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
 
   const submit = async (next: string, doneMessage: string) => {
-    setBusy(true);
-    try {
-      const status = await backend.setApiKey(provider, next);
-      setValue("");
-      onSaved(status, doneMessage);
-    } catch (err) {
-      onError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    if (await onSave(provider, next, doneMessage)) setValue("");
   };
 
   return (
@@ -716,21 +886,24 @@ function ApiKeyField({ provider, label, purpose, issueUrl, configured, onSaved, 
       </div>
       <p className="hint">
         {purpose}
-        <button
-          type="button"
-          className="link-button"
-          aria-label={`${label} のキーを発行する`}
-          onClick={() => backend.openExternal(issueUrl).catch((err) => onError(errorMessage(err)))}
-        >
-          キーを発行する
-          <ExternalLinkIcon size={12} />
-        </button>
+        {issueUrl && (
+          <button
+            type="button"
+            className="link-button"
+            aria-label={`${label} のキーを発行する`}
+            onClick={() => backend.openExternal(issueUrl).catch((err) => onError(errorMessage(err)))}
+          >
+            キーを発行する
+            <ExternalLinkIcon size={12} />
+          </button>
+        )}
       </p>
+      {saveDisabledReason && <p className="hint">{saveDisabledReason}</p>}
       <form
         className="api-key-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (value.trim()) void submit(value, `${label} のキーを保存しました`);
+          if (!busy && !saveDisabledReason && value.trim()) void submit(value, `${label} のキーを保存しました`);
         }}
       >
         <input
@@ -738,11 +911,12 @@ function ApiKeyField({ provider, label, purpose, issueUrl, configured, onSaved, 
           value={value}
           autoComplete="off"
           spellCheck={false}
+          disabled={Boolean(saveDisabledReason)}
           placeholder={configured ? "新しいキーで置き換える" : "キーを貼り付け"}
           aria-label={`${label} の API キー`}
           onChange={(e) => setValue(e.target.value)}
         />
-        <button type="submit" className="button" disabled={busy || !value.trim()}>
+        <button type="submit" className="button" disabled={busy || Boolean(saveDisabledReason) || !value.trim()}>
           保存
         </button>
         {configured && (

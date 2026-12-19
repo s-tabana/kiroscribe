@@ -4,7 +4,7 @@
 //! 確認とダウンロードは `tauri-plugin-updater` に任せる（配布元と公開鍵は `tauri.conf.json`）。
 //!
 //! 設定「新しいバージョンを自動でインストールする」がオンのときは、見つけた更新を先にダウンロードして
-//! 署名を確かめておき、邪魔にならないとき（[`InstallConditions`]）にインストールする。
+//! 署名を確かめておき、邪魔にならないとき（[`AutoInstallInput`]）にインストールする。
 //! オフのときに自動で行うのは確認までで、インストールは利用者の操作（`install_update`）で始める。
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -84,6 +84,8 @@ pub enum UpdatePhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
+    /// 起動中の状態の変更順。応答と通知の到着順が逆でも、新しい状態を判別できる。
+    pub revision: u64,
     /// 見つかった新しい版（なければ `None`）
     pub available: Option<AvailableUpdate>,
     /// 最後に確認できた時刻
@@ -108,7 +110,7 @@ pub struct Tracker<U> {
     package: Option<Package>,
     /// 設定「新しいバージョンを自動でインストールする」
     auto_update: bool,
-    /// 自動のダウンロードかインストールに失敗した（次に確認できるまで、自動では試さない）
+    /// ダウンロードかインストールに失敗したため、次の確認が成功するまで自動では再試行しない
     auto_failed: bool,
     /// 自動では入れないバージョン（前に自動でインストールして、更新できていなかった）
     auto_skip: Option<String>,
@@ -122,6 +124,7 @@ impl<U> Default for Tracker<U> {
     fn default() -> Self {
         Self {
             status: UpdateStatus {
+                revision: 0,
                 available: None,
                 checked_at: None,
                 phase: UpdatePhase::Idle,
@@ -155,8 +158,16 @@ impl<U: Clone> Tracker<U> {
         self.status.clone()
     }
 
+    fn set_phase(&mut self, phase: UpdatePhase) {
+        self.status.revision += 1;
+        self.status.phase = phase;
+    }
+
     fn set_package(&mut self, package: Option<Package>) {
-        self.status.ready = package.is_some();
+        if self.status.ready != package.is_some() {
+            self.status.revision += 1;
+            self.status.ready = package.is_some();
+        }
         self.package = package;
     }
 
@@ -216,6 +227,7 @@ impl<U: Clone> Tracker<U> {
         if !self.installing() {
             self.last_attempt_ok = true;
             self.auto_failed = false;
+            self.status.revision += 1;
             self.status.checked_at = Some(now_ms);
             // 別のバージョンに変わったら（なくなった場合も）、ダウンロードしてあるファイルは使わない
             let same_version = match (&self.status.available, &found) {
@@ -249,14 +261,14 @@ impl<U: Clone> Tracker<U> {
             return None;
         }
         let update = self.pending.clone()?;
-        self.status.phase = UpdatePhase::Downloading;
+        self.set_phase(UpdatePhase::Downloading);
         self.reset_progress();
         Some(update)
     }
 
     /// 自動のダウンロードが終わった（署名の確認も済んでいる）。ファイルを持っておき、インストールできるときを待つ。
     pub fn finish_background_download(&mut self, package: Package) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Idle;
+        self.set_phase(UpdatePhase::Idle);
         self.reset_progress();
         // ダウンロード中に設定がオフになっていたら、持たない
         if self.auto_update {
@@ -267,8 +279,7 @@ impl<U: Clone> Tracker<U> {
 
     /// 自動のダウンロードかインストールに失敗した。次に確認できるまで、自動では試さない（利用者の操作では試せる）。
     pub fn fail_auto(&mut self) -> UpdateStatus {
-        self.auto_failed = true;
-        self.set_package(None);
+        self.record_failure();
         self.abort_install()
     }
 
@@ -277,7 +288,7 @@ impl<U: Clone> Tracker<U> {
         self.auto_update
     }
 
-    /// 自動のダウンロードかインストールに失敗して、次の確認まで自動では試さないか。
+    /// 更新の失敗後、次の確認まで自動での再試行を止めているか。
     pub fn auto_failed(&self) -> bool {
         self.auto_failed
     }
@@ -304,7 +315,7 @@ impl<U: Clone> Tracker<U> {
         }
         let update = self.pending.clone()?;
         let package = self.package.clone()?;
-        self.status.phase = UpdatePhase::Installing;
+        self.set_phase(UpdatePhase::Installing);
         Some((update, package))
     }
 
@@ -315,16 +326,17 @@ impl<U: Clone> Tracker<U> {
             return Err(MSG_IN_PROGRESS.to_string());
         }
         let update = self.pending.clone().ok_or_else(|| MSG_NO_UPDATE.to_string())?;
-        self.status.phase = match self.package {
+        self.set_phase(match self.package {
             Some(_) => UpdatePhase::Installing,
             None => UpdatePhase::Downloading,
-        };
+        });
         self.reset_progress();
         Ok((update, self.package.clone()))
     }
 
-    /// ダウンロードしてあるファイルを捨てる（インストールできなかったファイルを使い回さない）。
-    pub fn discard_package(&mut self) {
+    /// 手動・自動ともに失敗したファイルを破棄し、次の確認が成功するまで自動での再試行を止める。
+    fn record_failure(&mut self) {
+        self.auto_failed = true;
         self.set_package(None);
     }
 
@@ -333,6 +345,8 @@ impl<U: Clone> Tracker<U> {
         if self.status.phase != UpdatePhase::Downloading {
             return None;
         }
+        // 通知しない範囲の進捗も、画面が状態を読み直すと取得できる。
+        self.status.revision += 1;
         self.status.downloaded_bytes += chunk_bytes;
         self.status.total_bytes = total_bytes.filter(|total| *total > 0);
         let step = match self.status.total_bytes {
@@ -347,44 +361,15 @@ impl<U: Clone> Tracker<U> {
     }
 
     pub fn begin_installing(&mut self) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Installing;
+        self.set_phase(UpdatePhase::Installing);
         self.status()
     }
 
     /// インストールをやめる（失敗・中止）。見つけた更新は残すので、もう一度試せる。
     pub fn abort_install(&mut self) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Idle;
+        self.set_phase(UpdatePhase::Idle);
         self.reset_progress();
         self.status()
-    }
-}
-
-/// 自動でインストールしてよいかを決める材料。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InstallConditions {
-    /// 設定「新しいバージョンを自動でインストールする」がオン
-    pub auto_update: bool,
-    /// 更新のダウンロードと署名の確認が済んでいる
-    pub downloaded: bool,
-    /// 録音中（文字起こしの仕上げ中を含む）
-    pub recording: bool,
-    /// AI が議事録や回答を作成している
-    pub ai_busy: bool,
-    /// メインウィンドウを表示している（閉じてトレイにいる間は false）
-    pub window_visible: bool,
-    /// 会議検出のポップアップを表示している
-    pub popup_open: bool,
-}
-
-impl InstallConditions {
-    /// いまインストールしてよいか。インストールはアプリを終了させるので、使っている最中には始めない。
-    pub fn allows_install(&self) -> bool {
-        self.auto_update
-            && self.downloaded
-            && !self.recording
-            && !self.ai_busy
-            && !self.window_visible
-            && !self.popup_open
     }
 }
 
@@ -657,7 +642,7 @@ fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<
 /// インストールする。よくなければ何もせず、次に呼ばれたときに判定し直す。
 /// 入れるか見送るかは、理由が変わったときにログへ書く。
 /// 失敗は画面に出さない（次に確認できたときに、ダウンロードからやり直す）。
-async fn auto_update_step(app: &AppHandle) {
+pub(crate) async fn auto_update_step(app: &AppHandle) {
     let state = app.state::<UpdateState>();
     let to_download = state.lock().begin_background_download();
     if let Some(mut update) = to_download {
@@ -905,6 +890,7 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
         Some(package) => package,
         None => download(app, update).await.map_err(|err| {
             log_failure(app, UpdateFailureStage::Download, Some(false), &err);
+            state.lock().record_failure();
             CommandError(install_error_message(&err))
         })?,
     };
@@ -923,11 +909,19 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
 
     let status = state.lock().begin_installing();
     emit_status(app, &status);
+    crate::debug::record(
+        app,
+        LogEvent::UpdateInstalling {
+            auto: false,
+            from: app.package_info().version.to_string(),
+            to: update.version.clone(),
+        },
+    );
     mark_restart(&app.state::<AppState>().db(), now_ms());
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     update.install(package.as_slice()).map_err(|err| {
         handle_install_failure(app, Restart::Manual, &err);
-        state.lock().discard_package();
+        state.lock().record_failure();
         CommandError(install_error_message(&err))
     })
 }
@@ -1134,14 +1128,6 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
-    crate::debug::record(
-        &app,
-        LogEvent::UpdateInstalling {
-            auto: false,
-            from: app.package_info().version.to_string(),
-            to: update.version.clone(),
-        },
-    );
     // 失敗は、段階ごとに download_and_install の中で書く
     if let Err(err) = download_and_install(&app, &update, package).await {
         let status = updates.lock().abort_install();
@@ -1263,8 +1249,9 @@ mod tests {
 
         // インストールできなかったファイルは捨てて、次はダウンロードからやり直す
         tracker.begin_install().unwrap();
-        tracker.discard_package();
+        tracker.record_failure();
         assert!(!tracker.abort_install().ready);
+        assert_eq!(tracker.begin_background_download(), None, "失敗後の定期処理では再取得しない");
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
@@ -1355,50 +1342,40 @@ mod tests {
     // [UPD-022]
     #[test]
     fn installs_automatically_only_when_nothing_is_in_use() {
-        let quiet = InstallConditions {
+        let quiet = AutoInstallInput {
+            has_update: true,
             auto_update: true,
+            version_skipped: false,
+            auto_failed: false,
+            downloading: false,
             downloaded: true,
             recording: false,
             ai_busy: false,
-            window_visible: false,
+            window_visible: Some(false),
             popup_open: false,
         };
-        assert!(quiet.allows_install(), "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない");
+        assert!(quiet.decide().install, "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない");
 
-        assert!(!InstallConditions { auto_update: false, ..quiet }.allows_install(), "設定がオフ");
-        assert!(!InstallConditions { downloaded: false, ..quiet }.allows_install(), "ダウンロードがまだ");
-        assert!(!InstallConditions { recording: true, ..quiet }.allows_install(), "録音中");
-        assert!(!InstallConditions { ai_busy: true, ..quiet }.allows_install(), "AI の生成中");
-        assert!(!InstallConditions { window_visible: true, ..quiet }.allows_install(), "ウィンドウを表示中");
-        assert!(!InstallConditions { popup_open: true, ..quiet }.allows_install(), "ポップアップを表示中");
+        assert!(!AutoInstallInput { auto_update: false, ..quiet }.decide().install, "設定がオフ");
+        assert!(!AutoInstallInput { downloaded: false, ..quiet }.decide().install, "ダウンロードがまだ");
+        assert!(!AutoInstallInput { recording: true, ..quiet }.decide().install, "録音中");
+        assert!(!AutoInstallInput { ai_busy: true, ..quiet }.decide().install, "AI の生成中");
+        assert!(!AutoInstallInput { window_visible: Some(true), ..quiet }.decide().install, "ウィンドウを表示中");
+        assert!(!AutoInstallInput { popup_open: true, ..quiet }.decide().install, "ポップアップを表示中");
 
         // 組み合わせをすべて確かめる: 1 つでも当てはまれば待つ
         for bits in 0..64_u8 {
             let flag = |bit: u8| bits & (1 << bit) != 0;
-            let conditions = InstallConditions {
+            let input = AutoInstallInput {
                 auto_update: flag(0),
                 downloaded: flag(1),
                 recording: flag(2),
                 ai_busy: flag(3),
-                window_visible: flag(4),
+                window_visible: Some(flag(4)),
                 popup_open: flag(5),
+                ..quiet
             };
-            assert_eq!(conditions.allows_install(), conditions == quiet, "{conditions:?}");
-            // ログに残す判断と、インストールしてよいかの判定は、同じ条件で一致する
-            let decision = AutoInstallInput {
-                has_update: true,
-                auto_update: conditions.auto_update,
-                version_skipped: false,
-                auto_failed: false,
-                downloading: false,
-                downloaded: conditions.downloaded,
-                recording: conditions.recording,
-                ai_busy: conditions.ai_busy,
-                window_visible: Some(conditions.window_visible),
-                popup_open: conditions.popup_open,
-            }
-            .decide();
-            assert_eq!(decision.install, conditions.allows_install(), "{conditions:?}");
+            assert_eq!(input.decide().install, input == quiet, "{input:?}");
         }
     }
 
@@ -1557,6 +1534,48 @@ mod tests {
         assert_eq!(status.total_bytes, None, "大きさ 0 は不明として扱う");
     }
 
+    // [UPD-031]
+    #[test]
+    fn revisions_follow_changes_even_between_progress_events() {
+        let mut tracker = Tracker::<&str>::default();
+        assert_eq!(tracker.status().revision, 0);
+        let found = tracker.record_check(found("0.3.0"), 1_000);
+        assert!(found.revision > 0);
+        tracker.begin_install().unwrap();
+        let started = tracker.status();
+        assert!(started.revision > found.revision);
+        assert_eq!(tracker.add_progress(1, Some(1_000)), None);
+        let progress = tracker.status();
+        assert!(progress.revision > started.revision);
+        assert_eq!(tracker.record_check(None, 2_000), progress);
+        let installing = tracker.begin_installing();
+        assert!(installing.revision > progress.revision);
+        let failed = tracker.abort_install();
+        assert!(failed.revision > installing.revision);
+        assert_eq!(tracker.status(), failed);
+    }
+
+    // [UPD-031]
+    #[test]
+    fn automatic_updates_advance_the_same_revision() {
+        let mut tracker = Tracker::new(true, None);
+        let checked = tracker.record_check(found("0.3.0"), 1_000);
+        tracker.begin_background_download().unwrap();
+        let downloading = tracker.status();
+        assert!(downloading.revision > checked.revision);
+        let ready = tracker.finish_background_download(package());
+        assert!(ready.revision > downloading.revision);
+        let disabled = tracker.set_auto_update(false).unwrap();
+        assert!(disabled.revision > ready.revision);
+
+        let mut tracker = downloaded();
+        let ready = tracker.status();
+        tracker.begin_auto_install().unwrap();
+        let installing = tracker.status();
+        assert!(installing.revision > ready.revision);
+        assert!(tracker.fail_auto().revision > installing.revision);
+    }
+
     // [IPC-003][IPC-008]
     #[test]
     fn status_is_serialized_for_the_frontend() {
@@ -1567,6 +1586,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(tracker.status()).unwrap(),
             serde_json::json!({
+                "revision": 3,
                 "available": {"version": "0.3.0", "notes": "- 変更点", "publishedAt": 1_700_000_000_000_i64},
                 "checkedAt": 1_000,
                 "phase": "downloading",

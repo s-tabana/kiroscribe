@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, ActiveWorkKind, ConfirmWithdrawReason,
+    safe_language, safe_transcription_model_for, ActiveWorkKind, ConfirmWithdrawReason,
     DeferCancelReason, LogEvent, RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
@@ -15,7 +15,7 @@ use kiroscribe_core::recorder::{
     TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
-use kiroscribe_core::secrets::{require_api_key, Provider};
+use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::transcribe::OpenAiTranscriber;
@@ -107,7 +107,7 @@ struct ActiveRecording {
     /// 録音中の区分をパニック記録用に保持するガード
     work_guard: Option<crate::lifecycle::ActiveWorkGuard>,
     /// マイクを開き直せなかった経路を、テストから同じ受け口で起こす
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     sink: Arc<TauriSink>,
 }
 
@@ -395,7 +395,7 @@ impl RecorderState {
     }
 
     /// 録音を `ms` だけ前に始めたことにする（長い録音を確かめるテスト用。話した時刻は動かさない）。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub async fn backdate(&self, ms: i64) {
         if let Some(recording) = self.active.lock().await.as_mut() {
             recording.elapsed_before_ms += ms;
@@ -403,7 +403,7 @@ impl RecorderState {
     }
 
     /// 最後に話した時刻を `at_ms` にする（長い録音を確かめるテスト用。先の時刻なら、話し声が戻ったことになる）。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     pub async fn set_last_speech(&self, at_ms: i64) {
         if let Some(recording) = self.active.lock().await.as_ref() {
             recording.last_speech.store(at_ms, Ordering::SeqCst);
@@ -707,9 +707,24 @@ fn emit_status(app: &AppHandle, status: &RecordingStatus) {
     let _ = app.emit(EVENT_STATUS, status.clone());
 }
 
+pub(crate) fn list_audio_devices_with(
+    app: &AppHandle,
+    fetch: impl FnOnce() -> kiroscribe_core::error::Result<Vec<AudioDevice>>,
+) -> CmdResult<Vec<AudioDevice>> {
+    fetch().map_err(|err| {
+        crate::debug::record(
+            app,
+            LogEvent::RecordingDevicesFailed {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            },
+        );
+        err.into()
+    })
+}
+
 #[tauri::command(async)]
-pub fn list_audio_devices() -> CmdResult<Vec<AudioDevice>> {
-    Ok(capture::list_input_devices()?)
+pub fn list_audio_devices(app: AppHandle) -> CmdResult<Vec<AudioDevice>> {
+    list_audio_devices_with(&app, capture::list_input_devices)
 }
 
 #[tauri::command]
@@ -805,33 +820,41 @@ async fn start_inner(
         });
     }
 
-    let (settings, api_key) = {
+    let settings = {
         let db = state.db();
         db.get_note(&note_id).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadNote,
         })?;
-        let settings = db.load_settings().map_err(|err| StartFailure {
+        crate::debug::load_settings(app, &db).map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?
+    };
+    settings
+        .validate_transcription_target()
+        .map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadSettings,
         })?;
-        let api_key = require_api_key(state.secrets.as_ref(), Provider::OpenAi).map_err(|err| {
-            StartFailure {
-                diagnostic: ErrorDiagnostic::from_core(&err),
-                command: err.into(),
-                op: RecordingStartOp::LoadApiKey,
-            }
-        })?;
-        (settings, api_key)
-    };
+    let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
+        |err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadApiKey,
+        },
+    )?;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?,
+    );
     let stats = Arc::new(TranscriptionStats::default());
-    let transcriber = Arc::new(OpenAiTranscriber::new(
-        &api_key,
-        &settings.transcription_model,
-        &settings.language,
-    ));
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
     let auth_error = Arc::new(Mutex::new(None));
     let companion = Arc::new(LiveCompanion::new(
@@ -846,7 +869,7 @@ async fn start_inner(
         auth_error: Arc::clone(&auth_error),
         companion: companion.clone(),
     });
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e"))]
     let sink_for_test = Arc::clone(&sink);
     // 文字起こしのあるノートで始めるときは、始める位置に区切りを付ける（新しい発話は、この時刻より後に始まる）
     let resumed_break = state
@@ -891,7 +914,11 @@ async fn start_inner(
             mic_selected: settings.input_device_id.is_some(),
             system_audio: settings.capture_system_audio,
             sources: session.sources().to_vec(),
-            transcription_model: safe_transcription_model(&settings.transcription_model),
+            transcription_provider: settings.transcription_provider,
+            transcription_model: safe_transcription_model_for(
+                settings.transcription_provider,
+                &settings.transcription_model,
+            ),
             language: safe_language(&settings.language),
         },
     );
@@ -908,7 +935,7 @@ async fn start_inner(
         auth_error,
         companion,
         work_guard: crate::lifecycle::track_work(app, ActiveWorkKind::Recording),
-        #[cfg(test)]
+        #[cfg(all(test, feature = "e2e"))]
         sink: sink_for_test,
     };
     let status = recording.status();
@@ -1428,7 +1455,7 @@ pub async fn transcript_for_test(app: &AppHandle, speaker: Speaker, text: &str) 
 }
 
 /// マイクを開き直せなかったときと同じ受け口で、録音を止める。
-#[cfg(test)]
+#[cfg(all(test, feature = "e2e"))]
 pub async fn lose_microphone_for_test(app: &AppHandle) {
     let sink = {
         let recorder = app.state::<RecorderState>();

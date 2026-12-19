@@ -65,6 +65,23 @@ fn wait_badge(h: &Harness, note: &str, state: &str) -> Value {
     })
 }
 
+fn wait_folder_index(h: &Harness, expected_files: usize) {
+    let started = Instant::now();
+    loop {
+        let status = h.ok("get_search_index_status", json!({}));
+        if status["state"] == "ready" && status["files"] == expected_files {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "資料の索引が {expected_files} 件で完了しませんでした（最後の状態 {}、件数 {}）",
+            status["state"],
+            status["files"]
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir_in(&h.fixture.dir).unwrap();
     let search = dir.path().join("経理");
@@ -77,9 +94,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     std::fs::remove_file(dialogs).unwrap();
     h.save_settings(|settings| settings.companion = false);
     h.save_settings(|settings| settings.companion = true);
-    wait_until("資料の索引", || {
-        (h.ok("get_search_index_status", json!({}))["files"] == 1).then_some(())
-    });
+    wait_folder_index(h, 1);
     (dir, file)
 }
 
@@ -476,7 +491,7 @@ fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker(
     let save_finished = save.is_finished();
     drop(release_search);
     search.join().unwrap();
-    assert!(!runtime.block_on(save).unwrap().unwrap().companion);
+    assert!(!runtime.block_on(save).unwrap().unwrap().settings.companion);
     runtime.block_on(controls).unwrap();
 
     assert!(!save_finished, "検索が続く間は、設定保存が完了しない");
@@ -712,9 +727,7 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
 
     // 相棒をオンに戻して手動録音を始めると帯で開く
     h.save_settings(|s| s.companion = true);
-    wait_until("フォルダ索引の再作成", || {
-        (h.ok("get_search_index_status", json!({}))["files"] == 1).then_some(())
-    });
+    wait_folder_index(&h, 1);
     wait_until("過去ノートの再索引", || {
         (!index.search(&["交通費".into()], None, 1).1.is_empty()).then_some(())
     });
@@ -910,6 +923,8 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     // 設定をオンに戻すと再表示する（companionResumed）
     h.save_settings(|s| s.companion = true);
     assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    // 相棒のオフ時に消去されたフォルダの索引が再作成されるのを待ってから以降の検索へ進む
+    wait_folder_index(&h, 1);
 
     // 録音中に API キーを削除すると閉じ、入れ直すと再表示する（missingApiKey・companionResumed）
     h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));

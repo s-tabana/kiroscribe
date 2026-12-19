@@ -17,12 +17,12 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::debug_log::{
-    extract_legacy_line, safe_claude_model, safe_language, safe_transcription_model,
+    extract_legacy_line, safe_claude_model, safe_language, safe_transcription_model_for,
     validate_v2_line, BundleLineV2,
 };
 use crate::meeting_record::MeetingRecord;
 use crate::secrets::ApiKeyStatus;
-use crate::settings::Settings;
+use crate::settings::{Settings, TranscriptionProvider};
 
 /// ZIP の中の名前。
 pub const README: &str = "README.txt";
@@ -31,12 +31,13 @@ pub const MEETING_RECORD: &str = "meeting-detection.json";
 pub const LOG_DIR: &str = "logs";
 
 /// 書き出す設定（秘密でないものだけ）。API キーは、設定済みかどうかだけ。
-/// 自分の呼び名とマイクの ID（デバイスの名前を含む）は入れず、設定済みかどうかだけを入れる。
-/// 言語・文字起こしモデル・Claude モデルは既知の値だけを残し、既知外の値は `"other"` に置き換える。
+/// 自分の呼び名・マイクの ID（デバイスの名前を含む）・「その他」の接続先 URL は入れない。
+/// 接続先・言語・文字起こしモデル・Claude モデルは既知の区分だけを残し、自由入力や既知外の値は `"other"` に置き換える。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeSettings {
     pub language: String,
+    pub transcription_provider: TranscriptionProvider,
     pub transcription_model: String,
     pub claude_model: String,
     pub companion: bool,
@@ -50,6 +51,8 @@ pub struct SafeSettings {
     pub launch_at_login: bool,
     pub auto_update: bool,
     pub openai_key_configured: bool,
+    pub openrouter_key_configured: bool,
+    pub custom_key_configured: bool,
     pub anthropic_key_configured: bool,
 }
 
@@ -57,7 +60,12 @@ impl SafeSettings {
     pub fn new(settings: &Settings, keys: Option<&ApiKeyStatus>) -> Self {
         Self {
             language: safe_language(&settings.language).to_string(),
-            transcription_model: safe_transcription_model(&settings.transcription_model).to_string(),
+            transcription_provider: settings.transcription_provider,
+            transcription_model: safe_transcription_model_for(
+                settings.transcription_provider,
+                &settings.transcription_model,
+            )
+            .to_string(),
             claude_model: safe_claude_model(&settings.claude_model).to_string(),
             companion: settings.companion,
             companion_model: safe_claude_model(&settings.companion_model).to_string(),
@@ -68,6 +76,8 @@ impl SafeSettings {
             launch_at_login: settings.launch_at_login,
             auto_update: settings.auto_update,
             openai_key_configured: keys.is_some_and(|k| k.openai),
+            openrouter_key_configured: keys.is_some_and(|k| k.openrouter),
+            custom_key_configured: keys.is_some_and(|k| k.custom),
             anthropic_key_configured: keys.is_some_and(|k| k.anthropic),
         }
     }
@@ -106,7 +116,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
-         - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、言語とモデルは既知の区分）\n\
+         - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n\
          - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
          - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、終了理由・Windows のセッション終了通知・前回終了記録の欠落・パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分）\n\
          \n\
@@ -349,6 +359,8 @@ mod tests {
         std::fs::write(&log_b, format!("{v2_exit}\n")).unwrap();
         let keys = ApiKeyStatus {
             openai: true,
+            openrouter: false,
+            custom: false,
             anthropic: false,
             storage: String::new(),
         };
@@ -1599,6 +1611,104 @@ mod tests {
         assert!(rows[0]["fields"].get("attempt").is_none());
         assert_eq!(rows[1]["fields"]["attempt"], 2);
         assert!(rows[1]["fields"].get("text").is_none());
+    }
+
+    /// 接続先の区分（openai・openrouter・custom）だけを残し、
+    /// 「その他」の URL・ホスト名・モデルの自由入力は環境情報にもログにも残さない。
+    // [LOG-006][LOG-009][LOG-011][SET-014]
+    #[test]
+    fn transcription_endpoint_logs_keep_only_provider_category_without_custom_url_or_free_model() {
+        use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};
+        use crate::transcript::Speaker;
+
+        let custom_settings = Settings {
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: "https://stt-secret.corp.example.com/v1".into(),
+            transcription_model: "corp-private-stt-v9".into(),
+            ..Default::default()
+        };
+        let keys = ApiKeyStatus {
+            openai: false,
+            openrouter: true,
+            custom: true,
+            anthropic: false,
+            storage: String::new(),
+        };
+        let safe = SafeSettings::new(&custom_settings, Some(&keys));
+        assert_eq!(safe.transcription_provider, TranscriptionProvider::Custom);
+        assert_eq!(safe.transcription_model, "other");
+        assert!(safe.openrouter_key_configured);
+        assert!(safe.custom_key_configured);
+        let safe_json = serde_json::to_string(&safe).unwrap();
+        for forbidden in [
+            "stt-secret",
+            "corp.example.com",
+            "corp-private-stt-v9",
+            "transcriptionBaseUrl",
+        ] {
+            assert!(!safe_json.contains(forbidden), "{safe_json}");
+        }
+
+        // OpenRouter は既定モデルのみ既知区分として残し、編集したモデルは other にする
+        let or_default = SafeSettings::new(
+            &Settings {
+                transcription_provider: TranscriptionProvider::OpenRouter,
+                transcription_model: "openai/gpt-transcribe".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(or_default.transcription_provider, TranscriptionProvider::OpenRouter);
+        assert_eq!(or_default.transcription_model, "openai/gpt-transcribe");
+        let or_edited = SafeSettings::new(
+            &Settings {
+                transcription_provider: TranscriptionProvider::OpenRouter,
+                transcription_model: "private-vendor/stt-secret".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(or_edited.transcription_model, "other");
+
+        // Custom では既定モデルと同名の文字列でも自由入力として other にする
+        let custom_same_name = SafeSettings::new(
+            &Settings {
+                transcription_provider: TranscriptionProvider::Custom,
+                transcription_base_url: "https://stt-secret.corp.example.com/v1".into(),
+                transcription_model: "gpt-transcribe".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(custom_same_name.transcription_model, "other");
+
+        // ログ行と ZIP の検証でも、接続先の区分だけを残し URL や自由入力のモデルを除去する
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.record(LogEvent::RecordingStarted {
+            note_id: SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111"),
+            auto: None,
+            mic_selected: false,
+            system_audio: true,
+            sources: vec![Speaker::Me],
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_model: "other",
+            language: "ja",
+        });
+        let raw = std::fs::read(&log.files()[0]).unwrap();
+        let bundled = String::from_utf8(log_for_bundle(&raw)).unwrap();
+        let line: Value = serde_json::from_str(bundled.trim()).unwrap();
+        assert_eq!(line["fields"]["transcriptionProvider"], "custom");
+        assert_eq!(line["fields"]["transcriptionModel"], "other");
+
+        let tampered = r#"{"v":2,"at":"2026-12-19T10:00:00.000+09:00","level":"info","source":"app","event":"recording.started","fields":{"noteId":"11111111-1111-4111-8111-111111111111","auto":null,"micSelected":false,"systemAudio":true,"sources":["me"],"transcriptionProvider":"custom","transcriptionBaseUrl":"https://stt-secret.corp.example.com/v1","transcriptionModel":"corp-private-stt-v9","language":"ja"}}"#;
+        let checked = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
+        for forbidden in ["stt-secret", "corp.example.com", "corp-private-stt-v9", "transcriptionBaseUrl"] {
+            assert!(!checked.contains(forbidden), "{checked}");
+        }
+        let parsed: Value = serde_json::from_str(checked.trim()).unwrap();
+        assert_eq!(parsed["fields"]["transcriptionProvider"], "custom");
+        assert_eq!(parsed["fields"]["transcriptionModel"], "other");
     }
 
     #[test]

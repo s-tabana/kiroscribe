@@ -3,7 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { MeetingPopup } from "./MeetingPopup";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
 import { immediateStream } from "../test/memoryBackendControls";
@@ -322,7 +322,7 @@ describe("設定", () => {
   it("[SET-012] 自動検出と自動起動を切り替えて保存できる", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend();
-    renderWith(backend, <SettingsDialog onClose={() => {}} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);
     const auto = await screen.findByLabelText(/会議を検出したら自動で録音/);
     const login = screen.getByLabelText(/Windows の起動時に Kiroscribe を起動/);
     expect(auto).toBeChecked();
@@ -342,7 +342,7 @@ describe("トレイのメニューでの切り替えと、開いている設定�
   it("[TRY-004] 設定画面を開いている間にトレイで自動検出を切り替えると、表示も切り替わり、保存しても元に戻らない", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend();
-    renderWith(backend, <SettingsDialog onClose={() => {}} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);
     const auto = await screen.findByLabelText(/会議を検出したら自動で録音/);
     expect(auto).toBeChecked();
     // 設定画面で、ほかの項目を書きかけている
@@ -384,6 +384,16 @@ describe("会議検出のポップアップ: 表示が変わるとき・閉じ�
       await vi.advanceTimersByTimeAsync(0);
     });
   }
+
+  it("[POP-003] 録音セッションだけの会議で確認後に録音中になると「通話を抜けたら停止を押してください」を表示し、通常の録音では出さない", async () => {
+    const backend = await meetingBackend();
+    backend.setPopup({ kind: "recording", app: "Discord", noteId: "n1", title: "Discord 11/20 15:04", captureOnly: true });
+    renderWith(backend, <MeetingPopup />);
+    expect(await screen.findByText("通話を抜けたら停止を押してください")).toBeInTheDocument();
+
+    act(() => backend.setPopup({ kind: "recording", app: "Discord", noteId: "n1", title: "Discord 11/20 15:04" }));
+    expect(screen.queryByText("通話を抜けたら停止を押してください")).not.toBeInTheDocument();
+  });
 
   it("[POP-004] 利用者が停止を押したときの仕上げ中は「録音を停止しました。文字起こしを仕上げています…」と表示する", async () => {
     const user = userEvent.setup();
