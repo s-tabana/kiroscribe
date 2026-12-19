@@ -895,7 +895,11 @@ fn safe_app_name_with(id: &str, roots: &InstallRoots) -> String {
     if let Some(known) = known_exe_name(&base) {
         return known.to_string();
     }
-    if install_location_with(&normalized, roots).is_some() && is_safe_app_chars(&base) {
+    if install_location_with(&normalized, roots).is_some()
+        && base.ends_with(".exe")
+        && base.len() > ".exe".len()
+        && is_safe_app_chars(&base)
+    {
         return base;
     }
     "other".to_string()
@@ -907,7 +911,7 @@ fn safe_app_name_with(id: &str, roots: &InstallRoots) -> String {
 /// - それ以外のアプリは、次の両方を満たす場合だけ実行ファイル名（小文字）またはストアアプリのパッケージ名（小文字）を残す
 ///   - 置き場所がシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
 ///     `Program Files`・`Program Files (x86)`・`Program Files\WindowsApps` 配下にある、またはストアアプリのパッケージ名である
-///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成されている
+///   - 名前が ASCII の英数字と `.` `_` `-` だけで構成され、実行ファイル名は `.exe` で終わる
 /// - ストアアプリのパッケージ名のうち、既知の発行元 ID 以外は固定の語 `publisher` に置き換える
 /// - それ以外は `"other"` にまとめ、フルパス・利用者名・利用者のフォルダ配下のアプリ名は残さない
 pub fn safe_app_name(id: &str) -> String {
@@ -4173,7 +4177,7 @@ mod tests {
         );
     }
 
-    /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の ASCII 名と
+    /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の `.exe` で終わる ASCII 名と
     /// ストアアプリのパッケージ名（既知の発行元 ID 以外は `publisher` へ置換）だけを残し、
     /// 別ドライブ・ドライブ直下の WindowsApps・利用者のフォルダ配下・非 ASCII/空白/記号を含む名前・不正なパスは `other` にまとめる。
     // [LOG-005][LOG-009][MTG-058]
@@ -4312,6 +4316,32 @@ mod tests {
         assert_eq!(
             safe_recorded_app_name("devsample.meetapp_publisher"),
             "devsample.meetapp_publisher"
+        );
+
+        // インストール先配下でも拡張子 .exe の無い名前は実行ファイル名ではないため other とし、
+        // 再検証（safe_recorded_app_name）でストアアプリ名と誤判定されないようにする。
+        for extensionless in [
+            r"C:\Program Files\Vendor\MyApp_abcdefghijklm",
+            r"C:\Program Files\Vendor\91750D7E.Slack_foo",
+            r"C:\Program Files\Vendor\system",
+            r"C:\Program Files\Vendor\.exe",
+            r"C:#Program Files#Vendor#MyApp_abcdefghijklm",
+        ] {
+            let app = safe_app_name_with(extensionless, &roots);
+            assert_eq!(app, "other", "{extensionless}");
+            assert_eq!(safe_recorded_app_name(&app), app, "{extensionless}");
+        }
+        // .exe を持つ実行ファイル名は、名前にアンダースコアと 13 文字を含んでもそのまま保たれる。
+        let installed_exe = safe_app_name_with(
+            r"C:\Program Files\Vendor\MyApp_abcdefghijklm.exe",
+            &roots,
+        );
+        assert_eq!(installed_exe, "myapp_abcdefghijklm.exe");
+        assert_eq!(safe_recorded_app_name(&installed_exe), installed_exe);
+        // 既知名 kiroscribe は拡張子が無くても既知判定で残る。
+        assert_eq!(
+            safe_app_name_with(r"C:\Program Files\Kiroscribe\kiroscribe", &roots),
+            "kiroscribe"
         );
 
         // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・

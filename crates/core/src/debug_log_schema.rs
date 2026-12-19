@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view, BrowserView};
+use crate::browser_signals::{
+    is_safe_extension_version, safe_browser_exe, safe_host, sanitize_browser_view, BrowserView,
+};
 use crate::companion::limits::AiOperation;
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
@@ -3344,7 +3346,13 @@ fn validate_browser_object(raw: &Map<String, Value>) -> Map<String, Value> {
                     }
                 }
                 copy_bool(proc_map, &mut proc_out, "ended");
-                copy_version(proc_map, &mut proc_out, "helloVersion", false);
+                if let Some(version) = proc_map
+                    .get("helloVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| is_safe_extension_version(v))
+                {
+                    proc_out.insert("helloVersion".into(), Value::String(version.to_string()));
+                }
                 if let Some(tabs) = proc_map.get("tabs").and_then(Value::as_array) {
                     let safe_tabs: Vec<Value> = tabs
                         .iter()

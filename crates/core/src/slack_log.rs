@@ -2277,9 +2277,10 @@ mod tests {
     }
 
     /// 参加した Slack が終了し、別の場所の Slack が動き続けても、会議を終了する。
-    // [MTG-050][MTG-008]
+    // [MTG-050][MTG-008][MTG-058][MTG-059]
     #[test]
     fn a_stopped_slack_install_ends_the_huddle_while_another_slack_is_running() {
+        use crate::meeting_record::{replay, MeetingRecorder};
         use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
 
         let root = dir();
@@ -2318,16 +2319,16 @@ mod tests {
         ];
         let mut slack = SlackWatcher::with_roots(local, roaming);
         let mut tracker = MeetingTracker::default();
+        let mut recorder = MeetingRecorder::default();
         let mut poll = |now_ms, processes: &[SlackProcess]| {
             let update = slack.poll_with_processes(now_ms, false, processes, false);
-            tracker.observe(
-                &Observation {
-                    slack: Some(update.view),
-                    ..Observation::default()
-                },
-                None,
-                now_ms,
-            )
+            let observation = Observation {
+                slack: Some(update.view),
+                ..Observation::default()
+            };
+            let event = tracker.observe(&observation, None, now_ms);
+            recorder.record(now_ms, &observation, event);
+            event
         };
         assert_eq!(poll(0, &processes), None);
         assert_eq!(
@@ -2342,6 +2343,10 @@ mod tests {
             poll(grace_end, remaining),
             Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
         );
+        let record = recorder.export("0.5.11", None);
+        let expected = ["started:slackHuddle", "ended:slackHuddle"];
+        assert_eq!(replay(&record).unwrap(), expected);
+        assert_eq!(replay(&record.redacted()).unwrap(), expected);
     }
 
     /// 実行ファイルのパスを読めない場合も、起動時刻を読めれば参加の判定に使う。
