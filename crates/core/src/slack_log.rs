@@ -901,9 +901,21 @@ impl SlackWatcher {
         poll.switched = Some(reason);
     }
 
+    fn has_join_after(&self, at_ms: i64) -> bool {
+        let mut joins = self.logs.iter().filter_map(|log| log.join_at_ms);
+        joins.any(|join| join >= at_ms)
+    }
+
+    /// 参加中でないのに Slack がマイクを 60 秒使ったら、マイクでの判定に切り替える。
+    /// 切り替えた後に参加の行を読んでいれば、マイクの使用が終わったときにログでの判定に戻す。
     fn consider_mic(&mut self, in_huddle: bool, poll: &mut Poll) {
         if in_huddle || !poll.slack_mic {
-            self.mic_since_ms = None;
+            let since = self.mic_since_ms.take();
+            if self.reason == Some(SlackFallbackReason::MicWhileIdle)
+                && since.is_some_and(|since| self.has_join_after(since + MIC_FALLBACK_MS))
+            {
+                self.return_to_log();
+            }
             return;
         }
         // ほかの人の行でログでの判定に戻っても続けられるよう、マイクでの判定中も数える。
@@ -3719,6 +3731,23 @@ mod tests {
             s.to(400);
             assert_eq!(s.events, [(70, true), (320, false)], "{peer_rows:?}");
         }
+    }
+
+    // [MTG-052][MTG-007]
+    /// マイクでの判定中に参加の行を読んでいれば、マイクの使用が終わるとログでの判定に戻り、
+    /// ハドルの外の短い録音では始まらない。
+    #[test]
+    fn the_mic_meeting_returns_to_log_when_the_mic_stops_after_a_peer_join() {
+        let mut s = mic_meeting_with_peers(&["sh_room_join,"]);
+        s.mic = false;
+        s.to(302);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(400);
+        s.mic = true;
+        s.to(410);
+        s.mic = false;
+        s.to(500);
+        assert_eq!(s.events, [(70, true), (320, false)]);
     }
 
     // [MTG-051][MTG-052]
