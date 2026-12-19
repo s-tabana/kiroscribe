@@ -827,6 +827,108 @@ mod tests {
         );
     }
 
+    /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
+    // [LOG-005][LOG-009][LOG-011][MTG-049]
+    #[test]
+    fn slack_log_switches_survive_zip_without_paths_or_user_names() {
+        use crate::debug_log::{DebugLog, LogEvent};
+        use crate::slack_log::{SlackWatcher, SEARCH_INTERVAL_MS};
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("ExampleSlackUser");
+        let local = profile.join("AppData").join("Local");
+        let roaming = profile.join("AppData").join("Roaming");
+        let slack_log = "Slack/logs/default/webapp-console.log";
+        let packaged = |family| {
+            local
+                .join("Packages")
+                .join(family)
+                .join("LocalCache/Roaming")
+                .join(slack_log)
+        };
+        let regular = roaming.join(slack_log);
+        let store = packaged("91750D7E.Slack_abcd012345678");
+        let msix = packaged("com.tinyspeck.slackdesktop_fedc765432109");
+        let write_log = |path: &Path, seconds| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "info: ready\n").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let log = DebugLog::open(dir.path()).unwrap();
+        write_log(&regular, 1);
+        assert_eq!(
+            slack
+                .poll_with_processes(0, false, &[], false)
+                .switched_log_location,
+            None
+        );
+        for (index, path) in [&store, &msix, &regular].into_iter().enumerate() {
+            write_log(path, index as u64 + 2);
+            let now_ms = (index as i64 + 1) * SEARCH_INTERVAL_MS;
+            let update = slack.poll_with_processes(now_ms, false, &[], false);
+            log.record(LogEvent::MeetingSlackLogSwitched {
+                location: update.switched_log_location.unwrap(),
+            });
+        }
+
+        let log_files = log.files();
+        let raw = std::fs::read_to_string(&log_files[0]).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for (line, location) in lines.iter().zip(["store", "msix", "regular"]) {
+            assert_eq!(line["event"], "meeting.slack.log_switched");
+            assert_eq!(line["fields"], serde_json::json!({"location": location}));
+        }
+        assert!(!raw.contains("ExampleSlackUser"));
+
+        let environment = Environment {
+            app_version: "0.5.11".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2025-04-17T20:08:30+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: &log_files,
+            environment: &environment,
+            meeting_record: &MeetingRecorder::default().export("0.5.11", None),
+        })
+        .unwrap();
+        let log_entry = names.iter().find(|name| name.starts_with("logs/")).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut zipped = String::new();
+        archive
+            .by_name(log_entry)
+            .unwrap()
+            .read_to_string(&mut zipped)
+            .unwrap();
+        assert_eq!(raw, zipped);
+
+        let mut modified = lines[0].clone();
+        modified["fields"]["path"] = serde_json::json!(store);
+        modified["fields"]["userName"] = serde_json::json!("ExampleSlackUser");
+        let cleaned: Value =
+            serde_json::from_slice(&log_for_bundle(modified.to_string().as_bytes())).unwrap();
+        assert_eq!(cleaned, lines[0]);
+        modified["fields"]["location"] = serde_json::json!(profile);
+        let cleaned: Value =
+            serde_json::from_slice(&log_for_bundle(modified.to_string().as_bytes())).unwrap();
+        assert!(cleaned.get("fields").is_none());
+    }
+
     /// インストール先の ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
     /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
     /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
