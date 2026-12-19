@@ -59,7 +59,8 @@ export interface Backend {
   updateNote(id: string, patch: NotePatch): Promise<Note>;
   deleteNote(id: string): Promise<void>;
   getSettings(): Promise<Settings>;
-  saveSettings(settings: Settings): Promise<Settings>;
+  /** 前のホスト用のキーを削除したときは deletedCustomKey を返す。 */
+  saveSettings(settings: Settings): Promise<Settings & { deletedCustomKey?: true }>;
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
@@ -296,8 +297,12 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["更新をダウンロードできませんでした。インターネット接続を確認して", "network"],
   ["API キーが設定されていません", "missingApiKey"],
   ["OpenAI の API キーが正しくないか、権限がありません", "authError"],
+  ["OpenRouter の API キーが正しくないか、権限がありません", "authError"],
+  ["OpenAI 互換 API の API キーが正しくないか、権限がありません", "authError"],
   ["Anthropic の API キーが正しくないか、権限がありません", "authError"],
   ["OpenAI の利用上限に達しました", "rateLimit"],
+  ["OpenRouter の利用上限に達しました", "rateLimit"],
+  ["OpenAI 互換 API の利用上限に達しました", "rateLimit"],
   ["Anthropic の利用上限に達しました", "rateLimit"],
   ["ログの提出が続いたため、送り先が受け付けませんでした。", "rateLimit"],
   ["中止しました", "cancelled"],
@@ -308,6 +313,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["設定を読み込めませんでした:", "database"],
   ["資格情報ストアのエラー:", "secretStore"],
   ["API キーの保存先を開けませんでした:", "secretStore"],
+  ["設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした", "secretStore"],
   ["ノートが見つかりません", "notFound"],
   ["ファイルが見つかりません（移動または削除された可能性があります）", "notFound"],
   ["相棒の結果が見つかりません", "notFound"],
@@ -324,6 +330,9 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["質問を入力してください", "invalidInput"],
   ["メモも文字起こしもないため、議事録を作れません。", "invalidInput"],
   ["このリンクは開けません（https:// で始まるリンクだけを開けます）", "invalidInput"],
+  ["接続先 URL は https:// で始まる有効な URL を入力してください", "invalidInput"],
+  ["文字起こしのモデル名を入力してください", "invalidInput"],
+  ["接続先 URL を保存してから、OpenAI 互換 API のキーを保存してください", "invalidInput"],
   ["ファイルを保存できませんでした:", "io"],
   ["ファイルを開けませんでした", "io"],
   ["入出力エラー:", "io"],
@@ -340,6 +349,11 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["ログが大きすぎるため", "tooLarge"],
   ["ログの送り先がまだ設定されていないため、", "notConfigured"],
   ["OpenAI がエラーを返しました（HTTP ", "apiError"],
+  ["OpenRouter がエラーを返しました（HTTP ", "apiError"],
+  ["OpenAI 互換 API がエラーを返しました（HTTP ", "apiError"],
+  ["OpenAI の応答を読み取れませんでした", "apiError"],
+  ["OpenRouter の応答を読み取れませんでした", "apiError"],
+  ["OpenAI 互換 API の応答を読み取れませんでした", "apiError"],
   ["Anthropic がエラーを返しました（HTTP ", "apiError"],
   ["GitHub から取得できませんでした（HTTP ", "apiError"],
   ["ログの送り先がエラーを返しました（HTTP ", "apiError"],

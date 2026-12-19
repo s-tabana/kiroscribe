@@ -137,7 +137,7 @@ impl ClaudeClient {
 
     fn with_credential(credential: Credential, model: &str) -> Self {
         Self {
-            client: crate::http::client(),
+            client: crate::http::api_client(),
             base_url: default_base_url(),
             credential,
             model: model.to_string(),
