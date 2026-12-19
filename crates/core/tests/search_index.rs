@@ -74,22 +74,32 @@ fn events(f: &Fixture) -> Vec<IndexStatus> {
 impl Fixture {
     /// 状態の更新後に通知が届くため、通知を使う検証は通知の記録まで待つ。
     fn wait_for_event(&self, what: &str, check: impl Fn(&IndexStatus) -> bool) -> IndexStatus {
-        let last = {
-            let (events, _) = self
-                .events
-                .changed
-                .wait_timeout_while(self.events.statuses.lock().unwrap(), INDEX_WAIT, |events| {
-                    !events.last().is_some_and(|(status, _)| check(status))
-                })
-                .unwrap();
-            events.last().map(|(status, _)| status.clone())
-        };
-        assert!(
-            last.as_ref().is_some_and(check),
-            "{what} になりませんでした（最後の通知 {last:?}、索引の状態 {:?}）",
-            self.indexer.status()
-        );
-        last.unwrap()
+        let started = self.indexer.status();
+        let mut done = started.done;
+        let mut deadline = Instant::now() + INDEX_WAIT;
+        let mut events = self.events.statuses.lock().unwrap();
+        loop {
+            if let Some((status, _)) = events.last() {
+                if check(status) {
+                    return status.clone();
+                }
+                // 対象の走査で調べ終えた件数が増えた場合に限り、進捗の待機時間を更新する。
+                if status.revision > started.revision && status.state == IndexState::Building && status.done > done {
+                    done = status.done;
+                    deadline = Instant::now() + INDEX_WAIT;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let last = events.last().map(|(status, _)| status.clone());
+                drop(events);
+                panic!(
+                    "{what} になりませんでした（最後の通知 {last:?}、索引の状態 {:?}）",
+                    self.indexer.status()
+                );
+            }
+            (events, _) = self.events.changed.wait_timeout(events, remaining).unwrap();
+        }
     }
 }
 
