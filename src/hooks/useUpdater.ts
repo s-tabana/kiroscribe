@@ -2,10 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { classifyCommandError, errorMessage, type Backend } from "../lib/backend";
 import { NO_UPDATE, type UpdateStatus } from "../lib/types";
 
-interface UpdaterMessage {
-  kind: "ok" | "error";
-  text: string;
-}
+type UpdaterMessage = { kind: "ok"; text: string; revision: number } | { kind: "error"; text: string };
 
 export interface Updater {
   status: UpdateStatus;
@@ -35,10 +32,13 @@ export function useUpdater(backend: Backend): Updater {
 
   // 同じ版の進行通知は、失敗の応答より遅れて届いても理由を消さない。
   const setStatus = useCallback((next: UpdateStatus) => {
-    setUpdate((current) => ({
-      status: next,
-      installError: current.status.available?.version === next.available?.version ? current.installError : null,
-    }));
+    setUpdate((current) => {
+      if (current.status.revision > next.revision) return current;
+      return {
+        status: next,
+        installError: current.status.available?.version === next.available?.version ? current.installError : null,
+      };
+    });
   }, []);
 
   useEffect(() => {
@@ -120,7 +120,7 @@ export function useUpdateActions(updater: Updater) {
     setMessage(null);
     try {
       const next = await updater.check();
-      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです" });
+      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです", revision: next.revision });
     } catch (err) {
       setMessage({ kind: "error", text: errorMessage(err) });
     } finally {
@@ -134,7 +134,8 @@ export function useUpdateActions(updater: Updater) {
     if (reason) setMessage({ kind: "error", text: reason });
   }
 
-  return { checking, message, check, install };
+  const stale = message?.kind === "ok" && message.revision < status.revision;
+  return { checking, message: stale ? null : message, check, install };
 }
 
 /**
