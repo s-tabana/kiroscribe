@@ -9,6 +9,7 @@
 use crate::meetings::DEFAULT_END_GRACE_MS;
 use chrono::{Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,8 +24,8 @@ pub const MISSING_GRACE_MS: i64 = 20_000;
 
 const LOG_FILE_NAME: &str = "webapp-console.log";
 const ROTATED_FILE_NAME: &str = "webapp-console1.log";
-const STORE_PREFIX: &str = "91750d7e.slack_";
-const MSIX_PREFIX: &str = "com.tinyspeck.slackdesktop_";
+const STORE_PACKAGE: &str = "91750D7E.Slack";
+const MSIX_PACKAGE: &str = "com.tinyspeck.slackdesktop";
 
 /// ログの行から残す種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +261,7 @@ impl SlackProcess {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum SlackInstall {
     /// パッケージ ファミリ名の発行元 ID。版やアーキテクチャが変わっても同じログを使う。
     Store(String),
@@ -271,15 +272,25 @@ enum SlackInstall {
 
 impl SlackInstall {
     fn from_package_folder(folder: &str) -> Option<Self> {
-        let name = folder.to_ascii_lowercase();
-        let (_, publisher) = name.rsplit_once('_')?;
-        if name.starts_with(STORE_PREFIX) {
-            Some(Self::Store(publisher.to_owned()))
-        } else if name.starts_with(MSIX_PREFIX) {
-            Some(Self::Msix(publisher.to_owned()))
+        let (name, rest) = folder.split_once('_')?;
+        let publisher = rest.rsplit('_').next()?;
+        if name.eq_ignore_ascii_case(STORE_PACKAGE) {
+            Some(Self::Store(publisher.to_ascii_lowercase()))
+        } else if name.eq_ignore_ascii_case(MSIX_PACKAGE) {
+            Some(Self::Msix(publisher.to_ascii_lowercase()))
         } else {
             None
         }
+    }
+
+    fn uses_roaming_log(&self, packages: &Path) -> bool {
+        let (package, publisher) = match self {
+            Self::Store(publisher) => (STORE_PACKAGE, publisher),
+            Self::Msix(publisher) => (MSIX_PACKAGE, publisher),
+            Self::Regular => return false,
+        };
+        let family = packages.join(format!("{package}_{publisher}"));
+        matches!(package_log(&family).try_exists(), Ok(false))
     }
 
     #[cfg(any(windows, test))]
@@ -433,7 +444,8 @@ impl SlackWatcher {
         let mut flags = PollFlags::default();
         let prev_mode = self.mode;
         let prev_reason = self.reason;
-        let may_be_continuing = prev_mode == SlackMode::Log && self.last_in_huddle_ms.is_some();
+        let may_be_continuing = prev_mode == SlackMode::Log
+            && self.is_huddle_protected(now_ms, slack_mic, slack_capture_active);
         match self.ensure_path(now_ms) {
             PathState::Ready => self.read_ready_path(now_ms, &mut flags),
             PathState::HoldMissing => {}
@@ -545,16 +557,34 @@ impl SlackWatcher {
     fn refresh_running(&mut self, processes: &[SlackProcess], may_be_continuing: bool) {
         let previous_start = self.slack_started_ms.filter(|_| may_be_continuing);
         let slack_started_ms = self.log.as_ref().and_then(|log| {
+            let packages = match (&self.roots, &log.install) {
+                (LogRoots::System { local_app_data, .. }, Some(SlackInstall::Regular)) => {
+                    Some(local_app_data.join("Packages"))
+                }
+                _ => None,
+            };
+            let mut uses_roaming_log = HashMap::new();
             processes
                 .iter()
-                .filter_map(|process| {
-                    if process.install.is_none() {
+                .filter_map(|process| match &process.install {
+                    None => {
                         // 同じ場所の可能性がある。起動時刻も取得できない間は、参加中の判定に使った時刻を使う。
                         process.started_ms.or(previous_start)
-                    } else if log.install.is_none() || process.install == log.install {
+                    }
+                    Some(install)
+                        if log
+                            .install
+                            .as_ref()
+                            .is_none_or(|watched| watched == install) =>
+                    {
                         process.started_ms
-                    } else {
-                        None
+                    }
+                    Some(install) => {
+                        let packages = packages.as_ref()?;
+                        let shared_log = uses_roaming_log
+                            .entry(install)
+                            .or_insert_with(|| install.uses_roaming_log(packages));
+                        process.started_ms.filter(|_| *shared_log)
                     }
                 })
                 .min()
@@ -1153,11 +1183,11 @@ fn file_identity(file: &File) -> io::Result<FileId> {
     }
 }
 
-/// 動いている `slack.exe` のインストール先と起動時刻。Windows 以外では空の一覧を返す。
+/// 同じ Windows セッションで動いている `slack.exe` のインストール先と起動時刻。
 pub fn running_slack_processes() -> Vec<SlackProcess> {
     #[cfg(windows)]
     {
-        windows_processes::list()
+        windows_processes::list("slack.exe")
     }
     #[cfg(not(windows))]
     {
@@ -1165,24 +1195,135 @@ pub fn running_slack_processes() -> Vec<SlackProcess> {
     }
 }
 
+#[cfg(any(windows, test))]
+struct ProcessEntry {
+    pid: u32,
+    session_id: Option<u32>,
+}
+
+#[cfg(any(windows, test))]
+fn read_session_processes(
+    entries: Vec<ProcessEntry>,
+    session_id: u32,
+    mut read: impl FnMut(u32) -> Option<SlackProcess>,
+) -> Vec<SlackProcess> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.session_id == Some(session_id))
+        .filter_map(|entry| read(entry.pid))
+        .collect()
+}
+
 #[cfg(windows)]
 mod windows_processes {
-    use super::SlackProcess;
+    use super::{read_session_processes, ProcessEntry, SlackProcess};
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
     };
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSEnumerateProcessesExW, WTSFreeMemoryExW, WTSTypeProcessInfoLevel0,
+        WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+    };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, ProcessIdToSessionId,
+        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    pub(super) fn list() -> Vec<SlackProcess> {
+    pub(super) fn list(executable: &str) -> Vec<SlackProcess> {
+        let Some(session) = process_session(std::process::id()) else {
+            return Vec::new();
+        };
+        let entries = enumerate_session(executable, session)
+            .unwrap_or_else(|| enumerate_snapshot(executable));
+        let mut path = vec![0u16; 32_768];
+        read_session_processes(entries, session, |pid| {
+            let details = read_process(pid, executable, session, &mut path)?;
+            Some(SlackProcess::from_image_path(
+                details.path.as_deref(),
+                details.started_ms,
+            ))
+        })
+    }
+
+    fn process_session(pid: u32) -> Option<u32> {
+        let mut session = 0;
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+    }
+
+    fn enumerate_session(executable: &str, session: u32) -> Option<Vec<ProcessEntry>> {
+        struct WtsProcesses {
+            pointer: *mut WTS_PROCESS_INFOW,
+            count: u32,
+        }
+
+        impl Drop for WtsProcesses {
+            fn drop(&mut self) {
+                unsafe {
+                    WTSFreeMemoryExW(WTSTypeProcessInfoLevel0, self.pointer.cast(), self.count);
+                }
+            }
+        }
+
+        let mut level = 0;
+        let mut pointer = std::ptr::null_mut();
+        let mut count = 0;
+        // 現在のセッションに限れば、別のユーザーのプロセスを列挙する管理者権限は不要。
+        if unsafe {
+            WTSEnumerateProcessesExW(
+                WTS_CURRENT_SERVER_HANDLE,
+                &mut level,
+                session,
+                &mut pointer,
+                &mut count,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if pointer.is_null() {
+            return Some(Vec::new());
+        }
+        let processes = WtsProcesses {
+            pointer: pointer.cast(),
+            count,
+        };
+        let entries =
+            unsafe { std::slice::from_raw_parts(processes.pointer, processes.count as usize) };
+        let name: Vec<u16> = executable.encode_utf16().collect();
+        Some(
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    if entry.pProcessName.is_null() {
+                        return None;
+                    }
+                    // WTS が返すプロセス名は、終端が NUL の UTF-16 文字列。
+                    let matches = unsafe {
+                        CompareStringOrdinal(
+                            entry.pProcessName,
+                            -1,
+                            name.as_ptr(),
+                            name.len() as i32,
+                            1,
+                        )
+                    } == CSTR_EQUAL;
+                    matches.then_some(ProcessEntry {
+                        pid: entry.ProcessId,
+                        session_id: Some(entry.SessionId),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn enumerate_snapshot(executable: &str) -> Vec<ProcessEntry> {
         let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -1194,14 +1335,14 @@ mod windows_processes {
             return Vec::new();
         }
         let mut processes = Vec::new();
-        let mut path = vec![0u16; 32_768];
         loop {
             let exe = &entry.szExeFile;
             let end = exe.iter().position(|&unit| unit == 0).unwrap_or(exe.len());
-            if String::from_utf16_lossy(&exe[..end]).eq_ignore_ascii_case("slack.exe") {
-                if let Some(process) = read_process(entry.th32ProcessID, &mut path) {
-                    processes.push(process);
-                }
+            if String::from_utf16_lossy(&exe[..end]).eq_ignore_ascii_case(executable) {
+                processes.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    session_id: process_session(entry.th32ProcessID),
+                });
             }
             if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
                 break;
@@ -1210,15 +1351,29 @@ mod windows_processes {
         processes
     }
 
-    fn read_process(pid: u32, path: &mut [u16]) -> Option<SlackProcess> {
+    #[derive(Default)]
+    struct ProcessDetails {
+        path: Option<String>,
+        started_ms: Option<i64>,
+    }
+
+    fn read_process(
+        pid: u32,
+        executable: &str,
+        session: u32,
+        path: &mut [u16],
+    ) -> Option<ProcessDetails> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            // 列挙のあとに終了した PID は含めない。アクセス拒否では、動いている可能性を残す。
+            // 列挙できた同じセッションの PID は、アクセス拒否なら起動中の可能性を残す。
             return (io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
-                .then(SlackProcess::default);
+                .then(ProcessDetails::default);
         }
         let process = unsafe { OwnedHandle::from_raw_handle(handle) };
         let handle = process.as_raw_handle();
+        if process_session(pid).is_some_and(|observed| observed != session) {
+            return None;
+        }
         let mut size = path.len() as u32;
         let exe_path = (unsafe {
             QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut size)
@@ -1227,7 +1382,7 @@ mod windows_processes {
         // 列挙と OpenProcess の間に PID が再利用された場合に備え、同じハンドルから名前と時刻を読む。
         if exe_path
             .as_deref()
-            .is_some_and(|path| crate::meetings::exe_name(path) != "slack.exe")
+            .is_some_and(|path| !crate::meetings::exe_name(path).eq_ignore_ascii_case(executable))
         {
             return None;
         }
@@ -1238,10 +1393,10 @@ mod windows_processes {
         {
             return None;
         }
-        Some(SlackProcess::from_image_path(
-            exe_path.as_deref(),
+        Some(ProcessDetails {
+            path: exe_path,
             started_ms,
-        ))
+        })
     }
 
     fn process_started_ms(handle: HANDLE) -> Option<i64> {
@@ -1256,6 +1411,30 @@ mod windows_processes {
         }
         let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
         Some(crate::mic_store::filetime_to_unix_ms(ticks))
+    }
+
+    /// テストプロセスを同じセッションに列挙し、実行ファイルのパスと起動時刻を読む。
+    // [MTG-050]
+    #[cfg(test)]
+    #[test]
+    fn reads_the_current_windows_process_image_start_and_session() {
+        let pid = std::process::id();
+        let session = process_session(pid).expect("テストプロセスのセッション ID");
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        let entries = enumerate_session(&name, session).expect("現在のセッションのプロセス一覧");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .expect("一覧のテストプロセス");
+        assert_eq!(entry.session_id, Some(session));
+
+        let mut buffer = vec![0u16; 32_768];
+        let details = read_process(entry.pid, &name, session, &mut buffer).unwrap();
+        let actual = std::fs::canonicalize(details.path.unwrap()).unwrap();
+        assert_eq!(actual, std::fs::canonicalize(exe).unwrap());
+        let started = details.started_ms.expect("テストプロセスの起動時刻");
+        assert!(started > 0 && started <= chrono::Utc::now().timestamp_millis());
     }
 }
 
@@ -1893,6 +2072,284 @@ mod tests {
         assert!(reading.view.slack_running_before_join);
         assert_eq!(reading.view.huddle_state, None);
         assert!(!reading.view.in_huddle());
+    }
+
+    /// 別のセッションやセッション不明のプロセスは、Slack の終了や再起動の判定に使わない。
+    // [MTG-050][MTG-008]
+    #[test]
+    fn other_sessions_do_not_keep_the_huddle_after_exit_or_restart() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        let root = dir();
+        let roaming = root.path().join("roaming");
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 16:35:10:200";
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 16:35:11:500")
+            ),
+        )
+        .unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let current_session = 2;
+        let processes = |started_ms: Option<i64>| {
+            let mut entries = vec![
+                ProcessEntry {
+                    pid: 21,
+                    session_id: Some(3),
+                },
+                ProcessEntry {
+                    pid: 31,
+                    session_id: None,
+                },
+            ];
+            if started_ms.is_some() {
+                entries.push(ProcessEntry {
+                    pid: 11,
+                    session_id: Some(current_session),
+                });
+            }
+            read_session_processes(entries, current_session, |pid| {
+                Some(if pid == 11 {
+                    SlackProcess::from_image_path(
+                        Some(r"C:\Program Files\Slack\slack.exe"),
+                        started_ms,
+                    )
+                } else {
+                    SlackProcess::default()
+                })
+            })
+        };
+
+        let outcomes = [None, Some(state_ms + 5_000)].map(|replacement| {
+            let mut slack = SlackWatcher::with_roots(root.path().join("local"), &roaming);
+            let mut tracker = MeetingTracker::default();
+            let mut poll = |now, started_ms| {
+                let update = slack.poll_with_processes(now, false, &processes(started_ms), false);
+                tracker.observe(
+                    &Observation {
+                        slack: Some(update.view),
+                        ..Observation::default()
+                    },
+                    None,
+                    now,
+                )
+            };
+            let started_ms = Some(state_ms - 5_000);
+            assert_eq!(poll(0, started_ms), None);
+            assert_eq!(
+                poll(4_000, started_ms),
+                Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+            );
+            assert_eq!(poll(6_000, replacement), None);
+            poll(4_000 + DEFAULT_END_GRACE_MS, replacement)
+        });
+        assert_eq!(
+            outcomes,
+            [Some(MeetingEvent::Ended(MeetingApp::SlackHuddle)); 2]
+        );
+    }
+
+    const REGULAR_EXE: &str = r"C:\Program Files\Slack\slack.exe";
+    const STORE_EXE: &str =
+        r"C:\Program Files\WindowsApps\91750D7E.Slack_5.0.0.0_x64__abcd012345678\app\Slack.exe";
+    const MSIX_EXE: &str =
+        r"D:\WindowsApps\com.tinyspeck.slackdesktop_5.0.0.0_arm64__fedc765432109\app\Slack.exe";
+
+    fn check_huddle_lifecycle(mut slack: SlackWatcher, log: &Path, path: &str) {
+        use std::io::Write;
+
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let first_state_at = "07/08/25, 17:24:10:300";
+        let state_at = "07/08/25, 17:24:18:600";
+        fs::write(
+            log,
+            format!(
+                "{}{}",
+                state_line_at(first_state_at, "STARTED"),
+                join_line_at("07/08/25, 17:24:11:400")
+            ),
+        )
+        .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+        let before = [SlackProcess::from_image_path(
+            Some(path),
+            Some(parse_stamp(first_state_at).unwrap() - 1_000),
+        )];
+        let after = [SlackProcess::from_image_path(
+            Some(path),
+            Some(parse_stamp(state_at).unwrap() + 5_000),
+        )];
+        let mut poll = |now, processes: &[SlackProcess]| {
+            slack.poll_with_processes(now, false, processes, false).view
+        };
+
+        assert!(poll(0, &before).in_huddle(), "{path}");
+        file.write_all(leave_line_at("07/08/25, 17:24:15:500").as_bytes())
+            .unwrap();
+        assert!(!poll(2_000, &before).in_huddle(), "{path}");
+
+        file.write_all(
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 17:24:19:700")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(poll(4_000, &before).in_huddle(), "{path}");
+        assert!(!poll(6_000, &[]).in_huddle(), "{path}");
+        assert!(!poll(8_000, &after).in_huddle(), "{path}");
+
+        file.write_all(join_line_at("07/08/25, 17:24:27:800").as_bytes())
+            .unwrap();
+        let other_join = poll(10_000, &after);
+        assert!(other_join.slack_running_before_join, "{path}");
+        assert_eq!(other_join.huddle_state, None, "{path}");
+        assert!(!other_join.in_huddle(), "{path}");
+        file.write_all(state_line_at("07/08/25, 17:24:29:900", "STARTED").as_bytes())
+            .unwrap();
+        assert!(poll(12_000, &after).in_huddle(), "{path}");
+    }
+
+    /// インストール先を照合しても、場所が一つのときの参加、退出、終了、再起動を判定できる。
+    // [MTG-050]
+    #[test]
+    fn single_install_preserves_join_leave_exit_and_restart_for_each_location() {
+        for (exe, family) in [
+            (REGULAR_EXE, None),
+            (STORE_EXE, Some("91750D7E.Slack_abcd012345678")),
+            (MSIX_EXE, Some("com.tinyspeck.slackdesktop_fedc765432109")),
+        ] {
+            let root = dir();
+            let local = root.path().join("local");
+            let roaming = root.path().join("roaming");
+            let log = match family {
+                Some(family) => package_log(&local.join("Packages").join(family)),
+                None => regular_log(&roaming),
+            };
+            check_huddle_lifecycle(SlackWatcher::with_roots(local, roaming), &log, exe);
+        }
+    }
+
+    /// 専用のログができるまでは、パッケージ版も通常版と同じログで参加・退出・終了・再起動を判定する。
+    // [MTG-050]
+    #[test]
+    fn packaged_slack_with_only_roaming_log_preserves_huddle_lifecycle() {
+        for path in [STORE_EXE, MSIX_EXE] {
+            let root = dir();
+            let roaming = root.path().join("roaming");
+            let log = regular_log(&roaming);
+            check_huddle_lifecycle(
+                SlackWatcher::with_roots(root.path().join("local"), roaming),
+                &log,
+                path,
+            );
+        }
+    }
+
+    /// 通常版のログしかない間は両方の起動時刻を使い、専用のログができたらその版の起動時刻を除く。
+    // [MTG-050]
+    #[test]
+    fn roaming_log_uses_both_processes_until_the_package_has_its_own_log() {
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let regular = regular_log(&roaming);
+        fs::create_dir_all(regular.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 20:41:41:600";
+        fs::write(
+            &regular,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 20:41:42:700")
+            ),
+        )
+        .unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let processes = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(state_ms + 3_000)),
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(state_ms - 5_000)),
+        ];
+        let mut slack = SlackWatcher::with_roots(&local, roaming);
+        assert!(slack
+            .poll_with_processes(0, false, &processes, false)
+            .view
+            .in_huddle());
+
+        let packaged = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        fs::write(packaged, "info: ready\n").unwrap();
+        assert!(!slack
+            .poll_with_processes(2_000, false, &processes, false)
+            .view
+            .in_huddle());
+    }
+
+    /// 退出後の猶予を過ぎたら、再起動前の STARTED と他の人の参加行を根拠にしない。
+    // [MTG-050]
+    #[test]
+    fn unreadable_process_does_not_keep_the_previous_start_after_grace() {
+        use std::io::Write;
+
+        let root = dir();
+        let roaming = root.path().join("roaming");
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 21:46:15:300";
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 21:46:16:500")
+            ),
+        )
+        .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let started = [SlackProcess::from_image_path(
+            Some(REGULAR_EXE),
+            Some(state_ms - 2_000),
+        )];
+        let unreadable = [SlackProcess::default()];
+        let restarted = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(state_ms + 30_000)),
+            SlackProcess::default(),
+        ];
+        let mut slack = SlackWatcher::with_roots(root.path().join("local"), &roaming);
+        assert!(slack
+            .poll_with_processes(0, false, &started, false)
+            .view
+            .in_huddle());
+        file.write_all(leave_line_at("07/08/25, 21:46:19:200").as_bytes())
+            .unwrap();
+        assert!(!slack
+            .poll_with_processes(2_000, false, &unreadable, false)
+            .view
+            .in_huddle());
+        assert!(!slack
+            .poll_with_processes(DEFAULT_END_GRACE_MS + 2_000, false, &unreadable, false)
+            .view
+            .in_huddle());
+        assert!(!slack
+            .poll_with_processes(30_000, false, &restarted, false)
+            .view
+            .in_huddle());
+        file.write_all(join_line_at("07/08/25, 21:46:49:100").as_bytes())
+            .unwrap();
+        let other_join = slack
+            .poll_with_processes(32_000, false, &restarted, false)
+            .view;
+        assert!(other_join.slack_running_before_join);
+        assert!(!other_join.in_huddle());
+        assert_eq!(other_join.huddle_state, None);
     }
 
     /// 本人が未参加のまま他人の参加の行だけが出た場合（NOT_STARTED・PENDING・ENDING・SURVEY・未取得）は

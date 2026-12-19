@@ -235,15 +235,17 @@ Slack の API（`users.profile.get` の `huddle_state`）は使いません。
 | MSIX 版 | `%LOCALAPPDATA%\Packages\com.tinyspeck.slackdesktop_<発行元の ID>\LocalCache\Roaming\Slack\logs\default\webapp-console.log` | 確認不可 |
 | 通常のインストーラの版 | `%APPDATA%\Slack\logs\default\webapp-console.log` | 確認不可 |
 
-パッケージ版のアプリが AppData に書くファイルは、アプリごとの場所に置かれます（Microsoft の文書）。
+Windows 10 バージョン 1903 以降でファイルの仮想化が有効なときは、新しく作る AppData のファイルがパッケージ専用の場所に入ります。
+すでに AppData にあるファイルは、元の場所のまま更新できます。 [Microsoft Learn「パッケージ版の AppData 操作」](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later)
 候補が複数あるときは、更新の時刻が新しいものを使います。
 見つからない間は、60 秒ごとに探し直します。
 監視中も 60 秒ごとに確認し、別の場所に更新の時刻がより新しいログがあればそちらへ切り替えます。
-監視中の切り替えは、参加中と終了の猶予（20 秒）の間は見送ります。
+60 秒ごとの確認では、参加中と終了の猶予（20 秒）の間は切り替えを見送ります。
 マイクの使用で判定しているときは、Slack がマイクを使っている間を参加中として扱います。
 監視先を切り替え、最後に読めた場所と異なる場所のログを読めた回に、`meeting.slack.log_switched` を記録します。
 再検索で別の場所を見つけたときも同じ扱いです。
 記録する欄は切り替え先の種類（`location`）だけです。
+種類は、読んだログの保存場所で決めます。
 ZIP にも `store`（Microsoft Store 版）、`msix`（MSIX 版）、`regular`（通常版）のいずれかを残します（LOG-005・LOG-011）。
 
 ### 読む行
@@ -276,9 +278,16 @@ ID を伏せた例です。
 そのため、`huddleState` が `STARTED` 以外の状態（`NOT_STARTED`・`PENDING`・`ENDING`・`SURVEY` など）のときは、参加の行があっても参加中にしません。
 `huddleState` が未取得の参加の行では、録音セッションの信号が無いとき、一覧を開けないとき、または `slack.exe` が Active でないときは参加中にしません。
 
-調査のたびに、監視中のログに対応する `slack.exe` の最も早い起動時刻を使います。
+調査のたびに、同じ Windows セッションの `slack.exe` を対象にします。
+`WTSEnumerateProcessesExW`（セッションを指定してプロセスを列挙する Windows API）で、実行ファイルを開く前にセッション ID を取得します。
+列挙に失敗したときは、プロセスのスナップショットから `ProcessIdToSessionId` でセッション ID を確認します。
+ほかのセッションと、セッション ID を確認できないプロセスは判定から除きます。
+
+対象のうち、監視中のログに対応する `slack.exe` の最も早い起動時刻を使います。
 パッケージ版の実行ファイルは、インストール先のフォルダ名からパッケージ名と発行元 ID を取り、ログのフォルダと照合します。
 通常版の実行ファイルは `%APPDATA%\Slack` のログに対応します。
+パッケージ版も、専用の場所に `webapp-console.log` が無い間は `%APPDATA%\Slack` のログに対応します。
+両方が同じログに対応する間は、両方の起動時刻を比較します。
 
 実行ファイルのパスを読めないプロセスも、起動時刻を取得できれば比較に使います。
 パスと起動時刻を読めない場合は、ログで判定した参加中と終了の猶予の間に限り、直前に使った起動時刻も比較に使います。
@@ -409,7 +418,8 @@ Google Meet でトラックが残らないときは、ミュートのままの�
 | WebRTC を使っていない（接続を持たない）ページを 5 分を超えて隠すと、連なったタイマーを 1 分に 1 回まで間引く | Chrome for Developers「Heavy throttling of chained JS timers beginning in Chrome 88」 https://developer.chrome.com/blog/timer-throttling-in-chrome-88 |
 | Firefox の通常の版は、署名の無い拡張機能を入れない。addons.mozilla.org で「自分で配る」（unlisted）の署名を受けられ、利用者はファイルから入れられる | Firefox Extension Workshop「Signing and distribution overview」 https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/ 、「Self-distribution」 https://extensionworkshop.com/documentation/publish/self-distribution/ |
 | Chrome の Windows 版で、レジストリから入れさせる拡張機能は、Chrome ウェブストアのものに限る | Chrome for Developers「Alternative installation methods」 https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions |
-| パッケージ版のアプリが AppData に新しく書くファイルは、利用者ごと・アプリごとの場所に置かれる | Microsoft Learn「Understanding how packaged desktop apps run on Windows」 https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes |
+| Windows 10 バージョン 1903 以降の、仮想化が有効なアプリでの AppData の書き込み先 | [Microsoft Learn「Understanding how packaged desktop apps run on Windows」](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later)（確認日 2026-12-19） |
+| ローカルのプロセスの列挙とセッション ID の取得（Windows 10・11） | [Microsoft Learn「WTSEnumerateProcessesExW」](https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenumerateprocessesexw)、[「ProcessIdToSessionId」](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-processidtosessionid)（確認日 2026-12-19） |
 | パッケージのインストール先のフォルダ名に版とアーキテクチャがあり、パッケージ ファミリ名のフォルダに利用者のデータがある（Windows 10・11） | [Microsoft Learn「An overview of Package Identity in Windows apps」](https://learn.microsoft.com/windows/apps/desktop/modernize/package-identity-overview)、[Slack「Deploy Slack for Windows」](https://slack.com/help/articles/212475728-Deploy-Slack-for-Windows)（確認日 2026-12-19） |
 | 窓のクラス名、プロセスの起動時刻、ファイルの共有の指定、ファイルの識別 | Microsoft Learn `GetClassNameW` https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclassnamew 、`GetProcessTimes` https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes 、`CreateFileW` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew 、`BY_HANDLE_FILE_INFORMATION` https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information |
 | Teams の「サードパーティ製アプリの API」の文書は、設定の手順だけ | Microsoft サポート「Connect to third-party devices in Microsoft Teams」 https://support.microsoft.com/en-us/office/connect-to-third-party-devices-in-microsoft-teams-aabca9f2-47bb-407f-9f9b-81a104a883d6 |
