@@ -25,7 +25,7 @@ fn recorder() -> (Progress, Arc<Mutex<Vec<(u64, u64)>>>) {
 async fn send(server: &MockServer, body: Vec<u8>) -> kiroscribe_core::Result<Submission> {
     let (progress, _) = recorder();
     submit_logs(
-        &client(),
+        &client().unwrap(),
         &Intake::local(&server.uri(), "kiroscribe-token").unwrap(),
         "0.4.1",
         "3f6c0a5e-0000-4000-8000-000000000000",
@@ -56,7 +56,7 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     let body = zip(200_000);
     let (progress, seen) = recorder();
     let submission = submit_logs(
-        &client(),
+        &client().unwrap(),
         &Intake::local(&format!("{}/", server.uri()), "kiroscribe-token").unwrap(),
         "0.4.1",
         "3f6c0a5e-0000-4000-8000-000000000000",
@@ -148,7 +148,7 @@ async fn unreachable_intake_says_to_check_the_connection() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (progress, _) = recorder();
     let err = submit_logs(
-        &client(),
+        &client().unwrap(),
         &Intake::local(&format!("http://127.0.0.1:{port}"), "t").unwrap(),
         "0.4.1",
         "client",

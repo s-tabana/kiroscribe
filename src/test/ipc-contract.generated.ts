@@ -290,6 +290,7 @@ export const returned = {
   ] satisfies Returned<"getNote">[],
   getPopupState: [
     null,
+    {"app":"…","captureOnly":true,"kind":"recording","noteId":"…","title":"…"},
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},
@@ -459,6 +460,7 @@ export const emitted = {
     {"enhance":true,"noteId":"…"},
   ] satisfies Emitted<"onOpenNote">[],
   onPopupUpdate: [
+    {"app":"…","captureOnly":true,"kind":"recording","noteId":"…","title":"…"},
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},

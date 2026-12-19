@@ -66,7 +66,11 @@ struct PendingStart {
 }
 
 impl PendingStart {
-    fn is_expired(&self, now: i64) -> bool {
+    fn is_expired(&mut self, now: i64) -> bool {
+        if now < self.asked_at_ms {
+            self.asked_at_ms = now;
+            return false;
+        }
         now.saturating_sub(self.asked_at_ms) >= CONFIRM_TIMEOUT_MS
     }
 }
@@ -90,6 +94,13 @@ struct LiveCapture {
     was_inactive: bool,
 }
 
+/// 確認の抑止 1 件分。対象セッション識別番号と、ログに書く見送り理由を保持する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuppressionEntry {
+    session_id: Option<u64>,
+    reason: AutoRecordSkipReason,
+}
+
 /// 確認を断った・閉じた・時間切れで取り下げた・録音を止めた録音セッションだけの会議について、
 /// その録音セッションが終了の猶予以上 Active でなくなるまで、別アプリへの切り替え後に確認を出し直さないための状態。
 #[derive(Default)]
@@ -98,9 +109,9 @@ struct CaptureSuppression {
     observing: bool,
     next_session_id: u64,
     live: HashMap<MeetingApp, LiveCapture>,
-    /// 確認を抑止しているアプリと、その対象となる録音セッションの識別番号。
-    /// `None` は `observe` を通らない経路だけで使う。
-    suppressed: HashMap<MeetingApp, Option<u64>>,
+    /// 確認を抑止しているアプリと、その対象となる録音セッション・見送り理由。
+    /// `session_id: None` は `observe` を通らない経路だけで使う。
+    suppressed: HashMap<MeetingApp, SuppressionEntry>,
 }
 
 impl CaptureSuppression {
@@ -120,7 +131,10 @@ impl CaptureSuppression {
             if (!is_active || entry.was_inactive)
                 && now.saturating_sub(entry.last_active_ms) >= end_grace_ms
             {
-                if suppressed.get(&app) == Some(&Some(entry.session_id)) {
+                if suppressed
+                    .get(&app)
+                    .is_some_and(|saved| saved.session_id == Some(entry.session_id))
+                {
                     expired.push((app, entry.session_id));
                 }
                 return false;
@@ -149,28 +163,53 @@ impl CaptureSuppression {
         expired
     }
 
-    fn suppress(&mut self, app: MeetingApp, allow_without_observe: bool) {
+    fn suppress(
+        &mut self,
+        app: MeetingApp,
+        allow_without_observe: bool,
+        reason: AutoRecordSkipReason,
+    ) {
         if self.observing {
             if let Some(entry) = self.live.get(&app) {
-                self.suppressed.insert(app, Some(entry.session_id));
+                self.suppressed.insert(
+                    app,
+                    SuppressionEntry {
+                        session_id: Some(entry.session_id),
+                        reason,
+                    },
+                );
             }
         } else if allow_without_observe {
-            self.suppressed.insert(app, None);
+            self.suppressed.insert(
+                app,
+                SuppressionEntry {
+                    session_id: None,
+                    reason,
+                },
+            );
         }
     }
 
-    fn is_suppressed(&self, app: MeetingApp) -> bool {
-        self.suppressed.contains_key(&app)
+    fn suppressed_reason(&self, app: MeetingApp) -> Option<AutoRecordSkipReason> {
+        self.suppressed.get(&app).map(|entry| entry.reason)
     }
 
     fn expire(&mut self, app: MeetingApp, session_id: u64) {
-        if self.suppressed.get(&app) == Some(&Some(session_id)) {
+        if self
+            .suppressed
+            .get(&app)
+            .is_some_and(|saved| saved.session_id == Some(session_id))
+        {
             self.suppressed.remove(&app);
         }
     }
 
     fn clear_unobserved(&mut self, app: MeetingApp) {
-        if self.suppressed.get(&app) == Some(&None) {
+        if self
+            .suppressed
+            .get(&app)
+            .is_some_and(|saved| saved.session_id.is_none())
+        {
             self.suppressed.remove(&app);
         }
     }
@@ -216,6 +255,20 @@ impl MeetingState {
         self.current.lock().unwrap().map(|meeting| meeting.app)
     }
 
+    pub(crate) fn is_current_capture_only(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some_and(|meeting| meeting.capture_only)
+    }
+
+    fn is_current_capture_only_for(&self, app: MeetingApp) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some_and(|meeting| meeting.app == app && meeting.capture_only)
+    }
+
     fn observe_capture_sessions(
         &self,
         shown: &Observation,
@@ -230,18 +283,26 @@ impl MeetingState {
             .observe(&active_apps, now, end_grace_ms)
     }
 
-    fn suppress_capture_confirm(&self, app: MeetingApp, allow_without_observe: bool) {
+    fn suppress_capture_confirm(
+        &self,
+        app: MeetingApp,
+        allow_without_observe: bool,
+        reason: AutoRecordSkipReason,
+    ) {
         self.capture_suppression
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .suppress(app, allow_without_observe);
+            .suppress(app, allow_without_observe, reason);
     }
 
-    pub(crate) fn is_capture_confirm_suppressed(&self, app: MeetingApp) -> bool {
+    pub(crate) fn capture_confirm_suppression_reason(
+        &self,
+        app: MeetingApp,
+    ) -> Option<AutoRecordSkipReason> {
         self.capture_suppression
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .is_suppressed(app)
+            .suppressed_reason(app)
     }
 
     fn expire_capture_suppression(&self, app: MeetingApp, session_id: u64) {
@@ -280,12 +341,16 @@ impl MeetingState {
     }
 
     fn expired_pending_confirm_id(&self, now: i64) -> Option<u64> {
-        let slot = self
+        let mut slot = self
             .pending_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        slot.filter(|pending| pending.is_expired(now))
-            .map(|pending| pending.id)
+        let pending = slot.as_mut()?;
+        if pending.is_expired(now) {
+            Some(pending.id)
+        } else {
+            None
+        }
     }
 
     #[cfg(all(test, feature = "e2e"))]
@@ -463,14 +528,14 @@ pub fn settings_changed(app: &AppHandle, was_enabled: bool, settings: &Settings)
     }
 }
 
-fn suppresses_capture_confirm(reason: ConfirmWithdrawReason) -> bool {
-    matches!(
-        reason,
+fn suppression_skip_reason(reason: ConfirmWithdrawReason) -> Option<AutoRecordSkipReason> {
+    match reason {
+        ConfirmWithdrawReason::Timeout => Some(AutoRecordSkipReason::ConfirmTimedOut),
         ConfirmWithdrawReason::PopupClosed
-            | ConfirmWithdrawReason::WindowClosed
-            | ConfirmWithdrawReason::WindowDestroyed
-            | ConfirmWithdrawReason::Timeout
-    )
+        | ConfirmWithdrawReason::WindowClosed
+        | ConfirmWithdrawReason::WindowDestroyed => Some(AutoRecordSkipReason::ConfirmSuppressed),
+        _ => None,
+    }
 }
 
 fn finish_withdraw_confirm(
@@ -479,8 +544,8 @@ fn finish_withdraw_confirm(
     pending: PendingStart,
     reason: ConfirmWithdrawReason,
 ) {
-    if suppresses_capture_confirm(reason) {
-        state.suppress_capture_confirm(pending.app, true);
+    if let Some(skip_reason) = suppression_skip_reason(reason) {
+        state.suppress_capture_confirm(pending.app, true, skip_reason);
     }
     log_confirm_withdrawn(app, pending.id, reason);
     withdraw_confirm_start(app, pending.id);
@@ -610,7 +675,11 @@ pub(crate) fn on_auto_recording_stopped(
     let Some(active) = current.filter(|active| active.app == meeting) else {
         return;
     };
-    state.suppress_capture_confirm(meeting, active.capture_only);
+    state.suppress_capture_confirm(
+        meeting,
+        active.capture_only,
+        AutoRecordSkipReason::ConfirmSuppressed,
+    );
 }
 
 /// 仕上げ中に保留していた会議の開始判定を取り消し、取り消したことをログに書く。
@@ -974,10 +1043,7 @@ fn browser_signal_watcher() -> BrowserSignalWatcher {
 
 /// 拡張機能が無いことの知らせを出してよいか。出せないあいだは、1 回に数えない。
 pub(crate) fn extension_notice_allowed(app: &AppHandle) -> bool {
-    let enabled = app
-        .state::<AppState>()
-        .db()
-        .load_settings()
+    let enabled = crate::debug::load_settings(app, &app.state::<AppState>().db())
         .map(|settings| settings.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
@@ -1247,6 +1313,7 @@ pub(crate) async fn handle_at(app: &AppHandle, event: MeetingEvent, now: i64) {
             let Some(updated) = updated else {
                 return;
             };
+            crate::background::clear_popup_capture_only(app, meeting.label());
             let pending = {
                 let state = app.state::<MeetingState>();
                 let mut slot = state.pending_start.lock().unwrap();
@@ -1382,9 +1449,7 @@ async fn on_started(
 ) {
     let meeting = current.app;
     let state = app.state::<AppState>();
-    let enabled = state
-        .db()
-        .load_settings()
+    let enabled = crate::debug::load_settings(app, &state.db())
         .map(|s| s.auto_record_meetings)
         .unwrap_or(false);
     if !enabled {
@@ -1443,12 +1508,11 @@ async fn on_started(
                 withdraw_confirm_start(app, request_id);
             }
             let meeting_state = app.state::<MeetingState>();
-            if current.capture_only
-                && !confirmed
-                && meeting_state.is_capture_confirm_suppressed(meeting)
-            {
-                log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
-                return;
+            if current.capture_only && !confirmed {
+                if let Some(reason) = meeting_state.capture_confirm_suppression_reason(meeting) {
+                    log_skipped(app, meeting, reason, None);
+                    return;
+                }
             }
             cancel_deferred_start(app, DeferCancelReason::MeetingStarted);
             log_deferred(app, meeting);
@@ -1468,14 +1532,16 @@ async fn on_started(
         }
         RecordingActivity::Idle { .. } => {}
     }
-    if current.capture_only
-        && !confirmed
-        && app.state::<MeetingState>().is_capture_confirm_suppressed(meeting)
-    {
-        log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
-        return;
+    if current.capture_only && !confirmed {
+        if let Some(reason) = app
+            .state::<MeetingState>()
+            .capture_confirm_suppression_reason(meeting)
+        {
+            log_skipped(app, meeting, reason, None);
+            return;
+        }
     }
-    let loaded = state.db().load_settings();
+    let loaded = crate::debug::load_settings(app, &state.db());
     let settings = match loaded {
         Ok(settings) => settings,
         Err(err) => {
@@ -1584,8 +1650,11 @@ async fn on_answer_confirm(app: &AppHandle, request_id: u64, record: bool) {
         return;
     };
     if !record {
-        app.state::<MeetingState>()
-            .suppress_capture_confirm(pending.app, true);
+        app.state::<MeetingState>().suppress_capture_confirm(
+            pending.app,
+            true,
+            AutoRecordSkipReason::ConfirmSuppressed,
+        );
         log_skipped(app, pending.app, AutoRecordSkipReason::UserDeclined, None);
         withdraw_confirm_start(app, request_id);
         return;
@@ -1642,12 +1711,16 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
             );
             // 画面の一覧には、録音を始められてから加える
             let _ = app.emit(EVENT_NOTE_CREATED, &note);
+            let capture_only = app
+                .state::<MeetingState>()
+                .is_current_capture_only_for(meeting);
             show_popup(
                 app,
                 PopupPayload::Recording {
                     app: meeting.label().into(),
                     note_id: note.id,
                     title: note.title,
+                    capture_only,
                 },
             );
         }
@@ -2681,68 +2754,119 @@ mod tests {
         // 観測で Discord が Active → 抑止
         assert!(sup.observe(&[MeetingApp::Discord], 0, 20_000).is_empty());
         assert!(sup.observe(&[MeetingApp::Discord], 4_000, 20_000).is_empty());
-        sup.suppress(MeetingApp::Discord, true);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
+        assert_eq!(
+            sup.suppressed_reason(MeetingApp::Discord),
+            Some(AutoRecordSkipReason::ConfirmSuppressed)
+        );
 
         // Active のまま時刻が 20 秒以上飛んでも抑止は維持される
         assert!(sup.observe(&[MeetingApp::Discord], 40_000, 20_000).is_empty());
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 20 秒未満の非 Active で Active に戻れば同一セッションのまま維持される
         assert!(sup.observe(&[], 42_000, 20_000).is_empty());
         assert!(sup.observe(&[MeetingApp::Discord], 58_000, 20_000).is_empty());
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 非 Active が 20 秒以上続いたら抑止の解除対象を返す（別アプリには影響しない）
         assert!(sup.observe(&[MeetingApp::Teams], 60_000, 20_000).is_empty());
-        assert!(!sup.is_suppressed(MeetingApp::Teams));
+        assert!(sup.suppressed_reason(MeetingApp::Teams).is_none());
         let expired = sup.observe(&[MeetingApp::Teams], 78_000, 20_000);
         assert_eq!(expired, vec![(MeetingApp::Discord, 1)]);
         sup.expire(MeetingApp::Discord, 1);
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
 
         // 再び Discord が Active になっても新しいセッション番号になり、古い解除では消えない
         assert!(sup.observe(&[MeetingApp::Discord], 80_000, 20_000).is_empty());
-        sup.suppress(MeetingApp::Discord, true);
+        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmTimedOut);
         sup.expire(MeetingApp::Discord, 1);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
+        assert_eq!(
+            sup.suppressed_reason(MeetingApp::Discord),
+            Some(AutoRecordSkipReason::ConfirmTimedOut)
+        );
 
         // 自動検出オフは抑止だけを片づけ、進行中の live セッションは残す
         sup.clear_suppressed();
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
-        sup.suppress(MeetingApp::Discord, true);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
+        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 終了処理は抑止と live セッションの両方を片づける
         sup.clear_all();
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
-        sup.suppress(MeetingApp::Discord, true);
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
+        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
     }
 
-    /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、60 秒未満や時刻の巻き戻りでは期限切れにしない。
+    /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、
+    /// 時刻が巻き戻った場合は巻き戻りを検知した時刻を基準にして 60 秒後に期限切れにする。
     /// 60 秒の時間切れによる取り下げは、ポップアップの閉鎖と同じく同じ会議の再確認を抑止する対象に含める。
     // [POP-016][MTG-011][MTG-019]
     #[test]
     fn pending_start_expires_at_sixty_seconds_and_suppresses_reconfirm() {
-        let pending = PendingStart {
+        let mut pending = PendingStart {
             id: 1,
             app: MeetingApp::Discord,
             asked_at_ms: 10_000,
         };
-        assert!(!pending.is_expired(9_000), "時刻の巻き戻りでは期限切れにしない");
         assert!(!pending.is_expired(10_000));
         assert!(!pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS - 1));
         assert!(pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS));
         assert!(pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS + 5_000));
 
-        assert!(suppresses_capture_confirm(ConfirmWithdrawReason::Timeout));
-        assert!(suppresses_capture_confirm(ConfirmWithdrawReason::PopupClosed));
-        assert!(suppresses_capture_confirm(ConfirmWithdrawReason::WindowClosed));
-        assert!(suppresses_capture_confirm(ConfirmWithdrawReason::WindowDestroyed));
-        assert!(!suppresses_capture_confirm(ConfirmWithdrawReason::MeetingEnded));
-        assert!(!suppresses_capture_confirm(ConfirmWithdrawReason::AutoRecordOff));
-        assert!(!suppresses_capture_confirm(ConfirmWithdrawReason::CaptureOnlyCleared));
-        assert!(!suppresses_capture_confirm(ConfirmWithdrawReason::ManualRecordingStarted));
+        // 時刻が巻き戻った場合は、巻き戻りを検知した時刻を基準にして 60 秒後に期限切れにする。
+        let state = MeetingState::default();
+        *state.pending_start.lock().unwrap() = Some(PendingStart {
+            id: 2,
+            app: MeetingApp::Discord,
+            asked_at_ms: 100_000,
+        });
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000),
+            None,
+            "時刻の巻き戻り直後は期限切れにしない"
+        );
+        assert_eq!(
+            state.pending_start.lock().unwrap().map(|p| p.asked_at_ms),
+            Some(9_000)
+        );
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000 + CONFIRM_TIMEOUT_MS - 1),
+            None
+        );
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000 + CONFIRM_TIMEOUT_MS),
+            Some(2)
+        );
+
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::Timeout),
+            Some(AutoRecordSkipReason::ConfirmTimedOut)
+        );
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::PopupClosed),
+            Some(AutoRecordSkipReason::ConfirmSuppressed)
+        );
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::WindowClosed),
+            Some(AutoRecordSkipReason::ConfirmSuppressed)
+        );
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::WindowDestroyed),
+            Some(AutoRecordSkipReason::ConfirmSuppressed)
+        );
+        assert_eq!(suppression_skip_reason(ConfirmWithdrawReason::MeetingEnded), None);
+        assert_eq!(suppression_skip_reason(ConfirmWithdrawReason::AutoRecordOff), None);
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::CaptureOnlyCleared),
+            None
+        );
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::ManualRecordingStarted),
+            None
+        );
     }
 }

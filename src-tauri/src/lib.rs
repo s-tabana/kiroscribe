@@ -83,7 +83,12 @@ pub fn run() {
             log_started(app.handle(), autostart);
             #[cfg(windows)]
             lifecycle::install_session_end_watcher(app.handle());
-            let startup::Opened { db, settings, secrets } = match startup::open_data(&data_dir) {
+            let startup::Opened {
+                db,
+                settings,
+                secrets,
+                settings_migration_error,
+            } = match startup::open_data(&data_dir) {
                 Ok(opened) => opened,
                 Err(failure) => {
                     debug::record(app.handle(), failure.to_log_event());
@@ -94,6 +99,9 @@ pub fn run() {
                     return Ok(());
                 }
             };
+            if let Some(diagnostic) = settings_migration_error {
+                debug::record(app.handle(), LogEvent::SettingsMigrationFailed { diagnostic });
+            }
             if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
                 debug::restore_verbose(&log, &db, now_ms());
             }

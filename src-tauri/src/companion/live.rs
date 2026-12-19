@@ -611,6 +611,7 @@ impl LiveCompanion {
 /// 保存が完了した時点で、録音中の発言と保留中の処理にも設定を適用する。
 /// 相棒のウィンドウの同期は、呼び出し側で `RecorderState` のロックを外してから行う。
 pub(crate) fn save_settings(
+    app: &AppHandle,
     state: &AppState,
     live: Option<&LiveCompanion>,
     settings: Settings,
@@ -618,7 +619,7 @@ pub(crate) fn save_settings(
     let live = live.map(|companion| (companion, companion.state.lock().unwrap()));
     let (before, saved) = {
         let db = state.db();
-        let before = db.load_settings().ok();
+        let before = crate::debug::load_settings(app, &db).ok();
         (before, db.save_settings(settings)?)
     };
     let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &saved));
