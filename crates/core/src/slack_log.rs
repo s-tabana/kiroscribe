@@ -323,6 +323,29 @@ struct LogFile {
     install: Option<SlackInstall>,
 }
 
+/// 共有ログが分かれた後、参加していない側のログの読み取り位置を保持する。
+struct OtherLog {
+    log: LogFile,
+    position: Option<(FileId, u64)>,
+}
+
+impl OtherLog {
+    /// 参加していない側の行は判定に使わず、通常の監視に戻った後も読み直さない。
+    fn advance(&mut self) -> io::Result<(FileId, u64)> {
+        let file = open_shared(&self.log.path)?;
+        let id = file_identity(&file)?;
+        let len = file.metadata()?.len();
+        let offset = self
+            .position
+            .filter(|(old, offset)| *old == id && *offset <= len)
+            .map_or(0, |(_, offset)| offset);
+        let chunk = read_until_last_newline(&file, offset)?;
+        let position = (id, chunk.next_offset);
+        self.position = Some(position);
+        Ok(position)
+    }
+}
+
 #[derive(Clone)]
 enum LogRoots {
     /// `%LOCALAPPDATA%` と `%APPDATA%`。
@@ -338,6 +361,7 @@ enum LogRoots {
 pub struct SlackWatcher {
     roots: LogRoots,
     log: Option<LogFile>,
+    other_during_split: Option<OtherLog>,
     /// 通常版のログを監視している間の、パッケージごとの書き込み先。
     package_logs: HashMap<SlackInstall, PackageLog>,
     /// 最後に読めたログのインストール先。ログが一時的に見つからない間も保持する。
@@ -392,6 +416,7 @@ impl SlackWatcher {
         Self {
             roots,
             log: None,
+            other_during_split: None,
             package_logs: HashMap::new(),
             last_read_install: None,
             identity: None,
@@ -456,6 +481,9 @@ impl SlackWatcher {
         let may_be_continuing = prev_mode == SlackMode::Log
             && self.is_huddle_protected(now_ms, slack_mic, slack_capture_active);
         let path = self.ensure_path(now_ms);
+        if may_be_continuing && matches!(path, PathState::Ready) {
+            self.follow_shared_log(processes, &mut flags);
+        }
         self.refresh_start(now_ms, processes, may_be_continuing, &mut flags);
         match path {
             PathState::Ready => self.read_ready_path(now_ms, processes, &mut flags),
@@ -466,6 +494,7 @@ impl SlackWatcher {
         }
         self.refresh_running();
         self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
+        self.read_other_during_split(&mut flags);
         if flags.switched.is_none()
             && self.maybe_switch_to_newer_log(now_ms, slack_mic, slack_capture_active)
         {
@@ -486,8 +515,100 @@ impl SlackWatcher {
             view: self.view(),
             switched_to_microphone: flags.switched,
             returned_to_log: was_mic && self.mode == SlackMode::Log,
-            switched_log_location: self.take_log_switch(),
+            switched_log_location: if flags.read_log {
+                self.take_log_switch()
+            } else {
+                None
+            },
         }
+    }
+
+    /// 通常版のログが作り直されたときは、元のファイルの移動先で参加を追う。
+    fn follow_shared_log(&mut self, processes: &[SlackProcess], flags: &mut PollFlags) {
+        let (LogRoots::System { local_app_data, .. }, Some(log), Some(old), Some(join)) =
+            (&self.roots, &self.log, self.identity, self.join_at_ms)
+        else {
+            return;
+        };
+        if self.other_during_split.is_some()
+            || log.install != Some(SlackInstall::Regular)
+            || self.package_logs.is_empty()
+        {
+            return;
+        }
+        // 識別を確認したファイルをそのまま読む。確認後に同じパスにできた別のログは次の回に扱う。
+        flags.regular_file = Some(open_shared(&log.path));
+        let Some(Ok(file)) = &flags.regular_file else {
+            return;
+        };
+        if file_identity(file).ok() == Some(old) {
+            return;
+        }
+        let continues = |path: &Path| {
+            open_shared(&path.with_file_name(ROTATED_FILE_NAME))
+                .and_then(|file| file_identity(&file))
+                .ok()
+                == Some(old)
+        };
+        let packages = local_app_data.join("Packages");
+        for (install, location) in &self.package_logs {
+            let Some(path) = install.dedicated_log(&packages) else {
+                continue;
+            };
+            let moved = continues(&path);
+            let stayed = *location == PackageLog::Roaming && path.is_file() && continues(&log.path);
+            if !moved && !stayed {
+                continue;
+            }
+            // 参加後に起動したパッケージ版には、通常版の参加状態を引き継がない。
+            let start = processes
+                .iter()
+                .filter(|p| p.install.as_ref() == Some(install))
+                .filter_map(|p| p.started_ms)
+                .min();
+            let dedicated = LogFile {
+                path,
+                install: Some(install.clone()),
+            };
+            let other = if moved && start.is_none_or(|at| at < join) {
+                flags.regular_file = None;
+                self.package_logs.clear();
+                self.log.replace(dedicated).expect("通常版のログを監視中")
+            } else {
+                dedicated
+            };
+            self.other_during_split = Some(OtherLog {
+                log: other,
+                position: None,
+            });
+            break;
+        }
+    }
+
+    fn read_other_during_split(&mut self, flags: &mut PollFlags) {
+        let Some(mut other) = self.other_during_split.take() else {
+            return;
+        };
+        if self.last_in_huddle_ms.is_some() {
+            // 読み取れなければ位置を変えず、次の回に再試行する。
+            let _ = other.advance();
+            self.other_during_split = Some(other);
+        } else if locate(&self.roots).is_some_and(|log| log.path == other.log.path) {
+            flags.read_log |= self.resume_other_log(other);
+        }
+    }
+
+    /// 終了時も監視先の再検索時も、参加していない側の行を再判定しない。
+    fn resume_other_log(&mut self, mut other: OtherLog) -> bool {
+        let Ok((id, offset)) = other.advance() else {
+            return false;
+        };
+        self.clear_watched_file();
+        self.log = Some(other.log);
+        self.identity = Some(id);
+        self.offset = offset;
+        self.caught_up = true;
+        true
     }
 
     fn take_log_switch(&mut self) -> Option<SlackLogLocation> {
@@ -500,14 +621,11 @@ impl SlackWatcher {
             .map(|_| install.location())
     }
 
-    fn read_ready_path(
-        &mut self,
-        now_ms: i64,
-        processes: &[SlackProcess],
-        flags: &mut PollFlags,
-    ) {
+    fn read_ready_path(&mut self, now_ms: i64, processes: &[SlackProcess], flags: &mut PollFlags) {
+        flags.read_log = false;
         match self.read(flags) {
             Ok(()) => {
+                flags.read_log = true;
                 self.missing_since_ms = None;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -515,6 +633,7 @@ impl SlackWatcher {
                     PathState::Ready => {
                         self.refresh_start(now_ms, processes, false, flags);
                         if self.read(flags).is_ok() {
+                            flags.read_log = true;
                             self.missing_since_ms = None;
                         }
                     }
@@ -692,6 +811,7 @@ impl SlackWatcher {
 
     fn clear_watched_file(&mut self) {
         self.log = None;
+        self.other_during_split = None;
         self.package_logs.clear();
         self.identity = None;
         self.offset = 0;
@@ -731,11 +851,18 @@ impl SlackWatcher {
         if now_ms.saturating_sub(since) < MISSING_GRACE_MS {
             return PathState::HoldMissing;
         }
+        let other = self.other_during_split.take();
         self.clear_watched_file();
         self.last_search_ms = Some(now_ms);
         match locate(&self.roots) {
             Some(log) => {
-                self.log = Some(log);
+                if let Some(other) = other.filter(|other| other.log.path == log.path) {
+                    if !self.resume_other_log(other) {
+                        return PathState::Missing;
+                    }
+                } else {
+                    self.log = Some(log);
+                }
                 PathState::Ready
             }
             None => PathState::Missing,
@@ -855,7 +982,10 @@ impl SlackWatcher {
     }
 
     fn read_incremental(&mut self, path: &Path, flags: &mut PollFlags) -> io::Result<()> {
-        let file = open_shared(path)?;
+        let file = flags
+            .regular_file
+            .take()
+            .unwrap_or_else(|| open_shared(path))?;
         let id = file_identity(&file)?;
         let len = file.metadata()?.len();
         let rotated = self
@@ -1003,6 +1133,8 @@ struct PollFlags {
     switched: Option<SlackFallbackReason>,
     can_return_on_join: bool,
     slack_running: bool,
+    read_log: bool,
+    regular_file: Option<io::Result<File>>,
 }
 
 fn env_path(key: &str) -> PathBuf {
@@ -2639,6 +2771,205 @@ mod tests {
             fs::write(&package, "ready\n").unwrap();
             check(start + MISSING_GRACE_MS);
         }
+    }
+
+    fn append_log(log: &Path, text: &str) {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    // [MTG-050][MTG-051][MTG-008]
+    #[test]
+    fn split_logs_end_at_the_same_time_as_a_single_log() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker};
+
+        for regular_start in [None, Some(0), Some(i64::MAX / 2)] {
+            let root = dir();
+            let (mut slack, regular, package) = store_and_regular_logs(root.path());
+            fs::write(&regular, started_join_lines()).unwrap();
+            let mut processes = vec![SlackProcess::from_image_path(Some(STORE_EXE), Some(0))];
+            if regular_start.is_some() {
+                processes.push(SlackProcess::from_image_path(
+                    Some(REGULAR_EXE),
+                    regular_start,
+                ));
+            }
+            let mut tracker = MeetingTracker::default();
+            let mut events = Vec::new();
+            for now in (0..=300_000).step_by(2_000) {
+                if regular_start.is_some() {
+                    if now == 12_000 {
+                        fs::rename(&regular, package.with_file_name(ROTATED_FILE_NAME)).unwrap();
+                        fs::write(&package, "ready\n").unwrap();
+                    }
+                    if now == 16_000 {
+                        fs::write(&regular, "ready\n").unwrap();
+                        append_log(&package, "next\n");
+                    }
+                }
+                if now == 202_000 {
+                    let active = if regular_start.is_some() {
+                        &package
+                    } else {
+                        &regular
+                    };
+                    append_log(active, &state_line_named("NOT_STARTED"));
+                    append_log(active, &leave_line());
+                }
+                let mic = now < 202_000;
+                let update = slack.poll_with_processes(now, mic, &processes, mic);
+                if let Some(event) = observe_slack(&mut tracker, update, now, mic) {
+                    events.push((now, event));
+                }
+            }
+            assert_eq!(
+                events,
+                [
+                    (4_000, MeetingEvent::started(MeetingApp::SlackHuddle)),
+                    (220_000, MeetingEvent::Ended(MeetingApp::SlackHuddle)),
+                ],
+                "regular_start={regular_start:?}"
+            );
+        }
+    }
+
+    // [MTG-050][MTG-051][MTG-008]
+    #[test]
+    fn split_logs_ignore_the_other_install_during_participation_and_grace() {
+        for moved_to_package in [true, false] {
+            let root = dir();
+            let (mut slack, regular, package) = store_and_regular_logs(root.path());
+            let both = [
+                SlackProcess::from_image_path(Some(STORE_EXE), Some(0)),
+                SlackProcess::from_image_path(Some(REGULAR_EXE), Some(1)),
+            ];
+            fs::write(&regular, started_join_lines()).unwrap();
+            assert!(slack
+                .poll_with_processes(0, false, &both, false)
+                .view
+                .in_huddle());
+            let (active, other) = if moved_to_package {
+                (&package, &regular)
+            } else {
+                (&regular, &package)
+            };
+            fs::rename(&regular, active.with_file_name(ROTATED_FILE_NAME)).unwrap();
+            fs::write(active, "ready\n").unwrap();
+            fs::write(
+                other,
+                format!("{}{}", state_line_named("NOT_STARTED"), leave_line()),
+            )
+            .unwrap();
+            for now in (2_000..=40_000).step_by(2_000) {
+                assert!(slack
+                    .poll_with_processes(now, false, &both, false)
+                    .view
+                    .in_huddle());
+            }
+            append_log(active, &leave_line());
+            assert!(!slack
+                .poll_with_processes(42_000, false, &both, false)
+                .view
+                .in_huddle());
+            append_log(other, &started_join_lines());
+            set_mtime_secs(active, 10);
+            set_mtime_secs(other, 30);
+            for now in (44_000..=124_000).step_by(2_000) {
+                assert!(
+                    !slack
+                        .poll_with_processes(now, false, &both, false)
+                        .view
+                        .in_huddle(),
+                    "{now}"
+                );
+            }
+            append_log(other, &started_join_lines());
+            assert!(slack
+                .poll_with_processes(126_000, false, &both, false)
+                .view
+                .in_huddle());
+            assert!(slack.other_during_split.is_none());
+        }
+    }
+
+    // [MTG-050][MTG-051][LOG-005]
+    #[test]
+    fn split_logs_wait_for_the_new_file_and_release_the_other_on_exit() {
+        let root = dir();
+        let (mut slack, regular, package) = store_and_regular_logs(root.path());
+        let both = [
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(0)),
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(1)),
+        ];
+        fs::write(&regular, started_join_lines()).unwrap();
+        assert!(slack
+            .poll_with_processes(0, false, &both, false)
+            .view
+            .in_huddle());
+        let previous = package.with_file_name(ROTATED_FILE_NAME);
+        fs::rename(&regular, &previous).unwrap();
+        fs::write(&regular, "ready\n").unwrap();
+        let pending = slack.poll_with_processes(2_000, false, &both, false);
+        assert!(pending.view.in_huddle());
+        assert_eq!(pending.switched_log_location, None);
+        append_log(&previous, &leave_line());
+        fs::write(&package, "ready\n").unwrap();
+        let left = slack.poll_with_processes(4_000, false, &both, false);
+        assert!(!left.view.in_huddle());
+        assert_eq!(left.switched_log_location, Some(SlackLogLocation::Store));
+        append_log(&package, &started_join_lines());
+        assert!(slack
+            .poll_with_processes(6_000, false, &both, false)
+            .view
+            .in_huddle());
+        fs::remove_file(&regular).unwrap();
+        for now in (8_000..=26_000).step_by(2_000) {
+            assert!(!slack
+                .poll_with_processes(now, false, &both[1..], false)
+                .view
+                .in_huddle());
+            assert_eq!(slack.other_during_split.is_some(), now < 26_000);
+        }
+    }
+
+    // [MTG-050][MTG-051][MTG-052]
+    #[test]
+    fn split_logs_do_not_replay_the_other_join_after_a_new_search() {
+        let root = dir();
+        let (mut slack, regular, package) = store_and_regular_logs(root.path());
+        let both = [
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(0)),
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(1)),
+        ];
+        fs::write(&regular, started_join_lines()).unwrap();
+        assert!(slack
+            .poll_with_processes(0, false, &both, false)
+            .view
+            .in_huddle());
+        fs::rename(&regular, package.with_file_name(ROTATED_FILE_NAME)).unwrap();
+        fs::write(&regular, started_join_lines()).unwrap();
+        fs::write(&package, "ready\n").unwrap();
+        assert!(slack
+            .poll_with_processes(2_000, false, &both, false)
+            .view
+            .in_huddle());
+        fs::remove_file(&package).unwrap();
+        for now in (4_000..24_000).step_by(2_000) {
+            assert!(slack
+                .poll_with_processes(now, false, &both, false)
+                .view
+                .in_huddle());
+        }
+        assert!(!slack
+            .poll_with_processes(24_000, false, &both, false)
+            .view
+            .in_huddle());
+        assert!(slack.other_during_split.is_none());
     }
 
     fn check_package_rotation(previous_in_package: bool, new_in_package: bool) {
