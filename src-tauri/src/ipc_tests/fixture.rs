@@ -272,6 +272,16 @@ async fn start_server(api: Arc<Api>) -> MockServer {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(path("/openrouter/v1/audio/transcriptions"))
+        .respond_with(Transcription(api.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/custom/v1/audio/transcriptions"))
+        .respond_with(Transcription(api.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .and(path("/anthropic/v1/messages"))
         .respond_with(Claude(api.clone()))
         .mount(&server)
@@ -402,6 +412,8 @@ pub(super) fn fixture() -> &'static Fixture {
         let dir = work_dir();
         let config = core::Config {
             openai_base_url: Some(format!("{server_uri}/openai/v1")),
+            openrouter_base_url: Some(format!("{server_uri}/openrouter/v1")),
+            custom_transcription_base_url: Some(format!("{server_uri}/custom/v1")),
             anthropic_base_url: Some(format!("{server_uri}/anthropic/v1")),
             github_raw_base_url: Some(format!("{server_uri}/raw")),
             github_api_base_url: Some(format!("{server_uri}/api")),

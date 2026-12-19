@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model, ActiveWorkKind, ConfirmWithdrawReason,
+    safe_language, safe_transcription_model_for, ActiveWorkKind, ConfirmWithdrawReason,
     DeferCancelReason, LogEvent, RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
@@ -15,7 +15,7 @@ use kiroscribe_core::recorder::{
     TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
-use kiroscribe_core::secrets::{require_api_key, Provider};
+use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::transcribe::OpenAiTranscriber;
@@ -805,7 +805,7 @@ async fn start_inner(
         });
     }
 
-    let (settings, api_key) = {
+    let (settings, transcriber) = {
         let db = state.db();
         db.get_note(&note_id).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
@@ -817,21 +817,29 @@ async fn start_inner(
             command: err.into(),
             op: RecordingStartOp::LoadSettings,
         })?;
-        let api_key = require_api_key(state.secrets.as_ref(), Provider::OpenAi).map_err(|err| {
-            StartFailure {
+        settings
+            .validate_transcription_target()
+            .map_err(|err| StartFailure {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+                command: err.into(),
+                op: RecordingStartOp::LoadSettings,
+            })?;
+        let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
+            |err| StartFailure {
                 diagnostic: ErrorDiagnostic::from_core(&err),
                 command: err.into(),
                 op: RecordingStartOp::LoadApiKey,
-            }
-        })?;
-        (settings, api_key)
+            },
+        )?;
+        let transcriber =
+            OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+                command: err.into(),
+                op: RecordingStartOp::LoadSettings,
+            })?;
+        (settings, Arc::new(transcriber))
     };
     let stats = Arc::new(TranscriptionStats::default());
-    let transcriber = Arc::new(OpenAiTranscriber::new(
-        &api_key,
-        &settings.transcription_model,
-        &settings.language,
-    ));
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
     let auth_error = Arc::new(Mutex::new(None));
     let companion = Arc::new(LiveCompanion::new(
@@ -891,7 +899,11 @@ async fn start_inner(
             mic_selected: settings.input_device_id.is_some(),
             system_audio: settings.capture_system_audio,
             sources: session.sources().to_vec(),
-            transcription_model: safe_transcription_model(&settings.transcription_model),
+            transcription_provider: settings.transcription_provider,
+            transcription_model: safe_transcription_model_for(
+                settings.transcription_provider,
+                &settings.transcription_model,
+            ),
             language: safe_language(&settings.language),
         },
     );

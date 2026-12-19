@@ -1,6 +1,7 @@
 import type { Backend, Unsubscribe } from "./backend";
 import { toSummary } from "./notes";
 import {
+  DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   DEFAULT_SETTINGS,
   TRANSCRIPTION_MODEL,
   IDLE_STATUS,
@@ -34,6 +35,14 @@ import {
   type Speaker,
   type UpdateStatus,
 } from "./types";
+import {
+  MSG_INVALID_CUSTOM_URL,
+  MSG_MISSING_CUSTOM_MODEL,
+  MSG_SAVE_CUSTOM_URL_FIRST,
+  TRANSCRIPTION_PROVIDER_LABEL,
+  customBaseUrlOrigin,
+  normalizeCustomBaseUrl,
+} from "./transcription";
 import { emptyMeetingSignals } from "./meetingSignals";
 import { version as packageVersion } from "../../package.json";
 import bundledGuide from "../../docs/guide.md?raw";
@@ -316,12 +325,36 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let breakId = 0;
   /** 録音中の回の区切り（何も話さずに止めたら消す） */
   let openBreak: TranscriptBreak | null = null;
-  let settings: Settings = {
+  const normalizeLoadedSettings = (raw: Settings): Settings => {
+    const provider = raw.transcriptionProvider;
+    const model =
+      provider === "openai"
+        ? TRANSCRIPTION_MODEL
+        : provider === "openrouter"
+          ? raw.transcriptionModel.trim() || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+          : raw.transcriptionModel.trim();
+    const baseUrl = normalizeCustomBaseUrl(raw.transcriptionBaseUrl) ?? raw.transcriptionBaseUrl.trim();
+    return {
+      ...raw,
+      language: raw.language.trim() || DEFAULT_SETTINGS.language,
+      transcriptionBaseUrl: baseUrl,
+      transcriptionModel: model,
+      claudeModel: raw.claudeModel.trim() || DEFAULT_SETTINGS.claudeModel,
+      myName: raw.myName.trim(),
+      inputDeviceId: raw.inputDeviceId?.trim() || null,
+      companionModel: raw.companionModel.trim() || DEFAULT_SETTINGS.companionModel,
+    };
+  };
+  let settings: Settings = normalizeLoadedSettings({
     ...DEFAULT_SETTINGS,
     ...options.settings,
-    transcriptionModel: TRANSCRIPTION_MODEL,
+  });
+  const keys: Record<Exclude<Provider, "custom">, boolean> = {
+    openai: false,
+    openrouter: false,
+    anthropic: false,
   };
-  const keys: Record<Provider, boolean> = { openai: false, anthropic: false };
+  let customKeyOrigin: string | null = null;
   let counter = 0;
   let segmentId = 0;
 
@@ -493,7 +526,16 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let demoIndex = 0;
 
   const newId = () => `note-${++counter}-${Math.random().toString(36).slice(2, 8)}`;
-  const status = (): ApiKeyStatus => ({ ...keys, storage: "ブラウザプレビュー（保存されません）" });
+  const status = (): ApiKeyStatus => {
+    const savedOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
+    return {
+      openai: keys.openai,
+      openrouter: keys.openrouter,
+      custom: savedOrigin !== null && customKeyOrigin === savedOrigin,
+      anthropic: keys.anthropic,
+      storage: "ブラウザプレビュー（保存されません）",
+    };
+  };
   const find = (id: string) => {
     const note = notes.get(id);
     if (!note) throw `ノートが見つかりません: ${id}`;
@@ -726,15 +768,35 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async saveSettings(next) {
       const companionBefore = settings.companion;
+      const beforeOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
+      let normalizedUrl = "";
+      let model = next.transcriptionModel.trim();
+      if (next.transcriptionProvider === "custom") {
+        const validUrl = normalizeCustomBaseUrl(next.transcriptionBaseUrl);
+        if (!validUrl) throw MSG_INVALID_CUSTOM_URL;
+        if (!model) throw MSG_MISSING_CUSTOM_MODEL;
+        normalizedUrl = validUrl;
+      } else {
+        normalizedUrl = normalizeCustomBaseUrl(next.transcriptionBaseUrl) ?? "";
+        model =
+          next.transcriptionProvider === "openai"
+            ? TRANSCRIPTION_MODEL
+            : model || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL;
+      }
       settings = {
         ...next,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
-        transcriptionModel: TRANSCRIPTION_MODEL,
+        transcriptionBaseUrl: normalizedUrl,
+        transcriptionModel: model,
         claudeModel: next.claudeModel.trim() || DEFAULT_SETTINGS.claudeModel,
         myName: next.myName.trim(),
         inputDeviceId: next.inputDeviceId?.trim() || null,
         companionModel: next.companionModel.trim() || DEFAULT_SETTINGS.companionModel,
       };
+      const afterOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
+      if (beforeOrigin !== afterOrigin && customKeyOrigin !== afterOrigin) {
+        customKeyOrigin = null;
+      }
       if (settings.companion !== companionBefore) publishSearchIndex();
       // 自動更新の切り替えは、すぐに効く（オフにしたら、待っている自動インストールをやめる）
       if (!settings.autoUpdate && update.ready) setUpdate({ ...update, ready: false });
@@ -745,7 +807,18 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return status();
     },
     async setApiKey(provider, value) {
-      keys[provider] = value.trim().length > 0;
+      const trimmed = value.trim();
+      if (provider === "custom") {
+        if (!trimmed) {
+          customKeyOrigin = null;
+        } else {
+          const origin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
+          if (!origin) throw MSG_SAVE_CUSTOM_URL_FIRST;
+          customKeyOrigin = origin;
+        }
+      } else {
+        keys[provider] = trimmed.length > 0;
+      }
       return status();
     },
     async confirm(message) {
@@ -911,8 +984,22 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         throw "前の録音の文字起こしを仕上げています。少し待ってから開始してください";
       }
       find(noteId);
-      if (!keys.openai && !options.demo) {
-        throw "API キーが設定されていません（OpenAI）。設定画面から入力してください";
+      if (!options.demo) {
+        if (settings.transcriptionProvider === "custom") {
+          if (!normalizeCustomBaseUrl(settings.transcriptionBaseUrl)) throw MSG_INVALID_CUSTOM_URL;
+          if (!settings.transcriptionModel.trim()) throw MSG_MISSING_CUSTOM_MODEL;
+        }
+        const currentKeys = status();
+        const hasKey =
+          settings.transcriptionProvider === "openai"
+            ? currentKeys.openai
+            : settings.transcriptionProvider === "openrouter"
+              ? currentKeys.openrouter
+              : currentKeys.custom;
+        if (!hasKey) {
+          const label = TRANSCRIPTION_PROVIDER_LABEL[settings.transcriptionProvider];
+          throw `API キーが設定されていません（${label}）。設定画面から入力してください`;
+        }
       }
       // 本体と同じく、文字起こしのあるノートで始めるときは、始める位置に区切りを付ける
       openBreak = null;

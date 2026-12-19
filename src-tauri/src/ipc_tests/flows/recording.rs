@@ -207,7 +207,7 @@ fn api_keys_are_required_and_used_as_soon_as_they_are_saved() {
     assert_eq!((&status["openai"], &status["anthropic"]), (&json!(true), &json!(false)));
     let mut keys: Vec<&String> = status.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["anthropic", "openai", "storage"]);
+    assert_eq!(keys, ["anthropic", "custom", "openai", "openrouter", "storage"]);
     assert!(status["storage"].is_string());
     let status = h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
     assert_eq!(status["anthropic"], true);
@@ -322,4 +322,125 @@ fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
     assert_eq!(breaks(&h).as_array().unwrap().len(), 2, "録音中は区切りがある");
     assert_eq!(h.ok("stop_recording", json!({}))["state"], "idle");
     assert_eq!(breaks(&h), json!([added]));
+}
+
+/// OpenRouter と「その他（OpenAI 互換）」で、接続先ごとのキー分離・URL の検証とホスト変更時の削除・
+/// 録音中の設定不変（SET-005）・手動と自動での同じ扱い・デバッグログへの URL 非出力を確かめる。
+// [SET-005][SET-021][KEY-010][TRN-008][TRN-009][REC-002][MTG-014][SEC-004][LOG-006][LOG-009]
+#[test]
+fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
+    use kiroscribe_core::meetings::{MeetingApp, MeetingEvent};
+    use kiroscribe_core::settings::TranscriptionProvider;
+
+    let h = Harness::new();
+    let note = h.note("接続先テスト", "");
+
+    // OpenRouter へ切り替え: OpenAI のキーが入っていても OpenRouter のキーが無ければ録音できない
+    h.save_settings(|s| {
+        s.transcription_provider = TranscriptionProvider::OpenRouter;
+        s.transcription_model = "openai/gpt-transcribe".into();
+        s.language = "ja".into();
+    });
+    assert_eq!(
+        h.call("start_recording", json!({ "noteId": note })).unwrap_err(),
+        "API キーが設定されていません（OpenRouter）。設定画面から入力してください"
+    );
+    h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
+    assert_eq!(
+        h.popup()["message"],
+        "OpenRouter の API キーが設定されていないため、自動で録音できませんでした"
+    );
+    h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
+
+    // OpenRouter のキーを保存して録音開始: language で送り、OpenAI のキーは送らない
+    let status = h.ok(
+        "set_api_key",
+        json!({ "provider": "openrouter", "value": "sk-or-v1-test-key" }),
+    );
+    assert_eq!(status["openrouter"], true);
+    h.record_until_transcribed(&note);
+    let sent_before = h.requests("/openrouter/v1/audio/transcriptions");
+    assert!(!sent_before.is_empty());
+    assert_eq!(
+        header(&sent_before[0], "authorization"),
+        Some("Bearer sk-or-v1-test-key")
+    );
+    assert_eq!(
+        field(&sent_before[0], "model").as_deref(),
+        Some("openai/gpt-transcribe")
+    );
+    assert_eq!(field(&sent_before[0], "language").as_deref(), Some("ja"));
+    assert_eq!(field(&sent_before[0], "languages[]"), None);
+    assert!(
+        h.requests("/openai/v1/audio/transcriptions").is_empty(),
+        "OpenRouter 選択時に OpenAI へ送っている"
+    );
+
+    // 録音中に設定を OpenAI へ変え、OpenRouter のキーを消しても、始まっている録音は変わらない（SET-005）
+    h.save_settings(|s| {
+        s.transcription_provider = TranscriptionProvider::OpenAi;
+        s.transcription_model = "gpt-transcribe".into();
+    });
+    h.ok("set_api_key", json!({ "provider": "openrouter", "value": "" }));
+    let count_before = h.requests("/openrouter/v1/audio/transcriptions").len();
+    wait_until("設定変更後の発話", || {
+        (h.requests("/openrouter/v1/audio/transcriptions").len() > count_before).then_some(())
+    });
+    assert!(h.requests("/openai/v1/audio/transcriptions").is_empty());
+    h.ok("stop_recording", json!({}));
+
+    // その他（OpenAI 互換）: URL を保存する前はキーを保存できない
+    let refused = h
+        .call("set_api_key", json!({ "provider": "custom", "value": "sk-custom-a" }))
+        .unwrap_err();
+    assert!(refused.contains("接続先 URL を保存してから"), "{refused}");
+
+    // URL（末尾の /audio/transcriptions/ を除く）とモデルを保存してからキーを保存する
+    let saved = h.save_settings(|s| {
+        s.transcription_provider = TranscriptionProvider::Custom;
+        s.transcription_base_url = "https://stt-a.example.com/v1/audio/transcriptions/".into();
+        s.transcription_model = "corp-stt-secret".into();
+        s.language = "en".into();
+    });
+    assert_eq!(saved["transcriptionBaseUrl"], "https://stt-a.example.com/v1");
+    let status = h.ok(
+        "set_api_key",
+        json!({ "provider": "custom", "value": "sk-custom-a" }),
+    );
+    assert_eq!(status["custom"], true);
+
+    let custom_note = h.note("互換 API テスト", "");
+    h.record_until_transcribed(&custom_note);
+    h.ok("stop_recording", json!({}));
+    let custom_reqs = h.requests("/custom/v1/audio/transcriptions");
+    assert!(!custom_reqs.is_empty());
+    assert_eq!(header(&custom_reqs[0], "authorization"), Some("Bearer sk-custom-a"));
+    assert_eq!(field(&custom_reqs[0], "model").as_deref(), Some("corp-stt-secret"));
+    assert_eq!(field(&custom_reqs[0], "language").as_deref(), Some("en"));
+    assert_eq!(field(&custom_reqs[0], "languages[]"), None);
+
+    // デバッグ用のログには接続先の区分（custom）だけを残し、URL・ホスト名・自由入力モデルは残さない
+    let started_custom = h.debug_log_events("recording.started").pop().unwrap();
+    assert_eq!(started_custom["fields"]["transcriptionProvider"], "custom");
+    assert_eq!(started_custom["fields"]["transcriptionModel"], "other");
+    let log_text = h.debug_log_text();
+    for forbidden in ["stt-a.example.com", "corp-stt-secret", "sk-custom-a", "sk-or-v1-test-key"] {
+        assert!(!log_text.contains(forbidden), "ログに禁止文字列が残っています: {forbidden}");
+    }
+
+    // 別のホストへ URL を変更して保存すると、前のホスト用のキーは削除され、新しいホストへ送られない
+    h.save_settings(|s| {
+        s.transcription_base_url = "https://stt-b.example.com/v1".into();
+    });
+    assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], false);
+    assert_eq!(
+        h.call("start_recording", json!({ "noteId": custom_note })).unwrap_err(),
+        "API キーが設定されていません（OpenAI 互換 API）。設定画面から入力してください"
+    );
+    h.meeting(MeetingEvent::started(MeetingApp::Teams));
+    assert_eq!(
+        h.popup()["message"],
+        "OpenAI 互換 API の API キーが設定されていないため、自動で録音できませんでした"
+    );
+    h.meeting(MeetingEvent::Ended(MeetingApp::Teams));
 }

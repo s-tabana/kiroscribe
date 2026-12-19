@@ -11,12 +11,20 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::settings::{
+    custom_base_url_origin, normalize_custom_base_url, Settings, TranscriptionProvider,
+    MSG_INVALID_CUSTOM_URL,
+};
 
 /// 資格情報マネージャー上のサービス名。
 pub const SERVICE_NAME: &str = "Kiroscribe";
 
 /// 改名前（Kiroku）のサービス名。旧アプリで保存したキーの引き継ぎにだけ使う。
 pub const LEGACY_SERVICE_NAME: &str = "Kiroku";
+
+/// 「その他（OpenAI 互換）」で接続先 URL を保存する前にキーを保存しようとしたときの文。
+pub const MSG_SAVE_CUSTOM_URL_FIRST: &str =
+    "接続先 URL を保存してから、OpenAI 互換 API のキーを保存してください";
 
 /// Windows 以外で使うファイルの名前（アプリデータフォルダの直下）。
 #[cfg(any(not(windows), feature = "e2e"))]
@@ -27,17 +35,31 @@ const SECRETS_FILE: &str = "secrets.json";
 pub enum Provider {
     /// 文字起こし（OpenAI）
     OpenAi,
-    /// 議事録生成・チャット（Anthropic / Claude）
+    /// 文字起こし（OpenRouter）
+    OpenRouter,
+    /// 文字起こし（その他・OpenAI 互換 API）
+    Custom,
+    /// 議事録生成・チャット・会議の相棒（Anthropic / Claude）
     Anthropic,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::OpenAi, Provider::Anthropic];
+    pub const ALL: [Provider; 4] = [
+        Provider::OpenAi,
+        Provider::OpenRouter,
+        Provider::Custom,
+        Provider::Anthropic,
+    ];
+
+    /// 旧アプリ（Kiroku）から引き継ぐ対象の区分。
+    const LEGACY_ALL: [Provider; 2] = [Provider::OpenAi, Provider::Anthropic];
 
     /// 資格情報マネージャー上のアカウント名。
     pub fn account(self) -> &'static str {
         match self {
             Provider::OpenAi => "openai-api-key",
+            Provider::OpenRouter => "openrouter-api-key",
+            Provider::Custom => "custom-transcription-api-key",
             Provider::Anthropic => "anthropic-api-key",
         }
     }
@@ -45,6 +67,8 @@ impl Provider {
     pub fn label(self) -> &'static str {
         match self {
             Provider::OpenAi => "OpenAI",
+            Provider::OpenRouter => "OpenRouter",
+            Provider::Custom => "OpenAI 互換 API",
             Provider::Anthropic => "Anthropic",
         }
     }
@@ -58,11 +82,34 @@ pub trait SecretStore: Send + Sync {
     fn description(&self) -> &'static str;
 }
 
+/// 「その他（OpenAI 互換）」のキーと、そのキーを結び付けたオリジン（`https://<ホスト>[:<ポート>]`）。
+/// 資格情報ストア内に一体で保存し、別のホストへ誤って送られることを防ぐ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BoundCustomSecret {
+    origin: String,
+    key: String,
+}
+
+fn get_bound_custom_secret(store: &dyn SecretStore) -> Result<Option<BoundCustomSecret>> {
+    let Some(raw) = store.get(Provider::Custom)? else {
+        return Ok(None);
+    };
+    let Ok(bound) = serde_json::from_str::<BoundCustomSecret>(&raw) else {
+        return Ok(None);
+    };
+    if bound.origin.trim().is_empty() || bound.key.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(bound))
+}
+
 /// 画面に返すのは「設定済みかどうか」だけで、キーの値そのものは返さない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKeyStatus {
     pub openai: bool,
+    pub openrouter: bool,
+    pub custom: bool,
     pub anthropic: bool,
     pub storage: String,
 }
@@ -70,6 +117,26 @@ pub struct ApiKeyStatus {
 pub fn api_key_status(store: &dyn SecretStore) -> Result<ApiKeyStatus> {
     Ok(ApiKeyStatus {
         openai: store.get(Provider::OpenAi)?.is_some(),
+        openrouter: store.get(Provider::OpenRouter)?.is_some(),
+        custom: get_bound_custom_secret(store)?.is_some(),
+        anthropic: store.get(Provider::Anthropic)?.is_some(),
+        storage: store.description().to_string(),
+    })
+}
+
+/// 保存済みの「その他（OpenAI 互換）」URL のオリジンに一致するキーがあるかも含めて状態を返す。
+pub fn api_key_status_for_origin(
+    store: &dyn SecretStore,
+    custom_origin: Option<&str>,
+) -> Result<ApiKeyStatus> {
+    let custom = match custom_origin {
+        Some(origin) => get_bound_custom_secret(store)?.is_some_and(|bound| bound.origin == origin),
+        None => false,
+    };
+    Ok(ApiKeyStatus {
+        openai: store.get(Provider::OpenAi)?.is_some(),
+        openrouter: store.get(Provider::OpenRouter)?.is_some(),
+        custom,
         anthropic: store.get(Provider::Anthropic)?.is_some(),
         storage: store.description().to_string(),
     })
@@ -85,6 +152,41 @@ pub fn set_api_key(store: &dyn SecretStore, provider: Provider, value: &str) -> 
     }
 }
 
+/// 「その他（OpenAI 互換）」のキーを、接続先 URL のオリジンに結び付けて保存する。
+/// 空文字なら削除扱いにする。
+pub fn set_custom_api_key(store: &dyn SecretStore, origin: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return store.delete(Provider::Custom);
+    }
+    let payload = serde_json::to_string(&BoundCustomSecret {
+        origin: origin.to_string(),
+        key: value.to_string(),
+    })?;
+    store.set(Provider::Custom, &payload)
+}
+
+/// 「その他（OpenAI 互換）」の保存済みキーが指定オリジンと一致しない場合に削除する。
+/// 削除したときは `true` を返す。
+pub fn delete_mismatched_custom_api_key(
+    store: &dyn SecretStore,
+    current_origin: Option<&str>,
+) -> Result<bool> {
+    let Some(raw) = store.get(Provider::Custom)? else {
+        return Ok(false);
+    };
+    let matches_current = current_origin.is_some_and(|origin| {
+        serde_json::from_str::<BoundCustomSecret>(&raw)
+            .ok()
+            .is_some_and(|bound| !bound.key.trim().is_empty() && bound.origin == origin)
+    });
+    if matches_current {
+        return Ok(false);
+    }
+    store.delete(Provider::Custom)?;
+    Ok(true)
+}
+
 /// API 呼び出し前にキーを取り出す。未設定ならユーザ向けのエラーにする。
 pub fn require_api_key(store: &dyn SecretStore, provider: Provider) -> Result<String> {
     store
@@ -93,12 +195,39 @@ pub fn require_api_key(store: &dyn SecretStore, provider: Provider) -> Result<St
         .ok_or(CoreError::MissingApiKey(provider.label()))
 }
 
+/// 「その他（OpenAI 互換）」のキーを、指定オリジンと一致する場合だけ取り出す。
+pub fn require_custom_api_key(store: &dyn SecretStore, origin: &str) -> Result<String> {
+    get_bound_custom_secret(store)?
+        .filter(|bound| bound.origin == origin)
+        .map(|bound| bound.key)
+        .ok_or(CoreError::MissingApiKey(Provider::Custom.label()))
+}
+
+/// 選択中の文字起こしの接続先に対応する API キーを取り出す。
+/// OpenAI のキーは OpenAI にだけ、OpenRouter のキーは OpenRouter にだけ、
+/// 「その他」のキーは結び付けたオリジンにだけ返す（SEC-004）。
+pub fn require_transcription_api_key(
+    store: &dyn SecretStore,
+    settings: &Settings,
+) -> Result<String> {
+    match settings.transcription_provider {
+        TranscriptionProvider::OpenAi => require_api_key(store, Provider::OpenAi),
+        TranscriptionProvider::OpenRouter => require_api_key(store, Provider::OpenRouter),
+        TranscriptionProvider::Custom => {
+            let normalized = normalize_custom_base_url(&settings.transcription_base_url)?;
+            let origin = custom_base_url_origin(&normalized)
+                .ok_or_else(|| CoreError::Other(MSG_INVALID_CUSTOM_URL.into()))?;
+            require_custom_api_key(store, &origin)
+        }
+    }
+}
+
 /// 旧ストアにあって新ストアにないキーを、新ストアへ保存し直す。引き継いだキーの数を返す。
 ///
 /// 新ストアに既にあるキーは上書きしない。旧ストアのキーは消さない。
 pub fn migrate_secrets(legacy: &dyn SecretStore, current: &dyn SecretStore) -> Result<usize> {
     let mut migrated = 0;
-    for provider in Provider::ALL {
+    for provider in Provider::LEGACY_ALL {
         if current.get(provider)?.is_some() {
             continue;
         }
@@ -326,6 +455,8 @@ mod tests {
             api_key_status(store).unwrap(),
             ApiKeyStatus {
                 openai: false,
+                openrouter: false,
+                custom: false,
                 anthropic: false,
                 storage: store.description().to_string()
             }
@@ -519,13 +650,19 @@ mod tests {
         let service = format!("Kiroscribe-test-{}", uuid::Uuid::new_v4());
         let store = CredentialManagerStore::with_service(&service).unwrap();
         let openai = format!("openai-api-key.{service}");
+        let openrouter = format!("openrouter-api-key.{service}");
+        let custom = format!("custom-transcription-api-key.{service}");
         let anthropic = format!("anthropic-api-key.{service}");
         assert_eq!(read_generic_credential(&openai), None);
 
         store.set(Provider::OpenAi, "sk-openai-テスト").unwrap();
+        store.set(Provider::OpenRouter, "sk-or-テスト").unwrap();
+        set_custom_api_key(&store, "https://stt.example.com", "sk-custom-テスト").unwrap();
         store.set(Provider::Anthropic, "sk-ant-テスト").unwrap();
         let cleanup = || {
             let _ = store.delete(Provider::OpenAi);
+            let _ = store.delete(Provider::OpenRouter);
+            let _ = store.delete(Provider::Custom);
             let _ = store.delete(Provider::Anthropic);
         };
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -535,16 +672,31 @@ mod tests {
                 Some((CRED_PERSIST_ENTERPRISE, "openai-api-key".into(), "sk-openai-テスト".into()))
             );
             assert_eq!(
+                read_generic_credential(&openrouter),
+                Some((CRED_PERSIST_ENTERPRISE, "openrouter-api-key".into(), "sk-or-テスト".into()))
+            );
+            assert!(
+                read_generic_credential(&custom)
+                    .is_some_and(|(persist, user, _)| persist == CRED_PERSIST_ENTERPRISE && user == "custom-transcription-api-key")
+            );
+            assert_eq!(
                 read_generic_credential(&anthropic),
                 Some((CRED_PERSIST_ENTERPRISE, "anthropic-api-key".into(), "sk-ant-テスト".into()))
             );
             // アプリを起動し直したのと同じく、新しく作ったストアからも読める
             let reopened = CredentialManagerStore::with_service(&service).unwrap();
             assert_eq!(reopened.get(Provider::OpenAi).unwrap().as_deref(), Some("sk-openai-テスト"));
+            assert_eq!(reopened.get(Provider::OpenRouter).unwrap().as_deref(), Some("sk-or-テスト"));
             assert_eq!(
-                api_key_status(&reopened).unwrap(),
+                require_custom_api_key(&reopened, "https://stt.example.com").unwrap(),
+                "sk-custom-テスト"
+            );
+            assert_eq!(
+                api_key_status_for_origin(&reopened, Some("https://stt.example.com")).unwrap(),
                 ApiKeyStatus {
                     openai: true,
+                    openrouter: true,
+                    custom: true,
                     anthropic: true,
                     storage: "Windows 資格情報マネージャー".into(),
                 }
@@ -552,12 +704,16 @@ mod tests {
             // 削除すると、資格情報マネージャーからも消える
             reopened.delete(Provider::OpenAi).unwrap();
             assert_eq!(read_generic_credential(&openai), None);
+            assert!(read_generic_credential(&openrouter).is_some());
+            assert!(read_generic_credential(&custom).is_some());
             assert!(read_generic_credential(&anthropic).is_some());
         }));
         cleanup();
         if let Err(panic) = checked {
             std::panic::resume_unwind(panic);
         }
+        assert_eq!(read_generic_credential(&openrouter), None);
+        assert_eq!(read_generic_credential(&custom), None);
         assert_eq!(read_generic_credential(&anthropic), None);
     }
 
@@ -572,6 +728,8 @@ mod tests {
         assert_eq!(store.description(), "Windows 資格情報マネージャー");
         assert_eq!(SERVICE_NAME, "Kiroscribe");
         assert_eq!(Provider::OpenAi.account(), "openai-api-key");
+        assert_eq!(Provider::OpenRouter.account(), "openrouter-api-key");
+        assert_eq!(Provider::Custom.account(), "custom-transcription-api-key");
         assert_eq!(Provider::Anthropic.account(), "anthropic-api-key");
         assert!(!dir.path().join("secrets.json").exists(), "キーのファイルを作った");
     }
@@ -611,8 +769,112 @@ mod tests {
             "\"openai\""
         );
         assert_eq!(
+            serde_json::to_string(&Provider::OpenRouter).unwrap(),
+            "\"openrouter\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Provider::Custom).unwrap(),
+            "\"custom\""
+        );
+        assert_eq!(
             serde_json::from_str::<Provider>("\"anthropic\"").unwrap(),
             Provider::Anthropic
+        );
+        assert_eq!(
+            serde_json::from_str::<Provider>("\"openrouter\"").unwrap(),
+            Provider::OpenRouter
+        );
+        assert_eq!(
+            serde_json::from_str::<Provider>("\"custom\"").unwrap(),
+            Provider::Custom
+        );
+        assert_eq!(Provider::OpenAi.account(), "openai-api-key");
+        assert_eq!(Provider::OpenRouter.account(), "openrouter-api-key");
+        assert_eq!(Provider::Custom.account(), "custom-transcription-api-key");
+        assert_eq!(Provider::Anthropic.account(), "anthropic-api-key");
+    }
+
+    // [KEY-008][KEY-010][SEC-004]
+    #[test]
+    fn transcription_keys_are_isolated_and_custom_key_is_bound_to_origin() {
+        let store = MemorySecretStore::default();
+        set_api_key(&store, Provider::OpenAi, "sk-openai-only").unwrap();
+        set_api_key(&store, Provider::OpenRouter, "sk-or-only").unwrap();
+        set_custom_api_key(&store, "https://api-a.example.com", "sk-custom-a").unwrap();
+
+        // 各接続先は自分のキーだけを取り出す（OpenAI のキーは他へ渡さない）
+        let openai_settings = Settings::default();
+        assert_eq!(
+            require_transcription_api_key(&store, &openai_settings).unwrap(),
+            "sk-openai-only"
+        );
+        let openrouter_settings = Settings {
+            transcription_provider: TranscriptionProvider::OpenRouter,
+            transcription_model: "openai/gpt-transcribe".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            require_transcription_api_key(&store, &openrouter_settings).unwrap(),
+            "sk-or-only"
+        );
+        let custom_a = Settings {
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: "https://api-a.example.com/v1".into(),
+            transcription_model: "whisper-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            require_transcription_api_key(&store, &custom_a).unwrap(),
+            "sk-custom-a"
+        );
+
+        // 同じホストでパスだけ変えた場合は引き続き使える
+        let custom_a_v2 = Settings {
+            transcription_base_url: "https://api-a.example.com/v2".into(),
+            ..custom_a.clone()
+        };
+        assert_eq!(
+            require_transcription_api_key(&store, &custom_a_v2).unwrap(),
+            "sk-custom-a"
+        );
+
+        // 別のホスト（または別のポート）では前のホスト用のキーを取り出せない
+        for other_url in [
+            "https://api-b.example.com/v1",
+            "https://api-a.example.com:8443/v1",
+        ] {
+            let other = Settings {
+                transcription_base_url: other_url.into(),
+                ..custom_a.clone()
+            };
+            assert!(matches!(
+                require_transcription_api_key(&store, &other).unwrap_err(),
+                CoreError::MissingApiKey("OpenAI 互換 API")
+            ));
+            let status =
+                api_key_status_for_origin(&store, custom_base_url_origin(other_url).as_deref())
+                    .unwrap();
+            assert!(!status.custom, "{other_url}");
+            assert!(status.openai);
+            assert!(status.openrouter);
+        }
+
+        // ホストが変わったときに不一致のキーを削除すると、OpenAI や OpenRouter のキーには影響しない
+        assert!(!delete_mismatched_custom_api_key(&store, Some("https://api-a.example.com")).unwrap());
+        assert!(delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+        assert_eq!(store.get(Provider::Custom).unwrap(), None);
+        assert_eq!(store.get(Provider::OpenAi).unwrap().as_deref(), Some("sk-openai-only"));
+        assert_eq!(store.get(Provider::OpenRouter).unwrap().as_deref(), Some("sk-or-only"));
+
+        // OpenRouter のキーを削除しても OpenAI のキーは残る
+        set_api_key(&store, Provider::OpenRouter, "").unwrap();
+        assert!(matches!(
+            require_transcription_api_key(&store, &openrouter_settings).unwrap_err(),
+            CoreError::MissingApiKey("OpenRouter")
+        ));
+        assert_eq!(
+            require_transcription_api_key(&store, &openai_settings).unwrap(),
+            "sk-openai-only"
         );
     }
 }

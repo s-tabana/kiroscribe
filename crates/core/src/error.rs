@@ -145,6 +145,8 @@ impl From<std::io::ErrorKind> for IoErrorKind {
 #[serde(rename_all = "camelCase")]
 pub enum ServiceName {
     Openai,
+    Openrouter,
+    Custom,
     Anthropic,
     Github,
     LogIntake,
@@ -154,6 +156,8 @@ impl ServiceName {
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "OpenAI" | "openai" => Some(Self::Openai),
+            "OpenRouter" | "openrouter" => Some(Self::Openrouter),
+            "OpenAI 互換 API" | "custom" => Some(Self::Custom),
             "Anthropic" | "anthropic" => Some(Self::Anthropic),
             "GitHub" | "github" => Some(Self::Github),
             "logIntake" => Some(Self::LogIntake),
@@ -301,6 +305,7 @@ impl CoreError {
             },
             CoreError::Secret(_) => ErrorDiagnostic::new(ErrorKind::SecretStore),
             CoreError::Http(failure) => ErrorDiagnostic {
+                service: failure.service,
                 status: failure.status,
                 os_error: failure.os_error,
                 ..ErrorDiagnostic::new(failure.kind)
@@ -348,6 +353,25 @@ impl CoreError {
         CoreError::Http(HttpFailure {
             message: message.into(),
             kind,
+            service: None,
+            os_error,
+            status,
+        })
+    }
+
+    /// 特定のサービスへの通信エラー。画面の文にはサービス名を添え、ログには固定のサービス区分を残す。
+    pub fn http_for_service(
+        service_label: &'static str,
+        service_name: ServiceName,
+        err: reqwest::Error,
+    ) -> Self {
+        let (kind, os_error, status) = classify_reqwest(&err);
+        let detail = redact_api_keys(&reqwest_detail(&err));
+        let message = format!("{}（{service_label}: {detail}）", reqwest_summary(&err));
+        CoreError::Http(HttpFailure {
+            message,
+            kind,
+            service: Some(service_name),
             os_error,
             status,
         })
@@ -384,6 +408,7 @@ impl CoreError {
 pub struct HttpFailure {
     message: String,
     pub kind: ErrorKind,
+    pub service: Option<ServiceName>,
     pub os_error: Option<i32>,
     pub status: Option<u16>,
 }

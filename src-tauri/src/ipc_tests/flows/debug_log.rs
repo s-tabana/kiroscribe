@@ -38,6 +38,7 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert_eq!(started.len(), 1);
     assert_eq!(started[0]["fields"]["noteId"], note.as_str());
     assert_eq!(started[0]["fields"]["auto"], Value::Null);
+    assert_eq!(started[0]["fields"]["transcriptionProvider"], "openai");
     assert_eq!(started[0]["fields"]["transcriptionModel"], h.settings().transcription_model.as_str());
     assert_eq!(started[0]["level"], "info");
     assert_eq!(started[0]["source"], "app");
@@ -312,7 +313,11 @@ fn meeting_events_and_why_recording_did_not_start_are_logged() {
         .collect();
     assert_eq!(
         skipped,
-        vec![(json!("slackHuddle"), json!("noOpenAiKey")), (json!("googleMeet"), json!("autoRecordOff"))]
+        vec![(json!("slackHuddle"), json!("noApiKey")), (json!("googleMeet"), json!("autoRecordOff"))]
+    );
+    assert_eq!(
+        h.debug_log_events("meeting.auto_record.skipped")[0]["fields"]["service"],
+        "openai"
     );
     let stop_skipped = h.debug_log_events("meeting.auto_stop.skipped");
     assert_eq!(stop_skipped[0]["fields"]["reason"], "noAutoRecording");

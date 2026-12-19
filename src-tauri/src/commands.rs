@@ -2,8 +2,8 @@
 
 use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptions};
 use kiroscribe_core::notes::{Note, NotePatch, NoteSummary};
-use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider};
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider, MSG_SAVE_CUSTOM_URL_FIRST};
+use kiroscribe_core::settings::{custom_base_url_origin, Settings};
 use tauri::{Manager, State};
 
 use crate::error::{CmdResult, CommandError};
@@ -81,18 +81,37 @@ pub async fn save_settings(
         crate::companion::window::sync_snapshot(&app, snapshot, cause);
     }
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    let before_origin = before
+        .as_ref()
+        .and_then(|s| custom_base_url_origin(&s.transcription_base_url));
+    let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
+    if before_origin != after_origin {
+        secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())?;
+    }
     Ok(saved)
+}
+
+fn saved_custom_origin(state: &AppState) -> Option<String> {
+    state
+        .db()
+        .load_settings()
+        .ok()
+        .and_then(|s| custom_base_url_origin(&s.transcription_base_url))
 }
 
 /// キーが設定済みかどうかだけを返す。値はフロントに返さない。
 #[tauri::command(async)]
 pub fn get_api_key_status(state: State<'_, AppState>) -> CmdResult<ApiKeyStatus> {
-    Ok(secrets::api_key_status(state.secrets.as_ref())?)
+    let origin = saved_custom_origin(&state);
+    Ok(secrets::api_key_status_for_origin(
+        state.secrets.as_ref(),
+        origin.as_deref(),
+    )?)
 }
 
 /// キーを保存する（空文字なら削除）。保存後の状態を返す。
@@ -117,10 +136,37 @@ pub async fn set_api_key(
         if let Some((snapshot, cause)) = companion_sync {
             crate::companion::window::sync_snapshot(&app, snapshot, cause);
         }
-    } else {
-        secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+        let origin = saved_custom_origin(&state);
+        return Ok(secrets::api_key_status_for_origin(
+            state.secrets.as_ref(),
+            origin.as_deref(),
+        )?);
     }
-    Ok(secrets::api_key_status(state.secrets.as_ref())?)
+    if provider == Provider::Custom {
+        let _save = state.settings_save.lock().await;
+        if value.trim().is_empty() {
+            state.secrets.delete(Provider::Custom)?;
+            let origin = saved_custom_origin(&state);
+            return Ok(secrets::api_key_status_for_origin(
+                state.secrets.as_ref(),
+                origin.as_deref(),
+            )?);
+        }
+        let settings = state.db().load_settings()?;
+        let origin = custom_base_url_origin(&settings.transcription_base_url)
+            .ok_or_else(|| CommandError(MSG_SAVE_CUSTOM_URL_FIRST.into()))?;
+        secrets::set_custom_api_key(state.secrets.as_ref(), &origin, &value)?;
+        return Ok(secrets::api_key_status_for_origin(
+            state.secrets.as_ref(),
+            Some(origin.as_str()),
+        )?);
+    }
+    secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+    let origin = saved_custom_origin(&state);
+    Ok(secrets::api_key_status_for_origin(
+        state.secrets.as_ref(),
+        origin.as_deref(),
+    )?)
 }
 
 // ---- 書き出し ----

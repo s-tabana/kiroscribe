@@ -244,6 +244,7 @@ async fn stream_error_events_map_to_http_statuses() {
 #[test]
 fn api_endpoints_are_fixed_https_hosts() {
     assert_eq!(kiroscribe_core::transcribe::OPENAI_BASE_URL, "https://api.openai.com/v1");
+    assert_eq!(kiroscribe_core::transcribe::OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1");
     assert_eq!(kiroscribe_core::claude::ANTHROPIC_BASE_URL, "https://api.anthropic.com/v1");
     assert_eq!(kiroscribe_core::help::RAW_BASE_URL, "https://raw.githubusercontent.com");
     assert_eq!(kiroscribe_core::help::API_BASE_URL, "https://api.github.com");
@@ -812,4 +813,135 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
         .collect();
     assert_eq!(failed, vec![(1, 4, false, Some(401))]);
     assert!(sink.succeeded.lock().unwrap().is_empty());
+}
+
+/// OpenRouter・その他（OpenAI 互換）でも、再試行・401 停止・接続失敗時の接続先名・
+/// OpenAI のキーが送られないこと・リダイレクト拒否が同じように働く。
+// [TRN-008][TRN-009][TRN-013][TRN-014][ERR-003][ERR-005][SEC-004][SEC-014]
+#[tokio::test]
+async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirects() {
+    use std::collections::VecDeque;
+    use kiroscribe_core::secrets::{
+        require_transcription_api_key, set_api_key, set_custom_api_key, MemorySecretStore, Provider,
+    };
+    use kiroscribe_core::settings::{Settings, TranscriptionProvider};
+
+    let store = MemorySecretStore::default();
+    set_api_key(&store, Provider::OpenAi, "sk-openai-ONLY").unwrap();
+    set_api_key(&store, Provider::OpenRouter, "sk-or-v1-OPENROUTER").unwrap();
+    set_custom_api_key(&store, "https://stt.example.com", "sk-custom-ONLY").unwrap();
+
+    // OpenRouter への送信に OpenAI のキーが含まれないこと、503 からの再試行回復を確かめる
+    struct FailOnceThenOk {
+        statuses: Mutex<VecDeque<u16>>,
+    }
+    impl Respond for FailOnceThenOk {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if let Some(status) = self.statuses.lock().unwrap().pop_front() {
+                return ResponseTemplate::new(status).set_body_json(json!({
+                    "error": { "code": status, "message": "upstream busy" }
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "text": "回復した発話。" }))
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(FailOnceThenOk {
+            statuses: Mutex::new(VecDeque::from([503])),
+        })
+        .mount(&server)
+        .await;
+
+    let or_settings = Settings {
+        transcription_provider: TranscriptionProvider::OpenRouter,
+        transcription_model: "openai/gpt-transcribe".into(),
+        language: "ja".into(),
+        ..Default::default()
+    };
+    let or_key = require_transcription_api_key(&store, &or_settings).unwrap();
+    assert_eq!(or_key, "sk-or-v1-OPENROUTER");
+    let transcriber = Arc::new(
+        OpenAiTranscriber::from_settings(&or_settings, &or_key)
+            .unwrap()
+            .with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(Collect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), fast()).await;
+
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["回復した発話。"]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-or-v1-OPENROUTER");
+        let dump = format!("{:?} {}", req.headers, String::from_utf8_lossy(&req.body));
+        assert!(!dump.contains("sk-openai-ONLY"), "OpenAI のキーが OpenRouter に送られている");
+        assert!(!dump.contains("sk-custom-ONLY"), "その他のキーが OpenRouter に送られている");
+    }
+
+    // 接続失敗の文に選んだ接続先名が入る
+    let closed = format!("http://127.0.0.2:{}", closed_port());
+    let custom_settings = Settings {
+        transcription_provider: TranscriptionProvider::Custom,
+        transcription_base_url: "https://stt.example.com/v1".into(),
+        transcription_model: "whisper-1".into(),
+        language: "ja".into(),
+        ..Default::default()
+    };
+    let custom_key = require_transcription_api_key(&store, &custom_settings).unwrap();
+    let err = OpenAiTranscriber::from_settings(&custom_settings, &custom_key)
+        .unwrap()
+        .with_base_url(&closed)
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（OpenAI 互換 API: "),
+        "{err}"
+    );
+    assert_eq!(err.diagnostic().service, Some(kiroscribe_core::error::ServiceName::Custom));
+
+    // OpenRouter キー断片（sk-or-v1-...）もエラー文から伏せられる
+    let err_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": { "code": 401, "message": "Invalid key sk-or-v1-secret123456" }
+        })))
+        .mount(&err_server)
+        .await;
+    let err = OpenAiTranscriber::openrouter("sk-or-v1-secret123456", "openai/gpt-transcribe", "ja")
+        .with_base_url(&err_server.uri())
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("secret123456"), "{err}");
+    assert!(err.to_string().contains("OpenRouter の API キーが正しくないか"), "{err}");
+    assert!(err.to_string().contains("（キーは表示しません）"), "{err}");
+
+    // Claude（Anthropic）でもキー付き要求のリダイレクトに従わない
+    let target = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse(&text_events("漏えい")))
+        .mount(&target)
+        .await;
+    let source = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/messages", target.uri())),
+        )
+        .expect(1)
+        .mount(&source)
+        .await;
+    let err = stream(&ClaudeClient::new("sk-ant-secret", "claude-opus-5-5").with_base_url(&source.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Api { service: "Anthropic", status: 307, .. }), "{err:?}");
+    assert!(target.received_requests().await.unwrap().is_empty());
 }
