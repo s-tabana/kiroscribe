@@ -199,8 +199,10 @@ fn arb_capture_state() -> impl Strategy<Value = String> {
 }
 
 fn arb_capture_signal() -> impl Strategy<Value = Option<CaptureSignal>> {
-    let snap = (arb_capture_name(), arb_capture_state())
-        .prop_map(|(name, state)| CaptureSnap { name, state });
+    let snap = (arb_capture_name(), arb_capture_state()).prop_map(|(name, state)| CaptureSnap {
+        name: name.into(),
+        state,
+    });
     prop_oneof![
         2 => Just(None),
         1 => Just(Some(CaptureSignal::failed())),
@@ -685,7 +687,7 @@ proptest! {
         if let Some(capture) = &mut with_own.capture {
             if capture.opened {
                 capture.sessions.push(CaptureSnap {
-                    name: "kiroscribe.exe".to_string(),
+                    name: "kiroscribe.exe".into(),
                     state: "active".to_string(),
                 });
             }
@@ -705,15 +707,15 @@ proptest! {
         if let Some(capture) = &mut with_excluded.capture {
             if capture.opened {
                 capture.sessions.push(CaptureSnap {
-                    name: "update.exe".to_string(),
+                    name: "update.exe".into(),
                     state: "active".to_string(),
                 });
                 capture.sessions.push(CaptureSnap {
-                    name: "msedgewebview2.exe".to_string(),
+                    name: "msedgewebview2.exe".into(),
                     state: "active".to_string(),
                 });
                 capture.sessions.push(CaptureSnap {
-                    name: "zcscpthost.exe".to_string(),
+                    name: "zcscpthost.exe".into(),
                     state: "active".to_string(),
                 });
             }
@@ -760,7 +762,7 @@ proptest! {
                 opened: true,
                 complete: true,
                 sessions: vec![CaptureSnap {
-                    name: "slack.exe".to_string(),
+                    name: "slack.exe".into(),
                     state: "active".to_string(),
                 }],
             }),
@@ -787,7 +789,7 @@ fn capture_only_obs(app: MeetingApp, active: bool) -> Observation {
             opened: true,
             complete: true,
             sessions: vec![CaptureSnap {
-                name: exe.to_string(),
+                name: exe.into(),
                 state: if active { "active" } else { "inactive" }.to_string(),
             }],
         }),

@@ -16,9 +16,9 @@ use kiroscribe_core::debug_bundle::{
     build_bundle, BundleInput, Environment, SafeSettings, ENVIRONMENT, MEETING_RECORD, README,
 };
 use kiroscribe_core::debug_log::{
-    is_safe_bundle_asset, sanitize_app_source_file, sanitize_text, sanitize_url_host,
-    stable_fields, DebugLog, LogEvent, MaskedPath, MaskedUser, MeetingCheckFields, PanicOrigin,
-    PanicThreadKind, KNOWN_UI_COMMANDS, LINE_VERSION, MAX_TEXT_CHARS,
+    is_safe_bundle_asset, sanitize_app_source_file, sanitize_text, stable_fields, DebugLog,
+    LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind, KNOWN_UI_COMMANDS, LINE_VERSION,
+    MAX_TEXT_CHARS,
 };
 use kiroscribe_core::error::{api_error_message, redact_api_keys, CoreError, REDACTED_API_KEY};
 use kiroscribe_core::meeting_record::{
@@ -401,14 +401,14 @@ proptest! {
             safe_browser_exe(&arbitrary_input)
         );
 
-        // 6. sanitize_url_host は資格情報・パス・クエリ・フラグメントと非 HTTP(S) を除き、Zoom サブドメインを伏せる。
+        // 6. ホスト名の欄に URL 全体が混入した場合は、認証情報などを残さない。
         let secret_url = format!(
             "https://{username}:secretpass@{zoom_sub}.zoom.us:8443/j/12345?pwd=sk-secret999#frag"
         );
-        let host = sanitize_url_host(&secret_url);
-        prop_assert_eq!(host.as_deref(), Some("*.zoom.us"));
-        prop_assert_eq!(sanitize_url_host(&format!("file:///C:/Users/{username}/secret.txt")), None);
-        prop_assert_eq!(sanitize_url_host("javascript:alert(1)"), None);
+        prop_assert_eq!(safe_host(&secret_url), "other");
+        let file_url = format!("file:///C:/Users/{username}/secret.txt");
+        prop_assert_eq!(safe_host(&file_url), "other");
+        prop_assert_eq!(safe_host("javascript:alert(1)"), "other");
     }
 }
 
@@ -929,7 +929,7 @@ proptest! {
         browser_b.processes[0].tabs[0].frames[0].notified_at_ms = notified_b;
 
         let fields_a = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -985,7 +985,7 @@ proptest! {
 
         // 3. stable_fields は最上位 changed・経過秒・confirmingMs・notifiedAtMs の変化で変わらない（LOG-005）。
         let fields_b = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -1008,7 +1008,7 @@ proptest! {
         let mut changed_mics_diff = changed_mics.clone();
         changed_mics_diff[0].start = "999999".to_string();
         let fields_c = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -1185,9 +1185,5 @@ proptest! {
             prop_assert!(panic_val["fields"].get("line").is_none());
             prop_assert!(panic_val["fields"].get("col").is_none());
         }
-
-        // MaskedPath / MaskedUser は元の値を一切出さない。
-        prop_assert_eq!(MaskedPath::from_path(&canary_msg).to_string(), "<path>");
-        prop_assert_eq!(MaskedUser::from_name(&username).to_string(), "<user>");
     }
 }
