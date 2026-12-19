@@ -437,16 +437,17 @@ struct SharedPeriod {
 struct LogRow<'a> {
     log: &'a SlackLog,
     at_ms: i64,
-    /// 共有の参加の終了を反映した状態の行では `None`。
-    periods: Option<&'a [SharedPeriod]>,
+    periods: &'a [SharedPeriod],
+    local: bool,
 }
 
 impl LogRow<'_> {
     fn period(&self, other: Option<&SlackInstall>) -> Option<&SharedPeriod> {
         let owner = self.log.install.as_ref()?;
-        self.periods?.iter().find(|period| {
+        self.periods.iter().find(|period| {
             let pair = [&SlackInstall::Regular, &period.package];
-            pair.contains(&owner)
+            !self.local
+                && pair.contains(&owner)
                 && other.map_or(!period.uncertain, |other| {
                     other != owner && pair.contains(&other)
                 })
@@ -458,12 +459,11 @@ impl LogRow<'_> {
         let (Some(install), Some(owner)) = (&process.install, &self.log.install) else {
             return true;
         };
+        // 専用ログを一度も見つけていない版は、別の版との共有が終わっても通常版の場所に書く。
+        let unfound = || self.periods.iter().all(|p| p.package != *install);
         install == owner
+            || *owner == SlackInstall::Regular && unfound()
             || self.period(Some(install)).is_some_and(|p| !p.uncertain)
-            || *owner == SlackInstall::Regular
-                && self
-                    .periods
-                    .is_some_and(|all| all.iter().all(|p| p.package != *install))
     }
 
     fn start(&self, processes: &[SlackProcess], previous: Option<i64>) -> Option<i64> {
@@ -1031,13 +1031,14 @@ impl SlackWatcher {
         LogRow {
             log,
             at_ms,
-            periods: Some(&self.shared_periods),
+            periods: &self.shared_periods,
+            local: false,
         }
     }
 
     fn state_row<'a>(&'a self, log: &'a SlackLog) -> Option<LogRow<'a>> {
         let mut row = self.row(log, log.state_at_ms?);
-        row.periods = row.periods.filter(|_| log.local_state.is_none());
+        row.local = log.local_state.is_some();
         Some(row)
     }
 
@@ -7108,9 +7109,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (86, false)]);
     }
 
-    // [MTG-050][MTG-051]
-    #[test]
-    fn overlapping_periods_after_a_rollback_do_not_share_the_end_again() {
+    fn join_after_clock_rollback(ended_at: i64) -> Installs {
         let mut s = Installs::running(&[REGULAR, STORE]);
         s.capture = true;
         s.write(REGULAR, &[]);
@@ -7122,13 +7121,20 @@ mod tests {
         s.now = -2;
         fs::remove_file(s.path(STORE)).unwrap();
         s.to(26);
-        s.write(STORE, &[("huddleState NOT_STARTED,", 28)]);
+        s.write(STORE, &[("huddleState NOT_STARTED,", ended_at)]);
         s.to(32);
         s.mic = false;
         s.running[1].1 = Some(29);
         s.to(100);
         s.mic = true;
         s.write(STORE, &[("sh_room_join,", 100)]);
+        s
+    }
+
+    // [MTG-050][MTG-051]
+    #[test]
+    fn overlapping_periods_after_a_rollback_do_not_share_the_end_again() {
+        let mut s = join_after_clock_rollback(28);
         s.to(220);
         s.leave(STORE);
         s.to(260);
@@ -7215,5 +7221,31 @@ mod tests {
         s.to(10);
         assert_eq!(s.slack.view().huddle_state, None);
         assert!(s.events.is_empty());
+    }
+
+    // [MTG-049][MTG-050]
+    #[test]
+    fn an_old_msix_log_does_not_hide_a_store_join_in_the_regular_log() {
+        let mut s = Installs::running(&[STORE]);
+        let packages = s.root.path().join("local/Packages");
+        let old = package_log(&packages.join("com.tinyspeck.slackdesktop_fedc765432109"));
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let row = row_at(&s, -300_000, "huddleState STARTED,");
+        fs::write(&old, row + "\n").unwrap();
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 0)]);
+        s.to(10);
+        s.join(REGULAR, false);
+        s.to(60);
+        s.leave(REGULAR);
+        s.to(100);
+        assert_eq!(s.events, [(16, true), (80, false)]);
+    }
+
+    // [MTG-050][MTG-051]
+    #[test]
+    fn a_delayed_end_inside_a_second_period_stays_local() {
+        let mut s = join_after_clock_rollback(19);
+        s.to(140);
+        assert_eq!(s.events[2..], [(106, true)]);
     }
 }
