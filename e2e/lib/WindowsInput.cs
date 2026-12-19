@@ -1,6 +1,7 @@
 // Windows PowerShell 5.1 から呼び出す、E2E 用の Windows API。
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -15,6 +16,7 @@ public static class KiroscribeWindow {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
 
   static bool Visible(IntPtr hwnd, uint pid) {
     uint owner;
@@ -27,13 +29,18 @@ public static class KiroscribeWindow {
       throw new InvalidOperationException("SetThreadDpiAwarenessContext");
   }
 
+  public static bool FitsWidth(int width, int maxWidth, uint dpi) {
+    // 幅は物理ピクセル、上限は 96 DPI を基準とする論理ピクセル。
+    return dpi != 0 && width <= maxWidth * dpi / 96.0;
+  }
+
   public static IntPtr Find(uint pid, string title, int maxWidth) {
     IntPtr target = IntPtr.Zero;
     bool completed = EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
       RECT r;
       if (!Visible(hwnd, pid) || !GetWindowRect(hwnd, out r)) return true;
       int width = r.Right - r.Left;
-      if (width > maxWidth || (width <= 16 && r.Bottom - r.Top <= 16)) return true;
+      if (!FitsWidth(width, maxWidth, GetDpiForWindow(hwnd)) || (width <= 16 && r.Bottom - r.Top <= 16)) return true;
       if (!String.IsNullOrEmpty(title)) {
         var name = new StringBuilder(title.Length + 2);
         GetWindowText(hwnd, name, name.Capacity);
@@ -78,27 +85,31 @@ public static class KiroscribeMouse {
     Release(Int32.Parse(saved[0]), Int32.Parse(saved[1]));
   }
 
+  public static void Log(Stopwatch timer, string stage) {
+    Console.Error.WriteLine("{0} ms: {1}", timer.ElapsedMilliseconds, stage);
+  }
+
   // 強制終了でも親プロセスから復元できるよう、操作前に座標を保存する。
-  public static void Drag(int x, int y, int dx, int dy) {
+  public static void Drag(int x, int y, int dx, int dy, Stopwatch timer) {
     POINT p;
     if (!GetCursorPos(out p)) throw new Win32Exception();
     File.WriteAllLines(state + ".tmp", new[] { p.X.ToString(), p.Y.ToString() });
     File.Move(state + ".tmp", state);
     try {
-      Console.Error.WriteLine("SetCursorPos");
+      Log(timer, "SetCursorPos");
       Move(x, y);
       Thread.Sleep(200);
-      Console.Error.WriteLine("LEFTDOWN");
+      Log(timer, "LEFTDOWN");
       mouse_event(0x0002u, 0, 0, 0, UIntPtr.Zero);
       Thread.Sleep(200);
       for (int i = 1; i <= 20; i++) {
-        Console.Error.WriteLine("Drag {0}/20", i);
+        Log(timer, "Drag " + i + "/20");
         Move(x + Convert.ToInt32(dx * i / 20.0), y + Convert.ToInt32(dy * i / 20.0));
         Thread.Sleep(30);
       }
       Thread.Sleep(200);
     } finally {
-      Console.Error.WriteLine("LEFTUP / Restore");
+      Log(timer, "LEFTUP / Restore");
       Release(p.X, p.Y);
     }
   }

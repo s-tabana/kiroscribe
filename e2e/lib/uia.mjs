@@ -1,10 +1,8 @@
-// Windows の UI オートメーション（画面の部品を外から読み、操作する OS の仕組み）で、アプリが出した OS の画面を確かめる。
-// WebDriver が届かない画面（アプリが起動しきる前に出すダイアログなど）を、利用者が見るとおりに読む・押すために使う。
-//
-// Windows PowerShell（5.1。.NET Framework の UI オートメーションのライブラリが使える）から呼ぶ。Windows でだけ使える。
+// Windows PowerShell 5.1 で WebDriver が操作できない画面を確かめる。
+// ダイアログやトレイの部品は UI オートメーションで取得する。
+// ドラッグ前後の位置は WindowsInput.cs の Windows API で取得する。
 
-import { spawnSync } from "node:child_process";
-import { runDrag } from "./windows-input.mjs";
+import { runDrag, runStep } from "./windows-input.mjs";
 
 const PRELUDE = `
 $ErrorActionPreference = 'Stop'
@@ -35,16 +33,12 @@ function Is-Shown($el) {
 `;
 
 function powershell(script, env) {
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + script], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 60_000,
-    env: { ...process.env, ...env },
-  });
-  if (result.status !== 0) {
-    throw new Error(`UI オートメーションに失敗しました（終了コード ${result.status}）: ${result.stderr || result.stdout}`);
-  }
-  return result.stdout.trim();
+  return runStep(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + script],
+    { ...process.env, ...env },
+    60_000,
+  );
 }
 
 /**
@@ -307,29 +301,30 @@ foreach ($w in $windows) {
 }
 
 /**
- * プロセスのウィンドウのうち、幅が maxWidth 以下のもの（ポップアップなど）を、本物のマウスで
- * 左上から (grabX, grabY) の所をつかんで (dx, dy) だけドラッグする。動かす前と後の位置を返す: { before, after }（[左, 上, 幅, 高さ]）
+ * 幅が maxWidth 論理ピクセル以下のウィンドウを本物のマウスでドラッグする。
+ * 左上からの位置 (grabX, grabY) と移動量 (dx, dy) は物理ピクセルで指定する。
+ * before と after は移動前後の [左, 上, 幅, 高さ] を物理ピクセルで返す。
  */
 export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY = 16, dx = -200, dy = -150 } = {}) {
   const out = runDrag(
     `
 $targetPid = [int]$env:KIROSCRIBE_UIA_PID
-[Console]::Error.WriteLine('EnumWindows')
+[KiroscribeMouse]::Log($timer, 'EnumWindows')
 $target = [KiroscribeWindow]::Find($targetPid, $env:KIROSCRIBE_TITLE, [int]$env:KIROSCRIBE_MAX_WIDTH)
 if ($target -eq [IntPtr]::Zero) { 'null'; exit 0 }
-[Console]::Error.WriteLine('GetWindowRect (before)')
+[KiroscribeMouse]::Log($timer, 'GetWindowRect (before)')
 $before = [KiroscribeWindow]::ReadRect($target, $targetPid)
 $x = $before[0] + [int]$env:KIROSCRIBE_GRAB_X; $y = $before[1] + [int]$env:KIROSCRIBE_GRAB_Y
 $dx = [int]$env:KIROSCRIBE_DX; $dy = [int]$env:KIROSCRIBE_DY
-[Console]::Error.WriteLine('GetCursorPos')
-[KiroscribeMouse]::Drag($x, $y, $dx, $dy)
-[Console]::Error.WriteLine('Wait after release')
+[KiroscribeMouse]::Log($timer, 'GetCursorPos')
+[KiroscribeMouse]::Drag($x, $y, $dx, $dy, $timer)
+[KiroscribeMouse]::Log($timer, 'Wait after release')
 Start-Sleep -Milliseconds 500
-[Console]::Error.WriteLine('GetWindowRect (after)')
+[KiroscribeMouse]::Log($timer, 'GetWindowRect (after)')
 $after = [KiroscribeWindow]::ReadRect($target, $targetPid)
-[Console]::Error.WriteLine('ConvertTo-Json')
+[KiroscribeMouse]::Log($timer, 'ConvertTo-Json')
 ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; after = $after })
-[Console]::Error.WriteLine('PowerShell exit')
+[KiroscribeMouse]::Log($timer, 'PowerShell exit')
 `,
     {
       KIROSCRIBE_UIA_PID: String(pid),
