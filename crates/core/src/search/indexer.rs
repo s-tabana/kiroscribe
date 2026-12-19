@@ -3,7 +3,7 @@
 //! 索引への読み書きは、1 本の作業用のスレッドだけが行う。画面の操作と録音は止めない。
 //! 相棒がオフのあいだは、索引を作らず、見張りもしない（オフにしたときは、索引の中身を消す）。
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::extract::{extract_within, Extracted};
 use super::store::{erase_marker, index_files, is_search_suspended, remove_index_files, resume_search, stamp_of_file, suspend_search, Binding, Hit, NoteDoc, NoteHit, SearchIndex};
 use super::walk::{is_online_only, is_outside, FileEntry, FileId, Limits, Place, Root};
+use crate::debug_log::{DebugLog, IndexFileOp, LogEvent};
 use crate::time::now_ms;
 
 /// 見張れないフォルダ（ネットワークのドライブなど）を見直す間隔。
@@ -26,7 +27,7 @@ pub const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 /// 変更の知らせが途切れずに届き続けても、最初の知らせからこの時間がたったら反映する。
 pub const MAX_CHANGE_DELAY: Duration = Duration::from_secs(10);
-/// 索引のファイルを消せず、中身も空にできなかったときに、消し直す間隔。
+/// 索引の書き込みや消去を再試行する間隔。
 pub const PURGE_RETRY: Duration = Duration::from_secs(60);
 
 /// 見直しの間隔。
@@ -36,7 +37,7 @@ pub struct Intervals {
     pub poll: Duration,
     /// 見張っているフォルダそのものがあるかを確かめる間隔
     pub root_check: Duration,
-    /// 索引を消せなかったときに、消し直す間隔
+    /// 索引の書き込みや消去を再試行する間隔
     pub purge_retry: Duration,
 }
 
@@ -172,6 +173,7 @@ enum Message {
     NoteChanged(String),
     /// ノートが削除された
     RemoveNote(String),
+    SetDebugLog(DebugLog),
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -194,6 +196,8 @@ struct Shared {
     notes_cleared: u64,
     /// 索引の行が原本より古いかもしれないノート（読む・書くのに失敗した。入れ直せるまで検索に出さない）
     unsynced_notes: HashSet<String>,
+    /// 書き込めなかった資料をフォルダごとに記録する。再試行で反映できるまで検索から外す。
+    file_retry: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// 索引を開けず、行を消せていないフォルダ（消し終えるまで検索に出さない）
     hidden_folders: HashSet<PathBuf>,
     folders: Vec<SearchFolder>,
@@ -324,6 +328,7 @@ impl Indexer {
             notes_stale: false,
             notes_cleared: 0,
             unsynced_notes: HashSet::new(),
+            file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
             folders: Vec::new(),
             generation: 0,
@@ -391,6 +396,7 @@ impl Worker {
             unverified: HashSet::new(),
             last_retry: Instant::now(),
             last_note_retry: Instant::now(),
+            last_file_retry: Instant::now(),
             last_reopen: Instant::now(),
             reopen_pending: false,
             // 前回の起動で、索引を検索から外せないまま終わっていたら、消し終えるまで検索せずに消し直す
@@ -407,6 +413,7 @@ impl Worker {
             queue_generation: 0,
             list_pending: None,
             note_retry: BTreeSet::new(),
+            debug_log: None,
             index_path,
         }
     }
@@ -514,6 +521,11 @@ impl Indexer {
         self.inner.shared.lock().unwrap().status.clone()
     }
 
+    /// 資料の索引の作業用スレッドが使うデバッグ用のログを設定する。
+    pub fn set_debug_log(&self, log: DebugLog) {
+        let _ = self.inner.tx.send(Message::SetDebugLog(log));
+    }
+
     /// 過去のノートの索引を作るかを決め、ノートの索引を空にする。戻り値は、入れ直しの世代。
     /// 作るなら、作業用のスレッドが、原本（[`Indexer::set_note_source`]）からすべてのノートを 1 件ずつ読んで入れる。
     /// 同じ鍵の中で世代を進めるので、空にし終えるまで、前の世代の行は検索に出ない。
@@ -573,7 +585,7 @@ impl Indexer {
     ) -> (Vec<Hit>, Vec<NoteHit>) {
         // 接続の鍵を持ってからオンかを読む（オフにする処理が接続を閉じたあとに、開き直さないように）
         let mut reader = self.inner.reader.lock().unwrap();
-        let (enabled, notes, exclude, scope) = {
+        let (enabled, notes, exclude, scope, exclude_files) = {
             let shared = self.inner.shared.lock().unwrap();
             let mut exclude: Vec<String> = shared.removed_notes.iter().cloned().collect();
             exclude.extend(shared.unsynced_notes.iter().cloned());
@@ -588,12 +600,13 @@ impl Indexer {
                 .filter(|f| !shared.hidden_folders.contains(Path::new(&f.path)))
                 .filter_map(|f| Some((f.path.clone(), f.place.as_ref()?.binding_key())))
                 .collect();
-            (shared.enabled, notes, exclude, scope)
+            let exclude_files: Vec<PathBuf> = shared.file_retry.values().flatten().cloned().collect();
+            (shared.enabled, notes, exclude, scope, exclude_files)
         };
         let Some(index) = self.read_index(&mut reader, enabled) else {
             return (Vec::new(), Vec::new());
         };
-        let hits = index.search_in(terms, &scope, limit).unwrap_or_default();
+        let hits = index.search_in_excluding(terms, &scope, &exclude_files, limit).unwrap_or_default();
         let note_hits = if notes { index.search_notes_by(terms, &exclude, limit, note_key).unwrap_or_default() } else { Vec::new() };
         (hits, note_hits)
     }
@@ -634,6 +647,7 @@ impl Indexer {
         let shared = self.inner.shared.lock().unwrap();
         let current = shared.folders.iter().find(|current| current.path == folder.path)?.place.as_ref()?;
         if shared.hidden_folders.contains(root.path())
+            || shared.file_retry.get(root.path()).is_some_and(|files| files.contains(path))
             || !current.same_registration(place)
             || !current.admits_place(&opened)
         {
@@ -749,6 +763,7 @@ struct Worker {
     unverified: HashSet<PathBuf>,
     last_retry: Instant,
     last_note_retry: Instant,
+    last_file_retry: Instant,
     last_reopen: Instant,
     /// 索引を開けなかった（書き込みのロック・容量不足・版の移行の失敗など。壊れてはいない）。開き直す間隔で開き直し、
     /// 開けたら一覧と照らし合わせて読み直す（ファイルは消さない）
@@ -775,6 +790,7 @@ struct Worker {
     list_pending: Option<u64>,
     /// 読めなかった・書けなかったノート（読み直す間隔で、原本から読み直す。そのあいだは検索に出さない）
     note_retry: BTreeSet<String>,
+    debug_log: Option<DebugLog>,
 }
 
 /// 探すフォルダの行を、どの実体から読むかの記録（足したときの実体と、開いたフォルダの識別子）。
@@ -862,6 +878,9 @@ impl Worker {
         let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
         let mut pending_since: Option<Instant> = None;
         let mut watch_failed = false;
+        let mut handled_generation = self.generation();
+        let mut file_retries = VecDeque::new();
+        let mut retried_files_changed = false;
         // 最後に変更の知らせを受けた時刻（知らせが途切れて CHANGE_DEBOUNCE たったら反映する）
         let mut last_change = Instant::now();
         loop {
@@ -872,6 +891,7 @@ impl Worker {
                     || !self.pending_removals.is_empty()
                     || self.notes_clear_pending
                     || !self.note_retry.is_empty()
+                    || !self.shared.lock().unwrap().file_retry.is_empty()
                     || self.list_pending.is_some()
                     || self.reopen_pending =>
                 {
@@ -880,8 +900,8 @@ impl Worker {
                 None => self.intervals.root_check.min(self.intervals.poll),
                 Some(since) => CHANGE_DEBOUNCE.saturating_sub(last_change.elapsed()).min(MAX_CHANGE_DELAY.saturating_sub(since.elapsed())),
             };
-            // 入れ直しの途中のノートがあれば待たずに 1 件ずつ読む（届いた命令・知らせは、そのあいだにも受ける）
-            let timeout = if self.note_queue.is_empty() { timeout } else { Duration::ZERO };
+            // 待機中のノートと再試行する資料は 1 件ずつ処理し、その間に命令と通知を受ける。
+            let timeout = if self.note_queue.is_empty() && file_retries.is_empty() { timeout } else { Duration::ZERO };
             let received = rx.recv_timeout(timeout);
             if matches!(received, Ok(Message::Rescan | Message::WatchFailed | Message::Changed(_))) {
                 last_change = Instant::now();
@@ -916,21 +936,28 @@ impl Worker {
                     self.remove_note(id);
                     false
                 }
+                Ok(Message::SetDebugLog(log)) => {
+                    self.debug_log = Some(log);
+                    false
+                }
                 Ok(Message::Command(generation, command)) => {
                     // 命令は、どれもフォルダをすべて調べ直して見張り直すか、索引を消す
                     pending.clear();
                     pending_since = None;
                     watch_failed = false;
+                    file_retries.clear();
+                    retried_files_changed = false;
                     // オフにする・作り直す命令は、出したときに検索用の接続を止めている。処理を終えたら戻す
                     let release = matches!(command, Command::Disable | Command::Rebuild);
                     self.handle(generation, command);
+                    handled_generation = generation;
                     if release {
                         self.unblock_reader();
                     }
                     false
                 }
                 // 知らせが途切れたか、最初の知らせから MAX_CHANGE_DELAY たったら反映する
-                // （ノートを読むために待たずに戻ったときは、まだ反映しない）
+                // （ノートや再試行する資料を読むために待たずに戻ったときは、まだ反映しない）
                 Err(RecvTimeoutError::Timeout) => pending_since
                     .is_none_or(|since| last_change.elapsed() >= CHANGE_DEBOUNCE || since.elapsed() >= MAX_CHANGE_DELAY),
             };
@@ -995,6 +1022,22 @@ impl Worker {
                 self.last_poll = Instant::now();
                 let folders: BTreeSet<PathBuf> = self.polled.iter().chain(self.incomplete.iter()).cloned().collect();
                 self.apply_changes(folders);
+            }
+            if file_retries.is_empty() && self.last_file_retry.elapsed() >= self.intervals.purge_retry {
+                file_retries = self.files_to_retry(handled_generation);
+            }
+            if let Some((root, path)) = file_retries.pop_front() {
+                let changes = self.changes;
+                if self.retry_file(&root, &path, handled_generation) {
+                    file_retries.retain(|(folder, _)| folder != &root);
+                }
+                retried_files_changed |= self.changes != changes;
+                if file_retries.is_empty() {
+                    self.last_file_retry = Instant::now();
+                    if std::mem::take(&mut retried_files_changed) {
+                        self.emit(handled_generation, IndexState::Ready, (0, 0), true, Some(now_ms()));
+                    }
+                }
             }
         }
     }
@@ -1371,6 +1414,7 @@ impl Worker {
     /// 索引の中身を消し、ファイルも消す。消せなかったら、あとで消し直す。
     fn purge(&mut self) {
         self.block_reader();
+        self.shared.lock().unwrap().file_retry.clear();
         self.purge_files();
         self.unblock_reader();
         if self.erasure == Erasure::Erased {
@@ -1435,7 +1479,11 @@ impl Worker {
         self.unblock_reader();
         if reset {
             self.notes_erased();
-            self.shared.lock().unwrap().hidden_folders.clear();
+            {
+                let mut shared = self.shared.lock().unwrap();
+                shared.hidden_folders.clear();
+                shared.file_retry.clear();
+            }
             if self.suspended {
                 self.resume();
             }
@@ -1537,14 +1585,12 @@ impl Worker {
         };
         // 行も記録もないと確かめられたときだけ、消すものがないとする（読めなければ消しにいく）
         if matches!(index.stored_rows(folder), Ok(0)) && matches!(index.binding(folder), Ok(None)) {
-            self.unverified.remove(folder);
-            self.shared.lock().unwrap().hidden_folders.remove(folder);
+            self.folder_erased(folder);
             return true;
         }
         match index.remove_folder(folder) {
             Ok(()) => {
-                self.unverified.remove(folder);
-                self.shared.lock().unwrap().hidden_folders.remove(folder);
+                self.folder_erased(folder);
                 self.changes += 1;
                 true
             }
@@ -1555,6 +1601,13 @@ impl Worker {
                 false
             }
         }
+    }
+
+    fn folder_erased(&mut self, folder: &Path) {
+        self.unverified.remove(folder);
+        let mut shared = self.shared.lock().unwrap();
+        shared.hidden_folders.remove(folder);
+        shared.file_retry.remove(folder);
     }
 
     /// フォルダの行を、出どころを確かめられないものにする（検索に出さない）。
@@ -1637,7 +1690,7 @@ impl Worker {
             let rows = index.stored_rows(root).unwrap_or(0);
             match index.rebind(root, &binding_of(&place, opened.id())) {
                 Ok(()) => {
-                    self.unverified.remove(root);
+                    self.folder_erased(root);
                     if rows > 0 {
                         self.changes += 1;
                     }
@@ -1665,21 +1718,27 @@ impl Worker {
         *total += walked.files.len();
         let Some(index) = self.index.as_ref() else { return true };
         let known = index.known_files(root).unwrap_or_default();
+        let failed = self.shared.lock().unwrap().file_retry.get(root).cloned().unwrap_or_default();
         let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
         // 中を読めなかったフォルダのファイルは、消えたとみなさない（読めるようになったら調べ直す）
         let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
-        let mut removals = known.keys().filter(|p| !found.contains(p) && !kept(p)).cloned().collect();
+        let mut removals = known
+            .keys()
+            .chain(failed.iter().filter(|p| !known.contains_key(*p)))
+            .filter(|p| !found.contains(p) && !kept(p))
+            .cloned()
+            .collect();
         if self.stale(generation) {
             return false;
         }
-        self.flush_file_removals(&mut removals);
+        self.flush_file_removals(root, &mut removals);
         for file in &walked.files {
             if self.stale(generation) {
                 return false;
             }
             let unchanged = known.get(&file.path) == Some(&stamp_of_file(file));
-            if all || !unchanged {
-                self.index_file_content(&opened, file, &mut removals);
+            if all || !unchanged || failed.contains(&file.path) {
+                self.index_file_content(&opened, file, &mut removals, generation);
             }
             *done += 1;
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
@@ -1687,7 +1746,7 @@ impl Worker {
         if self.stale(generation) {
             return false;
         }
-        self.flush_file_removals(&mut removals);
+        self.flush_file_removals(root, &mut removals);
         true
     }
 
@@ -1817,7 +1876,6 @@ impl Worker {
     /// 個別のファイルの変更を反映する。再走査が必要なパスがあれば、反映前に false を返す。
     fn apply_files(&mut self, opened: &Root, paths: &[&PathBuf], generation: u64) -> bool {
         let limits = self.limits;
-        let root = opened.path();
         let Some(index) = self.index.as_ref() else { return false };
         let mut files = Vec::new();
         let mut removals = Vec::new();
@@ -1847,58 +1905,165 @@ impl Worker {
                 }
             }
         }
+        self.apply_file_updates(opened, &files, removals, generation) && !paths.is_empty()
+    }
+
+    fn apply_file_updates(&mut self, opened: &Root, files: &[FileEntry], mut removals: Vec<PathBuf>, generation: u64) -> bool {
+        let root = opened.path();
         if self.stale(generation) {
             return false;
         }
         // 名前変更などで届いた追加の上限を判定する前に、削除を反映する。
-        self.flush_file_removals(&mut removals);
-        for file in &files {
+        self.flush_file_removals(root, &mut removals);
+        for file in files {
             if self.stale(generation) {
                 return false;
             }
             let known = self.index.as_ref().and_then(|index| index.stamp(&file.path).ok()).flatten();
-            if known == Some(stamp_of_file(file)) {
+            if known == Some(stamp_of_file(file))
+                && !self.shared.lock().unwrap().file_retry.get(root).is_some_and(|paths| paths.contains(&file.path))
+            {
                 continue;
             }
             if known.is_none() {
-                self.flush_file_removals(&mut removals);
+                self.flush_file_removals(root, &mut removals);
                 let files = self.index.as_ref().and_then(|index| index.count_folder(root).ok());
-                if files.unwrap_or(0) >= limits.max_files {
+                if files.unwrap_or(0) >= self.limits.max_files {
                     self.truncated.insert(root.to_path_buf());
                     continue;
                 }
             }
-            self.index_file_content(opened, file, &mut removals);
+            self.index_file_content(opened, file, &mut removals, generation);
         }
         if self.stale(generation) {
             return false;
         }
-        self.flush_file_removals(&mut removals);
-        !paths.is_empty()
+        self.flush_file_removals(root, &mut removals);
+        true
     }
 
-    fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>) {
-        if let Some(content) = read_content(opened, file, self.limits.max_bytes) {
-            self.flush_file_removals(removals);
-            if let Some(index) = self.index.as_ref() {
-                let _ = index.upsert(opened.path(), file, &content);
-            }
-            self.changes += 1;
-        } else {
+    fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>, generation: u64) {
+        let content = read_content(opened, file, self.limits.max_bytes);
+        if self.stale(generation) {
+            return;
+        }
+        let Some(content) = content else {
             // 調べたあとで、フォルダの範囲の外に替わった。
             removals.push(file.path.clone());
+            return;
+        };
+        let root = opened.path();
+        self.flush_file_removals(root, removals);
+        let Some(index) = self.index.as_ref() else { return };
+        let paths = std::slice::from_ref(&file.path);
+        match index.upsert(root, file, &content) {
+            Ok(()) => {
+                self.changes += 1;
+                self.finish_file_writes(root, paths);
+            }
+            Err(err) => self.queue_file_retry(root, paths, IndexFileOp::Upsert, &err),
         }
     }
 
-    fn flush_file_removals(&mut self, paths: &mut Vec<PathBuf>) {
+    fn flush_file_removals(&mut self, root: &Path, paths: &mut Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         if let Some(index) = self.index.as_ref() {
-            let _ = index.remove_paths(paths);
-            self.changes += 1;
+            match index.remove_paths(paths) {
+                Ok(removed) => {
+                    self.changes += u64::from(removed > 0);
+                    self.finish_file_writes(root, paths);
+                }
+                Err(err) => self.queue_file_retry(root, paths, IndexFileOp::Remove, &err),
+            }
         }
         paths.clear();
+    }
+
+    fn queue_file_retry(&mut self, root: &Path, paths: &[PathBuf], op: IndexFileOp, err: &crate::CoreError) {
+        let added = {
+            let mut shared = self.shared.lock().unwrap();
+            if shared.file_retry.is_empty() {
+                self.last_file_retry = Instant::now();
+            }
+            let pending = shared.file_retry.entry(root.to_path_buf()).or_default();
+            let before = pending.len();
+            pending.extend(paths.iter().cloned());
+            pending.len() > before
+        };
+        if let Some(log) = self.debug_log.as_ref().filter(|_| added) {
+            log.record(LogEvent::IndexFileWriteFailed { op, diagnostic: err.diagnostic() });
+        }
+    }
+
+    fn finish_file_writes(&self, root: &Path, paths: &[PathBuf]) {
+        let mut shared = self.shared.lock().unwrap();
+        if let Some(pending) = shared.file_retry.get_mut(root) {
+            for path in paths {
+                pending.remove(path);
+            }
+            if pending.is_empty() {
+                shared.file_retry.remove(root);
+            }
+        }
+    }
+
+    /// この回に再試行するパスを集める。再試行でも失敗したパスは、次の回で取り出す。
+    fn files_to_retry(&self, generation: u64) -> VecDeque<(PathBuf, PathBuf)> {
+        let shared = self.shared.lock().unwrap();
+        if self.suspended || !shared.enabled || shared.generation != generation {
+            return VecDeque::new();
+        }
+        shared.file_retry.iter().flat_map(|(root, paths)| paths.iter().map(move |path| (root.clone(), path.clone()))).collect()
+    }
+
+    /// ファイルの現在の状態を確かめて反映する。フォルダの残りをこの回に処理しない場合は true を返す。
+    fn retry_file(&mut self, root: &Path, path: &Path, generation: u64) -> bool {
+        let pending = {
+            let shared = self.shared.lock().unwrap();
+            shared.enabled && shared.generation == generation && shared.file_retry.get(root).is_some_and(|paths| paths.contains(path))
+        };
+        if !pending {
+            return false;
+        }
+        if self.suspended || self.missing.contains(root) {
+            return true;
+        }
+        let Some(place) = self.place_of(root) else { return true };
+        let Some(opened) = self.open_root(root) else {
+            if self.unplaced.contains(root) && !self.stale(generation) {
+                self.unwatch(root);
+                self.set_aside_unplaced(root);
+                self.emit(generation, IndexState::Ready, (0, 0), true, None);
+            }
+            return true;
+        };
+        // フォルダの実体が替わったときは、フォルダを調べ直す処理で反映する。
+        if self.stale(generation) || !self.is_bound(root, &place, opened.id()) {
+            return true;
+        }
+        match opened.stat_watched(path) {
+            Ok(None) => {
+                // Windows でパスの表記を確かめられなければ、フォルダから実際の名前を取り直す。
+                drop(opened);
+                let (mut done, mut total) = (0, 0);
+                if self.scan_folder(root, false, generation, &mut done, &mut total) {
+                    self.emit(generation, IndexState::Ready, (0, 0), true, None);
+                }
+                return true;
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => (),
+            Ok(Some(_)) | Err(_) => match opened.inspect(path, self.limits) {
+                Some(file) => {
+                    self.apply_file_updates(&opened, &[file], Vec::new(), generation);
+                }
+                None => {
+                    self.apply_file_updates(&opened, &[], vec![path.to_path_buf()], generation);
+                }
+            },
+        }
+        false
     }
 
     /// フォルダの変更を見張る。見張れないフォルダは、見直す一覧に入れる。
@@ -1911,7 +2076,11 @@ impl Worker {
             }
         };
         // フォルダの中のリンクの先は見張らない（範囲の外の変更を受けない）
-        let config = notify::Config::default().with_follow_symlinks(false);
+        // 資料の読み取りによる通知を除き、書き込み後に閉じたときの通知を受ける。
+        use notify::EventKindMask;
+        let config = notify::Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
         self.watcher = <notify::RecommendedWatcher as notify::Watcher>::new(handler, config).ok();
         self.watched.clear();
         // 足したときの実体を記録していないフォルダは、見張らず、見直さない（選び直すまで読まない）
@@ -1972,14 +2141,16 @@ impl Worker {
             self.open_index();
         }
         let index = if enabled { self.index.as_ref() } else { None };
+        let file_retry = self.shared.lock().unwrap().file_retry.clone();
         let rows: Vec<FolderStatus> = folders
             .iter()
             .map(|folder| {
                 let root = PathBuf::from(&folder.path);
+                let excluded = file_retry.get(&root).into_iter().flatten().map(PathBuf::as_path);
                 FolderStatus {
                     path: folder.path.clone(),
                     no_content: folder.no_content,
-                    files: index.and_then(|i| i.count_folder(&root).ok()).unwrap_or(0),
+                    files: index.and_then(|i| i.count_folder_excluding(&root, excluded).ok()).unwrap_or(0),
                     missing: enabled && self.missing.contains(&root),
                     truncated: enabled && self.truncated.contains(&root),
                     unconfirmed: folder.place.is_none() || (enabled && self.unplaced.contains(&root)),
@@ -2716,6 +2887,7 @@ mod tests {
             notes_stale: false,
             notes_cleared: 0,
             unsynced_notes: HashSet::new(),
+            file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
             folders: Vec::new(),
             generation,
@@ -2764,6 +2936,232 @@ mod tests {
         while !check() {
             assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした");
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn file_retry_intervals() -> Intervals {
+        Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) }
+    }
+
+    // [IDX-035]
+    #[test]
+    fn file_write_retries_without_rescanning_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let failing = root.join("a.txt");
+        let other = root.join("b.txt");
+        std::fs::write(&failing, "再試行試験").unwrap();
+        std::fs::write(&other, "別の資料").unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        SearchIndex::open(&path).unwrap().close().unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_file BEFORE INSERT ON docs
+             WHEN NEW.file_name = 'a.txt' BEGIN SELECT RAISE(ABORT, '試験用の書き込み失敗'); END;",
+        ).unwrap();
+
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let (tx, rx) = channel();
+        let mut worker = Worker::new(path.clone(), Limits::default(), file_retry_intervals(), state, Arc::default(), Arc::new(|_| {}), tx.clone());
+        // タイマーによる再試行を確認するため、ファイル監視は開始せずに初回の走査を実行する。
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let index = SearchIndex::open_existing(&path).unwrap();
+        let search = |term: &str| index.search(&[term.to_string()], 8).unwrap();
+        assert!(search("再試行試験").is_empty());
+        assert_eq!(search("別の資料")[0].path, other);
+
+        // フォルダを走査した場合だけ、索引から削除した別の資料が再登録される。
+        index.remove_path(&other).unwrap();
+        conn.execute_batch("DROP TRIGGER reject_file;").unwrap();
+        let thread = std::thread::spawn(move || worker.run(rx));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let hits = loop {
+            let hits = search("再試行試験");
+            if !hits.is_empty() || Instant::now() >= deadline {
+                break hits;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        tx.send(Message::Shutdown).unwrap();
+        thread.join().unwrap();
+        assert_eq!(hits.len(), 1, "失敗した資料が検索に出る");
+        assert_eq!(hits[0].path, failing);
+        assert!(search("別の資料").is_empty());
+    }
+
+    // [IDX-035]
+    #[test]
+    fn persistent_file_write_failure_allows_other_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let failing = root.join("a.txt");
+        let other = root.join("b.txt");
+        let folder = SearchFolder::register(&root).unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        std::fs::write(&failing, "共通 以前の内容").unwrap();
+        {
+            let state = shared(true, 1);
+            state.lock().unwrap().folders = vec![folder.clone()];
+            let mut seed = worker(path.clone(), state, Arc::default());
+            assert!(seed.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(2)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attempts (id INTEGER);
+             CREATE TRIGGER reject_file BEFORE INSERT ON docs WHEN NEW.file_name = 'a.txt' BEGIN
+                 INSERT INTO attempts VALUES (NULL);
+                 SELECT RAISE(FAIL, '試験用の書き込み失敗');
+             END;",
+        ).unwrap();
+        std::fs::write(&failing, "共通 書き込めない資料の新しい内容").unwrap();
+        std::fs::write(&other, "共通 別の資料").unwrap();
+
+        let indexer = Indexer::spawn_with_intervals(path, Limits::default(), file_retry_intervals(), |_| {});
+        indexer.enable(vec![folder]);
+        wait_until("索引の作成が完了", || indexer.status().state == IndexState::Ready);
+        assert_eq!(indexer.status().files, 1);
+        let hits = indexer.search(&["共通".into(), "a.txt".into()], None, 1).0;
+        assert_eq!(hits[0].path, other, "古い行を除いてから検索結果の件数を絞る");
+        assert!(indexer.file_to_open(&failing).is_none());
+        wait_until("書き込みを再試行", || conn.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get::<_, i64>(0)).unwrap() >= 2);
+
+        std::fs::write(&other, "別の資料を更新しました").unwrap();
+        wait_until("別の資料の変更を反映", || indexer.search(&["資料を更新しました".into()], None, 8).0.len() == 1);
+        assert_eq!(indexer.status().state, IndexState::Ready);
+        assert!(indexer.search(&["書き込めない資料".into()], None, 8).0.is_empty());
+        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    }
+
+    // [IDX-035][LOG-009]
+    #[test]
+    fn file_write_failure_log_omits_path_and_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sample-folder");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("sample-name.txt"), "sample document text").unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        SearchIndex::open(&path).unwrap().close().unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "CREATE TRIGGER reject_file BEFORE INSERT ON docs BEGIN
+                 SELECT RAISE(ABORT, 'sample-folder/sample-name.txt: sample document text');
+             END;",
+        ).unwrap();
+
+        let log = DebugLog::open(dir.path().join("logs")).unwrap();
+        let indexer = Indexer::spawn(path, |_| {});
+        indexer.set_debug_log(log.clone());
+        indexer.enable(vec![SearchFolder::register(&root).unwrap()]);
+        wait_until("索引の作成が完了", || indexer.status().state == IndexState::Ready);
+        let raw = std::fs::read_to_string(&log.files()[0]).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(line["event"], "companion.index.write_failed");
+        assert_eq!(line["fields"], serde_json::json!({ "op": "upsert", "kind": "constraint", "sqliteCode": 1811 }));
+        for private in ["sample-folder", "sample-name.txt", "sample document text"] {
+            assert!(!raw.contains(private));
+        }
+        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    }
+
+    // [IDX-035]
+    #[test]
+    fn file_retries_handle_changes_deletions_and_recreated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let updated = root.join("a.txt");
+        let removed = root.join("b.txt");
+        let recreated = root.join("c.txt");
+        let other_removal = root.join("d.txt");
+        for path in [&updated, &removed, &recreated, &other_removal] {
+            std::fs::write(path, "以前の内容").unwrap();
+        }
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let conn = rusqlite::Connection::open(&worker.index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_update BEFORE INSERT ON docs BEGIN SELECT RAISE(ABORT, '試験'); END;
+             CREATE TRIGGER reject_deletion BEFORE DELETE ON docs BEGIN SELECT RAISE(ABORT, '試験'); END;",
+        ).unwrap();
+        std::fs::write(&updated, "最初の更新の内容").unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        std::fs::remove_file(&recreated).unwrap();
+        std::fs::remove_file(&other_removal).unwrap();
+        let changed = BTreeSet::from([updated.clone(), removed.clone(), recreated.clone(), other_removal.clone()]);
+        worker.apply_changes(changed.clone());
+        assert_eq!(state.lock().unwrap().file_retry[&root], changed);
+        assert_eq!(state.lock().unwrap().status.files, 0);
+
+        std::fs::write(&updated, "もう一度更新した資料の内容").unwrap();
+        std::fs::write(&recreated, "新しく作成した資料の内容").unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER reject_update;
+             DROP TRIGGER reject_deletion;
+             CREATE TRIGGER reject_one_deletion BEFORE DELETE ON docs WHEN OLD.file_name = 'b.txt'
+             BEGIN SELECT RAISE(ABORT, '試験'); END;",
+        ).unwrap();
+        for (folder, path) in worker.files_to_retry(1) {
+            worker.retry_file(&folder, &path, 1);
+        }
+        let index = worker.index.as_ref().unwrap();
+        assert!(index.contains(&removed).unwrap());
+        assert!(!index.contains(&other_removal).unwrap());
+        assert_eq!(state.lock().unwrap().file_retry[&root], BTreeSet::from([removed.clone()]));
+
+        conn.execute_batch("DROP TRIGGER reject_one_deletion;").unwrap();
+        worker.retry_file(&root, &removed, 1);
+
+        let index = worker.index.as_ref().unwrap();
+        assert!(!index.contains(&removed).unwrap());
+        assert!(index.search(&["以前の内容".into(), "最初の更新".into()], 8).unwrap().is_empty());
+        assert_eq!(index.search(&["もう一度更新".into()], 8).unwrap()[0].path, updated);
+        assert_eq!(index.search(&["新しく作成".into()], 8).unwrap()[0].path, recreated);
+        assert!(state.lock().unwrap().file_retry.is_empty());
+        assert_eq!(index.count_folder(&root).unwrap(), 2);
+    }
+
+    // [IDX-035]
+    #[test]
+    fn file_retries_end_when_folders_are_removed_or_the_index_is_reset() {
+        for command in [Command::SetFolders(Vec::new()), Command::Disable, Command::Rebuild] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("資料");
+            std::fs::create_dir(&root).unwrap();
+            let failing = root.join("a.txt");
+            std::fs::write(&failing, "再試行予定の資料").unwrap();
+            let state = shared(true, 1);
+            state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+            let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+            worker.open_index().unwrap();
+            let conn = rusqlite::Connection::open(&worker.index_path).unwrap();
+            conn.execute_batch("CREATE TRIGGER reject_file BEFORE INSERT ON docs BEGIN SELECT RAISE(ABORT, '試験'); END;").unwrap();
+            assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+            assert!(state.lock().unwrap().file_retry[&root].contains(&failing));
+            conn.execute_batch("DROP TRIGGER reject_file;").unwrap();
+            drop(conn);
+
+            {
+                let mut shared = state.lock().unwrap();
+                shared.generation += 1;
+                match command {
+                    Command::SetFolders(_) => shared.folders.clear(),
+                    Command::Disable => shared.enabled = false,
+                    _ => (),
+                }
+            }
+            worker.retry_file(&root, &failing, 1);
+            assert!(!worker.index.as_ref().unwrap().contains(&failing).unwrap());
+            let rebuilding = matches!(command, Command::Rebuild);
+            worker.handle(2, command);
+            assert!(state.lock().unwrap().file_retry.is_empty());
+            if let Some(index) = worker.index.as_ref() {
+                assert_eq!(index.contains(&failing).unwrap(), rebuilding);
+            }
         }
     }
 

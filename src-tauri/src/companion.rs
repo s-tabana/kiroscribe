@@ -271,6 +271,9 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     };
     #[cfg(not(windows))]
     let indexer = Indexer::spawn(index_path, on_status);
+    if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
+        indexer.set_debug_log((*log).clone());
+    }
     if settings.companion {
         indexer.enable(folders);
     } else {

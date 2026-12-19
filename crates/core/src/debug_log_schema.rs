@@ -1277,6 +1277,10 @@ pub enum LogEvent {
         op: AiOperation,
         diagnostic: ErrorDiagnostic,
     },
+    IndexFileWriteFailed {
+        op: IndexFileOp,
+        diagnostic: ErrorDiagnostic,
+    },
     CompanionSuggested,
     CompanionStopped {
         reason: CompanionStopReason,
@@ -1448,6 +1452,14 @@ pub enum CompanionWindowTrigger {
     AppQuit,
 }
 
+/// 資料の索引への書き込み操作（`companion.index.write_failed` の `op`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexFileOp {
+    Upsert,
+    Remove,
+}
+
 /// 相棒のウィンドウを作成できなかった失敗の分類（`companion.window.failed` の `kind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1541,6 +1553,7 @@ impl LogEvent {
             | Self::TranscriptionFailed { .. }
             | Self::AiFailed { .. }
             | Self::CompanionFailed { .. }
+            | Self::IndexFileWriteFailed { .. }
             | Self::CompanionWindowFailed { .. }
             | Self::CompanionWindowProtection {
                 status: ContentProtectionStatus::Failed,
@@ -1615,6 +1628,7 @@ impl LogEvent {
             Self::CompanionStarted { .. } => "companion.started",
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
+            Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
             Self::CompanionSuggested => "companion.suggested",
             Self::CompanionStopped { .. } => "companion.stopped",
             Self::CompanionWindowState { .. } => "companion.window.state",
@@ -2122,6 +2136,10 @@ impl LogEvent {
                     fields.insert("osError".into(), json!(code));
                 }
             }
+            Self::IndexFileWriteFailed { op, diagnostic } => {
+                fields.insert("op".into(), json!(op));
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
                 fields.insert("reason".into(), json!(reason));
@@ -2437,6 +2455,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.started"
             | "companion.finished"
             | "companion.failed"
+            | "companion.index.write_failed"
             | "companion.suggested"
             | "companion.stopped"
             | "companion.window.state"
@@ -2808,6 +2827,10 @@ fn validate_event_fields(
                 copy_i32(raw, &mut out, "sqliteCode");
                 copy_i32(raw, &mut out, "osError");
             }
+        }
+        "companion.index.write_failed" => {
+            copy_typed::<IndexFileOp>(raw, &mut out, "op");
+            copy_diagnostic(raw, &mut out, "kind");
         }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");

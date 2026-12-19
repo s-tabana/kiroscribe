@@ -112,6 +112,12 @@ pub fn stamp_of_file(file: &FileEntry) -> Stamp {
     (file.modified, file.size, file.online_only)
 }
 
+/// SQLite の引数の上限に収まるよう、パス一覧を JSON の引数 1 つにまとめる。
+fn paths_json<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<String> {
+    let paths: Vec<_> = paths.into_iter().map(Path::to_string_lossy).collect();
+    Ok(serde_json::to_string(&paths)?)
+}
+
 fn stamp_of(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Stamp> {
     Ok((row.get::<_, i64>(at)?, row.get::<_, i64>(at + 1)? as u64, row.get::<_, bool>(at + 2)?))
 }
@@ -356,24 +362,21 @@ impl SearchIndex {
     }
 
     pub fn remove_path(&self, path: &Path) -> Result<()> {
-        self.conn.execute("DELETE FROM docs WHERE path = ?1", [path.to_string_lossy()])?;
-        Ok(())
+        self.remove_paths(&[path]).map(|_| ())
     }
 
     /// 複数のファイルの行を、1 つの書き込みで消す。
-    pub(super) fn remove_paths(&self, paths: &[PathBuf]) -> Result<()> {
+    pub(super) fn remove_paths(&self, paths: &[impl AsRef<Path>]) -> Result<usize> {
         match paths {
-            [] => return Ok(()),
-            [path] => return self.remove_path(path),
+            [] => return Ok(0),
+            [path] => return Ok(self.conn.execute("DELETE FROM docs WHERE path = ?1", [path.as_ref().to_string_lossy()])?),
             _ => {}
         }
-        // パスの一覧を 1 つの引数で渡し、件数が SQL の引数の上限を超えてもまとめて消す。
-        let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
-        let paths = serde_json::to_string(&paths)?;
+        let paths = paths_json(paths.iter().map(AsRef::as_ref))?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        Self::delete_docs(&tx, "path IN (SELECT value FROM json_each(?1))", &paths)?;
+        let removed = Self::delete_docs(&tx, "path IN (SELECT value FROM json_each(?1))", &paths)?;
         tx.commit()?;
-        Ok(())
+        Ok(removed)
     }
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
@@ -410,7 +413,7 @@ impl SearchIndex {
         Ok(())
     }
 
-    fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<()> {
+    fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<usize> {
         // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
         let merge: bool = tx.query_row(
             &format!("WITH sizes AS NOT MATERIALIZED (
@@ -428,7 +431,7 @@ impl SearchIndex {
             // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
             tx.execute("INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)", [])?;
         }
-        tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
+        let removed = tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
         if merge {
             // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
             tx.execute_batch(
@@ -436,7 +439,7 @@ impl SearchIndex {
                  INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 1);",
             )?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// フォルダの行を、出どころを確かめられないものにする（検索に出さない。行は、あとで消す）。
@@ -489,9 +492,14 @@ impl SearchIndex {
 
     /// フォルダの、検索に出す行の数（出どころを確かめられない行は数えない）。
     pub fn count_folder(&self, folder: &Path) -> Result<usize> {
+        self.count_folder_excluding(folder, std::iter::empty())
+    }
+
+    pub(super) fn count_folder_excluding<'a>(&self, folder: &Path, excluded: impl IntoIterator<Item = &'a Path>) -> Result<usize> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)",
-            [folder.to_string_lossy()],
+            "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)
+             AND path NOT IN (SELECT value FROM json_each(?2))",
+            params![folder.to_string_lossy(), paths_json(excluded)?],
             |row| row.get::<_, i64>(0),
         )? as usize)
     }
@@ -530,17 +538,21 @@ impl SearchIndex {
     /// 消去待ちの索引（[`suspend_search`]）と、索引のファイルを消す前に開いた接続からは、何も返さない
     /// （開き直した接続で検索する）。
     pub fn search(&self, terms: &[String], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, None, limit)
+        self.search_scoped(terms, None, &[], limit)
     }
 
     /// [`SearchIndex::search`] と同じく探し、`scope` のフォルダの行だけを返す。`scope` は、いま登録しているフォルダと、
     /// その足したときの実体（索引の記録 `bindings.place` と同じ形）の組。記録の実体が一致するフォルダの行だけを、
     /// 件数を絞る前に選ぶ（外したフォルダ・別の実体を同じパスに登録し直したフォルダの古い行で、上限を埋めないように）。
     pub fn search_in(&self, terms: &[String], scope: &[(String, String)], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, Some(scope), limit)
+        self.search_in_excluding(terms, scope, &[], limit)
     }
 
-    fn search_scoped(&self, terms: &[String], scope: Option<&[(String, String)]>, limit: usize) -> Result<Vec<Hit>> {
+    pub(super) fn search_in_excluding(&self, terms: &[String], scope: &[(String, String)], excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
+        self.search_scoped(terms, Some(scope), excluded, limit)
+    }
+
+    fn search_scoped(&self, terms: &[String], scope: Option<&[(String, String)]>, excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
         // 検索を終えるまで、索引のファイルを消させない
         let epochs = EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = self.path.as_deref() {
@@ -571,20 +583,24 @@ impl SearchIndex {
         };
         let scope = scope.unwrap_or_default();
         let query_parameter = n + 2 * scope.len() + 1;
+        let excluded_parameter = query_parameter + 1;
         // FTS5 で絞ってから、元の列で一致と順位を確かめる。同順位の行はフォルダ索引の順を保つ。
         let sql = format!(
             "SELECT path, folder, title, file_name, body, name_only, modified, matched, named FROM (
                SELECT id, path, folder, title, file_name, body, name_only, modified, ({matched}) AS matched, ({named}) AS named
                FROM docs_fts CROSS JOIN docs ON docs.id = docs_fts.rowid
                WHERE docs_fts MATCH ?{query_parameter} AND folder IN ({bound})
+                 AND docs.path NOT IN (SELECT value FROM json_each(?{excluded_parameter}))
              ) WHERE matched > 0 ORDER BY matched DESC, named DESC, modified DESC, folder, id LIMIT {limit}"
         );
         let query = substring::query(&terms);
+        let excluded = paths_json(excluded.iter().map(PathBuf::as_path))?;
         let values: Vec<&str> = terms
             .iter()
             .map(String::as_str)
             .chain(scope.iter().flat_map(|(folder, place)| [folder.as_str(), place.as_str()]))
             .chain(std::iter::once(query.as_str()))
+            .chain(std::iter::once(excluded.as_str()))
             .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
