@@ -66,7 +66,11 @@ struct PendingStart {
 }
 
 impl PendingStart {
-    fn is_expired(&self, now: i64) -> bool {
+    fn is_expired(&mut self, now: i64) -> bool {
+        if now < self.asked_at_ms {
+            self.asked_at_ms = now;
+            return false;
+        }
         now.saturating_sub(self.asked_at_ms) >= CONFIRM_TIMEOUT_MS
     }
 }
@@ -345,12 +349,16 @@ impl MeetingState {
     }
 
     fn expired_pending_confirm_id(&self, now: i64) -> Option<u64> {
-        let slot = self
+        let mut slot = self
             .pending_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        slot.filter(|pending| pending.is_expired(now))
-            .map(|pending| pending.id)
+        let pending = slot.as_mut()?;
+        if pending.is_expired(now) {
+            Some(pending.id)
+        } else {
+            None
+        }
     }
 
     #[cfg(all(test, feature = "e2e"))]
@@ -2756,21 +2764,46 @@ mod tests {
         assert!(!sup.is_suppressed(MeetingApp::Discord));
     }
 
-    /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、60 秒未満や時刻の巻き戻りでは期限切れにしない。
+    /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、
+    /// 時刻が巻き戻った場合は巻き戻りを検知した時刻を基準にして 60 秒後に期限切れにする。
     /// 60 秒の時間切れによる取り下げは、ポップアップの閉鎖と同じく同じ会議の再確認を抑止する対象に含める。
     // [POP-016][MTG-011][MTG-019]
     #[test]
     fn pending_start_expires_at_sixty_seconds_and_suppresses_reconfirm() {
-        let pending = PendingStart {
+        let mut pending = PendingStart {
             id: 1,
             app: MeetingApp::Discord,
             asked_at_ms: 10_000,
         };
-        assert!(!pending.is_expired(9_000), "時刻の巻き戻りでは期限切れにしない");
         assert!(!pending.is_expired(10_000));
         assert!(!pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS - 1));
         assert!(pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS));
         assert!(pending.is_expired(10_000 + CONFIRM_TIMEOUT_MS + 5_000));
+
+        // 時刻が巻き戻った場合は、巻き戻りを検知した時刻を基準にして 60 秒後に期限切れにする。
+        let state = MeetingState::default();
+        *state.pending_start.lock().unwrap() = Some(PendingStart {
+            id: 2,
+            app: MeetingApp::Discord,
+            asked_at_ms: 100_000,
+        });
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000),
+            None,
+            "時刻の巻き戻り直後は期限切れにしない"
+        );
+        assert_eq!(
+            state.pending_start.lock().unwrap().map(|p| p.asked_at_ms),
+            Some(9_000)
+        );
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000 + CONFIRM_TIMEOUT_MS - 1),
+            None
+        );
+        assert_eq!(
+            state.expired_pending_confirm_id(9_000 + CONFIRM_TIMEOUT_MS),
+            Some(2)
+        );
 
         assert_eq!(
             suppression_skip_reason(ConfirmWithdrawReason::Timeout),
