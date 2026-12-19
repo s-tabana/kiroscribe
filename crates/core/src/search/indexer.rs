@@ -420,6 +420,7 @@ impl Worker {
             pending_removals: BTreeSet::new(),
             notes_clear_pending: false,
             note_queue: VecDeque::new(),
+            note_queue_paused: false,
             queue_generation: 0,
             list_pending: None,
             note_retry: BTreeSet::new(),
@@ -824,6 +825,8 @@ struct Worker {
     notes_clear_pending: bool,
     /// 入れ直している途中の、まだ読んでいないノートの ID（`queue_generation` の世代のもの。1 件ずつ読む）
     note_queue: VecDeque<String>,
+    /// 作り直し中に索引全体に書き込めなかった。次の再試行まで残りのノートを読まない。
+    note_queue_paused: bool,
     /// 入れ直しを始めたノートの世代。走査中に受け付けた同じ世代の命令を二重に処理しない。
     queue_generation: u64,
     /// 一覧を読めず、入れ直しを始められていない世代（読み直す間隔で読み直す）
@@ -933,11 +936,8 @@ impl Worker {
                 None if self.erasure == Erasure::Pending
                     || !self.unverified.is_empty()
                     || self.suspended
-                    || !self.pending_removals.is_empty()
-                    || self.notes_clear_pending
-                    || !self.note_retry.is_empty()
+                    || self.notes_need_retry()
                     || !self.shared.lock().unwrap().file_retry.is_empty()
-                    || self.list_pending.is_some()
                     || self.reopen_pending =>
                 {
                     self.intervals.root_check.min(self.intervals.poll).min(self.intervals.purge_retry)
@@ -946,7 +946,8 @@ impl Worker {
                 Some(since) => CHANGE_DEBOUNCE.saturating_sub(last_change.elapsed()).min(MAX_CHANGE_DELAY.saturating_sub(since.elapsed())),
             };
             // 待機中のノートと再試行する資料は 1 件ずつ処理し、その間に命令と通知を受ける。
-            let timeout = if self.note_queue.is_empty() && file_retries.is_empty() { timeout } else { Duration::ZERO };
+            let note_ready = !self.note_queue.is_empty() && !self.note_queue_paused;
+            let timeout = if note_ready || !file_retries.is_empty() { Duration::ZERO } else { timeout };
             let received = rx.recv_timeout(timeout);
             if matches!(received, Ok(Message::Rescan | Message::WatchFailed | Message::Changed(_))) {
                 last_change = Instant::now();
@@ -1029,9 +1030,7 @@ impl Worker {
                 self.last_retry = Instant::now();
                 self.invalidate_all();
             }
-            if (!self.pending_removals.is_empty() || self.notes_clear_pending || !self.note_retry.is_empty() || self.list_pending.is_some())
-                && self.last_note_retry.elapsed() >= self.intervals.purge_retry
-            {
+            if self.notes_need_retry() && self.last_note_retry.elapsed() >= self.intervals.purge_retry {
                 self.retry_notes();
             }
             self.load_next_note();
@@ -1319,6 +1318,7 @@ impl Worker {
         self.notes_clear_pending = false;
         self.note_retry.clear();
         self.note_queue.clear();
+        self.note_queue_paused = false;
         self.queue_generation = 0;
         self.list_pending = None;
         let mut shared = self.shared.lock().unwrap();
@@ -1328,6 +1328,9 @@ impl Worker {
     }
 
     fn load_next_note(&mut self) {
+        if self.note_queue_paused {
+            return;
+        }
         if let Some(id) = self.note_queue.pop_front() {
             self.load_note(&id, Some(self.queue_generation));
         }
@@ -1342,6 +1345,7 @@ impl Worker {
         }
         self.queue_generation = generation;
         self.note_queue.clear();
+        self.note_queue_paused = false;
         self.note_retry.clear();
         self.list_pending = None;
         self.shared.lock().unwrap().unsynced_notes.clear();
@@ -1434,6 +1438,9 @@ impl Worker {
             self.shared.lock().unwrap().unsynced_notes.remove(note_id);
         } else {
             if let Some(Err(err)) = stored {
+                if Self::index_write_blocked(err.diagnostic().kind) {
+                    self.pause_note_queue();
+                }
                 eprintln!("過去のノートを索引に入れられません（あとで入れ直します）: {err}");
             }
             self.note_retry.insert(note_id.to_string());
@@ -1452,15 +1459,31 @@ impl Worker {
         let removed = self.open_index().map(|index| index.remove_note(&note_id));
         if !matches!(removed, Some(Ok(()))) {
             if let Some(Err(err)) = removed {
+                if Self::index_write_blocked(err.diagnostic().kind) {
+                    self.pause_note_queue();
+                }
                 eprintln!("削除したノートを索引から消せません（あとで消し直します）: {err}");
             }
             self.pending_removals.insert(note_id);
         }
     }
 
+    fn pause_note_queue(&mut self) {
+        if !self.note_queue.is_empty() && self.shared.lock().unwrap().rebuild_generation.is_some() {
+            self.note_queue_paused = true;
+            self.last_note_retry = Instant::now();
+        }
+    }
+
+    fn notes_need_retry(&self) -> bool {
+        self.note_queue_paused || self.notes_clear_pending || self.list_pending.is_some()
+            || !self.pending_removals.is_empty() || !self.note_retry.is_empty()
+    }
+
     /// 読めなかったノートの一覧とノートを原本から読み直し、消せなかったノートと、空にできなかったノートの索引を、消し直す。
     fn retry_notes(&mut self) {
         self.last_note_retry = Instant::now();
+        self.note_queue_paused = false;
         if let Some(generation) = self.list_pending {
             self.list_notes(generation);
         }
@@ -1868,9 +1891,10 @@ impl Worker {
                 if shared.generation != generation {
                     return false;
                 }
-                shared.notes_generation
+                let rebuilding = all || shared.rebuild_generation.is_some();
+                (rebuilding && !self.suspended && self.file_writes_paused_at.is_none()).then_some(shared.notes_generation)
             };
-            if all && !self.suspended {
+            if let Some(notes_generation) = notes_generation {
                 // 作り直し中は、資料と並行して過去のノートも 1 件ずつ入れ直す。
                 self.reset_notes(notes_generation);
                 self.load_next_note();
@@ -2150,15 +2174,20 @@ impl Worker {
         paths.clear();
     }
 
-    fn queue_file_retry(&mut self, root: &Path, paths: &[PathBuf], op: IndexFileOp, err: &crate::CoreError) {
+    fn index_write_blocked(kind: crate::error::ErrorKind) -> bool {
         use crate::error::ErrorKind;
-        let added = self.defer_file_writes(root, paths);
-        let diagnostic = err.diagnostic();
-        if matches!(
-            diagnostic.kind,
+        matches!(
+            kind,
             ErrorKind::DiskFull | ErrorKind::ReadOnly | ErrorKind::DatabaseBusy | ErrorKind::DatabaseLocked
                 | ErrorKind::Io | ErrorKind::CannotOpen | ErrorKind::PermissionDenied | ErrorKind::DatabaseCorrupt | ErrorKind::NotADatabase
-        ) {
+        )
+    }
+
+    fn queue_file_retry(&mut self, root: &Path, paths: &[PathBuf], op: IndexFileOp, err: &crate::CoreError) {
+        let added = self.defer_file_writes(root, paths);
+        let diagnostic = err.diagnostic();
+        if Self::index_write_blocked(diagnostic.kind) {
+            self.pause_note_queue();
             self.file_writes_paused_at = Some((root.to_path_buf(), paths[0].clone()));
             self.last_file_retry = Instant::now();
         }
@@ -3533,37 +3562,56 @@ mod tests {
     // [IDX-011][IDX-017]
     #[test]
     fn rebuild_search_during_scan() {
-        check_rebuild_search(None);
+        check_rebuild_search(None, false);
     }
 
     // [IDX-011][IDX-017][IDX-027]
     #[test]
     fn rebuild_search_after_folder_change() {
-        check_rebuild_search(Some(true));
-        check_rebuild_search(Some(false));
+        check_rebuild_search(Some(true), false);
+        check_rebuild_search(Some(false), false);
     }
 
-    fn check_rebuild_search(add_folder: Option<bool>) {
+    // [IDX-011][IDX-017][IDX-027]
+    #[test]
+    fn rebuild_search_after_queued_folder_change() {
+        check_rebuild_search(Some(true), true);
+        check_rebuild_search(Some(false), true);
+    }
+
+    fn check_rebuild_search(add_folder: Option<bool>, before_start: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(INDEX_FILE_FOR_TEST);
         let folders = rebuild_folders(dir.path());
         let first = Path::new(&folders[0].path).join("a.txt");
         let second = Path::new(&folders[1].path).join("a.txt");
         let initial = if add_folder == Some(true) { &folders[..2] } else { &folders[..] };
+        std::fs::write(Path::new(&folders[2].path).join("b.txt"), "参考資料").unwrap();
         let (indexer, mut worker, rx) = queued_indexer(&path, initial);
         revise_files(&folders);
-        indexer.set_note_source(MemoryNotes::with(vec![note_doc("a", "出張費")]));
+        let mut notes = vec![note_doc("a", "出張費の精算")];
+        notes.extend((1..8).map(|i| note_doc(&i.to_string(), "精算")));
+        indexer.set_note_source(MemoryNotes::with(notes));
         indexer.rebuild().unwrap();
         indexer.set_notes(true);
+        if before_start {
+            indexer.set_folders(if add_folder == Some(true) { folders.to_vec() } else { folders[1..].to_vec() });
+        }
         let checked = Arc::new(Mutex::new(false));
         let seen = checked.clone();
+        let notes_at_start = Mutex::new(0);
+        let checked_second = Arc::new(Mutex::new(false));
+        let seen_second = checked_second.clone();
         let search = indexer.clone();
         worker.on_status = Arc::new(move |status| {
             if status.state == IndexState::Ready {
                 search.inner.tx.send(Message::Shutdown).unwrap();
                 return;
             }
+            let count_notes = || search.search(&["精算".into()], None, 8).1.len();
             if status.done == 0 {
+                // フォルダ変更の命令を受け取る間にもノートが入る。
+                *notes_at_start.lock().unwrap() = count_notes();
                 // 次の資料の進捗が通知の間引きにかからないようにする。
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -3591,13 +3639,63 @@ mod tests {
                     assert!(search.file_to_open(&first).is_none());
                 }
                 assert_eq!(search.search(&["出張費".into()], None, 8).1.len(), 1);
+                assert_eq!(count_notes(), *notes_at_start.lock().unwrap() + 1);
                 assert_eq!(search.inner.reader.lock().unwrap().blocks, 0);
                 *seen.lock().unwrap() = true;
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            if status.done == 2 {
+                assert!(erase_marker(&path).exists());
+                assert_eq!(count_notes(), *notes_at_start.lock().unwrap() + 2);
+                *seen_second.lock().unwrap() = true;
             }
         });
         worker.run(rx);
         assert!(*checked.lock().unwrap());
+        assert!(*checked_second.lock().unwrap());
         assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
+    }
+
+    // [IDX-011][IDX-017][IDX-035]
+    #[test]
+    fn rebuild_search_defers_notes_while_locked() {
+        // 全件を読み直す場合と、フォルダ変更後に変更のない資料だけが残った場合。
+        for (all, file_first) in [(true, true), (true, false), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE_FOR_TEST);
+            let root = dir.path().join("資料");
+            std::fs::create_dir(&root).unwrap();
+            for i in 0..8 {
+                std::fs::write(root.join(format!("{i}.txt")), "予算").unwrap();
+            }
+            let (indexer, mut worker, rx) = queued_indexer(&path, &[SearchFolder::register(&root).unwrap()]);
+            indexer.set_note_source(MemoryNotes::with((0..8).map(|i| note_doc(&i.to_string(), "精算")).collect()));
+            worker.reset_notes(indexer.set_notes(true));
+            if file_first {
+                indexer.set_recording_note(Some("0"));
+            }
+            // フォルダの登録とノートの一覧の取得が済んだ時点で、別の接続が書き込みを始める。
+            indexer.inner.shared.lock().unwrap().rebuild_generation = Some(1);
+            // 実行時間に依存しないように、SQLite がロック解除を待とうとした回数を数える。
+            let waits = worker.index.as_mut().unwrap().count_lock_waits();
+            let lock = rusqlite::Connection::open(&path).unwrap();
+            lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+            worker.build(1, all, worker.changes);
+            assert_eq!(indexer.status().state, IndexState::Ready);
+            worker.load_next_note();
+            assert_eq!(waits.try_iter().count(), usize::from(all) + usize::from(!file_first));
+            assert_eq!(worker.file_writes_paused_at.is_some(), all);
+            lock.execute_batch("ROLLBACK").unwrap();
+
+            worker.intervals = file_retry_intervals();
+            let thread = std::thread::spawn(move || worker.run(rx));
+            let expected = if file_first { 7 } else { 8 };
+            wait_for(&indexer, "資料と録音中を除くノートの再試行", |_| {
+                indexer.search(&["精算".into()], None, 8).1.len() == expected && indexer.search(&["予算".into()], None, 8).0.len() == 8
+            });
+            indexer.shutdown();
+            thread.join().unwrap();
+        }
     }
 
     // [IDX-011]

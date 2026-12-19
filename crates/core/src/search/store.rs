@@ -264,6 +264,16 @@ fn is_corrupt(err: &crate::CoreError) -> bool {
 
 impl SearchIndex {
     #[cfg(test)]
+    pub(super) fn count_lock_waits(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.conn.busy_handler(Some(move |_| {
+            tx.send(()).unwrap();
+            false
+        })).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
     pub(super) fn set_query_only(&self, enabled: bool) {
         self.conn.pragma_update(None, "query_only", enabled).unwrap();
     }
