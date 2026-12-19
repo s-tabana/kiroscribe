@@ -5532,7 +5532,12 @@ mod tests {
     // [IDX-001][IDX-012][IDX-027]
     #[test]
     fn folder_status_counts_reopen_on_retry() {
-        check_reopened_binding(|_, worker, _, _| worker.reopen());
+        check_reopened_binding(|_, worker, _, folders| {
+            worker.reopen();
+            // 全件の再走査を始める前に、以前の実体の資料を消しておく。
+            let index = worker.index.as_ref().unwrap();
+            assert_eq!(index.stored_rows(Path::new(&folders[1].path)).unwrap(), 0);
+        });
     }
 
     // [IDX-001][IDX-008][IDX-027]
