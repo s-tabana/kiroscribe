@@ -263,6 +263,12 @@ fn is_corrupt(err: &crate::CoreError) -> bool {
 }
 
 impl SearchIndex {
+    /// 資料の走査中にノートを再試行するときだけ、ロックの解除を待たない。
+    pub(super) fn set_lock_wait(&self, wait: bool) -> Result<()> {
+        self.conn.busy_timeout(if wait { BUSY_TIMEOUT } else { std::time::Duration::ZERO })?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn count_lock_waits(&mut self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
