@@ -2912,8 +2912,10 @@ mod tests {
         }
         let folder = dir.path().join("資料");
         std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join("連絡事項.txt"), "本文").unwrap();
-        let checkpoints = [(IndexState::Building, 0), (IndexState::Building, 1), (IndexState::Ready, 1)];
+        for i in 0..3 {
+            std::fs::write(folder.join(format!("{i}.txt")), "本文").unwrap();
+        }
+        let checkpoints = [(IndexState::Building, 0), (IndexState::Building, 1), (IndexState::Ready, 3)];
         let pending = checkpoints.map(|(state, _)| state).into_iter().peekable();
         let (paused_tx, paused_rx) = channel();
         let (resume_tx, resume_rx) = channel();

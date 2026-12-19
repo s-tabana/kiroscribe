@@ -995,7 +995,7 @@ fn when_rows_cannot_even_be_hidden_the_index_is_recreated() {
 /// [`SearchIndex::open`] は、索引のファイルがなければ作り、壊れていれば作り直すので、作業用のスレッドが作っている途中には使わない）。
 #[cfg(unix)]
 fn readable_hit(index_path: &Path, term: &str) -> bool {
-    if kiroscribe_core::search::store::erase_marker(index_path).exists() {
+    if kiroscribe_core::search::store::is_search_suspended(index_path) {
         return false;
     }
     let Ok(conn) = rusqlite::Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
@@ -1190,6 +1190,8 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
     wait_until(&indexer, "消去待ちの記録", INDEX_WAIT, |status| {
         status.revision > erasing.revision && kiroscribe_core::search::store::is_search_suspended(&index_path)
     });
+    // オフのまま消し直しに失敗した後も、検索が停止していることを確かめる。
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(indexer.status().state, IndexState::Erasing, "消し終えていない");
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "行を消せていない");
     assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "消せなければ、開いていた接続からも検索しない");
