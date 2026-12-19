@@ -485,6 +485,50 @@ describe("自動更新がオンのとき", () => {
 });
 
 describe("更新を始められないとき・失敗したとき", () => {
+  it("[UPD-008][UPD-015] 更新の失敗後に録音中に再試行するとサイドバーに録音停止の案内を優先して表示する", async () => {
+    const user = userEvent.setup();
+    const backend = updateBackend();
+    await backend.setApiKey("openai", "sk-test");
+    backend.simulateUpdate("0.3.0", { announce: true });
+    const reason = "更新をインストールできませんでした: ファイルを開けません";
+    const install = vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(reason);
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    const banner = within(await screen.findByRole("region", { name: "アプリの更新" }));
+    await user.click(banner.getByRole("button", { name: "更新" }));
+    expect(await banner.findByRole("alert")).toHaveTextContent(reason);
+
+    await user.click(screen.getByRole("button", { name: "録音を開始" }));
+    await waitFor(async () => expect((await backend.getRecordingStatus()).state).toBe("recording"));
+    await user.click(banner.getByRole("button", { name: "更新" }));
+    expect(banner.getByRole("alert")).toHaveTextContent("録音を停止してから更新してください");
+    expect(banner.queryByText(reason)).not.toBeInTheDocument();
+    expect(install).toHaveBeenCalledOnce();
+  });
+
+  it("[UPD-008][UPD-015] 設定画面から更新を始めるとサイドバーの録音停止の案内が消える", async () => {
+    const user = userEvent.setup();
+    const download = createUpdateDownloadController();
+    const backend = updateBackend({ updateDownload: download.handler });
+    await backend.setApiKey("openai", "sk-test");
+    backend.simulateUpdate("0.3.0", { announce: true });
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    await user.click(screen.getByRole("button", { name: "録音を開始" }));
+    const banner = within(await screen.findByRole("region", { name: "アプリの更新" }));
+    await user.click(banner.getByRole("button", { name: "更新" }));
+    const reason = "録音を停止してから更新してください";
+    expect(await banner.findByRole("alert")).toHaveTextContent(reason);
+    await act(async () => void (await backend.stopRecording()));
+
+    const section = await openAbout(user);
+    expect(banner.getByText(reason)).toBeInTheDocument();
+    await user.click(within(section).getByRole("button", { name: "更新して再起動" }));
+    expect(await banner.findByRole("progressbar")).toBeInTheDocument();
+    expect(banner.queryByText(reason)).not.toBeInTheDocument();
+    await act(async () => download.finish());
+  });
+
   it("[UPD-015] 確認ダイアログの表示中に版が変わっても失敗理由を両画面に残す", async () => {
     const user = userEvent.setup();
     const backend = updateBackend();

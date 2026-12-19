@@ -376,6 +376,8 @@ export interface AvailableUpdate {
 export type UpdatePhase = "idle" | "downloading" | "installing";
 
 export interface UpdateStatus {
+  /** アプリの起動ごとに 0 から始まり、状態が変わるたびに増える番号 */
+  revision: number;
   /** 見つかった新しい版（なければ null） */
   available: AvailableUpdate | null;
   /** 最後に確認できた時刻 */
@@ -389,6 +391,7 @@ export interface UpdateStatus {
 }
 
 export const NO_UPDATE: UpdateStatus = {
+  revision: 0,
   available: null,
   checkedAt: null,
   phase: "idle",

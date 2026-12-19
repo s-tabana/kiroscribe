@@ -403,9 +403,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let updateCheckError: string | null = null;
   const updateEvents = new Emitter<UpdateStatus>();
   const setUpdate = (next: UpdateStatus) => {
-    update = next;
-    updateEvents.emit({ ...next });
-    return { ...next };
+    const status = { ...next, revision: update.revision + 1 };
+    update = status;
+    updateEvents.emit({ ...status });
+    return { ...status };
   };
   let windowVisible = true;
   /** 自動で更新したあと、次にウィンドウを開いたときに知らせるバージョン */
