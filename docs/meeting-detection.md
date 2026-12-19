@@ -17,7 +17,7 @@ Windows での会議の自動検出の設計です。
 | 会議 | 信号 | 開始 | 終了 |
 | --- | --- | --- | --- |
 | ブラウザの会議 | Kiroscribe の拡張機能の通知 | 会議のサイトのタブで、マイクのトラックが使用中になる | タブのトラックがすべて終わる。タブを閉じるか、会議のサイトから移る。通知が途絶える |
-| Slack のデスクトップ版 | Slack のログ（参加・退出・`huddleState`）と、slack.exe の録音セッション | 参加の行（`sh_room_join`）があり、`huddleState` が `STARTED`（未取得のときは録音セッションが Active） | `huddleState` が `STARTED` でなくなる。退出の行（`huddleState` が `STARTED` で録音セッションが Active の間は除く）。slack.exe が終わる |
+| Slack のデスクトップ版 | Slack のログ（参加・退出・`huddleState`）と、slack.exe の録音セッション | 参加の行（`sh_room_join`）があり、`huddleState` が `STARTED`（未取得のときは録音セッションが Active） | `huddleState` が `STARTED` でなくなる（未取得のときは録音セッションが Active でなくなる）。退出の行（`huddleState` が `STARTED` で録音セッションが Active の間は除く）。slack.exe が終わる |
 | Zoom のデスクトップ版 | 会議の窓のクラス名と、マイクの使用 | どちらかがある | どちらも無くなる |
 | Teams・Discord のデスクトップ版 | マイクの使用 | 使用中になる | 使用が終わる |
 
@@ -245,14 +245,14 @@ Slack の API（`users.profile.get` の `huddle_state`）は使いません。
 ID を伏せた例です。
 
 ```text
+[11/28/26, 13:22:33:500] info: [HUDDLES] updateActiveHuddleReference huddleState STARTED, substate …, optimisticState …
 [11/28/26, 13:22:33:760] info: [HUDDLES] (T…) sh_room_join, channelId: C…, participants: 1
 [11/28/26, 13:40:26:408] info: [HUDDLES] (T…) sh_room_leave, channelId: C…, participants: 0
-[HUDDLES] updateActiveHuddleReference huddleState STARTED, substate …, optimisticState …
 ```
 
 - `[HUDDLES]` と `sh_room_join,` を含む行を、参加とする。
 - `[HUDDLES]` と `sh_room_leave,` を含む行を、退出とする。
-- `huddleState` の行は記録に残す。状態の名前は、参加中の判定に使う（退出の行のあとと、マイクの使用へ切り替えるときの参加中を含む）。`STARTED` のときだけ、ほかの条件と合わせて参加中を残す。
+- `huddleState` の行は記録に残す。状態の名前は、参加中の判定に使う（退出の行のあとと、マイクの使用へ切り替えるときの参加中を含む）。参加の行では、`STARTED` のとき、または `huddleState` が未取得で `slack.exe` の録音セッションが Active のときに参加中とする（退出の行のあとは、`STARTED` で録音セッションが Active の間だけ参加中を残す）。
 
 基準の PC の実測（2026-11-28）で、参加と退出の行は実際の操作の時刻と合いました。
 ほかのハドルの招待では、参加の行は出ませんでした。
@@ -273,6 +273,7 @@ ID を伏せた例です。
 調査のたびに、動いている `slack.exe` の起動時刻が参加の行と `huddleState` の行より前かを見ます。
 `slack.exe` が参加の行より前から動いていなければ、参加中にしません。
 `huddleState` の行の先頭の時刻が、動いている `slack.exe` の起動時刻以前（Slack の再起動より前）のときは、その `huddleState` を未取得として扱います。
+先頭に時刻が無い `huddleState` の行は、起動時刻と比べられないため未取得扱いにせず、再起動後の行として扱います。
 Slack が退出の行や状態の更新を書かずに終わっても、参加中のままにしたり、再起動後に古い `STARTED` で誤検出したりしないためです。
 
 `huddleState` が `STARTED` でないとき、録音セッションの信号が無いとき、一覧を開けたうえで `slack.exe` が Active でないときは、退出の行で参加中をやめます。

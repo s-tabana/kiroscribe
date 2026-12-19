@@ -1479,7 +1479,7 @@ mod tests {
         let log = folder.path().join(LOG_FILE_NAME);
 
         // 1. huddleState が未取得（None）の参加の行: 録音セッションが非 Active なら候補にしない、Active なら候補にする。
-        fs::write(&log, join_line_at("11/28/26, 09:30:01:000")).unwrap();
+        fs::write(&log, join_line_at("11/28/26, 13:10:01:000")).unwrap();
         let mut slack = watcher(folder.path());
         let no_state_idle = slack.poll_with_capture(0, false, Some(0), false);
         assert_eq!(no_state_idle.view.huddle_state, None);
@@ -1488,9 +1488,9 @@ mod tests {
 
         // 2. NOT_STARTED や PENDING が観測されている間の他人の参加の行は、録音セッションが Active でも候補にしない。
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(state_line_at("11/28/26, 09:30:05:000", "NOT_STARTED").as_bytes())
+        file.write_all(state_line_at("11/28/26, 13:10:05:000", "NOT_STARTED").as_bytes())
             .unwrap();
-        file.write_all(join_line_at("11/28/26, 09:30:06:000").as_bytes())
+        file.write_all(join_line_at("11/28/26, 13:10:06:000").as_bytes())
             .unwrap();
         drop(file);
         let not_started = slack.poll_with_capture(2_000, false, Some(0), true);
@@ -1499,7 +1499,7 @@ mod tests {
         assert!(!not_started.view.in_huddle_with_capture(true));
 
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(state_line_at("11/28/26, 09:30:10:000", "PENDING").as_bytes())
+        file.write_all(state_line_at("11/28/26, 13:10:10:000", "PENDING").as_bytes())
             .unwrap();
         drop(file);
         let pending = slack.poll_with_capture(4_000, false, Some(0), true);
@@ -1508,9 +1508,9 @@ mod tests {
 
         // 3. 後から本人が参加して STARTED になると、録音セッションが非 Active でも候補になる。
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(state_line_at("11/28/26, 09:30:15:000", "STARTED").as_bytes())
+        file.write_all(state_line_at("11/28/26, 13:10:15:000", "STARTED").as_bytes())
             .unwrap();
-        file.write_all(join_line_at("11/28/26, 09:30:16:000").as_bytes())
+        file.write_all(join_line_at("11/28/26, 13:10:16:000").as_bytes())
             .unwrap();
         drop(file);
         let joined = slack.poll_with_capture(6_000, false, Some(0), false);
@@ -1518,11 +1518,11 @@ mod tests {
 
         // 4. 本人の退出（SURVEY / NOT_STARTED + leave）のあとに他人の参加の行が出ても候補にしない。
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(state_line_at("11/28/26, 10:00:00:000", "SURVEY").as_bytes())
+        file.write_all(state_line_at("11/28/26, 13:20:00:000", "SURVEY").as_bytes())
             .unwrap();
-        file.write_all(leave_line_at("11/28/26, 10:00:01:000").as_bytes())
+        file.write_all(leave_line_at("11/28/26, 13:20:01:000").as_bytes())
             .unwrap();
-        file.write_all(join_line_at("11/28/26, 10:05:00:000").as_bytes())
+        file.write_all(join_line_at("11/28/26, 13:25:00:000").as_bytes())
             .unwrap();
         drop(file);
         let after_leave = slack.poll_with_capture(8_000, false, Some(0), false);
