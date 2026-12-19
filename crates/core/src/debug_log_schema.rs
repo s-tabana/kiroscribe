@@ -6,21 +6,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view, BrowserView};
+use crate::browser_signals::{
+    is_safe_extension_version, safe_browser_exe, safe_host, sanitize_browser_view, BrowserView,
+};
 use crate::companion::limits::AiOperation;
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
 };
 use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
-use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
+use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, SafeAppName, Verdict};
 use crate::mic_store::{
     safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
     UsageLog,
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
-use crate::settings::DEFAULT_TRANSCRIPTION_MODEL;
+use crate::settings::{
+    TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
+};
 use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackMode};
 use crate::transcribe::TranscriptDrop;
 use crate::transcript::Speaker;
@@ -105,6 +109,22 @@ pub fn safe_language(value: &str) -> &'static str {
 pub fn safe_transcription_model(value: &str) -> &'static str {
     match value.trim() {
         DEFAULT_TRANSCRIPTION_MODEL => DEFAULT_TRANSCRIPTION_MODEL,
+        _ => "other",
+    }
+}
+
+/// 接続先ごとの、ログ・`SafeSettings` に残す文字起こしモデルの分類。
+/// OpenAI は `gpt-transcribe`、OpenRouter は既定の `openai/gpt-transcribe` のみ残し、
+/// 自由入力の値（特に「その他」のモデル名）は常に `"other"` に置き換える。
+pub fn safe_transcription_model_for(
+    provider: TranscriptionProvider,
+    value: &str,
+) -> &'static str {
+    match (provider, value.trim()) {
+        (TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL) => DEFAULT_TRANSCRIPTION_MODEL,
+        (TranscriptionProvider::OpenRouter, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) => {
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+        }
         _ => "other",
     }
 }
@@ -717,8 +737,13 @@ pub enum AutoRecordSkipReason {
     AutoRecordOff,
     AlreadyRecording,
     AppQuit,
+    /// 旧版のログの読み込み互換用。現行は [`Self::NoApiKey`] を使う。
     NoOpenAiKey,
+    NoApiKey,
+    InvalidTranscriptionSettings,
     UserDeclined,
+    ConfirmSuppressed,
+    ConfirmTimedOut,
     NoteFailed,
     StartFailed,
 }
@@ -912,7 +937,7 @@ pub struct SlackLogFields {
 
 /// `meeting.check` を組み立てるための型付き入力。
 pub struct MeetingCheckFields<'a> {
-    pub mic_in_use: Vec<String>,
+    pub mic_in_use: Vec<SafeAppName>,
     pub verdict: Verdict,
     pub app: Option<MeetingApp>,
     pub phase: &'static str,
@@ -961,10 +986,10 @@ impl MeetingCheckPayload {
 impl MeetingCheckFields<'_> {
     /// 構造化された `meeting.check` の値を組み立て、アプリ名の正規化と値数の上限（1,024）を適用する。
     pub fn to_raw_value(&self) -> Value {
-        let mic_in_use: Vec<String> = self
+        let mic_in_use: Vec<&str> = self
             .mic_in_use
             .iter()
-            .map(|name| safe_recorded_app_name(name))
+            .map(SafeAppName::as_str)
             .collect();
         let usage = crate::mic_store::usage_fields(UsageLog {
             store: self.store,
@@ -1090,6 +1115,9 @@ pub enum LogEvent {
         had_panic: bool,
         had_session_ending: bool,
     },
+    SettingsMigrationFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     LogFileFull,
     LogVerboseStarted {
         until_ms: Option<i64>,
@@ -1164,12 +1192,16 @@ pub enum LogEvent {
         io_kind: Option<IoErrorKind>,
         os_error: Option<i32>,
     },
+    RecordingDevicesFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     RecordingStarted {
         note_id: SafeNoteId,
         auto: Option<MeetingApp>,
         mic_selected: bool,
         system_audio: bool,
         sources: Vec<Speaker>,
+        transcription_provider: TranscriptionProvider,
         transcription_model: &'static str,
         language: &'static str,
     },
@@ -1196,6 +1228,7 @@ pub enum LogEvent {
         finish_ms: i64,
         transcribed: i64,
         transcription_failed: i64,
+        transcription_retried: i64,
         transcription_total_ms: i64,
         transcription_max_ms: i64,
     },
@@ -1230,10 +1263,19 @@ pub enum LogEvent {
         ms: i64,
         chars: usize,
     },
+    TranscriptionRecovered {
+        note_id: SafeNoteId,
+        attempt: u32,
+        ms: i64,
+        bytes: usize,
+    },
     TranscriptionFailed {
         note_id: SafeNoteId,
         ms: i64,
         bytes: usize,
+        attempt: u32,
+        max_attempts: u32,
+        will_retry: bool,
         diagnostic: ErrorDiagnostic,
     },
     TranscriptionResult {
@@ -1532,10 +1574,12 @@ impl LogEvent {
             Self::AppStartFailed { .. }
             | Self::AppPanic { .. }
             | Self::AppPreviousExitMissing { .. }
+            | Self::SettingsMigrationFailed { .. }
             | Self::LogSubmitFailed { .. }
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
             | Self::UpdateInstallFailed { .. }
+            | Self::RecordingDevicesFailed { .. }
             | Self::RecordingStartFailed { .. }
             | Self::RecordingError { .. }
             | Self::TranscriptionFailed { .. }
@@ -1579,6 +1623,7 @@ impl LogEvent {
             Self::AppSessionEnding { .. } => "app.session_ending",
             Self::AppPanic { .. } => "app.panic",
             Self::AppPreviousExitMissing { .. } => "app.previous_exit_missing",
+            Self::SettingsMigrationFailed { .. } => "settings.migration_failed",
             Self::LogFileFull => "log.file.full",
             Self::LogVerboseStarted { .. } => "log.verbose.started",
             Self::LogVerboseStopped => "log.verbose.stopped",
@@ -1594,6 +1639,7 @@ impl LogEvent {
             Self::UpdateCheckFailed { .. } => "update.check_failed",
             Self::UpdateDownloadFailed { .. } => "update.download_failed",
             Self::UpdateInstallFailed { .. } => "update.install_failed",
+            Self::RecordingDevicesFailed { .. } => "recording.devices_failed",
             Self::RecordingStarted { .. } => "recording.started",
             Self::RecordingStartFailed { .. } => "recording.start_failed",
             Self::RecordingPaused { .. } => "recording.paused",
@@ -1606,6 +1652,7 @@ impl LogEvent {
             Self::RecordingCheckAnswered { .. } => "recording.check.answered",
             Self::TranscriptionStarted { .. } => "transcription.started",
             Self::TranscriptionFinished { .. } => "transcription.finished",
+            Self::TranscriptionRecovered { .. } => "transcription.recovered",
             Self::TranscriptionFailed { .. } => "transcription.failed",
             Self::TranscriptionResult { .. } => "transcription.result",
             Self::AiStarted { .. } => "ai.started",
@@ -1780,6 +1827,9 @@ impl LogEvent {
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
             }
+            Self::SettingsMigrationFailed { diagnostic } => {
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
             Self::LogFileFull | Self::LogBundleSaving => {}
             Self::LogVerboseStarted { until_ms } => {
                 fields.insert("until".into(), json!(until_ms.map(format_ms)));
@@ -1915,12 +1965,16 @@ impl LogEvent {
                     fields.insert("osError".into(), json!(code));
                 }
             }
+            Self::RecordingDevicesFailed { diagnostic } => {
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
             Self::RecordingStarted {
                 note_id,
                 auto,
                 mic_selected,
                 system_audio,
                 sources,
+                transcription_provider,
                 transcription_model,
                 language,
             } => {
@@ -1930,8 +1984,15 @@ impl LogEvent {
                 fields.insert("systemAudio".into(), json!(system_audio));
                 fields.insert("sources".into(), json!(sources));
                 fields.insert(
+                    "transcriptionProvider".into(),
+                    json!(transcription_provider),
+                );
+                fields.insert(
                     "transcriptionModel".into(),
-                    json!(safe_transcription_model(transcription_model)),
+                    json!(safe_transcription_model_for(
+                        transcription_provider,
+                        transcription_model
+                    )),
                 );
                 fields.insert("language".into(), json!(safe_language(language)));
             }
@@ -1965,6 +2026,7 @@ impl LogEvent {
                 finish_ms,
                 transcribed,
                 transcription_failed,
+                transcription_retried,
                 transcription_total_ms,
                 transcription_max_ms,
             } => {
@@ -1972,6 +2034,7 @@ impl LogEvent {
                 fields.insert("finishMs".into(), json!(finish_ms));
                 fields.insert("transcribed".into(), json!(transcribed));
                 fields.insert("transcriptionFailed".into(), json!(transcription_failed));
+                fields.insert("transcriptionRetried".into(), json!(transcription_retried));
                 fields.insert("transcriptionTotalMs".into(), json!(transcription_total_ms));
                 fields.insert("transcriptionMaxMs".into(), json!(transcription_max_ms));
             }
@@ -2049,15 +2112,32 @@ impl LogEvent {
                 fields.insert("ms".into(), json!(ms));
                 fields.insert("chars".into(), json!(chars));
             }
+            Self::TranscriptionRecovered {
+                note_id,
+                attempt,
+                ms,
+                bytes,
+            } => {
+                fields.insert("noteId".into(), json!(note_id.as_str()));
+                fields.insert("attempt".into(), json!(attempt));
+                fields.insert("ms".into(), json!(ms));
+                fields.insert("bytes".into(), json!(bytes));
+            }
             Self::TranscriptionFailed {
                 note_id,
                 ms,
                 bytes,
+                attempt,
+                max_attempts,
+                will_retry,
                 diagnostic,
             } => {
                 fields.insert("noteId".into(), json!(note_id.as_str()));
                 fields.insert("ms".into(), json!(ms));
                 fields.insert("bytes".into(), json!(bytes));
+                fields.insert("attempt".into(), json!(attempt));
+                fields.insert("maxAttempts".into(), json!(max_attempts));
+                fields.insert("willRetry".into(), json!(will_retry));
                 insert_diagnostic(&mut fields, "kind", diagnostic);
             }
             Self::TranscriptionResult {
@@ -2401,6 +2481,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "app.session_ending"
             | "app.panic"
             | "app.previous_exit_missing"
+            | "settings.migration_failed"
             | "log.file.full"
             | "log.verbose.started"
             | "log.verbose.stopped"
@@ -2416,6 +2497,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "update.check_failed"
             | "update.download_failed"
             | "update.install_failed"
+            | "recording.devices_failed"
             | "recording.started"
             | "recording.start_failed"
             | "recording.paused"
@@ -2428,6 +2510,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "recording.check.answered"
             | "transcription.started"
             | "transcription.finished"
+            | "transcription.recovered"
             | "transcription.failed"
             | "transcription.result"
             | "ai.started"
@@ -2584,6 +2667,9 @@ fn validate_event_fields(
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
         }
+        "settings.migration_failed" => {
+            copy_diagnostic(raw, &mut out, "kind");
+        }
         "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
         "log.verbose.started" | "log.verbose.stopped" | "log.verbose.ended" => {
             copy_opt_rfc3339(raw, &mut out, "until");
@@ -2662,6 +2748,9 @@ fn validate_event_fields(
             copy_typed::<IoErrorKind>(raw, &mut out, "ioKind");
             copy_i32(raw, &mut out, "osError");
         }
+        "recording.devices_failed" => {
+            copy_diagnostic(raw, &mut out, "kind");
+        }
         "recording.started" => {
             copy_note_id(raw, &mut out, "noteId");
             copy_opt_typed::<MeetingApp>(raw, &mut out, "auto");
@@ -2675,10 +2764,15 @@ fn validate_event_fields(
                     .collect();
                 out.insert("sources".into(), Value::Array(sources));
             }
+            copy_typed::<TranscriptionProvider>(raw, &mut out, "transcriptionProvider");
+            let provider = out
+                .get("transcriptionProvider")
+                .and_then(|v| serde_json::from_value::<TranscriptionProvider>(v.clone()).ok())
+                .unwrap_or(TranscriptionProvider::OpenAi);
             if let Some(model) = raw.get("transcriptionModel").and_then(Value::as_str) {
                 out.insert(
                     "transcriptionModel".into(),
-                    Value::String(safe_transcription_model(model).into()),
+                    Value::String(safe_transcription_model_for(provider, model).into()),
                 );
             }
             if let Some(lang) = raw.get("language").and_then(Value::as_str) {
@@ -2705,6 +2799,7 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "finishMs");
             copy_i64(raw, &mut out, "transcribed");
             copy_i64(raw, &mut out, "transcriptionFailed");
+            copy_i64(raw, &mut out, "transcriptionRetried");
             copy_i64(raw, &mut out, "transcriptionTotalMs");
             copy_i64(raw, &mut out, "transcriptionMaxMs");
         }
@@ -2764,10 +2859,19 @@ fn validate_event_fields(
             copy_i64(raw, &mut out, "ms");
             copy_u64(raw, &mut out, "chars");
         }
+        "transcription.recovered" => {
+            copy_note_id(raw, &mut out, "noteId");
+            copy_u32(raw, &mut out, "attempt");
+            copy_i64(raw, &mut out, "ms");
+            copy_u64(raw, &mut out, "bytes");
+        }
         "transcription.failed" => {
             copy_note_id(raw, &mut out, "noteId");
             copy_i64(raw, &mut out, "ms");
             copy_u64(raw, &mut out, "bytes");
+            copy_u32(raw, &mut out, "attempt");
+            copy_u32(raw, &mut out, "maxAttempts");
+            copy_bool(raw, &mut out, "willRetry");
             copy_diagnostic(raw, &mut out, "kind");
         }
         "transcription.result" => {
@@ -3025,11 +3129,7 @@ fn validate_meeting_check_fields(
         Some(Value::Object(consent)) => {
             let mut safe = Map::new();
             for key in ["hkcu", "hkcuNonPackaged", "hklm", "hklmNonPackaged"] {
-                if let Some(val) = consent.get(key).and_then(Value::as_str) {
-                    if matches!(val, "Allow" | "Deny" | "absent" | "unreadable" | "other") {
-                        safe.insert(key.into(), Value::String(val.to_string()));
-                    }
-                }
+                copy_typed::<crate::mic_store::ConsentToken>(consent, &mut safe, key);
             }
             out.insert("micConsent".into(), Value::Object(safe));
         }
@@ -3208,7 +3308,13 @@ fn validate_browser_object(raw: &Map<String, Value>) -> Map<String, Value> {
                     }
                 }
                 copy_bool(proc_map, &mut proc_out, "ended");
-                copy_version(proc_map, &mut proc_out, "helloVersion", false);
+                if let Some(version) = proc_map
+                    .get("helloVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| is_safe_extension_version(v))
+                {
+                    proc_out.insert("helloVersion".into(), Value::String(version.to_string()));
+                }
                 if let Some(tabs) = proc_map.get("tabs").and_then(Value::as_array) {
                     let safe_tabs: Vec<Value> = tabs
                         .iter()
@@ -3322,17 +3428,7 @@ fn is_safe_slack_timestamp(text: &str) -> bool {
 }
 
 fn parse_verdict(raw: &str) -> Option<Verdict> {
-    match raw {
-        "noMicUse" => Some(Verdict::NoMicUse),
-        "noMeetingApp" => Some(Verdict::NoMeetingApp),
-        "noMeetingTab" => Some(Verdict::NoMeetingTab),
-        "desktopApp" => Some(Verdict::DesktopApp),
-        "zoomWindow" => Some(Verdict::ZoomWindow),
-        "browserTab" => Some(Verdict::BrowserTab),
-        "slackLog" => Some(Verdict::SlackLog),
-        "captureSession" => Some(Verdict::CaptureSession),
-        _ => None,
-    }
+    serde_json::from_value::<Verdict>(Value::String(raw.to_string())).ok()
 }
 
 fn copy_diagnostic(raw: &Map<String, Value>, out: &mut Map<String, Value>, kind_key: &str) {
@@ -3416,6 +3512,16 @@ fn copy_u16(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     }
 }
 
+fn copy_u32(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
+    if let Some(val) = raw
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        out.insert(key.into(), json!(val));
+    }
+}
+
 fn copy_i32(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     if let Some(val) = raw
         .get(key)
@@ -3476,11 +3582,7 @@ fn copy_note_id(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &st
 }
 
 fn copy_speaker_str(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
-    if let Some(val) = raw.get(key).and_then(Value::as_str) {
-        if matches!(val, "me" | "them") {
-            out.insert(key.into(), Value::String(val.to_string()));
-        }
-    }
+    copy_typed::<Speaker>(raw, out, key);
 }
 
 fn copy_location(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
@@ -3843,5 +3945,896 @@ mod tests {
             Value::Object(validated_prot),
             json!({ "status": "failed", "osError": 87 })
         );
+    }
+
+    /// 文字起こしの再試行・回復・停止時統計のログは定義済み欄だけを検証して通し、
+    /// 本文・エラー文・API キー断片を含めない。
+    // [LOG-007][LOG-009]
+    #[test]
+    fn transcription_retry_and_recovery_log_events_validate_strictly() {
+        let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
+        assert!(is_known_event("transcription.failed"));
+        assert!(is_known_event("transcription.recovered"));
+        assert!(is_known_event("recording.stopped"));
+
+        let failed = LogEvent::TranscriptionFailed {
+            note_id: note_id.clone(),
+            ms: 120,
+            bytes: 8000,
+            attempt: 1,
+            max_attempts: 4,
+            will_retry: true,
+            diagnostic: ErrorDiagnostic {
+                service: Some(ServiceName::Openai),
+                status: Some(503),
+                ..ErrorDiagnostic::new(ErrorKind::Api)
+            },
+        };
+        assert_eq!(failed.level(), Level::Error);
+        assert_eq!(failed.event_name(), "transcription.failed");
+        let failed_fields = failed.into_fields();
+        let validated_failed = validate_event_fields("transcription.failed", &failed_fields, false);
+        assert_eq!(
+            Value::Object(validated_failed),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "attempt": 1,
+                "maxAttempts": 4,
+                "willRetry": true,
+                "kind": "api",
+                "service": "openai",
+                "status": 503
+            })
+        );
+
+        let recovered = LogEvent::TranscriptionRecovered {
+            note_id: note_id.clone(),
+            attempt: 2,
+            ms: 200,
+            bytes: 8000,
+        };
+        assert_eq!(recovered.level(), Level::Info);
+        assert_eq!(recovered.event_name(), "transcription.recovered");
+        let recovered_fields = recovered.into_fields();
+        let validated_recovered =
+            validate_event_fields("transcription.recovered", &recovered_fields, false);
+        assert_eq!(
+            Value::Object(validated_recovered),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 200,
+                "bytes": 8000
+            })
+        );
+
+        let stopped = LogEvent::RecordingStopped {
+            note_id,
+            finish_ms: 150,
+            transcribed: 10,
+            transcription_failed: 0,
+            transcription_retried: 1,
+            transcription_total_ms: 2400,
+            transcription_max_ms: 500,
+        };
+        assert_eq!(stopped.level(), Level::Info);
+        let validated_stopped =
+            validate_event_fields("recording.stopped", &stopped.into_fields(), false);
+        assert_eq!(
+            Value::Object(validated_stopped),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "finishMs": 150,
+                "transcribed": 10,
+                "transcriptionFailed": 0,
+                "transcriptionRetried": 1,
+                "transcriptionTotalMs": 2400,
+                "transcriptionMaxMs": 500
+            })
+        );
+
+        // 許可外の欄や不正な型の値は取り除かれる
+        let polluted_failed = validate_event_fields(
+            "transcription.failed",
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "attempt": -1,
+                "maxAttempts": "four",
+                "willRetry": "yes",
+                "kind": "api",
+                "reason": "sk-secret-key C:\\Users\\taro\\audio.wav",
+                "text": "会議の本文"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(polluted_failed),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "ms": 120,
+                "bytes": 8000,
+                "kind": "api"
+            })
+        );
+
+        let polluted_recovered = validate_event_fields(
+            "transcription.recovered",
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 300,
+                "bytes": 8000,
+                "text": "会議の本文",
+                "prompt": "前回の続き"
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(polluted_recovered),
+            json!({
+                "noteId": "11111111-1111-4111-8111-111111111111",
+                "attempt": 2,
+                "ms": 300,
+                "bytes": 8000
+            })
+        );
+    }
+
+    /// 置き場所を検証していない単体名を MeetingCheckFields に渡しても other になる。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn unverified_bare_app_name_becomes_other_in_meeting_check() {
+        let fields = MeetingCheckFields {
+            mic_in_use: vec![
+                SafeAppName::from_raw("secret-tool.exe"),
+                SafeAppName::from_raw("discord.exe"),
+                SafeAppName::from_raw(r"C:\Program Files\SampleVendor\SampleApp.exe"),
+                SafeAppName::from_raw(r"C:\Users\sample\Apps\private.exe"),
+            ],
+            verdict: Verdict::NoMeetingApp,
+            app: None,
+            phase: "idle",
+            phase_app: None,
+            confirming_ms: None,
+            store: None,
+            now_ms: None,
+            changed_mics: &[],
+            changed_total: 0,
+            consent: None,
+            capture: None,
+            browser: None,
+            slack: None,
+            changed: true,
+        };
+        let raw = fields.to_raw_value();
+        assert_eq!(
+            raw["micInUse"],
+            json!(["other", "discord.exe", "sampleapp.exe", "other"])
+        );
+    }
+
+    /// すべての `LogEvent` 種別の代表値と主要な列挙値が ZIP に残ることを確かめる。
+    /// 新しい `LogEvent` 種別を追加したとき、網羅 match でコンパイルエラーになり追加漏れを防げる。
+    // [LOG-009][LOG-011]
+    #[test]
+    fn every_log_event_variant_round_trips_through_v2_validation() {
+        use std::io::{BufRead, BufReader, Cursor};
+
+        use crate::browser_signals::{
+            BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+        };
+        use crate::debug_bundle::{build_bundle, BundleInput, Environment, LOG_DIR};
+        use crate::error::{
+            AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
+        };
+        use crate::meeting_record::MeetingRecorder;
+        use crate::meetings::Phase;
+        use crate::mic_store::{
+            capture_report, capture_unavailable, CaptureSample, ChangedMic, ConsentToken,
+            MicChanges, MicConsent, MicEntry, MicStore,
+        };
+        use crate::slack_log::{SlackFallbackReason, SlackMode};
+        use crate::transcribe::TranscriptDrop;
+
+        let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
+        let diag = ErrorDiagnostic {
+            kind: ErrorKind::Audio,
+            service: Some(ServiceName::Openai),
+            status: Some(503),
+            sqlite_code: Some(5),
+            io_kind: Some(IoErrorKind::PermissionDenied),
+            os_error: Some(5),
+            audio_op: Some(AudioOp::OpenMic),
+            audio_error_kind: Some(AudioErrorKind::DeviceNotAvailable),
+        };
+        let store = MicStore {
+            opened: true,
+            entries: vec![
+                MicEntry {
+                    id: r"C:\Program Files\Sample\SampleApp.exe".into(),
+                    last_start: 100,
+                    last_stop: Some(200),
+                },
+                MicEntry {
+                    id: "Vendor.Meet_8wekyb3d8bbwe".into(),
+                    last_start: 100,
+                    last_stop: None,
+                },
+            ],
+        };
+        let changed_mics = vec![ChangedMic {
+            name: "sampleapp.exe".into(),
+            location: "ProgramFiles",
+            start: "100".into(),
+            stop: Some("200".into()),
+        }];
+        let consent = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Deny,
+            hklm: ConsentToken::Absent,
+            hklm_non_packaged: ConsentToken::Unreadable,
+        };
+        let capture = capture_report(
+            &[
+                CaptureSample {
+                    process: r"C:\Users\sample\AppData\Local\Discord\Discord.exe".into(),
+                    pid: Some(10),
+                    state: 1,
+                },
+                CaptureSample {
+                    process: r"C:\Program Files\Sample\SampleApp.exe".into(),
+                    pid: Some(11),
+                    state: 0,
+                },
+                CaptureSample {
+                    process: "".into(),
+                    pid: Some(0),
+                    state: 2,
+                },
+                CaptureSample {
+                    process: "".into(),
+                    pid: None,
+                    state: 99,
+                },
+            ],
+            true,
+            true,
+        );
+        let browser = BrowserView {
+            processes: vec![BrowserProcessSnap {
+                exe: "zen.exe".into(),
+                pid: 42,
+                started_at: "2026-12-16T09:00:00.000Z".into(),
+                ended: false,
+                hello_version: Some("0.5.1".into()),
+                tabs: vec![BrowserTabSnap {
+                    tab_id: 1,
+                    frames: vec![BrowserFrameSnap {
+                        frame_id: 0,
+                        host: "meet.google.com".into(),
+                        mic_count: 1,
+                        connection_count: 1,
+                        notified_at_ms: 1_700_000_000_000,
+                    }],
+                }],
+            }],
+        };
+        let mut meeting_check = MeetingCheckFields {
+            mic_in_use: vec![SafeAppName::from_raw("discord.exe")],
+            verdict: Verdict::CaptureSession,
+            app: Some(MeetingApp::Discord),
+            phase: "active",
+            phase_app: Some(MeetingApp::Discord),
+            confirming_ms: Some(2_000),
+            store: Some(&store),
+            now_ms: Some(1_700_000_000_000),
+            changed_mics: &changed_mics,
+            changed_total: 1,
+            consent: Some(&consent),
+            capture: Some(&capture),
+            browser: Some(&browser),
+            slack: Some(SlackLogFields {
+                mode: "log",
+                reason: Some("notFound"),
+                line_kind: Some("join"),
+                line_at: Some("2026-12-16T09:00:00.000+09:00".into()),
+                huddle_state: Some("STARTED".into()),
+                room: Some("join"),
+                slack_running_before_join: true,
+            }),
+            changed: true,
+        };
+        let recording_started =
+            |transcription_provider, transcription_model| LogEvent::RecordingStarted {
+                note_id: note_id.clone(),
+                auto: Some(MeetingApp::GoogleMeet),
+                mic_selected: true,
+                system_audio: true,
+                sources: vec![Speaker::Me, Speaker::Them],
+                transcription_provider,
+                transcription_model,
+                language: "ja",
+            };
+
+        let mut samples: Vec<LogEvent> = vec![
+            LogEvent::AppStarted {
+                app_version: "0.5.11".into(),
+                os: "Windows 11".into(),
+                os_build: Some("26100".into()),
+                arch: "x86_64",
+                autostart: false,
+            },
+            LogEvent::AppStartFailed {
+                op: StartupOp::DbOpen,
+                target: StartupTarget::Database,
+                file: Some(AppFixedFile::KiroscribeDb),
+                diagnostic: diag,
+            },
+            LogEvent::AppRestartedAfterUpdate {
+                kind: RestartKind::Manual,
+            },
+            LogEvent::AppExit {
+                reason: Some(ExitReason::TrayQuit),
+            },
+            LogEvent::AppSessionEnding {
+                phase: SessionEndPhase::Ending,
+                kind: SessionEndKind::Shutdown,
+                logoff: false,
+                close_app: false,
+                critical: false,
+            },
+            LogEvent::AppPanic {
+                thread: PanicThreadKind::Main,
+                origin: PanicOrigin::App,
+                file: Some("crates/core/src/debug_log.rs".into()),
+                line: Some(10),
+                col: Some(2),
+                active_work: vec![ActiveWorkKind::Recording],
+            },
+            LogEvent::AppPreviousExitMissing {
+                prev_started_at: Some("2026-12-16T09:00:00.000+09:00".into()),
+                last_event: Some("ai.started".into()),
+                last_event_at: Some("2026-12-16T09:10:00.000+09:00".into()),
+                active_work: vec![ActiveWorkKind::Enhance],
+                os_rebooted: Some(false),
+                had_panic: true,
+                had_session_ending: false,
+            },
+            LogEvent::SettingsMigrationFailed { diagnostic: diag },
+            LogEvent::LogFileFull,
+            LogEvent::LogVerboseStarted {
+                until_ms: Some(1_700_000_000_000),
+            },
+            LogEvent::LogVerboseStopped,
+            LogEvent::LogVerboseEnded {
+                until_ms: 1_700_000_000_000,
+            },
+            LogEvent::LogBundleSaving,
+            LogEvent::LogSubmitStart { bytes: 1024 },
+            LogEvent::LogSubmitDone {
+                id: "KS-20261216-ABCD".into(),
+                bytes: 1024,
+            },
+            LogEvent::LogSubmitFailed {
+                kind: SubmitFailureKind::Timeout,
+                status: Some(504),
+                os_error: Some(10060),
+            },
+            LogEvent::UpdateChecked {
+                current: "0.5.11".into(),
+                available: Some("0.5.12".into()),
+            },
+            LogEvent::UpdateAutoDecision {
+                install: false,
+                reason: AutoDecisionReason::Recording,
+                auto: true,
+                downloaded: true,
+                downloading: false,
+                recording: true,
+                ai_busy: false,
+                window_known: true,
+                window_visible: Some(false),
+                popup_open: false,
+                version_skipped: false,
+                version: Some("0.5.12".into()),
+            },
+            LogEvent::UpdateInstalling {
+                auto: false,
+                from: "0.5.11".into(),
+                to: "0.5.12".into(),
+            },
+            LogEvent::UpdateInstallPostponed {
+                auto: false,
+                reason: UpdatePostponeReason::Recording,
+            },
+            LogEvent::UpdateCheckFailed {
+                current: "0.5.11".into(),
+                kind: UpdateFailureKind::Network,
+                cause: UpdateFailureCause::Network,
+                status: Some(503),
+                io_kind: Some(IoErrorKind::TimedOut),
+                os_error: Some(10060),
+            },
+            LogEvent::UpdateDownloadFailed {
+                current: "0.5.11".into(),
+                auto: false,
+                kind: UpdateFailureKind::Signature,
+                cause: UpdateFailureCause::Minisign,
+                status: Some(404),
+                io_kind: None,
+                os_error: None,
+            },
+            LogEvent::UpdateInstallFailed {
+                current: "0.5.11".into(),
+                auto: true,
+                kind: UpdateFailureKind::Other,
+                cause: UpdateFailureCause::Io,
+                status: None,
+                io_kind: Some(IoErrorKind::PermissionDenied),
+                os_error: Some(5),
+            },
+            LogEvent::RecordingDevicesFailed { diagnostic: diag },
+            recording_started(TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL),
+            LogEvent::RecordingStartFailed {
+                note_id: note_id.clone(),
+                auto: Some(MeetingApp::Zoom),
+                op: RecordingStartOp::StartSession,
+                diagnostic: diag,
+            },
+            LogEvent::RecordingPaused {
+                note_id: note_id.clone(),
+            },
+            LogEvent::RecordingResumed {
+                note_id: note_id.clone(),
+            },
+            LogEvent::RecordingStopping {
+                note_id: note_id.clone(),
+                auto: Some(MeetingApp::Discord),
+                elapsed_ms: 60_000,
+                reason: StopReasonKind::UserMain,
+            },
+            LogEvent::RecordingStopped {
+                note_id: note_id.clone(),
+                finish_ms: 200,
+                transcribed: 5,
+                transcription_failed: 1,
+                transcription_retried: 2,
+                transcription_total_ms: 1_500,
+                transcription_max_ms: 400,
+            },
+            LogEvent::RecordingStreamRebuilt {
+                note_id: note_id.clone(),
+                speaker: Speaker::Them,
+                reason: StreamRebuildReason::StreamInvalidated,
+                ok: true,
+                audio_error_kind: Some(AudioErrorKind::StreamInvalidated),
+                os_error: Some(5),
+            },
+            LogEvent::RecordingError {
+                note_id: note_id.clone(),
+                report: RecordingErrorReport::from_diagnostic(
+                    RecordingErrorKind::TranscriptionFailed,
+                    Some(Speaker::Me),
+                    diag,
+                ),
+            },
+            LogEvent::RecordingCheck {
+                note_id: note_id.clone(),
+                auto: Some(MeetingApp::SlackHuddle),
+                action: RecordingCheckAction::AskSilence,
+                meeting_detected: false,
+            },
+            LogEvent::RecordingCheckAnswered {
+                note_id: note_id.clone(),
+                keep: true,
+            },
+            LogEvent::TranscriptionStarted {
+                note_id: note_id.clone(),
+                bytes: 4096,
+            },
+            LogEvent::TranscriptionFinished {
+                note_id: note_id.clone(),
+                ms: 350,
+                chars: 24,
+            },
+            LogEvent::TranscriptionRecovered {
+                note_id: note_id.clone(),
+                attempt: 2,
+                ms: 420,
+                bytes: 8000,
+            },
+            LogEvent::TranscriptionFailed {
+                note_id: note_id.clone(),
+                ms: 500,
+                bytes: 8000,
+                attempt: 1,
+                max_attempts: 4,
+                will_retry: true,
+                diagnostic: diag,
+            },
+            LogEvent::TranscriptionResult {
+                note_id: note_id.clone(),
+                speaker: Speaker::Me,
+                started_at: 1_000,
+                ended_at: 3_000,
+                chars: 12,
+                prompt_chars: 30,
+                dropped: Some(TranscriptDrop::RepeatedShort),
+            },
+            LogEvent::AiStarted {
+                kind: AiTaskKind::Enhance,
+                note_id: note_id.clone(),
+                model: "claude-opus-5-5",
+            },
+            LogEvent::AiFinished {
+                kind: AiTaskKind::Chat,
+                note_id: note_id.clone(),
+                ms: 1_200,
+            },
+            LogEvent::AiCancelled {
+                kind: AiTaskKind::Enhance,
+                note_id: note_id.clone(),
+                ms: 300,
+            },
+            LogEvent::AiFailed {
+                kind: AiTaskKind::Chat,
+                note_id: note_id.clone(),
+                ms: 450,
+                diagnostic: diag,
+            },
+            LogEvent::CompanionStarted {
+                op: AiOperation::Judge,
+            },
+            LogEvent::CompanionFinished {
+                op: AiOperation::Select,
+                outcome: CompanionOutcome::Found,
+            },
+            LogEvent::CompanionFailed {
+                op: AiOperation::Judge,
+                diagnostic: diag,
+            },
+            LogEvent::CompanionSuggested,
+            LogEvent::CompanionStopped {
+                reason: CompanionStopReason::Limit,
+            },
+            LogEvent::CompanionWindowState {
+                state: CompanionWindowStateKind::Expanded,
+                trigger: CompanionWindowTrigger::Found,
+                found_count: 2,
+            },
+            LogEvent::CompanionWindowFailed {
+                kind: CompanionWindowFailureKind::Io,
+                os_error: Some(5),
+            },
+            LogEvent::CompanionWindowProtection {
+                status: ContentProtectionStatus::Applied,
+                os_error: None,
+            },
+            LogEvent::MeetingHostRegisterFailed {
+                op: HostOp::BuildManifest,
+                kind: HostFailureKind::InvalidData,
+            },
+            LogEvent::MeetingHostCleanupRemoved {
+                versions: vec!["0.5.10".into()],
+            },
+            LogEvent::MeetingHostCleanupDeferred {
+                versions: vec![DeferredHostEntry {
+                    version: "0.5.10".into(),
+                    kind: HostFailureKind::Busy,
+                }],
+            },
+            LogEvent::MeetingHostCleanupFailed {
+                version: Some("0.5.9".into()),
+                op: Some(HostOp::RemoveOldHost),
+                kind: HostFailureKind::IoError,
+            },
+            LogEvent::MeetingCheck(meeting_check.prepare()),
+            LogEvent::MeetingSlackSwitched {
+                mode: SlackMode::Microphone,
+                reason: Some(SlackFallbackReason::NotFound),
+            },
+            LogEvent::MeetingStarted {
+                app: MeetingApp::Discord,
+                capture_only: true,
+            },
+            LogEvent::MeetingCaptureOnlyCleared {
+                app: MeetingApp::Discord,
+            },
+            LogEvent::MeetingEnded {
+                app: MeetingApp::Discord,
+            },
+            LogEvent::MeetingAutoRecordEnabled {
+                current_meeting: Some(MeetingApp::Teams),
+                capture_only: Some(false),
+            },
+            LogEvent::MeetingAutoRecordDeferred {
+                app: MeetingApp::Zoom,
+            },
+            LogEvent::MeetingAutoRecordDeferCancelled {
+                app: MeetingApp::Zoom,
+                reason: DeferCancelReason::MeetingEnded,
+            },
+            LogEvent::MeetingAutoRecordConfirming {
+                app: MeetingApp::Discord,
+                request_id: 7,
+            },
+            LogEvent::MeetingAutoRecordConfirmWithdrawn {
+                request_id: 7,
+                reason: ConfirmWithdrawReason::Timeout,
+            },
+            LogEvent::MeetingAutoRecordConfirmIgnored {
+                request_id: 7,
+                reason: ConfirmIgnoreReason::StaleRequest,
+            },
+            LogEvent::MeetingAutoRecordStarted {
+                app: MeetingApp::GoogleMeet,
+                note_id: note_id.clone(),
+            },
+            LogEvent::MeetingAutoRecordSkipped {
+                app: MeetingApp::Discord,
+                reason: AutoRecordSkipReason::ConfirmSuppressed,
+                diagnostic: Some(diag),
+            },
+            LogEvent::MeetingAutoStop {
+                app: MeetingApp::GoogleMeet,
+                note_id: note_id.clone(),
+            },
+            LogEvent::MeetingAutoStopSkipped {
+                app: MeetingApp::Zoom,
+                reason: AutoStopSkipReason::OtherMeeting,
+                recording: Some(MeetingApp::GoogleMeet),
+            },
+            LogEvent::UiLoaded { view: UiView::Main },
+            LogEvent::UiCommandFailed {
+                command: "save_settings",
+                kind: UiCommandErrorKind::Database,
+            },
+            LogEvent::UiError {
+                view: UiView::Popup,
+                kind: UiErrorKind::TypeError,
+                file: Some("assets/index-abc123.js".into()),
+                line: Some(42),
+            },
+            LogEvent::UiUnhandledRejection {
+                view: UiView::Companion,
+                kind: UiErrorKind::DomException,
+            },
+            LogEvent::UiInvalidEventName {
+                level: Level::Error,
+            },
+        ];
+
+        // 網羅性チェック: 新しい LogEvent 種別を足したときにここがコンパイルエラーになる
+        let mut seen = std::collections::HashSet::new();
+        for event in &samples {
+            let tag: &'static str = match event {
+                LogEvent::AppStarted { .. } => "AppStarted",
+                LogEvent::AppStartFailed { .. } => "AppStartFailed",
+                LogEvent::AppRestartedAfterUpdate { .. } => "AppRestartedAfterUpdate",
+                LogEvent::AppExit { .. } => "AppExit",
+                LogEvent::AppSessionEnding { .. } => "AppSessionEnding",
+                LogEvent::AppPanic { .. } => "AppPanic",
+                LogEvent::AppPreviousExitMissing { .. } => "AppPreviousExitMissing",
+                LogEvent::SettingsMigrationFailed { .. } => "SettingsMigrationFailed",
+                LogEvent::LogFileFull => "LogFileFull",
+                LogEvent::LogVerboseStarted { .. } => "LogVerboseStarted",
+                LogEvent::LogVerboseStopped => "LogVerboseStopped",
+                LogEvent::LogVerboseEnded { .. } => "LogVerboseEnded",
+                LogEvent::LogBundleSaving => "LogBundleSaving",
+                LogEvent::LogSubmitStart { .. } => "LogSubmitStart",
+                LogEvent::LogSubmitDone { .. } => "LogSubmitDone",
+                LogEvent::LogSubmitFailed { .. } => "LogSubmitFailed",
+                LogEvent::UpdateChecked { .. } => "UpdateChecked",
+                LogEvent::UpdateAutoDecision { .. } => "UpdateAutoDecision",
+                LogEvent::UpdateInstalling { .. } => "UpdateInstalling",
+                LogEvent::UpdateInstallPostponed { .. } => "UpdateInstallPostponed",
+                LogEvent::UpdateCheckFailed { .. } => "UpdateCheckFailed",
+                LogEvent::UpdateDownloadFailed { .. } => "UpdateDownloadFailed",
+                LogEvent::UpdateInstallFailed { .. } => "UpdateInstallFailed",
+                LogEvent::RecordingDevicesFailed { .. } => "RecordingDevicesFailed",
+                LogEvent::RecordingStarted { .. } => "RecordingStarted",
+                LogEvent::RecordingStartFailed { .. } => "RecordingStartFailed",
+                LogEvent::RecordingPaused { .. } => "RecordingPaused",
+                LogEvent::RecordingResumed { .. } => "RecordingResumed",
+                LogEvent::RecordingStopping { .. } => "RecordingStopping",
+                LogEvent::RecordingStopped { .. } => "RecordingStopped",
+                LogEvent::RecordingStreamRebuilt { .. } => "RecordingStreamRebuilt",
+                LogEvent::RecordingError { .. } => "RecordingError",
+                LogEvent::RecordingCheck { .. } => "RecordingCheck",
+                LogEvent::RecordingCheckAnswered { .. } => "RecordingCheckAnswered",
+                LogEvent::TranscriptionStarted { .. } => "TranscriptionStarted",
+                LogEvent::TranscriptionFinished { .. } => "TranscriptionFinished",
+                LogEvent::TranscriptionRecovered { .. } => "TranscriptionRecovered",
+                LogEvent::TranscriptionFailed { .. } => "TranscriptionFailed",
+                LogEvent::TranscriptionResult { .. } => "TranscriptionResult",
+                LogEvent::AiStarted { .. } => "AiStarted",
+                LogEvent::AiFinished { .. } => "AiFinished",
+                LogEvent::AiCancelled { .. } => "AiCancelled",
+                LogEvent::AiFailed { .. } => "AiFailed",
+                LogEvent::CompanionStarted { .. } => "CompanionStarted",
+                LogEvent::CompanionFinished { .. } => "CompanionFinished",
+                LogEvent::CompanionFailed { .. } => "CompanionFailed",
+                LogEvent::CompanionSuggested => "CompanionSuggested",
+                LogEvent::CompanionStopped { .. } => "CompanionStopped",
+                LogEvent::CompanionWindowState { .. } => "CompanionWindowState",
+                LogEvent::CompanionWindowFailed { .. } => "CompanionWindowFailed",
+                LogEvent::CompanionWindowProtection { .. } => "CompanionWindowProtection",
+                LogEvent::MeetingHostRegisterFailed { .. } => "MeetingHostRegisterFailed",
+                LogEvent::MeetingHostCleanupRemoved { .. } => "MeetingHostCleanupRemoved",
+                LogEvent::MeetingHostCleanupDeferred { .. } => "MeetingHostCleanupDeferred",
+                LogEvent::MeetingHostCleanupFailed { .. } => "MeetingHostCleanupFailed",
+                LogEvent::MeetingCheck(_) => "MeetingCheck",
+                LogEvent::MeetingSlackSwitched { .. } => "MeetingSlackSwitched",
+                LogEvent::MeetingStarted { .. } => "MeetingStarted",
+                LogEvent::MeetingCaptureOnlyCleared { .. } => "MeetingCaptureOnlyCleared",
+                LogEvent::MeetingEnded { .. } => "MeetingEnded",
+                LogEvent::MeetingAutoRecordEnabled { .. } => "MeetingAutoRecordEnabled",
+                LogEvent::MeetingAutoRecordDeferred { .. } => "MeetingAutoRecordDeferred",
+                LogEvent::MeetingAutoRecordDeferCancelled { .. } => {
+                    "MeetingAutoRecordDeferCancelled"
+                }
+                LogEvent::MeetingAutoRecordConfirming { .. } => "MeetingAutoRecordConfirming",
+                LogEvent::MeetingAutoRecordConfirmWithdrawn { .. } => {
+                    "MeetingAutoRecordConfirmWithdrawn"
+                }
+                LogEvent::MeetingAutoRecordConfirmIgnored { .. } => {
+                    "MeetingAutoRecordConfirmIgnored"
+                }
+                LogEvent::MeetingAutoRecordStarted { .. } => "MeetingAutoRecordStarted",
+                LogEvent::MeetingAutoRecordSkipped { .. } => "MeetingAutoRecordSkipped",
+                LogEvent::MeetingAutoStop { .. } => "MeetingAutoStop",
+                LogEvent::MeetingAutoStopSkipped { .. } => "MeetingAutoStopSkipped",
+                LogEvent::UiLoaded { .. } => "UiLoaded",
+                LogEvent::UiCommandFailed { .. } => "UiCommandFailed",
+                LogEvent::UiError { .. } => "UiError",
+                LogEvent::UiUnhandledRejection { .. } => "UiUnhandledRejection",
+                LogEvent::UiInvalidEventName { .. } => "UiInvalidEventName",
+            };
+            assert!(seen.insert(tag), "重複した種別: {tag}");
+        }
+
+        for phase in [
+            Phase::Idle,
+            Phase::Confirming(MeetingApp::Discord),
+            Phase::Active(MeetingApp::Discord),
+            Phase::Fading(MeetingApp::Discord),
+        ] {
+            meeting_check.phase = phase.name();
+            meeting_check.phase_app = phase.app();
+            let payload = meeting_check.prepare();
+            assert_eq!(payload.fields()["phase"], phase.name());
+            samples.push(LogEvent::MeetingCheck(payload));
+        }
+
+        for (id, name_kind, location) in [
+            (r"C:\Program Files\WindowsApps\Sample\SampleMeet.exe", "exe", "WindowsApps"),
+            (r"C:\Program Files (x86)\Sample\SampleMeet.exe", "exe", "ProgramFilesX86"),
+            (r"C:\Program Files\Sample\SampleMeet.exe", "exe", "ProgramFiles"),
+            (r"C:\Users\sample\AppData\Local\Sample\SampleMeet.exe", "exe", "AppDataLocal"),
+            (r"C:\Users\sample\AppData\Roaming\Sample\SampleMeet.exe", "exe", "AppDataRoaming"),
+            (r"C:\Windows\Sample\SampleMeet.exe", "exe", "Windows"),
+            (r"C:\Users\sample\Sample\SampleMeet.exe", "exe", "UserFolder"),
+            ("Sample.Meet_8wekyb3d8bbwe", "package", "package"),
+            ("discord.exe", "exe", "unknown"),
+            (r"D:\Sample\SampleMeet", "other", "other"),
+        ] {
+            let store = MicStore {
+                opened: true,
+                entries: vec![MicEntry {
+                    id: id.into(),
+                    last_start: 100,
+                    last_stop: Some(0),
+                }],
+            };
+            let mut changes = MicChanges::default();
+            changes.observe(&MicStore {
+                opened: true,
+                entries: vec![],
+            });
+            changes.observe(&store);
+            let (changed_total, changed_mics) = changes.changed_entries(&store);
+            let payload = MeetingCheckFields {
+                mic_in_use: vec![],
+                store: Some(&store),
+                changed_mics: &changed_mics,
+                changed_total,
+                slack: None,
+                ..meeting_check
+            }
+            .prepare();
+            let mic_store = &payload.fields()["micStore"];
+            assert_eq!(mic_store["entries"][0]["nameKind"], name_kind, "{id}");
+            assert_eq!(mic_store["entries"][0]["location"], location, "{id}");
+            assert_eq!(mic_store["changed"][0]["location"], location, "{id}");
+            samples.push(LogEvent::MeetingCheck(payload));
+        }
+
+        // captureSessions.error の全値も確かめる。
+        for err_code in ["com", "endpoints", "other"] {
+            let unavailable = capture_unavailable(err_code);
+            let payload = MeetingCheckFields {
+                mic_in_use: vec![],
+                verdict: Verdict::NoMicUse,
+                app: None,
+                phase: "idle",
+                phase_app: None,
+                confirming_ms: None,
+                store: None,
+                now_ms: None,
+                changed_mics: &[],
+                changed_total: 0,
+                consent: None,
+                capture: Some(&unavailable),
+                browser: None,
+                slack: None,
+                changed: false,
+            }
+            .prepare();
+            samples.push(LogEvent::MeetingCheck(payload));
+        }
+        for reason in [
+            AutoRecordSkipReason::ConfirmTimedOut,
+            AutoRecordSkipReason::NoApiKey,
+            AutoRecordSkipReason::NoOpenAiKey,
+            AutoRecordSkipReason::InvalidTranscriptionSettings,
+        ] {
+            samples.push(LogEvent::MeetingAutoRecordSkipped {
+                app: MeetingApp::Discord,
+                reason,
+                diagnostic: None,
+            });
+        }
+        samples.push(recording_started(
+            TranscriptionProvider::OpenRouter,
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+        ));
+        samples.push(recording_started(TranscriptionProvider::Custom, "sample-model"));
+
+        let at = "2026-12-16T09:30:00.000+09:00";
+        let expected: Vec<Line> = samples
+            .into_iter()
+            .map(|event| event.into_line(at.into()))
+            .collect();
+        let mut raw_log = Vec::new();
+        for line in &expected {
+            serde_json::to_writer(&mut raw_log, line).unwrap();
+            raw_log.push(b'\n');
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("sample.log");
+        std::fs::write(&log_file, raw_log).unwrap();
+        let (zip_bytes, _) = build_bundle(&BundleInput {
+            log_files: &[log_file],
+            environment: &Environment {
+                app_version: "0.5.11".into(),
+                os: "test".into(),
+                os_build: None,
+                arch: "x86_64".into(),
+                created_at: at.into(),
+                verbose_until: None,
+                settings: None,
+            },
+            meeting_record: &MeetingRecorder::default().export("0.5.11", None),
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let bundled_log = archive.by_name(&format!("{LOG_DIR}/sample.log")).unwrap();
+        let bundled: Vec<Line> = BufReader::new(bundled_log)
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(bundled.len(), expected.len(), "ZIP のログ行数が変わった");
+        for (out, raw) in bundled.iter().zip(&expected) {
+            assert_eq!(out, raw, "{} のログ行が ZIP で変わった", raw.event);
+        }
     }
 }

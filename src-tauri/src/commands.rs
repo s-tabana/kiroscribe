@@ -2,8 +2,8 @@
 
 use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptions};
 use kiroscribe_core::notes::{Note, NotePatch, NoteSummary};
-use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider};
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider, MSG_SAVE_CUSTOM_URL_FIRST};
+use kiroscribe_core::settings::{custom_base_url_origin, Settings};
 use tauri::{Manager, State};
 
 use crate::error::{CmdResult, CommandError};
@@ -62,8 +62,17 @@ pub async fn delete_note(
 // ---- 設定 ----
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
-    Ok(state.db().load_settings()?)
+pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Settings> {
+    Ok(crate::debug::load_settings(&app, &state.db())?)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsResult {
+    #[serde(flatten)]
+    pub(crate) settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_custom_key: Option<bool>,
 }
 
 #[tauri::command]
@@ -71,28 +80,50 @@ pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
-) -> CmdResult<Settings> {
+) -> CmdResult<SaveSettingsResult> {
     let _save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
     let (before, saved, companion_sync) = recorder
-        .with_companion(|active| crate::companion::live::save_settings(&state, active, settings))
+        .with_companion(|active| {
+            crate::companion::live::save_settings(&app, &state, active, settings)
+        })
         .await?;
     if let Some((snapshot, cause)) = companion_sync {
         crate::companion::window::sync_snapshot(&app, snapshot, cause);
     }
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
-    Ok(saved)
+    let deleted = secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())
+        .map_err(|err| {
+            CommandError(format!(
+                "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（{err}）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください"
+            ))
+        })?;
+    Ok(SaveSettingsResult {
+        settings: saved,
+        deleted_custom_key: deleted.then_some(true),
+    })
+}
+
+fn saved_custom_origin(app: &AppHandle, state: &AppState) -> Option<String> {
+    crate::debug::load_settings(app, &state.db())
+        .ok()
+        .and_then(|s| custom_base_url_origin(&s.transcription_base_url))
 }
 
 /// キーが設定済みかどうかだけを返す。値はフロントに返さない。
 #[tauri::command(async)]
-pub fn get_api_key_status(state: State<'_, AppState>) -> CmdResult<ApiKeyStatus> {
-    Ok(secrets::api_key_status(state.secrets.as_ref())?)
+pub fn get_api_key_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ApiKeyStatus> {
+    let origin = saved_custom_origin(&app, &state);
+    Ok(secrets::api_key_status_for_origin(
+        state.secrets.as_ref(),
+        origin.as_deref(),
+    )?)
 }
 
 /// キーを保存する（空文字なら削除）。保存後の状態を返す。
@@ -117,10 +148,37 @@ pub async fn set_api_key(
         if let Some((snapshot, cause)) = companion_sync {
             crate::companion::window::sync_snapshot(&app, snapshot, cause);
         }
-    } else {
-        secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+        let origin = saved_custom_origin(&app, &state);
+        return Ok(secrets::api_key_status_for_origin(
+            state.secrets.as_ref(),
+            origin.as_deref(),
+        )?);
     }
-    Ok(secrets::api_key_status(state.secrets.as_ref())?)
+    if provider == Provider::Custom {
+        let _save = state.settings_save.lock().await;
+        if value.trim().is_empty() {
+            state.secrets.delete(Provider::Custom)?;
+            let origin = saved_custom_origin(&app, &state);
+            return Ok(secrets::api_key_status_for_origin(
+                state.secrets.as_ref(),
+                origin.as_deref(),
+            )?);
+        }
+        let settings = crate::debug::load_settings(&app, &state.db())?;
+        let origin = custom_base_url_origin(&settings.transcription_base_url)
+            .ok_or_else(|| CommandError(MSG_SAVE_CUSTOM_URL_FIRST.into()))?;
+        secrets::set_custom_api_key(state.secrets.as_ref(), &origin, &value)?;
+        return Ok(secrets::api_key_status_for_origin(
+            state.secrets.as_ref(),
+            Some(origin.as_str()),
+        )?);
+    }
+    secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+    let origin = saved_custom_origin(&app, &state);
+    Ok(secrets::api_key_status_for_origin(
+        state.secrets.as_ref(),
+        origin.as_deref(),
+    )?)
 }
 
 // ---- 書き出し ----
@@ -133,11 +191,16 @@ pub struct ExportResult {
     pub file_name: String,
 }
 
-fn build_export(state: &AppState, note_id: &str, options: ExportOptions) -> CmdResult<ExportResult> {
+fn build_export(
+    app: &AppHandle,
+    state: &AppState,
+    note_id: &str,
+    options: ExportOptions,
+) -> CmdResult<ExportResult> {
     let db = state.db();
     let note = db.get_note(note_id)?;
     let segments = db.list_segments(note_id)?;
-    let settings = db.load_settings()?;
+    let settings = crate::debug::load_settings(app, &db)?;
     Ok(ExportResult {
         markdown: note_to_markdown(&note, &segments, options, &settings.my_name),
         file_name: suggested_file_name(&note),
@@ -146,16 +209,18 @@ fn build_export(state: &AppState, note_id: &str, options: ExportOptions) -> CmdR
 
 #[tauri::command]
 pub fn export_markdown(
+    app: AppHandle,
     state: State<'_, AppState>,
     note_id: String,
     options: ExportOptions,
 ) -> CmdResult<ExportResult> {
-    build_export(&state, &note_id, options)
+    build_export(&app, &state, &note_id, options)
 }
 
 /// 保存ダイアログで選ばれたパスに書き出す。誤って他の種類のファイルを上書きしないよう拡張子を制限する。
 #[tauri::command(async)]
 pub fn save_markdown(
+    app: AppHandle,
     state: State<'_, AppState>,
     note_id: String,
     options: ExportOptions,
@@ -172,7 +237,7 @@ pub fn save_markdown(
             "保存できるのは .md / .markdown / .txt ファイルだけです".into(),
         ));
     }
-    let export = build_export(&state, &note_id, options)?;
+    let export = build_export(&app, &state, &note_id, options)?;
     std::fs::write(&path, export.markdown)
         .map_err(|e| CommandError(format!("ファイルを保存できませんでした: {e}")))?;
     Ok(())

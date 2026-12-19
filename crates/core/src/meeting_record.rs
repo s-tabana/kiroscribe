@@ -19,7 +19,7 @@ use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserVie
 use crate::meetings::{
     meeting_candidates, safe_app_name, safe_own_exe, safe_recorded_app_name, CaptureSignal,
     CaptureSnap, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
-    MicUser, Observation, SignalSource,
+    MicUser, Observation, SafeCaptureName, SignalSource,
 };
 use crate::mic_store::{safe_recorded_capture_name, MicStore};
 use crate::slack_log::{SlackFallbackReason, SlackKept, SlackLineKind, SlackMode, SlackView};
@@ -261,7 +261,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|snap| RecordedCaptureSession {
-                    name: safe_recorded_capture_name(&snap.name),
+                    name: snap.name.as_str().to_string(),
                     state: sanitize_session_state(&snap.state).to_string(),
                 })
                 .collect(),
@@ -291,7 +291,7 @@ impl RecordedCapture {
                 .sessions
                 .iter()
                 .map(|row| CaptureSnap {
-                    name: row.name.clone(),
+                    name: SafeCaptureName::from_recorded(&row.name),
                     state: row.state.clone(),
                 })
                 .collect(),
@@ -899,14 +899,21 @@ mod tests {
         seen.capture = Some(CaptureSignal {
             opened: true,
             complete: true,
-            sessions: vec![CaptureSnap {
-                name: "discord.exe".into(),
-                state: "active".into(),
-            }],
+            sessions: vec![
+                CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "active".into(),
+                },
+                CaptureSnap {
+                    name: "secret-tool.exe".into(),
+                    state: "inactive".into(),
+                },
+            ],
         });
         let recorded = RecordedSignals::from_observation(&seen);
         let json = serde_json::to_string(&recorded).unwrap();
         assert!(json.contains("discord.exe"), "{json}");
+        assert!(!json.contains("secret-tool.exe"), "未検査の単体名は other になる: {json}");
         assert!(!json.contains('\\'), "{json}");
         assert!(
             !json.contains("complete"),
@@ -1029,11 +1036,10 @@ mod tests {
     fn slack_log_and_microphone_fallback_replay() {
         let mut recorder = MeetingRecorder::default();
         let mut joined = observation(&[], &[]);
-        joined.slack = Some(SlackView::log_room(
-            SlackLineKind::Join,
-            "[11/28/26, 13:22:33:760]",
-            true,
-        ));
+        joined.slack = Some(
+            SlackView::log_room(SlackLineKind::Join, "[11/28/26, 13:22:33:760]", true)
+                .with_huddle_state("STARTED"),
+        );
         let mut left = observation(&[], &[]);
         left.slack = Some(SlackView::log_room(
             SlackLineKind::Leave,
@@ -1601,6 +1607,26 @@ mod tests {
         assert_eq!(recorded_apps, vec!["ms-teams.exe", "cpthost.exe"]);
         assert_eq!(replay(&record).unwrap(), live_events);
         assert_eq!(replay(&record.redacted()).unwrap(), live_events);
+    }
+
+    // [MTG-058][MTG-059]
+    #[test]
+    fn masked_zoom_hosts_in_one_tab_can_be_loaded_and_replayed() {
+        let mut obs = with_tab(Observation::default(), "alpha.zoom.us", 1, 0);
+        let frames = &mut obs.browser.as_mut().unwrap().processes[0].tabs[0].frames;
+        frames[0].frame_id = 1;
+        let mut second = frames[0].clone();
+        second.frame_id = 2;
+        second.host = "beta.zoom.us".into();
+        frames.push(second);
+
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &obs, None);
+        let json = serde_json::to_string(&recorder.export("0.5.11", None).redacted()).unwrap();
+        assert!(!json.contains("alpha") && !json.contains("beta"));
+        let record = load_record(&json).unwrap();
+        assert_eq!(record.entries.len(), 1);
+        replay(&record).expect("マスク後に同名になるホストの記録を再生できる");
     }
 
     /// 記録の再生中でもブラウザ拡張機能の鮮度期限（75 秒）が進み、製品と同じ出来事になる。

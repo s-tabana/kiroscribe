@@ -17,12 +17,12 @@ use kiroscribe_core::debug_bundle::{
 };
 use kiroscribe_core::debug_log::{
     is_safe_bundle_asset, sanitize_app_source_file, sanitize_os_description, sanitize_text,
-    sanitize_url_host, stable_fields, ActiveWorkKind, AiTaskKind, AppFixedFile,
+    stable_fields, ActiveWorkKind, AiTaskKind, AppFixedFile,
     AutoDecisionReason, AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome,
     CompanionStopReason, CompanionWindowFailureKind, CompanionWindowStateKind,
     CompanionWindowTrigger, ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus,
-    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, LogEvent,
-    MaskedPath, MaskedUser, MeetingCheckFields, PanicOrigin, PanicThreadKind,
+    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, Level, LogEvent,
+    MeetingCheckFields, PanicOrigin, PanicThreadKind,
     RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
     SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
     UiCommandErrorKind, UiErrorKind, UiView, UpdateFailureCause, UpdateFailureKind,
@@ -48,7 +48,7 @@ use kiroscribe_core::mic_store::{
     ChangedMic, MicEntry, MicStore,
 };
 use kiroscribe_core::secrets::ApiKeyStatus;
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::settings::{Settings, TranscriptionProvider};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use serde_json::{json, Value};
@@ -60,6 +60,10 @@ const PURE_CASES: u32 = 256;
 const IO_CASES: u32 = 64;
 /// `LOG-009` が定める 1 イベントあたりの値数上限。
 const VALUE_BUDGET: usize = 1024;
+/// `LOG-009` が定める文字列の長さ上限（300 文字）。
+const SPEC_MAX_TEXT_CHARS: usize = 300;
+/// `LOG-001` が定める現行ログ行の書式の版（2）。
+const SPEC_LINE_VERSION: u8 = 2;
 
 /// 乱数の種と件数を固定した設定を返す。環境変数での上書きを許す。
 fn prop_config(default_cases: u32, default_seed: u64) -> ProptestConfig {
@@ -248,7 +252,7 @@ proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0201))]
 
     // [SEC-014][LOG-009]
-    // 仕様: docs/spec/sec.md SEC-014、docs/spec/log.md LOG-009（API キーの除去・redact_api_keys / sanitize_text / sanitize_os_description の冪等性・長さ制限前の適用）
+    // 仕様: docs/spec/sec.md SEC-014、docs/spec/log.md LOG-009（API キーの除去・redact_api_keys の冪等性・長さ制限前の適用）
     #[test]
     fn redact_api_keys_and_sanitize_text_key_removal(
         prefix in arb_non_alnum_prefix(),
@@ -259,54 +263,65 @@ proptest! {
             // 100 文字・300 文字の切り詰め境界に「sk-」が掛かる入力を混ぜる。
             (94usize..102).prop_map(|n| format!("{} sk- extra", "x".repeat(n))),
             (294usize..302).prop_map(|n| format!("{} sk- extra", " ".repeat(n))),
-            Just(format!("{}sk- end", " ".repeat(MAX_TEXT_CHARS - 3))),
+            Just(format!("{}sk- end", " ".repeat(SPEC_MAX_TEXT_CHARS - 3))),
         ],
         status in prop_oneof![Just(401u16), Just(403u16), Just(429u16), Just(500u16)],
     ) {
+        // LOG-009: 文字列の長さ上限（300 文字）が仕様値と一致することを確かめる。
+        prop_assert_eq!(MAX_TEXT_CHARS, SPEC_MAX_TEXT_CHARS);
+
         let combined = format!("{prefix}{key}{suffix}");
+        let expected_redacted = format!("{prefix}{REDACTED_API_KEY}{suffix}");
 
-        // 1. redact_api_keys: 前後にどんな非英数字接頭辞・接尾辞が付いてもキー本体が残らない。
+        // 1. redact_api_keys: 前後の文字によらず、キー全体を置換文に置き換える（SEC-014）。
         let redacted = redact_api_keys(&combined);
-        prop_assert!(!redacted.contains(&key), "キーが残った: {redacted}");
-        prop_assert!(redacted.contains(REDACTED_API_KEY), "置換文が無い: {redacted}");
+        prop_assert_eq!(
+            &redacted,
+            &expected_redacted,
+            "マスク結果が一致しない: combined={:?}",
+            combined
+        );
 
-        // 切り詰め記号「…」で途切れた API キーの断片も残らない。
-        let truncated_key = format!("{prefix}{key}…");
-        let redacted_trunc = redact_api_keys(&truncated_key);
-        prop_assert!(!redacted_trunc.contains(&key), "切れたキーが残った: {redacted_trunc}");
-        prop_assert!(redacted_trunc.contains(REDACTED_API_KEY), "置換文が無い: {redacted_trunc}");
+        // 切り詰め記号の前にあるキーの断片も置換する。
+        prop_assert_eq!(redact_api_keys(&format!("{prefix}{key}…")), format!("{prefix}{REDACTED_API_KEY}…"));
 
-        // 2. redact_api_keys・sanitize_text・sanitize_os_description は任意の文字列に対して冪等である。
+        // 2. マスク処理を再適用しても文は変わらない。
         prop_assert_eq!(redact_api_keys(&redacted), redacted);
         let raw_redacted = redact_api_keys(&raw_text);
         prop_assert_eq!(redact_api_keys(&raw_redacted), raw_redacted);
+
         let raw_sanitized = sanitize_text(&raw_text);
         prop_assert_eq!(sanitize_text(&raw_sanitized), raw_sanitized);
         let raw_os = sanitize_os_description(&raw_text);
         prop_assert_eq!(sanitize_os_description(&raw_os), raw_os);
 
-        // 3. sanitize_text: 長さ制限（300 文字）を適用する前にキーをマスクし、上限と冪等性を守る。
+        // 3. sanitize_text: 長さ制限の前にマスク処理し、上限を守る（SEC-014・LOG-009）。
         let sanitized = sanitize_text(&combined);
-        prop_assert!(!sanitized.contains(&key), "sanitize_text にキーが残った: {sanitized}");
-        prop_assert_eq!(sanitize_text(&sanitized), sanitized.clone());
+        prop_assert_eq!(sanitize_text(&sanitized), sanitized.as_str());
         prop_assert!(
-            sanitized.chars().count() <= MAX_TEXT_CHARS + 1,
+            sanitized.chars().count() <= SPEC_MAX_TEXT_CHARS + 1,
             "文字数上限超過: {}",
             sanitized.chars().count()
         );
-        if redact_api_keys(&combined).chars().count() <= MAX_TEXT_CHARS {
-            prop_assert_eq!(&sanitized, &redact_api_keys(&combined));
+        if expected_redacted.chars().count() <= SPEC_MAX_TEXT_CHARS {
+            prop_assert_eq!(&sanitized, &expected_redacted);
         } else {
-            prop_assert!(sanitized.ends_with('…'));
+            let expected_cut: String = expected_redacted.chars().take(SPEC_MAX_TEXT_CHARS).collect();
+            prop_assert_eq!(&sanitized, &format!("{expected_cut}…"));
         }
 
-        // 4. api_error_message と CoreError::Api 表示でもキーが残らない。
+        // 4. api_error_message と CoreError::Api 表示でもキーの全体・一部が残らない（SEC-014）。
         let json_body = json!({ "error": { "message": combined } }).to_string();
         let from_json = api_error_message(&json_body);
-        prop_assert!(!from_json.contains(&key), "JSON エラー本文にキーが残った: {from_json}");
+        prop_assert_eq!(&from_json, &expected_redacted);
         let from_raw = api_error_message(&combined);
-        prop_assert!(!from_raw.contains(&key), "生エラー本文にキーが残った: {from_raw}");
-        prop_assert!(from_raw.chars().count() <= MAX_TEXT_CHARS);
+        let expected_raw: String = expected_redacted
+            .trim()
+            .chars()
+            .take(SPEC_MAX_TEXT_CHARS)
+            .collect();
+        prop_assert_eq!(&from_raw, &expected_raw);
+        prop_assert!(from_raw.chars().count() <= SPEC_MAX_TEXT_CHARS);
 
         let display = CoreError::Api {
             service: "OpenAI",
@@ -314,7 +329,13 @@ proptest! {
             message: combined,
         }
         .to_string();
-        prop_assert!(!display.contains(&key), "CoreError::Api 表示にキーが残った: {display}");
+        let expected_display = CoreError::Api {
+            service: "OpenAI",
+            status,
+            message: expected_redacted,
+        }
+        .to_string();
+        prop_assert_eq!(&display, &expected_display);
 
         // 5. 単語の途中の sk-（task-1 など）は誤って置換しない。
         prop_assert_eq!(redact_api_keys("task-1 ask-me"), "task-1 ask-me");
@@ -403,7 +424,7 @@ proptest! {
             prop_assert_eq!(safe_app_name(&normalized_family), normalized_family);
         }
 
-        // 5. 生成側と再検証側の一致・冪等性（safe_app_name / safe_recorded_app_name / safe_capture_name / safe_recorded_capture_name）およびホスト・ブラウザ名の冪等性。
+        // 5. 記録時の名前を再検証しても変化せず、再検証を繰り返しても結果が一致する。
         let once_app = safe_app_name(&arbitrary_input);
         prop_assert_eq!(safe_recorded_app_name(&once_app), once_app);
         let once_cap = safe_capture_name(&arbitrary_input);
@@ -421,14 +442,14 @@ proptest! {
             safe_browser_exe(&arbitrary_input)
         );
 
-        // 6. sanitize_url_host は資格情報・パス・クエリ・フラグメントと非 HTTP(S) を除き、Zoom サブドメインを伏せる。
+        // 6. ホスト名の欄に URL 全体が混入した場合は、認証情報などを残さない。
         let secret_url = format!(
             "https://{username}:secretpass@{zoom_sub}.zoom.us:8443/j/12345?pwd=sk-secret999#frag"
         );
-        let host = sanitize_url_host(&secret_url);
-        prop_assert_eq!(host.as_deref(), Some("*.zoom.us"));
-        prop_assert_eq!(sanitize_url_host(&format!("file:///C:/Users/{username}/secret.txt")), None);
-        prop_assert_eq!(sanitize_url_host("javascript:alert(1)"), None);
+        prop_assert_eq!(safe_host(&secret_url), "other");
+        let file_url = format!("file:///C:/Users/{username}/secret.txt");
+        prop_assert_eq!(safe_host(&file_url), "other");
+        prop_assert_eq!(safe_host("javascript:alert(1)"), "other");
     }
 }
 
@@ -572,8 +593,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0204))]
 
-    // [LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
-    // 仕様: docs/spec/log.md LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
+    // [LOG-001][LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
+    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
     #[test]
     fn debug_bundle_strips_legacy_unknown_corrupt_and_sensitive_data(
         username in arb_username(),
@@ -588,6 +609,9 @@ proptest! {
         ],
         large_entry_count in 115usize..130,
     ) {
+        // LOG-001: 現行ログ行の書式の版（2）が仕様値と一致することを確かめる。
+        prop_assert_eq!(LINE_VERSION, SPEC_LINE_VERSION);
+
         let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
         let log_path = dir.path().join("kiroscribe-20260615.log");
 
@@ -595,6 +619,9 @@ proptest! {
         let window_title = "CanarySecretWindowTitle";
         let my_name_canary = "CanaryMyDisplayName";
         let mic_id_canary = "CanaryMicDeviceId99";
+        let transcription_host = "canary-stt.example.com";
+        let transcription_url = format!("https://{transcription_host}/v1");
+        let transcription_model = "canary-stt-model-99";
         let secret_model = "custom-canary-model-99";
         let secret_lang = "xx-canary-lang";
 
@@ -723,7 +750,9 @@ proptest! {
 
         let settings = Settings {
             language: secret_lang.to_string(),
-            transcription_model: secret_model.to_string(),
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: transcription_url.clone(),
+            transcription_model: transcription_model.to_string(),
             claude_model: secret_model.to_string(),
             companion_model: secret_model.to_string(),
             input_device_id: Some(mic_id_canary.to_string()),
@@ -741,6 +770,8 @@ proptest! {
                 &settings,
                 Some(&ApiKeyStatus {
                     openai: true,
+                    openrouter: true,
+                    custom: true,
                     anthropic: true,
                     storage: "memory".to_string(),
                 }),
@@ -792,6 +823,9 @@ proptest! {
             window_title,
             my_name_canary,
             mic_id_canary,
+            transcription_url.as_str(),
+            transcription_host,
+            transcription_model,
             secret_model,
             secret_lang,
             "秘密の発言本文",
@@ -936,7 +970,7 @@ proptest! {
         browser_b.processes[0].tabs[0].frames[0].notified_at_ms = notified_b;
 
         let fields_a = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -992,7 +1026,7 @@ proptest! {
 
         // 3. stable_fields は最上位 changed・経過秒・confirmingMs・notifiedAtMs の変化で変わらない（LOG-005）。
         let fields_b = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -1015,7 +1049,7 @@ proptest! {
         let mut changed_mics_diff = changed_mics.clone();
         changed_mics_diff[0].start = "999999".to_string();
         let fields_c = MeetingCheckFields {
-            mic_in_use: vec!["zoom.exe".to_string()],
+            mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
             phase: "confirming",
@@ -1192,10 +1226,6 @@ proptest! {
             prop_assert!(panic_val["fields"].get("line").is_none());
             prop_assert!(panic_val["fields"].get("col").is_none());
         }
-
-        // MaskedPath / MaskedUser は元の値を一切出さない。
-        prop_assert_eq!(MaskedPath::from_path(&canary_msg).to_string(), "<path>");
-        prop_assert_eq!(MaskedUser::from_name(&username).to_string(), "<user>");
     }
 }
 
@@ -1219,7 +1249,7 @@ proptest! {
             Just(Some("0.5.11".to_string())),
             Just(Some("1".to_string())),
             Just(Some("1.0.0-beta.1".to_string())),
-            Just(Some("1.".to_string() + &"0".repeat(35))),
+            (33usize..=64).prop_map(|n| Some(format!("1.{}", "0".repeat(n - 2)))),
             Just(Some("bad version".to_string())),
             Just(None),
         ],
@@ -1289,7 +1319,7 @@ proptest! {
             }],
         };
         let meeting_check = MeetingCheckFields {
-            mic_in_use: vec![safe_app_name(&installed_entry_name)],
+            mic_in_use: vec![installed_entry_name.as_str().into()],
             verdict: Verdict::BrowserTab,
             app: Some(app),
             phase: "active",
@@ -1314,6 +1344,16 @@ proptest! {
             changed: true,
         }
         .prepare();
+
+        let expected_version = hello_version.as_deref().filter(|v| *v != "bad version");
+        let fields = meeting_check.as_value();
+        prop_assert_eq!(
+            fields.pointer("/browser/processes/0/helloVersion").and_then(Value::as_str),
+            expected_version
+        );
+        for key in ["phase", "verdict", "micInUse", "captureSessions", "browser", "slack"] {
+            prop_assert!(!fields[key].is_null(), "meeting.check に {} が無い", key);
+        }
 
         let events = vec![
             LogEvent::AppStarted {
@@ -1359,6 +1399,8 @@ proptest! {
                 had_panic: false,
                 had_session_ending: false,
             },
+            LogEvent::SettingsMigrationFailed { diagnostic: diag.clone() },
+            LogEvent::LogFileFull,
             LogEvent::LogVerboseStarted {
                 until_ms: Some(1_781_611_200_000),
             },
@@ -1430,12 +1472,14 @@ proptest! {
                 io_kind: Some(IoErrorKind::PermissionDenied),
                 os_error: Some(5),
             },
+            LogEvent::RecordingDevicesFailed { diagnostic: diag.clone() },
             LogEvent::RecordingStarted {
                 note_id: note_id.clone(),
                 auto: Some(app),
                 mic_selected: true,
                 system_audio: true,
                 sources: vec![Speaker::Me, Speaker::Them],
+                transcription_provider: TranscriptionProvider::OpenAi,
                 transcription_model: "whisper-1",
                 language: "ja",
             },
@@ -1462,6 +1506,7 @@ proptest! {
                 finish_ms: 1_200,
                 transcribed: 5,
                 transcription_failed: 1,
+                transcription_retried: 1,
                 transcription_total_ms: 4_000,
                 transcription_max_ms: 1_000,
             },
@@ -1500,7 +1545,16 @@ proptest! {
                 ms: 450,
                 chars: 28,
             },
+            LogEvent::TranscriptionRecovered {
+                note_id: note_id.clone(),
+                attempt: 2,
+                ms: 450,
+                bytes: 32_000,
+            },
             LogEvent::TranscriptionFailed {
+                attempt: 1,
+                max_attempts: 3,
+                will_retry: true,
                 note_id: note_id.clone(),
                 ms: 900,
                 bytes: 32_000,
@@ -1649,9 +1703,10 @@ proptest! {
                 view: UiView::Companion,
                 kind: UiErrorKind::Unknown,
             },
+            LogEvent::UiInvalidEventName { level: Level::Error },
         ];
 
-        // 詳細ログも含めて書き出せるよう、24 時間の詳しい記録をオンにして全イベントを記録する。
+        let event_count = events.len();
         log.set_verbose_until(Some(at.timestamp_millis() + 60_000));
         for ev in events {
             log.record_at(at, ev);
@@ -1696,6 +1751,9 @@ proptest! {
             .map(|l| serde_json::from_str(l).expect("ZIP 内 JSON"))
             .collect();
 
+        prop_assert_eq!(written_values.len(), event_count);
+        let check = written_values.iter().find(|line| line["event"] == "meeting.check").unwrap();
+        prop_assert_eq!(&check["fields"], &fields);
         prop_assert_eq!(bundled_values.len(), written_values.len());
         for (idx, (expected, actual)) in written_values.iter().zip(bundled_values.iter()).enumerate() {
             prop_assert_eq!(

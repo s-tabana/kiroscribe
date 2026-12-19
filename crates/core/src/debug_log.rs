@@ -28,10 +28,6 @@ pub use crate::debug_log_schema::*;
 
 /// 現行のログ行の書式バージョン。
 pub const LINE_VERSION: u8 = 2;
-/// ログでローカルのパスを置き換える固定表記。
-pub const MASKED_PATH: &str = "<path>";
-/// ログで利用者名を置き換える固定表記。
-pub const MASKED_USER: &str = "<user>";
 
 /// ログを置くフォルダの名前（アプリのデータ保存先の中）。
 pub const DIR_NAME: &str = "logs";
@@ -56,58 +52,6 @@ pub(crate) const MAX_VALUES: usize = 1024;
 const PROTECTED_ARRAYS: &[&str] = &["changed", "sessions", "users"];
 /// 1 日のファイルが上限に達したことを書く出来事の名前。
 const FULL_EVENT: &str = "log.file.full";
-
-/// ローカルのパスを表す型。文字列化・JSON 化しても元のパスを出さず、常に [`MASKED_PATH`] だけを出力する。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MaskedPath;
-
-impl MaskedPath {
-    pub fn from_path(_path: impl AsRef<Path>) -> Self {
-        Self
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        MASKED_PATH
-    }
-}
-
-impl std::fmt::Display for MaskedPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(MASKED_PATH)
-    }
-}
-
-impl Serialize for MaskedPath {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(MASKED_PATH)
-    }
-}
-
-/// 利用者名を表す型。文字列化・JSON 化しても元の名前を出さず、常に [`MASKED_USER`] だけを出力する。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MaskedUser;
-
-impl MaskedUser {
-    pub fn from_name(_name: impl AsRef<str>) -> Self {
-        Self
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        MASKED_USER
-    }
-}
-
-impl std::fmt::Display for MaskedUser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(MASKED_USER)
-    }
-}
-
-impl Serialize for MaskedUser {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(MASKED_USER)
-    }
-}
 
 /// 出来事の重さ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,25 +113,6 @@ pub fn valid_event_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// HTTP または HTTPS の URL からホスト名だけを取り出す。
-/// 資格情報・ポート・パス・クエリ・フラグメントを除き、Zoom サブドメインは `*.zoom.us` に正規化する。
-/// `file://` を含む HTTP/HTTPS 以外のスキームや解析できない文字列は `None` を返す。
-pub fn sanitize_url_host(raw: &str) -> Option<String> {
-    let url = reqwest::Url::parse(raw.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    if host.ends_with(".zoom.us") && host.len() > ".zoom.us".len() {
-        Some(crate::browser_signals::ZOOM_SUBDOMAIN_HOST.to_string())
-    } else {
-        Some(host)
-    }
-}
-
 /// ログに書く文字列を整える: API キーの書式をマスク処理してから、[`MAX_TEXT_CHARS`] 文字で切る。
 /// 自由文中のローカルパスの推測や URL クエリの書き換えは行わない。
 pub fn sanitize_text(text: &str) -> String {
@@ -203,7 +128,7 @@ pub fn sanitize_text(text: &str) -> String {
 /// ログに残した値から、調べるたびに変わる経過と通知の時刻、最上位の `changed` を除く。
 /// `changed` は、その行を変化で書いたかを示す値なので、最上位のオブジェクトからだけ除く。
 /// 入れ子の `micStore.changed`（Start か Stop が変わった記録）は、変化の判定に含める。
-/// `notifiedAtMs` は、拡張機能が通知を送った時刻で、会議のあいだ約 5 秒ごとに変わる。
+/// `notifiedAtMs` は、ホストが通知を受けた時刻（`receivedAt`）で、タブがマイクを使っているあいだ約 5 秒ごとに変わる。
 /// 会議の検出は、この形が変わったときだけ、様子が変わったものとして書く。
 pub fn stable_fields(value: &Value) -> Value {
     let mut value = value.clone();
@@ -1276,38 +1201,6 @@ mod tests {
         ] {
             assert_eq!(sanitize_text(sample), sample, "非秘密文字列を改変しない");
         }
-    }
-
-    /// `MaskedPath` / `MaskedUser` / `sanitize_url_host` は元のパス・利用者名・クエリを出力しない。
-    /// クエリ二重マスク（`?<query><query>`）も起きない。
-    // [LOG-009]
-    #[test]
-    fn typed_masks_and_url_host_exclude_paths_users_and_queries() {
-        let p = MaskedPath::from_path(r"C:\Users\山田 太郎\OneDrive - さくら商事\見積書.xlsx");
-        let u = MaskedUser::from_name("O'Brien");
-        assert_eq!(p.to_string(), MASKED_PATH);
-        assert_eq!(serde_json::to_string(&p).unwrap(), "\"<path>\"");
-        assert_eq!(u.to_string(), MASKED_USER);
-        assert_eq!(serde_json::to_string(&u).unwrap(), "\"<user>\"");
-
-        // URL はホスト名だけを抽出し、クエリ・パス・認証情報を残さない。
-        assert_eq!(
-            sanitize_url_host("https://meet.google.com/abc-defg-hij?authuser=0&token=secret#frag"),
-            Some("meet.google.com".into())
-        );
-        assert_eq!(
-            sanitize_url_host("https://sakura-shoji.zoom.us/j/123456?pwd=secret"),
-            Some("*.zoom.us".into())
-        );
-        assert_eq!(
-            sanitize_url_host("https://user:pass@api.example.com:8443/v1?sig=abc"),
-            Some("api.example.com".into())
-        );
-        assert_eq!(
-            sanitize_url_host("file:///C:/Users/taro/My%20Documents/secret.pdf"),
-            None
-        );
-        assert_eq!(sanitize_url_host("not-a-url"), None);
     }
 
     /// 各種ローカルパス・利用者名・外部エラー文が、構造化イベントや IPC 許可リスト経由でログに一切入らない。

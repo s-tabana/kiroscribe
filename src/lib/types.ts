@@ -27,12 +27,20 @@ export interface NotePatch {
   enhancedNotes?: string;
 }
 
-/** 文字起こしのモデル。選択肢はこれだけ。 */
+/** OpenAI の文字起こしモデル。選択肢はこれだけ。 */
 export const TRANSCRIPTION_MODEL = "gpt-transcribe" as const;
+/** OpenRouter の文字起こしモデルの最初の値。 */
+export const DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL = "openai/gpt-transcribe" as const;
+
+export type TranscriptionProvider = "openai" | "openrouter" | "custom";
 
 export interface Settings {
   language: string;
-  /** 文字起こしのモデル。使える値は gpt-transcribe だけ */
+  /** 文字起こしの接続先（OpenAI・OpenRouter・その他） */
+  transcriptionProvider: TranscriptionProvider;
+  /** 「その他（OpenAI 互換）」の接続先ベース URL（https://...） */
+  transcriptionBaseUrl: string;
+  /** 文字起こしのモデル。OpenAI のときは gpt-transcribe、OpenRouter の初期値は openai/gpt-transcribe */
   transcriptionModel: string;
   claudeModel: string;
   inputDeviceId: string | null;
@@ -52,10 +60,12 @@ export interface Settings {
   companionNotes: boolean;
 }
 
-export type Provider = "openai" | "anthropic";
+export type Provider = "openai" | "openrouter" | "custom" | "anthropic";
 
 export interface ApiKeyStatus {
   openai: boolean;
+  openrouter: boolean;
+  custom: boolean;
   anthropic: boolean;
   /** 保存先の説明（例: Windows 資格情報マネージャー） */
   storage: string;
@@ -63,6 +73,8 @@ export interface ApiKeyStatus {
 
 export const DEFAULT_SETTINGS: Settings = {
   language: "ja",
+  transcriptionProvider: "openai",
+  transcriptionBaseUrl: "",
   transcriptionModel: TRANSCRIPTION_MODEL,
   claudeModel: "claude-opus-5-5",
   inputDeviceId: null,
@@ -272,7 +284,7 @@ export interface ExportResult {
 // ---- 会議の自動検出 ----
 
 export type PopupPayload =
-  | { kind: "recording"; app: string; noteId: string; title: string }
+  | { kind: "recording"; app: string; noteId: string; title: string; captureOnly?: boolean }
   | { kind: "finishing"; app: string; noteId: string; title: string }
   | { kind: "stopped"; app: string; noteId: string; title: string }
   | { kind: "error"; app: string; message: string }

@@ -169,8 +169,8 @@ export const called = {
     [],
   ] satisfies Called<"resumeRecording">[],
   saveSettings: [
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"}],
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"}],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"}],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"}],
   ] satisfies Called<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -260,7 +260,7 @@ export const returned = {
     {"fileName":"…","markdown":"…"},
   ] satisfies Returned<"exportMarkdown">[],
   getApiKeyStatus: [
-    {"anthropic":false,"openai":false,"storage":"…"},
+    {"anthropic":false,"custom":false,"openai":false,"openrouter":false,"storage":"…"},
   ] satisfies Returned<"getApiKeyStatus">[],
   getAppVersion: [
     "…",
@@ -290,6 +290,7 @@ export const returned = {
   ] satisfies Returned<"getNote">[],
   getPopupState: [
     null,
+    {"app":"…","captureOnly":true,"kind":"recording","noteId":"…","title":"…"},
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},
@@ -310,7 +311,7 @@ export const returned = {
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
   ] satisfies Returned<"getSearchIndexStatus">[],
   getSettings: [
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Returned<"getSettings">[],
   getUpdateStatus: [
     {"available":null,"checkedAt":null,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
@@ -371,8 +372,8 @@ export const returned = {
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
   ] satisfies Returned<"resumeRecording">[],
   saveSettings: [
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Returned<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -381,8 +382,8 @@ export const returned = {
     {"content":"…","createdAt":0,"id":0,"noteId":"…","role":"assistant"},
   ] satisfies Returned<"sendChatMessage">[],
   setApiKey: [
-    {"anthropic":false,"openai":true,"storage":"…"},
-    {"anthropic":true,"openai":true,"storage":"…"},
+    {"anthropic":false,"custom":false,"openai":true,"openrouter":false,"storage":"…"},
+    {"anthropic":true,"custom":false,"openai":true,"openrouter":false,"storage":"…"},
   ] satisfies Returned<"setApiKey">[],
   setDebugVerbose: [
     {"verboseUntil":0},
@@ -459,6 +460,7 @@ export const emitted = {
     {"enhance":true,"noteId":"…"},
   ] satisfies Emitted<"onOpenNote">[],
   onPopupUpdate: [
+    {"app":"…","captureOnly":true,"kind":"recording","noteId":"…","title":"…"},
     {"app":"…","deadline":0,"kind":"confirmEnd","noteId":"…","title":"…"},
     {"app":"…","kind":"confirmStart","requestId":0},
     {"app":"…","kind":"error","message":"…"},
@@ -497,8 +499,8 @@ export const emitted = {
     {"endedAt":0,"id":0,"noteId":"…","speaker":"them","startedAt":0,"text":"…"},
   ] satisfies Emitted<"onSegment">[],
   onSettingsChanged: [
-    {"autoRecordMeetings":false,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
-    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionModel":"…"},
+    {"autoRecordMeetings":false,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Emitted<"onSettingsChanged">[],
   onTranscriptBreak: [
     {"id":0,"noteId":"…","round":0,"startedAt":0},
