@@ -1009,25 +1009,31 @@ fn readable_hit(index_path: &Path, term: &str) -> bool {
     .is_ok_and(|count| count > 0)
 }
 
-/// 索引のフォルダを読み取りだけにする（中のファイルを消せず、消去待ちの記録も作れない）。
-/// 書き込みを禁じられない（管理者で動かしている）ときは、戻して false。
 #[cfg(unix)]
-fn lock_data_folder(data: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o555)).unwrap();
-    if std::fs::write(data.join("probe"), "").is_ok() {
-        let _ = std::fs::remove_file(data.join("probe"));
-        unlock_data_folder(data);
-        eprintln!("書き込みを禁じられない（管理者で動かしている）ため、確かめません");
-        return false;
-    }
-    true
+struct LockedFolder<'a> {
+    path: &'a Path,
+    permissions: std::fs::Permissions,
 }
 
 #[cfg(unix)]
-fn unlock_data_folder(data: &Path) {
+impl Drop for LockedFolder<'_> {
+    fn drop(&mut self) {
+        std::fs::set_permissions(self.path, self.permissions.clone()).unwrap();
+    }
+}
+
+/// 索引のフォルダを読み取り専用にする。テストが失敗した場合も元の権限に戻す。
+#[cfg(unix)]
+fn lock_data_folder(data: &Path) -> Option<LockedFolder<'_>> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lock = LockedFolder { path: data, permissions: data.metadata().unwrap().permissions() };
+    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        let _ = std::fs::remove_file(data.join("probe"));
+        eprintln!("書き込みを禁じられない（管理者で動かしている）ため、確かめません");
+        return None;
+    }
+    Some(lock)
 }
 
 /// 出どころを確かめられない行を検索から外せず、索引を空にも消しもできず、消去待ちも記録できないときは、
@@ -1055,9 +1061,7 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
     block_deletes(&index_path, "docs", true);
     block_deletes(&index_path, "bindings", true);
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
-    if !lock_data_folder(&data) {
-        return;
-    }
+    let Some(lock) = lock_data_folder(&data) else { return };
 
     let returned = indexer.set_folders(vec![SearchFolder { place: None, ..registered.clone() }]);
     settled(returned.revision);
@@ -1072,7 +1076,7 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
     std::thread::sleep(Duration::from_millis(600));
     assert!(search_at(&index_path, "経費").is_empty());
 
-    unlock_data_folder(&data);
+    drop(lock);
     wait_until(&indexer, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
     assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
@@ -1106,9 +1110,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
     // 読み取りだけのフォルダでも索引を開けるように、接続を開いたままにする（書き込みの途中の内容のファイルを残す）
     let held = SearchIndex::open(&index_path).unwrap();
-    if !lock_data_folder(&data) {
-        return;
-    }
+    let Some(lock) = lock_data_folder(&data) else { return };
 
     let second = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     second.enable(vec![registered]);
@@ -1120,7 +1122,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
     assert!(kiroscribe_core::search::store::erase_marker(&index_path).exists());
 
     drop(held);
-    unlock_data_folder(&data);
+    drop(lock);
     wait_until(&second, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
     assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
@@ -1180,12 +1182,14 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
     // 読み取りだけのフォルダでも索引を開けるように、接続を開いたままにする（書き込みの途中の内容のファイルを残す）
     let held = SearchIndex::open(&index_path).unwrap();
-    if !lock_data_folder(&data) {
-        return;
-    }
+    let Some(lock) = lock_data_folder(&data) else { return };
 
-    assert_eq!(indexer.disable().state, IndexState::Erasing);
-    std::thread::sleep(Duration::from_millis(600));
+    let erasing = indexer.disable();
+    assert_eq!(erasing.state, IndexState::Erasing);
+    // 読み取り専用のフォルダには記録を作れないので、メモリ上の消去待ちも確認する。
+    wait_until(&indexer, "消去待ちの記録", INDEX_WAIT, |status| {
+        status.revision > erasing.revision && kiroscribe_core::search::store::is_search_suspended(&index_path)
+    });
     assert_eq!(indexer.status().state, IndexState::Erasing, "消し終えていない");
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "行を消せていない");
     assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "消せなければ、開いていた接続からも検索しない");
@@ -1200,7 +1204,7 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
     assert!(search_at(&index_path, "経費").is_empty());
 
     drop(held);
-    unlock_data_folder(&data);
+    drop(lock);
     wait_until(&indexer, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
     assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");

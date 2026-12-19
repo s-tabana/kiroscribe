@@ -2913,12 +2913,13 @@ mod tests {
         let folder = dir.path().join("資料");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("連絡事項.txt"), "本文").unwrap();
-        let checkpoints = [(IndexState::Building, 0), (IndexState::Ready, 1)];
+        let checkpoints = [(IndexState::Building, 0), (IndexState::Building, 1), (IndexState::Ready, 1)];
         let pending = checkpoints.map(|(state, _)| state).into_iter().peekable();
         let (paused_tx, paused_rx) = channel();
         let (resume_tx, resume_rx) = channel();
         let pause = Mutex::new((pending, resume_rx));
-        let indexer = Indexer::spawn(path.clone(), move |status| {
+        let intervals = Intervals { purge_retry: Duration::from_millis(100), ..Default::default() };
+        let indexer = Indexer::spawn_with_intervals(path.clone(), Limits::default(), intervals, move |status| {
             let (pending, resume_rx) = &mut *pause.lock().unwrap();
             if pending.next_if_eq(&status.state).is_some() && paused_tx.send(status.clone()).is_ok() {
                 let _ = resume_rx.recv();
@@ -2940,7 +2941,23 @@ mod tests {
             assert_eq!(status.files, files, "{state:?} の資料の件数");
             assert_eq!(SearchIndex::open_existing(&path).unwrap().note_ids().unwrap(), ["gone"], "{state:?} で消去前の行が残る");
             assert!(found().is_empty(), "{state:?} で消去前のノートを検索結果に出さない");
-            resume.send(()).unwrap();
+            if state == IndexState::Ready {
+                // 別の接続で書き込みを止め、走査完了後も消去が済むまでは検索できないことを確かめる。
+                let mut conn = rusqlite::Connection::open(&path).unwrap();
+                let lock = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                resume.send(()).unwrap();
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    assert!(found().is_empty(), "消去を待つ間も前のノートを検索結果に出さない");
+                }
+                lock.rollback().unwrap();
+            } else {
+                if files == 0 {
+                    // 進捗通知の間引き期間が過ぎてから走査を始め、1 件目の処理直後の通知を受け取る。
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                resume.send(()).unwrap();
+            }
         }
 
         let start = Instant::now();
@@ -2955,7 +2972,7 @@ mod tests {
                 "ノートが索引に入りませんでした（最後の検索結果 {ids:?}、索引の状態 {:?}）",
                 indexer.status()
             );
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
     }
