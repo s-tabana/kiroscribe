@@ -2309,6 +2309,8 @@ fn list_folders(shared: &mut Shared) {
 mod tests {
     use super::*;
 
+    const INDEX_WAIT: Duration = Duration::from_secs(20);
+
     fn kinds(messages: Vec<Message>) -> Vec<String> {
         messages
             .into_iter()
@@ -2470,9 +2472,17 @@ mod tests {
     }
 
     fn wait_for(indexer: &Indexer, what: &str, check: impl Fn(&IndexStatus) -> bool) {
+        wait_for_status(|| indexer.status(), what, check);
+    }
+
+    fn wait_for_status(status: impl Fn() -> IndexStatus, what: &str, check: impl Fn(&IndexStatus) -> bool) {
         let start = Instant::now();
-        while !check(&indexer.status()) {
-            assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした: {:?}", indexer.status());
+        loop {
+            let status = status();
+            if check(&status) {
+                return;
+            }
+            assert!(start.elapsed() < INDEX_WAIT, "{what} になりませんでした（最後の索引の状態 {status:?}）");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -2521,17 +2531,21 @@ mod tests {
         );
         let renamed = registered.reselected(&chosen).unwrap();
         assert_ne!(renamed.place, registered.place);
-        wait_until("定期確認での設定の更新", || list() == [renamed.clone()]);
+        wait_for(&first, "定期確認での設定の更新", |_| list() == [renamed.clone()]);
         assert_eq!(binding(), original_binding, "設定の表記が変わっても索引は同じ実体を参照する");
         assert_open(&first, &renamed_root);
         std::fs::write(renamed_root.join("a.txt"), "給与の資料を更新").unwrap();
-        wait_until("登録フォルダの改名後に届いた変更", || first.search(&["給与".into()], None, 10).0.len() == 1);
+        wait_for(&first, "登録フォルダの改名後に届いた変更", |_| first.search(&["給与".into()], None, 10).0.len() == 1);
         assert!(first.shutdown_and_wait(Duration::from_secs(5)));
         drop(first);
 
         // Windows は子フォルダを開いていると親の改名を拒むことがある。見張りを閉じてから改名する。
         let renamed_parent = dir.path().join("parent");
-        wait_until("親フォルダの改名", || std::fs::rename(&parent, &renamed_parent).is_ok());
+        let rename_started = Instant::now();
+        while let Err(err) = std::fs::rename(&parent, &renamed_parent) {
+            assert!(rename_started.elapsed() < INDEX_WAIT, "親フォルダを改名できませんでした（{err}）");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let renamed_root = renamed_parent.join("ädocs");
         let second = start();
         wait_for(&second, "親の改名後の索引", |s| s.state == IndexState::Ready && s.files == 1);
@@ -2542,7 +2556,7 @@ mod tests {
         let rebuilding = second.rebuild().unwrap();
         wait_for(&second, "索引の作り直し", |s| s.state == IndexState::Ready && s.files == 1 && s.revision > rebuilding.revision);
         std::fs::write(renamed_root.join("c.txt"), "予算の資料").unwrap();
-        wait_until("親の改名後に届いた変更", || second.search(&["予算".into()], None, 10).0.len() == 1);
+        wait_for(&second, "親の改名後に届いた変更", |_| second.search(&["予算".into()], None, 10).0.len() == 1);
         assert_open(&second, &renamed_root);
         assert!(seen.lock().unwrap().iter().all(|missing| !missing));
 
@@ -2945,11 +2959,7 @@ mod tests {
         let intervals =
             Intervals { root_check: Duration::from_millis(100), poll: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) };
         let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
-        let start = Instant::now();
-        while erase_marker(&index_path).exists() || index_path.exists() {
-            assert!(start.elapsed() < Duration::from_secs(20), "消去待ちの索引を消していません");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_for(&indexer, "消去待ちの索引の削除", |_| !erase_marker(&index_path).exists() && !index_path.exists());
         assert_eq!(indexer.status().state, IndexState::Off);
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
     }
@@ -3009,14 +3019,6 @@ mod tests {
         NoteDoc { note_id: id.into(), title: "定例".into(), created_at: 1, memo: memo.into(), minutes: String::new(), transcript: String::new() }
     }
 
-    fn wait_until(what: &str, check: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !check() {
-            assert!(start.elapsed() < Duration::from_secs(20), "{what} になりませんでした");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     fn file_retry_intervals() -> Intervals {
         Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) }
     }
@@ -3042,7 +3044,7 @@ mod tests {
         let state = shared(true, 1);
         state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
         let (tx, rx) = channel();
-        let mut worker = Worker::new(path.clone(), Limits::default(), file_retry_intervals(), state, Arc::default(), Arc::new(|_| {}), tx.clone());
+        let mut worker = Worker::new(path.clone(), Limits::default(), file_retry_intervals(), state.clone(), Arc::default(), Arc::new(|_| {}), tx.clone());
         // タイマーによる再試行を確認するため、ファイル監視は開始せずに初回の走査を実行する。
         assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
         let index = SearchIndex::open_existing(&path).unwrap();
@@ -3054,7 +3056,11 @@ mod tests {
         index.remove_path(&other).unwrap();
         conn.execute_batch("DROP TRIGGER reject_file;").unwrap();
         let thread = std::thread::spawn(move || worker.run(rx));
-        wait_until("失敗した資料の検索結果が 1 件", || search("再試行試験").len() == 1);
+        wait_for_status(
+            || state.lock().unwrap().status.clone(),
+            "失敗した資料の検索結果が 1 件",
+            |_| search("再試行試験").len() == 1,
+        );
         tx.send(Message::Shutdown).unwrap();
         thread.join().unwrap();
         let hits = search("再試行試験");
@@ -3263,15 +3269,15 @@ mod tests {
         let indexer = Indexer::spawn_with_intervals(path, Limits::default(), file_retry_intervals(), |_| {});
         indexer.set_debug_log(log.clone());
         indexer.enable(vec![folder]);
-        wait_until("索引の作成が完了", || indexer.status().state == IndexState::Ready);
+        wait_for(&indexer, "索引の作成が完了", |s| s.state == IndexState::Ready);
         assert_eq!(indexer.status().files, 1);
         let hits = indexer.search(&["共通".into(), "a.txt".into()], None, 1).0;
         assert_eq!(hits[0].path, other, "古い行を除いてから検索結果の件数を絞る");
         assert!(indexer.file_to_open(&failing).is_none());
-        wait_until("書き込みを再試行", || conn.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get::<_, i64>(0)).unwrap() >= 2);
+        wait_for(&indexer, "書き込みを再試行", |_| conn.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get::<_, i64>(0)).unwrap() >= 2);
 
         std::fs::write(&other, "別の資料を更新しました").unwrap();
-        wait_until("別の資料の変更を反映", || indexer.search(&["資料を更新しました".into()], None, 8).0.len() == 1);
+        wait_for(&indexer, "別の資料の変更を反映", |_| indexer.search(&["資料を更新しました".into()], None, 8).0.len() == 1);
         assert_eq!(indexer.status().state, IndexState::Ready);
         assert!(indexer.search(&["書き込めない資料".into()], None, 8).0.is_empty());
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
@@ -3297,7 +3303,7 @@ mod tests {
         let indexer = Indexer::spawn(path, |_| {});
         indexer.set_debug_log(log.clone());
         indexer.enable(vec![SearchFolder::register(&root).unwrap()]);
-        wait_until("索引の作成が完了", || indexer.status().state == IndexState::Ready);
+        wait_for(&indexer, "索引の作成が完了", |s| s.state == IndexState::Ready);
         let raw = std::fs::read_to_string(&log.files()[0]).unwrap();
         let line: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(line["event"], "companion.index.write_failed");
@@ -3615,23 +3621,69 @@ mod tests {
             index.close().unwrap();
         }
         let folder = dir.path().join("資料");
-        std::fs::create_dir_all(&folder).unwrap();
-        for i in 0..300 {
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..3 {
             std::fs::write(folder.join(format!("{i}.txt")), "本文").unwrap();
         }
-        let indexer = Indexer::spawn(path.clone(), |_| {});
+        let checkpoints = [(IndexState::Building, 0), (IndexState::Building, 1), (IndexState::Ready, 3)];
+        let pending = checkpoints.map(|(state, _)| state).into_iter().peekable();
+        let (paused_tx, paused_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let pause = Mutex::new((pending, resume_rx));
+        let intervals = Intervals { purge_retry: Duration::from_millis(100), ..Default::default() };
+        let indexer = Indexer::spawn_with_intervals(path.clone(), Limits::default(), intervals, move |status| {
+            let (pending, resume_rx) = &mut *pause.lock().unwrap();
+            if pending.next_if_eq(&status.state).is_some() && paused_tx.send(status.clone()).is_ok() {
+                let _ = resume_rx.recv();
+            }
+        });
+        // 失敗時も先に送信側を破棄し、作業スレッドの待機を解除する。
+        let resume = resume_tx;
         indexer.set_note_source(MemoryNotes::with(vec![note_doc("a", "予算")]));
         indexer.enable(vec![SearchFolder::register(&folder).unwrap()]);
         indexer.set_notes(true);
         let found = || indexer.search(&["予算".to_string()], None, 8).1.into_iter().map(|h| h.note_id).collect::<Vec<_>>();
+
+        // Ready の通知処理が終わるまで、作業スレッドはノートの消去を始めない。
+        for (state, files) in checkpoints {
+            let status = paused_rx.recv_timeout(INDEX_WAIT).unwrap_or_else(|err| {
+                panic!("索引が {state:?} になりませんでした（{err}、最後の索引の状態 {:?}）", indexer.status())
+            });
+            assert_eq!(status.state, state);
+            assert_eq!(status.files, files, "{state:?} の資料の件数");
+            assert_eq!(SearchIndex::open_existing(&path).unwrap().note_ids().unwrap(), ["gone"], "{state:?} で消去前の行が残る");
+            assert!(found().is_empty(), "{state:?} で消去前のノートを検索結果に出さない");
+            if state == IndexState::Ready {
+                // 別の接続で書き込みを止め、走査完了後も消去が済むまでは検索できないことを確かめる。
+                let mut conn = rusqlite::Connection::open(&path).unwrap();
+                let lock = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                resume.send(()).unwrap();
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    assert!(found().is_empty(), "消去を待つ間も前のノートを検索結果に出さない");
+                }
+                lock.rollback().unwrap();
+            } else {
+                if files == 0 {
+                    // 進捗通知の間引き期間が過ぎてから走査を始め、1 件目の処理直後の通知を受け取る。
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                resume.send(()).unwrap();
+            }
+        }
+
         let start = Instant::now();
         loop {
             let ids = found();
-            assert!(!ids.contains(&"gone".to_string()), "空にする前の行を出さない");
+            assert!(!ids.iter().any(|id| id == "gone"), "前の行を出さない");
             if ids == ["a"] {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "{ids:?}");
+            assert!(
+                start.elapsed() < INDEX_WAIT,
+                "ノートが索引に入りませんでした（最後の検索結果 {ids:?}、索引の状態 {:?}）",
+                indexer.status()
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
@@ -3654,22 +3706,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(found("予算").is_empty(), "一覧を読めない");
         source.fail(false);
-        wait_until("一覧を読み直す", || found("予算") == ["a"]);
+        wait_for(&indexer, "一覧を読み直す", |_| found("予算") == ["a"]);
 
         // 読めなかったノートは、古い行を検索に出さず、読めるようになったら原本の最新の中身を入れる
         source.fail(true);
         source.notes.lock().unwrap()[0].memo = "経費".into();
         indexer.note_saved("a");
-        wait_until("古い行を出さない", || found("予算").is_empty());
+        wait_for(&indexer, "古い行を出さない", |_| found("予算").is_empty());
         assert!(found("経費").is_empty());
         source.fail(false);
-        wait_until("読み直す", || found("経費") == ["a"]);
+        wait_for(&indexer, "読み直す", |_| found("経費") == ["a"]);
         assert!(found("予算").is_empty());
 
         // 原本で削除されていたら、索引からも消す
         source.notes.lock().unwrap().clear();
         indexer.note_saved("a");
-        wait_until("消す", || SearchIndex::open_existing(&path).unwrap().note_ids().unwrap().is_empty());
+        wait_for(&indexer, "消す", |_| SearchIndex::open_existing(&path).unwrap().note_ids().unwrap().is_empty());
         assert!(found("経費").is_empty());
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
     }
@@ -3687,7 +3739,7 @@ mod tests {
         let indexer = Indexer::spawn(dir.path().join(INDEX_FILE_FOR_TEST), |_| {});
         indexer.enable(vec![SearchFolder::register(&folder).unwrap()]);
         let hits = || indexer.search(&["予算".to_string()], None, 8).0.len();
-        wait_until("索引ができる", || hits() == 1);
+        wait_for(&indexer, "索引ができる", |_| hits() == 1);
         // 作業用のスレッドが行を外す前に、同じパスの登録が別の実体に替わった
         indexer.inner.shared.lock().unwrap().folders[0].place = SearchFolder::register(&other).unwrap().place;
         assert_eq!(hits(), 0);
@@ -3707,11 +3759,7 @@ mod tests {
         indexer.enable(Vec::new());
         indexer.set_notes(true);
         let found = || indexer.search(&["予算".to_string()], None, 8).1.len();
-        let start = Instant::now();
-        while found() != 1 {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_for(&indexer, "ノートの索引に 1 件", |_| found() == 1);
         // 命令を出した時点で、接続を閉じて開かせない（オフにする・作り直す命令と同じ）
         {
             let mut reader = indexer.inner.reader.lock().unwrap();
@@ -3724,11 +3772,7 @@ mod tests {
         assert_eq!(found(), 1);
 
         indexer.rebuild().unwrap();
-        let start = Instant::now();
-        while indexer.inner.reader.lock().unwrap().blocks > 0 {
-            assert!(start.elapsed() < Duration::from_secs(20), "作り直し終えたら、検索を戻す");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_for(&indexer, "作り直しを終えたあとの検索の再開", |_| indexer.inner.reader.lock().unwrap().blocks == 0);
         assert_eq!(found(), 0, "作り直した索引には、入れ直すまでノートがない");
         indexer.disable();
         assert_eq!(found(), 0);
