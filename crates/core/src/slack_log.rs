@@ -4793,6 +4793,38 @@ mod tests {
     }
 
     // [MTG-052]
+    /// 時刻の無い行で切り替えた後に Slack が起動しても、その Slack が書くログの行なら、マイクでの判定を保つ。
+    #[test]
+    fn a_switch_by_a_row_without_time_is_kept_for_the_log_in_use() {
+        let bad = Some(SlackFallbackReason::BadTimestamp);
+        // 通常版の場所のログに、専用のログが無い Store 版が書く場合も確かめる。
+        for (log, launched) in [(REGULAR, REGULAR), (STORE, STORE), (REGULAR, STORE)] {
+            let mut s = Installs::running(&[]);
+            s.write_without_time(log, "sh_room_join");
+            set_mtime_secs(&s.path(log), 10);
+            s.to(10);
+            assert_eq!(s.slack.reason, bad);
+            s.running.push((Some(exe_of(launched)), Some(11)));
+            s.to(16);
+            assert_eq!(s.slack.reason, bad, "log={log} launched={launched}");
+            s.write(log, &[]);
+            s.to(60);
+            assert_eq!(s.slack.reason, bad, "log={log} launched={launched}");
+        }
+
+        // どの Slack か分からないプロセスが動いている間に切り替えた。
+        let mut s = Installs::running(&[]);
+        s.running.push((None, Some(-100)));
+        s.write(STORE, &[]);
+        set_mtime_secs(&s.path(STORE), 10);
+        s.write_without_time(REGULAR, "sh_room_join");
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(11)));
+        s.to(60);
+        assert_eq!(s.slack.reason, bad);
+    }
+
+    // [MTG-052]
     /// 参加の行でログでの判定に戻った後は、前に読んだ時刻の無い行を、次の切り替えの判定に使わない。
     #[test]
     fn a_recovered_row_without_time_does_not_keep_a_later_switch() {
