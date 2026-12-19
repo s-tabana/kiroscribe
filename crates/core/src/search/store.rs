@@ -89,6 +89,8 @@ pub struct Hit {
 
 pub struct SearchIndex {
     conn: Connection,
+    #[cfg(test)]
+    lock_waits: Option<std::sync::mpsc::Sender<()>>,
     /// 索引のファイルのパス（メモリの中の索引は None）。消去待ちのあいだは検索しない（[`is_search_suspended`]）
     path: Option<PathBuf>,
     /// 開いたときの、索引のファイルの世代（[`remove_index_files`] で進む）。世代が古い接続からは検索しない
@@ -226,6 +228,10 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
         Some((_, epoch)) => *epoch += 1,
         None => epochs.push((key, 1)),
     }
+    #[cfg(all(test, unix))]
+    if test_hooks::DENY_REMOVAL_ONCE.take() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let mut result = Ok(());
     for file in index_files(path) {
         match std::fs::remove_file(&file) {
@@ -240,10 +246,13 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
     result
 }
 
-/// テスト用: 索引のファイルを消せなかった時点で、検索を止めていたか（[`remove_index_files`] が、消せなかったときに記録する）。
+/// テストで索引を開くときの待ちと、ファイルを消せなかった時点の検索の停止を記録する。
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        #[cfg(unix)]
+        pub(crate) static DENY_REMOVAL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static OPEN_WAITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         pub(crate) static SUSPENDED_WHEN_REMOVAL_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 }
@@ -263,11 +272,67 @@ fn is_corrupt(err: &crate::CoreError) -> bool {
 }
 
 impl SearchIndex {
+    /// 資料の走査中にノートを再試行するときだけ、ロックの解除を待たない。
+    pub(super) fn set_lock_wait(&mut self, wait: bool) -> Result<()> {
+        #[cfg(test)]
+        if wait {
+            if let Some(tx) = self.lock_waits.clone() {
+                self.conn.busy_handler(Some(move |_| {
+                    tx.send(()).unwrap();
+                    false
+                }))?;
+                return Ok(());
+            }
+        }
+        self.conn.busy_timeout(if wait { BUSY_TIMEOUT } else { std::time::Duration::ZERO })?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn count_lock_waits(&mut self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
+        self.lock_waits = Some(tx);
+        self.set_lock_wait(true).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_wait_ms(&self) -> i64 {
+        self.conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_lock_wait(&mut self, action: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut action = Some(action);
         self.conn.busy_handler(Some(move |_| {
             tx.send(()).unwrap();
+            if let Some(action) = action.take() {
+                action();
+            }
+            false
+        })).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_free_pages(&self) {
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        self.conn.pragma_update(None, "max_page_count", pages + 8).unwrap();
+    }
+
+    /// 登録の変更と解除ではロックを維持し、索引を空にするときに解除する。
+    #[cfg(test)]
+    pub(super) fn unlock_during_clear(&mut self, lock: Connection) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut waits = 0;
+        self.conn.busy_handler(Some(move |_| {
+            tx.send(()).unwrap();
+            waits += 1;
+            if waits == 3 {
+                lock.execute_batch("ROLLBACK").unwrap();
+                return true;
+            }
             false
         })).unwrap();
         rx
@@ -307,7 +372,11 @@ impl SearchIndex {
         if version != SCHEMA_VERSION {
             return Err(crate::CoreError::Other("索引の形が違います".into()));
         }
-        Ok(Self { conn, path: Some(path.to_path_buf()), epoch })
+        Ok(Self {
+            conn, path: Some(path.to_path_buf()), epoch,
+            #[cfg(test)]
+            lock_waits: None,
+        })
     }
 
     /// この接続を開いたあとに、索引のファイルが消されていないか（消されていたら、開き直して検索する）。
@@ -327,6 +396,17 @@ impl SearchIndex {
         let conn = Connection::open(path)?;
         // 検索用の接続と重なっても、ロックが外れるのを待つ（待っても外れなければ、壊れていないエラーとして返す）
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        #[cfg(test)]
+        let conn = {
+            let mut conn = conn;
+            if test_hooks::OPEN_WAITS.get().is_some() {
+                conn.busy_handler(Some(|_| {
+                    test_hooks::OPEN_WAITS.set(test_hooks::OPEN_WAITS.get().map(|n| n + 1));
+                    false
+                }))?;
+            }
+            conn
+        };
         let ok: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         if ok != "ok" {
             return Err(crate::CoreError::Other(CORRUPT.into()));
@@ -362,7 +442,11 @@ impl SearchIndex {
             }
             tx.commit()?;
         }
-        Ok(Self { conn, path, epoch })
+        Ok(Self {
+            conn, path, epoch,
+            #[cfg(test)]
+            lock_waits: None,
+        })
     }
 
     /// ファイルを索引に入れる（あれば置き換える）。
@@ -1831,7 +1915,7 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(SCHEMA).unwrap();
             conn.pragma_update(None, "user_version", SCHEMA_VERSION_WITHOUT_NOTES).unwrap();
-            let index = SearchIndex { conn, path: None, epoch: 0 };
+            let index = SearchIndex { conn, path: None, epoch: 0, lock_waits: None };
             bound(&index, "/r");
             index.upsert(Path::new("/r"), &entry("/r/a.txt", 1), &content(None, "経費")).unwrap();
         }
@@ -1859,7 +1943,7 @@ mod tests {
             conn.execute_batch(SCHEMA).unwrap();
             conn.execute_batch(SCHEMA_NOTES).unwrap();
             conn.pragma_update(None, "user_version", SCHEMA_VERSION_WITHOUT_FTS).unwrap();
-            let index = SearchIndex { conn, path: None, epoch: 0 };
+            let index = SearchIndex { conn, path: None, epoch: 0, lock_waits: None };
             bound(&index, "/r");
             index.upsert(Path::new("/r"), &entry("/r/a.txt", 1), &content(None, "経費")).unwrap();
             index.upsert_note(&note("n", "定例", 1, "経費", "", "")).unwrap();
