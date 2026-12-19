@@ -1,6 +1,7 @@
 // Windows PowerShell 5.1 から呼び出す、E2E 用の Windows API。
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -97,7 +98,8 @@ public static class KiroscribeMouse {
   }
 
   public static void Log(long startedAt, string stage) {
-    Console.Error.WriteLine("{0} ms: {1}", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startedAt, stage);
+    long now = (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+    Console.Error.WriteLine("{0} ms: {1}", now - startedAt, stage);
   }
 
   // 強制終了でも親プロセスから復元できるよう、操作前に座標を保存する。
