@@ -455,20 +455,23 @@ impl SlackWatcher {
         let prev_reason = self.reason;
         let may_be_continuing = prev_mode == SlackMode::Log
             && self.is_huddle_protected(now_ms, slack_mic, slack_capture_active);
-        match self.ensure_path(now_ms) {
-            PathState::Ready => self.read_ready_path(now_ms, &mut flags),
+        let path = self.ensure_path(now_ms);
+        self.refresh_start(processes, may_be_continuing, &mut flags);
+        match path {
+            PathState::Ready => self.read_ready_path(now_ms, processes, &mut flags),
             PathState::HoldMissing => {}
             PathState::Missing => {
                 self.switch_to_mic(SlackFallbackReason::NotFound, &mut flags);
             }
         }
-        self.refresh_running(processes, may_be_continuing);
+        self.refresh_running();
         self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
         if flags.switched.is_none()
             && self.maybe_switch_to_newer_log(now_ms, slack_mic, slack_capture_active)
         {
-            self.read_ready_path(now_ms, &mut flags);
-            self.refresh_running(processes, false);
+            self.refresh_start(processes, false, &mut flags);
+            self.read_ready_path(now_ms, processes, &mut flags);
+            self.refresh_running();
             self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
         }
         self.consider_mic(now_ms, slack_mic, slack_capture_active, &mut flags);
@@ -476,19 +479,13 @@ impl SlackWatcher {
             self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
         }
         let was_mic = prev_mode == SlackMode::Microphone;
-        if self.mode == SlackMode::Log {
+        if self.mode == SlackMode::Log || (was_mic && self.reason == prev_reason) {
             flags.switched = None;
-            flags.returned_to_log = was_mic;
-        } else {
-            flags.returned_to_log = false;
-            if was_mic && self.reason == prev_reason {
-                flags.switched = None;
-            }
         }
         SlackUpdate {
             view: self.view(),
             switched_to_microphone: flags.switched,
-            returned_to_log: flags.returned_to_log,
+            returned_to_log: was_mic && self.mode == SlackMode::Log,
             switched_log_location: self.take_log_switch(),
         }
     }
@@ -503,7 +500,12 @@ impl SlackWatcher {
             .map(|_| install.location())
     }
 
-    fn read_ready_path(&mut self, now_ms: i64, flags: &mut PollFlags) {
+    fn read_ready_path(
+        &mut self,
+        now_ms: i64,
+        processes: &[SlackProcess],
+        flags: &mut PollFlags,
+    ) {
         match self.read(flags) {
             Ok(()) => {
                 self.missing_since_ms = None;
@@ -511,6 +513,7 @@ impl SlackWatcher {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 match self.on_watched_path_missing(now_ms) {
                     PathState::Ready => {
+                        self.refresh_start(processes, false, flags);
                         if self.read(flags).is_ok() {
                             self.missing_since_ms = None;
                         }
@@ -595,7 +598,7 @@ impl SlackWatcher {
                 continue;
             };
             match path.try_exists() {
-                // 読み取り後に元のファイルが移動した場合も、直前の対応を保つ。
+                // 監視先の確認後に元のファイルが移動した場合も、直前の対応を保つ。
                 Ok(true) if log.path.is_file() => *location = PackageLog::Dedicated,
                 Ok(true) => {}
                 Ok(false) => *location = PackageLog::Roaming,
@@ -604,21 +607,19 @@ impl SlackWatcher {
         }
     }
 
-    /// 参加の行と `huddleState` の行を、監視中のログに対応するプロセスの起動時刻と比較する。
-    ///
-    /// 調査のたびに見る。プロセス一覧が取れない回は、動いていないものとして扱う。
-    /// Slack の再起動より前の `huddleState` は、未取得として扱う。
-    fn refresh_running(&mut self, processes: &[SlackProcess], may_be_continuing: bool) {
-        let previous_start = self.slack_started_ms.filter(|_| may_be_continuing);
+    /// 参加の行を読む前に、監視先に対応するプロセスの起動時刻を調べる。
+    fn refresh_start(
+        &mut self,
+        processes: &[SlackProcess],
+        may_be_continuing: bool,
+        flags: &mut PollFlags,
+    ) {
         self.refresh_package_logs(processes);
-        let slack_started_ms = self.log.as_ref().and_then(|log| {
+        let current_start = self.log.as_ref().and_then(|log| {
             processes
                 .iter()
                 .filter_map(|process| match &process.install {
-                    None => {
-                        // 同じ場所の可能性がある。起動時刻も取得できない間は、参加中の判定に使った時刻を使う。
-                        process.started_ms.or(previous_start)
-                    }
+                    None => process.started_ms,
                     Some(install)
                         if log
                             .install
@@ -633,7 +634,20 @@ impl SlackWatcher {
                 })
                 .min()
         });
-        self.slack_started_ms = slack_started_ms;
+        // 直前の起動時刻は参加の継続に限って使い、マイクからログに戻る根拠にはしない。
+        flags.can_return_on_join = current_start.is_some();
+        let previous_start = self.slack_started_ms.filter(|_| {
+            may_be_continuing
+                && processes
+                    .iter()
+                    .any(|p| p.install.is_none() && p.started_ms.is_none())
+        });
+        self.slack_started_ms = current_start.into_iter().chain(previous_start).min();
+    }
+
+    /// Slack の再起動より前の `huddleState` は、未取得として扱う。
+    fn refresh_running(&mut self) {
+        let slack_started_ms = self.slack_started_ms;
         self.slack_running_before_join = self
             .join_at_ms
             .is_some_and(|join_at| slack_started_ms.is_some_and(|started| started < join_at));
@@ -917,9 +931,10 @@ impl SlackWatcher {
         }
     }
 
-    fn accept_join(&mut self, kept: SlackKept, at_ms: i64, flags: &mut PollFlags) {
-        if self.mode == SlackMode::Microphone {
-            flags.returned_to_log = true;
+    fn accept_join(&mut self, kept: SlackKept, at_ms: i64, flags: &PollFlags) {
+        if self.mode == SlackMode::Microphone && !flags.can_return_on_join {
+            self.last_line = Some(kept);
+            return;
         }
         self.mode = SlackMode::Log;
         self.reason = None;
@@ -973,7 +988,7 @@ enum PathState {
 #[derive(Default)]
 struct PollFlags {
     switched: Option<SlackFallbackReason>,
-    returned_to_log: bool,
+    can_return_on_join: bool,
 }
 
 fn env_path(key: &str) -> PathBuf {
@@ -1836,6 +1851,124 @@ mod tests {
         let returned = idle.poll(MIC_FALLBACK_MS + 2_000, false, Some(0));
         assert!(returned.returned_to_log);
         assert!(returned.view.in_huddle());
+    }
+
+    /// 起動時刻が読めない間は参加の行で会議を分割せず、マイクの使用終了後に通常の猶予で終える。
+    // [MTG-052][MTG-008][LOG-005]
+    #[test]
+    fn unreadable_start_keeps_one_microphone_meeting_until_mic_use_ends() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation};
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut file = File::create(&log).unwrap();
+        let mut slack = watcher(folder.path());
+        let mut tracker = MeetingTracker::default();
+        let mut events = Vec::new();
+        let mut joined = None;
+        for now in (0..=200_000).step_by(2_000) {
+            if now == 100_000 {
+                file.write_all(join_line().as_bytes()).unwrap();
+            }
+            let mic = now <= 180_000;
+            let update = slack.poll_with_processes(now, mic, &[SlackProcess::default()], mic);
+            if now == MIC_FALLBACK_MS {
+                assert_eq!(
+                    update.switched_to_microphone,
+                    Some(SlackFallbackReason::MicWhileIdle)
+                );
+            }
+            if now == 100_000 {
+                joined = Some(update.clone());
+            }
+            let observation = Observation {
+                slack: Some(update.view),
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                ..Observation::default()
+            };
+            if let Some(event) = tracker.observe(&observation, None, now) {
+                events.push((now, event));
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                (64_000, MeetingEvent::started(MeetingApp::SlackHuddle)),
+                (200_000, MeetingEvent::Ended(MeetingApp::SlackHuddle)),
+            ]
+        );
+        let joined = joined.unwrap();
+        assert!(joined.view.uses_microphone());
+        assert_eq!(joined.view.reason, Some(SlackFallbackReason::MicWhileIdle));
+        assert_eq!(joined.view.last_line.unwrap().kind, SlackLineKind::Join);
+        assert!(!joined.returned_to_log);
+        assert_eq!(joined.switched_to_microphone, None);
+    }
+
+    /// 起動時刻を再び読めても、次の参加の行まではマイクで判定する。
+    // [MTG-052][LOG-005]
+    #[test]
+    fn readable_start_returns_to_log_only_on_the_next_join() {
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut file = File::create(&log).unwrap();
+        let mut slack = watcher(folder.path());
+        file.write_all(b"[HUDDLES] sh_room_join,\n").unwrap();
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        let bad = slack.poll_with_processes(0, true, &[SlackProcess::default()], true);
+        assert_eq!(
+            bad.switched_to_microphone,
+            Some(SlackFallbackReason::BadTimestamp)
+        );
+        assert_eq!(bad.view.reason, Some(SlackFallbackReason::BadTimestamp));
+        assert!(!bad.returned_to_log);
+
+        let waiting = slack.poll(2_000, true, Some(0));
+        assert!(waiting.view.uses_microphone());
+        assert_eq!(waiting.view.reason, Some(SlackFallbackReason::BadTimestamp));
+        assert_eq!(waiting.switched_to_microphone, None);
+        assert!(!waiting.returned_to_log);
+        file.write_all(join_line_at("11/28/26, 13:23:33:760").as_bytes())
+            .unwrap();
+        let back = slack.poll(4_000, true, Some(0));
+        assert!(back.view.in_huddle());
+        assert!(back.returned_to_log);
+        assert_eq!(back.view.reason, None);
+        assert_eq!(back.switched_to_microphone, None);
+        assert!(!slack.poll(6_000, true, Some(0)).returned_to_log);
+    }
+
+    /// 別のログを使うプロセスの起動時刻だけでは、マイクからログに戻さない。
+    // [MTG-050][MTG-052]
+    #[test]
+    fn another_install_cannot_restore_log_detection() {
+        use std::io::Write;
+
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let package = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let mut file = File::create(package).unwrap();
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let processes = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(0)),
+            SlackProcess::from_image_path(Some(STORE_EXE), None),
+        ];
+        slack.poll_with_processes(0, true, &processes, true);
+        let switched = slack.poll_with_processes(MIC_FALLBACK_MS, true, &processes, true);
+        assert!(switched.view.uses_microphone());
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        let joined = slack.poll_with_processes(MIC_FALLBACK_MS + 2_000, true, &processes, true);
+        assert!(!joined.returned_to_log);
+        assert_eq!(joined.view.reason, Some(SlackFallbackReason::MicWhileIdle));
+        assert_eq!(joined.switched_to_microphone, None);
     }
 
     /// 参加中でないマイク使用が途切れたら、60 秒を数え直す。
