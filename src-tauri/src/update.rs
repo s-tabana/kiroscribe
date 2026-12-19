@@ -84,6 +84,8 @@ pub enum UpdatePhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
+    /// 起動中の状態の変更順。応答と通知の到着順が逆でも、新しい状態を判別できる。
+    pub revision: u64,
     /// 見つかった新しい版（なければ `None`）
     pub available: Option<AvailableUpdate>,
     /// 最後に確認できた時刻
@@ -122,6 +124,7 @@ impl<U> Default for Tracker<U> {
     fn default() -> Self {
         Self {
             status: UpdateStatus {
+                revision: 0,
                 available: None,
                 checked_at: None,
                 phase: UpdatePhase::Idle,
@@ -155,8 +158,16 @@ impl<U: Clone> Tracker<U> {
         self.status.clone()
     }
 
+    fn set_phase(&mut self, phase: UpdatePhase) {
+        self.status.revision += 1;
+        self.status.phase = phase;
+    }
+
     fn set_package(&mut self, package: Option<Package>) {
-        self.status.ready = package.is_some();
+        if self.status.ready != package.is_some() {
+            self.status.revision += 1;
+            self.status.ready = package.is_some();
+        }
         self.package = package;
     }
 
@@ -216,6 +227,7 @@ impl<U: Clone> Tracker<U> {
         if !self.installing() {
             self.last_attempt_ok = true;
             self.auto_failed = false;
+            self.status.revision += 1;
             self.status.checked_at = Some(now_ms);
             // 別のバージョンに変わったら（なくなった場合も）、ダウンロードしてあるファイルは使わない
             let same_version = match (&self.status.available, &found) {
@@ -249,14 +261,14 @@ impl<U: Clone> Tracker<U> {
             return None;
         }
         let update = self.pending.clone()?;
-        self.status.phase = UpdatePhase::Downloading;
+        self.set_phase(UpdatePhase::Downloading);
         self.reset_progress();
         Some(update)
     }
 
     /// 自動のダウンロードが終わった（署名の確認も済んでいる）。ファイルを持っておき、インストールできるときを待つ。
     pub fn finish_background_download(&mut self, package: Package) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Idle;
+        self.set_phase(UpdatePhase::Idle);
         self.reset_progress();
         // ダウンロード中に設定がオフになっていたら、持たない
         if self.auto_update {
@@ -303,7 +315,7 @@ impl<U: Clone> Tracker<U> {
         }
         let update = self.pending.clone()?;
         let package = self.package.clone()?;
-        self.status.phase = UpdatePhase::Installing;
+        self.set_phase(UpdatePhase::Installing);
         Some((update, package))
     }
 
@@ -314,10 +326,10 @@ impl<U: Clone> Tracker<U> {
             return Err(MSG_IN_PROGRESS.to_string());
         }
         let update = self.pending.clone().ok_or_else(|| MSG_NO_UPDATE.to_string())?;
-        self.status.phase = match self.package {
+        self.set_phase(match self.package {
             Some(_) => UpdatePhase::Installing,
             None => UpdatePhase::Downloading,
-        };
+        });
         self.reset_progress();
         Ok((update, self.package.clone()))
     }
@@ -333,6 +345,8 @@ impl<U: Clone> Tracker<U> {
         if self.status.phase != UpdatePhase::Downloading {
             return None;
         }
+        // 通知しない範囲の進捗も、画面が状態を読み直すと取得できる。
+        self.status.revision += 1;
         self.status.downloaded_bytes += chunk_bytes;
         self.status.total_bytes = total_bytes.filter(|total| *total > 0);
         let step = match self.status.total_bytes {
@@ -347,13 +361,13 @@ impl<U: Clone> Tracker<U> {
     }
 
     pub fn begin_installing(&mut self) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Installing;
+        self.set_phase(UpdatePhase::Installing);
         self.status()
     }
 
     /// インストールをやめる（失敗・中止）。見つけた更新は残すので、もう一度試せる。
     pub fn abort_install(&mut self) -> UpdateStatus {
-        self.status.phase = UpdatePhase::Idle;
+        self.set_phase(UpdatePhase::Idle);
         self.reset_progress();
         self.status()
     }
@@ -1520,6 +1534,48 @@ mod tests {
         assert_eq!(status.total_bytes, None, "大きさ 0 は不明として扱う");
     }
 
+    // [UPD-031]
+    #[test]
+    fn revisions_follow_changes_even_between_progress_events() {
+        let mut tracker = Tracker::<&str>::default();
+        assert_eq!(tracker.status().revision, 0);
+        let found = tracker.record_check(found("0.3.0"), 1_000);
+        assert!(found.revision > 0);
+        tracker.begin_install().unwrap();
+        let started = tracker.status();
+        assert!(started.revision > found.revision);
+        assert_eq!(tracker.add_progress(1, Some(1_000)), None);
+        let progress = tracker.status();
+        assert!(progress.revision > started.revision);
+        assert_eq!(tracker.record_check(None, 2_000), progress);
+        let installing = tracker.begin_installing();
+        assert!(installing.revision > progress.revision);
+        let failed = tracker.abort_install();
+        assert!(failed.revision > installing.revision);
+        assert_eq!(tracker.status(), failed);
+    }
+
+    // [UPD-031]
+    #[test]
+    fn automatic_updates_advance_the_same_revision() {
+        let mut tracker = Tracker::new(true, None);
+        let checked = tracker.record_check(found("0.3.0"), 1_000);
+        tracker.begin_background_download().unwrap();
+        let downloading = tracker.status();
+        assert!(downloading.revision > checked.revision);
+        let ready = tracker.finish_background_download(package());
+        assert!(ready.revision > downloading.revision);
+        let disabled = tracker.set_auto_update(false).unwrap();
+        assert!(disabled.revision > ready.revision);
+
+        let mut tracker = downloaded();
+        let ready = tracker.status();
+        tracker.begin_auto_install().unwrap();
+        let installing = tracker.status();
+        assert!(installing.revision > ready.revision);
+        assert!(tracker.fail_auto().revision > installing.revision);
+    }
+
     // [IPC-003][IPC-008]
     #[test]
     fn status_is_serialized_for_the_frontend() {
@@ -1530,6 +1586,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(tracker.status()).unwrap(),
             serde_json::json!({
+                "revision": 3,
                 "available": {"version": "0.3.0", "notes": "- 変更点", "publishedAt": 1_700_000_000_000_i64},
                 "checkedAt": 1_000,
                 "phase": "downloading",
