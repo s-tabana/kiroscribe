@@ -864,17 +864,17 @@ impl SlackWatcher {
         }
         self.mode = SlackMode::Microphone;
         self.reason = Some(reason);
-        self.mic_since_ms = None;
         poll.switched = Some(reason);
     }
 
     fn consider_mic(&mut self, in_huddle: bool, poll: &mut Poll) {
-        if self.mode != SlackMode::Log || in_huddle || !poll.slack_mic {
+        if in_huddle || !poll.slack_mic {
             self.mic_since_ms = None;
             return;
         }
+        // ほかの人の行でログでの判定に戻っても続けられるよう、マイクでの判定中も数える。
         let since = *self.mic_since_ms.get_or_insert(poll.now_ms);
-        if poll.now_ms.saturating_sub(since) >= MIC_FALLBACK_MS {
+        if self.mode == SlackMode::Log && poll.now_ms.saturating_sub(since) >= MIC_FALLBACK_MS {
             self.switch_to_mic(SlackFallbackReason::MicWhileIdle, poll);
         }
     }
@@ -3638,6 +3638,56 @@ mod tests {
             let location = SlackInstall::from_image_path(exe_of(!store)).location();
             assert_eq!(s.locations.last(), Some(&(232, location)));
         }
+    }
+
+    /// 自分の参加の行を読めないハドルで、4 秒からマイクを使う。
+    /// 30 秒ごとに `peer_rows` が出る間、300 秒まで 1 つの会議が続くことを確かめる。
+    fn mic_meeting_with_peers(peer_rows: &[&str]) -> Installs {
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", -10)]);
+        s.to(4);
+        s.mic = true;
+        for at in (30..300).step_by(30) {
+            s.to(at);
+            for row in peer_rows {
+                s.write(REGULAR, &[(row, at)]);
+            }
+        }
+        s.to(300);
+        assert_eq!(s.events, [(70, true)], "{peer_rows:?}");
+        s
+    }
+
+    // [MTG-052][MTG-007]
+    /// ほかの人の参加と退出の行が続いても、マイクの使用が終わるまで途切れない。
+    #[test]
+    fn peer_rows_do_not_interrupt_the_mic_meeting() {
+        for peer_rows in [
+            &["sh_room_join,"][..],
+            &["sh_room_leave,"],
+            &["sh_room_join,", "sh_room_leave,"],
+            &["sh_room_leave,", "sh_room_join,"],
+        ] {
+            let mut s = mic_meeting_with_peers(peer_rows);
+            s.mic = false;
+            s.to(400);
+            assert_eq!(s.events, [(70, true), (320, false)], "{peer_rows:?}");
+        }
+    }
+
+    // [MTG-050][MTG-052]
+    /// 自分の参加の行を読んだらログでの判定に戻り、マイクを使い続けても退出の行で終わる。
+    #[test]
+    fn own_join_returns_the_mic_meeting_to_log() {
+        let mut s = mic_meeting_with_peers(&["sh_room_join,"]);
+        s.join(REGULAR, true);
+        s.to(302);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(400);
+        s.leave(REGULAR);
+        s.mic = true;
+        s.to(440);
+        assert_eq!(s.events, [(70, true), (420, false)]);
     }
 
     // [MTG-049][MTG-050][MTG-052]
