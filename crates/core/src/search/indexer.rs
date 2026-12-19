@@ -212,6 +212,17 @@ struct Shared {
 }
 
 impl Shared {
+    /// 同じパスで別の実体を選び直したときは、前の件数や上限の表示を引き継がない。
+    fn replace_folders(&mut self, folders: Vec<SearchFolder>) {
+        self.status.folders.retain(|row| {
+            let before = self.folders.iter().find(|f| f.path == row.path).and_then(|f| f.place.as_ref());
+            let after = folders.iter().find(|f| f.path == row.path).and_then(|f| f.place.as_ref());
+            before.zip(after).is_some_and(|(old, new)| old.same_registration(new))
+        });
+        self.folders = folders;
+        list_folders(self);
+    }
+
     fn set_status(&mut self, status: IndexStatus) {
         let revision = self.status.revision + 1;
         self.status = IndexStatus { revision, ..status };
@@ -454,8 +465,7 @@ impl Indexer {
     pub fn enable(&self, folders: Vec<SearchFolder>) -> IndexStatus {
         self.command(|shared| {
             shared.enabled = true;
-            shared.folders = folders.clone();
-            list_folders(shared);
+            shared.replace_folders(folders.clone());
             Some(Command::Enable(folders))
         })
         .expect("オンにする命令は、必ず出す")
@@ -481,8 +491,7 @@ impl Indexer {
     /// 戻り値は、変えた直後の状態（相棒がオンなら「作っている」）。
     pub fn set_folders(&self, folders: Vec<SearchFolder>) -> IndexStatus {
         self.command(|shared| {
-            shared.folders = folders.clone();
-            list_folders(shared);
+            shared.replace_folders(folders.clone());
             Some(Command::SetFolders(folders))
         })
         .expect("一覧を変える命令は、必ず出す")
@@ -1156,6 +1165,7 @@ impl Worker {
             if opened.map(|opened| opened.id()) != Some(identity) {
                 // 見張りは、移す前のフォルダに付いたまま。見張り直して、すべて調べ直す
                 self.unwatch(&root);
+                self.clear_scan_result(&root);
                 self.missing.insert(root.clone());
                 if !self.polled.contains(&root) {
                     self.polled.push(root.clone());
@@ -1755,6 +1765,9 @@ impl Worker {
         self.deferred_folders.retain(is_listed);
         // 一覧を反映する命令ごとに、最初に一度だけ開き直す。
         let Some(index) = self.open_index() else {
+            // 索引と照合できるまでは、一覧の変更時に引き継いだ上限の表示だけを残す。
+            let shared = self.shared.lock().unwrap();
+            self.truncated.retain(|root| shared.status.folders.iter().any(|row| row.truncated && Path::new(&row.path) == root));
             // 索引を開けず、どのフォルダの行があるかを確かめられない。ファイルは消さず、開き直してから外す
             // （検索は、いま登録しているフォルダと実体が記録と一致する行だけを探すので、外したフォルダの行は出ない）
             return;
@@ -1783,6 +1796,7 @@ impl Worker {
             }
         }
         for folder in stale {
+            self.clear_scan_result(&folder);
             self.erase_folder(&folder);
         }
     }
@@ -1919,14 +1933,19 @@ impl Worker {
         self.emit(generation, IndexState::Ready, (0, 0), true, updated_at);
     }
 
+    /// 前の実体を調べたときの上限と、読み取れなかった箇所の記録を消す。
+    fn clear_scan_result(&mut self, root: &Path) {
+        self.truncated.remove(root);
+        self.incomplete.remove(root);
+    }
+
     /// 1 つのフォルダを調べて索引に反映する。途中でやめたら false。
     fn scan_folder(&mut self, root: &Path, all: bool, generation: u64, done: &mut usize, total: &mut usize) -> bool {
         let Some(place) = self.place_of(root) else {
             // 足したときの実体を記録していない（実体を記録する前の設定）。どこを読んだか確かめられないので、
             // それまでの索引も消し（消せなければ検索から外して消し直し）、選び直すまで読まない
             self.missing.remove(root);
-            self.truncated.remove(root);
-            self.incomplete.remove(root);
+            self.clear_scan_result(root);
             self.erase_folder(root);
             return true;
         };
@@ -1948,6 +1967,7 @@ impl Worker {
             return true;
         }
         if !self.is_bound(root, &place, opened.id()) {
+            self.clear_scan_result(root);
             if self.folder_writes_paused() {
                 self.defer_folder(root);
                 return true;
@@ -2064,8 +2084,7 @@ impl Worker {
     /// 実際の場所を確かめられなかったフォルダ: 中身を読まず、それまでの行も消す。確かめられるようになったら読み直す。
     fn set_aside_unplaced(&mut self, root: &Path) {
         self.missing.remove(root);
-        self.truncated.remove(root);
-        self.incomplete.remove(root);
+        self.clear_scan_result(root);
         self.erase_folder(root);
         if !self.polled.iter().any(|polled| polled == root) {
             self.polled.push(root.to_path_buf());
@@ -4368,6 +4387,133 @@ mod tests {
         conn
     }
 
+    fn truncated_folder(dir: &Path) -> (Indexer, Worker, Receiver<Message>, PathBuf) {
+        let folders = rebuild_folders(dir);
+        let root = PathBuf::from(&folders[0].path);
+        let (indexer, mut worker, rx) = queued_indexer(&dir.join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        worker.limits.max_files = 1;
+        std::fs::write(root.join("extra.txt"), "追加資料").unwrap();
+        worker.apply_changes(BTreeSet::from([root.clone()]));
+        assert_eq!(indexer.status().files, 1);
+        assert!(indexer.status().folders[0].truncated);
+        (indexer, worker, rx, root)
+    }
+
+    // [IDX-003][IDX-027][IDX-035]
+    #[test]
+    fn truncated_folder_recreated_during_lock_shows_only_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root) = truncated_folder(dir.path());
+        replace_watched_folder(&root);
+        let lock = rusqlite::Connection::open(&worker.index_path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waits = worker.index.as_mut().unwrap().on_lock_wait(move || drop(lock));
+        worker.check_roots();
+        assert_eq!(waits.try_iter().count(), 1);
+        assert!(worker.deferred_folders.contains(&root));
+        check_recreated_folder(&indexer, &worker, &root);
+        assert!(!indexer.status().folders[0].truncated);
+    }
+
+    // [IDX-003][IDX-027][IDX-035]
+    #[test]
+    fn truncated_folder_recreated_on_full_disk_shows_only_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root) = truncated_folder(dir.path());
+        replace_watched_folder(&root);
+        let _conn = fill_index_on_delete(&worker);
+        worker.check_roots();
+        assert!(worker.unverified.contains(&root));
+        check_recreated_folder(&indexer, &worker, &root);
+        assert!(!indexer.status().folders[0].truncated);
+    }
+
+    // [IDX-001][IDX-003][IDX-027][IDX-035]
+    #[test]
+    fn truncated_folder_reselected_on_full_disk_shows_only_zero() {
+        check_truncated_folder_reselection(false);
+    }
+
+    // [IDX-001][IDX-003][IDX-027][IDX-035]
+    #[test]
+    fn truncated_folder_reselected_while_index_is_locked_shows_only_zero() {
+        check_truncated_folder_reselection(true);
+    }
+
+    fn check_truncated_folder_reselection(locked: bool) {
+        use crate::search::store::test_hooks::OPEN_WAITS;
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root) = truncated_folder(dir.path());
+        replace_watched_folder(&root);
+        let _conn = if locked {
+            worker.index = None;
+            OPEN_WAITS.set(Some(0));
+            exclusive_lock(&worker.index_path)
+        } else {
+            fill_index_on_delete(&worker)
+        };
+        let folders = vec![SearchFolder::register(&root).unwrap()];
+        let initial = indexer.set_folders(folders.clone());
+        let events = Arc::new(Mutex::new(vec![initial]));
+        let seen = events.clone();
+        worker.on_status = Arc::new(move |status| seen.lock().unwrap().push(status.clone()));
+        worker.handle_queued(2, Command::SetFolders(folders));
+        if locked {
+            assert_eq!(OPEN_WAITS.take(), Some(1));
+            assert!(worker.reopen_pending);
+        } else {
+            assert!(worker.unverified.contains(&root));
+        }
+        check_recreated_folder(&indexer, &worker, &root);
+        assert!(!indexer.status().folders[0].truncated);
+        for status in events.lock().unwrap().iter() {
+            assert_eq!(status.files, 0);
+            assert!(!status.folders[0].truncated);
+        }
+    }
+
+    // [IDX-003][IDX-027][IDX-035]
+    #[test]
+    fn truncated_folder_over_limit_again_after_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, rx, root) = truncated_folder(dir.path());
+        replace_watched_folder(&root);
+        std::fs::write(root.join("c.txt"), "追記").unwrap();
+        let conn = fill_index_on_delete(&worker);
+        worker.apply_changes(BTreeSet::from([root.clone()]));
+        assert!(worker.unverified.contains(&root));
+        assert!(!indexer.status().folders[0].truncated);
+        conn.execute_batch("DROP TRIGGER fill_on_delete").unwrap();
+        worker.last_retry -= PURGE_RETRY;
+        run_retry(&indexer, worker, rx);
+        assert_eq!(indexer.status().files, 1);
+        assert!(indexer.status().folders[0].truncated);
+    }
+
+    // [IDX-003][IDX-010][IDX-027]
+    #[test]
+    fn truncated_folder_keeps_limit_until_replaced_while_index_is_locked() {
+        use crate::search::store::test_hooks::OPEN_WAITS;
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root) = truncated_folder(dir.path());
+        worker.on_status = Arc::new(|status| assert!(status.folders[0].truncated));
+        worker.last_emit -= Duration::from_millis(300);
+        worker.apply_changes(BTreeSet::from([root.clone()]));
+        worker.index = None;
+        let _lock = exclusive_lock(&worker.index_path);
+        OPEN_WAITS.set(Some(0));
+        worker.apply_changes(BTreeSet::from([root.clone()]));
+        assert!(worker.reopen_pending);
+        assert!(indexer.status().folders[0].truncated);
+
+        worker.on_status = Arc::new(|_| {});
+        replace_watched_folder(&root);
+        worker.check_roots();
+        assert_eq!(OPEN_WAITS.take(), Some(2));
+        check_recreated_folder(&indexer, &worker, &root);
+        assert!(!indexer.status().folders[0].truncated);
+    }
+
     // [IDX-010][IDX-027][IDX-035]
     #[test]
     fn recreated_folder_waits_for_retry_after_disk_full() {
@@ -4679,7 +4825,6 @@ mod tests {
         use crate::search::store::test_hooks::OPEN_WAITS;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(INDEX_FILE_FOR_TEST);
-        let folders = rebuild_folders(dir.path());
         let (indexer, mut worker, rx) = queued_indexer(&path, &[]);
         worker.index = None;
         let _lock = exclusive_lock(&path);
