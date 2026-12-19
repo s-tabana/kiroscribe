@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
 import { COMPANION_PRICES, hourlyCostText, hourlyCostUsd, indexStatusText } from "../lib/companion";
@@ -14,7 +14,7 @@ function setup(settings: Partial<Settings> = {}, pickFolder: () => string | null
   const saveSettings = vi.spyOn(backend, "saveSettings");
   render(
     <BackendContext.Provider value={backend}>
-      <SettingsDialog onClose={() => undefined} />
+      <SettingsDialogWithUpdater onClose={() => undefined} />
     </BackendContext.Provider>,
   );
   return { backend, saveSettings };
@@ -195,7 +195,7 @@ describe("会議の相棒の設定", () => {
     vi.spyOn(backend, "getSearchIndexStatus").mockResolvedValueOnce({ ...before, state: "building" });
     render(
       <BackendContext.Provider value={backend}>
-        <SettingsDialog onClose={() => undefined} />
+        <SettingsDialogWithUpdater onClose={() => undefined} />
       </BackendContext.Provider>,
     );
     const area = await section();
