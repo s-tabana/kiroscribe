@@ -10,6 +10,7 @@ use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
 use kiroscribe_core::help::HelpClient;
 use kiroscribe_core::recorder::{
     run_transcription_worker, AudioFrame, RecorderSink, SourceProcessor, TranscribeJob,
+    TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
 use kiroscribe_core::retry::{is_retryable, retry_async, RetryPolicy};
 use kiroscribe_core::transcribe::{BoxFuture, OpenAiTranscriber, Transcribe};
@@ -243,6 +244,7 @@ async fn stream_error_events_map_to_http_statuses() {
 #[test]
 fn api_endpoints_are_fixed_https_hosts() {
     assert_eq!(kiroscribe_core::transcribe::OPENAI_BASE_URL, "https://api.openai.com/v1");
+    assert_eq!(kiroscribe_core::transcribe::OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1");
     assert_eq!(kiroscribe_core::claude::ANTHROPIC_BASE_URL, "https://api.anthropic.com/v1");
     assert_eq!(kiroscribe_core::help::RAW_BASE_URL, "https://raw.githubusercontent.com");
     assert_eq!(kiroscribe_core::help::API_BASE_URL, "https://api.github.com");
@@ -642,4 +644,304 @@ async fn a_wrong_api_key_is_shown_like_other_problems_unless_the_receiver_handle
 
     assert_eq!(sink.errors.lock().unwrap().len(), 1);
     assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+}
+
+/// 模擬サーバーが 503 を 1 回返した後に成功する場合、上限まで 503 を返す場合、
+/// 401 で再試行しない場合を、OpenAiTranscriber とワーカーの組み合わせで確かめる。
+// [TRN-013][TRN-014][LOG-007]
+#[tokio::test]
+async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_401() {
+    use std::collections::VecDeque;
+
+    struct ScriptedStatus {
+        statuses: Mutex<VecDeque<u16>>,
+        ok_count: AtomicUsize,
+    }
+
+    impl Respond for ScriptedStatus {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if let Some(status) = self.statuses.lock().unwrap().pop_front() {
+                return ResponseTemplate::new(status).set_body_json(json!({
+                    "error": { "message": format!("status {status}") }
+                }));
+            }
+            let n = self.ok_count.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(json!({ "text": format!("発話{n}。") }))
+        }
+    }
+
+    #[derive(Default)]
+    struct AttemptCollect {
+        transcripts: Mutex<Vec<String>>,
+        errors: Mutex<Vec<String>>,
+        auth_errors: Mutex<Vec<String>>,
+        succeeded: Mutex<Vec<TranscriptionAttemptSuccess>>,
+        failed: Mutex<Vec<TranscriptionAttemptFailure>>,
+    }
+
+    impl RecorderSink for AttemptCollect {
+        fn on_transcript(&self, _: Speaker, _: i64, _: i64, text: String) {
+            self.transcripts.lock().unwrap().push(text);
+        }
+        fn on_level(&self, _: Speaker, _: f32) {}
+        fn on_error(&self, message: String) {
+            self.errors.lock().unwrap().push(message);
+        }
+        fn on_auth_error(&self, message: String) {
+            self.auth_errors.lock().unwrap().push(message);
+        }
+        fn on_transcription_attempt_succeeded(&self, event: TranscriptionAttemptSuccess) {
+            self.succeeded.lock().unwrap().push(event);
+        }
+        fn on_transcription_attempt_failed(&self, event: TranscriptionAttemptFailure) {
+            self.failed.lock().unwrap().push(event);
+        }
+    }
+
+    let policy = RetryPolicy {
+        max_attempts: 4,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(2),
+    };
+
+    // 1. 503 を 1 回返した後に 200 で回復し、次の区間も順番どおり処理される
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([503])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。", "発話2。"]);
+    assert!(sink.errors.lock().unwrap().is_empty());
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(failed, vec![(1, 4, true, Some(503))]);
+    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    assert_eq!(succeeded, vec![2, 1]);
+
+    // 2. 上限（4 回）まで 503 が続くと失敗を知らせ、次の区間は続けて文字起こしする
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([503, 503, 503, 503])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。"]);
+    assert_eq!(sink.errors.lock().unwrap().len(), 1);
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            (1, 4, true, Some(503)),
+            (2, 4, true, Some(503)),
+            (3, 4, true, Some(503)),
+            (4, 4, false, Some(503)),
+        ]
+    );
+    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    assert_eq!(succeeded, vec![1]);
+
+    // 3. 401 は再試行せず、認証エラーとして 1 回だけ知らせて後続を送らない
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ScriptedStatus {
+            statuses: Mutex::new(VecDeque::from([401, 401])),
+            ok_count: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::new("sk-bad", "gpt-transcribe", "ja").with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(AttemptCollect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    tx.send(job(1_700_000_005_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), policy).await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(sink.transcripts.lock().unwrap().is_empty());
+    assert!(sink.errors.lock().unwrap().is_empty());
+    assert_eq!(sink.auth_errors.lock().unwrap().len(), 1);
+    let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
+        .failed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
+        .collect();
+    assert_eq!(failed, vec![(1, 4, false, Some(401))]);
+    assert!(sink.succeeded.lock().unwrap().is_empty());
+}
+
+/// OpenRouter・その他（OpenAI 互換）でも、再試行・401 停止・接続失敗時の接続先名・
+/// OpenAI のキーが送られないこと・リダイレクト拒否が同じように働く。
+// [TRN-008][TRN-009][TRN-013][TRN-014][ERR-003][ERR-005][SEC-004][SEC-014]
+#[tokio::test]
+async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirects() {
+    use std::collections::VecDeque;
+    use kiroscribe_core::secrets::{
+        require_transcription_api_key, set_api_key, set_custom_api_key, MemorySecretStore, Provider,
+    };
+    use kiroscribe_core::settings::{Settings, TranscriptionProvider};
+
+    let store = MemorySecretStore::default();
+    set_api_key(&store, Provider::OpenAi, "sk-openai-ONLY").unwrap();
+    set_api_key(&store, Provider::OpenRouter, "sk-or-v1-OPENROUTER").unwrap();
+    set_custom_api_key(&store, "https://stt.example.com", "sk-custom-ONLY").unwrap();
+
+    // OpenRouter への送信に OpenAI のキーが含まれないこと、503 からの再試行回復を確かめる
+    struct FailOnceThenOk {
+        statuses: Mutex<VecDeque<u16>>,
+    }
+    impl Respond for FailOnceThenOk {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if let Some(status) = self.statuses.lock().unwrap().pop_front() {
+                return ResponseTemplate::new(status).set_body_json(json!({
+                    "error": { "code": status, "message": "upstream busy" }
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "text": "回復した発話。" }))
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(FailOnceThenOk {
+            statuses: Mutex::new(VecDeque::from([503])),
+        })
+        .mount(&server)
+        .await;
+
+    let or_settings = Settings {
+        transcription_provider: TranscriptionProvider::OpenRouter,
+        transcription_model: "openai/gpt-transcribe".into(),
+        language: "ja".into(),
+        ..Default::default()
+    };
+    let or_key = require_transcription_api_key(&store, &or_settings).unwrap();
+    assert_eq!(or_key, "sk-or-v1-OPENROUTER");
+    let transcriber = Arc::new(
+        OpenAiTranscriber::from_settings(&or_settings, &or_key)
+            .unwrap()
+            .with_base_url(&server.uri()),
+    );
+    let sink = Arc::new(Collect::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(job(1_700_000_000_000)).unwrap();
+    drop(tx);
+    run_transcription_worker(rx, transcriber, sink.clone(), fast()).await;
+
+    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["回復した発話。"]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-or-v1-OPENROUTER");
+        let dump = format!("{:?} {}", req.headers, String::from_utf8_lossy(&req.body));
+        assert!(!dump.contains("sk-openai-ONLY"), "OpenAI のキーが OpenRouter に送られている");
+        assert!(!dump.contains("sk-custom-ONLY"), "その他のキーが OpenRouter に送られている");
+    }
+
+    // 接続失敗の文に選んだ接続先名が入る
+    let closed = format!("http://127.0.0.2:{}", closed_port());
+    let custom_settings = Settings {
+        transcription_provider: TranscriptionProvider::Custom,
+        transcription_base_url: "https://stt.example.com/v1".into(),
+        transcription_model: "whisper-1".into(),
+        language: "ja".into(),
+        ..Default::default()
+    };
+    let custom_key = require_transcription_api_key(&store, &custom_settings).unwrap();
+    let err = OpenAiTranscriber::from_settings(&custom_settings, &custom_key)
+        .unwrap()
+        .with_base_url(&closed)
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（OpenAI 互換 API: "),
+        "{err}"
+    );
+    assert_eq!(err.diagnostic().service, Some(kiroscribe_core::error::ServiceName::Custom));
+
+    // OpenRouter キー断片（sk-or-v1-...）もエラー文から伏せられる
+    let err_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": { "code": 401, "message": "Invalid key sk-or-v1-secret123456" }
+        })))
+        .mount(&err_server)
+        .await;
+    let err = OpenAiTranscriber::openrouter("sk-or-v1-secret123456", "openai/gpt-transcribe", "ja")
+        .with_base_url(&err_server.uri())
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("secret123456"), "{err}");
+    assert!(err.to_string().contains("OpenRouter の API キーが正しくないか"), "{err}");
+    assert!(err.to_string().contains("（キーは表示しません）"), "{err}");
+
+    // Claude（Anthropic）でもキー付き要求のリダイレクトに従わない
+    let target = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse(&text_events("漏えい")))
+        .mount(&target)
+        .await;
+    let source = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/messages", target.uri())),
+        )
+        .expect(1)
+        .mount(&source)
+        .await;
+    let err = stream(&ClaudeClient::new("sk-ant-secret", "claude-opus-5-5").with_base_url(&source.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Api { service: "Anthropic", status: 307, .. }), "{err:?}");
+    assert!(target.received_requests().await.unwrap().is_empty());
 }

@@ -61,6 +61,10 @@ const MEETING_FILE: &str = "meeting.txt";
 pub struct Config {
     /// OpenAI（文字起こし）の接続先。例: `http://127.0.0.1:4010/openai/v1`
     pub openai_base_url: Option<String>,
+    /// OpenRouter（文字起こし）の接続先。例: `http://127.0.0.1:4010/openrouter/v1`
+    pub openrouter_base_url: Option<String>,
+    /// その他（OpenAI 互換・文字起こし）の接続先。例: `http://127.0.0.1:4010/custom/v1`
+    pub custom_transcription_base_url: Option<String>,
     /// Anthropic（議事録・チャット）の接続先。例: `http://127.0.0.1:4010/anthropic/v1`
     pub anthropic_base_url: Option<String>,
     /// 使い方（raw.githubusercontent.com）の接続先
@@ -231,6 +235,14 @@ fn endpoint(configured: &Option<String>) -> Option<String> {
 
 pub fn openai_base_url() -> Option<String> {
     endpoint(&config().openai_base_url)
+}
+
+pub fn openrouter_base_url() -> Option<String> {
+    endpoint(&config().openrouter_base_url)
+}
+
+pub fn custom_transcription_base_url() -> Option<String> {
+    endpoint(&config().custom_transcription_base_url)
 }
 
 pub fn anthropic_base_url() -> Option<String> {

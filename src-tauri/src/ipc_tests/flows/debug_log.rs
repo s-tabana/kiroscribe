@@ -38,6 +38,7 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert_eq!(started.len(), 1);
     assert_eq!(started[0]["fields"]["noteId"], note.as_str());
     assert_eq!(started[0]["fields"]["auto"], Value::Null);
+    assert_eq!(started[0]["fields"]["transcriptionProvider"], "openai");
     assert_eq!(started[0]["fields"]["transcriptionModel"], h.settings().transcription_model.as_str());
     assert_eq!(started[0]["level"], "info");
     assert_eq!(started[0]["source"], "app");
@@ -52,6 +53,7 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     let fields = &stopped[0]["fields"];
     assert!(fields["transcribed"].as_i64().unwrap() >= 1, "{fields}");
     assert_eq!(fields["transcriptionFailed"], 0);
+    assert_eq!(fields["transcriptionRetried"], 0);
     assert!(fields["transcriptionTotalMs"].as_i64().is_some() && fields["finishMs"].as_i64().is_some());
     // 文字起こしの 1 回ごとの結果は、「詳しい記録」のときだけ
     assert!(h.debug_log_events("transcription.finished").is_empty());
@@ -282,6 +284,9 @@ fn a_failed_transcription_is_logged_with_the_reason() {
     assert_eq!(failed["fields"]["kind"], "api");
     assert_eq!(failed["fields"]["service"], "openai");
     assert_eq!(failed["fields"]["status"], 500);
+    assert_eq!(failed["fields"]["attempt"], 1);
+    assert_eq!(failed["fields"]["maxAttempts"], 4);
+    assert_eq!(failed["fields"]["willRetry"], true);
     assert!(failed["fields"].get("reason").is_none(), "{failed}");
     h.ok("stop_recording", json!({}));
     assert!(!h.debug_log_text().contains(OPENAI_KEY));
@@ -308,7 +313,11 @@ fn meeting_events_and_why_recording_did_not_start_are_logged() {
         .collect();
     assert_eq!(
         skipped,
-        vec![(json!("slackHuddle"), json!("noOpenAiKey")), (json!("googleMeet"), json!("autoRecordOff"))]
+        vec![(json!("slackHuddle"), json!("noApiKey")), (json!("googleMeet"), json!("autoRecordOff"))]
+    );
+    assert_eq!(
+        h.debug_log_events("meeting.auto_record.skipped")[0]["fields"]["service"],
+        "openai"
     );
     let stop_skipped = h.debug_log_events("meeting.auto_stop.skipped");
     assert_eq!(stop_skipped[0]["fields"]["reason"], "noAutoRecording");
@@ -1091,5 +1100,170 @@ fn panic_hook_records_app_location_and_active_work_without_message() {
     let text = h.debug_log_text();
     for forbidden in ["secret-payload", "sk-ant-secret", "taro", "memo.txt"] {
         assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    }
+}
+
+/// 文字起こしの再試行（503 後の回復）・上限到達による最終失敗・401（再試行なし）が、
+/// デバッグ用のログと終了時の統計・ZIP 出力で区別でき、秘密や本文を含めないことを確かめる。
+// [LOG-007][LOG-009][LOG-011][TRN-013][TRN-014]
+#[test]
+fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_logs() {
+    // 1. 503 を 1 回返した後に成功する（「詳しい記録」がオフでも回復を追える）
+    {
+        let h = Harness::new();
+        h.save_settings(|s| s.capture_system_audio = false);
+        h.fixture.api.transcription_statuses.lock().unwrap().push_back(503);
+        let note = h.note("503 から回復", "");
+        h.record_until_transcribed(&note);
+        h.ok("stop_recording", json!({}));
+
+        assert!(h.events("recording-error").is_empty());
+        assert!(h.debug_log_events("recording.error").is_empty());
+        let failed = h.debug_log_events("transcription.failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["level"], "error");
+        assert_eq!(failed[0]["fields"]["noteId"], note.as_str());
+        assert_eq!(failed[0]["fields"]["status"], 503);
+        assert_eq!(failed[0]["fields"]["kind"], "api");
+        assert_eq!(failed[0]["fields"]["service"], "openai");
+        assert_eq!(failed[0]["fields"]["attempt"], 1);
+        assert_eq!(failed[0]["fields"]["maxAttempts"], 4);
+        assert_eq!(failed[0]["fields"]["willRetry"], true);
+        assert!(failed[0]["fields"].get("reason").is_none());
+
+        let recovered = h.debug_log_events("transcription.recovered");
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert_eq!(recovered[0]["level"], "info");
+        assert_eq!(recovered[0]["fields"]["noteId"], note.as_str());
+        assert_eq!(recovered[0]["fields"]["attempt"], 2);
+        assert!(recovered[0]["fields"]["ms"].as_i64().is_some());
+        assert!(recovered[0]["fields"]["bytes"].as_u64().unwrap() > 0);
+        // 詳しい記録はオフなので transcription.finished は出ない
+        assert!(h.debug_log_events("transcription.finished").is_empty());
+
+        let stopped = h.debug_log_events("recording.stopped");
+        assert_eq!(stopped.len(), 1);
+        let fields = &stopped[0]["fields"];
+        assert!(fields["transcribed"].as_i64().unwrap() >= 1, "{fields}");
+        assert_eq!(fields["transcriptionFailed"], 0, "{fields}");
+        assert_eq!(fields["transcriptionRetried"], 1, "{fields}");
+
+        // ZIP 出力後も新設のイベントと欄が保たれ、秘密・本文は含まれない
+        let out = h.fixture.dir.join("retry-recovery-bundle.zip");
+        let _ = std::fs::remove_file(&out);
+        h.ok("save_debug_bundle", json!({ "path": out }));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut bundled_logs = String::new();
+        for i in 0..zip.len() {
+            let mut file = zip.by_index(i).unwrap();
+            if file.name().unwrap().starts_with("logs/") {
+                file.read_to_string(&mut bundled_logs).unwrap();
+            }
+        }
+        let rows: Vec<Value> = bundled_logs
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let zipped_failed = rows.iter().find(|r| r["event"] == "transcription.failed").unwrap();
+        assert_eq!(zipped_failed["fields"]["attempt"], 1);
+        assert_eq!(zipped_failed["fields"]["maxAttempts"], 4);
+        assert_eq!(zipped_failed["fields"]["willRetry"], true);
+        let zipped_recovered = rows.iter().find(|r| r["event"] == "transcription.recovered").unwrap();
+        assert_eq!(zipped_recovered["fields"]["attempt"], 2);
+        let zipped_stopped = rows.iter().find(|r| r["event"] == "recording.stopped").unwrap();
+        assert_eq!(zipped_stopped["fields"]["transcriptionFailed"], 0);
+        assert_eq!(zipped_stopped["fields"]["transcriptionRetried"], 1);
+        assert!(!bundled_logs.contains(OPENAI_KEY));
+        assert!(!bundled_logs.contains(TRANSCRIPT));
+    }
+
+    // 2. 上限（4 回）まで 503 が続くと最終失敗が区別され、後続の発話は続けて保存される
+    {
+        let h = Harness::new();
+        h.save_settings(|s| s.capture_system_audio = false);
+        h.fixture
+            .api
+            .transcription_statuses
+            .lock()
+            .unwrap()
+            .extend([503, 503, 503, 503]);
+        let note = h.note("503 上限到達", "");
+        h.ok("start_recording", json!({ "noteId": note }));
+        wait_until("上限失敗の通知と後続発話の保存", || {
+            (!h.events("recording-error").is_empty() && !h.segments(&note).is_empty()).then_some(())
+        });
+        h.ok("stop_recording", json!({}));
+
+        let failed = h.debug_log_events("transcription.failed");
+        assert_eq!(failed.len(), 4, "{failed:?}");
+        let attempts: Vec<(u64, u64, bool, u64)> = failed
+            .iter()
+            .map(|row| {
+                (
+                    row["fields"]["attempt"].as_u64().unwrap(),
+                    row["fields"]["maxAttempts"].as_u64().unwrap(),
+                    row["fields"]["willRetry"].as_bool().unwrap(),
+                    row["fields"]["status"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            vec![
+                (1, 4, true, 503),
+                (2, 4, true, 503),
+                (3, 4, true, 503),
+                (4, 4, false, 503),
+            ]
+        );
+        assert!(h.debug_log_events("transcription.recovered").is_empty());
+        let rec_errors = h.debug_log_events("recording.error");
+        assert_eq!(rec_errors.len(), 1, "{rec_errors:?}");
+        assert_eq!(rec_errors[0]["fields"]["kind"], "transcriptionFailed");
+        assert_eq!(rec_errors[0]["fields"]["status"], 503);
+
+        let stopped = h.debug_log_events("recording.stopped");
+        assert_eq!(stopped.len(), 1);
+        let fields = &stopped[0]["fields"];
+        assert!(fields["transcribed"].as_i64().unwrap() >= 1, "{fields}");
+        assert_eq!(fields["transcriptionFailed"], 1, "{fields}");
+        assert_eq!(fields["transcriptionRetried"], 3, "{fields}");
+    }
+
+    // 3. 401 は再試行せず 1 回で終了し、録音を止める
+    {
+        let h = Harness::new();
+        h.save_settings(|s| s.capture_system_audio = false);
+        *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
+        let note = h.note("401 再試行なし", "");
+        h.ok("start_recording", json!({ "noteId": note }));
+        wait_until("401 で録音が止まる", || (h.recording_state() == "idle").then_some(()));
+
+        assert_eq!(h.transcriptions().len(), 1, "401 は再試行しない");
+        let failed = h.debug_log_events("transcription.failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["fields"]["status"], 401);
+        assert_eq!(failed[0]["fields"]["attempt"], 1);
+        assert_eq!(failed[0]["fields"]["maxAttempts"], 4);
+        assert_eq!(failed[0]["fields"]["willRetry"], false);
+        assert!(h.debug_log_events("transcription.recovered").is_empty());
+
+        let rec_errors = h.debug_log_events("recording.error");
+        assert_eq!(rec_errors.len(), 1, "{rec_errors:?}");
+        assert_eq!(rec_errors[0]["fields"]["kind"], "authError");
+        assert_eq!(rec_errors[0]["fields"]["status"], 401);
+        let stopping = h.debug_log_events("recording.stopping");
+        assert_eq!(stopping[0]["fields"]["reason"], "authError");
+
+        let stopped = h.debug_log_events("recording.stopped");
+        assert_eq!(stopped.len(), 1);
+        let fields = &stopped[0]["fields"];
+        assert_eq!(fields["transcribed"], 0, "{fields}");
+        assert_eq!(fields["transcriptionFailed"], 1, "{fields}");
+        assert_eq!(fields["transcriptionRetried"], 0, "{fields}");
+
+        let text = h.debug_log_text();
+        assert!(!text.contains(OPENAI_KEY));
+        assert!(!text.contains(TRANSCRIPT));
     }
 }
