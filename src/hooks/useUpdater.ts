@@ -1,24 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { errorMessage, type Backend } from "../lib/backend";
+import { classifyCommandError, errorMessage, type Backend } from "../lib/backend";
 import { NO_UPDATE, type UpdateStatus } from "../lib/types";
 
-export interface UpdaterMessage {
+interface UpdaterMessage {
   kind: "ok" | "error";
   text: string;
 }
 
 export interface Updater {
   status: UpdateStatus;
-  /** 手動の確認中 */
-  checking: boolean;
   /** ダウンロードの進み具合（0〜100）。大きさが分からなければ null */
   percent: number | null;
-  /** 手動の確認結果 */
-  message: UpdaterMessage | null;
   /** 手動で始めた更新の失敗理由 */
   installError: string | null;
-  check(): Promise<void>;
-  install(): Promise<void>;
+  check(): Promise<UpdateStatus>;
+  /** 更新を始められない場合は、操作した画面にだけ理由を返す。 */
+  install(): Promise<string | null>;
 }
 
 export function downloadPercent(status: UpdateStatus): number | null {
@@ -31,10 +28,18 @@ export function downloadPercent(status: UpdateStatus): number | null {
  * ウィンドウを閉じてトレイにいる間に見つかった更新も分かるよう、ウィンドウが前面に戻ったら読み直す。
  */
 export function useUpdater(backend: Backend): Updater {
-  const [status, setStatus] = useState<UpdateStatus>(NO_UPDATE);
-  const [checking, setChecking] = useState(false);
-  const [message, setMessage] = useState<UpdaterMessage | null>(null);
-  const [failure, setFailure] = useState<{ version: string; text: string } | null>(null);
+  const [{ status, installError }, setUpdate] = useState<{
+    status: UpdateStatus;
+    installError: string | null;
+  }>({ status: NO_UPDATE, installError: null });
+
+  // 同じ版の進行通知は、失敗の応答より遅れて届いても理由を消さない。
+  const setStatus = useCallback((next: UpdateStatus) => {
+    setUpdate((current) => ({
+      status: next,
+      installError: current.status.available?.version === next.available?.version ? current.installError : null,
+    }));
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -51,44 +56,22 @@ export function useUpdater(backend: Backend): Updater {
       unsubscribe();
       window.removeEventListener("focus", refresh);
     };
-  }, [backend]);
-
-  // 進行通知は失敗の応答より遅れて届くことがあるため、確認結果だけを消す。
-  const busy = status.phase !== "idle";
-  const version = status.available?.version ?? null;
-  useEffect(() => {
-    if (busy) setMessage(null);
-  }, [busy]);
-  // 見つかっているバージョンが変わった・なくなったときも、前のバージョンについての知らせは消す
-  useEffect(() => setMessage((current) => (current?.kind === "error" ? null : current)), [version]);
-  useEffect(() => {
-    if (failure && failure.version !== version) setFailure(null);
-  }, [failure, version]);
+  }, [backend, setStatus]);
 
   const check = useCallback(async () => {
-    setChecking(true);
-    setMessage(null);
-    try {
-      const next = await backend.checkForUpdate();
-      setStatus(next);
-      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです" });
-    } catch (err) {
-      setMessage({ kind: "error", text: errorMessage(err) });
-    } finally {
-      setChecking(false);
-    }
-  }, [backend]);
+    const next = await backend.checkForUpdate();
+    setStatus(next);
+    return next;
+  }, [backend, setStatus]);
 
   const { available, ready } = status;
   const install = useCallback(async () => {
-    if (!available) return;
-    setMessage(null);
+    if (!available) return null;
     try {
       // 更新するとアプリが終了するので、録音中は始めない（Rust 側でも確かめている）
       const recording = await backend.getRecordingStatus();
       if (recording.state !== "idle") {
-        setFailure({ version: available.version, text: "録音を停止してから更新してください" });
-        return;
+        return "録音を停止してから更新してください";
       }
       const ok = await backend.confirm(
         ready
@@ -97,16 +80,61 @@ export function useUpdater(backend: Backend): Updater {
         "アプリの更新",
         "info",
       );
-      if (!ok) return;
-      setFailure(null);
+      if (!ok) return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+    setUpdate((current) => ({ ...current, installError: null }));
+    try {
       await backend.installUpdate();
     } catch (err) {
-      setFailure({ version: available.version, text: errorMessage(err) });
+      const reason = errorMessage(err);
+      if (classifyCommandError(reason) === "busy") return reason;
+      // 確認中に版が変わる場合があるので、失敗時の状態に理由を付ける。
+      setUpdate((current) => ({ ...current, installError: reason }));
     }
+    return null;
   }, [backend, available, ready]);
 
-  const installError = failure?.version === version ? failure.text : null;
-  return { status, checking, percent: downloadPercent(status), message, installError, check, install };
+  return { status, percent: downloadPercent(status), installError, check, install };
+}
+
+/** 確認結果と更新を始められない理由は、操作した画面でのみ表示する。 */
+export function useUpdateActions(updater: Updater) {
+  const [checking, setChecking] = useState(false);
+  const [message, setMessage] = useState<UpdaterMessage | null>(null);
+  const { status, installError } = updater;
+  const busy = status.phase !== "idle";
+  const version = status.available?.version;
+
+  // 別の画面での更新がすぐに失敗し、進行中の表示を経なかった場合も古い案内を消す。
+  useEffect(() => {
+    if (busy || installError) setMessage(null);
+  }, [busy, installError]);
+  useEffect(() => {
+    setMessage((current) => (!version && current?.kind === "ok" ? current : null));
+  }, [version]);
+
+  async function check() {
+    setChecking(true);
+    setMessage(null);
+    try {
+      const next = await updater.check();
+      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです" });
+    } catch (err) {
+      setMessage({ kind: "error", text: errorMessage(err) });
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function install() {
+    setMessage(null);
+    const reason = await updater.install();
+    if (reason) setMessage({ kind: "error", text: reason });
+  }
+
+  return { checking, message, check, install };
 }
 
 /**

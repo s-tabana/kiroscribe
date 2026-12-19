@@ -3,7 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { MeetingPopup } from "./MeetingPopup";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
 import { immediateStream } from "../test/memoryBackendControls";
@@ -322,7 +322,7 @@ describe("設定", () => {
   it("[SET-012] 自動検出と自動起動を切り替えて保存できる", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend();
-    renderWith(backend, <SettingsDialog onClose={() => {}} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);
     const auto = await screen.findByLabelText(/会議を検出したら自動で録音/);
     const login = screen.getByLabelText(/Windows の起動時に Kiroscribe を起動/);
     expect(auto).toBeChecked();
@@ -342,7 +342,7 @@ describe("トレイのメニューでの切り替えと、開いている設定�
   it("[TRY-004] 設定画面を開いている間にトレイで自動検出を切り替えると、表示も切り替わり、保存しても元に戻らない", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend();
-    renderWith(backend, <SettingsDialog onClose={() => {}} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);
     const auto = await screen.findByLabelText(/会議を検出したら自動で録音/);
     expect(auto).toBeChecked();
     // 設定画面で、ほかの項目を書きかけている

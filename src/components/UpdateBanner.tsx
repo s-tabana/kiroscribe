@@ -1,4 +1,4 @@
-import type { Updater } from "../hooks/useUpdater";
+import { useUpdateActions, type Updater } from "../hooks/useUpdater";
 import { CloseIcon } from "./icons";
 
 interface UpdateProgressProps {
@@ -36,6 +36,8 @@ export function UpdateProgress({ updater }: UpdateProgressProps) {
 /** サイドバー下部の知らせ: 新しいバージョンがあるときだけ出す */
 export function UpdateBanner({ updater }: UpdateProgressProps) {
   const { status, installError } = updater;
+  const { message, install } = useUpdateActions(updater);
+  const error = message?.text ?? installError;
   if (!status.available && status.phase === "idle") return null;
   return (
     <section className="update-banner" aria-label="アプリの更新">
@@ -48,7 +50,7 @@ export function UpdateBanner({ updater }: UpdateProgressProps) {
             <span>準備ができました。</span>
             <span>ウィンドウを閉じると更新します</span>
           </p>
-          <button type="button" className="button" onClick={() => void updater.install()}>
+          <button type="button" className="button" onClick={() => void install()}>
             今すぐ更新
           </button>
         </div>
@@ -57,14 +59,14 @@ export function UpdateBanner({ updater }: UpdateProgressProps) {
           <p>
             <span>新しいバージョン {status.available?.version}</span> <span>があります</span>
           </p>
-          <button type="button" className="button" onClick={() => void updater.install()}>
+          <button type="button" className="button" onClick={() => void install()}>
             更新
           </button>
         </div>
       )}
-      {installError && (
+      {error && (
         <p className="error-text update-banner-error" role="alert">
-          {installError}
+          {error}
         </p>
       )}
     </section>

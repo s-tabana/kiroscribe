@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { MeetingPopup } from "./MeetingPopup";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type UpdateDownloadContext } from "../lib/memoryBackend";
 import {
@@ -54,9 +54,44 @@ async function about() {
   return (await screen.findByRole("heading", { name: "このアプリについて" })).closest("section") as HTMLElement;
 }
 
+async function openAbout(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "設定" }));
+  return about();
+}
+
 describe("設定画面の「このアプリについて」", () => {
+  it.each(["最新のバージョンです", "更新を確認できませんでした"])(
+    "[UPD-006] 設定画面を開き直すと「%s」が消える",
+    async (result) => {
+      const user = userEvent.setup();
+      const backend = updateBackend();
+      if (result === "更新を確認できませんでした") backend.setUpdateCheckError(result);
+      renderWith(backend, <App />);
+      const section = await openAbout(user);
+      await user.click(within(section).getByRole("button", { name: "更新を確認" }));
+      expect(await within(section).findByText(result)).toBeInTheDocument();
+
+      await user.keyboard("{Escape}");
+      expect(section).not.toBeInTheDocument();
+      expect(within(await openAbout(user)).queryByText(result)).not.toBeInTheDocument();
+    },
+  );
+
+  it("[UPD-006] 新しい版が見つかると「最新のバージョンです」が消える", async () => {
+    const user = userEvent.setup();
+    const backend = updateBackend();
+    renderWith(backend, <App />);
+    const section = await openAbout(user);
+    await user.click(within(section).getByRole("button", { name: "更新を確認" }));
+    expect(await within(section).findByText("最新のバージョンです")).toBeInTheDocument();
+
+    act(() => backend.simulateUpdate("0.3.0", { announce: true }));
+    expect(within(section).getByText(UPDATE_TEXT)).toHaveTextContent("新しいバージョン 0.3.0 があります");
+    expect(within(section).queryByText("最新のバージョンです")).not.toBeInTheDocument();
+  });
+
   it("[SET-011] バージョンを表示する", async () => {
-    renderWith(updateBackend(), <SettingsDialog onClose={() => undefined} />);
+    renderWith(updateBackend(), <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
     expect(await within(section).findByText("Kiroscribe 0.2.0")).toBeInTheDocument();
     expect(within(section).getByRole("button", { name: "更新を確認" })).toBeEnabled();
@@ -69,7 +104,7 @@ describe("設定画面の「このアプリについて」", () => {
     const user = userEvent.setup();
     const backend = updateBackend();
     const check = vi.spyOn(backend, "checkForUpdate");
-    renderWith(backend, <SettingsDialog onClose={() => undefined} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
 
     await user.click(within(section).getByRole("button", { name: "更新を確認" }));
@@ -88,7 +123,7 @@ describe("設定画面の「このアプリについて」", () => {
     const backend = updateBackend({ confirm, updateDownload: download.handler, installGate });
     backend.simulateUpdate("0.3.0", { notes: NOTES });
     const install = vi.spyOn(backend, "installUpdate");
-    renderWith(backend, <SettingsDialog onClose={() => undefined} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
 
     await user.click(within(section).getByRole("button", { name: "更新を確認" }));
@@ -123,7 +158,7 @@ describe("設定画面の「このアプリについて」", () => {
     const user = userEvent.setup();
     const backend = updateBackend();
     backend.setUpdateCheckError("更新を確認できませんでした。インターネット接続を確認して、もう一度お試しください");
-    renderWith(backend, <SettingsDialog onClose={() => undefined} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
 
     await user.click(within(section).getByRole("button", { name: "更新を確認" }));
@@ -136,7 +171,7 @@ describe("設定画面の「このアプリについて」", () => {
     const backend = updateBackend({ confirm: () => false });
     backend.simulateUpdate("0.3.0", { announce: true });
     const install = vi.spyOn(backend, "installUpdate");
-    renderWith(backend, <SettingsDialog onClose={() => undefined} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
 
     await user.click(await within(section).findByRole("button", { name: "更新して再起動" }));
@@ -327,7 +362,7 @@ describe("自動更新がオンのとき", () => {
     const user = userEvent.setup();
     const backend = autoUpdateBackend();
     backend.simulateUpdate("0.3.0", { notes: NOTES });
-    renderWith(backend, <SettingsDialog onClose={() => undefined} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
     const section = await about();
 
     await user.click(within(section).getByRole("button", { name: "更新を確認" }));
@@ -450,6 +485,59 @@ describe("自動更新がオンのとき", () => {
 });
 
 describe("更新を始められないとき・失敗したとき", () => {
+  it("[UPD-015] 確認ダイアログの表示中に版が変わっても失敗理由を両画面に残す", async () => {
+    const user = userEvent.setup();
+    const backend = updateBackend();
+    backend.simulateUpdate("0.3.0", { announce: true });
+    let accept!: () => void;
+    const answer = new Promise<boolean>((resolve) => {
+      accept = () => resolve(true);
+    });
+    const confirm = vi.spyOn(backend, "confirm").mockReturnValueOnce(answer);
+    const reason = "更新をインストールできませんでした: ファイルを開けません";
+    const install = vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(reason);
+    renderWith(backend, <App />);
+    const banner = await screen.findByRole("region", { name: "アプリの更新" });
+    await user.click(within(banner).getByRole("button", { name: "更新" }));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(install).not.toHaveBeenCalled();
+    act(() => backend.simulateUpdate("0.3.1", { announce: true }));
+    expect(banner).toHaveTextContent("0.3.1");
+    await act(async () => accept());
+    expect(install).toHaveBeenCalledOnce();
+    expect(within(banner).getByRole("alert")).toHaveTextContent(reason);
+    expect(within(await openAbout(user)).getByText(reason)).toBeInTheDocument();
+    act(() => backend.simulateUpdate("0.3.2", { announce: true }));
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
+  it.each(["録音中", "AI の作成中"])(
+    "[UPD-008] %sの断りは設定画面だけに表示し、閉じると消す",
+    async (busy) => {
+      const user = userEvent.setup();
+      const backend = updateBackend();
+      const recording = busy === "録音中";
+      const reason = recording
+        ? "録音を停止してから更新してください"
+        : "AI が議事録や回答を作成しています。終わってから更新してください";
+      backend.simulateUpdate("0.3.0", { announce: true });
+      if (recording) await backend.setApiKey("openai", "sk-test");
+      else vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(reason);
+      renderWith(backend, <App />);
+      await screen.findByDisplayValue("プロダクト定例");
+      if (recording) await user.click(screen.getByRole("button", { name: "録音を開始" }));
+      const banner = screen.getByRole("region", { name: "アプリの更新" });
+      const section = await openAbout(user);
+      await user.click(within(section).getByRole("button", { name: "更新して再起動" }));
+      expect(await within(section).findByText(reason)).toBeInTheDocument();
+      expect(within(banner).queryByText(reason)).not.toBeInTheDocument();
+      await user.keyboard("{Escape}");
+      expect(section).not.toBeInTheDocument();
+      if (recording) await act(async () => void (await backend.stopRecording()));
+      expect(within(await openAbout(user)).queryByText(reason)).not.toBeInTheDocument();
+    },
+  );
+
   it("[UPD-008] AI が議事録や回答を作成している間は更新を始めない", async () => {
     const user = userEvent.setup();
     const stream = createStreamController();
@@ -482,6 +570,14 @@ describe("更新を始められないとき・失敗したとき", () => {
       await backend.cancelAi(noteId, "enhance");
     });
     await waitFor(() => expect(screen.queryByRole("region", { name: "議事録" })).not.toBeInTheDocument());
+
+    const section = await openAbout(user);
+    expect(within(section).queryByText(/AI が議事録や回答を作成しています/)).not.toBeInTheDocument();
+    const reason = "更新をインストールできませんでした: ファイルを開けません";
+    vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(reason);
+    await user.click(within(section).getByRole("button", { name: "更新して再起動" }));
+    expect(await within(section).findByText(reason)).toBeInTheDocument();
+    expect(within(banner).getByRole("alert")).toHaveTextContent(reason);
   });
 
   it("[UPD-015] 更新に失敗したら理由を知らせ、新しいバージョンの知らせは残して、もう一度試せる", async () => {
@@ -538,7 +634,7 @@ describe("更新を始められないとき・失敗したとき", () => {
     vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(
       "ダウンロードしたファイルの署名を確認できなかったため、更新を中止しました",
     );
-    renderWith(backend, <SettingsDialog onClose={() => {}} />);
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);
     const section = await about();
 
     await user.click(await within(section).findByRole("button", { name: "更新して再起動" }));

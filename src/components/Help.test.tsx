@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { HelpDialog } from "./HelpDialog";
 import { Markdown } from "./Markdown";
-import { SettingsDialog } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
 
@@ -144,7 +144,7 @@ describe("ヘルプ画面", () => {
   it("[HLP-001][SET-010] 設定画面のリンクからタブを指定して開く。Esc はヘルプだけを閉じる", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    renderWith(helpBackend(), <SettingsDialog onClose={onClose} />);
+    renderWith(helpBackend(), <SettingsDialogWithUpdater onClose={onClose} />);
 
     await user.click(await screen.findByRole("button", { name: "リリースノート" }));
     const help = await screen.findByRole("dialog", { name: "ヘルプ" });

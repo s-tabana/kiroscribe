@@ -177,6 +177,29 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     assert_eq!(h.events("update-status").last().unwrap()["ready"], false);
 }
 
+/// 手動で取得したファイルの署名が合わないときは、次の確認が成功するまで自動で再取得しない。
+// [UPD-010][UPD-015][UPD-021]
+#[test]
+fn failed_manual_download_waits_for_a_successful_check_before_downloading_again() {
+    let h = Harness::new();
+    let step = || tauri::async_runtime::block_on(crate::update::auto_update_step(h.app.handle()));
+    let downloads = || h.requests("/update/package").len();
+    h.save_settings(|settings| settings.auto_update = true);
+    let status = h.ok("check_for_update", json!({}));
+    assert_eq!(downloads(), 0);
+
+    let err = h.call("install_update", json!({})).unwrap_err();
+    assert!(err.contains("署名を確認できなかった"), "{err}");
+    assert_eq!(downloads(), 1);
+    assert_eq!(h.ok("get_update_status", json!({})), status);
+    step();
+    assert_eq!(downloads(), 1, "次の確認を待たずにダウンロードしている");
+
+    h.ok("check_for_update", json!({}));
+    step();
+    assert_eq!(downloads(), 2);
+}
+
 /// 手動でのインストールに失敗した後は、次の更新確認が成功するまで自動では再試行しない。
 // [UPD-015][UPD-021][UPD-023][UPD-026]
 #[test]
