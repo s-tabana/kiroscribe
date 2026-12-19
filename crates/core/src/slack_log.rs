@@ -3686,6 +3686,33 @@ mod tests {
         }
     }
 
+    // [MTG-051][MTG-052]
+    /// ログが 20 秒以上見つからずに戻っても、時刻の形が合わない行の後に正しい行を読んでも、途切れない。
+    #[test]
+    fn returning_to_a_readable_log_does_not_interrupt_the_mic_meeting() {
+        for missing in [true, false] {
+            let mut s = mic_meeting_with_peers(&[]);
+            let path = s.path(REGULAR);
+            if missing {
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(330);
+                assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+            } else {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                io::Write::write_all(&mut file, b"info: [HUDDLES] sh_room_join,\n").unwrap();
+                s.to(330);
+                assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+                s.write(REGULAR, &[("sh_room_join,", 330)]);
+            }
+            s.to(400);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            s.mic = false;
+            s.to(500);
+            assert_eq!(s.events, [(70, true), (420, false)], "missing={missing}");
+        }
+    }
+
     // [MTG-050][MTG-052]
     /// 自分の参加の行を読んだらログでの判定に戻り、マイクを使い続けても退出の行で終わる。
     #[test]
