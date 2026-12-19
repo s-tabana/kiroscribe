@@ -134,6 +134,9 @@ function Find-TrayIcons($name) {
   $found = @()
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     foreach ($e in $w.FindAll($Scope::Descendants, (Named $name))) {
+      # ツールチップとその中の文字はアイコンと同じ名前になる。
+      if ($w.Current.ControlType -eq [System.Windows.Automation.ControlType]::ToolTip) { continue }
+      if ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::ToolTip) { continue }
       if (-not $e.Current.IsOffscreen) { $found += $e }
     }
   }
@@ -188,11 +191,18 @@ export function trayIcons(name) {
 $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
+if ($icons.Count -gt 1) {
+  foreach ($icon in $icons) {
+    $tray += ('{0} / {1} / {2}' -f $icon.Current.ControlType.ProgrammaticName, $icon.Current.ClassName, $icon.Current.BoundingRectangle)
+  }
+}
 ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($tray) }) -Depth 3 -Compress
 `,
     { KIROSCRIBE_TRAY_NAME: name },
   );
-  return JSON.parse(out);
+  const result = JSON.parse(out);
+  if (result.count > 1) console.error("同名のトレイアイコンの種類、クラス、位置", result.tray);
+  return result;
 }
 
 /** 通知領域のアイコンを、マウスでクリックする（button: "left" | "right"）。押せたら true */
