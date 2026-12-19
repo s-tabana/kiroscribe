@@ -32,12 +32,13 @@ function Is-Shown($el) {
 }
 `;
 
-function powershell(script, env) {
+function powershell(operation, script, env) {
   return runStep(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + script],
     { ...process.env, ...env },
     60_000,
+    { operation },
   );
 }
 
@@ -48,6 +49,7 @@ function powershell(script, env) {
  */
 export function visibleWindows(pid) {
   const out = powershell(
+    visibleWindows.name,
     `
 $result = @()
 foreach ($w in $windows) {
@@ -72,6 +74,7 @@ ConvertTo-Json -InputObject @($result) -Depth 4 -Compress
 /** プロセスのウィンドウの中で、名前が name のボタンを押す。押せたら true */
 export function pressButton(pid, name) {
   const out = powershell(
+    pressButton.name,
     `
 foreach ($w in $windows) {
   $byName = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $env:KIROSCRIBE_UIA_BUTTON)
@@ -220,13 +223,14 @@ function Describe-Tray {
 }
 `;
 
-function trayScript(body, env) {
-  return powershell(TRAY + body, { KIROSCRIBE_UIA_PID: "0", ...env });
+function trayScript(operation, body, env) {
+  return powershell(operation, TRAY + body, { KIROSCRIBE_UIA_PID: "0", ...env });
 }
 
 /** 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す */
 export function trayIcons(name) {
   const out = trayScript(
+    trayIcons.name,
     `
 $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
@@ -241,6 +245,7 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($
 /** 通知領域のアイコンを、マウスでクリックする（button: "left" | "right"）。押せたら true */
 export function clickTrayIcon(name, button = "left") {
   const out = trayScript(
+    clickTrayIcon.name,
     `
 $icon = Find-TrayIcon $env:KIROSCRIBE_TRAY_NAME
 if ($icon -eq $null) { 'missing'; exit 0 }
@@ -258,6 +263,7 @@ Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
  */
 export function openMenu(pid) {
   const out = trayScript(
+    openMenu.name,
     `
 $items = Read-OpenMenu
 if ($null -eq $items) { 'null'; exit 0 }
@@ -271,6 +277,7 @@ ConvertTo-Json -Compress -InputObject @($items | Where-Object { -not $_.separato
 /** 出ているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
 export function chooseMenuItem(name) {
   const out = trayScript(
+    chooseMenuItem.name,
     `
 $items = Read-OpenMenu
 if ($null -eq $items) { 'missing'; exit 0 }
@@ -287,6 +294,7 @@ if ($null -eq $item) { 'missing'; exit 0 }
 /** プロセスのウィンドウ（題名 title）を最小化する */
 export function minimizeWindow(pid, title) {
   const out = powershell(
+    minimizeWindow.name,
     `
 foreach ($w in $windows) {
   if ($w.Current.Name -ne $env:KIROSCRIBE_UIA_TITLE) { continue }
@@ -310,24 +318,24 @@ export function dragWindow(pid, { maxWidth = 500, title = "", grabX = 60, grabY 
   const out = runDrag(
     `
 $targetPid = [int]$env:KIROSCRIBE_UIA_PID
-[KiroscribeMouse]::Log($startedAt, 'EnumWindows')
+$mouse.Log('EnumWindows')
 $target = [KiroscribeWindow]::Find($targetPid, $env:KIROSCRIBE_TITLE, [int]$env:KIROSCRIBE_MAX_WIDTH)
 if ($target -eq [IntPtr]::Zero) { 'null'; exit 0 }
-[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (before)')
+$mouse.Log('GetWindowRect (before)')
 $before = [KiroscribeWindow]::ReadRect($target, $targetPid)
-[KiroscribeMouse]::Log($startedAt, 'GetDpiForWindow')
+$mouse.Log('GetDpiForWindow')
 $dpi = [KiroscribeWindow]::GetDpiForWindow($target)
 $point = [KiroscribeWindow]::GrabPoint($before, [int]$env:KIROSCRIBE_GRAB_X, [int]$env:KIROSCRIBE_GRAB_Y, $dpi)
 $dx = [int]$env:KIROSCRIBE_DX; $dy = [int]$env:KIROSCRIBE_DY
-[KiroscribeMouse]::Log($startedAt, 'GetCursorPos')
-[KiroscribeMouse]::Drag($point[0], $point[1], $dx, $dy, $startedAt)
-[KiroscribeMouse]::Log($startedAt, 'Wait after release')
+$mouse.Log('GetCursorPos')
+$mouse.Drag($point[0], $point[1], $dx, $dy)
+$mouse.Log('Wait after release')
 Start-Sleep -Milliseconds 500
-[KiroscribeMouse]::Log($startedAt, 'GetWindowRect (after)')
+$mouse.Log('GetWindowRect (after)')
 $after = [KiroscribeWindow]::ReadRect($target, $targetPid)
-[KiroscribeMouse]::Log($startedAt, 'ConvertTo-Json')
+$mouse.Log('ConvertTo-Json')
 ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; after = $after })
-[KiroscribeMouse]::Log($startedAt, 'PowerShell exit')
+$mouse.Log('PowerShell exit')
 `,
     {
       KIROSCRIBE_UIA_PID: String(pid),
@@ -345,6 +353,7 @@ ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ before = $before; afte
 /** 調べるための材料: 画面のいちばん上のウィンドウの一覧（種類・名前・プロセス・見えているか・位置） */
 export function describeTopWindows() {
   return powershell(
+    describeTopWindows.name,
     `
 $lines = @()
 foreach ($w in $AE::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {

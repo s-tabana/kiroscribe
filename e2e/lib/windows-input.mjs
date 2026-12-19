@@ -11,21 +11,25 @@ const PRELUDE = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $startedAt = [long]$env:KIROSCRIBE_PS_START_MS
-$elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt
+# 起動時間だけをシステム時刻の差で求め、以降は時計の補正の影響を受けないようにする。
+$elapsed = [Math]::Max([long]0, [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt)
+$timer = [System.Diagnostics.Stopwatch]::StartNew()
 [Console]::Error.WriteLine("$elapsed ms: Add-Type WindowsInput")
 Add-Type -LiteralPath $env:KIROSCRIBE_INPUT_DLL
-[KiroscribeMouse]::Log($startedAt, 'UsePhysicalPixels')
+$mouse = [KiroscribeMouse]::new($elapsed, $timer)
+$mouse.Log('UsePhysicalPixels')
 [KiroscribeWindow]::UsePhysicalPixels()
 `;
 
-export function runStep(command, args, env, timeout, dragTimings) {
+export function runStep(command, args, env, timeout, { dragTimings, operation } = {}) {
   const timings = dragTimings ?? [];
   const stages = dragTimings && command === "powershell.exe";
   const start = performance.now();
   if (stages) env = { ...env, KIROSCRIBE_PS_START_MS: String(Date.now()) };
   const result = childProcess.spawnSync(command, args, { encoding: "utf8", windowsHide: true, timeout, env });
   const elapsed = performance.now() - start;
-  timings.push(`${path.basename(command)}: ${Math.round(elapsed)} ms`);
+  const label = operation ? `${operation} / ${path.basename(command)}` : path.basename(command);
+  timings.push(`${label}: ${Math.round(elapsed)} ms`);
   if (result.error || result.status !== 0) {
     const reason = result.error?.code ?? result.error?.message ?? result.signal ?? `終了コード ${result.status}`;
     const heading = stages ? "標準エラー（処理の段階を含む）" : "標準エラー";
@@ -39,7 +43,7 @@ export function runStep(command, args, env, timeout, dragTimings) {
     const log = result.stderr.trim();
     timings.push(log);
     const last = stages && /^(\d+) ms: /.exec(log.split("\n").at(-1));
-    if (last) timings.push(`最後の段階から終了まで: ${Math.round(elapsed) - Number(last[1])} ms`);
+    if (last) timings.push(`最後の段階から終了まで: ${Math.max(0, Math.round(elapsed) - Number(last[1]))} ms`);
   } else if (!dragTimings && elapsed > SLOW_MS) {
     console.warn(`UI オートメーションに時間がかかりました。\n${timings.join("\n")}`);
   }
@@ -56,14 +60,14 @@ export function runDrag(script, variables) {
     runStep(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Mta", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + body],
-      env, timeout, timings,
+      env, timeout, { dragTimings: timings },
     );
   const start = performance.now();
   let failure;
   try {
     // コンパイラを直接起動し、PowerShell の強制終了時に子プロセスが残るのを防ぐ。
     const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
-    runStep(compiler, ["/nologo", "/target:library", "/codepage:65001", `/out:${dll}`, INPUT], env, 60_000, timings);
+    runStep(compiler, ["/nologo", "/target:library", "/codepage:65001", `/out:${dll}`, INPUT], env, 60_000, { dragTimings: timings });
     return invoke(script, Math.max(1, Math.floor(start + 60_000 - performance.now())), timings);
   } catch (error) {
     failure = error;
