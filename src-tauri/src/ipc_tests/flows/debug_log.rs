@@ -1300,7 +1300,7 @@ fn settings_migration_write_failure_is_logged_without_stored_values() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["level"], "error");
     assert_eq!(events[0]["source"], "app");
-    assert_eq!(events[0]["fields"]["kind"], "database");
+    assert_eq!(events[0]["fields"]["kind"], "readOnly");
     assert!(events[0]["fields"]["sqliteCode"].is_number(), "{events:?}");
 
     let text = h.debug_log_text();
