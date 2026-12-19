@@ -342,7 +342,9 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 - 再生に要る値として、自動検出で録音中の会議アプリ（`recording`）も項目ごとに残す（録音していないときは書かない）。
 - 窓やタブの題、URL のパスとクエリ、Slack のチームやチャンネルの ID、ログの行の本文、フルパスは残さない。
 - 源を足すときは、記録に欄を足す。欄の無い記録は、その源の信号が無かったものとして再生する。
-- 録音を止めたときは、デバッグ用のログの `recording.stopping` の `reason` に経路を 1 つ書く。会議の終了は `meetingEnded`。値の一覧は [LOG-006](spec/log.md) と、使い方の「録音が止まった経路」。
+- 録音の停止理由は、デバッグ用のログの `recording.stopping` の `reason` に 1 つ書く。
+  会議の終了は `meetingEnded`。
+  値の一覧は [LOG-006](spec/log.md) と、使い方の「[録音が止まった理由](guide.md#録音が止まった理由)」を参照する。
 
 記録の形の名前は `kiroscribe-meeting-signals/1` です。
 これより前の形（`kiroscribe-meeting-record/…`）の記録は、再生しません。

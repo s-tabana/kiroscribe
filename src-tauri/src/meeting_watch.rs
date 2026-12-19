@@ -194,10 +194,6 @@ impl CaptureSuppression {
         self.suppressed.get(&app).map(|entry| entry.reason)
     }
 
-    fn is_suppressed(&self, app: MeetingApp) -> bool {
-        self.suppressed.contains_key(&app)
-    }
-
     fn expire(&mut self, app: MeetingApp, session_id: u64) {
         if self
             .suppressed
@@ -299,14 +295,10 @@ impl MeetingState {
             .suppress(app, allow_without_observe, reason);
     }
 
-    pub(crate) fn is_capture_confirm_suppressed(&self, app: MeetingApp) -> bool {
-        self.capture_suppression
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_suppressed(app)
-    }
-
-    fn capture_confirm_suppression_reason(&self, app: MeetingApp) -> Option<AutoRecordSkipReason> {
+    pub(crate) fn capture_confirm_suppression_reason(
+        &self,
+        app: MeetingApp,
+    ) -> Option<AutoRecordSkipReason> {
         self.capture_suppression
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -2717,7 +2709,7 @@ mod tests {
         assert!(sup.observe(&[MeetingApp::Discord], 0, 20_000).is_empty());
         assert!(sup.observe(&[MeetingApp::Discord], 4_000, 20_000).is_empty());
         sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
         assert_eq!(
             sup.suppressed_reason(MeetingApp::Discord),
             Some(AutoRecordSkipReason::ConfirmSuppressed)
@@ -2725,26 +2717,26 @@ mod tests {
 
         // Active のまま時刻が 20 秒以上飛んでも抑止は維持される
         assert!(sup.observe(&[MeetingApp::Discord], 40_000, 20_000).is_empty());
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 20 秒未満の非 Active で Active に戻れば同一セッションのまま維持される
         assert!(sup.observe(&[], 42_000, 20_000).is_empty());
         assert!(sup.observe(&[MeetingApp::Discord], 58_000, 20_000).is_empty());
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 非 Active が 20 秒以上続いたら抑止の解除対象を返す（別アプリには影響しない）
         assert!(sup.observe(&[MeetingApp::Teams], 60_000, 20_000).is_empty());
-        assert!(!sup.is_suppressed(MeetingApp::Teams));
+        assert!(sup.suppressed_reason(MeetingApp::Teams).is_none());
         let expired = sup.observe(&[MeetingApp::Teams], 78_000, 20_000);
         assert_eq!(expired, vec![(MeetingApp::Discord, 1)]);
         sup.expire(MeetingApp::Discord, 1);
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
 
         // 再び Discord が Active になっても新しいセッション番号になり、古い解除では消えない
         assert!(sup.observe(&[MeetingApp::Discord], 80_000, 20_000).is_empty());
         sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmTimedOut);
         sup.expire(MeetingApp::Discord, 1);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
         assert_eq!(
             sup.suppressed_reason(MeetingApp::Discord),
             Some(AutoRecordSkipReason::ConfirmTimedOut)
@@ -2752,15 +2744,15 @@ mod tests {
 
         // 自動検出オフは抑止だけを片づけ、進行中の live セッションは残す
         sup.clear_suppressed();
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
         sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
-        assert!(sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 終了処理は抑止と live セッションの両方を片づける
         sup.clear_all();
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
         sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
-        assert!(!sup.is_suppressed(MeetingApp::Discord));
+        assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
     }
 
     /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、

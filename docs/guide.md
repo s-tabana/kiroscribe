@@ -161,7 +161,8 @@ Kiroscribe は、不具合の原因を調べるために、アプリの動き（
 | `deviceLost` | マイクを開き直せなかった |
 | `appQuit` | アプリの終了 |
 
-`recording.stopped` は、そのあと残りの文字起こしが終わった行です。止めた経路は、直前の `recording.stopping` の `reason` です。
+`recording.stopped` は、そのあと残りの文字起こしが終わった行です。
+止めた理由は、直前の `recording.stopping` の `reason` です。
 
 ## 更新
 

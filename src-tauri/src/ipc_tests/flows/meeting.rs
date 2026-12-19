@@ -515,6 +515,77 @@ fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_fi
     );
 }
 
+fn start_capture_only_discord_recording(h: &Harness, tracker: &mut MeetingTracker) -> Value {
+    let active = discord_capture_observation("active");
+    assert_eq!(observe_meeting(h, tracker, &active, 0), None);
+    let started = observe_meeting(h, tracker, &active, 4_000).expect("4 秒で検出する");
+    assert_eq!(started, MeetingEvent::started_capture_only(MeetingApp::Discord));
+    h.meeting(started);
+
+    let confirm = h.popup();
+    assert_eq!(confirm["kind"], "confirmStart");
+    let request_id = confirm["requestId"].as_u64().unwrap();
+    h.ok("answer_meeting_confirm", json!({ "requestId": request_id, "record": true }));
+
+    let recording = h.popup();
+    assert_eq!(recording["kind"], "recording");
+    assert_eq!(recording["captureOnly"], true);
+    assert_eq!(h.recording_state(), "recording");
+    recording
+}
+
+/// 別の根拠が加わると、録音中のポップアップから停止案内を外す。
+/// 「続ける」で録音中の表示に戻すときは、会議の根拠に合わせて案内を表示する。
+// [POP-003][POP-014]
+#[test]
+fn recording_popup_follows_capture_only_evidence_after_keeping_recording() {
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    let mut recording = start_capture_only_discord_recording(&h, &mut tracker);
+    let note_id = recording["noteId"].as_str().unwrap().to_string();
+
+    let check_at = kiroscribe_core::time::now_ms() + 61 * 60_000;
+    h.check_at(check_at);
+    h.answer(&note_id, true);
+    assert_eq!(h.popup(), recording);
+
+    let cleared = observe_meeting(&h, &mut tracker, &discord_mic_observation(), 6_000)
+        .expect("マイクの使用記録を検出する");
+    assert_eq!(cleared, MeetingEvent::CaptureOnlyCleared(MeetingApp::Discord));
+    h.meeting(cleared);
+
+    recording.as_object_mut().unwrap().remove("captureOnly");
+    assert_eq!(h.popup(), recording);
+    assert_eq!(h.events("meeting-popup").last(), Some(&recording));
+
+    h.check_at(check_at + 30 * 60_000);
+    h.answer(&note_id, true);
+    assert_eq!(h.popup(), recording);
+    assert_eq!(h.recording_state(), "recording");
+}
+
+/// 録音中のポップアップを閉じたら、別の根拠が加わっても出し直さない。
+// [POP-003][POP-011]
+#[test]
+fn microphone_evidence_does_not_reopen_a_closed_recording_popup() {
+    let h = Harness::new();
+    let mut tracker = MeetingTracker::default();
+    start_capture_only_discord_recording(&h, &mut tracker);
+    h.close_recording_popup();
+    let popup_label = crate::background::POPUP_LABEL;
+    assert!(h.app.get_webview_window(popup_label).is_none());
+    h.clear_events();
+
+    let cleared = observe_meeting(&h, &mut tracker, &discord_mic_observation(), 6_000)
+        .expect("マイクの使用記録を検出する");
+    assert_eq!(cleared, MeetingEvent::CaptureOnlyCleared(MeetingApp::Discord));
+    h.meeting(cleared);
+
+    assert!(h.app.get_webview_window(popup_label).is_none());
+    assert!(h.events("meeting-popup").is_empty());
+    assert_eq!(h.recording_state(), "recording");
+}
+
 /// 通話の外の入力の確認（マイクテスト）で 4 秒以上 Active になっても、確認が出るだけで答えなければ録音しない。
 /// 録音していないあいだの猶予は 20 秒であり、終了時に確認を取り下げてログに書く。
 /// その後に遅れて答えが届いても録音せず、5 分以内に再び Active になれば新しい会議として確認を出す。
@@ -1694,10 +1765,10 @@ fn capture_only_suppression_handles_grace_switch_session_end_toggle_and_quit() {
     h.ok("answer_meeting_confirm", json!({ "requestId": teams_id, "record": false }));
 
     let state = h.app.state::<crate::meeting_watch::MeetingState>();
-    assert!(state.is_capture_confirm_suppressed(MeetingApp::Teams));
+    assert!(state.capture_confirm_suppression_reason(MeetingApp::Teams).is_some());
     tauri::async_runtime::block_on(crate::background::prepare_quit(h.app.handle()));
-    assert!(!state.is_capture_confirm_suppressed(MeetingApp::Teams));
-    assert!(!state.is_capture_confirm_suppressed(MeetingApp::Discord));
+    assert!(state.capture_confirm_suppression_reason(MeetingApp::Teams).is_none());
+    assert!(state.capture_confirm_suppression_reason(MeetingApp::Discord).is_none());
 }
 
 /// 前の録音の仕上げ中に Discord が非 Active になって 20 秒経過しても、
@@ -1784,7 +1855,7 @@ fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
     wait_until("キューの処理完了と抑止の片づけ", || {
         (h.recording_state() == "idle"
             && state.current_meeting().is_none()
-            && !state.is_capture_confirm_suppressed(MeetingApp::Discord))
+            && state.capture_confirm_suppression_reason(MeetingApp::Discord).is_none())
         .then_some(())
     });
     *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
@@ -2762,9 +2833,10 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
     assert!(!withdrawn.iter().any(|line| line["fields"]["requestId"] == ended_id
         && line["fields"]["reason"] == "timeout"));
     assert!(
-        !h.app
+        h.app
             .state::<crate::meeting_watch::MeetingState>()
-            .is_capture_confirm_suppressed(MeetingApp::Discord),
+            .capture_confirm_suppression_reason(MeetingApp::Discord)
+            .is_none(),
         "MeetingEnded で取り下げた確認に抑止が付いている"
     );
 

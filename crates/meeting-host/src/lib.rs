@@ -16,6 +16,7 @@ pub use install::{
 };
 pub use message::{consume, Message, MAX_MESSAGE_BYTES};
 pub use process::{current_browser, BrowserProcess};
+pub use registry::REGISTRY_OP_CODES;
 pub use store::{SignalStore, ROTATE_BYTES};
 
 pub const HOST_NAME: &str = "dev.kiroscribe.meeting_signals";

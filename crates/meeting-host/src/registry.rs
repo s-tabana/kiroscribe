@@ -1,9 +1,25 @@
-//! Native Messaging の登録先。本番は HKCU、テストはメモリ。
+//! Native Messaging の登録先。Windows の登録先は HKCU。
 
 #[cfg(test)]
 use std::collections::BTreeMap;
 
+#[cfg(windows)]
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
 use crate::HostError;
+
+const READ_REGISTRY: &str = "readRegistry";
+const CREATE_REGISTRY_KEY: &str = "createRegistryKey";
+pub(crate) const WRITE_REGISTRY: &str = "writeRegistry";
+const REMOVE_REGISTRY: &str = "removeRegistry";
+
+/// レジストリ操作の失敗をログに記録するコード。
+pub const REGISTRY_OP_CODES: [&str; 4] = [
+    READ_REGISTRY,
+    CREATE_REGISTRY_KEY,
+    WRITE_REGISTRY,
+    REMOVE_REGISTRY,
+];
 
 pub trait HostRegistry {
     fn read_default(&self, key: &str) -> Result<Option<String>, HostError>;
@@ -43,44 +59,130 @@ pub struct WindowsRegistry;
 #[cfg(windows)]
 impl HostRegistry for WindowsRegistry {
     fn read_default(&self, key: &str) -> Result<Option<String>, HostError> {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
-
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         match hkcu.open_subkey(key) {
             Ok(opened) => match opened.get_value::<String, _>("") {
                 Ok(value) => Ok(Some(value)),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(crate::failed_op("readRegistry", "登録を読めませんでした", err)),
+                Err(err) => Err(crate::failed_op(
+                    READ_REGISTRY,
+                    "登録を読めませんでした",
+                    err,
+                )),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(crate::failed_op("readRegistry", "登録を読めませんでした", err)),
+            Err(err) => Err(crate::failed_op(
+                READ_REGISTRY,
+                "登録を読めませんでした",
+                err,
+            )),
         }
     }
 
     fn write_default(&mut self, key: &str, value: &str) -> Result<(), HostError> {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
-
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (opened, _) = hkcu.create_subkey(key).map_err(|err| {
-            crate::failed_op("createRegistryKey", "登録先を作れませんでした", err)
+            crate::failed_op(CREATE_REGISTRY_KEY, "登録先を作れませんでした", err)
         })?;
-        let value = value.to_string();
-        opened
-            .set_value("", &value)
-            .map_err(|err| crate::failed_op("writeRegistry", "登録を書けませんでした", err))
+        write_default_value(&opened, value)
     }
 
     fn delete_key(&mut self, key: &str) -> Result<(), HostError> {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
-
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         match hkcu.delete_subkey(key) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(crate::failed_op("removeRegistry", "登録を消せませんでした", err)),
+            Err(err) => Err(crate::failed_op(
+                REMOVE_REGISTRY,
+                "登録を消せませんでした",
+                err,
+            )),
         }
+    }
+}
+
+#[cfg(windows)]
+fn write_default_value(key: &RegKey, value: &str) -> Result<(), HostError> {
+    key.set_value("", &value.to_string())
+        .map_err(|err| crate::failed_op(WRITE_REGISTRY, "登録を書けませんでした", err))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use winreg::enums::{KEY_ALL_ACCESS, REG_CREATED_NEW_KEY};
+
+    struct TestRegistryKey<'a> {
+        root: &'a RegKey,
+        path: &'a str,
+    }
+
+    impl Drop for TestRegistryKey<'_> {
+        fn drop(&mut self) {
+            let _ = self.root.delete_subkey_all(self.path);
+        }
+    }
+
+    #[test]
+    fn windows_registry_failures_report_operation_codes() {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = format!(
+            r"Software\KiroscribeRegistryTest-{}-{nonce}",
+            std::process::id()
+        );
+        let (_, disposition) = hkcu.create_subkey(&path).unwrap();
+        assert_eq!(disposition, REG_CREATED_NEW_KEY);
+        let cleanup = TestRegistryKey {
+            root: &hkcu,
+            path: &path,
+        };
+        let opened = hkcu.open_subkey_with_flags(&path, KEY_ALL_ACCESS).unwrap();
+        let mut registry = WindowsRegistry;
+
+        // 文字列で読む既定値に、数値を設定する。
+        opened.set_value("", &1_u32).unwrap();
+        assert_eq!(
+            registry.read_default(&path).unwrap_err().log_codes().0,
+            "readRegistry"
+        );
+
+        // レジストリの名前の上限を超える子キーを指定する。
+        let too_long = format!(r"{path}\{}", "x".repeat(256));
+        assert_eq!(
+            registry
+                .write_default(&too_long, "sample")
+                .unwrap_err()
+                .log_codes()
+                .0,
+            "createRegistryKey"
+        );
+
+        let read_only = hkcu.open_subkey(&path).unwrap();
+        assert_eq!(
+            write_default_value(&read_only, "sample")
+                .unwrap_err()
+                .log_codes(),
+            ("writeRegistry", "permissionDenied")
+        );
+
+        opened.create_subkey("child").unwrap();
+        assert_eq!(
+            registry.delete_key(&path).unwrap_err().log_codes().0,
+            "removeRegistry"
+        );
+
+        drop(read_only);
+        drop(opened);
+        drop(cleanup);
+        assert_eq!(
+            hkcu.open_subkey(&path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
     }
 }

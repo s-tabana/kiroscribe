@@ -631,6 +631,22 @@ impl Harness {
         self.ok("get_popup_state", json!({}))
     }
 
+    /// × の操作を送り、模擬のランタイムに残るウィンドウの管理情報を片づける。
+    pub fn close_recording_popup(&self) {
+        fn remove_destroyed_popup(app: &impl Manager<MockRuntime>) {
+            let popup = app.get_webview_window(POPUP_LABEL).unwrap();
+            popup.as_ref().close().unwrap();
+            let mut windows = app.manager().window.windows.lock().unwrap();
+            assert!(windows.remove(POPUP_LABEL).is_some());
+        }
+
+        let background = self.app.state::<crate::background::BackgroundState>();
+        let before = background.popup_close_count();
+        self.ok("close_popup", json!({}));
+        assert_eq!(background.popup_close_count(), before + 1);
+        remove_destroyed_popup(&self.app);
+    }
+
     pub fn segments(&self, note_id: &str) -> Vec<Value> {
         self.ok("list_segments", json!({ "noteId": note_id })).as_array().unwrap().clone()
     }

@@ -685,7 +685,7 @@ mod tests {
         let custom = HostError::with_codes("buildManifest", "invalidData", "別の文言");
         assert_eq!(custom.log_codes(), ("buildManifest", "invalidData"));
         let io_err = crate::failed_op(
-            "writeRegistry",
+            crate::registry::WRITE_REGISTRY,
             "別の文言",
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
         );

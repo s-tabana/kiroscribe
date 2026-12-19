@@ -284,7 +284,12 @@ Windows がアクセス拒否のダイアログを表示した場合は、その
 テスト用の Kiroscribe を終了し、アンインストールします。
 トレイから終了できない場合は、タスク マネージャーで終了します。
 模擬サーバーを Ctrl+C で止めます。
-PowerShell で `Remove-Item -LiteralPath 'target\installer-e2e' -Recurse -Force` と `Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'kiroscribe-upd-*' | Remove-Item -Recurse -Force` を実行します。
+リポジトリのルートで開いた PowerShell で、次のコマンドを実行します。
+
+```powershell
+Remove-Item -LiteralPath 'target\installer-e2e' -Recurse -Force
+Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'kiroscribe-upd-*' | Remove-Item -Recurse -Force
+```
 
 対応する仕様は UPD-015、UPD-030。
 

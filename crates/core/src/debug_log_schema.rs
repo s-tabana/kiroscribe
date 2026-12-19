@@ -4078,20 +4078,25 @@ mod tests {
         );
     }
 
-    /// すべての `LogEvent` 種別の代表値と主要列挙値が `validate_v2_line` を通して欄欠落なく残ることを確かめる。
+    /// すべての `LogEvent` 種別の代表値と主要な列挙値が ZIP に残ることを確かめる。
     /// 新しい `LogEvent` 種別を追加したとき、網羅 match でコンパイルエラーになり追加漏れを防げる。
     // [LOG-009][LOG-011]
     #[test]
     fn every_log_event_variant_round_trips_through_v2_validation() {
+        use std::io::{BufRead, BufReader, Cursor};
+
         use crate::browser_signals::{
             BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
         };
+        use crate::debug_bundle::{build_bundle, BundleInput, Environment, LOG_DIR};
         use crate::error::{
             AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
         };
+        use crate::meeting_record::MeetingRecorder;
+        use crate::meetings::Phase;
         use crate::mic_store::{
             capture_report, capture_unavailable, CaptureSample, ChangedMic, ConsentToken,
-            MicConsent, MicEntry, MicStore,
+            MicChanges, MicConsent, MicEntry, MicStore,
         };
         use crate::slack_log::{SlackFallbackReason, SlackMode};
         use crate::transcribe::TranscriptDrop;
@@ -4179,7 +4184,7 @@ mod tests {
                 }],
             }],
         };
-        let meeting_check = MeetingCheckFields {
+        let mut meeting_check = MeetingCheckFields {
             mic_in_use: vec![SafeAppName::from_raw("discord.exe")],
             verdict: Verdict::CaptureSession,
             app: Some(MeetingApp::Discord),
@@ -4203,10 +4208,9 @@ mod tests {
                 slack_running_before_join: true,
             }),
             changed: true,
-        }
-        .prepare();
+        };
 
-        let samples: Vec<LogEvent> = vec![
+        let mut samples: Vec<LogEvent> = vec![
             LogEvent::AppStarted {
                 app_version: "0.5.11".into(),
                 os: "Windows 11".into(),
@@ -4486,7 +4490,7 @@ mod tests {
                 op: Some(HostOp::RemoveOldHost),
                 kind: HostFailureKind::IoError,
             },
-            LogEvent::MeetingCheck(meeting_check),
+            LogEvent::MeetingCheck(meeting_check.prepare()),
             LogEvent::MeetingSlackSwitched {
                 mode: SlackMode::Microphone,
                 reason: Some(SlackFallbackReason::NotFound),
@@ -4651,28 +4655,60 @@ mod tests {
             assert!(seen.insert(tag), "重複した種別: {tag}");
         }
 
-        let check_round_trip = |event: LogEvent| {
-            let name = event.event_name();
-            let fields = event.clone().into_fields();
-            let raw = BundleLineV2 {
-                v: LINE_VERSION,
-                at: "2026-12-16T09:30:00.000+09:00".into(),
-                level: event.level(),
-                source: event.source(),
-                event: name.into(),
-                fields: fields.clone(),
-            };
-            let validated = validate_v2_line(raw)
-                .unwrap_or_else(|| panic!("validate_v2_line が {name} を落とした"));
-            assert_eq!(
-                Value::Object(validated.fields),
-                Value::Object(fields),
-                "{name} の欄が validate_v2_line で欠落・変化した"
-            );
-        };
+        for phase in [
+            Phase::Idle,
+            Phase::Confirming(MeetingApp::Discord),
+            Phase::Active(MeetingApp::Discord),
+            Phase::Fading(MeetingApp::Discord),
+        ] {
+            meeting_check.phase = phase.name();
+            meeting_check.phase_app = phase.app();
+            let payload = meeting_check.prepare();
+            assert_eq!(payload.fields()["phase"], phase.name());
+            samples.push(LogEvent::MeetingCheck(payload));
+        }
 
-        for event in samples {
-            check_round_trip(event);
+        for (id, name_kind, location) in [
+            (r"C:\Program Files\WindowsApps\Sample\SampleMeet.exe", "exe", "WindowsApps"),
+            (r"C:\Program Files (x86)\Sample\SampleMeet.exe", "exe", "ProgramFilesX86"),
+            (r"C:\Program Files\Sample\SampleMeet.exe", "exe", "ProgramFiles"),
+            (r"C:\Users\sample\AppData\Local\Sample\SampleMeet.exe", "exe", "AppDataLocal"),
+            (r"C:\Users\sample\AppData\Roaming\Sample\SampleMeet.exe", "exe", "AppDataRoaming"),
+            (r"C:\Windows\Sample\SampleMeet.exe", "exe", "Windows"),
+            (r"C:\Users\sample\Sample\SampleMeet.exe", "exe", "UserFolder"),
+            ("Sample.Meet_8wekyb3d8bbwe", "package", "package"),
+            ("discord.exe", "exe", "unknown"),
+            (r"D:\Sample\SampleMeet", "other", "other"),
+        ] {
+            let store = MicStore {
+                opened: true,
+                entries: vec![MicEntry {
+                    id: id.into(),
+                    last_start: 100,
+                    last_stop: Some(0),
+                }],
+            };
+            let mut changes = MicChanges::default();
+            changes.observe(&MicStore {
+                opened: true,
+                entries: vec![],
+            });
+            changes.observe(&store);
+            let (changed_total, changed_mics) = changes.changed_entries(&store);
+            let payload = MeetingCheckFields {
+                mic_in_use: vec![],
+                store: Some(&store),
+                changed_mics: &changed_mics,
+                changed_total,
+                slack: None,
+                ..meeting_check
+            }
+            .prepare();
+            let mic_store = &payload.fields()["micStore"];
+            assert_eq!(mic_store["entries"][0]["nameKind"], name_kind, "{id}");
+            assert_eq!(mic_store["entries"][0]["location"], location, "{id}");
+            assert_eq!(mic_store["changed"][0]["location"], location, "{id}");
+            samples.push(LogEvent::MeetingCheck(payload));
         }
 
         // captureSessions.error の全値と、ConfirmTimedOut の往復も確かめる
@@ -4696,12 +4732,51 @@ mod tests {
                 changed: false,
             }
             .prepare();
-            check_round_trip(LogEvent::MeetingCheck(payload));
+            samples.push(LogEvent::MeetingCheck(payload));
         }
-        check_round_trip(LogEvent::MeetingAutoRecordSkipped {
+        samples.push(LogEvent::MeetingAutoRecordSkipped {
             app: MeetingApp::Discord,
             reason: AutoRecordSkipReason::ConfirmTimedOut,
             diagnostic: None,
         });
+
+        let at = "2026-12-16T09:30:00.000+09:00";
+        let expected: Vec<Line> = samples
+            .into_iter()
+            .map(|event| event.into_line(at.into()))
+            .collect();
+        let mut raw_log = Vec::new();
+        for line in &expected {
+            serde_json::to_writer(&mut raw_log, line).unwrap();
+            raw_log.push(b'\n');
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("sample.log");
+        std::fs::write(&log_file, raw_log).unwrap();
+        let (zip_bytes, _) = build_bundle(&BundleInput {
+            log_files: &[log_file],
+            environment: &Environment {
+                app_version: "0.5.11".into(),
+                os: "test".into(),
+                os_build: None,
+                arch: "x86_64".into(),
+                created_at: at.into(),
+                verbose_until: None,
+                settings: None,
+            },
+            meeting_record: &MeetingRecorder::default().export("0.5.11", None),
+        })
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let bundled_log = archive.by_name(&format!("{LOG_DIR}/sample.log")).unwrap();
+        let bundled: Vec<Line> = BufReader::new(bundled_log)
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(bundled.len(), expected.len(), "ZIP のログ行数が変わった");
+        for (out, raw) in bundled.iter().zip(&expected) {
+            assert_eq!(out, raw, "{} のログ行が ZIP で変わった", raw.event);
+        }
     }
 }
