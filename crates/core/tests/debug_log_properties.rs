@@ -16,11 +16,28 @@ use kiroscribe_core::debug_bundle::{
     build_bundle, BundleInput, Environment, SafeSettings, ENVIRONMENT, MEETING_RECORD, README,
 };
 use kiroscribe_core::debug_log::{
-    is_safe_bundle_asset, sanitize_app_source_file, sanitize_text, stable_fields, DebugLog,
-    LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind, KNOWN_UI_COMMANDS, LINE_VERSION,
-    MAX_TEXT_CHARS,
+    is_safe_bundle_asset, sanitize_app_source_file, sanitize_os_description, sanitize_text,
+    stable_fields, ActiveWorkKind, AiTaskKind, AppFixedFile,
+    AutoDecisionReason, AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome,
+    CompanionStopReason, CompanionWindowFailureKind, CompanionWindowStateKind,
+    CompanionWindowTrigger, ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus,
+    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, Level, LogEvent,
+    MeetingCheckFields, PanicOrigin, PanicThreadKind,
+    RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
+    SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
+    UiCommandErrorKind, UiErrorKind, UiView, UpdateFailureCause, UpdateFailureKind,
+    UpdatePostponeReason, KNOWN_UI_COMMANDS, LINE_VERSION, MAX_TEXT_CHARS,
 };
-use kiroscribe_core::error::{api_error_message, redact_api_keys, CoreError, REDACTED_API_KEY};
+use kiroscribe_core::companion::limits::AiOperation;
+use kiroscribe_core::error::{
+    api_error_message, redact_api_keys, AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic,
+    ErrorKind, IoErrorKind, ServiceName, REDACTED_API_KEY,
+};
+use kiroscribe_core::log_submit::SubmitFailureKind;
+use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
+use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
+use kiroscribe_core::transcribe::TranscriptDrop;
+use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::meeting_record::{
     MeetingRecord, RecordEntry, RecordedCandidate, RecordedCapture, RecordedCaptureSession,
     RecordedMicUser, RecordedMicrophone, RecordedSignals, RecordedSlack, FORMAT,
@@ -241,7 +258,13 @@ proptest! {
         prefix in arb_non_alnum_prefix(),
         key in arb_api_key_token(),
         suffix in arb_suffix(),
-        raw_text in ".{0,120}",
+        raw_text in prop_oneof![
+            ".{0,120}",
+            // 100 文字・300 文字の切り詰め境界に「sk-」が掛かる入力を混ぜる。
+            (94usize..102).prop_map(|n| format!("{} sk- extra", "x".repeat(n))),
+            (294usize..302).prop_map(|n| format!("{} sk- extra", " ".repeat(n))),
+            Just(format!("{}sk- end", " ".repeat(SPEC_MAX_TEXT_CHARS - 3))),
+        ],
         status in prop_oneof![Just(401u16), Just(403u16), Just(429u16), Just(500u16)],
     ) {
         // LOG-009: 文字列の長さ上限（300 文字）が仕様値と一致することを確かめる。
@@ -259,13 +282,22 @@ proptest! {
             combined
         );
 
-        // 2. redact_api_keys は任意の文字列に対して冪等である。
+        // 切り詰め記号の前にあるキーの断片も置換する。
+        prop_assert_eq!(redact_api_keys(&format!("{prefix}{key}…")), format!("{prefix}{REDACTED_API_KEY}…"));
+
+        // 2. マスク処理を再適用しても文は変わらない。
         prop_assert_eq!(redact_api_keys(&redacted), redacted);
         let raw_redacted = redact_api_keys(&raw_text);
         prop_assert_eq!(redact_api_keys(&raw_redacted), raw_redacted);
 
+        let raw_sanitized = sanitize_text(&raw_text);
+        prop_assert_eq!(sanitize_text(&raw_sanitized), raw_sanitized);
+        let raw_os = sanitize_os_description(&raw_text);
+        prop_assert_eq!(sanitize_os_description(&raw_os), raw_os);
+
         // 3. sanitize_text: 長さ制限の前にマスク処理し、上限を守る（SEC-014・LOG-009）。
         let sanitized = sanitize_text(&combined);
+        prop_assert_eq!(sanitize_text(&sanitized), sanitized.as_str());
         prop_assert!(
             sanitized.chars().count() <= SPEC_MAX_TEXT_CHARS + 1,
             "文字数上限超過: {}",
@@ -330,6 +362,11 @@ proptest! {
         arbitrary_input in prop_oneof![
             ".{0,60}",
             Just(r"C:\Program Files\Vendor\Tool.exe".to_string()),
+            Just(r"C:\Program Files\Vendor\MyApp_abcdefghijklm".to_string()),
+            Just(r"C:\Program Files\Vendor\91750D7E.Slack_foo".to_string()),
+            Just(r"C:\Program Files\Vendor\system".to_string()),
+            Just(r"C:\Program Files\Vendor\.exe".to_string()),
+            "[a-zA-Z0-9._-]{1,30}".prop_map(|name| format!(r"C:\Program Files\Vendor\{name}")),
             Just(r"C:\Users\SampleUser99\Desktop\PrivateApp.exe".to_string()),
             Just("Contoso.SampleApp_abcdefghijklm".to_string()),
             Just("MSTeams_8wekyb3d8bbwe".to_string()),
@@ -358,7 +395,7 @@ proptest! {
             prop_assert!(!loc.contains(&username) && !loc.contains('\\') && !loc.contains('/'));
         }
 
-        // 2. システムドライブ Program Files / (x86) / WindowsApps 配下の ASCII 安全実行ファイル名は小文字のみ残る。
+        // 2. システムドライブ Program Files / (x86) / WindowsApps 配下の `.exe` で終わる ASCII の実行ファイル名は小文字のみ残る。
         let installed_paths = [
             format!(r"C:\Program Files\Vendor\{safe_installed_exe}"),
             format!(r"C:\Program Files (x86)\Vendor\{safe_installed_exe}"),
@@ -387,7 +424,11 @@ proptest! {
             prop_assert_eq!(safe_app_name(&normalized_family), normalized_family);
         }
 
-        // 5. 再検証関数（safe_recorded_app_name / safe_recorded_capture_name）とホスト・ブラウザ名の冪等性。
+        // 5. 記録時の名前を再検証しても変化せず、再検証を繰り返しても結果が一致する。
+        let once_app = safe_app_name(&arbitrary_input);
+        prop_assert_eq!(safe_recorded_app_name(&once_app), once_app);
+        let once_cap = safe_capture_name(&arbitrary_input);
+        prop_assert_eq!(safe_recorded_capture_name(&once_cap), once_cap);
         let rec_app = safe_recorded_app_name(&arbitrary_input);
         prop_assert_eq!(safe_recorded_app_name(&rec_app), rec_app);
         let rec_cap = safe_recorded_capture_name(&arbitrary_input);
@@ -441,6 +482,7 @@ proptest! {
             own_exe: Some(format!(r"C:\Users\{username}\AppData\Local\Kiroscribe\kiroscribe.exe")),
             entries: vec![RecordEntry {
                 at: 2_000,
+                previous_at: None,
                 signals: RecordedSignals {
                     microphone: Some(RecordedMicrophone {
                         users: vec![
@@ -742,6 +784,7 @@ proptest! {
             own_exe: Some(format!(r"C:\Users\{username}\kiroscribe.exe")),
             entries: vec![RecordEntry {
                 at: 0,
+                previous_at: None,
                 signals: RecordedSignals {
                     microphone: Some(RecordedMicrophone {
                         users: vec![RecordedMicUser {
@@ -1184,6 +1227,547 @@ proptest! {
             prop_assert!(panic_val["fields"].get("file").is_none());
             prop_assert!(panic_val["fields"].get("line").is_none());
             prop_assert!(panic_val["fields"].get("col").is_none());
+        }
+    }
+}
+
+// =============================================================================
+// 7. 記録側が書いた v:2 ログ行の ZIP 検証往復一致（LOG-005・LOG-009・LOG-011・LOG-013）
+// =============================================================================
+
+proptest! {
+    #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0207))]
+
+    // [LOG-005][LOG-009][LOG-011][LOG-013]
+    // 仕様: docs/spec/log.md LOG-005・LOG-009・LOG-011・LOG-013（記録側が書いた v:2 の正しい行は、ZIP の検証で欄が落ちず値も変わらない）
+    #[test]
+    fn log_event_v2_bundle_roundtrip_preserves_all_fields(
+        os_desc in prop_oneof![
+            Just("Windows 11 Pro".to_string()),
+            (94usize..105).prop_map(|n| format!("{} sk- extra", "x".repeat(n))),
+            ".{0,120}",
+        ],
+        hello_version in prop_oneof![
+            Just(Some("0.5.11".to_string())),
+            Just(Some("1".to_string())),
+            Just(Some("1.0.0-beta.1".to_string())),
+            (33usize..=64).prop_map(|n| Some(format!("1.{}", "0".repeat(n - 2)))),
+            Just(Some("bad version".to_string())),
+            Just(None),
+        ],
+        installed_entry_name in prop_oneof![
+            Just(r"C:\Program Files\Vendor\Tool.exe".to_string()),
+            Just(r"C:\Program Files\Vendor\MyApp_abcdefghijklm".to_string()),
+            Just(r"C:\Program Files\Vendor\MyApp_abcdefghijklm.exe".to_string()),
+            Just("DevSample.MeetApp_abcdefghijklm".to_string()),
+        ],
+        app in arb_meeting_app(),
+    ) {
+        let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
+        let log = DebugLog::open(dir.path()).expect("ログ開始");
+        let at = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let note_id = SafeNoteId::from_raw("11111111-2222-4333-8444-555555555555");
+        let diag = ErrorDiagnostic {
+            kind: ErrorKind::Api,
+            service: Some(ServiceName::Openai),
+            status: Some(429),
+            sqlite_code: None,
+            io_kind: Some(IoErrorKind::TimedOut),
+            os_error: Some(10060),
+            audio_op: Some(AudioOp::OpenMic),
+            audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+        };
+
+        let store = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: installed_entry_name.clone(),
+                last_start: 133_000_000_000_000_000,
+                last_stop: Some(0),
+            }],
+        };
+        let changed = vec![ChangedMic {
+            name: safe_app_name(&installed_entry_name),
+            location: location(&installed_entry_name),
+            start: "133000000000000000".to_string(),
+            stop: Some("0".to_string()),
+        }];
+        let capture = capture_report(
+            &[CaptureSample {
+                process: installed_entry_name.clone(),
+                pid: Some(42),
+                state: 1,
+            }],
+            false,
+            false,
+        );
+        let browser = BrowserView {
+            processes: vec![BrowserProcessSnap {
+                exe: "zen.exe".to_string(),
+                pid: 10,
+                started_at: "2026-06-15T09:00:00.000Z".to_string(),
+                ended: false,
+                hello_version: hello_version.clone(),
+                tabs: vec![BrowserTabSnap {
+                    tab_id: 1,
+                    frames: vec![BrowserFrameSnap {
+                        frame_id: 0,
+                        host: "meet.google.com".to_string(),
+                        mic_count: 1,
+                        connection_count: 1,
+                        notified_at_ms: 10_000,
+                    }],
+                }],
+            }],
+        };
+        let meeting_check = MeetingCheckFields {
+            mic_in_use: vec![installed_entry_name.as_str().into()],
+            verdict: Verdict::BrowserTab,
+            app: Some(app),
+            phase: "active",
+            phase_app: Some(app),
+            confirming_ms: Some(2_000),
+            store: Some(&store),
+            now_ms: Some(1_781_524_800_000),
+            changed_mics: &changed,
+            changed_total: 1,
+            consent: None,
+            capture: Some(&capture),
+            browser: Some(&browser),
+            slack: Some(SlackLogFields {
+                mode: "log",
+                reason: None,
+                line_kind: Some("huddleState"),
+                line_at: Some("[06/15/26, 12:00:00:000]".to_string()),
+                huddle_state: Some("STARTED".to_string()),
+                room: Some("join"),
+                slack_running_before_join: true,
+            }),
+            changed: true,
+        }
+        .prepare();
+
+        let expected_version = hello_version.as_deref().filter(|v| *v != "bad version");
+        let fields = meeting_check.as_value();
+        prop_assert_eq!(
+            fields.pointer("/browser/processes/0/helloVersion").and_then(Value::as_str),
+            expected_version
+        );
+        for key in ["phase", "verdict", "micInUse", "captureSessions", "browser", "slack"] {
+            prop_assert!(!fields[key].is_null(), "meeting.check に {} が無い", key);
+        }
+
+        let events = vec![
+            LogEvent::AppStarted {
+                app_version: "0.5.11".to_string(),
+                os: os_desc,
+                os_build: Some("26100.2314".to_string()),
+                arch: "x86_64",
+                autostart: true,
+            },
+            LogEvent::AppStartFailed {
+                op: StartupOp::DbOpen,
+                target: StartupTarget::Database,
+                file: Some(AppFixedFile::KiroscribeDb),
+                diagnostic: diag.clone(),
+            },
+            LogEvent::AppRestartedAfterUpdate {
+                kind: RestartKind::Auto,
+            },
+            LogEvent::AppExit {
+                reason: Some(ExitReason::TrayQuit),
+            },
+            LogEvent::AppSessionEnding {
+                phase: SessionEndPhase::Query,
+                kind: SessionEndKind::Shutdown,
+                logoff: false,
+                close_app: false,
+                critical: false,
+            },
+            LogEvent::AppPanic {
+                thread: PanicThreadKind::Main,
+                origin: PanicOrigin::App,
+                file: Some("crates/core/src/meetings.rs".to_string()),
+                line: Some(12),
+                col: Some(3),
+                active_work: vec![ActiveWorkKind::Recording],
+            },
+            LogEvent::AppPreviousExitMissing {
+                prev_started_at: Some("2026-06-15T10:00:00.000Z".to_string()),
+                last_event: Some("meeting.started".to_string()),
+                last_event_at: Some("2026-06-15T11:00:00.000Z".to_string()),
+                active_work: vec![ActiveWorkKind::Enhance],
+                os_rebooted: Some(true),
+                had_panic: false,
+                had_session_ending: false,
+            },
+            LogEvent::SettingsMigrationFailed { diagnostic: diag.clone() },
+            LogEvent::LogFileFull,
+            LogEvent::LogVerboseStarted {
+                until_ms: Some(1_781_611_200_000),
+            },
+            LogEvent::LogVerboseStopped,
+            LogEvent::LogVerboseEnded {
+                until_ms: 1_781_611_200_000,
+            },
+            LogEvent::LogBundleSaving,
+            LogEvent::LogSubmitStart { bytes: 1024 },
+            LogEvent::LogSubmitDone {
+                id: "11111111-2222-4333-8444-555555555555".to_string(),
+                bytes: 1024,
+            },
+            LogEvent::LogSubmitFailed {
+                kind: SubmitFailureKind::Timeout,
+                status: Some(504),
+                os_error: Some(10060),
+            },
+            LogEvent::UpdateChecked {
+                current: "0.5.11".to_string(),
+                available: Some("0.5.12".to_string()),
+            },
+            LogEvent::UpdateAutoDecision {
+                install: false,
+                reason: AutoDecisionReason::Recording,
+                auto: true,
+                downloaded: true,
+                downloading: false,
+                recording: true,
+                ai_busy: false,
+                window_known: true,
+                window_visible: Some(false),
+                popup_open: false,
+                version_skipped: false,
+                version: Some("0.5.12".to_string()),
+            },
+            LogEvent::UpdateInstalling {
+                auto: true,
+                from: "0.5.11".to_string(),
+                to: "0.5.12".to_string(),
+            },
+            LogEvent::UpdateInstallPostponed {
+                auto: false,
+                reason: UpdatePostponeReason::AiBusy,
+            },
+            LogEvent::UpdateCheckFailed {
+                current: "0.5.11".to_string(),
+                kind: UpdateFailureKind::Network,
+                cause: UpdateFailureCause::Timeout,
+                status: None,
+                io_kind: Some(IoErrorKind::TimedOut),
+                os_error: Some(10060),
+            },
+            LogEvent::UpdateDownloadFailed {
+                current: "0.5.11".to_string(),
+                auto: true,
+                kind: UpdateFailureKind::Signature,
+                cause: UpdateFailureCause::SignedVersionMismatch,
+                status: Some(200),
+                io_kind: None,
+                os_error: None,
+            },
+            LogEvent::UpdateInstallFailed {
+                current: "0.5.11".to_string(),
+                auto: false,
+                kind: UpdateFailureKind::Other,
+                cause: UpdateFailureCause::Other,
+                status: None,
+                io_kind: Some(IoErrorKind::PermissionDenied),
+                os_error: Some(5),
+            },
+            LogEvent::RecordingDevicesFailed { diagnostic: diag.clone() },
+            LogEvent::RecordingStarted {
+                note_id: note_id.clone(),
+                auto: Some(app),
+                mic_selected: true,
+                system_audio: true,
+                sources: vec![Speaker::Me, Speaker::Them],
+                transcription_provider: TranscriptionProvider::OpenAi,
+                transcription_model: "whisper-1",
+                language: "ja",
+            },
+            LogEvent::RecordingStartFailed {
+                note_id: note_id.clone(),
+                auto: Some(app),
+                op: RecordingStartOp::StartSession,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::RecordingPaused {
+                note_id: note_id.clone(),
+            },
+            LogEvent::RecordingResumed {
+                note_id: note_id.clone(),
+            },
+            LogEvent::RecordingStopping {
+                note_id: note_id.clone(),
+                auto: Some(app),
+                elapsed_ms: 60_000,
+                reason: StopReasonKind::MeetingEnded,
+            },
+            LogEvent::RecordingStopped {
+                note_id: note_id.clone(),
+                finish_ms: 1_200,
+                transcribed: 5,
+                transcription_failed: 1,
+                transcription_retried: 1,
+                transcription_total_ms: 4_000,
+                transcription_max_ms: 1_000,
+            },
+            LogEvent::RecordingStreamRebuilt {
+                note_id: note_id.clone(),
+                speaker: Speaker::Me,
+                reason: StreamRebuildReason::StreamInvalidated,
+                ok: true,
+                audio_error_kind: Some(AudioErrorKind::StreamInvalidated),
+                os_error: Some(1),
+            },
+            LogEvent::RecordingError {
+                note_id: note_id.clone(),
+                report: RecordingErrorReport::from_diagnostic(
+                    RecordingErrorKind::TranscriptionFailed,
+                    Some(Speaker::Me),
+                    diag.clone(),
+                ),
+            },
+            LogEvent::RecordingCheck {
+                note_id: note_id.clone(),
+                auto: Some(app),
+                action: RecordingCheckAction::AskMeetingGone,
+                meeting_detected: true,
+            },
+            LogEvent::RecordingCheckAnswered {
+                note_id: note_id.clone(),
+                keep: true,
+            },
+            LogEvent::TranscriptionStarted {
+                note_id: note_id.clone(),
+                bytes: 32_000,
+            },
+            LogEvent::TranscriptionFinished {
+                note_id: note_id.clone(),
+                ms: 450,
+                chars: 28,
+            },
+            LogEvent::TranscriptionRecovered {
+                note_id: note_id.clone(),
+                attempt: 2,
+                ms: 450,
+                bytes: 32_000,
+            },
+            LogEvent::TranscriptionFailed {
+                attempt: 1,
+                max_attempts: 3,
+                will_retry: true,
+                note_id: note_id.clone(),
+                ms: 900,
+                bytes: 32_000,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::TranscriptionResult {
+                note_id: note_id.clone(),
+                speaker: Speaker::Them,
+                started_at: 0,
+                ended_at: 3_000,
+                chars: 12,
+                prompt_chars: 80,
+                dropped: Some(TranscriptDrop::Empty),
+            },
+            LogEvent::AiStarted {
+                kind: AiTaskKind::Enhance,
+                note_id: note_id.clone(),
+                model: "claude-sonnet-5-5",
+            },
+            LogEvent::AiFinished {
+                kind: AiTaskKind::Enhance,
+                note_id: note_id.clone(),
+                ms: 2_000,
+            },
+            LogEvent::AiCancelled {
+                kind: AiTaskKind::Chat,
+                note_id: note_id.clone(),
+                ms: 300,
+            },
+            LogEvent::AiFailed {
+                kind: AiTaskKind::Chat,
+                note_id: note_id.clone(),
+                ms: 500,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::CompanionStarted {
+                op: AiOperation::Judge,
+            },
+            LogEvent::CompanionFinished {
+                op: AiOperation::Select,
+                outcome: CompanionOutcome::Found,
+            },
+            LogEvent::CompanionFailed {
+                op: AiOperation::Judge,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::CompanionSuggested,
+            LogEvent::CompanionStopped {
+                reason: CompanionStopReason::Limit,
+            },
+            LogEvent::CompanionWindowState {
+                state: CompanionWindowStateKind::Pill,
+                trigger: CompanionWindowTrigger::Found,
+                found_count: 2,
+            },
+            LogEvent::CompanionWindowFailed {
+                kind: CompanionWindowFailureKind::Runtime,
+                os_error: Some(12),
+            },
+            LogEvent::CompanionWindowProtection {
+                status: ContentProtectionStatus::Applied,
+                os_error: None,
+            },
+            LogEvent::MeetingHostRegisterFailed {
+                op: HostOp::WriteManifest,
+                kind: HostFailureKind::PermissionDenied,
+            },
+            LogEvent::MeetingHostCleanupRemoved {
+                versions: vec!["0.5.10".to_string()],
+            },
+            LogEvent::MeetingHostCleanupDeferred {
+                versions: vec![DeferredHostEntry {
+                    version: "0.5.10".to_string(),
+                    kind: HostFailureKind::Busy,
+                }],
+            },
+            LogEvent::MeetingHostCleanupFailed {
+                version: Some("0.5.10".to_string()),
+                op: Some(HostOp::RemoveOldHost),
+                kind: HostFailureKind::Other,
+            },
+            LogEvent::MeetingCheck(meeting_check),
+            LogEvent::MeetingSlackSwitched {
+                mode: SlackMode::Microphone,
+                reason: Some(SlackFallbackReason::MicWhileIdle),
+            },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Store },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Msix },
+            LogEvent::MeetingSlackLogSwitched { location: SlackLogLocation::Regular },
+            LogEvent::MeetingStarted {
+                app,
+                capture_only: true,
+            },
+            LogEvent::MeetingCaptureOnlyCleared { app },
+            LogEvent::MeetingEnded { app },
+            LogEvent::MeetingAutoRecordEnabled {
+                current_meeting: Some(app),
+                capture_only: Some(false),
+            },
+            LogEvent::MeetingAutoRecordDeferred { app },
+            LogEvent::MeetingAutoRecordDeferCancelled {
+                app,
+                reason: DeferCancelReason::MeetingEnded,
+            },
+            LogEvent::MeetingAutoRecordConfirming {
+                app,
+                request_id: 7,
+            },
+            LogEvent::MeetingAutoRecordConfirmWithdrawn {
+                request_id: 7,
+                reason: ConfirmWithdrawReason::Timeout,
+            },
+            LogEvent::MeetingAutoRecordConfirmIgnored {
+                request_id: 7,
+                reason: ConfirmIgnoreReason::StaleRequest,
+            },
+            LogEvent::MeetingAutoRecordStarted {
+                app,
+                note_id: note_id.clone(),
+            },
+            LogEvent::MeetingAutoRecordSkipped {
+                app,
+                reason: AutoRecordSkipReason::StartFailed,
+                diagnostic: Some(diag),
+            },
+            LogEvent::MeetingAutoStop {
+                app,
+                note_id: note_id.clone(),
+            },
+            LogEvent::MeetingAutoStopSkipped {
+                app,
+                reason: AutoStopSkipReason::OtherMeeting,
+                recording: Some(MeetingApp::Zoom),
+            },
+            LogEvent::UiLoaded {
+                view: UiView::Main,
+            },
+            LogEvent::UiCommandFailed {
+                command: "start_recording",
+                kind: UiCommandErrorKind::Unknown,
+            },
+            LogEvent::UiError {
+                view: UiView::Popup,
+                kind: UiErrorKind::TypeError,
+                file: Some("assets/index-Abc123.js".to_string()),
+                line: Some(42),
+            },
+            LogEvent::UiUnhandledRejection {
+                view: UiView::Companion,
+                kind: UiErrorKind::Unknown,
+            },
+            LogEvent::UiInvalidEventName { level: Level::Error },
+        ];
+
+        let event_count = events.len();
+        log.set_verbose_until(Some(at.timestamp_millis() + 60_000));
+        for ev in events {
+            log.record_at(at, ev);
+        }
+        let log_file = log.files()[0].clone();
+        let written_text = fs::read_to_string(&log_file).expect("書込ログ読込");
+        let written_values: Vec<Value> = written_text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("書込 JSON"))
+            .collect();
+
+        let env = Environment {
+            app_version: "0.5.11".to_string(),
+            os: "Windows 11 Pro".to_string(),
+            os_build: Some("26100.2314".to_string()),
+            arch: "x86_64".to_string(),
+            created_at: "2026-06-15T12:00:00.000Z".to_string(),
+            verbose_until: None,
+            settings: None,
+        };
+        let empty_record = MeetingRecord {
+            format: FORMAT.to_string(),
+            app_version: "0.5.11".to_string(),
+            own_exe: None,
+            entries: Vec::new(),
+            expected: Vec::new(),
+            description: String::new(),
+        };
+        let (zip_bytes, _) = build_bundle(&BundleInput {
+            log_files: &[log_file],
+            environment: &env,
+            meeting_record: &empty_record,
+        })
+        .expect("ZIP 生成");
+        let entries = read_zip_entries(&zip_bytes);
+        let (_, bundled_log) = entries
+            .iter()
+            .find(|(name, _)| name.starts_with("logs/kiroscribe-"))
+            .expect("ZIP 内ログ");
+        let bundled_values: Vec<Value> = bundled_log
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("ZIP 内 JSON"))
+            .collect();
+
+        prop_assert_eq!(written_values.len(), event_count);
+        let check = written_values.iter().find(|line| line["event"] == "meeting.check").unwrap();
+        prop_assert_eq!(&check["fields"], &fields);
+        prop_assert_eq!(bundled_values.len(), written_values.len());
+        for (idx, (expected, actual)) in written_values.iter().zip(bundled_values.iter()).enumerate() {
+            prop_assert_eq!(
+                actual,
+                expected,
+                "行 {} ({}) で ZIP 検証により欄または値が変化した",
+                idx,
+                expected.get("event").and_then(Value::as_str).unwrap_or("?")
+            );
         }
     }
 }
