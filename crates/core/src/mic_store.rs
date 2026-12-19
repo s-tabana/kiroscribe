@@ -850,7 +850,7 @@ mod tests {
         assert!(partial_json.get("truncated").is_none());
     }
 
-    /// 録音セッションと ConsentStore の変化・一覧で、インストール先の ASCII 名とストアアプリのパッケージ名を残し、
+    /// 録音セッションと ConsentStore の変化・一覧で、インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名を残し、
     /// 利用者のフォルダ配下や空白・日本語を含む名前は `other` にまとめる。
     // [LOG-005][LOG-009]
     #[test]
