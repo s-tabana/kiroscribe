@@ -1068,11 +1068,12 @@ impl SlackWatcher {
             let log = &self.logs[index];
             let ended = self.logs.iter().find_map(|other| {
                 let install = other.install.as_ref()?;
-                let (started_ms, _) = self.shared_started(log, install, processes)?;
+                let (started_ms, period) = self.shared_started(log, install, processes)?;
                 let EndedState { at_ms, launched_ms } = *other.ended.as_ref()?;
                 // 参加の後に起動した Slack の行は、この参加の終わりを示さない。
                 let launched = launched_ms.is_some_and(|at| at >= started_ms && at <= at_ms);
-                (at_ms > started_ms && !launched).then_some(at_ms)
+                // 共有の行として残すと、起動し直した後も、もう一方の起動時刻と比べて有効になる。
+                (at_ms > started_ms && !launched).then_some(at_ms.max(period.until_ms))
             });
             if ended.is_some() {
                 // 参加の行も消し、片方の Slack の終了や再起動の後も参加中に戻さない。
@@ -4521,12 +4522,7 @@ mod tests {
                 s.to(800);
                 assert_eq!(
                     s.events,
-                    [
-                        (286, true),
-                        (420, false),
-                        (516, true),
-                        (720, false)
-                    ],
+                    [(286, true), (420, false), (516, true), (720, false)],
                     "store={store} last={last}"
                 );
             }
@@ -5601,5 +5597,34 @@ mod tests {
         s.mic = false;
         s.to(360);
         assert_eq!(s.events, [(12, true), (220, false)]);
+    }
+
+    // [MTG-050]
+    /// 専用のログを見つける前に共有の参加が終わっても、起動し直した通常版は、参加の行だけで次の参加をすぐに検出する。
+    #[test]
+    fn a_join_without_a_state_row_is_used_after_a_huddle_ends_before_the_split_is_found() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(10);
+        s.mic = false;
+        // 専用のログは、12 秒の読み取りで見つかる。
+        let ended = [("huddleState NOT_STARTED,", 11), ("sh_room_leave,", 11)];
+        s.write(STORE, &ended);
+        s.to(50);
+        s.exit(REGULAR);
+        s.running.push((Some(REGULAR_EXE), Some(50)));
+        s.to(100);
+        s.mic = true;
+        s.write(REGULAR, &[("sh_room_join,", 100)]);
+        s.to(220);
+        s.leave(REGULAR);
+        s.to(260);
+        assert_eq!(
+            s.events,
+            [(8, true), (30, false), (106, true), (240, false)]
+        );
     }
 }
