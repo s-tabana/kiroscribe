@@ -18,8 +18,8 @@ use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    active_capture_apps, diagnose, exe_name, observe_detailed, slack_exe_capture_active,
-    slack_mic_in_use, CaptureSignal, MeetingApp, MeetingEvent, MeetingTracker, Observation,
+    active_capture_apps, diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal,
+    MeetingApp, MeetingEvent, MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -819,11 +819,12 @@ pub fn spawn(app: AppHandle) {
                         let now = now_ms();
                         let (mut observation, store) = observe_detailed();
                         let reading = current_reading();
+                        let capture = reading.as_ref().map(|(signal, _)| signal);
                         let update = slack.poll_with_processes(
                             now,
                             slack_mic_in_use(&observation, own_exe.as_deref()),
                             &slack_processes(),
-                            slack_exe_capture_active(reading.as_ref().map(|(signal, _)| signal)),
+                            tracker.slack_capture_active(capture, now),
                         );
                         if let Some(reason) = update.switched_to_microphone {
                             crate::debug::record(

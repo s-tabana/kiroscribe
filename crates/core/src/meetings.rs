@@ -274,6 +274,9 @@ impl CaptureSignal {
 /// 短い失敗では会議を終わらせず、失敗が続くときに直前の Active を使い続けて録音が止まらなくなることを防ぐ。
 pub const CAPTURE_HOLD_MS: i64 = 60_000;
 
+/// 会議が見え始めてから開始を確定するまでの時間（4 秒）。
+pub const DEFAULT_START_CONFIRM_MS: i64 = 4_000;
+
 /// 会議が見えなくなってから終了を確定するまでの通常の猶予（20 秒）。
 pub const DEFAULT_END_GRACE_MS: i64 = 20_000;
 
@@ -1538,7 +1541,7 @@ pub struct MeetingTracker {
 impl Default for MeetingTracker {
     fn default() -> Self {
         Self {
-            start_confirm_ms: 4_000,
+            start_confirm_ms: DEFAULT_START_CONFIRM_MS,
             end_grace_ms: DEFAULT_END_GRACE_MS,
             capture_only_end_grace_ms: CAPTURE_ONLY_END_GRACE_MS,
             candidate: None,
@@ -1762,6 +1765,13 @@ impl MeetingTracker {
             capture: decided.clone(),
             ..observation.clone()
         })
+    }
+
+    /// Slack のログの判定に渡す、slack.exe の録音セッションが Active か。
+    ///
+    /// 同じ回の [`observe`] と同じく、[`CAPTURE_HOLD_MS`] の保持を当てはめた一覧で決める。
+    pub fn slack_capture_active(&mut self, capture: Option<&CaptureSignal>, now_ms: i64) -> bool {
+        slack_exe_capture_active(self.capture_for_detection(capture.cloned(), now_ms).as_ref())
     }
 
     /// 判定に使う録音セッション。
