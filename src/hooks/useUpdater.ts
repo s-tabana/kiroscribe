@@ -13,8 +13,10 @@ export interface Updater {
   checking: boolean;
   /** ダウンロードの進み具合（0〜100）。大きさが分からなければ null */
   percent: number | null;
-  /** 直前の操作の結果（最新だった・確認できなかった・更新できなかった） */
+  /** 手動の確認結果 */
   message: UpdaterMessage | null;
+  /** 手動で始めた更新の失敗理由 */
+  installError: string | null;
   check(): Promise<void>;
   install(): Promise<void>;
 }
@@ -32,6 +34,7 @@ export function useUpdater(backend: Backend): Updater {
   const [status, setStatus] = useState<UpdateStatus>(NO_UPDATE);
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState<UpdaterMessage | null>(null);
+  const [failure, setFailure] = useState<{ version: string; text: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -50,8 +53,7 @@ export function useUpdater(backend: Backend): Updater {
     };
   }, [backend]);
 
-  // 前の操作の結果（失敗の理由など）は、次の更新が始まったら消す。更新は、サイドバーと設定画面のどちらからでも
-  // 始められ、自動でも始まるので、この画面の外で始まったときにも、古い失敗の文を残さない
+  // 進行通知は失敗の応答より遅れて届くことがあるため、確認結果だけを消す。
   const busy = status.phase !== "idle";
   const version = status.available?.version ?? null;
   useEffect(() => {
@@ -59,6 +61,9 @@ export function useUpdater(backend: Backend): Updater {
   }, [busy]);
   // 見つかっているバージョンが変わった・なくなったときも、前のバージョンについての知らせは消す
   useEffect(() => setMessage((current) => (current?.kind === "error" ? null : current)), [version]);
+  useEffect(() => {
+    if (failure && failure.version !== version) setFailure(null);
+  }, [failure, version]);
 
   const check = useCallback(async () => {
     setChecking(true);
@@ -82,7 +87,7 @@ export function useUpdater(backend: Backend): Updater {
       // 更新するとアプリが終了するので、録音中は始めない（Rust 側でも確かめている）
       const recording = await backend.getRecordingStatus();
       if (recording.state !== "idle") {
-        setMessage({ kind: "error", text: "録音を停止してから更新してください" });
+        setFailure({ version: available.version, text: "録音を停止してから更新してください" });
         return;
       }
       const ok = await backend.confirm(
@@ -93,13 +98,15 @@ export function useUpdater(backend: Backend): Updater {
         "info",
       );
       if (!ok) return;
+      setFailure(null);
       await backend.installUpdate();
     } catch (err) {
-      setMessage({ kind: "error", text: errorMessage(err) });
+      setFailure({ version: available.version, text: errorMessage(err) });
     }
   }, [backend, available, ready]);
 
-  return { status, checking, percent: downloadPercent(status), message, check, install };
+  const installError = failure?.version === version ? failure.text : null;
+  return { status, checking, percent: downloadPercent(status), message, installError, check, install };
 }
 
 /**

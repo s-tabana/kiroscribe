@@ -35,7 +35,7 @@ export function UpdateProgress({ updater }: UpdateProgressProps) {
 
 /** サイドバー下部の知らせ: 新しいバージョンがあるときだけ出す */
 export function UpdateBanner({ updater }: UpdateProgressProps) {
-  const { status, message } = updater;
+  const { status, installError } = updater;
   if (!status.available && status.phase === "idle") return null;
   return (
     <section className="update-banner" aria-label="アプリの更新">
@@ -62,9 +62,9 @@ export function UpdateBanner({ updater }: UpdateProgressProps) {
           </button>
         </div>
       )}
-      {message?.kind === "error" && (
+      {installError && (
         <p className="error-text update-banner-error" role="alert">
-          {message.text}
+          {installError}
         </p>
       )}
     </section>

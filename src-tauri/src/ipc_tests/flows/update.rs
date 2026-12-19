@@ -177,6 +177,39 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     assert_eq!(h.events("update-status").last().unwrap()["ready"], false);
 }
 
+/// 手動でのインストールに失敗した後は、次の更新確認が成功するまで自動では再試行しない。
+// [UPD-015][UPD-021][UPD-023][UPD-026]
+#[test]
+fn failed_manual_install_waits_for_a_successful_check_before_downloading_again() {
+    let h = Harness::with_endpoint("/update-signed/latest.json");
+    // 定期処理を直接呼び出し、設定の変更とインストールの前後に実行する順序を固定する。
+    let step = || tauri::async_runtime::block_on(crate::update::auto_update_step(h.app.handle()));
+    let downloads = || h.requests("/update-signed/package").len();
+    h.ok("check_for_update", json!({}));
+    for enabled in [true, false, true] {
+        h.save_settings(|settings| settings.auto_update = enabled);
+        step();
+        assert_eq!(h.ok("get_update_status", json!({}))["ready"], enabled);
+    }
+    assert_eq!(downloads(), 2);
+
+    let err = h.call("install_update", json!({})).unwrap_err();
+    assert!(err.starts_with("更新をインストールできませんでした: "), "{err}");
+    let failed = h.ok("get_update_status", json!({}));
+    assert_eq!(failed["phase"], "idle");
+    assert_eq!(failed["ready"], false);
+    assert!(failed["available"].is_object());
+    assert_eq!(downloads(), 2);
+    step();
+    assert_eq!(downloads(), 2, "次の確認を待たずにダウンロードしている");
+    assert_eq!(h.ok("get_update_status", json!({})), failed);
+
+    h.ok("check_for_update", json!({}));
+    step();
+    assert_eq!(downloads(), 3);
+    assert_eq!(h.ok("get_update_status", json!({}))["ready"], true);
+}
+
 /// 自動インストールがオンでも、署名の合わない更新は持たない。そのことは画面に知らせず、すぐには試し直さない。
 // [UPD-021][UPD-027]
 #[test]

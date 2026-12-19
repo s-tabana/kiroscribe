@@ -248,6 +248,53 @@ describe("サイドバーの更新の知らせ（自動更新がオフ＝既定�
 });
 
 describe("自動更新がオンのとき", () => {
+  it.each(["サイドバー", "設定画面"])("[UPD-015][UPD-023] %sの［今すぐ更新］で失敗の応答が進み具合の通知より先に届いても理由を残す", async (source) => {
+    const user = userEvent.setup();
+    const download = vi.fn(immediateUpdateDownload);
+    const backend = updateBackend({ updateDownload: download });
+    const events = vi.spyOn(backend, "onUpdateStatus");
+    const sidebar = source === "サイドバー";
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    act(() => backend.simulateUpdate("0.4.2", { announce: true }));
+    const banner = await screen.findByRole("region", { name: "アプリの更新" });
+    for (const autoUpdate of [true, false, true]) {
+      await act(async () => {
+        await backend.saveSettings({ ...(await backend.getSettings()), autoUpdate });
+      });
+      expect((await backend.getUpdateStatus()).ready).toBe(autoUpdate);
+    }
+
+    expect(download).toHaveBeenCalledTimes(2);
+    if (!sidebar) await user.click(screen.getByRole("button", { name: "設定" }));
+    const area = sidebar ? banner : await about();
+    const ready = await backend.getUpdateStatus();
+    const notify = (phase: typeof ready.phase, readyToInstall: boolean) => {
+      act(() => {
+        for (const [listener] of events.mock.calls) listener({ ...ready, phase, ready: readyToInstall });
+      });
+    };
+    const reason = "更新をインストールできませんでした: ファイルを開けません";
+    vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(reason);
+    await user.click(await within(area).findByRole("button", { name: "今すぐ更新" }));
+    expect(await within(area).findByText(reason)).toBeInTheDocument();
+    notify("installing", true);
+    notify("idle", false);
+    expect(within(area).getByText(reason)).toBeInTheDocument();
+    expect(within(banner).getByRole("alert")).toHaveTextContent(reason);
+    expect(within(area).getByRole("button", { name: sidebar ? "更新" : "更新して再起動" })).toBeEnabled();
+    expect(download).toHaveBeenCalledTimes(2);
+
+    // 同じ版の確認後に自動ダウンロードが始まっても、手動での失敗理由は残す。
+    if (!sidebar) await user.click(within(area).getByRole("button", { name: "更新を確認" }));
+    notify("downloading", false);
+    expect(within(area).getByText(reason)).toBeInTheDocument();
+    notify("idle", true);
+    expect(within(area).getByText(reason)).toBeInTheDocument();
+    await act(async () => backend.simulateUpdate("0.4.3", { announce: true }));
+    expect(within(area).queryByText(reason)).not.toBeInTheDocument();
+  });
+
   it("[UPD-021][UPD-023] 見つけた更新をダウンロードしておき、ウィンドウを閉じると更新すると知らせる", async () => {
     const user = userEvent.setup();
     const confirm = vi.fn(() => true);
