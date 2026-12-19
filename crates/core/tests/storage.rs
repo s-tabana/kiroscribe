@@ -7,7 +7,8 @@ use kiroscribe_core::claude::Role;
 use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptions};
 use kiroscribe_core::notes::{make_preview, Note, NotePatch};
 use kiroscribe_core::secrets::{
-    api_key_status, require_api_key, set_api_key, FileSecretStore, MemorySecretStore, Provider,
+    api_key_status, require_api_key, set_api_key, set_custom_api_key, FileSecretStore,
+    MemorySecretStore, Provider,
 };
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::transcript::Speaker;
@@ -175,16 +176,21 @@ fn saving_a_key_replaces_the_previous_one() {
 fn key_status_never_contains_the_key_value() {
     let store = MemorySecretStore::default();
     set_api_key(&store, Provider::OpenAi, "sk-openai-SECRETVALUE").unwrap();
+    set_api_key(&store, Provider::OpenRouter, "sk-or-v1-SECRETVALUE").unwrap();
+    set_custom_api_key(&store, "https://api.example.com", "sk-custom-SECRETVALUE").unwrap();
     set_api_key(&store, Provider::Anthropic, "sk-ant-SECRETVALUE").unwrap();
 
     let status = serde_json::to_value(api_key_status(&store).unwrap()).unwrap();
     // 画面に渡すのは、設定済みかどうかと保存先の説明だけ
     let mut fields: Vec<&str> = status.as_object().unwrap().keys().map(String::as_str).collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["anthropic", "openai", "storage"]);
+    assert_eq!(fields, ["anthropic", "custom", "openai", "openrouter", "storage"]);
     assert_eq!(status["openai"], true);
+    assert_eq!(status["openrouter"], true);
+    assert_eq!(status["custom"], true);
     assert_eq!(status["anthropic"], true);
     assert!(!status.to_string().contains("SECRETVALUE"), "{status}");
+    assert!(!status.to_string().contains("example.com"), "{status}");
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

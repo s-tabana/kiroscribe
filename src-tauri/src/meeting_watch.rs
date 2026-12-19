@@ -23,7 +23,7 @@ use kiroscribe_core::meetings::{
 };
 use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
-use kiroscribe_core::secrets::{require_api_key, Provider};
+use kiroscribe_core::secrets::require_transcription_api_key;
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::slack_log::{self, SlackMode, SlackWatcher};
 use kiroscribe_core::time::now_ms;
@@ -1475,14 +1475,60 @@ async fn on_started(
         log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
         return;
     }
-    if require_api_key(state.secrets.as_ref(), Provider::OpenAi).is_err() {
-        log_skipped(app, meeting, AutoRecordSkipReason::NoOpenAiKey, None);
+    let loaded = state.db().load_settings();
+    let settings = match loaded {
+        Ok(settings) => settings,
+        Err(err) => {
+            log_skipped(
+                app,
+                meeting,
+                AutoRecordSkipReason::StartFailed,
+                Some(ErrorDiagnostic::from_core(&err)),
+            );
+            show_popup(
+                app,
+                PopupPayload::Error {
+                    app: meeting.label().into(),
+                    message: err.to_string(),
+                },
+            );
+            return;
+        }
+    };
+    if let Err(err) = settings.validate_transcription_target() {
+        log_skipped(
+            app,
+            meeting,
+            AutoRecordSkipReason::InvalidTranscriptionSettings,
+            Some(ErrorDiagnostic::from_core(&err)),
+        );
         show_popup(
             app,
             PopupPayload::Error {
                 app: meeting.label().into(),
-                message: "OpenAI の API キーが設定されていないため、自動で録音できませんでした"
-                    .into(),
+                message: format!(
+                    "{} の設定を確認してください（{err}）",
+                    settings.transcription_provider.label()
+                ),
+            },
+        );
+        return;
+    }
+    if let Err(err) = require_transcription_api_key(state.secrets.as_ref(), &settings) {
+        log_skipped(
+            app,
+            meeting,
+            AutoRecordSkipReason::NoApiKey,
+            Some(ErrorDiagnostic::from_core(&err)),
+        );
+        show_popup(
+            app,
+            PopupPayload::Error {
+                app: meeting.label().into(),
+                message: format!(
+                    "{} の API キーが設定されていないため、自動で録音できませんでした",
+                    settings.transcription_provider.label()
+                ),
             },
         );
         return;

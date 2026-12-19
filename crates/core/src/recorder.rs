@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use crate::error::{
     AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
 };
-use crate::retry::{retry_async, RetryPolicy};
+use crate::retry::{retry_async_with_attempt, RetryPolicy};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
 
@@ -93,6 +93,12 @@ pub trait RecorderSink: Send + Sync {
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String);
     /// 文字起こし 1 件の結果（保存したか、捨てたか）。本文は渡さない。
     fn on_transcript_observed(&self, _observation: TranscriptObservation) {}
+    /// 文字起こしの 1 回の API 呼び出し試行を始めるとき（音声データ量のみ）。
+    fn on_transcription_attempt_started(&self, _bytes: usize) {}
+    /// 文字起こしの 1 回の API 呼び出し試行が成功したとき（本文は渡さない）。
+    fn on_transcription_attempt_succeeded(&self, _event: TranscriptionAttemptSuccess) {}
+    /// 文字起こしの 1 回の API 呼び出し試行が失敗したとき（エラー本文は渡さない）。
+    fn on_transcription_attempt_failed(&self, _event: TranscriptionAttemptFailure) {}
     /// 入力レベル（0.0〜1.0 目安）。約 0.1 秒ごと。
     fn on_level(&self, speaker: Speaker, level: f32);
     /// 録音は続けられるが知らせるべき問題。
@@ -154,6 +160,27 @@ pub struct TranscribeJob {
     pub wav: Vec<u8>,
     /// 同じ発話を時間で分割した続き（TRN-004）なら true。
     pub continues_utterance: bool,
+}
+
+/// 文字起こしの 1 回の API 呼び出し試行が成功した記録。本文は含めない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptionAttemptSuccess {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub ms: i64,
+    pub bytes: usize,
+    pub chars: usize,
+}
+
+/// 文字起こしの 1 回の API 呼び出し試行が失敗した記録。エラー本文は含めない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptionAttemptFailure {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub will_retry: bool,
+    pub ms: i64,
+    pub bytes: usize,
+    pub diagnostic: ErrorDiagnostic,
 }
 
 /// 文字起こし 1 件の記録。本文と `prompt` の文字列は持たない。
@@ -377,9 +404,43 @@ pub async fn run_transcription_worker_shared(
         }
         let prompt = continuation_prompt(job.continues_utterance, previous_chunk.as_deref());
         let prompt_chars = prompt.as_ref().map(|text| text.chars().count()).unwrap_or(0);
-        let result = retry_async(
+        let bytes = job.wav.len();
+        let result = retry_async_with_attempt(
             &policy,
-            || transcriber.transcribe(job.wav.clone(), prompt.clone()),
+            |info| {
+                let transcriber = Arc::clone(&transcriber);
+                let sink = Arc::clone(&sink);
+                let wav = job.wav.clone();
+                let prompt = prompt.clone();
+                async move {
+                    let started = std::time::Instant::now();
+                    sink.on_transcription_attempt_started(bytes);
+                    let attempt_result = transcriber.transcribe(wav, prompt).await;
+                    let ms = started.elapsed().as_millis() as i64;
+                    match &attempt_result {
+                        Ok(text) => sink.on_transcription_attempt_succeeded(
+                            TranscriptionAttemptSuccess {
+                                attempt: info.attempt,
+                                max_attempts: info.max_attempts,
+                                ms,
+                                bytes,
+                                chars: text.chars().count(),
+                            },
+                        ),
+                        Err(err) => sink.on_transcription_attempt_failed(
+                            TranscriptionAttemptFailure {
+                                attempt: info.attempt,
+                                max_attempts: info.max_attempts,
+                                will_retry: info.will_retry(err),
+                                ms,
+                                bytes,
+                                diagnostic: err.diagnostic(),
+                            },
+                        ),
+                    }
+                    attempt_result
+                }
+            },
             |_, _| {},
         )
         .await;
@@ -459,6 +520,9 @@ mod tests {
         errors: Mutex<Vec<String>>,
         speech: Mutex<Vec<(Speaker, i64)>>,
         observations: Mutex<Vec<TranscriptObservation>>,
+        attempt_started: Mutex<Vec<usize>>,
+        attempt_succeeded: Mutex<Vec<TranscriptionAttemptSuccess>>,
+        attempt_failed: Mutex<Vec<TranscriptionAttemptFailure>>,
     }
 
     impl RecorderSink for TestSink {
@@ -470,6 +534,15 @@ mod tests {
         }
         fn on_transcript_observed(&self, observation: TranscriptObservation) {
             self.observations.lock().unwrap().push(observation);
+        }
+        fn on_transcription_attempt_started(&self, bytes: usize) {
+            self.attempt_started.lock().unwrap().push(bytes);
+        }
+        fn on_transcription_attempt_succeeded(&self, event: TranscriptionAttemptSuccess) {
+            self.attempt_succeeded.lock().unwrap().push(event);
+        }
+        fn on_transcription_attempt_failed(&self, event: TranscriptionAttemptFailure) {
+            self.attempt_failed.lock().unwrap().push(event);
         }
         fn on_level(&self, speaker: Speaker, level: f32) {
             self.levels.lock().unwrap().push((speaker, level));
@@ -896,5 +969,196 @@ mod tests {
             transcriber.prompts.lock().unwrap().clone(),
             vec![None, Some("長い発話です".to_string()), None]
         );
+    }
+
+    struct QueuedTranscriber {
+        outcomes: Mutex<std::collections::VecDeque<Result<String>>>,
+    }
+
+    impl Transcribe for QueuedTranscriber {
+        fn language(&self) -> &str {
+            "ja"
+        }
+
+        fn transcribe(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move {
+                self.outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok("予備の発話".into()))
+            })
+        }
+    }
+
+    fn status_err(status: u16) -> Result<String> {
+        Err(CoreError::Api {
+            service: "OpenAI",
+            status,
+            message: "fail".into(),
+        })
+    }
+
+    // [TRN-013][TRN-014][LOG-007]
+    #[tokio::test]
+    async fn worker_reports_attempt_metadata_for_retry_recovery_exhaustion_and_auth_error() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(2),
+        };
+
+        // 1. 503 を 1 回返した後に成功し、続く発話も順序を保って処理される
+        let transcriber = Arc::new(QueuedTranscriber {
+            outcomes: Mutex::new(std::collections::VecDeque::from([
+                status_err(503),
+                Ok("再試行で成功した発話".into()),
+                Ok("次の発話".into()),
+            ])),
+        });
+        let sink = Arc::new(TestSink::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(job(Speaker::Me, T0)).unwrap();
+        tx.send(job(Speaker::Me, T0 + 2_000)).unwrap();
+        drop(tx);
+        run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+        assert!(sink.errors.lock().unwrap().is_empty());
+        assert_eq!(saved_texts(&sink), vec!["再試行で成功した発話", "次の発話"]);
+        assert_eq!(sink.attempt_started.lock().unwrap().len(), 3);
+        let failed = sink.attempt_failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].attempt, failed[0].max_attempts, failed[0].will_retry), (1, 3, true));
+        assert_eq!(failed[0].diagnostic.status, Some(503));
+        let succeeded = sink.attempt_succeeded.lock().unwrap().clone();
+        assert_eq!(succeeded.len(), 2);
+        assert_eq!((succeeded[0].attempt, succeeded[0].max_attempts), (2, 3));
+        assert_eq!((succeeded[1].attempt, succeeded[1].max_attempts), (1, 3));
+
+        // 2. 上限まで 503 が続くと最終回のみ will_retry=false で失敗し、次の発話は続けて処理される
+        let transcriber = Arc::new(QueuedTranscriber {
+            outcomes: Mutex::new(std::collections::VecDeque::from([
+                status_err(503),
+                status_err(503),
+                status_err(503),
+                Ok("後続の発話".into()),
+            ])),
+        });
+        let sink = Arc::new(TestSink::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(job(Speaker::Them, T0)).unwrap();
+        tx.send(job(Speaker::Them, T0 + 2_000)).unwrap();
+        drop(tx);
+        run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+        assert_eq!(sink.errors.lock().unwrap().len(), 1);
+        assert_eq!(saved_texts(&sink), vec!["後続の発話"]);
+        let failed: Vec<(u32, u32, bool)> = sink
+            .attempt_failed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.attempt, e.max_attempts, e.will_retry))
+            .collect();
+        assert_eq!(failed, vec![(1, 3, true), (2, 3, true), (3, 3, false)]);
+        let succeeded: Vec<(u32, u32)> = sink
+            .attempt_succeeded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.attempt, e.max_attempts))
+            .collect();
+        assert_eq!(succeeded, vec![(1, 3)]);
+
+        // 3. 401 は再試行せず、1 回目で will_retry=false となり以降を送らない
+        let transcriber = Arc::new(QueuedTranscriber {
+            outcomes: Mutex::new(std::collections::VecDeque::from([
+                status_err(401),
+                Ok("送られない発話".into()),
+            ])),
+        });
+        let sink = Arc::new(TestSink::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(job(Speaker::Me, T0)).unwrap();
+        tx.send(job(Speaker::Me, T0 + 2_000)).unwrap();
+        drop(tx);
+        run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
+
+        assert_eq!(sink.errors.lock().unwrap().len(), 1);
+        assert!(saved_texts(&sink).is_empty());
+        let failed = sink.attempt_failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].attempt, failed[0].max_attempts, failed[0].will_retry), (1, 3, false));
+        assert_eq!(failed[0].diagnostic.status, Some(401));
+        assert!(sink.attempt_succeeded.lock().unwrap().is_empty());
+
+        // 4. 自分と相手のワーカーが並行動作しても、音源ごとの試行回数が混ざらない
+        struct ByPrompt {
+            fail_first_me: AtomicBool,
+        }
+        impl Transcribe for ByPrompt {
+            fn language(&self) -> &str {
+                "ja"
+            }
+            fn transcribe(&self, wav: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<String>> {
+                Box::pin(async move {
+                    // WAV のサイズで話者を区別し、me だけ 1 回目を 503 にする
+                    if wav.len() > 100 && !self.fail_first_me.swap(true, Ordering::SeqCst) {
+                        return status_err(503);
+                    }
+                    Ok("並行処理の発話".into())
+                })
+            }
+        }
+        let shared = Arc::new(ByPrompt {
+            fail_first_me: AtomicBool::new(false),
+        });
+        let sink = Arc::new(TestSink::default());
+        let auth_failed = Arc::new(AtomicBool::new(false));
+        let (me_tx, me_rx) = mpsc::unbounded_channel();
+        let (them_tx, them_rx) = mpsc::unbounded_channel();
+        me_tx
+            .send(TranscribeJob {
+                wav: encode_wav_mono_i16(&[0.0; 128], TARGET_SAMPLE_RATE),
+                ..job(Speaker::Me, T0)
+            })
+            .unwrap();
+        them_tx
+            .send(TranscribeJob {
+                wav: encode_wav_mono_i16(&[0.0; 16], TARGET_SAMPLE_RATE),
+                ..job(Speaker::Them, T0)
+            })
+            .unwrap();
+        drop(me_tx);
+        drop(them_tx);
+        let w1 = tokio::spawn(run_transcription_worker_shared(
+            me_rx,
+            shared.clone(),
+            sink.clone(),
+            policy.clone(),
+            auth_failed.clone(),
+        ));
+        let w2 = tokio::spawn(run_transcription_worker_shared(
+            them_rx,
+            shared,
+            sink.clone(),
+            policy,
+            auth_failed,
+        ));
+        w1.await.unwrap();
+        w2.await.unwrap();
+
+        let mut succeeded_attempts: Vec<u32> = sink
+            .attempt_succeeded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.attempt)
+            .collect();
+        succeeded_attempts.sort();
+        assert_eq!(succeeded_attempts, vec![1, 2]);
+        let failed = sink.attempt_failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].attempt, failed[0].will_retry), (1, true));
     }
 }
