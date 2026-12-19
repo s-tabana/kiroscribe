@@ -412,13 +412,11 @@ pub async fn add_search_folder(
         Some(Overlap::Same(existing)) => {
             let position = folders.iter().position(|row| std::ptr::eq(row, existing)).expect("一覧の中の行");
             if let Some(reselected) = existing.reselected(&folder) {
-                if &reselected == existing {
-                    return Ok(Some(companion.indexer.status()));
+                let previous = std::mem::replace(&mut folders[position], reselected);
+                if previous != folders[position] {
+                    db.save_search_folders(&folders)?;
                 }
-                // 同じ実体を選び直したときは、確認した実際の場所だけを保存する。
-                folders[position] = reselected;
-                db.save_search_folders(&folders)?;
-                return Ok(Some(companion.indexer.set_folder_options(folders)));
+                return Ok(Some(companion.indexer.reselect_folder(&previous, folders)));
             }
             // 実体が替わったときは、選び直したフォルダの実体を登録する。
             folders[position] = SearchFolder { no_content: existing.no_content, ..folder };
