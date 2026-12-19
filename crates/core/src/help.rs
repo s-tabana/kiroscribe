@@ -132,7 +132,7 @@ fn default_base_urls() -> (String, String) {
 
 /// GitHub からヘルプの内容を取得するクライアント。
 pub struct HelpClient {
-    client: crate::http::LazyClient,
+    client: crate::http::SharedClient,
     raw_base_url: String,
     api_base_url: String,
 }
@@ -147,7 +147,7 @@ impl HelpClient {
     pub fn new() -> Self {
         let (raw_base_url, api_base_url) = default_base_urls();
         Self {
-            client: crate::http::LazyClient::new(),
+            client: crate::http::SharedClient::new(),
             raw_base_url,
             api_base_url,
         }

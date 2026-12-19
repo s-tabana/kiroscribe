@@ -10,6 +10,7 @@ use kiroscribe_core::debug_log::{
     safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
 };
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
+use kiroscribe_core::http::SharedClient;
 use kiroscribe_core::notes::Note;
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
@@ -42,6 +43,7 @@ struct DeltaEvent {
 #[derive(Default)]
 pub struct AiState {
     running: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    http_client: SharedClient,
 }
 
 struct RunGuard<'a> {
@@ -84,6 +86,15 @@ impl AiState {
     /// 議事録やチャットの回答を生成中か（アプリの更新など、途中で終了させたくない処理の前に確かめる）。
     pub fn is_busy(&self) -> bool {
         !self.lock_running().is_empty()
+    }
+
+    fn claude_client(&self, api_key: &str, model: &str) -> ClaudeClient {
+        ClaudeClient::new(api_key, model).with_http_client(self.http_client.clone())
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn http_client_initialized_for_test(&self) -> bool {
+        self.http_client.is_initialized()
     }
 }
 
@@ -208,7 +219,7 @@ pub async fn enhance_note(
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Enhance);
     let loaded = load(&app, &state, &note_id)?;
     let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
-    let result = enhance(&app, &state, &guard, &loaded, &note_id).await;
+    let result = enhance(&app, &state, &ai, &guard, &loaded, &note_id).await;
     log_finished(
         &app,
         AiTaskKind::Enhance,
@@ -223,6 +234,7 @@ pub async fn enhance_note(
 async fn enhance(
     app: &AppHandle,
     state: &AppState,
+    ai: &AiState,
     guard: &RunGuard<'_>,
     loaded: &Loaded,
     note_id: &str,
@@ -236,7 +248,7 @@ async fn enhance(
         max_tokens: 64_000,
         effort: Effort::Medium,
     };
-    let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_ENHANCE_DELTA, note_id);
     let result = client
         .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
@@ -327,7 +339,7 @@ pub async fn send_chat_message(
         (question, db.list_chat_messages(&note_id)?)
     };
     let started = log_started(&app, AiTaskKind::Chat, &note_id, &loaded.settings.claude_model);
-    let answered = answer_question(&app, &state, &guard, &loaded, &note_id, &history).await;
+    let answered = answer_question(&app, &state, &ai, &guard, &loaded, &note_id, &history).await;
     log_finished(
         &app,
         AiTaskKind::Chat,
@@ -348,6 +360,7 @@ pub async fn send_chat_message(
 async fn answer_question(
     app: &AppHandle,
     state: &AppState,
+    ai: &AiState,
     guard: &RunGuard<'_>,
     loaded: &Loaded,
     note_id: &str,
@@ -359,7 +372,7 @@ async fn answer_question(
         max_tokens: CHAT_MAX_TOKENS,
         effort: Effort::Low,
     };
-    let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_CHAT_DELTA, note_id);
     let result = client
         .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())

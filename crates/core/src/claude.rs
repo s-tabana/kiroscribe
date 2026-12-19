@@ -119,7 +119,7 @@ enum Credential {
 }
 
 pub struct ClaudeClient {
-    client: crate::http::LazyClient,
+    client: crate::http::SharedClient,
     base_url: String,
     credential: Credential,
     model: String,
@@ -137,11 +137,17 @@ impl ClaudeClient {
 
     fn with_credential(credential: Credential, model: &str) -> Self {
         Self {
-            client: crate::http::LazyClient::new(),
+            client: crate::http::SharedClient::new(),
             base_url: default_base_url(),
             credential,
             model: model.to_string(),
         }
+    }
+
+    /// 接続プールと TLS 設定を呼び出し間で共有する HTTP クライアントを差し替える。
+    pub fn with_http_client(mut self, client: crate::http::SharedClient) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_base_url(mut self, base_url: &str) -> Self {
@@ -671,5 +677,48 @@ mod tests {
         let took = cancelled_within(&client, &slow_retry, Duration::from_millis(300), &mut received).await;
         assert!(took < Duration::from_millis(500), "中止が効くまでに {took:?} かかった");
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "中止したあとに、もう一度送っている");
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_is_reused_across_api_key_and_model_changes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .and(header("x-api-key", "sk-ant-first"))
+            .and(body_partial_json(json!({ "model": "claude-opus-5-5" })))
+            .respond_with(sse_response(text_stream(&["1回目"], "end_turn")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .and(header("x-api-key", "sk-ant-second"))
+            .and(body_partial_json(json!({ "model": "claude-sonnet-5-5" })))
+            .respond_with(sse_response(text_stream(&["2回目"], "end_turn")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let shared = crate::http::SharedClient::new();
+        assert!(!shared.is_initialized());
+
+        let first = ClaudeClient::new("sk-ant-first", "claude-opus-5-5")
+            .with_http_client(shared.clone())
+            .with_base_url(&server.uri());
+        let first_res = first
+            .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
+            .await
+            .unwrap();
+        assert_eq!(first_res.text, "1回目");
+        assert!(shared.is_initialized());
+
+        let second = ClaudeClient::new("sk-ant-second", "claude-sonnet-5-5")
+            .with_http_client(shared.clone())
+            .with_base_url(&server.uri());
+        let second_res = second
+            .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
+            .await
+            .unwrap();
+        assert_eq!(second_res.text, "2回目");
     }
 }

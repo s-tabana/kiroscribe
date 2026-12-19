@@ -25,7 +25,7 @@ pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct OpenAiTranscriber {
-    client: crate::http::LazyClient,
+    client: crate::http::SharedClient,
     base_url: String,
     api_key: String,
     model: String,
@@ -45,7 +45,7 @@ impl OpenAiTranscriber {
             .filter(|l| !l.is_empty() && *l != "auto")
             .map(str::to_string);
         Self {
-            client: crate::http::LazyClient::new(),
+            client: crate::http::SharedClient::new(),
             base_url: default_base_url(),
             api_key: api_key.to_string(),
             model: model.to_string(),

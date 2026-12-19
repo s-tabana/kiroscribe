@@ -1,6 +1,6 @@
 //! 外部 API 用の HTTP クライアント。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::Result;
@@ -17,16 +17,23 @@ pub fn client() -> Result<reqwest::Client> {
         .map_err(Into::into)
 }
 
-/// 最初の通信時に HTTP クライアントを初期化する保持器。
+/// 最初の通信時に HTTP クライアントを初期化し、複製した呼び出し元で接続プールと TLS 設定を共有する保持器。
 /// 初期化に失敗した場合は panic せずにエラーを返し、次回の呼び出しで再試行する。
-#[derive(Default)]
-pub(crate) struct LazyClient {
-    client: Mutex<Option<reqwest::Client>>,
+#[derive(Clone, Default)]
+pub struct SharedClient {
+    client: Arc<Mutex<Option<reqwest::Client>>>,
 }
 
-impl LazyClient {
-    pub(crate) fn new() -> Self {
+impl SharedClient {
+    pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.client
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
     }
 
     pub(crate) fn get_or_init(&self) -> Result<reqwest::Client> {
@@ -53,24 +60,36 @@ mod tests {
     use crate::error::CoreError;
 
     #[test]
-    fn lazy_client_returns_build_error_and_retries_next_call() {
-        let lazy = LazyClient::new();
-        let err = lazy
+    fn shared_client_returns_build_error_and_retries_next_call() {
+        let shared = SharedClient::new();
+        assert!(!shared.is_initialized());
+        let err = shared
             .get_or_init_with(|| Err(CoreError::Other("init failed".into())))
             .unwrap_err();
         assert!(err.to_string().contains("init failed"));
-        assert!(lazy.get_or_init().is_ok(), "失敗のあとは次回に初期化をやり直す");
+        assert!(!shared.is_initialized());
+        assert!(shared.get_or_init().is_ok(), "失敗のあとは次回に初期化をやり直す");
+        assert!(shared.is_initialized());
     }
 
     #[test]
-    fn lazy_client_recovers_from_poisoned_lock() {
-        let lazy = std::sync::Arc::new(LazyClient::new());
-        let cloned = std::sync::Arc::clone(&lazy);
+    fn shared_client_clones_share_initialized_state() {
+        let first = SharedClient::new();
+        let second = first.clone();
+        assert!(!second.is_initialized());
+        assert!(first.get_or_init().is_ok());
+        assert!(second.is_initialized(), "複製した保持器は同じ初期化済みクライアントを共有する");
+    }
+
+    #[test]
+    fn shared_client_recovers_from_poisoned_lock() {
+        let shared = SharedClient::new();
+        let cloned = shared.clone();
         let _ = std::thread::spawn(move || {
             let _guard = cloned.client.lock().unwrap();
             panic!("poison");
         })
         .join();
-        assert!(lazy.get_or_init().is_ok());
+        assert!(shared.get_or_init().is_ok());
     }
 }
