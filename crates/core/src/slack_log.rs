@@ -4984,6 +4984,24 @@ mod tests {
     }
 
     // [MTG-052]
+    /// Slack が動いていないときは、動いていた Slack が書いたログを、ログでの判定に戻す根拠にする。
+    #[test]
+    fn a_log_written_by_a_stopped_slack_returns_to_log_while_no_slack_runs() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+        s.to(10);
+        s.exit(REGULAR);
+        s.running.push((Some(STORE_EXE), Some(11)));
+        s.to(40);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.exit(STORE);
+        s.to(42);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+    }
+
+    // [MTG-052]
     /// 使っていない Store 版のログに行が増えても、ログがまだ無い通常版の起動の直後に、マイクでの判定へ切り替える。
     #[test]
     fn a_row_added_to_an_unused_log_does_not_delay_the_mic_judgement() {
@@ -5287,7 +5305,10 @@ mod tests {
         s.to(200);
         s.leave(STORE);
         s.to(210);
-        assert!(s.slack.logs.iter().all(|log| log.join_at_ms.is_none()));
+        let joined = |line: &SlackKept| line.kind == SlackLineKind::Join;
+        for log in &s.slack.logs {
+            assert!(log.join_at_ms.is_none() && !log.room.as_ref().is_some_and(joined));
+        }
         s.exit(STORE);
         s.to(300);
         s.mic = true;
