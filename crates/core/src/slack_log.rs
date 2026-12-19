@@ -782,7 +782,7 @@ impl SlackWatcher {
     }
 
     /// 動いている Slack が書くログが無ければ、マイクでの判定に切り替える。
-    /// ログを読めたら、ログの不在によるマイクでの判定をやめる。
+    /// ログを読めたら、ログの不在によるマイクでの判定をやめる。停止中は、使っていない既知のログを除く。
     /// `slack.exe` が動いていて、どのログにも対応する起動時刻を読めない間は、マイクでの判定を保つ。
     fn refresh_not_found(&mut self, read: &[(usize, Rows)], poll: &mut Poll) {
         if !self.is_not_found_fallback() {
