@@ -855,7 +855,7 @@ impl SlackWatcher {
             Stamp::Absent | Stamp::Malformed => (None, None),
         };
         let kept = SlackKept { kind, at_text };
-        self.logs[index].last_line = Some(kept.clone());
+        let previous = self.logs[index].last_line.replace(kept.clone());
         if kind == SlackLineKind::HuddleState {
             if let Some(name) = state_name(line) {
                 let log = &mut self.logs[index];
@@ -872,6 +872,10 @@ impl SlackWatcher {
                 }
                 log.huddle_state = Some(name);
                 log.huddle_state_at_ms = at_ms;
+                // 判定に使わなかった退出の行も、直後に状態の行があれば、この Slack の退出として使う。
+                if let Some(leave) = previous.filter(|line| line.kind == SlackLineKind::Leave) {
+                    log.room = Some(leave);
+                }
             }
             return;
         }
@@ -5626,5 +5630,85 @@ mod tests {
             s.events,
             [(8, true), (30, false), (106, true), (240, false)]
         );
+    }
+
+    // [MTG-050]
+    /// 分かれた後に通常版で共有の参加を終えて起動し直すと、ハドルの外の短い録音では始まらない。
+    #[test]
+    fn a_recording_after_a_shared_huddle_ends_in_the_regular_log_does_not_start() {
+        let (leave, state) = (("sh_room_leave,", 100), ("huddleState NOT_STARTED,", 101));
+        for (rows, gap, ended) in [
+            ([leave, state], 0, 120),
+            ([leave, state], 4, 124),
+            ([state, leave], 0, 120),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, true);
+            s.to(4);
+            s.write(STORE, &[]);
+            s.to(100);
+            s.mic = false;
+            s.write(REGULAR, &rows[..1]);
+            s.to(100 + gap);
+            s.write(REGULAR, &rows[1..]);
+            s.to(150);
+            s.exit(REGULAR);
+            s.running.push((Some(REGULAR_EXE), Some(150)));
+            s.to(200);
+            s.mic = true;
+            s.to(210);
+            s.mic = false;
+            s.to(260);
+            assert_eq!(s.events, [(8, true), (ended, false)], "{rows:?} gap={gap}");
+        }
+    }
+
+    // [MTG-050]
+    /// 参加していない通常版が状態の行を書いて終了しても、Store 版の共有の参加は途切れない。
+    #[test]
+    fn a_state_row_of_the_other_slack_before_it_exits_does_not_interrupt_the_shared_huddle() {
+        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, false);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.to(40);
+        let rows = [
+            ("sh_room_leave,", 40),
+            ("sh_room_join,", 41),
+            ("huddleState NOT_STARTED,", 42),
+        ];
+        s.write(REGULAR, &rows);
+        s.to(50);
+        s.exit(REGULAR);
+        s.to(200);
+        s.leave(STORE);
+        s.to(260);
+        assert_eq!(s.events, [(8, true), (220, false)]);
+    }
+
+    // [MTG-050]
+    /// 分かれた後にほかの人の退出の行が出ても、起動時刻を 1 回読めないだけでは、聞くだけの参加は途切れない。
+    #[test]
+    fn unreadable_starts_after_a_peer_leave_do_not_interrupt_the_huddle_after_split() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[]);
+        s.to(20);
+        s.write(REGULAR, &[("sh_room_leave,", 20)]);
+        s.to(30);
+        let unreadable = vec![(Some(REGULAR_EXE), None), (Some(STORE_EXE), None)];
+        let readable = std::mem::replace(&mut s.running, unreadable);
+        s.to(32);
+        s.running = readable;
+        s.to(80);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(s.events, [(8, true), (100, false)]);
     }
 }
