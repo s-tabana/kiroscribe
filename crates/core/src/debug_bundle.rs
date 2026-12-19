@@ -1075,17 +1075,18 @@ mod tests {
             .iter()
             .map(|u| u["app"].as_str().unwrap())
             .collect();
+        // 再生に使う会議記録では、マイクを使用したアプリの観測順を保つ。
         assert_eq!(
             record_users,
             vec![
+                "newmeet.exe",
+                "teams-next.exe",
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
                 "devsample.meetapp_publisher",
-                "newmeet.exe",
                 "other",
                 "other",
                 "other",
                 "other",
-                "teams-next.exe",
             ]
         );
         let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]["sessions"]
