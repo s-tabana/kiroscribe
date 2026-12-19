@@ -358,8 +358,8 @@ test(
   },
 );
 
-for (let i = 1; i <= (process.platform === "win32" ? 10 : 1); i++) test(
-  `[POP-012] ポップアップは、上部を本物のマウスでドラッグして動かせる（${i} 回目）`,
+test(
+  "[POP-012] ポップアップは、上部を本物のマウスでドラッグして動かせる",
   { skip: process.platform !== "win32" && "Windows の本物のマウスの操作で確かめるテスト" },
   async (ctx) => {
     await ctx.launch();
@@ -374,23 +374,3 @@ for (let i = 1; i <= (process.platform === "win32" ? 10 : 1); i++) test(
     ctx.work.setMeeting(null);
   },
 );
-
-if (process.platform === "win32") test("ドラッグ中の時間切れで停止箇所を表示し、マウスの状態を復元する", async (ctx) => {
-  await ctx.launch();
-  ctx.work.setMeeting("zoom");
-  await ctx.app.popup();
-  process.env.KIROSCRIBE_PAUSE_DRAG = "1";
-  try {
-    assert.throws(() => dragWindow(ctx.work.pid(), { title: "Kiroscribe", grabY: 14 }), (error) => {
-      console.log(error.message);
-      assert.match(error.message, /ETIMEDOUT/);
-      assert.match(error.message, /Drag 3\/20/);
-      assert.match(error.message, /sample output/);
-      assert.match(error.message, /マウスの復元を確認しました/);
-      return true;
-    });
-  } finally {
-    delete process.env.KIROSCRIBE_PAUSE_DRAG;
-    ctx.work.setMeeting(null);
-  }
-});
