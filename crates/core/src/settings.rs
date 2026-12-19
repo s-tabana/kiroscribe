@@ -456,6 +456,7 @@ mod tests {
             )
             .unwrap();
         let (loaded, migration_error) = db.load_settings_with_migration_error().unwrap();
+        assert!(db.conn().is_autocommit(), "移行書き込みの失敗後にトランザクションが戻っている");
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
         assert_eq!(loaded.my_name, "田花");
@@ -464,6 +465,7 @@ mod tests {
 
         // 通常の load_settings も引き続き設定を返す
         let loaded = db.load_settings().unwrap();
+        assert!(db.conn().is_autocommit(), "load_settings の直後もトランザクションが残らない");
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
 
@@ -506,5 +508,25 @@ mod tests {
         assert_eq!(db.load_settings().unwrap().claude_model, "claude-sonnet-5-5");
         let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
         assert!(!stored.contains("whisper-1"), "{stored}");
+    }
+
+    /// 壊れた JSON や型の合わない保存値は書き換えず、読み込みを失敗させる。
+    // [SET-008]
+    #[test]
+    fn invalid_settings_json_fails_without_rewriting_stored_value() {
+        for raw in [
+            "{broken-json",
+            r#"{"transcriptionModel":"whisper-1","autoUpdate":"yes"}"#,
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            db.set_value(SETTINGS_KEY, raw).unwrap();
+            assert!(db.load_settings().is_err(), "{raw}");
+            assert!(db.conn().is_autocommit(), "{raw}");
+            assert_eq!(
+                db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+                Some(raw),
+                "保存値は書き換えない: {raw}"
+            );
+        }
     }
 }
