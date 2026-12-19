@@ -856,7 +856,6 @@ impl SlackWatcher {
     fn return_to_log(&mut self) {
         self.mode = SlackMode::Log;
         self.reason = None;
-        self.mic_since_ms = None;
     }
 
     fn switch_to_mic(&mut self, reason: SlackFallbackReason, poll: &mut Poll) {
@@ -1911,6 +1910,70 @@ mod tests {
             .poll(50_000 + MIC_FALLBACK_MS, true, Some(0))
             .view
             .uses_microphone());
+    }
+
+    // [MTG-052][MTG-007]
+    #[test]
+    fn peer_joins_do_not_restart_the_mic_timer() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation};
+        use std::io::Write;
+
+        let folder = dir();
+        let mut file = File::create(folder.path().join(LOG_FILE_NAME)).unwrap();
+        let mut slack = watcher(folder.path());
+        let mut tracker = MeetingTracker::default();
+        let mut events = Vec::new();
+        for now in (0..=68_000).step_by(2_000) {
+            if now == 30_000 || now == 60_000 {
+                file.write_all(join_line().as_bytes()).unwrap();
+            }
+            let mic = now >= 4_000;
+            let update = slack.poll(now, mic, Some(0));
+            if now == 64_000 {
+                assert_eq!(
+                    update.switched_to_microphone,
+                    Some(SlackFallbackReason::MicWhileIdle)
+                );
+            }
+            let observation = Observation {
+                slack: Some(update.view),
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                ..Observation::default()
+            };
+            if let Some(event) = tracker.observe(&observation, None, now) {
+                events.push((now, event));
+            }
+        }
+        assert_eq!(
+            events,
+            [(68_000, MeetingEvent::started(MeetingApp::SlackHuddle))]
+        );
+    }
+
+    // [MTG-050][MTG-052]
+    #[test]
+    fn own_join_clears_the_mic_timer_before_the_next_huddle() {
+        use std::io::Write;
+
+        let folder = dir();
+        let mut file = File::create(folder.path().join(LOG_FILE_NAME)).unwrap();
+        let mut slack = watcher(folder.path());
+        slack.poll(0, true, Some(0));
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        assert!(slack.poll(50_000, true, Some(0)).view.in_huddle());
+
+        file.write_all(state_line_named("NOT_STARTED").as_bytes())
+            .unwrap();
+        file.write_all(leave_line().as_bytes()).unwrap();
+        assert!(!slack.poll(52_000, true, Some(0)).view.in_huddle());
+        assert_eq!(slack.poll(110_000, true, Some(0)).view.mode, SlackMode::Log);
+        assert_eq!(
+            slack.poll(112_000, true, Some(0)).switched_to_microphone,
+            Some(SlackFallbackReason::MicWhileIdle)
+        );
     }
 
     fn state_line_named(name: &str) -> String {
