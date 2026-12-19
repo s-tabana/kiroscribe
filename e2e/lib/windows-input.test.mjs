@@ -3,10 +3,72 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { trayIcons, visibleWindows } from "./uia.mjs";
+import { dragWindow, openMenu, trayIcons, visibleWindows } from "./uia.mjs";
 import { runDrag, runStep } from "./windows-input.mjs";
 
 if (process.platform === "win32") {
+  // Windows の時計は変更せず、各プロセスが読むシステム時刻だけを補正する。
+  function checkClock(t, phase, shift) {
+    const spawn = childProcess.spawnSync;
+    const warn = t.mock.method(console, "warn", () => {});
+    const wallTime = Date.now;
+    const monotonic = performance.now.bind(performance);
+    const compileDelay = 16_000;
+    let now = 0;
+    let start;
+    // 起動前の補正では Node.js だけが補正前の時刻を返す場合を再現する。
+    let offset = phase === "起動前" ? -shift : 0;
+    t.mock.method(Date, "now", () => wallTime() + offset);
+    t.mock.method(performance, "now", () => now);
+    t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+      if (path.basename(command) === "csc.exe") {
+        const clock = path.join(path.dirname(options.env.KIROSCRIBE_INPUT_DLL), "Clock.cs");
+        fs.writeFileSync(clock, `static class DateTimeOffset {
+          public static System.DateTimeOffset UtcNow {
+            get { return System.DateTimeOffset.UtcNow.AddMilliseconds(${phase === "起動前" ? 0 : shift}); }
+          }
+        }`);
+        const result = spawn(command, [...args, clock], options);
+        // コンパイル時間だけを延ばし、ドラッグの遅延の警告を出す。
+        now = compileDelay;
+        start = monotonic();
+        return result;
+      }
+      const script = args.at(-1).replaceAll(
+        "[DateTimeOffset]::UtcNow",
+        `([DateTimeOffset]::UtcNow.AddMilliseconds(${phase === "起動中" ? shift : 0}))`,
+      );
+      const reference = "$reference = [System.Diagnostics.Stopwatch]::StartNew()\n";
+      const result = spawn(command, [...args.slice(0, -1), reference + script], options);
+      now += Math.ceil(monotonic() - start);
+      offset = phase === "起動前" ? 0 : shift;
+      return result;
+    });
+    const duration = Number(runDrag(`
+      Start-Sleep -Milliseconds 300
+      [KiroscribeMouse]::Log($startedAt, 'Check')
+      $reference.ElapsedMilliseconds
+    `, {}));
+    const log = warn.mock.calls.at(-1).arguments[0];
+    const total = now - compileDelay;
+    assert.equal(Number(/powershell\.exe: (\d+) ms/.exec(log)[1]), total);
+    const first = Number(/(-?\d+) ms: Add-Type WindowsInput/.exec(log)[1]);
+    const stage = Number(/(-?\d+) ms: UsePhysicalPixels/.exec(log)[1]);
+    const check = Number(/(-?\d+) ms: Check/.exec(log)[1]);
+    assert.ok(first > 0 && first <= total, log);
+    assert.ok(stage >= first && stage <= first + duration, log);
+    assert.ok(check - stage >= 250 && check <= first + duration && check <= total, log);
+    const tail = Number(/最後の段階から終了まで: (-?\d+) ms/.exec(log)[1]);
+    assert.ok(tail >= 0, log);
+    assert.equal(tail, total - check);
+  }
+
+  for (const phase of ["起動前", "起動中", "最初の段階の後"]) {
+    for (const shift of [-5000, 5000]) {
+      test(`${phase}に時計を ${shift} ms 補正しても経過時間を維持する`, (t) => checkClock(t, phase, shift));
+    }
+  }
+
   test("ポップアップの幅の上限を拡大率 100% と 150% で判定する", () => {
     const output = runDrag(`
       [KiroscribeWindow]::FitsWidth(500, 500, 96)
@@ -67,7 +129,7 @@ test("処理の段階を記録しても、成功時の標準出力は JSON と�
 });
 
 // csc.exe と powershell.exe の代わりに、同じ一時フォルダに DLL と復元用の座標を作る。
-function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs = 0 } = {}) {
+function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs = 0, stdout = "ok" } = {}) {
   if (!process.env.SystemRoot) {
     process.env.SystemRoot = process.cwd();
     t.after(() => { delete process.env.SystemRoot; });
@@ -75,7 +137,7 @@ function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs =
   const directories = [];
   let now = 0;
   t.mock.method(performance, "now", () => now);
-  t.mock.method(Date, "now", () => 1_000_000 + now);
+  t.mock.method(process.hrtime, "bigint", () => BigInt(1_000_000 + now) * 1_000_000n);
   const warn = t.mock.method(console, "warn", () => {});
   const remove = fs.rmSync;
   t.after(() => {
@@ -87,7 +149,7 @@ function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs =
     remove(...args);
   });
   const restore = t.mock.fn();
-  t.mock.method(childProcess, "spawnSync", (command, args, { env, timeout }) => {
+  const spawn = t.mock.method(childProcess, "spawnSync", (command, args, { env, timeout }) => {
     const dll = env.KIROSCRIBE_INPUT_DLL;
     const state = env.KIROSCRIBE_MOUSE_STATE;
     if (path.basename(command) === "csc.exe") {
@@ -97,7 +159,7 @@ function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs =
       return { status: 0, stdout: "" };
     }
     assert.equal(command, "powershell.exe");
-    assert.equal(env.KIROSCRIBE_PS_START_MS, String(Date.now()));
+    assert.equal(env.KIROSCRIBE_PS_START_MS, String(1_000_000 + now));
     assert.ok(fs.existsSync(dll));
     if (args.at(-1).endsWith("[KiroscribeMouse]::Restore()")) {
       assert.equal(timeout, 10_000);
@@ -109,13 +171,24 @@ function simulateDrag(t, { failRestore, failCleanup, successAfterMs, cleanupMs =
     assert.equal(timeout, 59_900);
     if (successAfterMs !== undefined) {
       now = successAfterMs;
-      return { status: 0, stdout: "ok", stderr: "60 ms: Add-Type WindowsInput\r\n123 ms: Drag 3/20\r\n14000 ms: PowerShell exit\r\n" };
+      return { status: 0, stdout, stderr: "60 ms: Add-Type WindowsInput\r\n123 ms: Drag 3/20\r\n14000 ms: PowerShell exit\r\n" };
     }
     fs.writeFileSync(state, "10\n20");
     return { status: null, error: { code: "ETIMEDOUT" }, stderr: "123 ms: Drag 3/20\ndrag error", stdout: "drag output" };
   });
-  return { directories, restore, warn };
+  return { directories, restore, warn, spawn };
 }
+
+test("dragWindow はつかむ位置の換算に対象ウィンドウの DPI を渡す", (t) => {
+  const { spawn } = simulateDrag(t, { successAfterMs: 14_500, stdout: "null" });
+  dragWindow(42, { grabX: 60, grabY: 14 });
+  const [, args, { env }] = spawn.mock.calls[1].arguments;
+  const script = args.at(-1);
+  assert.deepEqual([env.KIROSCRIBE_GRAB_X, env.KIROSCRIBE_GRAB_Y], ["60", "14"]);
+  assert.match(script, /\$dpi = \[KiroscribeWindow\]::GetDpiForWindow\(\$target\)/);
+  assert.match(script, /\$point = \[KiroscribeWindow\]::GrabPoint\(\$before, \[int\]\$env:KIROSCRIBE_GRAB_X, \[int\]\$env:KIROSCRIBE_GRAB_Y, \$dpi\)/);
+  assert.match(script, /\[KiroscribeMouse\]::Drag\(\$point\[0\], \$point\[1\],/);
+});
 
 test("時間切れの後に左ボタンとカーソルの復元を呼び、一時フォルダを削除する", (t) => {
   const { directories, restore } = simulateDrag(t);
@@ -127,8 +200,8 @@ test("時間切れの後に左ボタンとカーソルの復元を呼び、一�
 });
 
 test("復元と削除が失敗しても、時間切れの段階と両方の出力を残す", (t) => {
-  const { warn } = simulateDrag(t, { failRestore: true, failCleanup: true });
-  assert.throws(() => runDrag("drag", {}), /ETIMEDOUT.*標準エラー（処理の段階を含む）.*123 ms: Drag 3\/20.*drag error.*drag output.*終了コード 1.*restore error/s);
+  const { warn } = simulateDrag(t, { failRestore: true, failCleanup: true, cleanupMs: 37 });
+  assert.throws(() => runDrag("drag", {}), /ETIMEDOUT.*標準エラー（処理の段階を含む）.*123 ms: Drag 3\/20.*drag error.*drag output.*終了コード 1.*restore error.*作業フォルダの削除: 37 ms/s);
   assert.match(warn.mock.calls[0].arguments[0], /EBUSY/);
 });
 
@@ -142,15 +215,29 @@ test("一時フォルダを削除できなくてもドラッグの結果を返�
 test("合計が 15 秒を超えると成功時もコンパイルと操作の経過時間を表示する", (t) => {
   const { directories, warn } = simulateDrag(t, { successAfterMs: 15_001 });
   assert.equal(runDrag("drag", {}), "ok");
-  assert.match(warn.mock.calls[0].arguments[0], /csc\.exe: 100 ms.*powershell\.exe: 14901 ms.*123 ms: Drag 3\/20/s);
-  assert.match(warn.mock.calls[0].arguments[0], /60 ms: Add-Type WindowsInput.*最後の段階から終了まで: 901 ms/s);
+  assert.match(warn.mock.calls.at(-1).arguments[0], /csc\.exe: 100 ms.*powershell\.exe: 14901 ms.*123 ms: Drag 3\/20/s);
+  assert.match(warn.mock.calls.at(-1).arguments[0], /60 ms: Add-Type WindowsInput.*最後の段階から終了まで: 901 ms/s);
   assert.equal(fs.existsSync(directories[0]), false);
 });
 
 test("作業フォルダの削除を含めて 15 秒を超えた場合は合計と削除時間を表示する", (t) => {
   const { warn } = simulateDrag(t, { successAfterMs: 14_500, cleanupMs: 501 });
   assert.equal(runDrag("drag", {}), "ok");
-  assert.match(warn.mock.calls[0].arguments[0], /ドラッグに 15001 ms.*作業フォルダの削除: 501 ms/s);
+  assert.match(warn.mock.calls.at(-1).arguments[0], /ドラッグに 15001 ms.*作業フォルダの削除: 501 ms/s);
+});
+
+test("作業フォルダの削除に失敗しても遅延の警告に段階の時間を残す", (t) => {
+  const { warn } = simulateDrag(t, { successAfterMs: 15_001, failCleanup: true });
+  assert.equal(runDrag("drag", {}), "ok");
+  assert.equal(warn.mock.callCount(), 2);
+  assert.match(warn.mock.calls[0].arguments[0], /EBUSY/);
+  assert.match(warn.mock.calls.at(-1).arguments[0], /ドラッグに 15001 ms.*123 ms: Drag 3\/20/s);
+});
+
+test("最終段階の記録が全体の計測値を超えても負の時間を表示しない", (t) => {
+  const { warn } = simulateDrag(t, { successAfterMs: 13_000, cleanupMs: 2_500 });
+  assert.equal(runDrag("drag", {}), "ok");
+  assert.match(warn.mock.calls.at(-1).arguments[0], /最後の段階から終了まで: 0 ms/);
 });
 
 test("UI オートメーションの失敗では終了コードを示し、段階の記録には言及しない", (t) => {
@@ -177,7 +264,11 @@ test("ダイアログとトレイの操作が 15 秒を超えて成功したと�
   elapsed++;
   assert.deepEqual(visibleWindows(1), []);
   assert.deepEqual(trayIcons("Kiroscribe"), { count: 1 });
-  assert.equal(warn.mock.callCount(), 2);
+  assert.deepEqual(openMenu(1), []);
+  assert.equal(warn.mock.callCount(), 3);
+  assert.match(warn.mock.calls[0].arguments[0], /visibleWindows/);
+  assert.match(warn.mock.calls[1].arguments[0], /trayIcons/);
+  assert.match(warn.mock.calls[2].arguments[0], /openMenu/);
   for (const call of warn.mock.calls) assert.match(call.arguments[0], /powershell\.exe: 15001 ms/);
 });
 
