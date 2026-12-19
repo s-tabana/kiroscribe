@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use winreg::enums::{KEY_ALL_ACCESS, REG_CREATED_NEW_KEY};
+    use winreg::enums::{KEY_ALL_ACCESS, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE};
 
     struct TestRegistryKey<'a> {
         root: &'a RegKey,
@@ -136,7 +136,9 @@ mod tests {
             r"Software\KiroscribeRegistryTest-{}-{nonce}",
             std::process::id()
         );
-        let (_, disposition) = hkcu.create_subkey(&path).unwrap();
+        let (_, disposition) = hkcu
+            .create_subkey_with_options_flags(&path, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
         assert_eq!(disposition, REG_CREATED_NEW_KEY);
         let cleanup = TestRegistryKey {
             root: &hkcu,
@@ -152,16 +154,10 @@ mod tests {
             "readRegistry"
         );
 
-        // レジストリの名前の上限を超える子キーを指定する。
-        let too_long = format!(r"{path}\{}", "x".repeat(256));
-        assert_eq!(
-            registry
-                .write_default(&too_long, "sample")
-                .unwrap_err()
-                .log_codes()
-                .0,
-            "createRegistryKey"
-        );
+        // 揮発性の親キーの下で、通常の子キーを作ろうとする。
+        let child_path = format!(r"{path}\child");
+        let error = registry.write_default(&child_path, "sample").unwrap_err();
+        assert_eq!(error.log_codes().0, "createRegistryKey");
 
         let read_only = hkcu.open_subkey(&path).unwrap();
         assert_eq!(
@@ -171,7 +167,9 @@ mod tests {
             ("writeRegistry", "permissionDenied")
         );
 
-        opened.create_subkey("child").unwrap();
+        opened
+            .create_subkey_with_options_flags("child", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
         assert_eq!(
             registry.delete_key(&path).unwrap_err().log_codes().0,
             "removeRegistry"
