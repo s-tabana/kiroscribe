@@ -15,6 +15,16 @@ fn phases(h: &Harness) -> Vec<Value> {
     h.events("update-status").iter().map(|status| status["phase"].clone()).collect()
 }
 
+/// 中止後は変更番号が進み、更新の内容と進捗は開始前に戻る。
+fn assert_status_restored(h: &Harness, before: &Value) -> Value {
+    let after = h.ok("get_update_status", json!({}));
+    assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+    let mut expected = before.clone();
+    expected["revision"] = after["revision"].clone();
+    assert_eq!(after, expected, "中止後も新しいバージョンの知らせは残る");
+    after
+}
+
 /// 自動の確認を始める（製品では、起動時に始まる）。
 fn start_auto_check(h: &Harness) {
     crate::update::spawn_auto_check(h.app.handle().clone());
@@ -100,7 +110,7 @@ fn an_update_with_a_wrong_signature_is_not_installed() {
     assert!(phases(&h).contains(&json!("downloading")));
     assert!(!phases(&h).contains(&json!("installing")), "署名を確かめる前に、インストールへ進んでいる");
     // 元の状態に戻り、新しいバージョンの知らせは残る（もう一度試せる）
-    assert_eq!(h.ok("get_update_status", json!({})), status);
+    assert_status_restored(&h, &status);
     let err = h.call("install_update", json!({})).unwrap_err();
     assert!(err.contains("署名を確認できなかった"), "{err}");
     assert_eq!(h.requests("/update/package").len(), 2, "失敗したファイルを使い回さず、ダウンロードからやり直す");
@@ -126,14 +136,14 @@ fn a_recording_started_during_the_download_stops_the_install() {
     assert_eq!(installing.join().unwrap().unwrap_err(), "録音を停止してから更新してください");
     assert!(!phases(&h).contains(&json!("installing")));
     assert_eq!(h.recording_state(), "recording", "録音を止めている");
-    assert_eq!(h.ok("get_update_status", json!({})), status);
+    let status = assert_status_restored(&h, &status);
     h.ok("stop_recording", json!({}));
 
     // 録音していなければ、署名の確認を通ってインストールへ進む（このファイルはインストーラではないので、そこで止まる）
     let err = h.call("install_update", json!({})).unwrap_err();
     assert!(err.starts_with("更新をインストールできませんでした: "), "{err}");
     assert!(phases(&h).contains(&json!("installing")));
-    assert_eq!(h.ok("get_update_status", json!({})), status, "失敗しても、新しいバージョンの知らせは残る");
+    assert_status_restored(&h, &status);
 }
 
 /// 自動インストールの設定: オフなら知らせるだけ。オンにすると、すぐダウンロードして署名を確かめておく。
@@ -191,7 +201,7 @@ fn failed_manual_download_waits_for_a_successful_check_before_downloading_again(
     let err = h.call("install_update", json!({})).unwrap_err();
     assert!(err.contains("署名を確認できなかった"), "{err}");
     assert_eq!(downloads(), 1);
-    assert_eq!(h.ok("get_update_status", json!({})), status);
+    assert_status_restored(&h, &status);
     step();
     assert_eq!(downloads(), 1, "次の確認を待たずにダウンロードしている");
 
