@@ -315,7 +315,7 @@ impl SlackInstall {
 enum PackageLog {
     Unknown,
     Roaming,
-    Dedicated,
+    Dedicated { missing_since_ms: Option<i64> },
 }
 
 struct LogFile {
@@ -456,7 +456,7 @@ impl SlackWatcher {
         let may_be_continuing = prev_mode == SlackMode::Log
             && self.is_huddle_protected(now_ms, slack_mic, slack_capture_active);
         let path = self.ensure_path(now_ms);
-        self.refresh_start(processes, may_be_continuing, &mut flags);
+        self.refresh_start(now_ms, processes, may_be_continuing, &mut flags);
         match path {
             PathState::Ready => self.read_ready_path(now_ms, processes, &mut flags),
             PathState::HoldMissing => {}
@@ -469,7 +469,7 @@ impl SlackWatcher {
         if flags.switched.is_none()
             && self.maybe_switch_to_newer_log(now_ms, slack_mic, slack_capture_active)
         {
-            self.refresh_start(processes, false, &mut flags);
+            self.refresh_start(now_ms, processes, false, &mut flags);
             self.read_ready_path(now_ms, processes, &mut flags);
             self.refresh_running();
             self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
@@ -513,7 +513,7 @@ impl SlackWatcher {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 match self.on_watched_path_missing(now_ms) {
                     PathState::Ready => {
-                        self.refresh_start(processes, false, flags);
+                        self.refresh_start(now_ms, processes, false, flags);
                         if self.read(flags).is_ok() {
                             self.missing_since_ms = None;
                         }
@@ -571,7 +571,7 @@ impl SlackWatcher {
         true
     }
 
-    fn refresh_package_logs(&mut self, processes: &[SlackProcess]) {
+    fn refresh_package_logs(&mut self, now_ms: i64, processes: &[SlackProcess]) {
         let (LogRoots::System { local_app_data, .. }, Some(log)) = (&self.roots, &self.log) else {
             return;
         };
@@ -590,19 +590,30 @@ impl SlackWatcher {
         }
         let packages = local_app_data.join("Packages");
         for (install, location) in &mut self.package_logs {
-            // 専用のログが回る瞬間に、通常版のログへ戻さない。
-            if *location == PackageLog::Dedicated {
-                continue;
-            }
             let Some(path) = install.dedicated_log(&packages) else {
                 continue;
             };
             match path.try_exists() {
                 // 監視先の確認後に元のファイルが移動した場合も、直前の対応を保つ。
-                Ok(true) if log.path.is_file() => *location = PackageLog::Dedicated,
-                Ok(true) => {}
-                Ok(false) => *location = PackageLog::Roaming,
-                Err(_) => *location = PackageLog::Unknown,
+                Ok(true) if !log.path.is_file() => {}
+                Ok(true) => {
+                    *location = PackageLog::Dedicated {
+                        missing_since_ms: None,
+                    }
+                }
+                Ok(false) => {
+                    if let PackageLog::Dedicated { missing_since_ms } = location {
+                        let since = *missing_since_ms.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(since) < MISSING_GRACE_MS {
+                            continue;
+                        }
+                    }
+                    *location = PackageLog::Roaming;
+                }
+                Err(_) => match location {
+                    PackageLog::Dedicated { missing_since_ms } => *missing_since_ms = None,
+                    _ => *location = PackageLog::Unknown,
+                },
             }
         }
     }
@@ -610,11 +621,12 @@ impl SlackWatcher {
     /// 参加の行を読む前に、監視先に対応するプロセスの起動時刻を調べる。
     fn refresh_start(
         &mut self,
+        now_ms: i64,
         processes: &[SlackProcess],
         may_be_continuing: bool,
         flags: &mut PollFlags,
     ) {
-        self.refresh_package_logs(processes);
+        self.refresh_package_logs(now_ms, processes);
         let current_start = self.log.as_ref().and_then(|log| {
             processes
                 .iter()
@@ -2471,6 +2483,111 @@ mod tests {
             .poll_with_processes(2_000, false, &processes, false)
             .view
             .in_huddle());
+    }
+
+    fn store_and_regular_logs(root: &Path) -> (SlackWatcher, PathBuf, PathBuf) {
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+        let regular = regular_log(&roaming);
+        let package = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        for path in [&regular, &package] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        (SlackWatcher::with_roots(local, roaming), regular, package)
+    }
+
+    fn observe_slack(
+        tracker: &mut crate::meetings::MeetingTracker,
+        update: SlackUpdate,
+        now: i64,
+        mic: bool,
+    ) -> Option<crate::meetings::MeetingEvent> {
+        use crate::meetings::{MicUser, Observation};
+
+        tracker.observe(
+            &Observation {
+                slack: Some(update.view),
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                ..Observation::default()
+            },
+            None,
+            now,
+        )
+    }
+
+    // [MTG-050][MTG-007]
+    #[test]
+    fn reinstalled_store_starts_on_the_same_schedule_using_the_regular_log() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker};
+        use std::io::Write;
+
+        for reinstall in [false, true] {
+            let root = dir();
+            let (mut slack, regular, package) = store_and_regular_logs(root.path());
+            fs::write(&regular, "ready\n").unwrap();
+            let store = [SlackProcess::from_image_path(Some(STORE_EXE), Some(0))];
+            if reinstall {
+                fs::write(&package, "ready\n").unwrap();
+                set_mtime_secs(&package, 10);
+                set_mtime_secs(&regular, 30);
+                slack.poll_with_processes(0, false, &store, false);
+                fs::remove_file(&package).unwrap();
+            }
+            slack.poll_with_processes(2_000, false, &[], false);
+            slack.poll_with_processes(22_000, false, &store, false);
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&regular)
+                .unwrap()
+                .write_all(started_join_lines().as_bytes())
+                .unwrap();
+            let mut tracker = MeetingTracker::default();
+            let mut events = Vec::new();
+            for now in (24_000..=100_000).step_by(2_000) {
+                let update = slack.poll_with_processes(now, true, &store, true);
+                if let Some(event) = observe_slack(&mut tracker, update, now, true) {
+                    events.push((now, event));
+                }
+            }
+            assert_eq!(
+                events,
+                [(28_000, MeetingEvent::started(MeetingApp::SlackHuddle))],
+                "reinstall={reinstall}"
+            );
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn brief_dedicated_log_gaps_preserve_the_regular_huddle_and_mapping() {
+        let root = dir();
+        let (mut slack, regular, package) = store_and_regular_logs(root.path());
+        fs::write(&regular, started_join_lines()).unwrap();
+        fs::write(&package, "ready\n").unwrap();
+        set_mtime_secs(&package, 10);
+        set_mtime_secs(&regular, 30);
+        let both = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(10)),
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(0)),
+        ];
+        let mut check = |now| {
+            assert!(slack
+                .poll_with_processes(now, false, &both, false)
+                .view
+                .in_huddle());
+            assert_eq!(slack.slack_started_ms, Some(10));
+        };
+        check(0);
+        for start in [2_000, 24_000] {
+            fs::remove_file(&package).unwrap();
+            check(start);
+            check(start + MISSING_GRACE_MS - 1);
+            fs::write(&package, "ready\n").unwrap();
+            check(start + MISSING_GRACE_MS);
+        }
     }
 
     fn check_package_rotation(previous_in_package: bool, new_in_package: bool) {
