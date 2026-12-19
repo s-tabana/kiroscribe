@@ -130,6 +130,7 @@ mod federation {
                 .expect("ACTIONS_ID_TOKEN_REQUEST_URL が URL ではありません");
             url.query_pairs_mut().append_pair("audience", audience);
             let response = kiroscribe_core::http::client()
+                .expect("HTTP クライアントの初期化に失敗しました")
                 .get(url)
                 .bearer_auth(&self.request_token)
                 .send()
@@ -175,6 +176,7 @@ mod federation {
 
     async fn exchange(url: &str, body: Value, what: &str) -> String {
         let response = kiroscribe_core::http::client()
+            .expect("HTTP クライアントの初期化に失敗しました")
             .post(url)
             .json(&body)
             .send()

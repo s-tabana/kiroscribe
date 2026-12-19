@@ -557,6 +557,10 @@ fn manual_update_failures_are_logged_by_stage() {
     assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
     assert!(h.debug_log_events("update.install_failed").is_empty(), "インストールの段階には進んでいない");
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "ダウンロード失敗時は update.installing を書かない"
+    );
     drop(h);
 
     let h = Harness::with_endpoint("/update-signed-slow/latest.json");
@@ -572,9 +576,16 @@ fn manual_update_failures_are_logged_by_stage() {
     let postponed = h.debug_log_events("update.install_postponed");
     assert_eq!(postponed.len(), 1);
     assert_eq!(postponed[0]["fields"]["reason"], "recording");
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "ダウンロード後に見送ったときは update.installing を書かない"
+    );
     h.ok("stop_recording", json!({}));
 
     assert!(h.call("install_update", json!({})).is_err());
+    let installing_logs = h.debug_log_events("update.installing");
+    assert_eq!(installing_logs.len(), 1, "インストーラ起動直前に 1 回だけ書く");
+    assert_eq!(installing_logs[0]["fields"]["auto"], false);
     let failed = h.debug_log_events("update.install_failed");
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
     assert_eq!(failed[0]["fields"]["auto"], false);
@@ -1266,4 +1277,85 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
         assert!(!text.contains(OPENAI_KEY));
         assert!(!text.contains(TRANSCRIPT));
     }
+}
+
+/// OpenAI の文字起こしモデルの移行書き込みに失敗したとき、読み込みを続けつつ
+/// エラー分類だけをデバッグ用のログ（settings.migration_failed）に記録し、保存値の中身は書かない。
+// [SET-008][LOG-003][LOG-009]
+#[test]
+fn settings_migration_write_failure_is_logged_without_stored_values() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("readonly-settings.db");
+    let original = r#"{"transcriptionModel":"whisper-1","myName":"テスト呼び名"}"#;
+    {
+        let writable = kiroscribe_core::Database::open(&db_path).unwrap();
+        writable.set_value("app", original).unwrap();
+    }
+    let read_only = kiroscribe_core::Database::open_read_only(&db_path).unwrap();
+
+    let loaded = crate::debug::load_settings(h.app.handle(), &read_only).unwrap();
+    assert_eq!(
+        loaded.transcription_model,
+        kiroscribe_core::settings::DEFAULT_TRANSCRIPTION_MODEL
+    );
+    assert_eq!(loaded.my_name, "テスト呼び名");
+
+    let events = h.debug_log_events("settings.migration_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["level"], "error");
+    assert_eq!(events[0]["source"], "app");
+    assert_eq!(events[0]["fields"]["kind"], "readOnly");
+    assert!(events[0]["fields"]["sqliteCode"].is_number(), "{events:?}");
+
+    let text = h.debug_log_text();
+    assert!(!text.contains("whisper-1"), "{text}");
+    assert!(!text.contains("テスト呼び名"), "{text}");
+
+    // ZIP 出力でも settings.migration_failed の欄が保たれる
+    let out = h.fixture.dir.join("settings-migration-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut bundled = String::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        if file.name().unwrap().starts_with("logs/") {
+            file.read_to_string(&mut bundled).unwrap();
+        }
+    }
+    assert!(bundled.contains("\"settings.migration_failed\""), "{bundled}");
+    assert!(!bundled.contains("whisper-1"), "{bundled}");
+    assert!(!bundled.contains("テスト呼び名"), "{bundled}");
+}
+
+/// マイクの一覧の取得に失敗したとき、cpal のエラーの種類・操作・OS の番号を recording.devices_failed に記録し、自由記述は残さない。
+// [LOG-006][LOG-009]
+#[test]
+fn list_audio_devices_failure_records_audio_diagnostic_fields() {
+    use kiroscribe_core::error::{AudioErrorKind, AudioOp, CoreError};
+
+    let h = Harness::new();
+    let result = crate::recording::list_audio_devices_with(h.app.handle(), || {
+        Err(CoreError::audio_with(
+            r"C:\Users\sample\secret 音声デバイス一覧の取得に失敗しました",
+            AudioOp::ListInputDevices,
+            Some(5),
+            Some(AudioErrorKind::BackendError),
+        ))
+    });
+    assert!(result.is_err());
+
+    let events = h.debug_log_events("recording.devices_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["level"], "error");
+    assert_eq!(events[0]["source"], "app");
+    assert_eq!(events[0]["fields"]["kind"], "audio");
+    assert_eq!(events[0]["fields"]["audioOp"], "listInputDevices");
+    assert_eq!(events[0]["fields"]["audioErrorKind"], "backendError");
+    assert_eq!(events[0]["fields"]["osError"], 5);
+
+    let text = h.debug_log_text();
+    assert!(!text.contains("secret"), "{text}");
+    assert!(!text.contains("sample"), "{text}");
 }

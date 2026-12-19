@@ -39,6 +39,7 @@ fn annotate(line: &str) {
 /// 認証なしの GitHub の API の、いまの残りの利用回数（`/rate_limit` への問い合わせは回数に数えられない）
 async fn api_rate_limit_remaining(api_base_url: &str, timeout: Duration) -> Result<u64, String> {
     let response = kiroscribe_core::http::client()
+        .map_err(|err| err.to_string())?
         .get(format!("{api_base_url}/rate_limit"))
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .timeout(timeout)

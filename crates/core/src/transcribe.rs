@@ -29,7 +29,7 @@ pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct OpenAiTranscriber {
-    client: reqwest::Client,
+    client: crate::http::SharedClient,
     provider: TranscriptionProvider,
     base_url: String,
     api_key: String,
@@ -54,7 +54,7 @@ impl OpenAiTranscriber {
     /// `language` が "auto" または空なら言語を指定せず自動判定させる。
     pub fn new(api_key: &str, model: &str, language: &str) -> Self {
         Self {
-            client: crate::http::api_client(),
+            client: crate::http::SharedClient::new(),
             provider: TranscriptionProvider::OpenAi,
             base_url: default_openai_base_url(),
             api_key: api_key.to_string(),
@@ -67,7 +67,7 @@ impl OpenAiTranscriber {
     /// OpenRouter（`https://openrouter.ai/api/v1`）向けの文字起こしクライアント。
     pub fn openrouter(api_key: &str, model: &str, language: &str) -> Self {
         Self {
-            client: crate::http::api_client(),
+            client: crate::http::SharedClient::new(),
             provider: TranscriptionProvider::OpenRouter,
             base_url: default_openrouter_base_url(),
             api_key: api_key.to_string(),
@@ -86,7 +86,7 @@ impl OpenAiTranscriber {
             return Err(CoreError::Other(MSG_MISSING_CUSTOM_MODEL.into()));
         }
         Ok(Self {
-            client: crate::http::api_client(),
+            client: crate::http::SharedClient::new(),
             provider: TranscriptionProvider::Custom,
             base_url: resolve_custom_base_url(normalized),
             api_key: api_key.to_string(),
@@ -161,8 +161,8 @@ impl OpenAiTranscriber {
             form = form.text("prompt", prompt);
         }
 
-        let response = self
-            .client
+        let http = self.client.get_or_init()?;
+        let response = http
             .post(format!("{}/audio/transcriptions", self.base_url))
             .bearer_auth(&self.api_key)
             .multipart(form)

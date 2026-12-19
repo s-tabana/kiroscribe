@@ -631,12 +631,7 @@ fn browser_exe(name: &str) -> Option<String> {
 }
 
 fn valid_version(version: &str) -> bool {
-    let bytes = version.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'))
+    crate::debug_log_schema::is_safe_version(version)
 }
 
 pub fn parse_time(text: &str) -> Option<i64> {

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::meetings::{
@@ -132,15 +132,20 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// マイクの許可の値。レジストリの `Value` のうち、Allow と Deny だけをそのまま書く。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsentToken {
+    #[serde(rename = "Allow")]
     Allow,
+    #[serde(rename = "Deny")]
     Deny,
     /// キーも値も無い
+    #[serde(rename = "absent")]
     Absent,
     /// キーを開けない
+    #[serde(rename = "unreadable")]
     Unreadable,
     /// Allow でも Deny でもない
+    #[serde(rename = "other")]
     Other,
 }
 
@@ -165,12 +170,6 @@ impl ConsentToken {
         } else {
             Self::Other
         }
-    }
-}
-
-impl Serialize for ConsentToken {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -311,7 +310,7 @@ pub struct CaptureReport {
     pub sessions: Vec<CaptureSession>,
 }
 
-/// ログに書く組の上限。`active` を先に残す。
+/// ログに書く組の上限。`active` を先にし、次に既知の会議アプリを先に残す。
 const CAPTURE_GROUP_LIMIT: usize = 8;
 
 /// 状態の番号を、ログの語にする。
@@ -346,18 +345,22 @@ pub fn safe_recorded_capture_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
+pub(crate) fn capture_process_name_raw(sample: &CaptureSample) -> String {
     match sample.pid {
         Some(0) => "system".to_string(),
         Some(_) => {
             if exe_name(&sample.process).trim().is_empty() {
                 "unknown".to_string()
             } else {
-                safe_app_name(&sample.process)
+                sample.process.clone()
             }
         }
         None => "unknown".to_string(),
     }
+}
+
+pub(crate) fn capture_process_name(sample: &CaptureSample) -> String {
+    safe_capture_name(&capture_process_name_raw(sample))
 }
 
 /// 読んだセッションを、名前と状態ごとにまとめてログの形にする。
@@ -384,12 +387,20 @@ pub fn capture_report(
         }
     }
     groups.sort_by(|left, right| {
-        let rank = |state: &str| if state == "active" { 0 } else { 1 };
-        (rank(&left.state), &left.name, &left.state).cmp(&(
-            rank(&right.state),
-            &right.name,
-            &right.state,
-        ))
+        let state_rank = |state: &str| if state == "active" { 0 } else { 1 };
+        let app_rank = |name: &str| if desktop_app(name).is_some() { 0 } else { 1 };
+        (
+            state_rank(&left.state),
+            app_rank(&left.name),
+            &left.name,
+            &left.state,
+        )
+            .cmp(&(
+                state_rank(&right.state),
+                app_rank(&right.name),
+                &right.name,
+                &right.state,
+            ))
     });
     groups.truncate(CAPTURE_GROUP_LIMIT);
     CaptureReport {
@@ -1012,5 +1023,46 @@ mod tests {
         ] {
             assert!(!report_text.contains(forbidden), "{report_text}");
         }
+    }
+
+    /// 8 組の上限を超えるとき、active の次に既知の会議アプリの行を優先して残す。
+    // [LOG-005]
+    #[test]
+    fn capture_report_keeps_known_meeting_apps_within_group_limit() {
+        let mut samples: Vec<CaptureSample> = (b'a'..=b'h')
+            .enumerate()
+            .map(|(i, letter)| CaptureSample {
+                process: format!(r"C:\Program Files\Sample\app-{}.exe", letter as char),
+                pid: Some(100 + i as u32),
+                state: 0,
+            })
+            .collect();
+        samples.push(CaptureSample {
+            process: r"C:\Users\sample\AppData\Local\slack\slack.exe".into(),
+            pid: Some(200),
+            state: 0,
+        });
+        samples.push(CaptureSample {
+            process: r"C:\Users\sample\AppData\Roaming\Zoom\bin\Zoom.exe".into(),
+            pid: Some(201),
+            state: 0,
+        });
+        samples.push(CaptureSample {
+            process: r"C:\Program Files\Sample\active-app.exe".into(),
+            pid: Some(202),
+            state: 1,
+        });
+
+        let reported = capture_report(&samples, false, false);
+        assert_eq!(reported.sessions.len(), CAPTURE_GROUP_LIMIT);
+        let names: Vec<(&str, &str)> = reported
+            .sessions
+            .iter()
+            .map(|s| (s.name.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(names[0], ("active-app.exe", "active"));
+        assert_eq!(names[1], ("slack.exe", "inactive"));
+        assert_eq!(names[2], ("zoom.exe", "inactive"));
+        assert_eq!(names[3], ("app-a.exe", "inactive"));
     }
 }

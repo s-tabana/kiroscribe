@@ -10,6 +10,7 @@ use kiroscribe_core::debug_log::{
     safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
 };
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
+use kiroscribe_core::http::SharedClient;
 use kiroscribe_core::notes::Note;
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
@@ -42,6 +43,7 @@ struct DeltaEvent {
 #[derive(Default)]
 pub struct AiState {
     running: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    http_client: SharedClient,
 }
 
 struct RunGuard<'a> {
@@ -52,13 +54,17 @@ struct RunGuard<'a> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        self.state.running.lock().unwrap().remove(&self.key);
+        self.state.lock_running().remove(&self.key);
     }
 }
 
 impl AiState {
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.running.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn begin(&self, key: String, busy_message: &str) -> CmdResult<RunGuard<'_>> {
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.lock_running();
         if running.contains_key(&key) {
             return Err(CommandError(busy_message.to_string()));
         }
@@ -72,14 +78,23 @@ impl AiState {
     }
 
     fn cancel(&self, key: &str) {
-        if let Some(flag) = self.running.lock().unwrap().get(key) {
+        if let Some(flag) = self.lock_running().get(key) {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     /// 議事録やチャットの回答を生成中か（アプリの更新など、途中で終了させたくない処理の前に確かめる）。
     pub fn is_busy(&self) -> bool {
-        !self.running.lock().unwrap().is_empty()
+        !self.lock_running().is_empty()
+    }
+
+    fn claude_client(&self, api_key: &str, model: &str) -> ClaudeClient {
+        ClaudeClient::new(api_key, model).with_http_client(self.http_client.clone())
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn http_client_initialized_for_test(&self) -> bool {
+        self.http_client.is_initialized()
     }
 }
 
@@ -91,14 +106,14 @@ struct Loaded {
     api_key: String,
 }
 
-fn load(state: &AppState, note_id: &str) -> CmdResult<Loaded> {
+fn load(app: &AppHandle, state: &AppState, note_id: &str) -> CmdResult<Loaded> {
     let (note, segments, breaks, settings) = {
         let db = state.db();
         (
             db.get_note(note_id)?,
             db.list_segments(note_id)?,
             db.list_breaks(note_id)?,
-            db.load_settings()?,
+            crate::debug::load_settings(app, &db)?,
         )
     };
     let api_key = require_api_key(state.secrets.as_ref(), Provider::Anthropic)?;
@@ -202,9 +217,9 @@ pub async fn enhance_note(
 ) -> CmdResult<Note> {
     let guard = ai.begin(format!("enhance:{note_id}"), "このノートの議事録を作成中です")?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Enhance);
-    let loaded = load(&state, &note_id)?;
+    let loaded = load(&app, &state, &note_id)?;
     let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
-    let result = enhance(&app, &state, &guard, &loaded, &note_id).await;
+    let result = enhance(&app, &state, &ai, &guard, &loaded, &note_id).await;
     log_finished(
         &app,
         AiTaskKind::Enhance,
@@ -219,6 +234,7 @@ pub async fn enhance_note(
 async fn enhance(
     app: &AppHandle,
     state: &AppState,
+    ai: &AiState,
     guard: &RunGuard<'_>,
     loaded: &Loaded,
     note_id: &str,
@@ -232,7 +248,7 @@ async fn enhance(
         max_tokens: 64_000,
         effort: Effort::Medium,
     };
-    let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_ENHANCE_DELTA, note_id);
     let result = client
         .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
@@ -315,7 +331,7 @@ pub async fn send_chat_message(
     }
     let guard = ai.begin(format!("chat:{note_id}"), "回答を作成中です")?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Chat);
-    let loaded = load(&state, &note_id)?;
+    let loaded = load(&app, &state, &note_id)?;
     // 質問は、AI に送る前に履歴へ保存する
     let (question, history) = {
         let db = state.db();
@@ -323,7 +339,7 @@ pub async fn send_chat_message(
         (question, db.list_chat_messages(&note_id)?)
     };
     let started = log_started(&app, AiTaskKind::Chat, &note_id, &loaded.settings.claude_model);
-    let answered = answer_question(&app, &state, &guard, &loaded, &note_id, &history).await;
+    let answered = answer_question(&app, &state, &ai, &guard, &loaded, &note_id, &history).await;
     log_finished(
         &app,
         AiTaskKind::Chat,
@@ -344,6 +360,7 @@ pub async fn send_chat_message(
 async fn answer_question(
     app: &AppHandle,
     state: &AppState,
+    ai: &AiState,
     guard: &RunGuard<'_>,
     loaded: &Loaded,
     note_id: &str,
@@ -355,7 +372,7 @@ async fn answer_question(
         max_tokens: CHAT_MAX_TOKENS,
         effort: Effort::Low,
     };
-    let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_CHAT_DELTA, note_id);
     let result = client
         .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
@@ -448,5 +465,23 @@ mod tests {
         drop(guard);
         assert!(!state.is_busy());
         assert!(state.begin("enhance:a".into(), "busy").is_ok(), "終わったら次を始められる");
+    }
+
+    #[test]
+    fn ai_state_recovers_from_poisoned_lock() {
+        let state = Arc::new(AiState::default());
+        let cloned = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = cloned.running.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(!state.is_busy());
+        let guard = state.begin("enhance:a".into(), "busy").unwrap();
+        assert!(state.is_busy());
+        state.cancel("enhance:a");
+        assert!(guard.cancel.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!state.is_busy());
     }
 }
