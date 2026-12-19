@@ -228,6 +228,10 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
         Some((_, epoch)) => *epoch += 1,
         None => epochs.push((key, 1)),
     }
+    #[cfg(all(test, unix))]
+    if test_hooks::DENY_REMOVAL_ONCE.take() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let mut result = Ok(());
     for file in index_files(path) {
         match std::fs::remove_file(&file) {
@@ -246,6 +250,8 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        #[cfg(unix)]
+        pub(crate) static DENY_REMOVAL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static OPEN_WAITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         pub(crate) static SUSPENDED_WHEN_REMOVAL_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
@@ -303,6 +309,29 @@ impl SearchIndex {
             tx.send(()).unwrap();
             if let Some(action) = action.take() {
                 action();
+            }
+            false
+        })).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_free_pages(&self) {
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        self.conn.pragma_update(None, "max_page_count", pages + 8).unwrap();
+    }
+
+    /// 登録の変更と解除ではロックを維持し、索引を空にするときに解除する。
+    #[cfg(test)]
+    pub(super) fn unlock_during_clear(&mut self, lock: Connection) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut waits = 0;
+        self.conn.busy_handler(Some(move |_| {
+            tx.send(()).unwrap();
+            waits += 1;
+            if waits == 3 {
+                lock.execute_batch("ROLLBACK").unwrap();
+                return true;
             }
             false
         })).unwrap();
