@@ -1228,12 +1228,12 @@ mod windows_processes {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::RemoteDesktop::{
-        WTSEnumerateProcessesExW, WTSFreeMemoryExW, WTSTypeProcessInfoLevel0,
+        ProcessIdToSessionId, WTSEnumerateProcessesExW, WTSFreeMemoryExW, WTSTypeProcessInfoLevel0,
         WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, ProcessIdToSessionId,
-        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     pub(super) fn list(executable: &str) -> Vec<SlackProcess> {
