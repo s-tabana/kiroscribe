@@ -239,7 +239,7 @@ impl<U: Clone> Tracker<U> {
         let recorded = !self.installing() && check_id > self.last_recorded_check;
         if recorded {
             self.last_recorded_check = check_id;
-            self.last_attempt_ok = true;
+            self.last_attempt_ok = check_id == self.last_started_check;
             self.auto_failed = false;
             self.status.revision += 1;
             self.status.checked_at = Some(now_ms);
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(tracker.begin_install(), Err(MSG_NO_UPDATE.to_string()));
     }
 
-    // [UPD-032]
+    // [UPD-032][UPD-001]
     #[test]
     fn older_check_cannot_clear_a_newly_found_update() {
         let mut tracker = Tracker::default();
@@ -1232,6 +1232,8 @@ mod tests {
         assert_eq!(tracker.status(), current.status);
         assert_eq!(tracker.last_attempt_ms, Some(2_000));
         assert!(tracker.last_attempt_ok);
+        assert!(!tracker.check_due(2_000 + 6 * HOUR - 1));
+        assert!(tracker.check_due(2_000 + 6 * HOUR));
     }
 
     // [UPD-032]
@@ -1249,7 +1251,22 @@ mod tests {
         assert_eq!(tracker.status().checked_at, Some(3_000));
     }
 
-    // [UPD-032]
+    // [UPD-032][UPD-001]
+    #[test]
+    fn retries_after_a_later_check_fails_despite_an_earlier_success() {
+        let mut tracker = Tracker::<&str>::default();
+        let older = tracker.begin_check(1_000).unwrap();
+        tracker.begin_check(2_000).unwrap();
+        assert!(tracker.record_check(older, None, 3_000).recorded);
+
+        // 後の確認が応答を待つ間は、自動確認を始めない。
+        assert!(!tracker.check_due(2_000 + CHECK_TIMEOUT.as_millis() as i64));
+        // 後の確認はタイムアウトし、結果を記録しない。
+        assert!(!tracker.check_due(2_000 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
+    }
+
+    // [UPD-032][UPD-001]
     #[test]
     fn failed_later_check_does_not_block_an_earlier_result() {
         let mut tracker = Tracker::default();
@@ -1260,6 +1277,8 @@ mod tests {
         assert!(outcome.recorded);
         assert_eq!(tracker.status().available, Some(available("0.3.0")));
         assert_eq!(tracker.status().checked_at, Some(3_000));
+        assert!(!tracker.check_due(2_000 + RETRY_INTERVAL_MS - 1));
+        assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
     }
 
     // [UPD-032][UPD-021]
@@ -1570,7 +1589,7 @@ mod tests {
         assert!(tracker.check_due(0), "時計が戻されても確認が止まらない");
     }
 
-    // [UPD-014][UPD-015]
+    // [UPD-014][UPD-015][UPD-032]
     #[test]
     fn install_needs_a_found_update_and_runs_one_at_a_time() {
         let mut tracker = Tracker::<&str>::default();
