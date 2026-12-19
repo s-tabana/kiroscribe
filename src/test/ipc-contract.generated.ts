@@ -230,7 +230,7 @@ export const returned = {
     null,
   ] satisfies Returned<"cancelAi">[],
   checkForUpdate: [
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"revision":0,"totalBytes":null},
   ] satisfies Returned<"checkForUpdate">[],
   clearChatMessages: [
     null,
@@ -314,8 +314,8 @@ export const returned = {
     {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Returned<"getSettings">[],
   getUpdateStatus: [
-    {"available":null,"checkedAt":null,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
+    {"available":null,"checkedAt":null,"downloadedBytes":0,"phase":"idle","ready":false,"revision":0,"totalBytes":null},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"revision":0,"totalBytes":null},
   ] satisfies Returned<"getUpdateStatus">[],
   listAudioDevices: [
     [{"id":"…","isDefault":true,"name":"…"}],
@@ -506,8 +506,8 @@ export const emitted = {
     {"id":0,"noteId":"…","round":0,"startedAt":0},
   ] satisfies Emitted<"onTranscriptBreak">[],
   onUpdateStatus: [
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"totalBytes":0},
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"totalBytes":null},
-    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"totalBytes":null},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"revision":0,"totalBytes":0},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"revision":0,"totalBytes":null},
+    {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"idle","ready":false,"revision":0,"totalBytes":null},
   ] satisfies Emitted<"onUpdateStatus">[],
 };
