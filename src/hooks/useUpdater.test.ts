@@ -64,6 +64,34 @@ it("[UPD-006][UPD-031] 新しい版の通知後に古い確認結果が届いて
   expect(result.current.message).toBeNull();
 });
 
+it("[UPD-006][UPD-031] 手動の確認後に自動の確認でも新しい版が見つからなければ最新と表示し続ける", async () => {
+  const { backend, result, notify } = setup();
+  const automatic = { ...NO_UPDATE, checkedAt: 2_000, revision: 2 };
+  vi.spyOn(backend, "checkForUpdate").mockResolvedValueOnce({ ...NO_UPDATE, checkedAt: 1_000, revision: 1 });
+  await act(async () => result.current.check());
+  expect(result.current.message?.text).toBe("最新のバージョンです");
+
+  act(() => notify(automatic));
+  expect(result.current.status).toEqual(automatic);
+  expect(result.current.message?.text).toBe("最新のバージョンです");
+});
+
+it("[UPD-006][UPD-031] 新しい版がない通知が手動の確認の応答より先に届いても最新と表示する", async () => {
+  const { backend, result, notify } = setup();
+  const automatic = { ...NO_UPDATE, checkedAt: 2_000, revision: 2 };
+  vi.spyOn(backend, "checkForUpdate").mockResolvedValueOnce({ ...NO_UPDATE, checkedAt: 1_000, revision: 1 });
+  let checking!: Promise<void>;
+  act(() => {
+    checking = result.current.check();
+    notify(automatic);
+  });
+  expect(result.current.checking).toBe(true);
+  await act(async () => checking);
+  expect(result.current.checking).toBe(false);
+  expect(result.current.status).toEqual(automatic);
+  expect(result.current.message?.text).toBe("最新のバージョンです");
+});
+
 it("[UPD-031] 再起動後は前回より小さい番号の通知も反映する", async () => {
   const first = setup();
   act(() => first.notify({ ...NO_UPDATE, revision: 10 }));

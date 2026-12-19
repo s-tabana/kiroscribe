@@ -2,7 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { classifyCommandError, errorMessage, type Backend } from "../lib/backend";
 import { NO_UPDATE, type UpdateStatus } from "../lib/types";
 
-type UpdaterMessage = { kind: "ok"; text: string; revision: number } | { kind: "error"; text: string };
+interface UpdaterMessage {
+  kind: "ok" | "error";
+  text: string;
+}
 
 export interface Updater {
   status: UpdateStatus;
@@ -120,7 +123,7 @@ export function useUpdateActions(updater: Updater) {
     setMessage(null);
     try {
       const next = await updater.check();
-      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです", revision: next.revision });
+      if (!next.available) setMessage({ kind: "ok", text: "最新のバージョンです" });
     } catch (err) {
       setMessage({ kind: "error", text: errorMessage(err) });
     } finally {
@@ -134,7 +137,7 @@ export function useUpdateActions(updater: Updater) {
     if (reason) setMessage({ kind: "error", text: reason });
   }
 
-  const stale = message?.kind === "ok" && message.revision < status.revision;
+  const stale = message?.kind === "ok" && status.available !== null;
   return { checking, message: stale ? null : message, check, install };
 }
 
