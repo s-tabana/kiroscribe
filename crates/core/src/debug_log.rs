@@ -128,7 +128,7 @@ pub fn sanitize_text(text: &str) -> String {
 /// ログに残した値から、調べるたびに変わる経過と通知の時刻、最上位の `changed` を除く。
 /// `changed` は、その行を変化で書いたかを示す値なので、最上位のオブジェクトからだけ除く。
 /// 入れ子の `micStore.changed`（Start か Stop が変わった記録）は、変化の判定に含める。
-/// `notifiedAtMs` は、拡張機能が通知を送った時刻で、会議のあいだ約 5 秒ごとに変わる。
+/// `notifiedAtMs` は、ホストが通知を受けた時刻（`receivedAt`）で、タブがマイクを使っているあいだ約 5 秒ごとに変わる。
 /// 会議の検出は、この形が変わったときだけ、様子が変わったものとして書く。
 pub fn stable_fields(value: &Value) -> Value {
     let mut value = value.clone();
