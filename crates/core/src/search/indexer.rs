@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::extract::{extract_within, Extracted};
-use super::store::{erase_marker, index_files, is_search_suspended, remove_index_files, resume_search, stamp_of_file, suspend_search, Binding, Hit, NoteDoc, NoteHit, SearchIndex};
+use super::store::{
+    erase_marker, index_files, inherit_suspension, is_search_suspended, remove_index_files, resume_search, search_during_rebuild,
+    stamp_of_file, stop_search, suspend_search, Binding, Hit, NoteDoc, NoteHit, SearchIndex,
+};
 use super::walk::{is_online_only, is_outside, FileEntry, FileId, Limits, Place, Root};
 use crate::debug_log::{DebugLog, IndexFileOp, LogEvent};
 use crate::time::now_ms;
@@ -406,8 +409,8 @@ impl Worker {
             file_writes_paused_at: None,
             last_reopen: Instant::now(),
             reopen_pending: false,
-            // 前回の起動で、索引を検索から外せないまま終わっていたら、消し終えるまで検索せずに消し直す
-            suspended: is_search_suspended(&index_path),
+            // 前回の消去待ちと未完了の作り直しは、消し終えるまで検索しない。
+            suspended: inherit_suspension(&index_path),
             rescan: false,
             unplaced: HashSet::new(),
             reader: Arc::new(Mutex::new(Reader::default())),
@@ -509,7 +512,7 @@ impl Indexer {
 
     /// 索引を作り直す。戻り値は、命令を出した直後の状態（「作っている」）。相棒がオフなら何もしない（None）。
     pub fn rebuild(&self) -> Option<IndexStatus> {
-        // 空にできずにファイルを消して作り直すときに備えて、検索用の接続を閉じ、空にし終えるまで開かせない
+        // 索引を空にするまで検索用の接続を閉じる。資料の読み直し中は検索できる。
         let mut reader = self.inner.reader.lock().unwrap();
         let status = self.command(|shared| {
             if !shared.enabled {
@@ -768,7 +771,7 @@ struct Worker {
     index: Option<SearchIndex>,
     /// 最後に処理した命令の世代。処理待ちの命令がある間は、変更の反映と再試行を見送る。
     handled_generation: u64,
-    /// 後の命令に引き継いだ作り直しがある間は、検索用の接続を止めておく。
+    /// 後の命令に引き継いだ作り直しで、索引を空にするまで検索用の接続を止める。
     rebuild_pending: bool,
     shared: Arc<Mutex<Shared>>,
     order: Arc<Mutex<()>>,
@@ -821,6 +824,7 @@ struct Worker {
     notes_clear_pending: bool,
     /// 入れ直している途中の、まだ読んでいないノートの ID（`queue_generation` の世代のもの。1 件ずつ読む）
     note_queue: VecDeque<String>,
+    /// 入れ直しを始めたノートの世代。走査中に受け付けた同じ世代の命令を二重に処理しない。
     queue_generation: u64,
     /// 一覧を読めず、入れ直しを始められていない世代（読み直す間隔で読み直す）
     list_pending: Option<u64>,
@@ -991,12 +995,7 @@ impl Worker {
                     watch_failed = false;
                     file_retries.clear();
                     retried_files_changed = false;
-                    // オフにする・作り直す命令は、出したときに検索用の接続を止めている。処理を終えたら戻す
-                    let release = matches!(command, Command::Disable | Command::Rebuild);
-                    self.handle(generation, command);
-                    if release {
-                        self.unblock_reader();
-                    }
+                    self.handle_queued(generation, command);
                     false
                 }
                 // 知らせが途切れたか、最初の知らせから MAX_CHANGE_DELAY たったら反映する
@@ -1035,10 +1034,7 @@ impl Worker {
             {
                 self.retry_notes();
             }
-            if let Some(id) = self.note_queue.pop_front() {
-                let generation = self.queue_generation;
-                self.load_note(&id, Some(generation));
-            }
+            self.load_next_note();
             if self.enabled() && self.reopen_pending && self.last_reopen.elapsed() >= self.intervals.purge_retry {
                 self.reopen();
             }
@@ -1195,8 +1191,23 @@ impl Worker {
         self.index.as_ref()
     }
 
-    fn handle(&mut self, generation: u64, command: Command) {
+    fn handle_queued(&mut self, generation: u64, command: Command) {
         self.handled_generation = generation;
+        let release = matches!(command, Command::Disable | Command::Rebuild);
+        let build = self.prepare(generation, command);
+        // 受け付け時の制限は、消去か引き継ぎが済んだ時点で解除する。
+        // 消去に失敗した索引は消去待ちで保護する。
+        if release {
+            self.unblock_reader();
+        }
+        if let Some((all, changes)) = build {
+            self.rescan = false;
+            self.build(generation, all, changes);
+        }
+    }
+
+    /// 命令に従って索引を整理し、走査が必要なら全件を読み直すかと変更前の書き込み回数を返す。
+    fn prepare(&mut self, generation: u64, command: Command) -> Option<(bool, u64)> {
         match command {
             // あとの命令で取り消された一覧でも、外したフォルダ・実体が替わったフォルダの行は、検索から外しておく
             // （あとの命令が同じ実体に戻しても、そのあいだの行を使い回さない）
@@ -1221,8 +1232,7 @@ impl Worker {
                     self.invalidate_all();
                 }
                 self.retire(&folders);
-                self.rescan = false;
-                self.build(generation, false, changes);
+                return Some((false, changes));
             }
             Command::Rebuild | Command::Enable(_) | Command::SetFolders(_) => {
                 if !self.reset_index() {
@@ -1232,9 +1242,7 @@ impl Worker {
                     // 待っている間に入れ直したノートも空になったので、原本から読み直す。
                     self.notes_lost();
                 }
-                self.rescan = false;
-                self.build(generation, true, self.changes);
-                self.set_rebuild_pending(false);
+                return Some((true, self.changes));
             }
             Command::Disable => {
                 self.set_rebuild_pending(false);
@@ -1251,6 +1259,7 @@ impl Worker {
                 self.emit(generation, state, (0, 0), true, None);
             }
         }
+        None
     }
 
     fn clear_folder_status(&mut self) {
@@ -1283,6 +1292,7 @@ impl Worker {
     /// [`Worker::block_reader`] を 1 回分戻す。
     fn unblock_reader(&self) {
         let mut reader = self.reader.lock().unwrap();
+        debug_assert!(reader.blocks > 0, "検索用の接続の制限を二重に解除しています");
         reader.blocks = reader.blocks.saturating_sub(1);
     }
 
@@ -1309,6 +1319,7 @@ impl Worker {
         self.notes_clear_pending = false;
         self.note_retry.clear();
         self.note_queue.clear();
+        self.queue_generation = 0;
         self.list_pending = None;
         let mut shared = self.shared.lock().unwrap();
         shared.notes_stale = false;
@@ -1316,9 +1327,20 @@ impl Worker {
         shared.notes_cleared = shared.notes_cleared.max(shared.notes_generation);
     }
 
+    fn load_next_note(&mut self) {
+        if let Some(id) = self.note_queue.pop_front() {
+            self.load_note(&id, Some(self.queue_generation));
+        }
+    }
+
     /// ノートの索引を空にする（`generation` の入れ直しの始まり）。空にし終えたら、その世代の検索を許し、
     /// 原本からすべてのノートを入れ直す。空にできなければ、空にし直すまでノートを探さない。
     fn reset_notes(&mut self, generation: u64) {
+        // 作り直しの走査中に入れ直しを始めた世代は、命令を受け取ったときに消し直さない。
+        if generation <= self.queue_generation {
+            return;
+        }
+        self.queue_generation = generation;
         self.note_queue.clear();
         self.note_retry.clear();
         self.list_pending = None;
@@ -1359,11 +1381,11 @@ impl Worker {
             self.list_pending = None;
             return;
         }
+        self.queue_generation = generation;
         let source = self.note_source.lock().unwrap().clone();
         match source.map(|source| source.note_ids()) {
             Some(Ok(ids)) => {
                 self.note_queue = ids.into();
-                self.queue_generation = generation;
                 self.list_pending = None;
             }
             Some(Err(err)) => {
@@ -1543,6 +1565,8 @@ impl Worker {
         let recorded = self.suspended || shared.rebuild_generation.is_some();
         if !recorded || !erase_marker(&self.index_path).exists() {
             record_suspension(&self.index_path);
+        } else {
+            stop_search(&self.index_path);
         }
         self.suspended = true;
     }
@@ -1562,9 +1586,7 @@ impl Worker {
                 shared.file_retry.clear();
                 self.file_writes_paused_at = None;
             }
-            if self.suspended {
-                self.resume();
-            }
+            self.resume();
         }
         reset
     }
@@ -1611,10 +1633,17 @@ impl Worker {
         }
     }
 
-    /// 索引を空にし終えた。作り直しの受け付けと同じロックで記録の要否を確かめてから消す。
+    /// 索引を空にし終えた。後続の作り直しと引き継ぎ待ちの作り直しがあれば検索を止めておく。
     fn resume(&mut self) {
         let shared = self.shared.lock().unwrap();
-        self.suspended = shared.rebuild_generation.is_none() && !remove_suspension(&self.index_path);
+        if let Some(requested) = shared.rebuild_generation {
+            if requested <= self.handled_generation && !self.rebuild_pending {
+                search_during_rebuild(&self.index_path);
+            }
+            self.suspended = false;
+        } else if self.suspended {
+            self.suspended = !remove_suspension(&self.index_path);
+        }
     }
 
     /// 一覧にないフォルダのファイルを、索引から消す。一覧にあっても、足したときの実体が索引の記録と違う
@@ -1727,6 +1756,13 @@ impl Worker {
     fn build(&mut self, generation: u64, all: bool, changes: u64) {
         let folders = self.folders();
         self.emit(generation, IndexState::Building, (0, 0), true, None);
+        // 引き継いだ作り直しの制限は、空の索引を通知した直後に解除する。
+        if all && self.rebuild_pending {
+            self.set_rebuild_pending(false);
+            if !self.suspended {
+                self.resume();
+            }
+        }
         // 調べ始める前に見張る（調べ終えたフォルダで、見張り始めるまでに起きた変更も、知らせで反映する）
         self.watch(&folders);
         let mut done = 0;
@@ -1827,8 +1863,17 @@ impl Worker {
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
         }
         for file in &walked.files {
-            if self.stale(generation) {
-                return false;
+            let notes_generation = {
+                let shared = self.shared.lock().unwrap();
+                if shared.generation != generation {
+                    return false;
+                }
+                shared.notes_generation
+            };
+            if all && !self.suspended {
+                // 作り直し中は、資料と並行して過去のノートも 1 件ずつ入れ直す。
+                self.reset_notes(notes_generation);
+                self.load_next_note();
             }
             let unchanged = known.get(&file.path) == Some(&stamp_of_file(file));
             if all || !unchanged || failed.contains(&file.path) {
@@ -2420,6 +2465,16 @@ mod tests {
         assert_eq!(kinds(watch_messages(Ok(overflowed))), ["調べ直す"], "知らせがあふれた");
         assert_eq!(kinds(watch_messages(Ok(notify::Event::new(EventKind::Any)))), ["調べ直す"], "どのパスか分からない");
         assert_eq!(kinds(watch_messages(Err(notify::Error::generic("失敗")))), ["見張り直す"], "見張りに失敗した");
+    }
+
+    impl Worker {
+        /// 命令を直接渡すテストでも、受け付け時に検索用の接続を止める。
+        fn handle(&mut self, generation: u64, command: Command) {
+            if matches!(command, Command::Disable | Command::Rebuild) {
+                self.block_reader();
+            }
+            self.handle_queued(generation, command);
+        }
     }
 
     fn worker(index_path: PathBuf, shared: Arc<Mutex<Shared>>, seen: Arc<Mutex<Vec<IndexState>>>) -> Worker {
@@ -3473,6 +3528,174 @@ mod tests {
         for folder in folders {
             replace_text(&Path::new(&folder.path).join("a.txt"), "改訂版");
         }
+    }
+
+    // [IDX-011][IDX-017]
+    #[test]
+    fn rebuild_search_during_scan() {
+        check_rebuild_search(None);
+    }
+
+    // [IDX-011][IDX-017][IDX-027]
+    #[test]
+    fn rebuild_search_after_folder_change() {
+        check_rebuild_search(Some(true));
+        check_rebuild_search(Some(false));
+    }
+
+    fn check_rebuild_search(add_folder: Option<bool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let first = Path::new(&folders[0].path).join("a.txt");
+        let second = Path::new(&folders[1].path).join("a.txt");
+        let initial = if add_folder == Some(true) { &folders[..2] } else { &folders[..] };
+        let (indexer, mut worker, rx) = queued_indexer(&path, initial);
+        revise_files(&folders);
+        indexer.set_note_source(MemoryNotes::with(vec![note_doc("a", "出張費")]));
+        indexer.rebuild().unwrap();
+        indexer.set_notes(true);
+        let checked = Arc::new(Mutex::new(false));
+        let seen = checked.clone();
+        let search = indexer.clone();
+        worker.on_status = Arc::new(move |status| {
+            if status.state == IndexState::Ready {
+                search.inner.tx.send(Message::Shutdown).unwrap();
+                return;
+            }
+            if status.done == 0 {
+                // 次の資料の進捗が通知の間引きにかからないようにする。
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            if status.done == 1 {
+                if let Some(add) = add_folder {
+                    // 通知中は命令の順序を守るロックを持つ。フォルダ変更の受け付けを再現する。
+                    let mut shared = search.inner.shared.lock().unwrap();
+                    if shared.generation == 2 {
+                        let current = if add { folders.to_vec() } else { folders[1..].to_vec() };
+                        shared.folders = current.clone();
+                        list_folders(&mut shared);
+                        shared.generation += 1;
+                        search.inner.tx.send(Message::Command(shared.generation, Command::SetFolders(current))).unwrap();
+                        return;
+                    }
+                }
+                assert!(erase_marker(&path).exists());
+                let hits = search.search(&["改訂版".into()], None, 8).0;
+                let removed = add_folder == Some(false);
+                let expected = if removed { &second } else { &first };
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].path, *expected);
+                assert!(search.file_to_open(expected).is_some());
+                if removed {
+                    assert!(search.file_to_open(&first).is_none());
+                }
+                assert_eq!(search.search(&["出張費".into()], None, 8).1.len(), 1);
+                assert_eq!(search.inner.reader.lock().unwrap().blocks, 0);
+                *seen.lock().unwrap() = true;
+            }
+        });
+        worker.run(rx);
+        assert!(*checked.lock().unwrap());
+        assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
+    }
+
+    // [IDX-011]
+    #[test]
+    fn rebuild_search_at_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, rx) = queued_indexer(&path, &folders);
+        revise_files(&folders);
+        let search = indexer.clone();
+        let (tx, ready) = channel();
+        worker.on_status = Arc::new(move |status| {
+            if status.state == IndexState::Ready {
+                tx.send(search.search(&["改訂版".into()], None, 8).0.len()).unwrap();
+            }
+        });
+        indexer.rebuild().unwrap();
+        indexer.inner.tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        assert_eq!(ready.try_recv().unwrap(), folders.len());
+    }
+
+    // [IDX-011][IDX-028]
+    #[test]
+    fn rebuild_search_releases_only_the_accepted_blocks() {
+        for disable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE_FOR_TEST);
+            let (indexer, worker, rx) = queued_indexer(&path, &[]);
+            // 別の消去処理が止めた接続は、後続の命令で解除しない。
+            worker.block_reader();
+            indexer.rebuild().unwrap();
+            if disable {
+                indexer.disable();
+            } else {
+                indexer.rebuild().unwrap();
+            }
+            assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 3);
+            indexer.inner.tx.send(Message::Shutdown).unwrap();
+            worker.run(rx);
+            assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 1);
+            assert!(!erase_marker(&path).exists());
+            assert!(!is_search_suspended(&path));
+        }
+    }
+
+    // [IDX-011][IDX-027]
+    #[test]
+    fn rebuild_search_stays_suspended_if_clear_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        std::fs::create_dir_all(path.join("中")).unwrap();
+        let (indexer, mut worker, rx) = queued_indexer(&path, &[]);
+        indexer.rebuild().unwrap();
+        let Message::Command(generation, command) = rx.try_recv().unwrap() else { unreachable!() };
+        worker.handle_queued(generation, command);
+        assert!(indexer.inner.shared.lock().unwrap().rebuild_generation.is_none());
+        assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
+        assert!(erase_marker(&path).exists());
+        assert!(worker.suspended && is_search_suspended(&path));
+    }
+
+    // [IDX-011][IDX-027]
+    #[test]
+    fn rebuild_search_stops_again_until_the_next_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, rx) = queued_indexer(&path, &folders);
+        let held = SearchIndex::open_existing(&path).unwrap();
+        let hits = || held.search(&["初回版".into()], 8).unwrap().len();
+        assert_eq!(hits(), 3);
+        indexer.rebuild().unwrap();
+        assert_eq!(hits(), 0);
+        let Message::Command(generation, command) = rx.try_recv().unwrap() else { unreachable!() };
+        worker.handled_generation = generation;
+        assert!(worker.prepare(generation, command).is_some());
+        worker.unblock_reader();
+        let root = Path::new(&folders[0].path);
+        assert!(worker.scan_folder(root, true, generation, &mut 0, &mut 0));
+        assert_eq!(hits(), 1);
+
+        worker.suspend();
+        assert_eq!(hits(), 0);
+        worker.invalidate_all();
+        assert!(!is_search_suspended(&path));
+        assert!(worker.scan_folder(root, true, generation, &mut 0, &mut 0));
+        assert_eq!(hits(), 1);
+        indexer.rebuild().unwrap();
+        assert_eq!(hits(), 0);
+        worker.invalidate_all();
+        assert!(is_search_suspended(&path), "先の消去では次の作り直しの停止を解除しない");
+        indexer.inner.tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        assert_eq!(hits(), 3);
+        assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
+        assert!(!erase_marker(&path).exists());
     }
 
     // [IDX-011]
