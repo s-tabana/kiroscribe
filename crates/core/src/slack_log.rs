@@ -648,6 +648,7 @@ impl SlackWatcher {
         });
         // 直前の起動時刻は参加の継続に限って使い、マイクからログに戻る根拠にはしない。
         flags.can_return_on_join = current_start.is_some();
+        flags.slack_running = !processes.is_empty();
         let previous_start = self.slack_started_ms.filter(|_| {
             may_be_continuing
                 && processes
@@ -839,7 +840,7 @@ impl SlackWatcher {
                 }
             }
         }
-        if self.is_not_found_fallback() {
+        if self.is_not_found_fallback() && (!flags.slack_running || flags.can_return_on_join) {
             self.mode = SlackMode::Log;
             self.reason = None;
             self.mic_since_ms = None;
@@ -1001,6 +1002,7 @@ enum PathState {
 struct PollFlags {
     switched: Option<SlackFallbackReason>,
     can_return_on_join: bool,
+    slack_running: bool,
 }
 
 fn env_path(key: &str) -> PathBuf {
@@ -2483,6 +2485,55 @@ mod tests {
             .poll_with_processes(2_000, false, &processes, false)
             .view
             .in_huddle());
+    }
+
+    fn check_unreadable_start_on_log_discovery(initially_present: bool) {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker};
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut slack = watcher(folder.path());
+        let mut tracker = MeetingTracker::default();
+        let mut events = Vec::new();
+        let processes = [SlackProcess::default()];
+        if initially_present {
+            fs::write(&log, started_join_lines()).unwrap();
+        }
+        for now in (0..=320_000).step_by(2_000) {
+            if initially_present && now == 102_000 {
+                fs::remove_file(&log).unwrap();
+            }
+            if now == (if initially_present { 132_000 } else { 32_000 }) {
+                fs::write(&log, started_join_lines()).unwrap();
+            }
+            let mic = now <= 300_000;
+            let update = slack.poll_with_processes(now, mic, &processes, mic);
+            if let Some(event) = observe_slack(&mut tracker, update, now, mic) {
+                events.push((now, event));
+            }
+        }
+        let start = if initially_present { 64_000 } else { 4_000 };
+        assert_eq!(
+            events,
+            [
+                (start, MeetingEvent::started(MeetingApp::SlackHuddle)),
+                (320_000, MeetingEvent::Ended(MeetingApp::SlackHuddle)),
+            ]
+        );
+        assert_eq!(slack.mode, SlackMode::Microphone);
+        assert_eq!(slack.reason, Some(SlackFallbackReason::NotFound));
+    }
+
+    // [MTG-052][MTG-008]
+    #[test]
+    fn unreadable_start_keeps_mic_meeting_when_log_first_appears() {
+        check_unreadable_start_on_log_discovery(false);
+    }
+
+    // [MTG-052][MTG-008]
+    #[test]
+    fn unreadable_start_keeps_mic_meeting_when_log_returns_after_grace() {
+        check_unreadable_start_on_log_discovery(true);
     }
 
     fn store_and_regular_logs(root: &Path) -> (SlackWatcher, PathBuf, PathBuf) {
