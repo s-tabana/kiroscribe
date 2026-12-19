@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::meetings::{
@@ -132,15 +132,20 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// マイクの許可の値。レジストリの `Value` のうち、Allow と Deny だけをそのまま書く。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsentToken {
+    #[serde(rename = "Allow")]
     Allow,
+    #[serde(rename = "Deny")]
     Deny,
     /// キーも値も無い
+    #[serde(rename = "absent")]
     Absent,
     /// キーを開けない
+    #[serde(rename = "unreadable")]
     Unreadable,
     /// Allow でも Deny でもない
+    #[serde(rename = "other")]
     Other,
 }
 
@@ -165,12 +170,6 @@ impl ConsentToken {
         } else {
             Self::Other
         }
-    }
-}
-
-impl Serialize for ConsentToken {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
     }
 }
 

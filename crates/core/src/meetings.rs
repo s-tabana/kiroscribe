@@ -1379,7 +1379,7 @@ impl Phase {
 }
 
 /// 判定の結果の種類（[`diagnose`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Verdict {
     /// マイクを使っているアプリがない（Kiroscribe 自身を除く）。拡張機能の会議のタブもない
