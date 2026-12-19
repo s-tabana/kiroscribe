@@ -354,7 +354,7 @@ struct SlackLog {
     last_line: Option<SlackKept>,
     huddle_state: Option<String>,
     /// 直近の `huddleState` の行の時刻と、その行を書ける Slack を選ぶ時刻（UNIX ミリ秒）。時刻の無い行では `None`。
-    /// 2 つの時刻は、共有の行による参加を終えた行でだけ異なる。
+    /// 2 つの時刻は、共有の行による参加を終えたときだけ異なる。
     huddle_state_at_ms: Option<(i64, i64)>,
     /// `STARTED` 以外の、直近の `huddleState` の行。時刻の無い行は残さない。
     ended: Option<EndedState>,
@@ -1083,18 +1083,16 @@ impl SlackWatcher {
                 let EndedState { at_ms, launched_ms } = *other.ended.as_ref()?;
                 // 参加の後に起動した Slack の行は、この参加の終わりを示さない。
                 let launched = launched_ms.is_some_and(|at| at >= started_ms && at <= at_ms);
-                // いつからあったか分かるログでは、終わりの行を、もう一方の Slack も書けた共有の行としない。
-                let until_ms = Some(period.until_ms).filter(|_| !period.uncertain);
-                let ended = (at_ms, until_ms.unwrap_or(at_ms));
-                (at_ms > started_ms && !launched).then_some((peer, ended))
+                // 終わりの行は、もう一方の Slack も書けた共有の行としない。
+                (at_ms > started_ms && !launched).then_some((peer, at_ms, period.until_ms))
             });
-            if let Some((peer, ended)) = ended {
+            if let Some((peer, at_ms, writer_ms)) = ended {
                 let state = &mut self.logs[peer].huddle_state_at_ms;
-                *state = state.map(|at| if at.0 == ended.0 { ended } else { at });
+                *state = state.map(|(at, _)| (at, writer_ms));
                 // 参加の行も消し、片方の Slack の終了や再起動の後も参加中に戻さない。
                 let log = &mut self.logs[index];
                 log.huddle_state = Some("NOT_STARTED".into());
-                log.huddle_state_at_ms = Some(ended);
+                log.huddle_state_at_ms = Some((at_ms, writer_ms));
                 (log.room, log.join_at_ms) = (None, None);
             }
         }
@@ -6967,5 +6965,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    // [MTG-050]
+    /// 共有の参加を終えた行より後の `STARTED` の行も、そのログの Slack の起動時刻だけと比べる。
+    /// もう一方の Slack が動き続けていても、Slack の再起動より前の `STARTED` は使わない。
+    #[test]
+    fn a_started_row_after_the_end_is_not_used_while_the_other_slack_keeps_running() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(60);
+        for (at_ms, row) in [
+            (59_500, "huddleState NOT_STARTED,"),
+            (59_800, "huddleState STARTED,"),
+        ] {
+            append(&s, STORE, LOG_FILE_NAME, &(row_at(&s, at_ms, row) + "\n"));
+        }
+        s.running[1].1 = Some(61);
+        s.to(100);
+        s.write(STORE, &[("sh_room_join,", 100)]);
+        s.to(140);
+        assert_eq!(s.events, [(8, true), (80, false)]);
+    }
+
+    // [MTG-050]
+    /// 共有の参加が終わった後に補う起動時刻は、ログと同じ種類の Slack の起動時刻とする。
+    #[test]
+    fn the_start_kept_after_a_shared_huddle_ends_is_of_the_slack_of_the_log() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(60);
+        s.mic = false;
+        let ended = row_at(&s, 59_500, "huddleState NOT_STARTED,");
+        append(&s, STORE, LOG_FILE_NAME, &(ended + "\n"));
+        s.running[1].1 = Some(61);
+        s.to(64);
+        s.running[1].1 = None;
+        s.to(66);
+        s.mic = true;
+        s.write(STORE, &[("sh_room_join,", 66)]);
+        s.to(90);
+        s.running[1].1 = Some(61);
+        s.to(120);
+        s.leave(STORE);
+        s.to(160);
+        assert_eq!(s.events, [(8, true), (140, false)]);
+    }
+
+    // [MTG-052]
+    /// Slack の終了後に更新の新しいログが見つかっても、動いていた Slack が書いたログの参加の行で、
+    /// ログでの判定に戻す。
+    #[test]
+    fn a_join_in_the_used_log_ends_the_mic_judgement_after_a_newer_log_is_found() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+        modify_at(&s, STORE, -10);
+        s.to(2);
+        s.mic = true;
+        s.to(70);
+        s.write(STORE, &[("sh_room_join,", 70)]);
+        modify_at(&s, STORE, 70);
+        s.to(110);
+        s.running.clear();
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 118)]);
+        modify_at(&s, REGULAR, 118);
+        s.to(124);
+        assert_eq!(s.slack.logs.len(), 2);
+        s.mic = false;
+        s.to(126);
+        assert_eq!(s.slack.mode, SlackMode::Log);
     }
 }
