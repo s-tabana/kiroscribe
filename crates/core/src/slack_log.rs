@@ -244,8 +244,8 @@ pub struct SlackProcess {
 }
 
 impl SlackProcess {
-    #[cfg(any(windows, test))]
-    fn from_image_path(path: Option<&str>, started_ms: Option<i64>) -> Self {
+    /// 実行ファイルのパスをインストール先に変換し、起動時刻（UNIX ミリ秒）と合わせる。
+    pub fn from_image_path(path: Option<&str>, started_ms: Option<i64>) -> Self {
         Self {
             install: path.map(SlackInstall::from_image_path),
             started_ms,
@@ -293,7 +293,6 @@ impl SlackInstall {
         matches!(package_log(&family).try_exists(), Ok(false))
     }
 
-    #[cfg(any(windows, test))]
     fn from_image_path(path: &str) -> Self {
         // パッケージのインストール先は Name_Version_Architecture_ResourceId_PublisherId の形式。
         path.rsplit(['\\', '/'])
