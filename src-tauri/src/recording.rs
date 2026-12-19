@@ -805,40 +805,40 @@ async fn start_inner(
         });
     }
 
-    let (settings, transcriber) = {
+    let settings = {
         let db = state.db();
         db.get_note(&note_id).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadNote,
         })?;
-        let settings = db.load_settings().map_err(|err| StartFailure {
+        db.load_settings().map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?
+    };
+    settings
+        .validate_transcription_target()
+        .map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
             command: err.into(),
             op: RecordingStartOp::LoadSettings,
         })?;
-        settings
-            .validate_transcription_target()
-            .map_err(|err| StartFailure {
-                diagnostic: ErrorDiagnostic::from_core(&err),
-                command: err.into(),
-                op: RecordingStartOp::LoadSettings,
-            })?;
-        let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
-            |err| StartFailure {
-                diagnostic: ErrorDiagnostic::from_core(&err),
-                command: err.into(),
-                op: RecordingStartOp::LoadApiKey,
-            },
-        )?;
-        let transcriber =
-            OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
-                diagnostic: ErrorDiagnostic::from_core(&err),
-                command: err.into(),
-                op: RecordingStartOp::LoadSettings,
-            })?;
-        (settings, Arc::new(transcriber))
-    };
+    let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
+        |err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadApiKey,
+        },
+    )?;
+    let transcriber = Arc::new(
+        OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::LoadSettings,
+        })?,
+    );
     let stats = Arc::new(TranscriptionStats::default());
     let last_speech = Arc::new(AtomicI64::new(now_ms()));
     let auth_error = Arc::new(Mutex::new(None));

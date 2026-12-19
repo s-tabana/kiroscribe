@@ -187,7 +187,11 @@ impl OpenAiTranscriber {
                 message: api_error_message(&body),
             });
         }
-        let parsed: TranscriptionResponse = serde_json::from_str(&body)?;
+        let parsed: TranscriptionResponse = serde_json::from_str(&body).map_err(|_| {
+            CoreError::InvalidResponse {
+                service: self.provider.service_name(),
+            }
+        })?;
         Ok(parsed.text)
     }
 }
@@ -863,5 +867,136 @@ mod tests {
             target.received_requests().await.unwrap().is_empty(),
             "別ホストのリダイレクト先へキー付き要求を送っている"
         );
+    }
+
+    /// 応答が JSON でないときは、接続先名入りの文（「その他」は URL 確認案内付き）にし、
+    /// 診断に接続先の区分を付け、URL・ホスト名・応答の本文は文にもログにも入れない。再試行もしない。
+    // [ERR-003][ERR-006][TRN-008][LOG-007][LOG-009]
+    #[tokio::test]
+    async fn non_json_response_reports_provider_without_leaking_url_or_body() {
+        use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};
+        use crate::error::{ErrorDiagnostic, ErrorKind, ServiceName};
+        use crate::retry::{is_retryable, retry_async, RetryPolicy};
+
+        let html_body = "<html><title>secret-gateway.internal</title><body>sk-secret-body-token</body></html>";
+        let missing_text_body = r#"{"ok":true,"host":"secret-gateway.internal"}"#;
+
+        let cases = [
+            (
+                TranscriptionProvider::OpenAi,
+                ServiceName::Openai,
+                "openai",
+                "OpenAI の応答を読み取れませんでした",
+            ),
+            (
+                TranscriptionProvider::OpenRouter,
+                ServiceName::Openrouter,
+                "openrouter",
+                "OpenRouter の応答を読み取れませんでした",
+            ),
+            (
+                TranscriptionProvider::Custom,
+                ServiceName::Custom,
+                "custom",
+                "OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください",
+            ),
+        ];
+
+        for body in [html_body, missing_text_body] {
+            for (provider, expected_service, expected_service_str, expected_message) in cases {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path("/audio/transcriptions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let transcriber = match provider {
+                    TranscriptionProvider::OpenAi => {
+                        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
+                    }
+                    TranscriptionProvider::OpenRouter => {
+                        OpenAiTranscriber::openrouter("sk-or-test", "openai/gpt-transcribe", "ja")
+                    }
+                    TranscriptionProvider::Custom => OpenAiTranscriber::custom(
+                        "https://custom-secret.example.com/v1",
+                        "sk-custom-test",
+                        "custom-model",
+                        "ja",
+                    )
+                    .unwrap(),
+                }
+                .with_base_url(&server.uri());
+
+                let policy = RetryPolicy {
+                    max_attempts: 4,
+                    base_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(2),
+                };
+                let err = retry_async(
+                    &policy,
+                    || transcriber.transcribe(b"RIFFfake".to_vec(), None),
+                    |_, _| panic!("JSON でない応答は再試行しない"),
+                )
+                .await
+                .unwrap_err();
+
+                assert!(!is_retryable(&err), "{provider:?}");
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+                let message = err.to_string();
+                assert_eq!(message, expected_message, "{provider:?}");
+                for forbidden in [
+                    "custom-secret.example.com",
+                    "secret-gateway.internal",
+                    "sk-secret-body-token",
+                    "<html>",
+                    &server.uri(),
+                ] {
+                    assert!(
+                        !message.contains(forbidden),
+                        "エラー文に禁止文字列が含まれています ({provider:?}): {forbidden} in {message}"
+                    );
+                }
+
+                let diag = ErrorDiagnostic::from_core(&err);
+                assert_eq!(diag.kind, ErrorKind::InvalidJson, "{provider:?}");
+                assert_eq!(diag.service, Some(expected_service), "{provider:?}");
+                assert_eq!(diag.status, None, "{provider:?}");
+
+                let dir = tempfile::tempdir().unwrap();
+                let log = DebugLog::open(dir.path()).unwrap();
+                log.record(LogEvent::TranscriptionFailed {
+                    note_id: SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111"),
+                    ms: 42,
+                    bytes: 128,
+                    attempt: 1,
+                    max_attempts: 4,
+                    will_retry: false,
+                    diagnostic: diag,
+                });
+                let files = log.files();
+                let log_text = std::fs::read_to_string(&files[0]).unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(log_text.lines().next().unwrap()).unwrap();
+                assert_eq!(parsed["event"], "transcription.failed");
+                assert_eq!(parsed["fields"]["kind"], "invalidJson");
+                assert_eq!(parsed["fields"]["service"], expected_service_str);
+                assert_eq!(parsed["fields"]["willRetry"], false);
+                for forbidden in [
+                    "custom-secret.example.com",
+                    "secret-gateway.internal",
+                    "sk-secret-body-token",
+                    "<html>",
+                    "custom-model",
+                ] {
+                    assert!(
+                        !log_text.contains(forbidden),
+                        "ログに禁止文字列が含まれています ({provider:?}): {forbidden}"
+                    );
+                }
+            }
+        }
     }
 }

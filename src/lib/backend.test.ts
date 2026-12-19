@@ -139,6 +139,16 @@ describe("デバッグ用のログ（Tauri 上）", () => {
       "rateLimit",
     );
     expect(classifyCommandError("OpenAI 互換 API がエラーを返しました（HTTP 500）: 詳細")).toBe("apiError");
+    expect(classifyCommandError("OpenAI の応答を読み取れませんでした")).toBe("apiError");
+    expect(classifyCommandError("OpenRouter の応答を読み取れませんでした")).toBe("apiError");
+    expect(
+      classifyCommandError("OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください"),
+    ).toBe("apiError");
+    expect(
+      classifyCommandError(
+        "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 詳細）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください",
+      ),
+    ).toBe("secretStore");
     expect(classifyCommandError("API キーが設定されていません（OpenRouter）。設定画面から入力してください")).toBe(
       "missingApiKey",
     );

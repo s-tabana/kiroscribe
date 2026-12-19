@@ -837,4 +837,22 @@ mod tests {
         // 断ったときは設定を書き込まない
         assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), None);
     }
+
+    /// 保存された接続先が 3 種以外のときは OpenAI に置き換えず、設定の読み込みの失敗とする。
+    // [SET-021]
+    #[test]
+    fn unknown_transcription_provider_fails_to_load_without_fallback() {
+        let db = Database::open_in_memory().unwrap();
+        let stored = r#"{"transcriptionProvider":"future-provider","transcriptionModel":"future-model"}"#;
+        db.set_value(SETTINGS_KEY, stored).unwrap();
+
+        let err = db.load_settings().unwrap_err();
+        assert!(matches!(err, CoreError::Serde(_)), "{err:?}");
+        assert_eq!(err.diagnostic().kind, crate::error::ErrorKind::InvalidJson);
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(stored),
+            "失敗時に保存済みの JSON を書き換えない"
+        );
+    }
 }

@@ -794,4 +794,68 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(await within(field).findByText("未設定")).toBeInTheDocument();
     expect(keyInput).toBeEnabled();
   });
+
+  it("[KEY-010] 前のホスト用のキーの削除に失敗しても誤って削除済みと出さず、次の保存で成功したときだけ知らせる", async () => {
+    const user = userEvent.setup();
+    let failDelete = false;
+    const backend = createMemoryBackend({
+      settings: {
+        transcriptionProvider: "custom",
+        transcriptionBaseUrl: "https://api-a.example.com/v1",
+        transcriptionModel: "whisper-1",
+      },
+      failCustomKeyDelete: () => failDelete,
+    });
+    await backend.setApiKey("custom", "sk-custom-a");
+    render(
+      <BackendContext.Provider value={backend}>
+        <SettingsDialog onClose={() => undefined} />
+      </BackendContext.Provider>,
+    );
+
+    const urlInput = await screen.findByLabelText("接続先 URL");
+    const keyInput = screen.getByLabelText("OpenAI 互換 API の API キー");
+    const field = keyInput.closest(".api-key") as HTMLElement;
+    await within(field).findByText("設定済み");
+
+    // 1 回目: ホストを変えて保存するが、前のキーの削除に失敗する
+    failDelete = true;
+    await user.clear(urlInput);
+    await user.type(urlInput, "https://api-b.example.com/v1");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    const firstStatus = await screen.findByRole("status");
+    expect(firstStatus).toHaveClass("error-text");
+    expect(firstStatus).toHaveTextContent(
+      "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした",
+    );
+    expect(firstStatus.textContent).not.toContain("キーを削除しました");
+    expect((await backend.getSettings()).transcriptionBaseUrl).toBe("https://api-b.example.com/v1");
+    // 残ったキーは新しいホストでは使えない
+    expect((await backend.getApiKeyStatus()).custom).toBe(false);
+
+    // 2 回目: 削除の失敗が続く間は、もう一度エラーになり「削除しました」を出さない
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    const secondStatus = await screen.findByRole("status");
+    expect(secondStatus).toHaveClass("error-text");
+    expect(secondStatus).toHaveTextContent(
+      "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした",
+    );
+    expect(secondStatus.textContent).not.toContain("キーを削除しました");
+
+    // 3 回目: 障害が解消して保存に成功したときだけ「削除しました」を出す
+    failDelete = false;
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    const thirdStatus = await screen.findByRole("status");
+    expect(thirdStatus).toHaveClass("ok-text");
+    expect(thirdStatus).toHaveTextContent(
+      "設定を保存しました。接続先のホストが変わったため、OpenAI 互換 API のキーを削除しました",
+    );
+    expect(await within(field).findByText("未設定")).toBeInTheDocument();
+    expect(keyInput).toBeEnabled();
+
+    // 4 回目: すでに削除済みなので通常の保存完了だけを出す
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^設定を保存しました$/);
+  });
 });

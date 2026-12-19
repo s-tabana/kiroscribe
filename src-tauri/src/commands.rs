@@ -81,18 +81,18 @@ pub async fn save_settings(
         crate::companion::window::sync_snapshot(&app, snapshot, cause);
     }
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
-    let before_origin = before
-        .as_ref()
-        .and_then(|s| custom_base_url_origin(&s.transcription_base_url));
     let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
     crate::background::apply_settings(&app, &saved);
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
-    if before_origin != after_origin {
-        secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())?;
-    }
+    secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())
+        .map_err(|err| {
+            CommandError(format!(
+                "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（{err}）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください"
+            ))
+        })?;
     Ok(saved)
 }
 

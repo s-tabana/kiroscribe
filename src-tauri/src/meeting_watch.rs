@@ -1475,7 +1475,8 @@ async fn on_started(
         log_skipped(app, meeting, AutoRecordSkipReason::UserDeclined, None);
         return;
     }
-    let settings = match state.db().load_settings() {
+    let loaded = state.db().load_settings();
+    let settings = match loaded {
         Ok(settings) => settings,
         Err(err) => {
             log_skipped(

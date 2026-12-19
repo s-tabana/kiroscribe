@@ -444,3 +444,77 @@ fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
     );
     h.meeting(MeetingEvent::Ended(MeetingApp::Teams));
 }
+
+/// 前のホスト用のキーの削除に失敗したときは設定は保存済みでエラーを返し、
+/// 残ったキーは新しいホストには送らず、次の保存で再試行して成功したときに削除される。
+// [KEY-010][SEC-004]
+#[test]
+fn custom_key_delete_failure_retries_on_next_save_without_leaking_to_new_host() {
+    use kiroscribe_core::settings::TranscriptionProvider;
+
+    let h = Harness::new();
+    let note = h.note("キー削除再試行テスト", "");
+
+    h.save_settings(|s| {
+        s.transcription_provider = TranscriptionProvider::Custom;
+        s.transcription_base_url = "https://stt-a.example.com/v1".into();
+        s.transcription_model = "whisper-1".into();
+    });
+    assert_eq!(
+        h.ok("set_api_key", json!({ "provider": "custom", "value": "sk-custom-a" }))["custom"],
+        true
+    );
+
+    // 1 回目の保存: DB は新しい URL へ保存されるが、前のホスト用のキーの削除に失敗する
+    h.set_fail_custom_delete(true);
+    let mut next = h.settings();
+    next.transcription_base_url = "https://stt-b.example.com/v1".into();
+    let err = h
+        .call("save_settings", json!({ "settings": next }))
+        .unwrap_err();
+    assert!(
+        err.starts_with("設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした"),
+        "{err}"
+    );
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionBaseUrl"],
+        "https://stt-b.example.com/v1"
+    );
+    assert!(
+        h.secrets().get(Provider::Custom).unwrap().is_some(),
+        "削除失敗時はストアに前のキーが残っている"
+    );
+    assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], false);
+    assert_eq!(
+        h.call("start_recording", json!({ "noteId": note })).unwrap_err(),
+        "API キーが設定されていません（OpenAI 互換 API）。設定画面から入力してください"
+    );
+
+    // 2 回目の保存（保存前と保存後のオリジンが同じまま）: 障害が続く間はもう一度失敗する
+    let again = h.settings();
+    let err_again = h
+        .call("save_settings", json!({ "settings": again }))
+        .unwrap_err();
+    assert!(
+        err_again.starts_with("設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした"),
+        "{err_again}"
+    );
+    assert!(h.secrets().get(Provider::Custom).unwrap().is_some());
+
+    // 3 回目の保存: 障害が解消していればオリジン変化がなくても前のキーを削除して成功する
+    h.set_fail_custom_delete(false);
+    let saved = h.save_settings(|_| {});
+    assert_eq!(saved["transcriptionBaseUrl"], "https://stt-b.example.com/v1");
+    assert_eq!(h.secrets().get(Provider::Custom).unwrap(), None);
+    assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], false);
+
+    // 新しいホスト用のキーを保存したあとの保存では、一致するキーを消さない
+    assert_eq!(
+        h.ok("set_api_key", json!({ "provider": "custom", "value": "sk-custom-b" }))["custom"],
+        true
+    );
+    h.save_settings(|s| {
+        s.my_name = "田花".into();
+    });
+    assert_eq!(h.ok("get_api_key_status", json!({}))["custom"], true);
+}

@@ -251,6 +251,11 @@ pub enum CoreError {
         message: String,
     },
 
+    #[error("{}", invalid_response_display(*service))]
+    InvalidResponse {
+        service: ServiceName,
+    },
+
     #[error("音声デバイスのエラー: {0}")]
     Audio(AudioFailure),
 
@@ -316,6 +321,10 @@ impl CoreError {
                 service: ServiceName::from_label(service),
                 status: Some(*status),
                 ..ErrorDiagnostic::new(ErrorKind::Api)
+            },
+            CoreError::InvalidResponse { service } => ErrorDiagnostic {
+                service: Some(*service),
+                ..ErrorDiagnostic::new(ErrorKind::InvalidJson)
             },
             CoreError::Audio(failure) => {
                 let kind = if failure.message == crate::audio::capture::MSG_MIC_ACCESS_DENIED {
@@ -532,6 +541,19 @@ pub fn redact_api_keys(text: &str) -> String {
         index += c.len_utf8();
     }
     out
+}
+
+fn invalid_response_display(service: ServiceName) -> &'static str {
+    match service {
+        ServiceName::Openai => "OpenAI の応答を読み取れませんでした",
+        ServiceName::Openrouter => "OpenRouter の応答を読み取れませんでした",
+        ServiceName::Custom => {
+            "OpenAI 互換 API の応答を読み取れませんでした。接続先 URL を確認してください"
+        }
+        ServiceName::Anthropic => "Anthropic の応答を読み取れませんでした",
+        ServiceName::Github => "GitHub の応答を読み取れませんでした",
+        ServiceName::LogIntake => "ログの送り先の応答を読み取れませんでした",
+    }
 }
 
 fn api_display(service: &str, status: u16, message: &str) -> String {

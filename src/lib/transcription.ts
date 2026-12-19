@@ -21,8 +21,8 @@ export const TRANSCRIPTION_PROVIDER_LABEL: Record<TranscriptionProvider, string>
   custom: "OpenAI 互換 API",
 };
 
-const NON_WHITESPACE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
-const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
+const NON_WHITESPACE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * 「その他（OpenAI 互換）」の接続先 URL を検証し、末尾の `/` と `/audio/transcriptions` を除いて返す。

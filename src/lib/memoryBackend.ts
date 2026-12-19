@@ -118,6 +118,8 @@ interface MemoryOptions {
    * 既定は、進み具合を 4 回知らせてから、プレビュー用の番号を返す
    */
   submitLogs?: (progress: (value: Omit<LogSubmitProgress, "requestId">) => void) => Promise<LogSubmission>;
+  /** テスト用: 前のホスト用の「その他（OpenAI 互換）」キー削除を失敗させるか返す */
+  failCustomKeyDelete?: () => boolean;
 }
 
 /** テストから文字起こしやエラーを発生させるための追加機能 */
@@ -768,7 +770,6 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async saveSettings(next) {
       const companionBefore = settings.companion;
-      const beforeOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
       let normalizedUrl = "";
       let model = next.transcriptionModel.trim();
       if (next.transcriptionProvider === "custom") {
@@ -793,14 +794,17 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         inputDeviceId: next.inputDeviceId?.trim() || null,
         companionModel: next.companionModel.trim() || DEFAULT_SETTINGS.companionModel,
       };
-      const afterOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
-      if (beforeOrigin !== afterOrigin && customKeyOrigin !== afterOrigin) {
-        customKeyOrigin = null;
-      }
       if (settings.companion !== companionBefore) publishSearchIndex();
       // 自動更新の切り替えは、すぐに効く（オフにしたら、待っている自動インストールをやめる）
       if (!settings.autoUpdate && update.ready) setUpdate({ ...update, ready: false });
       void backgroundDownload();
+      const afterOrigin = customBaseUrlOrigin(settings.transcriptionBaseUrl);
+      if (customKeyOrigin !== null && customKeyOrigin !== afterOrigin) {
+        if (options.failCustomKeyDelete?.()) {
+          throw "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 削除に失敗しました）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください";
+        }
+        customKeyOrigin = null;
+      }
       return { ...settings };
     },
     async getApiKeyStatus() {

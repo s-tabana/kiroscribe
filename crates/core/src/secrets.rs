@@ -877,4 +877,68 @@ mod tests {
             "sk-openai-only"
         );
     }
+
+    /// 前のホスト用のキーの削除に失敗しても新しいホストへは送らず、次の削除で成功すれば消える。
+    // [KEY-010][SEC-004]
+    #[test]
+    fn failed_custom_key_delete_blocks_new_origin_and_succeeds_on_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailingDeleteStore {
+            inner: MemorySecretStore,
+            fail_custom_delete: AtomicBool,
+        }
+
+        impl SecretStore for FailingDeleteStore {
+            fn get(&self, provider: Provider) -> Result<Option<String>> {
+                self.inner.get(provider)
+            }
+            fn set(&self, provider: Provider, value: &str) -> Result<()> {
+                self.inner.set(provider, value)
+            }
+            fn delete(&self, provider: Provider) -> Result<()> {
+                if provider == Provider::Custom && self.fail_custom_delete.load(Ordering::SeqCst) {
+                    return Err(CoreError::Secret("削除に失敗しました".into()));
+                }
+                self.inner.delete(provider)
+            }
+            fn description(&self) -> &'static str {
+                self.inner.description()
+            }
+        }
+
+        let store = FailingDeleteStore {
+            inner: MemorySecretStore::default(),
+            fail_custom_delete: AtomicBool::new(true),
+        };
+        set_custom_api_key(&store, "https://api-a.example.com", "sk-custom-a").unwrap();
+
+        // 別のホスト向けの削除が失敗しても、残ったキーは新しいホストでは取り出せない
+        let err =
+            delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap_err();
+        assert!(matches!(err, CoreError::Secret(_)), "{err:?}");
+        assert!(store.get(Provider::Custom).unwrap().is_some());
+
+        let custom_b = Settings {
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: "https://api-b.example.com/v1".into(),
+            transcription_model: "whisper-1".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            require_transcription_api_key(&store, &custom_b).unwrap_err(),
+            CoreError::MissingApiKey("OpenAI 互換 API")
+        ));
+        assert!(
+            !api_key_status_for_origin(&store, Some("https://api-b.example.com"))
+                .unwrap()
+                .custom
+        );
+
+        // 次の削除で障害が解消していれば削除に成功し、その後の呼び出しは何もしない
+        store.fail_custom_delete.store(false, Ordering::SeqCst);
+        assert!(delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+        assert_eq!(store.get(Provider::Custom).unwrap(), None);
+        assert!(!delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+    }
 }
