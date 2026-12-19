@@ -4,9 +4,9 @@ import userEvent from "@testing-library/user-event";
 import {
   DEBUG_LOG_SUBMIT_CONFIRM,
   DEBUG_LOG_SUBMIT_OFFLINE,
-  SettingsDialog,
   debugBundleFileName,
 } from "./SettingsDialog";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
 import { DEFAULT_SETTINGS } from "../lib/types";
@@ -24,7 +24,7 @@ function setup(settings: Partial<Settings> = {}) {
 function openSettingsDialog(backend: MemoryBackend, onClose: () => void = () => {}) {
   render(
     <BackendContext.Provider value={backend}>
-      <SettingsDialog onClose={onClose} />
+      <SettingsDialogWithUpdater onClose={onClose} />
     </BackendContext.Provider>,
   );
 }
@@ -195,7 +195,7 @@ describe("SettingsDialog: 読み込み・閉じ方・マイクと言語", () => 
     const onClose = vi.fn();
     render(
       <BackendContext.Provider value={backend}>
-        <SettingsDialog onClose={onClose} />
+        <SettingsDialogWithUpdater onClose={onClose} />
       </BackendContext.Provider>,
     );
     return { backend, onClose };
@@ -311,7 +311,7 @@ describe("SettingsDialog: API キーの欄", () => {
     const setApiKey = vi.spyOn(backend, "setApiKey");
     render(
       <BackendContext.Provider value={backend}>
-        <SettingsDialog onClose={() => {}} />
+        <SettingsDialogWithUpdater onClose={() => {}} />
       </BackendContext.Provider>,
     );
     const input = await screen.findByLabelText("OpenAI の API キー");
@@ -457,7 +457,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     now += 24 * 60 * 60 * 1000;
     render(
       <BackendContext.Provider value={backend}>
-        <SettingsDialog onClose={vi.fn()} />
+        <SettingsDialogWithUpdater onClose={vi.fn()} />
       </BackendContext.Provider>,
     );
     expect(await screen.findByRole("checkbox", { name: /詳しい記録を残す（24 時間）/ })).not.toBeChecked();
@@ -495,7 +495,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     const submit = vi.spyOn(backend, "submitDebugLogs");
     const dialog = (open: boolean) => (
       <BackendContext.Provider value={backend}>
-        {open && <SettingsDialog onClose={() => undefined} />}
+        {open && <SettingsDialogWithUpdater onClose={() => undefined} />}
       </BackendContext.Provider>
     );
     const { rerender } = render(dialog(true));
