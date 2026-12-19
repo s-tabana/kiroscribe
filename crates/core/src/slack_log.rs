@@ -1055,6 +1055,35 @@ mod tests {
         );
     }
 
+    /// 起動時は、今のファイルに参加の行があれば前のファイルを読まない。
+    /// 前のファイルの古い STARTED を拾わず、今のファイルの退出を録音セッション Active で保留しない。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn startup_skips_previous_file_when_current_file_has_a_join_line() {
+        let folder = dir();
+        fs::write(
+            folder.path().join(ROTATED_FILE_NAME),
+            state_line_named("STARTED"),
+        )
+        .unwrap();
+        let mut current = join_line();
+        current.push_str(&leave_line());
+        fs::write(folder.path().join(LOG_FILE_NAME), current).unwrap();
+
+        let mut slack = watcher(folder.path());
+        let polled = slack.poll_with_capture(0, true, Some(0), true);
+        assert_eq!(
+            polled.view.huddle_state, None,
+            "今のファイルに参加の行があるため、前のファイルの STARTED は取り込まない"
+        );
+        assert!(
+            !polled.view.in_huddle_with_capture(true),
+            "前のファイルの STARTED で今のファイルの退出を保留しない"
+        );
+        assert_eq!(polled.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
+        assert!(polled.view.slack_running_before_join);
+    }
+
     /// 見つからない間は 60 秒ごとに探し、複数あるときは更新が新しいログを使う。
     // [MTG-049]
     #[test]
