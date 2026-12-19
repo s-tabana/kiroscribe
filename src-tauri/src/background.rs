@@ -56,13 +56,24 @@ pub(crate) const EXIT_RECORDING_WAIT: std::time::Duration = std::time::Duration:
 /// `RunEvent::Exit` で待機タスクの完了通知を受ける際の追加猶予（内側タイムアウト後の片づけ待ち）。
 const EXIT_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// ポップアップに表示する内容。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum PopupPayload {
     /// 自動で録音を始めた
     #[serde(rename_all = "camelCase")]
-    Recording { app: String, note_id: String, title: String },
+    Recording {
+        app: String,
+        note_id: String,
+        title: String,
+        /// 録音セッションだけを根拠にした会議（終了猶予 5 分）の録音か
+        #[serde(default, skip_serializing_if = "is_false")]
+        capture_only: bool,
+    },
     /// 会議が終わったので録音を止めている（文字起こしの仕上げ中）
     #[serde(rename_all = "camelCase")]
     Finishing { app: String, note_id: String, title: String },
@@ -97,9 +108,18 @@ impl PopupPayload {
     /// 録音中のノートについての表示（録音中・会議が終わったかの確認）なら、その見出しとノート。
     fn live_recording(&self) -> Option<(&str, &str, &str)> {
         match self {
-            PopupPayload::Recording { app, note_id, title } | PopupPayload::ConfirmEnd { app, note_id, title, .. } => {
-                Some((app, note_id, title))
+            PopupPayload::Recording {
+                app,
+                note_id,
+                title,
+                ..
             }
+            | PopupPayload::ConfirmEnd {
+                app,
+                note_id,
+                title,
+                ..
+            } => Some((app, note_id, title)),
             _ => None,
         }
     }
@@ -397,6 +417,9 @@ pub fn popup_recording_stopped(app: &AppHandle, note_id: &str) {
 /// 自動で始めた録音なら録音中の表示に戻し、手動の録音ならポップアップを閉じる。
 /// 利用者がポップアップを閉じていたら、出し直さない。
 pub fn withdraw_confirm_end(app: &AppHandle, note_id: &str, auto: Option<&str>) {
+    let capture_only = app
+        .try_state::<crate::meeting_watch::MeetingState>()
+        .is_some_and(|state| state.is_current_capture_only());
     let replaced = replace_popup(app, |shown| match shown {
         PopupPayload::ConfirmEnd {
             note_id: shown_id,
@@ -406,6 +429,7 @@ pub fn withdraw_confirm_end(app: &AppHandle, note_id: &str, auto: Option<&str>) 
             app: label.to_string(),
             note_id: shown_id.clone(),
             title: title.clone(),
+            capture_only,
         })),
         _ => None,
     });
@@ -413,6 +437,28 @@ pub fn withdraw_confirm_end(app: &AppHandle, note_id: &str, auto: Option<&str>) 
         Some(Some(payload)) => present_popup(app, payload, false),
         Some(None) => close_popup_window(app),
         None => {}
+    }
+}
+
+/// 録音セッションだけの会議に別の根拠が加わったとき、録音中のポップアップから 5 分猶予の案内を外す。
+/// 利用者がポップアップを閉じていた場合は出し直さない。
+pub fn clear_popup_capture_only(app: &AppHandle, app_label: &str) {
+    let replaced = replace_popup(app, |shown| match shown {
+        PopupPayload::Recording {
+            app: shown_app,
+            note_id,
+            title,
+            capture_only: true,
+        } if shown_app == app_label => Some(Some(PopupPayload::Recording {
+            app: shown_app.clone(),
+            note_id: note_id.clone(),
+            title: title.clone(),
+            capture_only: false,
+        })),
+        _ => None,
+    });
+    if let Some(Some(payload)) = replaced {
+        present_popup(app, payload, false);
     }
 }
 

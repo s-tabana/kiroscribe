@@ -272,7 +272,7 @@ export interface ExportResult {
 // ---- 会議の自動検出 ----
 
 export type PopupPayload =
-  | { kind: "recording"; app: string; noteId: string; title: string }
+  | { kind: "recording"; app: string; noteId: string; title: string; captureOnly?: boolean }
   | { kind: "finishing"; app: string; noteId: string; title: string }
   | { kind: "stopped"; app: string; noteId: string; title: string }
   | { kind: "error"; app: string; message: string }

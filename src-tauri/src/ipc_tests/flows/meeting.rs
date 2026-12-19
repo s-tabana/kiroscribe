@@ -446,6 +446,7 @@ fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_fi
     assert_eq!(h.recording_state(), "recording");
     assert_eq!(h.popup()["kind"], "recording");
     assert_eq!(h.popup()["noteId"], note_id.as_str());
+    assert_eq!(h.popup()["captureOnly"], true, "録音セッションだけの会議の録音中は案内フラグを付ける");
     wait_until("Discord の文字起こし", || (!h.segments(&note_id).is_empty()).then_some(()));
 
     // 同じ確認への重複した答えは、新しいノートを作らない

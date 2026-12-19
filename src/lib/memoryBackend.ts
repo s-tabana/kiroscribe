@@ -1029,7 +1029,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       }
       const note = this.simulateMeetingNote(`${shown.app} 11/20 15:04`);
       await this.startRecording(note.id);
-      this.setPopup({ kind: "recording", app: shown.app, noteId: note.id, title: note.title });
+      this.setPopup({ kind: "recording", app: shown.app, noteId: note.id, title: note.title, captureOnly: true });
     },
     get meetingConfirmAnswers() {
       return meetingConfirmAnswers;

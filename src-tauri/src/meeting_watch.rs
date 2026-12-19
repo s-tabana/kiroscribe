@@ -255,6 +255,20 @@ impl MeetingState {
         self.current.lock().unwrap().map(|meeting| meeting.app)
     }
 
+    pub(crate) fn is_current_capture_only(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some_and(|meeting| meeting.capture_only)
+    }
+
+    fn is_current_capture_only_for(&self, app: MeetingApp) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some_and(|meeting| meeting.app == app && meeting.capture_only)
+    }
+
     fn observe_capture_sessions(
         &self,
         shown: &Observation,
@@ -1299,6 +1313,7 @@ pub(crate) async fn handle_at(app: &AppHandle, event: MeetingEvent, now: i64) {
             let Some(updated) = updated else {
                 return;
             };
+            crate::background::clear_popup_capture_only(app, meeting.label());
             let pending = {
                 let state = app.state::<MeetingState>();
                 let mut slot = state.pending_start.lock().unwrap();
@@ -1650,12 +1665,16 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
             );
             // 画面の一覧には、録音を始められてから加える
             let _ = app.emit(EVENT_NOTE_CREATED, &note);
+            let capture_only = app
+                .state::<MeetingState>()
+                .is_current_capture_only_for(meeting);
             show_popup(
                 app,
                 PopupPayload::Recording {
                     app: meeting.label().into(),
                     note_id: note.id,
                     title: note.title,
+                    capture_only,
                 },
             );
         }
