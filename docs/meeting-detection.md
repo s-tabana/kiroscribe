@@ -17,7 +17,7 @@ Windows での会議の自動検出の設計です。
 | 会議 | 信号 | 開始 | 終了 |
 | --- | --- | --- | --- |
 | ブラウザの会議 | Kiroscribe の拡張機能の通知 | 会議のサイトのタブで、マイクのトラックが使用中になる | タブのトラックがすべて終わる。タブを閉じるか、会議のサイトから移る。通知が途絶える |
-| Slack のデスクトップ版 | Slack のログ（参加・退出・`huddleState`）と、slack.exe の録音セッション | 参加の行（`sh_room_join`）があり、`huddleState` が `STARTED`（未取得のときは録音セッションが Active） | `huddleState` が `STARTED` でなくなる（未取得のときは録音セッションが Active でなくなる）。退出の行（`huddleState` が `STARTED` で録音セッションが Active の間は除く）。slack.exe が終わる |
+| Slack のデスクトップ版 | Slack のログ（参加・退出・`huddleState`）と、slack.exe の録音セッション | 参加の行（`sh_room_join`）があり、`huddleState` が `STARTED`（未取得のときは録音セッションが Active） | `huddleState` が `STARTED` でなくなる（未取得のときは録音セッションが Active でなくなる）。退出の行（`huddleState` が `STARTED` か未取得で、録音セッションが Active の間は除く）。slack.exe が終わる |
 | Zoom のデスクトップ版 | 会議の窓のクラス名と、マイクの使用 | どちらかがある | どちらも無くなる |
 | Teams・Discord のデスクトップ版 | マイクの使用 | 使用中になる | 使用が終わる |
 
@@ -27,7 +27,7 @@ ConsentStore の読み方は、Microsoft の公式の文書にありません。
 録音セッションは、Core Audio の `AudioSessionState` を読みます。
 Active のときだけ、MTG-055 のアプリの候補にします。
 Slack のハドルは、録音セッションだけでは候補にしません。
-`huddleState` が未取得の参加の行を候補にする条件と、退出の行のあとで `huddleState` が `STARTED` の間に候補を残す条件にだけ、slack.exe が Active であることを使います。
+`huddleState` が未取得の参加の行を候補にする条件と、退出の行のあとで `huddleState` が `STARTED` か未取得の間に候補を残す条件にだけ、slack.exe が Active であることを使います。
 
 ## 信号が取れないとき
 
@@ -262,7 +262,7 @@ ID を伏せた例です。
 
 - `[HUDDLES]` と `sh_room_join,` を含む行を、参加とする。
 - `[HUDDLES]` と `sh_room_leave,` を含む行を、退出とする。
-- `huddleState` の行は記録に残す。状態の名前は、参加中の判定に使う（退出の行のあとと、マイクの使用へ切り替えるときの参加中を含む）。参加の行では、`STARTED` のとき、または `huddleState` が未取得で `slack.exe` の録音セッションが Active のときに参加中とする（退出の行のあとは、`STARTED` で録音セッションが Active の間だけ参加中を残す）。
+- `huddleState` の行は記録に残す。状態の名前は、参加中の判定に使う（退出の行のあとと、マイクの使用へ切り替えるときの参加中を含む）。参加の行では、`STARTED` のとき、または `huddleState` が未取得で `slack.exe` の録音セッションが Active のときに参加中とする（退出の行のあとは、`STARTED` か未取得で、録音セッションが Active の間だけ参加中を残す）。
 
 基準の PC の実測（2026-11-28）で、参加と退出の行は実際の操作の時刻と合いました。
 ほかのハドルの招待では、参加の行は出ませんでした。
@@ -274,11 +274,16 @@ ID を伏せた例です。
 
 - 最後の参加の行のあとに退出の行が無く、その参加の行の時刻より前から動いている `slack.exe` があり、直近の `huddleState` が `STARTED` である（このときは録音セッションが Active であることは要らない）。
 - 最後の参加の行のあとに退出の行が無く、その参加の行の時刻より前から動いている `slack.exe` があり、`huddleState` が未取得で、読み取れた録音セッションに `slack.exe` が Active である。
-- 退出の行がある。直近の `huddleState` が `STARTED` である。読み取れた録音セッションに `slack.exe` が Active である。参加の行の時刻より前から `slack.exe` が動いている。
+- 退出の行がある。直近の `huddleState` が `STARTED` か未取得である。読み取れた録音セッションに `slack.exe` が Active である。参加の行の時刻より前から `slack.exe` が動いている。
 
 `sh_room_join,` と `sh_room_leave,` は、ほかの参加者がハドルへ参加・退出したときにも出力されます。
 そのため、`huddleState` が `STARTED` 以外の状態（`NOT_STARTED`・`PENDING`・`ENDING`・`SURVEY` など）のときは、参加の行があっても参加中にしません。
 `huddleState` が未取得の参加の行では、録音セッションの信号が無いとき、一覧を開けないとき、または `slack.exe` が Active でないときは参加中にしません。
+
+ハドルの途中で Kiroscribe を起動し直し、`huddleState` の行を読めなかったときは、ほかの人が退出しても録音を続けます。
+退出の行が、自分の退出かほかの人の退出かを区別できないためです。
+そのため、`huddleState` が未取得で、ほかの人の参加の行を読んでいる間は、ハドルの外の音声の録音でも参加中とみなします。
+Slack の録音セッションが Active でなくなると、参加中をやめます。
 
 調査のたびに、同じ Windows セッションの `slack.exe` を対象にします。
 `WTSEnumerateProcessesExW`（セッションを指定してプロセスを列挙する Windows API）で、実行ファイルを開く前にセッション ID を取得します。
@@ -302,7 +307,7 @@ ID を伏せた例です。
 先頭に時刻が無い `huddleState` の行は、起動時刻と比べられないため未取得扱いにせず、再起動後の行として扱います。
 Slack が退出の行や状態の更新を書かずに終わっても、参加中のままにしたり、再起動後に古い `STARTED` で誤検出したりしないためです。
 
-`huddleState` が `STARTED` でないとき、録音セッションの信号が無いとき、一覧を開けたうえで `slack.exe` が Active でないときは、退出の行で参加中をやめます。
+`huddleState` が `STARTED` 以外の状態のとき、録音セッションの信号が無いとき、一覧を開けたうえで `slack.exe` が Active でないときは、退出の行で参加中をやめます。
 読み切れていない一覧は、直前に読み切れた一覧を 60 秒使います。
 60 秒を過ぎたら、直前の一覧は使いません。
 今回の読み取りで `slack.exe` が Active と読めなければ、`huddleState` が未取得の参加の行と退出の行では参加中をやめます。
@@ -357,7 +362,7 @@ Kiroscribe を起動したときと、ログを初めて見つけたときは、
 ほかの人の参加や退出の行では、マイクの継続時間を数え直しません。
 自分が参加中と判定されたときと、マイクの使用が終わったときは、それまでの継続時間を消します。
 参加の行は、`huddleState` が `STARTED` のとき、または未取得で `slack.exe` が Active のときに参加中です。
-退出の行のあとでも、その回に `huddleState` が `STARTED` で、`slack.exe` が Active と読めていれば、参加中です。
+退出の行のあとでも、その回に `huddleState` が `STARTED` か未取得で、`slack.exe` が Active と読めていれば、参加中です。
 変わったとみなした時から、Slack のマイクの使用で検出します（いまの方法）。
 ログが見つからないためマイクの使用で検出しているときは、ログのファイルを再び見つけて読めた時点でログでの判定に戻します。
 `slack.exe` が動いていて、読めたどのログでも対応する起動時刻を確認できない場合は、戻さずに理由だけを変えます。

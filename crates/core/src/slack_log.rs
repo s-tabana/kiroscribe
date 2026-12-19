@@ -189,19 +189,18 @@ impl SlackView {
     ///
     /// `STARTED` 以外の状態が観測されているときは参加中にしない。
     /// 退出の行があるときは、参加の行の時刻より前から slack.exe が動いていて、
-    /// `huddleState` が `STARTED` で `slack_capture_active` が真のときだけ参加中とする。
+    /// `huddleState` が `STARTED` か未取得で、`slack_capture_active` が真のときだけ参加中とする。
     pub fn in_huddle_with_capture(&self, slack_capture_active: bool) -> bool {
         if self.mode != SlackMode::Log || !self.slack_running_before_join {
             return false;
         }
-        match self.room.as_ref().map(|line| line.kind) {
-            Some(SlackLineKind::Join) => match self.huddle_state.as_deref() {
-                Some("STARTED") => true,
-                Some(_) => false,
-                None => slack_capture_active,
-            },
-            Some(SlackLineKind::Leave) => {
-                slack_capture_active && self.huddle_state.as_deref() == Some("STARTED")
+        let Some(room) = &self.room else {
+            return false;
+        };
+        match (room.kind, self.huddle_state.as_deref()) {
+            (SlackLineKind::Join, Some("STARTED")) => true,
+            (SlackLineKind::Join | SlackLineKind::Leave, Some("STARTED") | None) => {
+                slack_capture_active
             }
             _ => false,
         }
@@ -485,7 +484,7 @@ impl SlackWatcher {
 
     /// ログを 1 回読む。`slack_capture_active` は、その回の読み取りで slack.exe の録音セッションが Active か。
     ///
-    /// 真のときは、`huddleState` が `STARTED` の退出の行だけでは参加中をやめない。
+    /// 真のときは、`huddleState` が `STARTED` か未取得なら、退出の行だけでは参加中をやめない。
     pub fn poll_with_processes(
         &mut self,
         now_ms: i64,
@@ -3362,7 +3361,7 @@ mod tests {
 
         /// `end` 秒まで、2 秒ごとに調べる。
         fn to(&mut self, end: i64) {
-            use crate::meetings::{MeetingEvent, MicUser, Observation};
+            use crate::meetings::{CaptureSignal, CaptureSnap, MeetingEvent, MicUser, Observation};
 
             while self.now + 2 <= end {
                 self.now += 2;
@@ -3387,6 +3386,18 @@ mod tests {
                         id: "slack.exe".into(),
                         in_use: self.mic,
                     }],
+                    capture: Some(CaptureSignal {
+                        opened: true,
+                        complete: true,
+                        sessions: self
+                            .mic
+                            .then(|| CaptureSnap {
+                                name: "slack.exe".into(),
+                                state: "active".into(),
+                            })
+                            .into_iter()
+                            .collect(),
+                    }),
                     ..Observation::default()
                 };
                 if let Some(event) = self.tracker.observe(&observation, None, now_ms) {
@@ -3688,6 +3699,37 @@ mod tests {
         s.mic = true;
         s.to(440);
         assert_eq!(s.events, [(70, true), (420, false)]);
+    }
+
+    // [MTG-050][MTG-007]
+    /// 自分の参加と `huddleState` の行を読めないハドルは、ほかの人の退出の行では終わらず、
+    /// 録音セッションが Active でなくなると終わる。
+    #[test]
+    fn peer_leaves_do_not_interrupt_the_huddle_while_the_state_is_missing() {
+        for own_leave in [false, true] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(4);
+            s.mic = true;
+            for at in (50..300).step_by(50) {
+                s.to(at);
+                s.write(REGULAR, &[("sh_room_join,", at)]);
+                s.to(at + 24);
+                s.write(REGULAR, &[("sh_room_leave,", at + 24)]);
+            }
+            s.to(300);
+            assert_eq!(s.slack.mode, SlackMode::Log);
+            if own_leave {
+                s.write(REGULAR, &[("sh_room_leave,", 300)]);
+            }
+            s.mic = false;
+            s.to(400);
+            assert_eq!(
+                s.events,
+                [(56, true), (320, false)],
+                "own_leave={own_leave}"
+            );
+        }
     }
 
     // [MTG-049][MTG-050][MTG-052]
