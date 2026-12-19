@@ -4544,6 +4544,9 @@ mod tests {
                 mode: SlackMode::Microphone,
                 reason: Some(SlackFallbackReason::NotFound),
             },
+            LogEvent::MeetingSlackLogSwitched {
+                location: SlackLogLocation::Store,
+            },
             LogEvent::MeetingStarted {
                 app: MeetingApp::Discord,
                 capture_only: true,
@@ -4676,6 +4679,7 @@ mod tests {
                 LogEvent::MeetingHostCleanupFailed { .. } => "MeetingHostCleanupFailed",
                 LogEvent::MeetingCheck(_) => "MeetingCheck",
                 LogEvent::MeetingSlackSwitched { .. } => "MeetingSlackSwitched",
+                LogEvent::MeetingSlackLogSwitched { .. } => "MeetingSlackLogSwitched",
                 LogEvent::MeetingStarted { .. } => "MeetingStarted",
                 LogEvent::MeetingCaptureOnlyCleared { .. } => "MeetingCaptureOnlyCleared",
                 LogEvent::MeetingEnded { .. } => "MeetingEnded",
