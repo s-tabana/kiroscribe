@@ -1767,6 +1767,13 @@ impl MeetingTracker {
         })
     }
 
+    /// Slack のログの判定に渡す、slack.exe の録音セッションが Active か。
+    ///
+    /// 同じ回の [`observe`] と同じく、[`CAPTURE_HOLD_MS`] の保持を当てはめた一覧で決める。
+    pub fn slack_capture_active(&mut self, capture: Option<&CaptureSignal>, now_ms: i64) -> bool {
+        slack_exe_capture_active(self.capture_for_detection(capture.cloned(), now_ms).as_ref())
+    }
+
     /// 判定に使う録音セッション。
     ///
     /// 読み切れた一覧は覚え、その時刻から [`CAPTURE_HOLD_MS`] まで、
