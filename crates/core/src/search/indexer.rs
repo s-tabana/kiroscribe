@@ -2043,27 +2043,31 @@ impl Worker {
         if self.stale(generation) || !self.is_bound(root, &place, opened.id()) {
             return true;
         }
-        match opened.stat_watched(path) {
-            Ok(None) => {
-                // Windows でパスの表記を確かめられなければ、フォルダから実際の名前を取り直す。
-                drop(opened);
-                let (mut done, mut total) = (0, 0);
-                if self.scan_folder(root, false, generation, &mut done, &mut total) {
-                    self.emit(generation, IndexState::Ready, (0, 0), true, None);
-                }
-                return true;
-            }
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => (),
+        let rescan = match opened.stat_watched(path) {
+            // Windows でパスの表記を確かめられなければ、フォルダから実際の名前を取り直す。
+            Ok(None) => true,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => false,
             Ok(Some(_)) | Err(_) => match opened.inspect(path, self.limits) {
                 Some(file) => {
                     self.apply_file_updates(&opened, &[file], Vec::new(), generation);
+                    false
                 }
                 None => {
+                    let changes = self.changes;
                     self.apply_file_updates(&opened, &[], vec![path.to_path_buf()], generation);
+                    // 上限のため登録を見送った資料を、削除で空いた枠に入れる。
+                    self.changes != changes && self.truncated.contains(root)
                 }
             },
+        };
+        if rescan && !self.stale(generation) {
+            drop(opened);
+            let (mut done, mut total) = (0, 0);
+            if self.scan_folder(root, false, generation, &mut done, &mut total) {
+                self.emit(generation, IndexState::Ready, (0, 0), true, None);
+            }
         }
-        false
+        rescan
     }
 
     /// フォルダの変更を見張る。見張れないフォルダは、見直す一覧に入れる。
@@ -3123,6 +3127,37 @@ mod tests {
         assert_eq!(index.search(&["新しく作成".into()], 8).unwrap()[0].path, recreated);
         assert!(state.lock().unwrap().file_retry.is_empty());
         assert_eq!(index.count_folder(&root).unwrap(), 2);
+    }
+
+    // [IDX-003][IDX-035]
+    #[test]
+    fn a_retried_file_removal_frees_space_for_an_addition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let removed = root.join("a.txt");
+        let added = root.join("b.txt");
+        std::fs::write(&removed, "以前の資料").unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state, Arc::default());
+        worker.limits.max_files = 1;
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let conn = rusqlite::Connection::open(&worker.index_path).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_deletion BEFORE DELETE ON docs BEGIN SELECT RAISE(ABORT, '試験'); END;").unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        std::fs::write(&added, "新しい資料").unwrap();
+        worker.apply_changes(BTreeSet::from([removed.clone(), added.clone()]));
+        assert!(!worker.index.as_ref().unwrap().contains(&added).unwrap());
+
+        conn.execute_batch("DROP TRIGGER reject_deletion;").unwrap();
+        worker.retry_file(&root, &removed, 1);
+        let index = worker.index.as_ref().unwrap();
+        assert!(!index.contains(&removed).unwrap());
+        let hits = index.search(&["新しい資料".into()], 8).unwrap();
+        assert_eq!(hits.len(), 1, "削除で空いた枠に新しい資料を登録する");
+        assert_eq!(hits[0].path, added);
+        assert_eq!(index.count_folder(&root).unwrap(), 1);
     }
 
     // [IDX-035]
