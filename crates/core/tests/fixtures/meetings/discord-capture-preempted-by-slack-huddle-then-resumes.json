@@ -20,7 +20,8 @@
           "mode": "log",
           "room": "join",
           "roomAt": "[11/28/26, 13:22:33:760]",
-          "slackRunningBeforeJoin": true
+          "slackRunningBeforeJoin": true,
+          "huddleState": "STARTED"
         },
         "captureSessions": {
           "opened": true,

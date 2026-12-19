@@ -483,11 +483,10 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     );
 
     let mut by_log = observation(vec![], vec![]);
-    by_log.slack = Some(SlackView::log_room(
-        SlackLineKind::Join,
-        "[11/28/26, 13:22:33:760]",
-        true,
-    ));
+    by_log.slack = Some(
+        SlackView::log_room(SlackLineKind::Join, "[11/28/26, 13:22:33:760]", true)
+            .with_huddle_state("STARTED"),
+    );
     assert_eq!(
         meeting_candidates(&by_log, None),
         vec![candidate(
@@ -496,11 +495,10 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
             SignalSource::SlackLog,
         )]
     );
-    by_log.slack = Some(SlackView::log_room(
-        SlackLineKind::Join,
-        "[11/28/26, 13:22:33:760]",
-        false,
-    ));
+    by_log.slack = Some(
+        SlackView::log_room(SlackLineKind::Join, "[11/28/26, 13:22:33:760]", false)
+            .with_huddle_state("STARTED"),
+    );
     assert!(
         meeting_candidates(&by_log, None).is_empty(),
         "参加の行より前から slack.exe が動いていなければ候補にしない"

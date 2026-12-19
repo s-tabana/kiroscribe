@@ -145,6 +145,12 @@ impl SlackView {
         }
     }
 
+    /// `huddleState` の状態の名前を設定する。
+    pub fn with_huddle_state(mut self, state: impl Into<String>) -> Self {
+        self.huddle_state = Some(state.into());
+        self
+    }
+
     /// ログが見つからないため、マイクの使用で判定する。
     pub fn microphone(reason: SlackFallbackReason) -> Self {
         Self {
@@ -168,15 +174,23 @@ impl SlackView {
 
     /// 参加中か。
     ///
-    /// 参加の行があり、その時刻より前から slack.exe が動いているときは参加中。
-    /// 退出の行があっても、`huddleState` が `STARTED` で `slack_capture_active` が真のときは参加中。
-    /// 録音セッションの信号が無いとき、`STARTED` でないとき、slack.exe が動いていないときは、退出の行で参加中ではない。
+    /// 参加の行があり、その時刻より前から slack.exe が動いているときは、次のどちらかで参加中とする。
+    /// - 直近の `huddleState` が `STARTED` である（録音セッションの Active は必須にしない）。
+    /// - `huddleState` が未取得であり、`slack_capture_active` が真である。
+    ///
+    /// `STARTED` 以外の状態が観測されているときは参加中にしない。
+    /// 退出の行があるときは、参加の行の時刻より前から slack.exe が動いていて、
+    /// `huddleState` が `STARTED` で `slack_capture_active` が真のときだけ参加中とする。
     pub fn in_huddle_with_capture(&self, slack_capture_active: bool) -> bool {
         if self.mode != SlackMode::Log || !self.slack_running_before_join {
             return false;
         }
         match self.room.as_ref().map(|line| line.kind) {
-            Some(SlackLineKind::Join) => true,
+            Some(SlackLineKind::Join) => match self.huddle_state.as_deref() {
+                Some("STARTED") => true,
+                Some(_) => false,
+                None => slack_capture_active,
+            },
             Some(SlackLineKind::Leave) => {
                 slack_capture_active && self.huddle_state.as_deref() == Some("STARTED")
             }
@@ -229,7 +243,11 @@ pub struct SlackWatcher {
     room: Option<SlackKept>,
     last_line: Option<SlackKept>,
     huddle_state: Option<String>,
+    /// 直近の `huddleState` の行の時刻（UNIX ミリ秒）。時刻の無い行では `None`。
+    huddle_state_at_ms: Option<i64>,
     slack_running_before_join: bool,
+    /// 直近の `huddleState` の行の時刻より前から `slack.exe` が動いているか（時刻の無い行では真）。
+    slack_running_before_huddle_state: bool,
     /// 最後に受けた参加の行の時刻（UNIX ミリ秒）。退出では消さない。
     join_at_ms: Option<i64>,
     mic_since_ms: Option<i64>,
@@ -267,7 +285,9 @@ impl SlackWatcher {
             room: None,
             last_line: None,
             huddle_state: None,
+            huddle_state_at_ms: None,
             slack_running_before_join: false,
+            slack_running_before_huddle_state: false,
             join_at_ms: None,
             mic_since_ms: None,
         }
@@ -313,23 +333,32 @@ impl SlackWatcher {
         }
     }
 
-    /// 参加の行より前から、いま動いている slack.exe があるかを付け直す。
+    /// 参加の行と `huddleState` の行の時刻より前から、いま動いている slack.exe があるかを付け直す。
     ///
     /// 調査のたびに見る。プロセス一覧が取れない回は、動いていないものとして扱う。
+    /// Slack の再起動より前の `huddleState` は、未取得として扱う。
     fn refresh_running(&mut self, slack_started_ms: Option<i64>) {
-        let Some(join_at) = self.join_at_ms else {
-            return;
+        self.slack_running_before_join = self
+            .join_at_ms
+            .is_some_and(|join_at| slack_started_ms.is_some_and(|started| started < join_at));
+        self.slack_running_before_huddle_state = match self.huddle_state_at_ms {
+            Some(state_at) => slack_started_ms.is_some_and(|started| started < state_at),
+            None => true,
         };
-        self.slack_running_before_join = slack_started_ms.is_some_and(|started| started < join_at);
     }
 
     fn view(&self) -> SlackView {
+        let huddle_state = if self.slack_running_before_huddle_state {
+            self.huddle_state.clone()
+        } else {
+            None
+        };
         SlackView {
             mode: self.mode,
             reason: self.reason,
             room: self.room.clone(),
             last_line: self.last_line.clone(),
-            huddle_state: self.huddle_state.clone(),
+            huddle_state,
             slack_running_before_join: self.slack_running_before_join,
         }
     }
@@ -343,6 +372,12 @@ impl SlackWatcher {
             self.identity = None;
             self.offset = 0;
             self.caught_up = false;
+            self.room = None;
+            self.join_at_ms = None;
+            self.huddle_state = None;
+            self.huddle_state_at_ms = None;
+            self.slack_running_before_join = false;
+            self.slack_running_before_huddle_state = false;
         }
         let due = self
             .last_search_ms
@@ -378,15 +413,17 @@ impl SlackWatcher {
         let id = file_identity(&file)?;
         let chunk = read_until_last_newline(&file, 0)?;
         drop(file);
-        // 参加の行が今のファイルに無いときは、前のファイルも読む。
-        // 前のファイル、今のファイルの順に取り込む。退出の行は今のファイルのまま残る。
-        if !text_has_join_line(&chunk.text) {
+        // 参加の行か huddleState の行が今のファイルに無いときは、前のファイルも読む。
+        // 前のファイル、今のファイルの順に取り込む。退出の行や新しい huddleState は今のファイルのまま残る。
+        if !text_has_join_line(&chunk.text) || !text_has_huddle_state_line(&chunk.text) {
             let previous = path.with_file_name(ROTATED_FILE_NAME);
             if previous.is_file() {
                 if let Ok(previous_file) = open_shared(&previous) {
-                    let previous_chunk = read_until_last_newline(&previous_file, 0)?;
-                    drop(previous_file);
-                    self.ingest(&previous_chunk.text, flags);
+                    if file_identity(&previous_file).ok() != Some(id) {
+                        let previous_chunk = read_until_last_newline(&previous_file, 0)?;
+                        drop(previous_file);
+                        self.ingest(&previous_chunk.text, flags);
+                    }
                 }
             }
         }
@@ -470,12 +507,13 @@ impl SlackWatcher {
                 }
             },
             SlackLineKind::HuddleState => {
-                let at_text = match stamp_at_start(line) {
-                    Stamp::Present { text, .. } => Some(text),
-                    Stamp::Absent | Stamp::Malformed => None,
+                let (at_text, at_ms) = match stamp_at_start(line) {
+                    Stamp::Present { at_ms, text } => (Some(text), Some(at_ms)),
+                    Stamp::Absent | Stamp::Malformed => (None, None),
                 };
                 if let Some(name) = state_name(line) {
                     self.huddle_state = Some(name);
+                    self.huddle_state_at_ms = at_ms;
                 }
                 self.last_line = Some(SlackKept {
                     kind: SlackLineKind::HuddleState,
@@ -620,6 +658,13 @@ fn text_has_join_line(text: &str) -> bool {
             classify(line.trim_end_matches('\r')),
             Some(SlackLineKind::Join)
         )
+    })
+}
+
+fn text_has_huddle_state_line(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        let line = line.trim_end_matches('\r');
+        matches!(classify(line), Some(SlackLineKind::HuddleState)) && state_name(line).is_some()
     })
 }
 
@@ -882,6 +927,28 @@ mod tests {
         "[11/28/26, 13:22:33:760] info: [HUDDLES] (TSECRET123) sh_room_join, channelId: CSECRET456, participants: 1\n".into()
     }
 
+    fn started_join_lines() -> String {
+        format!("{}{}", state_line_named("STARTED"), join_line())
+    }
+
+    fn join_line_at(stamp: &str) -> String {
+        format!(
+            "[{stamp}] info: [HUDDLES] (TSECRET123) sh_room_join, channelId: CSECRET456, participants: 1\n"
+        )
+    }
+
+    fn leave_line_at(stamp: &str) -> String {
+        format!(
+            "[{stamp}] info: [HUDDLES] (TSECRET123) sh_room_leave, channelId: CSECRET456, participants: 0\n"
+        )
+    }
+
+    fn state_line_at(stamp: &str, name: &str) -> String {
+        format!(
+            "[{stamp}] info: [HUDDLES] updateActiveHuddleReference huddleState {name}, substate OTHER\n"
+        )
+    }
+
     fn leave_line() -> String {
         "[11/28/26, 13:40:26:408] info: [HUDDLES] (TSECRET123) sh_room_leave, channelId: CSECRET456, participants: 0\n".into()
     }
@@ -910,7 +977,7 @@ mod tests {
     #[test]
     fn join_and_leave_lines_keep_only_the_kind_and_the_time() {
         let folder = dir();
-        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), started_join_lines()).unwrap();
         let mut slack = watcher(folder.path());
         let update = slack.poll(0, false, Some(0));
         assert!(update.view.in_huddle());
@@ -934,7 +1001,7 @@ mod tests {
 
         fs::write(
             folder.path().join(LOG_FILE_NAME),
-            format!("{}{}", join_line(), leave_line()),
+            format!("{}{}", started_join_lines(), leave_line()),
         )
         .unwrap();
         let mut again = watcher(folder.path());
@@ -949,11 +1016,12 @@ mod tests {
     #[test]
     fn a_join_without_an_earlier_slack_process_is_not_a_huddle() {
         let folder = dir();
-        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), started_join_lines()).unwrap();
         let mut slack = watcher(folder.path());
         let late = slack.poll(0, false, Some(i64::MAX));
         assert!(!late.view.in_huddle());
         assert!(!late.view.slack_running_before_join);
+        assert_eq!(late.view.huddle_state, None);
         assert_eq!(late.view.mode, SlackMode::Log);
 
         let mut missing = watcher(folder.path());
@@ -977,24 +1045,24 @@ mod tests {
     #[test]
     fn startup_reads_the_tail_and_the_previous_file_and_later_reads_continue() {
         let folder = dir();
-        fs::write(folder.path().join(ROTATED_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(ROTATED_FILE_NAME), started_join_lines()).unwrap();
         fs::write(folder.path().join(LOG_FILE_NAME), "info: ready\n").unwrap();
         let mut slack = watcher(folder.path());
         assert!(
             slack.poll(0, false, Some(0)).view.in_huddle(),
-            "前のファイルの参加を使う"
+            "前のファイルの参加と STARTED を使う"
         );
 
         let current = folder.path().join(LOG_FILE_NAME);
         fs::write(folder.path().join(ROTATED_FILE_NAME), leave_line()).unwrap();
-        fs::write(&current, join_line()).unwrap();
+        fs::write(&current, started_join_lines()).unwrap();
         let mut fresh = watcher(folder.path());
         assert!(
             fresh.poll(0, false, Some(0)).view.in_huddle(),
-            "今のファイルに参加があれば、前のファイルは見ない"
+            "今のファイルに参加と huddleState があれば、前のファイルは見ない"
         );
 
-        let mut extra = join_line();
+        let mut extra = started_join_lines();
         extra.push_str(&leave_line());
         fs::write(&current, &extra).unwrap();
         fs::rename(&current, folder.path().join(ROTATED_FILE_NAME)).unwrap();
@@ -1067,7 +1135,7 @@ mod tests {
             Some(SlackFallbackReason::NotFound)
         );
         assert!(missing.view.uses_microphone());
-        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), started_join_lines()).unwrap();
         let soon = slack.poll(1_000, false, Some(0));
         assert!(
             soon.view.uses_microphone(),
@@ -1097,7 +1165,7 @@ mod tests {
         }
         fs::write(&older, leave_line()).unwrap();
         fs::write(&newer, "info: ready\n").unwrap();
-        fs::write(&regular, join_line()).unwrap();
+        fs::write(&regular, started_join_lines()).unwrap();
         // Windows では、読み取り専用で開いたファイルの更新時刻を変えられない。
         let touch = |path: &Path, secs: u64| {
             std::fs::OpenOptions::new()
@@ -1146,7 +1214,7 @@ mod tests {
 
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(join_line().as_bytes()).unwrap();
+        file.write_all(started_join_lines().as_bytes()).unwrap();
         drop(file);
         let back = broken.poll(2_000, false, Some(0));
         assert!(back.returned_to_log);
@@ -1165,7 +1233,7 @@ mod tests {
             Some(SlackFallbackReason::MicWhileIdle)
         );
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(join_line().as_bytes()).unwrap();
+        file.write_all(started_join_lines().as_bytes()).unwrap();
         drop(file);
         let returned = idle.poll(MIC_FALLBACK_MS + 2_000, false, Some(0));
         assert!(returned.returned_to_log);
@@ -1208,7 +1276,7 @@ mod tests {
     fn a_leave_line_keeps_the_huddle_only_while_started_and_capturing() {
         let folder = dir();
         let log = folder.path().join(LOG_FILE_NAME);
-        fs::write(&log, join_line()).unwrap();
+        fs::write(&log, started_join_lines()).unwrap();
         let mut slack = watcher(folder.path());
         assert!(slack.poll(0, false, Some(0)).view.in_huddle());
 
@@ -1267,7 +1335,7 @@ mod tests {
     #[test]
     fn a_stopped_slack_process_ends_the_huddle_without_a_leave_line() {
         let folder = dir();
-        fs::write(folder.path().join(LOG_FILE_NAME), join_line()).unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), started_join_lines()).unwrap();
         let mut slack = watcher(folder.path());
         assert!(slack.poll(0, false, Some(0)).view.in_huddle());
 
@@ -1281,6 +1349,170 @@ mod tests {
         let restarted = slack.poll(6_000, false, Some(i64::MAX));
         assert!(!restarted.view.in_huddle());
         assert!(!restarted.view.slack_running_before_join);
+    }
+
+    /// 本人が未参加のまま他人の参加の行だけが出た場合（NOT_STARTED・PENDING・ENDING・SURVEY・未取得）は
+    /// 候補にしない。後から本人が参加して STARTED になれば候補になり、本人退出後に他人の参加の行が出ても
+    /// 候補にしない。huddleState が未取得の参加の行は、slack.exe の録音セッションが Active のときだけ候補にする。
+    // [MTG-050][MTG-053]
+    #[test]
+    fn other_joins_and_missing_huddle_state_follow_local_huddle_state() {
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+
+        // 1. huddleState が未取得（None）の参加の行: 録音セッションが非 Active なら候補にしない、Active なら候補にする。
+        fs::write(&log, join_line_at("11/28/26, 09:30:01:000")).unwrap();
+        let mut slack = watcher(folder.path());
+        let no_state_idle = slack.poll_with_capture(0, false, Some(0), false);
+        assert_eq!(no_state_idle.view.huddle_state, None);
+        assert!(!no_state_idle.view.in_huddle_with_capture(false));
+        assert!(no_state_idle.view.in_huddle_with_capture(true));
+
+        // 2. NOT_STARTED や PENDING が観測されている間の他人の参加の行は、録音セッションが Active でも候補にしない。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_at("11/28/26, 09:30:05:000", "NOT_STARTED").as_bytes())
+            .unwrap();
+        file.write_all(join_line_at("11/28/26, 09:30:06:000").as_bytes())
+            .unwrap();
+        drop(file);
+        let not_started = slack.poll_with_capture(2_000, false, Some(0), true);
+        assert_eq!(not_started.view.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert!(!not_started.view.in_huddle_with_capture(false));
+        assert!(!not_started.view.in_huddle_with_capture(true));
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_at("11/28/26, 09:30:10:000", "PENDING").as_bytes())
+            .unwrap();
+        drop(file);
+        let pending = slack.poll_with_capture(4_000, false, Some(0), true);
+        assert_eq!(pending.view.huddle_state.as_deref(), Some("PENDING"));
+        assert!(!pending.view.in_huddle_with_capture(true));
+
+        // 3. 後から本人が参加して STARTED になると、録音セッションが非 Active でも候補になる。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_at("11/28/26, 09:30:15:000", "STARTED").as_bytes())
+            .unwrap();
+        file.write_all(join_line_at("11/28/26, 09:30:16:000").as_bytes())
+            .unwrap();
+        drop(file);
+        let joined = slack.poll_with_capture(6_000, false, Some(0), false);
+        assert!(joined.view.in_huddle_with_capture(false));
+
+        // 4. 本人の退出（SURVEY / NOT_STARTED + leave）のあとに他人の参加の行が出ても候補にしない。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_at("11/28/26, 10:00:00:000", "SURVEY").as_bytes())
+            .unwrap();
+        file.write_all(leave_line_at("11/28/26, 10:00:01:000").as_bytes())
+            .unwrap();
+        file.write_all(join_line_at("11/28/26, 10:05:00:000").as_bytes())
+            .unwrap();
+        drop(file);
+        let after_leave = slack.poll_with_capture(8_000, false, Some(0), false);
+        assert_eq!(after_leave.view.room.as_ref().unwrap().kind, SlackLineKind::Join);
+        assert_eq!(after_leave.view.huddle_state.as_deref(), Some("SURVEY"));
+        assert!(!after_leave.view.in_huddle_with_capture(false));
+        assert!(!after_leave.view.in_huddle_with_capture(true));
+        assert_no_secrets(&after_leave.view);
+    }
+
+    /// Slack の再起動より前の huddleState は未取得（None）として扱う。
+    /// 再起動前に古い STARTED が残っていても、再起動後の他人の参加の行だけでは候補にしない。
+    /// 再起動後に録音セッションが Active なら未取得の補完で候補にし、新しい STARTED が来れば録音セッション無しでも候補にする。
+    // [MTG-050][MTG-053]
+    #[test]
+    fn stale_huddle_state_before_slack_restart_is_treated_as_missing() {
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut content = state_line_at("11/28/26, 10:00:00:000", "STARTED");
+        content.push_str(&join_line_at("11/28/26, 10:00:01:000"));
+        fs::write(&log, content).unwrap();
+
+        let restart_ms = parse_stamp("11/28/26, 10:15:00:000").unwrap();
+        let mut slack = watcher(folder.path());
+        assert!(slack.poll(0, false, Some(0)).view.in_huddle());
+
+        // Slack が再起動し、その後に他人の参加の行が出た。古い STARTED は再起動より前なので未取得扱い。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(join_line_at("11/28/26, 11:00:00:000").as_bytes())
+            .unwrap();
+        drop(file);
+        let after_restart = slack.poll_with_capture(2_000, false, Some(restart_ms), false);
+        assert!(after_restart.view.slack_running_before_join);
+        assert_eq!(
+            after_restart.view.huddle_state, None,
+            "再起動より前の huddleState は未取得として扱う"
+        );
+        assert!(
+            !after_restart.view.in_huddle_with_capture(false),
+            "古い STARTED と他人の参加の行だけでは候補にしない"
+        );
+        assert!(
+            after_restart.view.in_huddle_with_capture(true),
+            "未取得扱いのため、録音セッションが Active なら候補にする"
+        );
+
+        // 再起動後に新しい STARTED が出れば、録音セッション無しでも候補になる。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(state_line_at("11/28/26, 11:05:00:000", "STARTED").as_bytes())
+            .unwrap();
+        drop(file);
+        let fresh_started = slack.poll_with_capture(4_000, false, Some(restart_ms), false);
+        assert_eq!(fresh_started.view.huddle_state.as_deref(), Some("STARTED"));
+        assert!(fresh_started.view.in_huddle_with_capture(false));
+    }
+
+    /// 起動時は、今のファイルに参加の行か huddleState のどちらかが無いとき 1 つ前のファイルも読む。
+    /// 今のファイルに両方あるときは 1 つ前のファイルを読まない。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn catch_up_reads_previous_file_when_either_join_or_huddle_state_is_missing() {
+        let folder = dir();
+        // 1. 前のファイルに STARTED、今のファイルに他人の参加の行だけ → 前の STARTED を引き継ぐ
+        let mut prev = join_line_at("11/28/26, 10:00:00:000");
+        prev.push_str(&state_line_at("11/28/26, 10:00:01:000", "STARTED"));
+        fs::write(folder.path().join(ROTATED_FILE_NAME), prev).unwrap();
+        fs::write(
+            folder.path().join(LOG_FILE_NAME),
+            join_line_at("11/28/26, 10:05:00:000"),
+        )
+        .unwrap();
+        let mut w1 = watcher(folder.path());
+        let v1 = w1.poll(0, false, Some(0)).view;
+        assert_eq!(v1.huddle_state.as_deref(), Some("STARTED"));
+        assert!(v1.in_huddle());
+
+        // 2. 前のファイルに NOT_STARTED、今のファイルに他人の参加の行だけ → 前の NOT_STARTED を引き継ぎ候補にしない
+        let mut prev_idle = join_line_at("11/28/26, 10:00:00:000");
+        prev_idle.push_str(&leave_line_at("11/28/26, 10:02:00:000"));
+        prev_idle.push_str(&state_line_at("11/28/26, 10:02:01:000", "NOT_STARTED"));
+        fs::write(folder.path().join(ROTATED_FILE_NAME), prev_idle).unwrap();
+        fs::write(
+            folder.path().join(LOG_FILE_NAME),
+            join_line_at("11/28/26, 10:05:00:000"),
+        )
+        .unwrap();
+        let mut w2 = watcher(folder.path());
+        let v2 = w2.poll_with_capture(0, false, Some(0), true).view;
+        assert_eq!(v2.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert!(!v2.in_huddle_with_capture(true));
+
+        // 3. 今のファイルに参加の行と huddleState の両方があるときは前のファイルを読まない
+        // （前のファイルに壊れた時刻の行があっても、マイク判定へ切り替わらないことで確かめる）
+        fs::write(
+            folder.path().join(ROTATED_FILE_NAME),
+            "[HUDDLES] sh_room_join, channelId: C1, participants: 1\n",
+        )
+        .unwrap();
+        fs::write(folder.path().join(LOG_FILE_NAME), started_join_lines()).unwrap();
+        let mut w3 = watcher(folder.path());
+        let u3 = w3.poll(0, false, Some(0));
+        assert_eq!(u3.view.mode, SlackMode::Log);
+        assert!(u3.switched_to_microphone.is_none());
+        assert!(u3.view.in_huddle());
     }
 
     /// ログの読み取りは PC の中だけ行い、通信の部品を使わない。

@@ -1086,11 +1086,14 @@ fn slack_huddle_preempts_unrecorded_capture_only_discord_but_not_recorded_one() 
     let discord_active = discord_capture_observation("active");
     let discord_inactive = discord_capture_observation("inactive");
     let slack_with_discord = Observation {
-        slack: Some(kiroscribe_core::slack_log::SlackView::log_room(
-            kiroscribe_core::slack_log::SlackLineKind::Join,
-            "[11/28/26, 13:22:33:760]",
-            true,
-        )),
+        slack: Some(
+            kiroscribe_core::slack_log::SlackView::log_room(
+                kiroscribe_core::slack_log::SlackLineKind::Join,
+                "[11/28/26, 13:22:33:760]",
+                true,
+            )
+            .with_huddle_state("STARTED"),
+        ),
         ..discord_active.clone()
     };
 
@@ -1336,12 +1339,19 @@ fn browser_meeting_preempts_unrecorded_capture_only_discord_but_not_recorded_one
 }
 
 fn slack_with_discord_capture(kind: kiroscribe_core::slack_log::SlackLineKind, state: &str) -> Observation {
+    let huddle_state = match kind {
+        kiroscribe_core::slack_log::SlackLineKind::Join => "STARTED",
+        _ => "NOT_STARTED",
+    };
     Observation {
-        slack: Some(kiroscribe_core::slack_log::SlackView::log_room(
-            kind,
-            "[11/28/26, 13:22:33:760]",
-            true,
-        )),
+        slack: Some(
+            kiroscribe_core::slack_log::SlackView::log_room(
+                kind,
+                "[11/28/26, 13:22:33:760]",
+                true,
+            )
+            .with_huddle_state(huddle_state),
+        ),
         ..discord_capture_observation(state)
     }
 }
@@ -1496,11 +1506,14 @@ fn capture_only_suppression_handles_grace_switch_session_end_toggle_and_quit() {
     let slack_join_discord_inactive = slack_with_discord_capture(SlackLineKind::Join, "inactive");
     let slack_leave_discord_active = slack_with_discord_capture(SlackLineKind::Leave, "active");
     let slack_join_capture_failed = Observation {
-        slack: Some(kiroscribe_core::slack_log::SlackView::log_room(
-            SlackLineKind::Join,
-            "[11/28/26, 13:22:33:760]",
-            true,
-        )),
+        slack: Some(
+            kiroscribe_core::slack_log::SlackView::log_room(
+                SlackLineKind::Join,
+                "[11/28/26, 13:22:33:760]",
+                true,
+            )
+            .with_huddle_state("STARTED"),
+        ),
         capture: Some(CaptureSignal::failed()),
         ..Observation::default()
     };
