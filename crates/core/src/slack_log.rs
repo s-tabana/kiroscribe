@@ -759,20 +759,24 @@ impl SlackWatcher {
     /// ログを読めたら、ログの不在によるマイクでの判定をやめる。
     /// `slack.exe` が動いていて、どのログにも対応する起動時刻を読めない間は、マイクでの判定を保つ。
     fn refresh_not_found(&mut self, read: &[(usize, Rows)], poll: &mut Poll) {
-        let in_use = |log: &&SlackLog| self.is_in_use(log, poll.processes);
         let missing = !self.is_not_found_fallback() && !self.has_log(poll);
         if self.logs.is_empty() || missing {
             self.switch_to_mic(SlackFallbackReason::NotFound, poll);
             return;
         }
-        let mut read = read
+        let read: Vec<_> = read
             .iter()
-            .map(|(index, _)| &self.logs[*index])
-            .filter(in_use)
-            .peekable();
-        if self.is_not_found_fallback() && read.peek().is_some() {
-            let readable =
-                read.any(|log| self.started_ms(log, poll.now_ms, poll.processes).is_some());
+            .map(|(index, rows)| (&self.logs[*index], rows.first))
+            .filter(|(log, _)| self.is_in_use(log, poll.processes))
+            .collect();
+        if self.is_not_found_fallback() && !read.is_empty() {
+            let readable = read
+                .iter()
+                .any(|(log, _)| self.started_ms(log, poll.now_ms, poll.processes).is_some());
+            // 読んでいたログに Slack が書き始めた場合だけ、マイクの継続時間を引き継ぐ。
+            if read.iter().all(|(_, first)| *first) {
+                self.mic_since_ms = None;
+            }
             if poll.processes.is_empty() || readable {
                 self.return_to_log();
             } else {
@@ -856,10 +860,7 @@ impl SlackWatcher {
     ///
     /// Slack が動いていないときと、どの Slack のプロセスか分からないときは、更新の時刻が最も新しいログとする。
     fn is_in_use(&self, log: &SlackLog, processes: &[SlackProcess]) -> bool {
-        let Some(owner) = log.install.as_ref() else {
-            return true;
-        };
-        if processes.iter().any(|process| self.writes(process, log)) {
+        if log.install.is_none() || processes.iter().any(|process| self.writes(process, log)) {
             return true;
         }
         (processes.is_empty() || processes.iter().any(|p| p.install.is_none()))
@@ -1087,12 +1088,13 @@ impl SlackWatcher {
     }
 
     fn consider_mic(&mut self, in_huddle: bool, poll: &mut Poll) {
-        if self.mode != SlackMode::Log || in_huddle || !poll.slack_mic {
+        let waiting = self.is_not_found_fallback() && !self.logs.is_empty();
+        if !(self.mode == SlackMode::Log || waiting) || in_huddle || !poll.slack_mic {
             self.mic_since_ms = None;
             return;
         }
         let since = *self.mic_since_ms.get_or_insert(poll.now_ms);
-        if poll.now_ms.saturating_sub(since) >= MIC_FALLBACK_MS {
+        if !waiting && poll.now_ms.saturating_sub(since) >= MIC_FALLBACK_MS {
             self.switch_to_mic(SlackFallbackReason::MicWhileIdle, poll);
         }
     }
@@ -4224,6 +4226,23 @@ mod tests {
             s.to(260);
             assert_eq!(s.events, [(16, true), (220, false)], "store={store}");
         }
+    }
+
+    // [MTG-049][MTG-052]
+    /// 専用のログが無い Store 版の起動の直後に Kiroscribe を起動しても、マイクの継続時間は変わらない。
+    #[test]
+    fn the_mic_timer_starts_before_a_launched_slack_writes_its_first_row() {
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.running.push((Some(STORE_EXE), Some(-1)));
+        s.mic = true;
+        s.to(0);
+        s.write(REGULAR, &[]);
+        s.to(58);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(60);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
     }
 
     // [MTG-049][MTG-052]
