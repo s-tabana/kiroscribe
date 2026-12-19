@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use kiroscribe_core::transcript::Speaker;
 use serde_json::{json, Value};
+use tauri::Manager;
 
 use super::super::fixture::{wait_until, ClaudeReply, Harness, ANTHROPIC_KEY};
+use crate::ai::AiState;
 
 fn set_reply(h: &Harness, reply: ClaudeReply) {
     *h.fixture.api.claude.lock().unwrap() = reply;
@@ -267,4 +269,27 @@ fn minutes_of_a_resumed_note_are_split_by_round() {
     h.ok("enhance_note", json!({ "noteId": plain }));
     let single = message(&h.claude_requests().pop().unwrap());
     assert!(!single.contains("回に分けて録音") && !single.contains("回目の録音"), "{single}");
+}
+
+/// 議事録の作成と AI チャットは共有 HTTP クライアントを使い回し、モデルや API キーの変更は次回から反映する。
+#[test]
+fn ai_commands_reuse_http_client_and_reflect_model_and_key_changes() {
+    let h = Harness::new();
+    assert!(!h.app.state::<AiState>().http_client_initialized_for_test());
+
+    let note = h.note("共有クライアント確認", "- メモ");
+    set_reply(&h, ClaudeReply::text(&["# 共有クライアント確認\n\n本文"]));
+    h.ok("enhance_note", json!({ "noteId": note }));
+    assert!(h.app.state::<AiState>().http_client_initialized_for_test());
+
+    h.save_settings(|settings| settings.claude_model = "claude-sonnet-5-5".into());
+    h.ok("set_api_key", json!({ "provider": "anthropic", "value": "sk-ant-updated" }));
+
+    set_reply(&h, ClaudeReply::text(&["変更後の回答です。"]));
+    h.ok("send_chat_message", json!({ "noteId": note, "content": "確認" }));
+    let requests = h.requests("/anthropic/v1/messages");
+    let last = requests.last().unwrap();
+    assert_eq!(last.headers.get("x-api-key").unwrap(), "sk-ant-updated");
+    let body = h.claude_requests().pop().unwrap();
+    assert_eq!(body["model"], "claude-sonnet-5-5");
 }

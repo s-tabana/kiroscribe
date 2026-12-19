@@ -14,7 +14,7 @@ const MIN: i64 = 60_000;
 
 impl Harness {
     /// 確かめる処理を 1 回進める（`now` は、その回の時刻）。
-    fn check_at(&self, now: i64) {
+    pub(super) fn check_at(&self, now: i64) {
         let handle = self.app.handle().clone();
         tauri::async_runtime::block_on(async move { crate::recording_check::tick(&handle, now).await });
     }
@@ -47,7 +47,7 @@ impl Harness {
     }
 
     /// いま出している確認に答える。
-    fn answer(&self, note: &str, keep: bool) -> Value {
+    pub(super) fn answer(&self, note: &str, keep: bool) -> Value {
         let deadline = self.deadline();
         self.answer_to(note, deadline, keep)
     }

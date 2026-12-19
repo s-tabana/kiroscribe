@@ -31,6 +31,7 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
     let _submission = state.log_submission.try_lock()
         .map_err(|_| CommandError("デバッグ用のログを提出しています。完了するまでお待ちください".into()))?;
     let intake = log_submit::intake()?;
+    let client = log_submit::client()?;
     let client_id = log_submit::client_id(&state.db())?;
 
     let bundler = app.clone();
@@ -51,7 +52,7 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
     });
     let version = app.package_info().version.to_string();
     let result = log_submit::submit_logs_detailed(
-        &log_submit::client(),
+        &client,
         &intake,
         &version,
         &client_id,
