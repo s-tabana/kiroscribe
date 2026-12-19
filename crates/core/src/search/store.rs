@@ -229,7 +229,7 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
         None => epochs.push((key, 1)),
     }
     #[cfg(all(test, unix))]
-    if test_hooks::DENY_REMOVAL_ONCE.take() {
+    if test_hooks::DENY_REMOVAL_ONCE.take() || test_hooks::DENY_REMOVAL.get() {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     let mut result = Ok(());
@@ -250,6 +250,8 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        #[cfg(unix)]
+        pub(crate) static DENY_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(unix)]
         pub(crate) static DENY_REMOVAL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static OPEN_WAITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
