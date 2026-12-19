@@ -6724,4 +6724,28 @@ mod tests {
             }
         }
     }
+    // [MTG-050]
+    /// 共有の参加を終えた行より後の `STARTED` の行は、Slack の再起動より前なら、未取得のままにする。
+    #[test]
+    fn a_started_row_after_the_end_of_a_shared_huddle_is_not_used_after_a_relaunch() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(60);
+        // 前に探した時刻（60 秒）より前の時刻の行を、62 秒に見つける。Store 版は 61 秒に起動し直した。
+        for (at_ms, row) in [
+            (59_500, "huddleState NOT_STARTED,"),
+            (59_800, "huddleState STARTED,"),
+        ] {
+            append(&s, STORE, LOG_FILE_NAME, &(row_at(&s, at_ms, row) + "\n"));
+        }
+        s.running[1].1 = Some(61);
+        s.to(62);
+        s.exit(REGULAR);
+        s.to(100);
+        s.write(STORE, &[("sh_room_join,", 100)]);
+        s.to(140);
+        assert_eq!(s.events, [(8, true), (80, false)]);
+    }
 }
