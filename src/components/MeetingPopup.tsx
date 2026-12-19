@@ -203,6 +203,7 @@ export function MeetingPopup() {
             <span className="rec-dot is-live" aria-hidden="true" />
             自動で録音・文字起こしを始めました
             {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsedMs(status, now))}</strong>}
+            {payload.captureOnly && <span>通話を抜けたら停止を押してください</span>}
           </p>
           <div className="popup-actions">
             <button type="button" className="button" onClick={() => void backend.openNoteFromPopup(payload.noteId, false)}>

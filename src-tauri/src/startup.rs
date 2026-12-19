@@ -19,6 +19,7 @@ pub struct Opened {
     pub db: Database,
     pub settings: Settings,
     pub secrets: Box<dyn SecretStore>,
+    pub settings_migration_error: Option<ErrorDiagnostic>,
 }
 
 /// 起動時の失敗。利用者向けダイアログの文と、パスや外部エラー文を含まないログ用の構造化情報を分けて持つ。
@@ -80,13 +81,22 @@ pub fn open_data(data_dir: &Path) -> Result<Opened, StartupFailure> {
         file: Some(AppFixedFile::KiroscribeDb),
         diagnostic: ErrorDiagnostic::from_core(&err),
     })?;
-    let settings = db.load_settings().map_err(|err| StartupFailure {
-        user_message: format!("設定を読み込めませんでした: {err}"),
-        op: StartupOp::SettingsLoad,
-        target: StartupTarget::Settings,
-        file: None,
-        diagnostic: ErrorDiagnostic::from_core(&err),
-    })?;
+    let (settings, migration_error) =
+        db.load_settings_with_migration_error()
+            .map_err(|err| StartupFailure {
+                user_message: format!("設定を読み込めませんでした: {err}"),
+                op: StartupOp::SettingsLoad,
+                target: StartupTarget::Settings,
+                file: None,
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            })?;
+    let settings_migration_error = migration_error.map(|err| {
+        eprintln!(
+            "文字起こしのモデルを {} へ移して保存できませんでした。次に設定を保存するときに書き込みます: {err}",
+            kiroscribe_core::settings::DEFAULT_TRANSCRIPTION_MODEL
+        );
+        ErrorDiagnostic::from_core(&err)
+    });
     let secrets = platform_store(data_dir).map_err(|err| StartupFailure {
         user_message: format!("API キーの保存先を開けませんでした: {err}"),
         op: StartupOp::SecretStoreOpen,
@@ -100,7 +110,12 @@ pub fn open_data(data_dir: &Path) -> Result<Opened, StartupFailure> {
             eprintln!("以前の Kiroku の API キーを引き継げませんでした: {err}");
         }
     }
-    Ok(Opened { db, settings, secrets })
+    Ok(Opened {
+        db,
+        settings,
+        secrets,
+        settings_migration_error,
+    })
 }
 
 /// 起動できなかったことを知らせるダイアログの題名。
