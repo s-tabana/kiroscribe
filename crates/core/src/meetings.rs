@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
-use crate::slack_log::SlackView;
+use crate::slack_log::{SlackLogLocation, SlackMic, SlackView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1187,11 +1187,26 @@ fn slack_log_candidate(
         })
 }
 
-/// Slack（slack.exe、または Store 版・MSIX 版のパッケージ名）がマイクを使っている。
-pub fn slack_mic_in_use(observation: &Observation, own_exe: Option<&str>) -> bool {
-    active_mic_users(observation, own_exe)
-        .iter()
-        .any(|user| desktop_app(&user.id) == Some(MeetingApp::SlackHuddle))
+/// 使用中のマイクの記録から Slack の種類だけを取り出す。
+pub fn slack_mic_usage(observation: &Observation, own_exe: Option<&str>) -> SlackMic {
+    let mut usage = SlackMic::Off;
+    for user in active_mic_users(observation, own_exe) {
+        if desktop_app(&user.id) != Some(MeetingApp::SlackHuddle) {
+            continue;
+        }
+        let location = if exe_name(&user.id) == "slack.exe" {
+            SlackLogLocation::Regular
+        } else if user.id.to_ascii_lowercase().starts_with("91750d7e.slack_") {
+            SlackLogLocation::Store
+        } else {
+            SlackLogLocation::Msix
+        };
+        if usage != SlackMic::Off && usage != SlackMic::Only(location) {
+            return SlackMic::Unspecified;
+        }
+        usage = SlackMic::Only(location);
+    }
+    usage
 }
 
 /// Zoom の会議の窓があるとき、Zoom の候補を 1 つ返す。識別はマイクの使用と同じアプリ。
@@ -2157,6 +2172,28 @@ pub mod windows_observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [MTG-050]
+    #[test]
+    fn slack_mic_distinguishes_installs_and_ignores_inactive_users() {
+        let regular = r"C:\Apps\Slack\Slack.exe";
+        let store = "91750D7E.Slack_test";
+        let msix = "com.tinyspeck.slackdesktop_test";
+        let usage = |ids: &[&str]| {
+            let mut obs = Observation::default();
+            obs.mic_users.push(mic(regular, false));
+            obs.mic_users.extend(ids.iter().map(|id| mic(id, true)));
+            slack_mic_usage(&obs, None)
+        };
+        assert_eq!(usage(&["zoom.exe"]), SlackMic::Off);
+        assert_eq!(
+            usage(&[regular, regular]),
+            SlackMic::Only(SlackLogLocation::Regular)
+        );
+        assert_eq!(usage(&[store]), SlackMic::Only(SlackLogLocation::Store));
+        assert_eq!(usage(&[msix]), SlackMic::Only(SlackLogLocation::Msix));
+        assert_eq!(usage(&[store, regular]), SlackMic::Unspecified);
+    }
 
     fn mic(id: &str, in_use: bool) -> MicUser {
         MicUser {

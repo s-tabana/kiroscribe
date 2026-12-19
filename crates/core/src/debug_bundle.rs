@@ -839,6 +839,50 @@ mod tests {
         );
     }
 
+    // [LOG-005][LOG-009][MTG-052]
+    #[test]
+    fn slack_fallback_reasons_survive_bundle_validation_and_replay() {
+        use crate::meeting_record::{load_record, replay};
+        use crate::slack_log::{SlackFallbackReason, SlackView};
+
+        for reason in [
+            SlackFallbackReason::NotFound,
+            SlackFallbackReason::StartUnavailable,
+        ] {
+            let line = serde_json::json!({
+                "v": 2, "at": "2026-12-06T12:00:03.000+09:00", "level": "info",
+                "source": "app", "event": "meeting.slack.switched",
+                "fields": {"mode": "microphone", "reason": reason.name()}
+            });
+            let cleaned: Value =
+                serde_json::from_slice(&log_for_bundle(line.to_string().as_bytes())).unwrap();
+            assert_eq!(cleaned["fields"], line["fields"]);
+
+            let mut recorder = MeetingRecorder::default();
+            recorder.record(
+                0,
+                &Observation {
+                    slack: Some(SlackView::microphone(reason)),
+                    ..Observation::default()
+                },
+                None,
+            );
+            let record = recorder.export("0.5.11", None).redacted();
+            let loaded = load_record(&serde_json::to_string(&record).unwrap()).unwrap();
+            assert_eq!(
+                loaded.entries[0]
+                    .signals
+                    .slack
+                    .as_ref()
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some(reason.name())
+            );
+            assert!(replay(&loaded).unwrap().is_empty());
+        }
+    }
+
     /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
     // [LOG-005][LOG-009][LOG-011][MTG-049]
     #[test]

@@ -19,7 +19,7 @@ use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
     active_capture_apps, diagnose, exe_name, observe_detailed, slack_exe_capture_active,
-    slack_mic_in_use, CaptureSignal, MeetingApp, MeetingEvent, MeetingTracker, Observation,
+    slack_mic_usage, CaptureSignal, MeetingApp, MeetingEvent, MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -826,7 +826,7 @@ pub fn spawn(app: AppHandle) {
                         let reading = current_reading();
                         let update = slack.poll_with_processes(
                             now,
-                            slack_mic_in_use(&observation, own_exe.as_deref()),
+                            slack_mic_usage(&observation, own_exe.as_deref()),
                             &slack_processes(),
                             slack_exe_capture_active(reading.as_ref().map(|(signal, _)| signal)),
                         );
