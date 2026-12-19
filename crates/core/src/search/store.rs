@@ -236,6 +236,11 @@ fn is_corrupt(err: &crate::CoreError) -> bool {
 }
 
 impl SearchIndex {
+    #[cfg(test)]
+    pub(super) fn set_query_only(&self, enabled: bool) {
+        self.conn.pragma_update(None, "query_only", enabled).unwrap();
+    }
+
     /// 索引を開く（なければ作る）。壊れている（SQLite のファイルでない・中身の検査に通らない）ときだけ、ファイルを消して作り直す。
     /// 書き込みのロック・容量不足・版の移行の失敗など、壊れていると確かめられない失敗では、ファイルを残してエラーにする
     /// （接続していないドライブの資料など、読み直せない行を消さないように。呼び出し側が、あとで開き直す）。

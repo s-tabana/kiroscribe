@@ -2198,7 +2198,10 @@ impl LogEvent {
             }
             Self::IndexFileWriteFailed { op, diagnostic } => {
                 fields.insert("op".into(), json!(op));
-                insert_diagnostic(&mut fields, "kind", diagnostic);
+                fields.insert("kind".into(), json!(diagnostic.kind));
+                if let Some(code) = diagnostic.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
             }
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
@@ -2906,7 +2909,8 @@ fn validate_event_fields(
         }
         "companion.index.write_failed" => {
             copy_typed::<IndexFileOp>(raw, &mut out, "op");
-            copy_diagnostic(raw, &mut out, "kind");
+            copy_typed::<ErrorKind>(raw, &mut out, "kind");
+            copy_i32(raw, &mut out, "sqliteCode");
         }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
@@ -3862,6 +3866,32 @@ mod tests {
             false,
         );
         assert_eq!(Value::Object(missing_unknown_event), json!({ "hadPanic": false }));
+    }
+
+    // [LOG-009][LOG-012][IDX-035]
+    #[test]
+    fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
+        for (op, name) in [(IndexFileOp::Upsert, "upsert"), (IndexFileOp::Remove, "remove")] {
+            let event = LogEvent::IndexFileWriteFailed {
+                op,
+                diagnostic: ErrorDiagnostic {
+                    sqlite_code: Some(13),
+                    os_error: Some(5),
+                    ..ErrorDiagnostic::new(ErrorKind::DiskFull)
+                },
+            };
+            let key = event.event_name();
+            assert_eq!(key, "companion.index.write_failed");
+            assert!(is_known_event(key));
+            let expected = json!({ "op": name, "kind": "diskFull", "sqliteCode": 13 });
+            let mut fields = event.into_fields();
+            assert_eq!(fields, *expected.as_object().unwrap());
+            fields.insert("path".into(), json!("sample/file.txt"));
+            fields.insert("body".into(), json!("資料の本文"));
+            fields.insert("osError".into(), json!(5));
+            fields.insert("status".into(), json!(500));
+            assert_eq!(Value::Object(validate_event_fields(key, &fields, false)), expected);
+        }
     }
 
     /// 相棒のウィンドウのログは状態・きっかけ・件数・失敗分類・保護結果だけを通し、

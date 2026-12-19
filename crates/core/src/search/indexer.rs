@@ -397,6 +397,7 @@ impl Worker {
             last_retry: Instant::now(),
             last_note_retry: Instant::now(),
             last_file_retry: Instant::now(),
+            file_writes_paused_at: None,
             last_reopen: Instant::now(),
             reopen_pending: false,
             // 前回の起動で、索引を検索から外せないまま終わっていたら、消し終えるまで検索せずに消し直す
@@ -764,6 +765,8 @@ struct Worker {
     last_retry: Instant,
     last_note_retry: Instant,
     last_file_retry: Instant,
+    /// 索引全体に書き込めなかったときのフォルダと資料。次の再試行まで本文を読まない。
+    file_writes_paused_at: Option<(PathBuf, PathBuf)>,
     last_reopen: Instant,
     /// 索引を開けなかった（書き込みのロック・容量不足・版の移行の失敗など。壊れてはいない）。開き直す間隔で開き直し、
     /// 開けたら一覧と照らし合わせて読み直す（ファイルは消さない）
@@ -867,6 +870,12 @@ enum Erasure {
 /// 索引に入れる中身を読む。クラウドにだけあるファイルは、ダウンロードさせないよう読まない（読む直前にも確かめる）。
 /// 探すフォルダ `root` の中に、リンクをたどらずに届かなくなっていたら None（索引に入れない）。
 fn read_content(root: &Root, file: &FileEntry, max_bytes: u64) -> Option<Extracted> {
+    #[cfg(test)]
+    tests::CONTENT_READS.with_borrow_mut(|reads| {
+        if let Some(paths) = reads {
+            paths.push(file.path.clone());
+        }
+    });
     if file.online_only || is_online_only(&file.path) {
         return root.contains_file(&file.path).then(Extracted::name_only);
     }
@@ -1028,8 +1037,12 @@ impl Worker {
             }
             if let Some((root, path)) = file_retries.pop_front() {
                 let changes = self.changes;
-                if self.retry_file(&root, &path, handled_generation) {
+                if self.file_writes_paused_at.is_none() && self.retry_file(&root, &path, handled_generation) {
                     file_retries.retain(|(folder, _)| folder != &root);
+                }
+                // 変更通知の反映中に書き込めなくなった場合も、この回を終了する。
+                if self.file_writes_paused_at.is_some() {
+                    file_retries.clear();
                 }
                 retried_files_changed |= self.changes != changes;
                 if file_retries.is_empty() {
@@ -1415,6 +1428,7 @@ impl Worker {
     fn purge(&mut self) {
         self.block_reader();
         self.shared.lock().unwrap().file_retry.clear();
+        self.file_writes_paused_at = None;
         self.purge_files();
         self.unblock_reader();
         if self.erasure == Erasure::Erased {
@@ -1483,6 +1497,7 @@ impl Worker {
                 let mut shared = self.shared.lock().unwrap();
                 shared.hidden_folders.clear();
                 shared.file_retry.clear();
+                self.file_writes_paused_at = None;
             }
             if self.suspended {
                 self.resume();
@@ -1608,6 +1623,9 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         shared.hidden_folders.remove(folder);
         shared.file_retry.remove(folder);
+        if shared.file_retry.is_empty() {
+            self.file_writes_paused_at = None;
+        }
     }
 
     /// フォルダの行を、出どころを確かめられないものにする（検索に出さない）。
@@ -1943,6 +1961,12 @@ impl Worker {
     }
 
     fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>, generation: u64) {
+        let root = opened.path();
+        let paths = std::slice::from_ref(&file.path);
+        if self.file_writes_paused_at.is_some() {
+            self.defer_file_writes(root, paths);
+            return;
+        }
         let content = read_content(opened, file, self.limits.max_bytes);
         if self.stale(generation) {
             return;
@@ -1952,10 +1976,12 @@ impl Worker {
             removals.push(file.path.clone());
             return;
         };
-        let root = opened.path();
         self.flush_file_removals(root, removals);
+        if self.file_writes_paused_at.is_some() {
+            self.defer_file_writes(root, paths);
+            return;
+        }
         let Some(index) = self.index.as_ref() else { return };
-        let paths = std::slice::from_ref(&file.path);
         match index.upsert(root, file, &content) {
             Ok(()) => {
                 self.changes += 1;
@@ -1969,7 +1995,9 @@ impl Worker {
         if paths.is_empty() {
             return;
         }
-        if let Some(index) = self.index.as_ref() {
+        if self.file_writes_paused_at.is_some() {
+            self.defer_file_writes(root, paths);
+        } else if let Some(index) = self.index.as_ref() {
             match index.remove_paths(paths) {
                 Ok(removed) => {
                     self.changes += u64::from(removed > 0);
@@ -1982,19 +2010,32 @@ impl Worker {
     }
 
     fn queue_file_retry(&mut self, root: &Path, paths: &[PathBuf], op: IndexFileOp, err: &crate::CoreError) {
-        let added = {
-            let mut shared = self.shared.lock().unwrap();
-            if shared.file_retry.is_empty() {
-                self.last_file_retry = Instant::now();
-            }
-            let pending = shared.file_retry.entry(root.to_path_buf()).or_default();
-            let before = pending.len();
-            pending.extend(paths.iter().cloned());
-            pending.len() > before
-        };
-        if let Some(log) = self.debug_log.as_ref().filter(|_| added) {
-            log.record(LogEvent::IndexFileWriteFailed { op, diagnostic: err.diagnostic() });
+        use crate::error::ErrorKind;
+        let added = self.defer_file_writes(root, paths);
+        let diagnostic = err.diagnostic();
+        if matches!(
+            diagnostic.kind,
+            ErrorKind::DiskFull | ErrorKind::ReadOnly | ErrorKind::DatabaseBusy | ErrorKind::DatabaseLocked
+                | ErrorKind::Io | ErrorKind::CannotOpen | ErrorKind::PermissionDenied | ErrorKind::DatabaseCorrupt | ErrorKind::NotADatabase
+        ) {
+            self.file_writes_paused_at = Some((root.to_path_buf(), paths[0].clone()));
+            self.last_file_retry = Instant::now();
         }
+        if let Some(log) = self.debug_log.as_ref().filter(|_| added) {
+            log.record(LogEvent::IndexFileWriteFailed { op, diagnostic });
+        }
+    }
+
+    /// 未反映の資料を検索から外す。新たに再試行の対象にした資料があれば true。
+    fn defer_file_writes(&mut self, root: &Path, paths: &[PathBuf]) -> bool {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.file_retry.is_empty() {
+            self.last_file_retry = Instant::now();
+        }
+        let pending = shared.file_retry.entry(root.to_path_buf()).or_default();
+        let before = pending.len();
+        pending.extend(paths.iter().cloned());
+        pending.len() > before
     }
 
     fn finish_file_writes(&self, root: &Path, paths: &[PathBuf]) {
@@ -2010,12 +2051,20 @@ impl Worker {
     }
 
     /// この回に再試行するパスを集める。再試行でも失敗したパスは、次の回で取り出す。
-    fn files_to_retry(&self, generation: u64) -> VecDeque<(PathBuf, PathBuf)> {
+    fn files_to_retry(&mut self, generation: u64) -> VecDeque<(PathBuf, PathBuf)> {
         let shared = self.shared.lock().unwrap();
         if self.suspended || !shared.enabled || shared.generation != generation {
             return VecDeque::new();
         }
-        shared.file_retry.iter().flat_map(|(root, paths)| paths.iter().map(move |path| (root.clone(), path.clone()))).collect()
+        let mut files: VecDeque<_> = shared.file_retry.iter()
+            .flat_map(|(root, paths)| paths.iter().map(move |path| (root.clone(), path.clone())))
+            .collect();
+        // フォルダとパスの順に、前回停止した資料の次から始めて先頭に戻る。
+        if let Some(last) = self.file_writes_paused_at.take() {
+            let next = files.partition_point(|entry| entry <= &last);
+            files.rotate_left(next);
+        }
+        files
     }
 
     /// ファイルの現在の状態を確かめて反映する。フォルダの残りをこの回に処理しない場合は true を返す。
@@ -2980,19 +3029,124 @@ mod tests {
         index.remove_path(&other).unwrap();
         conn.execute_batch("DROP TRIGGER reject_file;").unwrap();
         let thread = std::thread::spawn(move || worker.run(rx));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let hits = loop {
-            let hits = search("再試行試験");
-            if !hits.is_empty() || Instant::now() >= deadline {
-                break hits;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        wait_until("失敗した資料の検索結果が 1 件", || search("再試行試験").len() == 1);
         tx.send(Message::Shutdown).unwrap();
         thread.join().unwrap();
+        let hits = search("再試行試験");
         assert_eq!(hits.len(), 1, "失敗した資料が検索に出る");
         assert_eq!(hits[0].path, failing);
         assert!(search("別の資料").is_empty());
+    }
+
+    thread_local! {
+        pub(super) static CONTENT_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    // [IDX-035]
+    #[test]
+    fn read_only_index_limits_content_reads_and_resumes_at_next_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+        // フォルダの登録後に、資料の書き込みだけが失敗する状態にする。
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        worker.index.as_ref().unwrap().set_query_only(true);
+        let files = ["a.txt", "b.txt", "c.txt"].map(|name| root.join(name));
+        for file in &files {
+            std::fs::write(file, "資料の内容").unwrap();
+        }
+        let log = DebugLog::open(dir.path().join("logs")).unwrap();
+        worker.debug_log = Some(log.clone());
+        CONTENT_READS.set(Some(Vec::new()));
+        assert!(worker.scan_folder(&root, true, 1, &mut 0, &mut 0));
+        let first = CONTENT_READS.replace(Some(Vec::new())).unwrap();
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let rescan = CONTENT_READS.replace(Some(Vec::new())).unwrap();
+
+        // 再試行の期限を進め、全件を処理できる回数だけループを進める。
+        worker.last_file_retry -= worker.intervals.purge_retry;
+        let (tx, rx) = channel();
+        for _ in &files {
+            tx.send(Message::SetDebugLog(log.clone())).unwrap();
+        }
+        tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        let retry = CONTENT_READS.take().unwrap();
+        assert_eq!(retry, [files[1].clone()], "次の資料だけを再試行する");
+        assert_eq!(first, [files[0].clone()]);
+        assert!(rescan.is_empty());
+        assert_eq!(state.lock().unwrap().file_retry[&root], BTreeSet::from(files));
+        assert_eq!(std::fs::read_to_string(&log.files()[0]).unwrap().lines().count(), 1);
+    }
+
+    // [IDX-035]
+    #[test]
+    fn file_retry_waits_for_the_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let mut worker = worker(path.clone(), state.clone(), Arc::default());
+        worker.intervals.purge_retry = Duration::from_secs(3600);
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let file = root.join("a.txt");
+        std::fs::write(&file, "再試行の間隔").unwrap();
+        worker.index.as_ref().unwrap().set_query_only(true);
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        worker.index.as_ref().unwrap().set_query_only(false);
+        // 書き込みが可能になっても、次の命令を受けただけでは再試行しない。
+        let (tx, rx) = channel();
+        tx.send(Message::SetDebugLog(DebugLog::open(dir.path().join("logs")).unwrap())).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        worker.run(rx);
+        assert!(!SearchIndex::open_existing(&path).unwrap().contains(&file).unwrap());
+        assert!(state.lock().unwrap().file_retry[&root].contains(&file));
+    }
+
+    // [IDX-035]
+    #[test]
+    fn blocked_deletion_defers_changes_until_the_index_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let removed = root.join("a.txt");
+        let updated = root.join("b.txt");
+        let added = root.join("c.txt");
+        for path in [&removed, &updated] {
+            std::fs::write(path, "前の内容").unwrap();
+        }
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(dir.path().join(INDEX_FILE_FOR_TEST), state.clone(), Arc::default());
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        worker.index.as_ref().unwrap().set_query_only(true);
+        std::fs::remove_file(&removed).unwrap();
+        std::fs::write(&updated, "更新した内容").unwrap();
+        std::fs::write(&added, "追加した内容").unwrap();
+        let changed = BTreeSet::from([removed.clone(), updated.clone(), added.clone()]);
+        CONTENT_READS.set(Some(Vec::new()));
+        worker.apply_changes(changed.clone());
+        assert!(CONTENT_READS.take().unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().file_retry[&root], changed);
+        assert_eq!(state.lock().unwrap().status.files, 0);
+
+        std::fs::write(&updated, "待機中に変更した内容").unwrap();
+        worker.index.as_ref().unwrap().set_query_only(false);
+        CONTENT_READS.set(Some(Vec::new()));
+        for (folder, path) in worker.files_to_retry(1) {
+            worker.retry_file(&folder, &path, 1);
+        }
+        assert_eq!(CONTENT_READS.take().unwrap(), [updated, added]);
+        assert!(state.lock().unwrap().file_retry.is_empty());
+        let index = worker.index.as_ref().unwrap();
+        assert!(!index.contains(&removed).unwrap());
+        assert_eq!(index.search(&["待機中".into()], 8).unwrap().len(), 1);
+        assert_eq!(index.count_folder(&root).unwrap(), 2);
     }
 
     // [IDX-035]
@@ -3024,7 +3178,9 @@ mod tests {
         std::fs::write(&failing, "共通 書き込めない資料の新しい内容").unwrap();
         std::fs::write(&other, "共通 別の資料").unwrap();
 
+        let log = DebugLog::open(dir.path().join("logs")).unwrap();
         let indexer = Indexer::spawn_with_intervals(path, Limits::default(), file_retry_intervals(), |_| {});
+        indexer.set_debug_log(log.clone());
         indexer.enable(vec![folder]);
         wait_until("索引の作成が完了", || indexer.status().state == IndexState::Ready);
         assert_eq!(indexer.status().files, 1);
@@ -3038,6 +3194,7 @@ mod tests {
         assert_eq!(indexer.status().state, IndexState::Ready);
         assert!(indexer.search(&["書き込めない資料".into()], None, 8).0.is_empty());
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        assert_eq!(std::fs::read_to_string(&log.files()[0]).unwrap().lines().count(), 1);
     }
 
     // [IDX-035][LOG-009]
