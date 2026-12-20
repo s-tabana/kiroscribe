@@ -18,8 +18,8 @@ use kiroscribe_core::error::ErrorDiagnostic;
 use kiroscribe_core::meeting_record::{MeetingRecord, MeetingRecorder};
 use kiroscribe_core::meeting_status::MeetingSignalStatus;
 use kiroscribe_core::meetings::{
-    active_capture_apps, diagnose, exe_name, observe_detailed, slack_exe_capture_active,
-    slack_mic_in_use, CaptureSignal, MeetingApp, MeetingEvent, MeetingTracker, Observation,
+    active_capture_apps, diagnose, exe_name, observe_detailed, slack_mic_in_use, CaptureSignal,
+    MeetingApp, MeetingEvent, MeetingTracker, Observation,
 };
 use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore};
 use kiroscribe_core::notes::{Note, NotePatch};
@@ -819,11 +819,12 @@ pub fn spawn(app: AppHandle) {
                         let now = now_ms();
                         let (mut observation, store) = observe_detailed();
                         let reading = current_reading();
-                        let update = slack.poll_with_capture(
+                        let capture = reading.as_ref().map(|(signal, _)| signal);
+                        let update = slack.poll_with_processes(
                             now,
                             slack_mic_in_use(&observation, own_exe.as_deref()),
-                            slack_exe_started_ms(),
-                            slack_exe_capture_active(reading.as_ref().map(|(signal, _)| signal)),
+                            &slack_processes(),
+                            tracker.slack_capture_active(capture, now),
                         );
                         if let Some(reason) = update.switched_to_microphone {
                             crate::debug::record(
@@ -841,6 +842,12 @@ pub fn spawn(app: AppHandle) {
                                     mode: SlackMode::Log,
                                     reason: None,
                                 },
+                            );
+                        }
+                        if let Some(location) = update.switched_log_location {
+                            crate::debug::record(
+                                &app,
+                                LogEvent::MeetingSlackLogSwitched { location },
                             );
                         }
                         observation.slack = Some(update.view);
@@ -1065,13 +1072,13 @@ fn slack_watcher() -> SlackWatcher {
     SlackWatcher::system()
 }
 
-/// 動いている slack.exe の起動時刻。E2E では、作業フォルダの `slack-logs/slack-running.txt` を先に使う。
-fn slack_exe_started_ms() -> Option<i64> {
+/// 動いている slack.exe のインストール先と起動時刻。E2E では作業フォルダの値で差し替える。
+fn slack_processes() -> Vec<slack_log::SlackProcess> {
     #[cfg(feature = "e2e")]
     if let Some(started) = e2e_slack_started_ms() {
-        return Some(started);
+        return vec![slack_log::SlackProcess::simulated(started)];
     }
-    slack_log::running_slack_exe_started_ms()
+    slack_log::running_slack_processes()
 }
 
 #[cfg(feature = "e2e")]

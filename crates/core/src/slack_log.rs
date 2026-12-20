@@ -6,24 +6,28 @@
 //! チームやチャンネルの ID、参加者の数、ほかの行は、読んだらすぐ捨てる。
 //! `huddleState` の状態の名前は、参加中の判定に使う（退出の行のあとと、マイクへの切り替えを含む）。
 
-use crate::meetings::DEFAULT_END_GRACE_MS;
+use crate::meetings::{DEFAULT_END_GRACE_MS, DEFAULT_START_CONFIRM_MS};
 use chrono::{Local, NaiveDate, TimeZone};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-/// ログが見つからない間に探し直す間隔（ミリ秒）。
-/// 監視中に別の場所の新しいログを確認する間隔にも使う。
+/// 動いている Slack の場所以外で、ログを探す間隔（ミリ秒）。
+/// 読めるログが無い間は、すべての場所をこの間隔で探す。
 pub const SEARCH_INTERVAL_MS: i64 = 60_000;
 /// 参加中でないのに Slack がマイクを使い続けたら、マイクの使用で判定するまでの時間（ミリ秒）。
 pub const MIC_FALLBACK_MS: i64 = 60_000;
-/// 監視中のログのファイルが一時的に見つからなくなってから、マイクの使用での判定へ切り替えるまでの猶予（ミリ秒）。
+/// ログのファイルが一時的に見つからなくなってから、参加の状態を消すまでの猶予（ミリ秒）。
 pub const MISSING_GRACE_MS: i64 = 20_000;
+/// 会議の開始が確定した後の、参加中かマイクの使用中になった時刻。時計が戻っても、確定済みのままにする。
+const START_CONFIRMED: i64 = i64::MIN;
 
 const LOG_FILE_NAME: &str = "webapp-console.log";
 const ROTATED_FILE_NAME: &str = "webapp-console1.log";
-const STORE_PREFIX: &str = "91750d7e.slack_";
-const MSIX_PREFIX: &str = "com.tinyspeck.slackdesktop_";
+const STORE_PACKAGE: &str = "91750D7E.Slack";
+const MSIX_PACKAGE: &str = "com.tinyspeck.slackdesktop";
 
 /// ログの行から残す種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +96,8 @@ impl SlackMode {
 pub enum SlackFallbackReason {
     /// ログが見つからない。
     NotFound,
+    /// ログはあるが、対応する Slack の起動時刻を確認できない。
+    StartUnavailable,
     /// 参加か退出の行の先頭が、時刻の形に合わない。
     BadTimestamp,
     /// 参加中でないのに、Slack がマイクを 60 秒続けて使っている。
@@ -102,6 +108,7 @@ impl SlackFallbackReason {
     pub fn name(self) -> &'static str {
         match self {
             SlackFallbackReason::NotFound => "notFound",
+            SlackFallbackReason::StartUnavailable => "startUnavailable",
             SlackFallbackReason::BadTimestamp => "badTimestamp",
             SlackFallbackReason::MicWhileIdle => "micWhileIdle",
         }
@@ -110,6 +117,7 @@ impl SlackFallbackReason {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "notFound" => Some(Self::NotFound),
+            "startUnavailable" => Some(Self::StartUnavailable),
             "badTimestamp" => Some(Self::BadTimestamp),
             "micWhileIdle" => Some(Self::MicWhileIdle),
             _ => None,
@@ -122,7 +130,7 @@ impl SlackFallbackReason {
 pub struct SlackView {
     pub mode: SlackMode,
     pub reason: Option<SlackFallbackReason>,
-    /// 最後の参加または退出。`huddleState` では置き換えない。
+    /// 最後の参加または退出。`huddleState` では置き換えない。参加中に保留している退出は含まない。
     pub room: Option<SlackKept>,
     /// 直近に残した行（参加、退出、`huddleState` のどれか）。
     pub last_line: Option<SlackKept>,
@@ -215,12 +223,103 @@ impl SlackView {
     }
 }
 
-/// 1 回分の読み取りの結果。切り替えたときは、その回だけ理由を返す。
+/// デバッグ用のログに残せる Slack の場所の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlackLogLocation {
+    Store,
+    Msix,
+    Regular,
+}
+
+/// 1 回分の読み取りの結果。判定方法やログの場所が変わった回だけ、その変更を返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackUpdate {
     pub view: SlackView,
     pub switched_to_microphone: Option<SlackFallbackReason>,
     pub returned_to_log: bool,
+    /// 判定の様子に出すログの場所が変わった回の、変わった後の種類。
+    pub switched_log_location: Option<SlackLogLocation>,
+}
+
+/// 実行ファイルのパスから判定したインストール先と起動時刻。
+#[derive(Default)]
+pub struct SlackProcess {
+    install: Option<SlackInstall>,
+    started_ms: Option<i64>,
+}
+
+impl SlackProcess {
+    /// 実行ファイルのパスをインストール先に変換し、起動時刻（UNIX ミリ秒）と合わせる。
+    pub fn from_image_path(path: Option<&str>, started_ms: Option<i64>) -> Self {
+        Self {
+            install: path.map(SlackInstall::from_image_path),
+            started_ms,
+        }
+    }
+
+    #[cfg(any(feature = "e2e", test))]
+    pub fn simulated(started_ms: i64) -> Self {
+        Self {
+            install: None,
+            started_ms: Some(started_ms),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SlackInstall {
+    /// パッケージ ファミリ名の発行元 ID。版やアーキテクチャが変わっても同じログを使う。
+    Store(String),
+    Msix(String),
+    /// パッケージに含まれない実行ファイル。`%APPDATA%\Slack` のログに対応する。
+    Regular,
+}
+
+impl SlackInstall {
+    fn from_package_folder(folder: &str) -> Option<Self> {
+        let (name, rest) = folder.split_once('_')?;
+        let publisher = rest.rsplit('_').next()?;
+        if name.eq_ignore_ascii_case(STORE_PACKAGE) {
+            Some(Self::Store(publisher.to_ascii_lowercase()))
+        } else if name.eq_ignore_ascii_case(MSIX_PACKAGE) {
+            Some(Self::Msix(publisher.to_ascii_lowercase()))
+        } else {
+            None
+        }
+    }
+
+    fn dedicated_log(&self, packages: &Path) -> Option<PathBuf> {
+        let (package, publisher) = match self {
+            Self::Store(publisher) => (STORE_PACKAGE, publisher),
+            Self::Msix(publisher) => (MSIX_PACKAGE, publisher),
+            Self::Regular => return None,
+        };
+        let family = packages.join(format!("{package}_{publisher}"));
+        Some(package_log(&family))
+    }
+
+    fn from_image_path(path: &str) -> Self {
+        // パッケージのインストール先は Name_Version_Architecture_ResourceId_PublisherId の形式。
+        path.rsplit(['\\', '/'])
+            .skip(1)
+            .filter(|folder| folder.bytes().filter(|&byte| byte == b'_').count() == 4)
+            .find_map(Self::from_package_folder)
+            .unwrap_or(Self::Regular)
+    }
+
+    fn location(&self) -> SlackLogLocation {
+        match self {
+            Self::Store(_) => SlackLogLocation::Store,
+            Self::Msix(_) => SlackLogLocation::Msix,
+            Self::Regular => SlackLogLocation::Regular,
+        }
+    }
+}
+
+struct LogFile {
+    path: PathBuf,
+    install: Option<SlackInstall>,
 }
 
 #[derive(Clone)]
@@ -234,31 +333,158 @@ enum LogRoots {
     Directory(PathBuf),
 }
 
-/// ログの場所、読み取り位置、参加の状態を持つ。会議の検出のスレッドだけが使う。
-pub struct SlackWatcher {
-    roots: LogRoots,
-    path: Option<PathBuf>,
+/// 1 つの場所のログと、そこから読んだ参加の状態。ほかの場所のログとは独立に読む。
+struct SlackLog {
+    path: PathBuf,
+    install: Option<SlackInstall>,
+    /// 最後に読んだファイルの識別。`None` は、まだ読んでいない。
     identity: Option<FileId>,
     offset: u64,
-    caught_up: bool,
-    last_search_ms: Option<i64>,
-    /// 監視中のログのファイルが最初に見つからなくなった時刻（UNIX ミリ秒）。
+    /// 最後に新しい行が書かれた時刻（UNIX ミリ秒）。初めて読んだ回は、ファイルの更新の時刻を使う。
+    updated_ms: Option<i64>,
+    /// 動いている Slack が書いていたことがあるか。`None` は、Slack が動いている間に確かめていない。
+    used: Option<bool>,
+    /// ログでの判定に戻った後の参加か退出の行に、先頭が時刻の形に合わないものがある。
+    malformed: bool,
+    /// ファイルが最初に見つからなくなった時刻（UNIX ミリ秒）。
     missing_since_ms: Option<i64>,
-    mode: SlackMode,
-    reason: Option<SlackFallbackReason>,
     room: Option<SlackKept>,
+    /// 参加中に読んだ、自分の退出かほかの人の退出かが分からない行。参加中でなくなったら `room` にする。
+    pending_leave: Option<SlackKept>,
     last_line: Option<SlackKept>,
     huddle_state: Option<String>,
-    /// 直近の `huddleState` の行の時刻（UNIX ミリ秒）。時刻の無い行では `None`。
-    huddle_state_at_ms: Option<i64>,
+    /// 直近の `huddleState` の行の時刻と、その行を書ける Slack を選ぶ時刻（UNIX ミリ秒）。時刻の無い行では `None`。
+    /// 2 つの時刻は、共有の行による参加を終えたときだけ異なる。
+    huddle_state_at_ms: Option<(i64, i64)>,
+    /// `STARTED` 以外の、直近の `huddleState` の行。時刻の無い行は残さない。
+    ended: Option<EndedState>,
+    /// 最後に受けた参加の行の時刻（UNIX ミリ秒）。退出では消さない。
+    join_at_ms: Option<i64>,
+    /// 参加の判定に使った `slack.exe` の起動時刻。
+    slack_started_ms: Option<i64>,
     slack_running_before_join: bool,
     /// 直近の `huddleState` の行の時刻より前から `slack.exe` が動いているか（時刻の無い行では真）。
     slack_running_before_huddle_state: bool,
-    /// 最後に受けた参加の行の時刻（UNIX ミリ秒）。退出では消さない。
-    join_at_ms: Option<i64>,
-    /// 監視中のログで最後に参加中と判定した時刻（UNIX ミリ秒）。
-    /// 終了の猶予（20 秒）の間に別の場所のログへ切り替えないために持つ。
+}
+
+impl SlackLog {
+    fn new(file: LogFile) -> Self {
+        Self {
+            path: file.path,
+            install: file.install,
+            identity: None,
+            offset: 0,
+            updated_ms: None,
+            used: None,
+            malformed: false,
+            missing_since_ms: None,
+            room: None,
+            pending_leave: None,
+            last_line: None,
+            huddle_state: None,
+            huddle_state_at_ms: None,
+            ended: None,
+            join_at_ms: None,
+            slack_started_ms: None,
+            slack_running_before_join: false,
+            slack_running_before_huddle_state: false,
+        }
+    }
+
+    fn view(&self, mode: SlackMode, reason: Option<SlackFallbackReason>) -> SlackView {
+        SlackView {
+            mode,
+            reason,
+            room: self.room.clone(),
+            last_line: self.last_line.clone(),
+            huddle_state: self
+                .huddle_state
+                .clone()
+                .filter(|_| self.slack_running_before_huddle_state),
+            slack_running_before_join: self.slack_running_before_join,
+        }
+    }
+
+    /// Slack が動いていないときに、ログがある根拠にするか。使っていないと確かめたログは除く。
+    fn is_evidence(&self) -> bool {
+        self.used != Some(false)
+    }
+
+    /// このログの行と録音セッションから見て、参加中か。
+    fn in_huddle(&self, slack_capture_active: bool) -> bool {
+        self.view(SlackMode::Log, None)
+            .in_huddle_with_capture(slack_capture_active)
+    }
+
+    /// `huddleState` が未取得で、録音セッションから参加中とみなしているか。
+    fn in_huddle_by_capture(&self, slack_capture_active: bool) -> bool {
+        let view = self.view(SlackMode::Log, None);
+        view.huddle_state.is_none() && view.in_huddle_with_capture(slack_capture_active)
+    }
+}
+
+/// 参加中でないことを示す `huddleState` の行。
+struct EndedState {
+    at_ms: i64,
+    /// 行を読んだ回の、この場所の Slack の起動時刻。その Slack の終了後も保持する。
+    launched_ms: Option<i64>,
+}
+
+/// 専用のログが無いパッケージ版が、通常版の場所のログに書けた期間。
+///
+/// この期間の行は、通常版とパッケージ版のどちらも書けた共有の行とみなす。
+/// 専用のログが消えて戻っても、それまでの期間は変えない。
+struct SharedPeriod {
+    package: SlackInstall,
+    /// 専用のログが見つからなくなった時刻（UNIX ミリ秒）。初めて見つけるまでの期間では `i64::MIN`。
+    from_ms: i64,
+    /// 専用のログの最初の行の時刻か、見つけた時刻（UNIX ミリ秒）。見つかるまでは `i64::MAX`。
+    until_ms: i64,
+    /// 専用のログを、ほかに読めるログが無いときに見つけた（Kiroscribe の起動時を含む）。
+    /// いつからあったログかは分からない。
+    uncertain: bool,
+}
+
+/// 1 回の読み取りの入力と、その回に起きたこと。
+struct Poll<'a> {
+    now_ms: i64,
+    slack_mic: bool,
+    processes: &'a [SlackProcess],
+    slack_capture_active: bool,
+    /// 前の回から参加中か、会議の終了の猶予の間。
+    continuing: bool,
+    switched: Option<SlackFallbackReason>,
+}
+
+impl Poll<'_> {
+    /// `process` が、起動してから 20 秒未満か。
+    fn is_launching(&self, process: &SlackProcess) -> bool {
+        process
+            .started_ms
+            .is_some_and(|at| self.now_ms.saturating_sub(at) < MISSING_GRACE_MS)
+    }
+}
+
+/// 見つかったログを場所ごとに読み、参加の状態を持つ。会議の検出のスレッドだけが使う。
+pub struct SlackWatcher {
+    roots: LogRoots,
+    logs: Vec<SlackLog>,
+    shared_periods: Vec<SharedPeriod>,
+    /// 判定の様子に出しているログの場所。
+    shown: Option<PathBuf>,
+    /// 最後に判定の様子に出したログのインストール先。ログが見つからない間も保持する。
+    last_shown_install: Option<SlackInstall>,
+    last_search_ms: Option<i64>,
+    mode: SlackMode,
+    reason: Option<SlackFallbackReason>,
+    /// 時刻の無い行で切り替えたとき、Slack が動いていなかった。どの Slack の行かは、起動した回に確かめる。
+    switched_while_stopped: bool,
+    /// ログで最後に参加中と判定した時刻（UNIX ミリ秒）。
+    /// 起動時刻を読めないプロセスがあるときに、直前の起動時刻を終了の猶予（20 秒）まで使うために持つ。
     last_in_huddle_ms: Option<i64>,
+    /// 参加中になった時刻（UNIX ミリ秒）。マイクでの判定では、Slack がマイクを使っている間を参加中とする。
+    /// 会議の開始の確定まで続いたら [`START_CONFIRMED`] にし、参加中でなくなったら消す。
+    in_huddle_since_ms: Option<i64>,
     mic_since_ms: Option<i64>,
 }
 
@@ -284,22 +510,16 @@ impl SlackWatcher {
     fn new(roots: LogRoots) -> Self {
         Self {
             roots,
-            path: None,
-            identity: None,
-            offset: 0,
-            caught_up: false,
+            logs: Vec::new(),
+            shared_periods: Vec::new(),
+            shown: None,
+            last_shown_install: None,
             last_search_ms: None,
-            missing_since_ms: None,
             mode: SlackMode::Log,
             reason: None,
-            room: None,
-            last_line: None,
-            huddle_state: None,
-            huddle_state_at_ms: None,
-            slack_running_before_join: false,
-            slack_running_before_huddle_state: false,
-            join_at_ms: None,
+            switched_while_stopped: false,
             last_in_huddle_ms: None,
+            in_huddle_since_ms: None,
             mic_since_ms: None,
         }
     }
@@ -318,139 +538,606 @@ impl SlackWatcher {
         self.poll_with_capture(now_ms, slack_mic, slack_exe_started_ms, false)
     }
 
-    /// ログを 1 回読む。`slack_capture_active` は、その回の読み取りで slack.exe の録音セッションが Active か。
-    ///
-    /// 真のときは、`huddleState` が `STARTED` の退出の行だけでは参加中をやめない。
-    pub fn poll_with_capture(
+    #[cfg(test)]
+    fn poll_with_capture(
         &mut self,
         now_ms: i64,
         slack_mic: bool,
         slack_exe_started_ms: Option<i64>,
         slack_capture_active: bool,
     ) -> SlackUpdate {
-        let mut flags = PollFlags::default();
-        let prev_mode = self.mode;
-        let prev_reason = self.reason;
-        match self.ensure_path(now_ms) {
-            PathState::Ready => self.read_ready_path(now_ms, &mut flags),
-            PathState::HoldMissing => {}
-            PathState::Missing => {
-                self.switch_to_mic(SlackFallbackReason::NotFound, &mut flags);
+        let process = slack_exe_started_ms.map(SlackProcess::simulated);
+        self.poll_with_processes(now_ms, slack_mic, process.as_slice(), slack_capture_active)
+    }
+
+    /// ログを 1 回読む。`slack_capture_active` は、その回の読み取りで slack.exe の録音セッションが Active か。
+    ///
+    /// 真のときは、`huddleState` が `STARTED` か、未取得ですでに参加中なら、退出の行だけでは参加中をやめない。
+    pub fn poll_with_processes(
+        &mut self,
+        now_ms: i64,
+        slack_mic: bool,
+        processes: &[SlackProcess],
+        slack_capture_active: bool,
+    ) -> SlackUpdate {
+        let (prev_mode, prev_reason) = (self.mode, self.reason);
+        let mut poll = Poll {
+            now_ms,
+            slack_mic,
+            processes,
+            slack_capture_active,
+            continuing: prev_mode == SlackMode::Log
+                && (self.view().in_huddle_with_capture(slack_capture_active)
+                    || self
+                        .last_in_huddle_ms
+                        .is_some_and(|at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS)),
+            switched: None,
+        };
+        self.find_logs(&poll);
+        let read: Vec<_> = (0..self.logs.len())
+            .filter_map(|index| Some((index, self.read(index, now_ms)?)))
+            .collect();
+        self.refresh_used(&poll);
+        self.refresh_not_found(&read, &mut poll);
+        for (index, rows) in read {
+            // 初めて読んだログの過去の行は、マイクでの判定からログでの判定に戻す根拠にしない。
+            let hold_mic = rows.first && self.mode == SlackMode::Microphone;
+            for line in rows.text.lines() {
+                self.ingest_line(index, line, rows.first, hold_mic, &mut poll);
             }
         }
-        self.refresh_running(slack_exe_started_ms);
-        self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
-        if flags.switched.is_none()
-            && self.maybe_switch_to_newer_log(now_ms, slack_mic, slack_capture_active)
+        for index in 0..self.logs.len() {
+            self.refresh_running(index, &poll);
+            let log = &mut self.logs[index];
+            if !log.in_huddle_by_capture(slack_capture_active) {
+                log.room = log.pending_leave.take().or(log.room.take());
+            }
+        }
+        if !slack_mic && !slack_capture_active {
+            self.end_shared_huddles(&poll);
+        }
+        let joined = self
+            .logs
+            .iter()
+            .position(|log| log.in_huddle(slack_capture_active));
+        let in_huddle = joined.is_some() && self.mode == SlackMode::Log;
+        if in_huddle {
+            self.last_in_huddle_ms = Some(now_ms);
+        } else if self.is_not_found_fallback()
+            || self
+                .last_in_huddle_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) >= DEFAULT_END_GRACE_MS)
         {
-            self.read_ready_path(now_ms, &mut flags);
-            self.refresh_running(slack_exe_started_ms);
-            self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
+            self.last_in_huddle_ms = None;
         }
-        self.consider_mic(now_ms, slack_mic, slack_capture_active, &mut flags);
-        if self.mode == SlackMode::Microphone {
-            self.update_huddle_grace(now_ms, slack_mic, slack_capture_active);
-        }
+        self.show(joined);
+        self.consider_mic(in_huddle, &mut poll);
+        let by_log = self.mode == SlackMode::Log;
+        let present = (by_log && joined.is_some()) || (!by_log && slack_mic);
+        let since = self.in_huddle_since_ms.unwrap_or(now_ms);
+        let confirmed = now_ms.saturating_sub(since) >= DEFAULT_START_CONFIRM_MS;
+        self.in_huddle_since_ms =
+            present.then_some(if confirmed { START_CONFIRMED } else { since });
         let was_mic = prev_mode == SlackMode::Microphone;
-        if self.mode == SlackMode::Log {
-            flags.switched = None;
-            flags.returned_to_log = was_mic;
-        } else {
-            flags.returned_to_log = false;
-            if was_mic && self.reason == prev_reason {
-                flags.switched = None;
-            }
+        if self.mode == SlackMode::Log || (was_mic && self.reason == prev_reason) {
+            poll.switched = None;
         }
         SlackUpdate {
             view: self.view(),
-            switched_to_microphone: flags.switched,
-            returned_to_log: flags.returned_to_log,
+            switched_to_microphone: poll.switched,
+            returned_to_log: was_mic && self.mode == SlackMode::Log,
+            switched_log_location: self.take_log_switch(),
         }
     }
 
-    fn read_ready_path(&mut self, now_ms: i64, flags: &mut PollFlags) {
-        match self.read(flags) {
-            Ok(()) => {
-                self.missing_since_ms = None;
+    /// 20 秒以上見つからないログを外し、新しく見つかった場所のログを加える。
+    ///
+    /// 読めるログがある間は、動いている Slack のログを毎回、ほかの場所を 60 秒ごとに調べる。
+    /// 読めるログが無い間は、60 秒ごとに調べる。
+    fn find_logs(&mut self, poll: &Poll) {
+        let had_logs = self.logs.len();
+        let not_found = self.is_not_found_fallback();
+        let shared_periods = &mut self.shared_periods;
+        self.logs.retain(|log| {
+            if log.path.is_file() {
+                return true;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match self.on_watched_path_missing(now_ms) {
-                    PathState::Ready => {
-                        if self.read(flags).is_ok() {
-                            self.missing_since_ms = None;
-                        }
-                    }
-                    PathState::HoldMissing => {}
-                    PathState::Missing => {
-                        self.switch_to_mic(SlackFallbackReason::NotFound, flags);
-                    }
+            let since = log.missing_since_ms.unwrap_or(poll.now_ms);
+            let unread = log.identity.is_none() && not_found;
+            if !unread && poll.now_ms.saturating_sub(since) < MISSING_GRACE_MS {
+                return true;
+            }
+            if let Some(package) = log
+                .install
+                .as_ref()
+                .filter(|i| **i != SlackInstall::Regular)
+            {
+                shared_periods.push(SharedPeriod {
+                    package: package.clone(),
+                    from_ms: since,
+                    until_ms: i64::MAX,
+                    uncertain: false,
+                });
+            }
+            false
+        });
+        let initial = self.logs.is_empty();
+        let searched_ms = self.last_search_ms.unwrap_or(poll.now_ms);
+        let due = self.logs.len() < had_logs
+            || self
+                .last_search_ms
+                .is_none_or(|at| poll.now_ms.saturating_sub(at) >= SEARCH_INTERVAL_MS);
+        let found = if due {
+            self.last_search_ms = Some(poll.now_ms);
+            candidate_logs(&self.roots)
+        } else if !self.has_log(poll) {
+            Vec::new()
+        } else {
+            poll.processes
+                .iter()
+                .filter_map(|process| own_log(&self.roots, process.install.as_ref()?))
+                .collect()
+        };
+        for file in found {
+            // Windows では、フォルダ名の大文字と小文字が違うパスも同じファイルを指す。
+            let known = self.logs.iter().any(|log| {
+                log.path == file.path || (file.install.is_some() && log.install == file.install)
+            });
+            if !known {
+                // 前に探した後にできたログなら、見つける前でも、そのログの最初の行からは共有の行としない。
+                let began_ms = first_row_ms(&file.path)
+                    .filter(|at| (searched_ms..poll.now_ms).contains(at))
+                    .unwrap_or(poll.now_ms);
+                self.end_shared_period(file.install.as_ref(), began_ms, initial);
+                self.logs.push(SlackLog::new(file));
+            }
+        }
+    }
+
+    /// 専用のログを見つけた。`until` から後の行は、共有の行とみなさない。
+    fn end_shared_period(&mut self, install: Option<&SlackInstall>, until: i64, uncertain: bool) {
+        let Some(package) = install.filter(|install| **install != SlackInstall::Regular) else {
+            return;
+        };
+        let mut periods = self.shared_periods.iter_mut();
+        let open = periods.find(|p| p.package == *package && p.until_ms == i64::MAX);
+        match open {
+            Some(period) => (period.until_ms, period.uncertain) = (until, uncertain),
+            None => self.shared_periods.push(SharedPeriod {
+                package: package.clone(),
+                from_ms: i64::MIN,
+                until_ms: until,
+                uncertain,
+            }),
+        }
+    }
+
+    /// 1 つの場所のログを、前回の続きから読む。読めなかったときは、前の位置のまま次の回にやり直す。
+    fn read(&mut self, index: usize, now_ms: i64) -> Option<Rows> {
+        let first = self.logs[index].identity.is_none();
+        let chunk = if first {
+            read_first(&self.logs[index].path)
+        } else {
+            self.read_next(index)
+        };
+        let log = &mut self.logs[index];
+        match chunk {
+            Ok((identity, chunk)) => {
+                log.missing_since_ms = None;
+                log.identity = Some(identity);
+                log.offset = chunk.next_offset;
+                if first {
+                    log.updated_ms = modified(&log.path)
+                        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .and_then(|at| i64::try_from(at.as_millis()).ok());
+                } else if !chunk.text.trim().is_empty() {
+                    log.updated_ms = Some(now_ms);
                 }
+                Some(Rows {
+                    text: chunk.text,
+                    first,
+                })
             }
-            Err(_) => {
-                // 読めなかったときは、開いたファイルを閉じたうえで、前の位置のまま次の回にやり直す。
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound {
+                    log.missing_since_ms.get_or_insert(now_ms);
+                }
+                None
             }
         }
     }
 
-    fn is_meeting_active(&self, slack_mic: bool, slack_capture_active: bool) -> bool {
-        let view = self.view();
-        view.in_huddle_with_capture(slack_capture_active) || (view.uses_microphone() && slack_mic)
+    fn read_next(&self, index: usize) -> io::Result<(FileId, Chunk)> {
+        let log = &self.logs[index];
+        let file = open_shared(&log.path)?;
+        let id = file_identity(&file)?;
+        if log.identity == Some(id) && file.metadata()?.len() >= log.offset {
+            return Ok((id, read_until_last_newline(&file, log.offset)?));
+        }
+        // 回ったファイルの残りを読んでから、新しいファイルを頭から読む。
+        // 通常版とパッケージ版が書いていたファイルは、もう一方の場所へ移ることがある。
+        let rotated = self.logs.iter().find_map(|other| {
+            open_shared(&other.path.with_file_name(ROTATED_FILE_NAME))
+                .ok()
+                .filter(|file| file_identity(file).ok() == log.identity)
+        });
+        let mut text = match rotated {
+            Some(rotated) => read_to_end(&rotated, log.offset)?,
+            None => String::new(),
+        };
+        text.push('\n');
+        let current = read_until_last_newline(&file, 0)?;
+        text.push_str(&current.text);
+        Ok((id, Chunk { text, ..current }))
     }
 
-    fn update_huddle_grace(&mut self, now_ms: i64, slack_mic: bool, slack_capture_active: bool) {
-        if self.path.is_none() {
-            self.last_in_huddle_ms = None;
+    /// 動いている Slack が書くログに印を付ける。
+    /// Slack が動いていない間に時刻の無い行で切り替えていたら、起動した Slack が書くログの行でない限りやめる。
+    fn refresh_used(&mut self, poll: &Poll) {
+        let mut undecided = false;
+        let known = poll.processes.iter().any(|p| p.install.is_some());
+        for index in 0..self.logs.len() {
+            let log = &self.logs[index];
+            let written = poll.processes.iter().any(|p| self.writes(p, log));
+            undecided |= log.malformed && self.awaits_first_row(log, poll);
+            self.switched_while_stopped &= !(log.malformed && written);
+            if !poll.processes.is_empty() {
+                let in_use = written || !known && self.is_in_use(log, poll.processes);
+                self.logs[index].used = Some(in_use || log.used == Some(true));
+            }
+        }
+        let bad_timestamp = self.reason == Some(SlackFallbackReason::BadTimestamp);
+        if self.switched_while_stopped && bad_timestamp && known && !undecided {
+            self.return_to_log();
+        }
+    }
+
+    /// 動いている Slack が書くログがあるか、起動した直後の Slack がこれから作る。
+    ///
+    /// これから作るログを待つのは、もう一方の Slack のログが使われていたときに限る。
+    fn has_log(&self, poll: &Poll) -> bool {
+        let launching = poll.processes.iter().any(|p| poll.is_launching(p));
+        self.logs.iter().any(|log| match poll.processes {
+            [] => log.is_evidence(),
+            running => self.is_in_use(log, running) || (launching && log.used == Some(true)),
+        })
+    }
+
+    /// 専用のログのフォルダが無いパッケージ版が、起動した直後で、通常版の場所の `log` にこれから書くか。
+    /// `log` が一時的に見つからない間は、起動から 20 秒を過ぎても待つ。
+    fn awaits_first_row(&self, log: &SlackLog, poll: &Poll) -> bool {
+        let LogRoots::System { local_app_data, .. } = &self.roots else {
+            return false;
+        };
+        let packages = local_app_data.join("Packages");
+        log.install == Some(SlackInstall::Regular)
+            && poll
+                .processes
+                .iter()
+                .filter(|p| poll.is_launching(p) || log.missing_since_ms.is_some())
+                .filter_map(|process| process.install.as_ref()?.dedicated_log(&packages))
+                .any(|dedicated| !dedicated.with_file_name("").is_dir())
+    }
+
+    /// 動いている Slack が書くログが無ければ、マイクでの判定に切り替える。
+    /// ログを読めたら、ログの不在によるマイクでの判定をやめる。停止中は、使っていない既知のログを除く。
+    /// `slack.exe` が動いていて、どのログにも対応する起動時刻を読めない間は、マイクでの判定を保つ。
+    fn refresh_not_found(&mut self, read: &[(usize, Rows)], poll: &mut Poll) {
+        if !self.is_not_found_fallback() {
+            let awaits = |log| self.awaits_first_row(log, poll);
+            if !self.has_log(poll) && !self.logs.iter().any(awaits) {
+                self.switch_to_mic(SlackFallbackReason::NotFound, poll);
+            }
             return;
         }
-        if self.is_meeting_active(slack_mic, slack_capture_active) {
-            self.last_in_huddle_ms = Some(now_ms);
-        } else if self
-            .last_in_huddle_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) >= DEFAULT_END_GRACE_MS)
-        {
-            self.last_in_huddle_ms = None;
+        let found: Vec<_> = read
+            .iter()
+            .map(|(index, _)| &self.logs[*index])
+            .filter(|log| match poll.processes {
+                [] => log.is_evidence(),
+                running => self.is_in_use(log, running) || self.awaits_first_row(log, poll),
+            })
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let readable = |log| (self.started_ms(log, poll.now_ms, poll.processes)).is_some();
+        if poll.processes.is_empty() || found.into_iter().any(readable) {
+            self.return_to_log();
+            // ログが見つからない間に確定した会議は、マイクの使用が終わるまで続け、その後はログで判定する。
+            if self.in_huddle_since_ms == Some(START_CONFIRMED) {
+                self.mic_since_ms = Some(START_CONFIRMED);
+            }
+        } else {
+            self.switch_to_mic(SlackFallbackReason::StartUnavailable, poll);
         }
     }
 
-    fn is_huddle_protected(
-        &self,
-        now_ms: i64,
-        slack_mic: bool,
-        slack_capture_active: bool,
-    ) -> bool {
-        self.is_meeting_active(slack_mic, slack_capture_active)
-            || self
-                .last_in_huddle_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS)
+    fn ingest_line(
+        &mut self,
+        index: usize,
+        line: &str,
+        first: bool,
+        hold_mic: bool,
+        poll: &mut Poll,
+    ) {
+        let Some(kind) = classify(line) else {
+            return;
+        };
+        if !first {
+            self.shown = Some(self.logs[index].path.clone());
+        }
+        let (at_ms, at_text) = match stamp_at_start(line) {
+            Stamp::Present { at_ms, text } => (Some(at_ms), Some(text)),
+            Stamp::Absent | Stamp::Malformed => (None, None),
+        };
+        let kept = SlackKept { kind, at_text };
+        let previous = self.logs[index].last_line.replace(kept.clone());
+        if kind == SlackLineKind::HuddleState {
+            if let Some(name) = state_name(line) {
+                let log = &mut self.logs[index];
+                let ended = name != "STARTED";
+                if let Some(at_ms) = at_ms.filter(|_| ended) {
+                    let launched_ms = poll
+                        .processes
+                        .iter()
+                        .filter(|process| {
+                            process.install.is_some() && process.install == log.install
+                        })
+                        .filter_map(|process| process.started_ms)
+                        .min();
+                    log.ended = Some(EndedState { at_ms, launched_ms });
+                }
+                log.huddle_state = Some(name);
+                log.huddle_state_at_ms = at_ms.map(|at| (at, at));
+                // 判定に使わなかった退出の行も、直後に `STARTED` 以外の行があれば、この Slack の退出として使う。
+                if let Some(leave) = previous.filter(|l| ended && l.kind == SlackLineKind::Leave) {
+                    log.room = Some(leave);
+                }
+            }
+            return;
+        }
+        let Some(at_ms) = at_ms else {
+            self.logs[index].malformed = true;
+            // マイクでの判定中は、Slack が動いていない間の行で、切り替えの理由を変えない。
+            let held = self.mode == SlackMode::Microphone && poll.processes.is_empty();
+            if !held && self.is_in_use(&self.logs[index], poll.processes) {
+                self.switched_while_stopped = poll.processes.is_empty();
+                self.switch_to_mic(SlackFallbackReason::BadTimestamp, poll);
+            }
+            return;
+        };
+        // 共有の行による参加とは別の Slack が書いたことがあるため、参加の判定に使わない。
+        let after_split = self.is_after_split(&self.logs[index], at_ms, poll);
+        if !first && self.mode == SlackMode::Log && after_split {
+            return;
+        }
+        if self.mode == SlackMode::Microphone && !self.is_not_found_fallback() {
+            let (log, joined) = (&self.logs[index], kind == SlackLineKind::Join);
+            if hold_mic || !joined || !self.is_readable_join(log, at_ms, poll.processes) {
+                return;
+            }
+            self.return_to_log();
+        }
+        let log = &mut self.logs[index];
+        // 会議の開始が確定する前の退出の行を保留すると、参加していない録音で会議が始まる。
+        if kind == SlackLineKind::Leave
+            && self.in_huddle_since_ms == Some(START_CONFIRMED)
+            && log.in_huddle_by_capture(poll.slack_capture_active)
+        {
+            log.pending_leave = Some(kept);
+            return;
+        }
+        log.pending_leave = None;
+        log.room = Some(kept);
+        if kind == SlackLineKind::Join {
+            log.join_at_ms = Some(at_ms);
+        }
     }
 
-    /// 参加の行と `huddleState` の行の時刻より前から、いま動いている slack.exe があるかを付け直す。
+    /// 動いている Slack が書くログか。
     ///
-    /// 調査のたびに見る。プロセス一覧が取れない回は、動いていないものとして扱う。
-    /// Slack の再起動より前の `huddleState` は、未取得として扱う。
-    fn refresh_running(&mut self, slack_started_ms: Option<i64>) {
-        self.slack_running_before_join = self
-            .join_at_ms
-            .is_some_and(|join_at| slack_started_ms.is_some_and(|started| started < join_at));
-        self.slack_running_before_huddle_state = match self.huddle_state_at_ms {
-            Some(state_at) => slack_started_ms.is_some_and(|started| started < state_at),
-            None => true,
+    /// Slack が動いていないときと、どの Slack のプロセスか分からないときは、更新の時刻が最も新しいログとする。
+    fn is_in_use(&self, log: &SlackLog, processes: &[SlackProcess]) -> bool {
+        if log.install.is_none() || processes.iter().any(|process| self.writes(process, log)) {
+            return true;
+        }
+        (processes.is_empty() || processes.iter().any(|p| p.install.is_none()))
+            && self
+                .newest_log()
+                .is_some_and(|newest| newest.path == log.path)
+    }
+
+    /// `process` が `log` に書いているか。
+    ///
+    /// 専用のログが無いパッケージ版は、通常版の場所のログに書く。
+    /// そのログが、パッケージ版の起動か専用のログの消失より前から更新されていなければ、書いているとはみなさない。
+    fn writes(&self, process: &SlackProcess, log: &SlackLog) -> bool {
+        let Some(install) = process.install.as_ref() else {
+            return false;
         };
+        if log.install.as_ref() == Some(install) {
+            return true;
+        }
+        let last = self
+            .shared_periods
+            .iter()
+            .rfind(|period| period.package == *install);
+        if log.install != Some(SlackInstall::Regular)
+            || last.is_some_and(|period| period.until_ms != i64::MAX)
+        {
+            return false;
+        }
+        let since = last.map(|period| period.from_ms).max(process.started_ms);
+        since.is_none_or(|since| log.updated_ms.is_none_or(|at| at >= since))
+    }
+
+    /// `log` の `at_ms` の行を `other` の Slack も書けた、専用のログが無い期間。
+    /// パスを読めない `None` は、いつからあるか分かる専用のログの、もう一方の Slack でもありうるとみなす。
+    fn shared_period(
+        &self,
+        log: &SlackLog,
+        other: Option<&SlackInstall>,
+        at_ms: i64,
+    ) -> Option<&SharedPeriod> {
+        let owner = log.install.as_ref()?;
+        self.shared_periods.iter().find(|period| {
+            let pair = [&SlackInstall::Regular, &period.package];
+            pair.contains(&owner)
+                && other.map_or(!period.uncertain, |other| {
+                    other != owner && pair.contains(&other)
+                })
+                && (period.from_ms..period.until_ms).contains(&at_ms)
+        })
+    }
+
+    /// `log` の直近の `huddleState` が、`other` も書けた共有の `STARTED` なら、その行の時刻と、共有の期間を返す。
+    /// Slack の再起動より前の `STARTED` は、未取得として扱う。
+    fn shared_started(
+        &self,
+        log: &SlackLog,
+        other: Option<&SlackInstall>,
+        poll: &Poll,
+    ) -> Option<(i64, &SharedPeriod)> {
+        let started = log.huddle_state.as_deref() == Some("STARTED");
+        let (started_ms, _) = log.huddle_state_at_ms.filter(|_| started)?;
+        let period = self.shared_period(log, other, started_ms)?;
+        self.continued_started_ms(log, started_ms, poll)
+            .is_none_or(|launched| launched < started_ms)
+            .then_some((started_ms, period))
+    }
+
+    /// 共有の行による参加が続いている間に、専用のログができてから書かれた行か。
+    /// もう一方の Slack が、参加の前から動いている間に限る。
+    fn is_after_split(&self, log: &SlackLog, at_ms: i64, poll: &Poll) -> bool {
+        let joined = (log.room.as_ref()).is_some_and(|line| line.kind == SlackLineKind::Join);
+        let launched = (log.join_at_ms).and_then(|at| self.continued_started_ms(log, at, poll));
+        if !joined || launched.is_none() || launched >= log.join_at_ms {
+            return false;
+        }
+        poll.processes.iter().any(|process| {
+            let shared = self.shared_started(log, process.install.as_ref(), poll);
+            shared.is_some_and(|(started_ms, period)| {
+                at_ms >= period.until_ms && process.started_ms.is_none_or(|at| at < started_ms)
+            })
+        })
+    }
+
+    /// `process` が、`at_ms` の行を `log` に書けたか。パスを読めないプロセスは、書けたとみなす。
+    /// 専用のログを一度も見つけていないパッケージ版は、通常版の場所のログに書く。
+    fn can_write(&self, process: &SlackProcess, log: &SlackLog, at_ms: i64) -> bool {
+        let (Some(install), Some(owner)) = (process.install.as_ref(), log.install.as_ref()) else {
+            return true;
+        };
+        let unfound = || self.shared_periods.iter().all(|p| p.package != *install);
+        let period = self.shared_period(log, Some(install), at_ms);
+        let shared = period.map(|period| !period.uncertain);
+        install == owner || shared.unwrap_or_else(|| *owner == SlackInstall::Regular && unfound())
+    }
+
+    /// `at_ms` の行を `log` に書けた `slack.exe` の、最も早い起動時刻。
+    fn started_ms(&self, log: &SlackLog, at_ms: i64, processes: &[SlackProcess]) -> Option<i64> {
+        let writers = processes.iter().filter(|p| self.can_write(p, log, at_ms));
+        writers.filter_map(|process| process.started_ms).min()
+    }
+
+    /// [`Self::started_ms`] に、起動時刻を読めない Slack がある間は、直前に使った起動時刻を補う。
+    /// 直前の起動時刻は参加の継続に限って使い、マイクからログに戻る根拠にはしない。
+    fn continued_started_ms(&self, log: &SlackLog, at_ms: i64, poll: &Poll) -> Option<i64> {
+        let unreadable = |p: &SlackProcess| p.started_ms.is_none() && self.can_write(p, log, at_ms);
+        let previous = log
+            .slack_started_ms
+            .filter(|_| poll.continuing && poll.processes.iter().any(unreadable));
+        self.started_ms(log, at_ms, poll.processes)
+            .into_iter()
+            .chain(previous)
+            .min()
+    }
+
+    /// 参加と `huddleState` の行を、`slack.exe` の起動時刻と比べる。
+    /// Slack の再起動より前の `huddleState` は、未取得として扱う。
+    fn refresh_running(&mut self, index: usize, poll: &Poll) {
+        let log = &self.logs[index];
+        let started = |at_ms| self.continued_started_ms(log, at_ms, poll);
+        let running_before = |(at_ms, writer_ms)| started(writer_ms).is_some_and(|at| at < at_ms);
+        let join = log.join_at_ms.map(|at| (at, at));
+        let before_join = join.is_some_and(running_before);
+        let before_state = log.huddle_state_at_ms.is_none_or(running_before);
+        let started = join.or(log.huddle_state_at_ms).and_then(|at| started(at.1));
+        let log = &mut self.logs[index];
+        log.slack_running_before_join = before_join;
+        log.slack_running_before_huddle_state = before_state;
+        log.slack_started_ms = started;
+    }
+
+    /// 共有の行による参加は、もう一方のログに、それより後の `STARTED` 以外の状態の行が出たら終わりとする。
+    ///
+    /// どちらの Slack で参加したかは分からない。
+    /// 参加が続いている間に終わらせないよう、Slack がマイクも録音セッションも使っていないときだけ呼ぶ。
+    fn end_shared_huddles(&mut self, poll: &Poll) {
+        for index in 0..self.logs.len() {
+            let log = &self.logs[index];
+            let ended = self.logs.iter().enumerate().find_map(|(peer, other)| {
+                let install = other.install.as_ref()?;
+                let (started_ms, period) = self.shared_started(log, Some(install), poll)?;
+                let EndedState { at_ms, launched_ms } = *other.ended.as_ref()?;
+                // 参加の後に起動した Slack の行は、この参加の終わりを示さない。
+                let launched = launched_ms.is_some_and(|at| at >= started_ms && at <= at_ms);
+                // 終わりの行は、もう一方の Slack も書けた共有の行としない。
+                (at_ms > started_ms && !launched).then_some((peer, at_ms, period.until_ms))
+            });
+            if let Some((peer, at_ms, writer_ms)) = ended {
+                let state = &mut self.logs[peer].huddle_state_at_ms;
+                *state = state.map(|(at, _)| (at, writer_ms));
+                // 参加の行も消し、片方の Slack の終了や再起動の後も参加中に戻さない。
+                let log = &mut self.logs[index];
+                log.huddle_state = Some("NOT_STARTED".into());
+                log.huddle_state_at_ms = Some((at_ms, writer_ms));
+                (log.room, log.join_at_ms) = (None, None);
+            }
+        }
+    }
+
+    /// 判定の様子に出すログを決める。
+    /// 参加中のログ、最後に行を読んだログ、更新の時刻が最も新しいログの順に選ぶ。
+    fn show(&mut self, joined: Option<usize>) {
+        let shown = joined.map(|index| &self.logs[index]);
+        self.shown = shown
+            .or_else(|| self.shown_log())
+            .or_else(|| self.newest_log())
+            .map(|log| log.path.clone());
+    }
+
+    /// 更新の時刻が最も新しいログ。
+    fn newest_log(&self) -> Option<&SlackLog> {
+        self.logs.iter().max_by_key(|log| modified(&log.path))
+    }
+
+    fn shown_log(&self) -> Option<&SlackLog> {
+        self.logs
+            .iter()
+            .find(|log| self.shown.as_ref() == Some(&log.path))
+    }
+
+    /// 判定の様子に出すログの場所が変わった回に、その種類を返す。
+    fn take_log_switch(&mut self) -> Option<SlackLogLocation> {
+        let log = self.shown_log().filter(|log| log.identity.is_some())?;
+        let install = log.install.clone()?;
+        if self.last_shown_install.as_ref() == Some(&install) {
+            return None;
+        }
+        let location = install.location();
+        self.last_shown_install.replace(install).map(|_| location)
     }
 
     fn view(&self) -> SlackView {
-        let huddle_state = if self.slack_running_before_huddle_state {
-            self.huddle_state.clone()
-        } else {
-            None
-        };
-        SlackView {
-            mode: self.mode,
-            reason: self.reason,
-            room: self.room.clone(),
-            last_line: self.last_line.clone(),
-            huddle_state,
-            slack_running_before_join: self.slack_running_before_join,
+        match self.shown_log() {
+            Some(log) => log.view(self.mode, self.reason),
+            None => SlackView {
+                mode: self.mode,
+                reason: self.reason,
+                ..SlackView::microphone(SlackFallbackReason::NotFound)
+            },
         }
     }
 
@@ -458,351 +1145,162 @@ impl SlackWatcher {
         self.mode == SlackMode::Microphone && self.reason == Some(SlackFallbackReason::NotFound)
     }
 
-    fn clear_watched_file(&mut self) {
-        self.path = None;
-        self.identity = None;
-        self.offset = 0;
-        self.caught_up = false;
-        self.missing_since_ms = None;
-        self.room = None;
-        self.last_line = None;
-        self.join_at_ms = None;
-        self.huddle_state = None;
-        self.huddle_state_at_ms = None;
-        self.slack_running_before_join = false;
-        self.slack_running_before_huddle_state = false;
-        self.last_in_huddle_ms = None;
-    }
-
-    fn ensure_path(&mut self, now_ms: i64) -> PathState {
-        if let Some(path) = self.path.clone() {
-            if path.is_file() {
-                return PathState::Ready;
-            }
-            return self.on_watched_path_missing(now_ms);
-        }
-        if self.search_for_log(now_ms) {
-            PathState::Ready
-        } else {
-            PathState::Missing
-        }
-    }
-
-    fn on_watched_path_missing(&mut self, now_ms: i64) -> PathState {
-        if !self.caught_up && self.is_not_found_fallback() {
-            self.path = None;
-            self.missing_since_ms = None;
-            return PathState::Missing;
-        }
-        let since = *self.missing_since_ms.get_or_insert(now_ms);
-        if now_ms.saturating_sub(since) < MISSING_GRACE_MS {
-            return PathState::HoldMissing;
-        }
-        self.clear_watched_file();
-        self.last_search_ms = Some(now_ms);
-        match locate(&self.roots) {
-            Some(path) => {
-                self.path = Some(path);
-                PathState::Ready
-            }
-            None => PathState::Missing,
-        }
-    }
-
-    fn search_for_log(&mut self, now_ms: i64) -> bool {
-        let due = self
-            .last_search_ms
-            .is_none_or(|searched| now_ms.saturating_sub(searched) >= SEARCH_INTERVAL_MS);
-        if !due {
-            return false;
-        }
-        self.last_search_ms = Some(now_ms);
-        match locate(&self.roots) {
-            Some(path) => {
-                self.path = Some(path);
-                self.identity = None;
-                self.offset = 0;
-                self.caught_up = false;
-                self.missing_since_ms = None;
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn maybe_switch_to_newer_log(
-        &mut self,
-        now_ms: i64,
-        slack_mic: bool,
-        slack_capture_active: bool,
-    ) -> bool {
-        let Some(current) = self.path.clone() else {
-            return false;
-        };
-        if !matches!(self.roots, LogRoots::System { .. }) || self.missing_since_ms.is_some() {
-            return false;
-        }
-        let due = self
-            .last_search_ms
-            .is_none_or(|searched| now_ms.saturating_sub(searched) >= SEARCH_INTERVAL_MS);
-        if !due {
-            return false;
-        }
-        self.last_search_ms = Some(now_ms);
-        if self.is_huddle_protected(now_ms, slack_mic, slack_capture_active) {
-            return false;
-        }
-        let Some(candidate) = locate(&self.roots) else {
-            return false;
-        };
-        if candidate == current {
-            return false;
-        }
-        let candidate_mtime = candidate.metadata().and_then(|meta| meta.modified()).ok();
-        let current_mtime = current.metadata().and_then(|meta| meta.modified()).ok();
-        if matches!((candidate_mtime, current_mtime), (Some(cand), Some(curr)) if cand > curr) {
-            self.clear_watched_file();
-            self.path = Some(candidate);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read(&mut self, flags: &mut PollFlags) -> io::Result<()> {
-        let path = self.path.clone().expect("ログのパスがある");
-        if !self.caught_up {
-            self.catch_up(&path, flags)?;
-            self.caught_up = true;
-            return Ok(());
-        }
-        self.read_incremental(&path, flags)
-    }
-
-    fn catch_up(&mut self, path: &Path, flags: &mut PollFlags) -> io::Result<()> {
-        let file = open_shared(path)?;
-        let id = file_identity(&file)?;
-        let chunk = read_until_last_newline(&file, 0)?;
-        drop(file);
-        let mut previous_text = None;
-        // 参加の行か huddleState の行が今のファイルに無いときは、前のファイルも読む。
-        // 前のファイル、今のファイルの順に取り込む。退出の行や新しい huddleState は今のファイルのまま残る。
-        if !text_has_join_line(&chunk.text) || !text_has_huddle_state_line(&chunk.text) {
-            let previous = path.with_file_name(ROTATED_FILE_NAME);
-            if previous.is_file() {
-                if let Ok(previous_file) = open_shared(&previous) {
-                    if file_identity(&previous_file).ok() != Some(id) {
-                        let previous_chunk = read_until_last_newline(&previous_file, 0)?;
-                        drop(previous_file);
-                        previous_text = Some(previous_chunk.text);
-                    }
-                }
-            }
-        }
-        if self.is_not_found_fallback() {
-            self.mode = SlackMode::Log;
-            self.reason = None;
-            self.mic_since_ms = None;
-        }
-        if let Some(text) = previous_text {
-            self.ingest(&text, flags);
-        }
-        self.identity = Some(id);
-        self.offset = chunk.next_offset;
-        self.ingest(&chunk.text, flags);
-        Ok(())
-    }
-
-    fn read_incremental(&mut self, path: &Path, flags: &mut PollFlags) -> io::Result<()> {
-        let file = open_shared(path)?;
-        let id = file_identity(&file)?;
-        let len = file.metadata()?.len();
-        let rotated = self
-            .identity
-            .is_some_and(|old| old != id || len < self.offset);
-        if rotated {
-            if let Some(old) = self.identity {
-                let previous = path.with_file_name(ROTATED_FILE_NAME);
-                if let Ok(previous_file) = open_shared(&previous) {
-                    if file_identity(&previous_file).ok() == Some(old) {
-                        let (rest, next_offset) = read_to_end(&previous_file, self.offset)?;
-                        drop(previous_file);
-                        // 新しいファイルを読む前に位置を進める。ここで失敗しても、残りを二度読まない。
-                        self.offset = next_offset;
-                        self.ingest(&rest, flags);
-                    }
-                }
-            }
-            let chunk = read_until_last_newline(&file, 0)?;
-            drop(file);
-            self.identity = Some(id);
-            self.offset = chunk.next_offset;
-            self.ingest(&chunk.text, flags);
-            return Ok(());
-        }
-        let chunk = read_until_last_newline(&file, self.offset)?;
-        drop(file);
-        self.identity = Some(id);
-        self.offset = chunk.next_offset;
-        self.ingest(&chunk.text, flags);
-        Ok(())
-    }
-
-    fn ingest(&mut self, text: &str, flags: &mut PollFlags) {
-        for line in text.split('\n') {
-            let line = line.trim_end_matches('\r');
-            if !line.is_empty() {
-                self.ingest_line(line, flags);
-            }
-        }
-    }
-
-    fn ingest_line(&mut self, line: &str, flags: &mut PollFlags) {
-        let Some(kind) = classify(line) else {
-            return;
-        };
-        match kind {
-            SlackLineKind::Join | SlackLineKind::Leave => match stamp_at_start(line) {
-                Stamp::Present { at_ms, text } => {
-                    let kept = SlackKept {
-                        kind,
-                        at_text: Some(text),
-                    };
-                    if kind == SlackLineKind::Join {
-                        self.accept_join(kept, at_ms, flags);
-                    } else if self.mode == SlackMode::Log {
-                        // 参加より前から動いている印は消さない。調査のたびに付け直す。
-                        self.room = Some(kept.clone());
-                        self.last_line = Some(kept);
-                    } else {
-                        self.last_line = Some(kept);
-                    }
-                }
-                Stamp::Absent | Stamp::Malformed => {
-                    self.last_line = Some(SlackKept {
-                        kind,
-                        at_text: None,
-                    });
-                    self.switch_to_mic(SlackFallbackReason::BadTimestamp, flags);
-                }
-            },
-            SlackLineKind::HuddleState => {
-                let (at_text, at_ms) = match stamp_at_start(line) {
-                    Stamp::Present { at_ms, text } => (Some(text), Some(at_ms)),
-                    Stamp::Absent | Stamp::Malformed => (None, None),
-                };
-                if let Some(name) = state_name(line) {
-                    self.huddle_state = Some(name);
-                    self.huddle_state_at_ms = at_ms;
-                }
-                self.last_line = Some(SlackKept {
-                    kind: SlackLineKind::HuddleState,
-                    at_text,
-                });
-            }
-        }
-    }
-
-    fn accept_join(&mut self, kept: SlackKept, at_ms: i64, flags: &mut PollFlags) {
-        if self.mode == SlackMode::Microphone {
-            flags.returned_to_log = true;
-        }
+    fn return_to_log(&mut self) {
         self.mode = SlackMode::Log;
         self.reason = None;
-        self.room = Some(kept.clone());
-        self.last_line = Some(kept);
-        self.join_at_ms = Some(at_ms);
-        self.mic_since_ms = None;
+        self.switched_while_stopped = false;
+        for log in &mut self.logs {
+            log.malformed = false;
+        }
     }
 
-    fn switch_to_mic(&mut self, reason: SlackFallbackReason, flags: &mut PollFlags) {
+    fn switch_to_mic(&mut self, reason: SlackFallbackReason, poll: &mut Poll) {
         if self.mode == SlackMode::Microphone && self.reason == Some(reason) {
             return;
         }
         self.mode = SlackMode::Microphone;
         self.reason = Some(reason);
-        self.mic_since_ms = None;
-        flags.switched = Some(reason);
+        poll.switched = Some(reason);
     }
 
-    fn consider_mic(
-        &mut self,
-        now_ms: i64,
-        slack_mic: bool,
-        slack_capture_active: bool,
-        flags: &mut PollFlags,
-    ) {
-        if self.mode != SlackMode::Log {
-            self.mic_since_ms = None;
-            return;
-        }
-        if self.view().in_huddle_with_capture(slack_capture_active) || !slack_mic {
-            self.mic_since_ms = None;
-            return;
-        }
-        match self.mic_since_ms {
-            None => self.mic_since_ms = Some(now_ms),
-            Some(since) if now_ms.saturating_sub(since) >= MIC_FALLBACK_MS => {
-                self.switch_to_mic(SlackFallbackReason::MicWhileIdle, flags);
+    /// `at_ms` の参加の行が、マイクでの判定からログでの判定に戻す根拠になるか。
+    fn is_readable_join(&self, log: &SlackLog, at_ms: i64, processes: &[SlackProcess]) -> bool {
+        self.is_in_use(log, processes) && self.started_ms(log, at_ms, processes).is_some()
+    }
+
+    /// `since_ms` からのマイクの使用が終わったときに、ログでの判定に戻すか。
+    /// ログが見つからない間に確定した会議か、切り替えた後に参加の行を読んだ場合に戻す。
+    /// Slack が動いていないときは、動いていた Slack が書いたログを優先し、更新の時刻が最も新しいものを見る。
+    fn returns_after_mic(&self, since_ms: i64, processes: &[SlackProcess]) -> bool {
+        let switched = |at: &i64| *at >= since_ms + MIC_FALLBACK_MS;
+        let logs = self.logs.iter().filter(|log| log.is_evidence());
+        let last = logs.max_by_key(|log| (log.used, modified(&log.path)));
+        let joined = |log: &SlackLog| {
+            (log.join_at_ms.filter(switched)).is_some_and(|at| match processes {
+                [] => last.is_some_and(|last| last.path == log.path),
+                running => self.is_readable_join(log, at, running),
+            })
+        };
+        since_ms == START_CONFIRMED || self.logs.iter().any(joined)
+    }
+
+    /// 参加中でないのに Slack がマイクを 60 秒使ったら、マイクでの判定に切り替える。
+    /// 切り替えた後に参加の行を読んでいれば、マイクの使用が終わったときにログでの判定に戻す。
+    fn consider_mic(&mut self, in_huddle: bool, poll: &mut Poll) {
+        if in_huddle || !poll.slack_mic {
+            let since = self.mic_since_ms.take();
+            if self.reason == Some(SlackFallbackReason::MicWhileIdle)
+                && since.is_some_and(|since| self.returns_after_mic(since, poll.processes))
+            {
+                self.return_to_log();
             }
-            Some(_) => {}
+            return;
+        }
+        // ほかの人の行でログでの判定に戻っても続けられるよう、マイクでの判定中も数える。
+        let since = *self.mic_since_ms.get_or_insert(poll.now_ms);
+        if self.mode == SlackMode::Log && poll.now_ms.saturating_sub(since) >= MIC_FALLBACK_MS {
+            self.switch_to_mic(SlackFallbackReason::MicWhileIdle, poll);
         }
     }
 }
 
-enum PathState {
-    Ready,
-    HoldMissing,
-    Missing,
-}
-
-#[derive(Default)]
-struct PollFlags {
-    switched: Option<SlackFallbackReason>,
-    returned_to_log: bool,
+/// 1 つの場所のログから、1 回に読んだ行。
+struct Rows {
+    text: String,
+    /// そのログを初めて読んだ。
+    first: bool,
 }
 
 fn env_path(key: &str) -> PathBuf {
     std::env::var_os(key).map(PathBuf::from).unwrap_or_default()
 }
 
-fn locate(roots: &LogRoots) -> Option<PathBuf> {
-    match roots {
-        LogRoots::Directory(dir) => {
-            let path = dir.join(LOG_FILE_NAME);
-            path.is_file().then_some(path)
-        }
-        LogRoots::System {
-            local_app_data,
-            app_data,
-        } => newest(&candidate_logs(local_app_data, app_data)),
-    }
+/// 最初の、時刻のある行の時刻（UNIX ミリ秒）。
+fn first_row_ms(path: &Path) -> Option<i64> {
+    let chunk = read_until_last_newline(&open_shared(path).ok()?, 0).ok()?;
+    let mut lines = chunk.text.lines();
+    lines.find_map(|line| parse_stamp(line.strip_prefix('[')?.split_once(']')?.0))
 }
 
-fn candidate_logs(local_app_data: &Path, app_data: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let packages = local_app_data.join("Packages");
-    if let Ok(entries) = fs::read_dir(&packages) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy().to_ascii_lowercase();
-            if name.starts_with(STORE_PREFIX) || name.starts_with(MSIX_PREFIX) {
-                let log = package_log(&entry.path());
-                if log.is_file() {
-                    found.push(log);
-                }
-            }
-        }
+/// 初めて読むログ。今のファイルに参加か `huddleState` の行が無ければ、前のファイルも読む。
+/// 退出の行や新しい `huddleState` が残るよう、前のファイル、今のファイルの順に並べる。
+fn read_first(path: &Path) -> io::Result<(FileId, Chunk)> {
+    let file = open_shared(path)?;
+    let id = file_identity(&file)?;
+    let current = read_until_last_newline(&file, 0)?;
+    if text_has_join_line(&current.text) && text_has_huddle_state_line(&current.text) {
+        return Ok((id, current));
     }
-    let regular = app_data
+    let previous = open_shared(&path.with_file_name(ROTATED_FILE_NAME))
+        .ok()
+        .filter(|file| file_identity(file).ok() != Some(id));
+    let mut text = match previous {
+        Some(previous) => read_until_last_newline(&previous, 0)?.text,
+        None => String::new(),
+    };
+    text.push_str(&current.text);
+    Ok((id, Chunk { text, ..current }))
+}
+
+/// `install` の Slack が、自分の場所に持つログ。
+fn own_log(roots: &LogRoots, install: &SlackInstall) -> Option<LogFile> {
+    let LogRoots::System {
+        local_app_data,
+        app_data,
+    } = roots
+    else {
+        return None;
+    };
+    let path = install
+        .dedicated_log(&local_app_data.join("Packages"))
+        .unwrap_or_else(|| regular_log(app_data));
+    path.is_file().then(|| LogFile {
+        path,
+        install: Some(install.clone()),
+    })
+}
+
+/// 見つかったログを、更新の時刻の古い順に返す。
+fn candidate_logs(roots: &LogRoots) -> Vec<LogFile> {
+    let local_app_data = match roots {
+        LogRoots::Directory(dir) => {
+            let path = dir.join(LOG_FILE_NAME);
+            let file = path.is_file().then_some(LogFile {
+                path,
+                install: None,
+            });
+            return file.into_iter().collect();
+        }
+        LogRoots::System { local_app_data, .. } => local_app_data,
+    };
+    let mut found: Vec<_> = fs::read_dir(local_app_data.join("Packages"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let install = SlackInstall::from_package_folder(&entry.file_name().to_string_lossy())?;
+            let path = package_log(&entry.path());
+            path.is_file().then_some(LogFile {
+                path,
+                install: Some(install),
+            })
+        })
+        .chain(own_log(roots, &SlackInstall::Regular))
+        .collect();
+    found.sort_by_key(|log| modified(&log.path));
+    found
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    path.metadata().and_then(|meta| meta.modified()).ok()
+}
+
+fn regular_log(app_data: &Path) -> PathBuf {
+    app_data
         .join("Slack")
         .join("logs")
         .join("default")
-        .join(LOG_FILE_NAME);
-    if regular.is_file() {
-        found.push(regular);
-    }
-    found
+        .join(LOG_FILE_NAME)
 }
 
 fn package_log(package_dir: &Path) -> PathBuf {
@@ -813,13 +1311,6 @@ fn package_log(package_dir: &Path) -> PathBuf {
         .join("logs")
         .join("default")
         .join(LOG_FILE_NAME)
-}
-
-fn newest(paths: &[PathBuf]) -> Option<PathBuf> {
-    paths
-        .iter()
-        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
-        .cloned()
 }
 
 fn classify(line: &str) -> Option<SlackLineKind> {
@@ -941,10 +1432,9 @@ fn read_until_last_newline(file: &File, offset: u64) -> io::Result<Chunk> {
 }
 
 /// 回り終わったファイルの残り。末尾が改行で終わっていなくても、最後の行まで読む。
-fn read_to_end(file: &File, offset: u64) -> io::Result<(String, u64)> {
+fn read_to_end(file: &File, offset: u64) -> io::Result<String> {
     let bytes = read_bytes(file, offset)?;
-    let next_offset = offset + bytes.len() as u64;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), next_offset))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn read_bytes(file: &File, offset: u64) -> io::Result<Vec<u8>> {
@@ -1005,109 +1495,269 @@ fn file_identity(file: &File) -> io::Result<FileId> {
     }
 }
 
-/// 動いている `slack.exe` のうち、最も早い起動時刻（UNIX ミリ秒）。無いとき、または Windows 以外では `None`。
-pub fn running_slack_exe_started_ms() -> Option<i64> {
+/// 同じ Windows セッションで動いている `slack.exe` のインストール先と起動時刻。
+pub fn running_slack_processes() -> Vec<SlackProcess> {
     #[cfg(windows)]
     {
-        earliest_slack_exe_start()
+        windows_processes::list("slack.exe")
     }
     #[cfg(not(windows))]
     {
-        None
+        Vec::new()
     }
 }
 
+#[cfg(any(windows, test))]
+struct ProcessEntry {
+    pid: u32,
+    session_id: Option<u32>,
+}
+
+#[cfg(any(windows, test))]
+fn read_session_processes(
+    entries: Vec<ProcessEntry>,
+    session_id: u32,
+    mut read: impl FnMut(u32) -> Option<SlackProcess>,
+) -> Vec<SlackProcess> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.session_id == Some(session_id))
+        .filter_map(|entry| read(entry.pid))
+        .collect()
+}
+
 #[cfg(windows)]
-fn earliest_slack_exe_start() -> Option<i64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+mod windows_processes {
+    use super::{read_session_processes, ProcessEntry, SlackProcess};
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSEnumerateProcessesExW, WTSFreeMemoryExW, WTSTypeProcessInfoLevel0,
+        WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
-    struct Snapshot(HANDLE);
-    impl Drop for Snapshot {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe { CloseHandle(self.0) };
-            }
-        }
+    pub(super) fn list(executable: &str) -> Vec<SlackProcess> {
+        let Some(session) = process_session(std::process::id()) else {
+            return Vec::new();
+        };
+        let entries = enumerate_session(executable, session)
+            .unwrap_or_else(|| enumerate_snapshot(executable));
+        let mut path = vec![0u16; 32_768];
+        read_session_processes(entries, session, |pid| {
+            let details = read_process(pid, executable, session, &mut path)?;
+            Some(SlackProcess::from_image_path(
+                details.path.as_deref(),
+                details.started_ms,
+            ))
+        })
     }
 
-    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return None;
+    fn process_session(pid: u32) -> Option<u32> {
+        let mut session = 0;
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
     }
-    let _snapshot = Snapshot(handle);
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut earliest: Option<i64> = None;
-    unsafe {
-        if Process32FirstW(handle, &mut entry) == 0 {
-            return None;
+
+    fn enumerate_session(executable: &str, session: u32) -> Option<Vec<ProcessEntry>> {
+        struct WtsProcesses {
+            pointer: *mut WTS_PROCESS_INFOW,
+            count: u32,
         }
-        loop {
-            if exe_is_slack(&entry.szExeFile) {
-                if let Some(started) = process_started_ms(entry.th32ProcessID) {
-                    earliest = Some(earliest.map_or(started, |so_far| so_far.min(started)));
+
+        impl Drop for WtsProcesses {
+            fn drop(&mut self) {
+                unsafe {
+                    WTSFreeMemoryExW(WTSTypeProcessInfoLevel0, self.pointer.cast(), self.count);
                 }
             }
-            if Process32NextW(handle, &mut entry) == 0 {
+        }
+
+        let mut level = 0;
+        let mut pointer = std::ptr::null_mut();
+        let mut count = 0;
+        // 現在のセッションに限れば、別のユーザーのプロセスを列挙する管理者権限は不要。
+        if unsafe {
+            WTSEnumerateProcessesExW(
+                WTS_CURRENT_SERVER_HANDLE,
+                &mut level,
+                session,
+                &mut pointer,
+                &mut count,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if pointer.is_null() {
+            return Some(Vec::new());
+        }
+        let processes = WtsProcesses {
+            pointer: pointer.cast(),
+            count,
+        };
+        let entries =
+            unsafe { std::slice::from_raw_parts(processes.pointer, processes.count as usize) };
+        let name: Vec<u16> = executable.encode_utf16().collect();
+        Some(
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    if entry.pProcessName.is_null() {
+                        return None;
+                    }
+                    // WTS が返すプロセス名は、終端が NUL の UTF-16 文字列。
+                    let matches = unsafe {
+                        CompareStringOrdinal(
+                            entry.pProcessName,
+                            -1,
+                            name.as_ptr(),
+                            name.len() as i32,
+                            1,
+                        )
+                    } == CSTR_EQUAL;
+                    matches.then_some(ProcessEntry {
+                        pid: entry.ProcessId,
+                        session_id: Some(entry.SessionId),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn enumerate_snapshot(executable: &str) -> Vec<ProcessEntry> {
+        let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            return Vec::new();
+        }
+        let mut processes = Vec::new();
+        loop {
+            let exe = &entry.szExeFile;
+            let end = exe.iter().position(|&unit| unit == 0).unwrap_or(exe.len());
+            if String::from_utf16_lossy(&exe[..end]).eq_ignore_ascii_case(executable) {
+                processes.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    session_id: process_session(entry.th32ProcessID),
+                });
+            }
+            if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
                 break;
             }
         }
+        processes
     }
-    earliest
-}
 
-#[cfg(windows)]
-fn exe_is_slack(buf: &[u16]) -> bool {
-    let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
-    let name = String::from_utf16_lossy(&buf[..end]);
-    name.eq_ignore_ascii_case("slack.exe")
-}
+    #[derive(Default)]
+    struct ProcessDetails {
+        path: Option<String>,
+        started_ms: Option<i64>,
+    }
 
-#[cfg(windows)]
-fn process_started_ms(pid: u32) -> Option<i64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    fn read_process(
+        pid: u32,
+        executable: &str,
+        session: u32,
+        path: &mut [u16],
+    ) -> Option<ProcessDetails> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
+            // 列挙できた同じセッションの PID は、アクセス拒否なら起動中の可能性を残す。
+            return (io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
+                .then(ProcessDetails::default);
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let handle = process.as_raw_handle();
+        if process_session(pid).is_some_and(|observed| observed != session) {
             return None;
         }
-        let mut created = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit_time = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut kernel = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut user = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let ok = GetProcessTimes(handle, &mut created, &mut exit_time, &mut kernel, &mut user);
-        CloseHandle(handle);
+        let mut size = path.len() as u32;
+        let exe_path = (unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut size)
+        } != 0)
+            .then(|| String::from_utf16_lossy(&path[..size as usize]));
+        // 列挙と OpenProcess の間に PID が再利用された場合に備え、同じハンドルから名前と時刻を読む。
+        if exe_path
+            .as_deref()
+            .is_some_and(|path| !crate::meetings::exe_name(path).eq_ignore_ascii_case(executable))
+        {
+            return None;
+        }
+        let started_ms = process_started_ms(handle);
+        let mut exit_code = 0;
+        if unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0
+            && exit_code != STILL_ACTIVE as u32
+        {
+            return None;
+        }
+        Some(ProcessDetails {
+            path: exe_path,
+            started_ms,
+        })
+    }
+
+    fn process_started_ms(handle: HANDLE) -> Option<i64> {
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) };
         if ok == 0 {
             return None;
         }
         let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
         Some(crate::mic_store::filetime_to_unix_ms(ticks))
     }
+
+    /// テストプロセスを同じセッションに列挙し、実行ファイルのパスと起動時刻を読む。
+    // [MTG-050]
+    #[cfg(test)]
+    #[test]
+    fn reads_the_current_windows_process_image_start_and_session() {
+        let pid = std::process::id();
+        let session = process_session(pid).expect("テストプロセスのセッション ID");
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        let entries = enumerate_session(&name, session).expect("現在のセッションのプロセス一覧");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .expect("一覧のテストプロセス");
+        assert_eq!(entry.session_id, Some(session));
+        assert!(!list(&name).is_empty());
+        assert!(enumerate_snapshot(&name)
+            .iter()
+            .any(|entry| entry.pid == pid && entry.session_id == Some(session)));
+
+        let mut buffer = vec![0u16; 32_768];
+        let details = read_process(entry.pid, &name, session, &mut buffer).unwrap();
+        let actual = std::fs::canonicalize(details.path.unwrap()).unwrap();
+        assert_eq!(actual, std::fs::canonicalize(exe).unwrap());
+        let started = details.started_ms.expect("テストプロセスの起動時刻");
+        assert!(started > 0 && started <= chrono::Utc::now().timestamp_millis());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     fn join_line() -> String {
         "[11/28/26, 13:22:33:760] info: [HUDDLES] (TSECRET123) sh_room_join, channelId: CSECRET456, participants: 1\n".into()
@@ -1335,7 +1985,10 @@ mod tests {
             !polled.view.in_huddle_with_capture(true),
             "前のファイルの STARTED で今のファイルの退出を保留しない"
         );
-        assert_eq!(polled.view.room.as_ref().unwrap().kind, SlackLineKind::Leave);
+        assert_eq!(
+            polled.view.room.as_ref().unwrap().kind,
+            SlackLineKind::Leave
+        );
         assert!(polled.view.slack_running_before_join);
     }
 
@@ -1456,6 +2109,124 @@ mod tests {
         assert!(returned.view.in_huddle());
     }
 
+    /// 起動時刻が読めない間は参加の行で会議を分割せず、マイクの使用終了後に通常の猶予で終える。
+    // [MTG-052][MTG-008][LOG-005]
+    #[test]
+    fn unreadable_start_keeps_one_microphone_meeting_until_mic_use_ends() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation};
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut file = File::create(&log).unwrap();
+        let mut slack = watcher(folder.path());
+        let mut tracker = MeetingTracker::default();
+        let mut events = Vec::new();
+        let mut joined = None;
+        for now in (0..=200_000).step_by(2_000) {
+            if now == 100_000 {
+                file.write_all(join_line().as_bytes()).unwrap();
+            }
+            let mic = now <= 180_000;
+            let update = slack.poll_with_processes(now, mic, &[SlackProcess::default()], mic);
+            if now == MIC_FALLBACK_MS {
+                assert_eq!(
+                    update.switched_to_microphone,
+                    Some(SlackFallbackReason::MicWhileIdle)
+                );
+            }
+            if now == 100_000 {
+                joined = Some(update.clone());
+            }
+            let observation = Observation {
+                slack: Some(update.view),
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                ..Observation::default()
+            };
+            if let Some(event) = tracker.observe(&observation, None, now) {
+                events.push((now, event));
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                (64_000, MeetingEvent::started(MeetingApp::SlackHuddle)),
+                (200_000, MeetingEvent::Ended(MeetingApp::SlackHuddle)),
+            ]
+        );
+        let joined = joined.unwrap();
+        assert!(joined.view.uses_microphone());
+        assert_eq!(joined.view.reason, Some(SlackFallbackReason::MicWhileIdle));
+        assert_eq!(joined.view.last_line.unwrap().kind, SlackLineKind::Join);
+        assert!(!joined.returned_to_log);
+        assert_eq!(joined.switched_to_microphone, None);
+    }
+
+    /// 起動時刻を再び読めても、次の参加の行まではマイクで判定する。
+    // [MTG-052][LOG-005]
+    #[test]
+    fn readable_start_returns_to_log_only_on_the_next_join() {
+        use std::io::Write;
+
+        let folder = dir();
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut file = File::create(&log).unwrap();
+        let mut slack = watcher(folder.path());
+        file.write_all(b"[HUDDLES] sh_room_join,\n").unwrap();
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        let bad = slack.poll_with_processes(0, true, &[SlackProcess::default()], true);
+        assert_eq!(
+            bad.switched_to_microphone,
+            Some(SlackFallbackReason::BadTimestamp)
+        );
+        assert_eq!(bad.view.reason, Some(SlackFallbackReason::BadTimestamp));
+        assert!(!bad.returned_to_log);
+
+        let waiting = slack.poll(2_000, true, Some(0));
+        assert!(waiting.view.uses_microphone());
+        assert_eq!(waiting.view.reason, Some(SlackFallbackReason::BadTimestamp));
+        assert_eq!(waiting.switched_to_microphone, None);
+        assert!(!waiting.returned_to_log);
+        file.write_all(join_line_at("11/28/26, 13:23:33:760").as_bytes())
+            .unwrap();
+        let back = slack.poll(4_000, true, Some(0));
+        assert!(back.view.in_huddle());
+        assert!(back.returned_to_log);
+        assert_eq!(back.view.reason, None);
+        assert_eq!(back.switched_to_microphone, None);
+        assert!(!slack.poll(6_000, true, Some(0)).returned_to_log);
+    }
+
+    /// 別のログを使うプロセスの起動時刻だけでは、マイクからログに戻さない。
+    // [MTG-050][MTG-052]
+    #[test]
+    fn another_install_cannot_restore_log_detection() {
+        use std::io::Write;
+
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let package = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let mut file = File::create(package).unwrap();
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let processes = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(0)),
+            SlackProcess::from_image_path(Some(STORE_EXE), None),
+        ];
+        slack.poll_with_processes(0, true, &processes, true);
+        let switched = slack.poll_with_processes(MIC_FALLBACK_MS, true, &processes, true);
+        assert!(switched.view.uses_microphone());
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        let joined = slack.poll_with_processes(MIC_FALLBACK_MS + 2_000, true, &processes, true);
+        assert!(!joined.returned_to_log);
+        assert_eq!(joined.view.reason, Some(SlackFallbackReason::MicWhileIdle));
+        assert_eq!(joined.switched_to_microphone, None);
+    }
+
     /// 参加中でないマイク使用が途切れたら、60 秒を数え直す。
     // [MTG-052]
     #[test]
@@ -1477,6 +2248,70 @@ mod tests {
             .poll(50_000 + MIC_FALLBACK_MS, true, Some(0))
             .view
             .uses_microphone());
+    }
+
+    // [MTG-052][MTG-007]
+    #[test]
+    fn peer_joins_do_not_restart_the_mic_timer() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation};
+        use std::io::Write;
+
+        let folder = dir();
+        let mut file = File::create(folder.path().join(LOG_FILE_NAME)).unwrap();
+        let mut slack = watcher(folder.path());
+        let mut tracker = MeetingTracker::default();
+        let mut events = Vec::new();
+        for now in (0..=68_000).step_by(2_000) {
+            if now == 30_000 || now == 60_000 {
+                file.write_all(join_line().as_bytes()).unwrap();
+            }
+            let mic = now >= 4_000;
+            let update = slack.poll(now, mic, Some(0));
+            if now == 64_000 {
+                assert_eq!(
+                    update.switched_to_microphone,
+                    Some(SlackFallbackReason::MicWhileIdle)
+                );
+            }
+            let observation = Observation {
+                slack: Some(update.view),
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                ..Observation::default()
+            };
+            if let Some(event) = tracker.observe(&observation, None, now) {
+                events.push((now, event));
+            }
+        }
+        assert_eq!(
+            events,
+            [(68_000, MeetingEvent::started(MeetingApp::SlackHuddle))]
+        );
+    }
+
+    // [MTG-050][MTG-052]
+    #[test]
+    fn own_join_clears_the_mic_timer_before_the_next_huddle() {
+        use std::io::Write;
+
+        let folder = dir();
+        let mut file = File::create(folder.path().join(LOG_FILE_NAME)).unwrap();
+        let mut slack = watcher(folder.path());
+        slack.poll(0, true, Some(0));
+        file.write_all(started_join_lines().as_bytes()).unwrap();
+        assert!(slack.poll(50_000, true, Some(0)).view.in_huddle());
+
+        file.write_all(state_line_named("NOT_STARTED").as_bytes())
+            .unwrap();
+        file.write_all(leave_line().as_bytes()).unwrap();
+        assert!(!slack.poll(52_000, true, Some(0)).view.in_huddle());
+        assert_eq!(slack.poll(110_000, true, Some(0)).view.mode, SlackMode::Log);
+        assert_eq!(
+            slack.poll(112_000, true, Some(0)).switched_to_microphone,
+            Some(SlackFallbackReason::MicWhileIdle)
+        );
     }
 
     fn state_line_named(name: &str) -> String {
@@ -1567,6 +2402,599 @@ mod tests {
         assert!(!restarted.view.slack_running_before_join);
     }
 
+    /// 参加した Slack が終了し、別の場所の Slack が動き続けても、会議を終了する。
+    // [MTG-050][MTG-008][MTG-058][MTG-059]
+    #[test]
+    fn a_stopped_slack_install_ends_the_huddle_while_another_slack_is_running() {
+        use crate::meeting_record::{replay, MeetingRecorder};
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let store = package_log(&local.join("Packages").join("91750D7E.Slack_testpublisher"));
+        let regular = regular_log(&roaming);
+        for path in [&store, &regular] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let state_at = "04/17/25, 08:14:15:200";
+        let joined_at = "04/17/25, 08:14:16:400";
+        fs::write(
+            &store,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at(joined_at)
+            ),
+        )
+        .unwrap();
+        fs::write(&regular, "info: ready\n").unwrap();
+        set_mtime_secs(&store, 30);
+        set_mtime_secs(&regular, 10);
+
+        let started = parse_stamp(state_at).unwrap() - 10_000;
+        let processes = [
+            SlackProcess::from_image_path(
+                Some(r"C:\Users\Sample\AppData\Local\Slack\app-4.0.0\slack.exe"),
+                Some(started - 60_000),
+            ),
+            SlackProcess::from_image_path(
+                Some(r"D:\WindowsApps\91750D7E.Slack_4.0.0.0_x64__testpublisher\app\Slack.exe"),
+                Some(started),
+            ),
+        ];
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let mut tracker = MeetingTracker::default();
+        let mut recorder = MeetingRecorder::default();
+        let mut poll = |now_ms, processes: &[SlackProcess]| {
+            let update = slack.poll_with_processes(now_ms, false, processes, false);
+            let observation = Observation {
+                slack: Some(update.view),
+                ..Observation::default()
+            };
+            let event = tracker.observe(&observation, None, now_ms);
+            recorder.record(now_ms, &observation, event);
+            event
+        };
+        assert_eq!(poll(0, &processes), None);
+        assert_eq!(
+            poll(4_000, &processes),
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+        );
+        let remaining = &processes[..1];
+        let grace_end = 4_000 + DEFAULT_END_GRACE_MS;
+        assert_eq!(poll(6_000, remaining), None);
+        assert_eq!(poll(grace_end - 1, remaining), None);
+        assert_eq!(
+            poll(grace_end, remaining),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
+        let record = recorder.export("0.5.11", None);
+        let expected = ["started:slackHuddle", "ended:slackHuddle"];
+        assert_eq!(replay(&record).unwrap(), expected);
+        assert_eq!(replay(&record.redacted()).unwrap(), expected);
+    }
+
+    /// 実行ファイルのパスを読めない場合も、起動時刻を読めれば参加の判定に使う。
+    /// 起動時刻も読めない間は、すでに判定した参加を保つ。
+    // [MTG-050]
+    #[test]
+    fn unreadable_slack_location_preserves_a_huddle_until_slack_exits() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        let root = dir();
+        let roaming = root.path().join("roaming");
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "04/17/25, 19:04:10:100";
+        let join_at = "04/17/25, 19:04:11:250";
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at(join_at)
+            ),
+        )
+        .unwrap();
+
+        let mut slack = SlackWatcher::with_roots(root.path().join("local"), roaming);
+        let mut tracker = MeetingTracker::default();
+        let unreadable = [SlackProcess::default()];
+        let started_ms = Some(parse_stamp(state_at).unwrap() - 2_000);
+        let known_start = [SlackProcess::from_image_path(None, started_ms)];
+        let known_install = [SlackProcess::from_image_path(
+            Some(r"C:\Program Files\Slack\slack.exe"),
+            started_ms,
+        )];
+
+        let mut poll = |now_ms, processes: &[SlackProcess]| {
+            let update = slack.poll_with_processes(now_ms, false, processes, false);
+            let in_huddle = update.view.in_huddle();
+            let observation = Observation {
+                slack: Some(update.view),
+                ..Observation::default()
+            };
+            (in_huddle, tracker.observe(&observation, None, now_ms))
+        };
+        assert_eq!(poll(0, &unreadable), (false, None));
+        assert_eq!(poll(2_000, &known_start), (true, None));
+        assert_eq!(
+            poll(6_000, &known_install),
+            (true, Some(MeetingEvent::started(MeetingApp::SlackHuddle)))
+        );
+        assert_eq!(poll(8_000, &unreadable), (true, None));
+        assert_eq!(
+            poll(8_000 + DEFAULT_END_GRACE_MS, &unreadable),
+            (true, None)
+        );
+        assert_eq!(poll(30_000, &[]), (false, None));
+        assert_eq!(
+            poll(30_000 + DEFAULT_END_GRACE_MS, &[]),
+            (false, Some(MeetingEvent::Ended(MeetingApp::SlackHuddle)))
+        );
+    }
+
+    /// 同じ種類でも、別の発行元のパッケージは、再起動前の `huddleState` の判定に使わない。
+    // [MTG-050]
+    #[test]
+    fn restart_ignores_older_slack_from_another_package_family() {
+        let root = dir();
+        let local = root.path().join("local");
+        let log = package_log(
+            &local
+                .join("Packages")
+                .join("com.tinyspeck.slackdesktop_abcd012345678"),
+        );
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "04/17/25, 18:54:32:500";
+        let restart_at = parse_stamp(state_at).unwrap() + 5_000;
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("04/17/25, 18:54:40:100")
+            ),
+        )
+        .unwrap();
+
+        let processes = [
+            SlackProcess::from_image_path(
+                Some(
+                    r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_5.0.0.0_x64__FEDC765432109\slack.exe",
+                ),
+                Some(restart_at - 30_000),
+            ),
+            SlackProcess::from_image_path(
+                Some(
+                    r"D:\WindowsApps\Com.TinySpeck.SlackDesktop_5.0.0.0_arm64__ABCD012345678\app\Slack.exe",
+                ),
+                Some(restart_at),
+            ),
+        ];
+        let mut slack = SlackWatcher::with_roots(local, root.path().join("roaming"));
+        let reading = slack.poll_with_processes(0, false, &processes, false);
+        assert!(reading.view.slack_running_before_join);
+        assert_eq!(reading.view.huddle_state, None);
+        assert!(!reading.view.in_huddle());
+    }
+
+    /// 別のセッションやセッション不明のプロセスは、Slack の終了や再起動の判定に使わない。
+    // [MTG-050][MTG-008]
+    #[test]
+    fn other_sessions_do_not_keep_the_huddle_after_exit_or_restart() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        let root = dir();
+        let roaming = root.path().join("roaming");
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 16:35:10:200";
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 16:35:11:500")
+            ),
+        )
+        .unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let current_session = 2;
+        let processes = |started_ms: Option<i64>| {
+            let mut entries = vec![
+                ProcessEntry {
+                    pid: 21,
+                    session_id: Some(3),
+                },
+                ProcessEntry {
+                    pid: 31,
+                    session_id: None,
+                },
+            ];
+            if started_ms.is_some() {
+                entries.push(ProcessEntry {
+                    pid: 11,
+                    session_id: Some(current_session),
+                });
+            }
+            read_session_processes(entries, current_session, |pid| {
+                Some(if pid == 11 {
+                    SlackProcess::from_image_path(
+                        Some(r"C:\Program Files\Slack\slack.exe"),
+                        started_ms,
+                    )
+                } else {
+                    SlackProcess::default()
+                })
+            })
+        };
+
+        let outcomes = [None, Some(state_ms + 5_000)].map(|replacement| {
+            let mut slack = SlackWatcher::with_roots(root.path().join("local"), &roaming);
+            let mut tracker = MeetingTracker::default();
+            let mut poll = |now, started_ms| {
+                let update = slack.poll_with_processes(now, false, &processes(started_ms), false);
+                tracker.observe(
+                    &Observation {
+                        slack: Some(update.view),
+                        ..Observation::default()
+                    },
+                    None,
+                    now,
+                )
+            };
+            let started_ms = Some(state_ms - 5_000);
+            assert_eq!(poll(0, started_ms), None);
+            assert_eq!(
+                poll(4_000, started_ms),
+                Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+            );
+            assert_eq!(poll(6_000, replacement), None);
+            poll(4_000 + DEFAULT_END_GRACE_MS, replacement)
+        });
+        assert_eq!(
+            outcomes,
+            [Some(MeetingEvent::Ended(MeetingApp::SlackHuddle)); 2]
+        );
+    }
+
+    const REGULAR_EXE: &str = r"C:\Program Files\Slack\slack.exe";
+    const STORE_EXE: &str =
+        r"C:\Program Files\WindowsApps\91750D7E.Slack_5.0.0.0_x64__abcd012345678\app\Slack.exe";
+    const MSIX_EXE: &str =
+        r"D:\WindowsApps\com.tinyspeck.slackdesktop_5.0.0.0_arm64__fedc765432109\app\Slack.exe";
+
+    fn check_huddle_lifecycle(mut slack: SlackWatcher, log: &Path, path: &str) {
+        use std::io::Write;
+
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let first_state_at = "07/08/25, 17:24:10:300";
+        let state_at = "07/08/25, 17:24:18:600";
+        fs::write(
+            log,
+            format!(
+                "{}{}",
+                state_line_at(first_state_at, "STARTED"),
+                join_line_at("07/08/25, 17:24:11:400")
+            ),
+        )
+        .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+        let before = [SlackProcess::from_image_path(
+            Some(path),
+            Some(parse_stamp(first_state_at).unwrap() - 1_000),
+        )];
+        let after = [SlackProcess::from_image_path(
+            Some(path),
+            Some(parse_stamp(state_at).unwrap() + 5_000),
+        )];
+        let mut poll = |now, processes: &[SlackProcess]| {
+            slack.poll_with_processes(now, false, processes, false).view
+        };
+
+        assert!(poll(0, &before).in_huddle(), "{path}");
+        file.write_all(leave_line_at("07/08/25, 17:24:15:500").as_bytes())
+            .unwrap();
+        assert!(!poll(2_000, &before).in_huddle(), "{path}");
+
+        file.write_all(
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 17:24:19:700")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(poll(4_000, &before).in_huddle(), "{path}");
+        assert!(!poll(6_000, &[]).in_huddle(), "{path}");
+        assert!(!poll(8_000, &after).in_huddle(), "{path}");
+
+        file.write_all(join_line_at("07/08/25, 17:24:27:800").as_bytes())
+            .unwrap();
+        let other_join = poll(10_000, &after);
+        assert!(other_join.slack_running_before_join, "{path}");
+        assert_eq!(other_join.huddle_state, None, "{path}");
+        assert!(!other_join.in_huddle(), "{path}");
+        file.write_all(state_line_at("07/08/25, 17:24:29:900", "STARTED").as_bytes())
+            .unwrap();
+        assert!(poll(12_000, &after).in_huddle(), "{path}");
+    }
+
+    /// インストール先を照合しても、場所が一つのときの参加、退出、終了、再起動を判定できる。
+    // [MTG-050]
+    #[test]
+    fn single_install_preserves_join_leave_exit_and_restart_for_each_location() {
+        for (exe, family) in [
+            (REGULAR_EXE, None),
+            (STORE_EXE, Some("91750D7E.Slack_abcd012345678")),
+            (MSIX_EXE, Some("com.tinyspeck.slackdesktop_fedc765432109")),
+        ] {
+            let root = dir();
+            let local = root.path().join("local");
+            let roaming = root.path().join("roaming");
+            let log = match family {
+                Some(family) => package_log(&local.join("Packages").join(family)),
+                None => regular_log(&roaming),
+            };
+            check_huddle_lifecycle(SlackWatcher::with_roots(local, roaming), &log, exe);
+        }
+    }
+
+    /// 専用のログができるまでは、パッケージ版も通常版と同じログで参加・退出・終了・再起動を判定する。
+    // [MTG-050]
+    #[test]
+    fn packaged_slack_with_only_roaming_log_preserves_huddle_lifecycle() {
+        for path in [STORE_EXE, MSIX_EXE] {
+            let root = dir();
+            let roaming = root.path().join("roaming");
+            let log = regular_log(&roaming);
+            check_huddle_lifecycle(
+                SlackWatcher::with_roots(root.path().join("local"), roaming),
+                &log,
+                path,
+            );
+        }
+    }
+
+    /// 通常版のログしかない間は両方の起動時刻を使い、専用のログができたらその版の起動時刻を除く。
+    // [MTG-050]
+    #[test]
+    fn roaming_log_uses_both_processes_until_the_package_has_its_own_log() {
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let regular = regular_log(&roaming);
+        fs::create_dir_all(regular.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 20:41:41:600";
+        fs::write(
+            &regular,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 20:41:42:700")
+            ),
+        )
+        .unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let processes = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(state_ms + 3_000)),
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(state_ms - 5_000)),
+        ];
+        let mut slack = SlackWatcher::with_roots(&local, roaming);
+        assert!(slack
+            .poll_with_processes(0, false, &processes, false)
+            .view
+            .in_huddle());
+
+        let packaged = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        fs::write(packaged, "info: ready\n").unwrap();
+        assert!(!slack
+            .poll_with_processes(2_000, false, &processes, false)
+            .view
+            .in_huddle());
+    }
+
+    fn check_package_rotation(previous_in_package: bool, new_in_package: bool) {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        for (exe, family) in [
+            (STORE_EXE, "91750D7E.Slack_abcd012345678"),
+            (MSIX_EXE, "com.tinyspeck.slackdesktop_fedc765432109"),
+        ] {
+            let root = dir();
+            let local = root.path().join("local");
+            let roaming = root.path().join("roaming");
+            let regular = regular_log(&roaming);
+            let package = package_log(&local.join("Packages").join(family));
+            for path in [&regular, &package] {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+            }
+            fs::write(&regular, started_join_lines()).unwrap();
+            let mut slack = SlackWatcher::with_roots(local, roaming);
+            let processes = [SlackProcess::from_image_path(Some(exe), Some(0))];
+            let mut tracker = MeetingTracker::default();
+            // ログの行の時刻の直後から読む。
+            let base = parse_stamp("11/28/26, 13:30:02:000").unwrap();
+            let mut poll = |elapsed: i64| {
+                let now = base + elapsed;
+                let update = slack.poll_with_processes(now, false, &processes, false);
+                assert_eq!(update.view.mode, SlackMode::Log);
+                let event = tracker.observe(
+                    &Observation {
+                        slack: Some(update.view),
+                        ..Observation::default()
+                    },
+                    None,
+                    now,
+                );
+                (event, update.switched_log_location)
+            };
+            assert_eq!(poll(0), (None, None));
+            assert_eq!(
+                poll(4_000),
+                (Some(MeetingEvent::started(MeetingApp::SlackHuddle)), None)
+            );
+            assert_eq!(poll(8_000), (None, None));
+
+            let previous = if previous_in_package {
+                &package
+            } else {
+                &regular
+            };
+            fs::rename(&regular, previous.with_file_name(ROTATED_FILE_NAME)).unwrap();
+            let next = if new_in_package { &package } else { &regular };
+            let text = if previous_in_package {
+                "info: ready\n".to_string()
+            } else {
+                started_join_lines()
+            };
+            fs::write(next, text).unwrap();
+            for now in (10_000..=40_000).step_by(2_000) {
+                let switched = (new_in_package && now == 30_000)
+                    .then(|| SlackInstall::from_image_path(exe).location());
+                assert_eq!(poll(now), (None, switched), "{family}, {now} ms");
+            }
+        }
+    }
+
+    /// 前のログと新しいログが専用の場所に移っても、会議は続く。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn package_rotation_moves_both_files_without_interrupting_the_meeting() {
+        check_package_rotation(true, true);
+    }
+
+    /// 前のログが元の場所に残り、専用のログに参加の行がある場合も会議は続く。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn package_rotation_moves_only_the_new_log_with_a_join() {
+        check_package_rotation(false, true);
+    }
+
+    /// 新しいログも元の場所にある場合は、判定の様子に出すログの場所を変えない。
+    // [MTG-050][MTG-051]
+    #[test]
+    fn package_rotation_keeps_both_files_in_roaming() {
+        check_package_rotation(false, false);
+    }
+
+    /// 専用のログが一時的に消えても、通常版の終了の猶予を延ばさない。
+    // [MTG-050][MTG-008]
+    #[test]
+    fn package_rotation_does_not_extend_the_regular_meeting() {
+        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
+
+        let root = dir();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let regular = regular_log(&roaming);
+        let package = package_log(&local.join("Packages").join("91750D7E.Slack_abcd012345678"));
+        for path in [&regular, &package] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&regular, started_join_lines()).unwrap();
+        fs::write(&package, "info: ready\n").unwrap();
+        set_mtime_secs(&package, 10);
+        set_mtime_secs(&regular, 30);
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let processes = [
+            SlackProcess::from_image_path(Some(STORE_EXE), Some(0)),
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(1)),
+        ];
+        let mut tracker = MeetingTracker::default();
+        let mut poll = |now, running: &[SlackProcess]| {
+            let update = slack.poll_with_processes(now, false, running, false);
+            tracker.observe(
+                &Observation {
+                    slack: Some(update.view),
+                    ..Observation::default()
+                },
+                None,
+                now,
+            )
+        };
+        assert_eq!(poll(0, &processes), None);
+        assert_eq!(
+            poll(4_000, &processes),
+            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
+        );
+        assert_eq!(poll(8_000, &processes), None);
+        let store = &processes[..1];
+        assert_eq!(poll(10_000, store), None);
+        fs::rename(&package, package.with_file_name(ROTATED_FILE_NAME)).unwrap();
+        assert_eq!(poll(20_000, store), None);
+        fs::write(&package, "info: ready\n").unwrap();
+        assert_eq!(poll(27_999, store), None);
+        assert_eq!(
+            poll(28_000, store),
+            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+        );
+    }
+
+    /// 退出後の猶予を過ぎたら、再起動前の STARTED と他の人の参加行を根拠にしない。
+    // [MTG-050]
+    #[test]
+    fn unreadable_process_does_not_keep_the_previous_start_after_grace() {
+        use std::io::Write;
+
+        let root = dir();
+        let roaming = root.path().join("roaming");
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let state_at = "07/08/25, 21:46:15:300";
+        fs::write(
+            &log,
+            format!(
+                "{}{}",
+                state_line_at(state_at, "STARTED"),
+                join_line_at("07/08/25, 21:46:16:500")
+            ),
+        )
+        .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let state_ms = parse_stamp(state_at).unwrap();
+        let started = [SlackProcess::from_image_path(
+            Some(REGULAR_EXE),
+            Some(state_ms - 2_000),
+        )];
+        let unreadable = [SlackProcess::default()];
+        let restarted = [
+            SlackProcess::from_image_path(Some(REGULAR_EXE), Some(state_ms + 30_000)),
+            SlackProcess::default(),
+        ];
+        let mut slack = SlackWatcher::with_roots(root.path().join("local"), &roaming);
+        assert!(slack
+            .poll_with_processes(0, false, &started, false)
+            .view
+            .in_huddle());
+        file.write_all(leave_line_at("07/08/25, 21:46:19:200").as_bytes())
+            .unwrap();
+        assert!(!slack
+            .poll_with_processes(2_000, false, &unreadable, false)
+            .view
+            .in_huddle());
+        assert!(!slack
+            .poll_with_processes(DEFAULT_END_GRACE_MS + 2_000, false, &unreadable, false)
+            .view
+            .in_huddle());
+        assert!(!slack
+            .poll_with_processes(30_000, false, &restarted, false)
+            .view
+            .in_huddle());
+        file.write_all(join_line_at("07/08/25, 21:46:49:100").as_bytes())
+            .unwrap();
+        let other_join = slack
+            .poll_with_processes(32_000, false, &restarted, false)
+            .view;
+        assert!(other_join.slack_running_before_join);
+        assert!(!other_join.in_huddle());
+        assert_eq!(other_join.huddle_state, None);
+    }
+
     /// 本人が未参加のまま他人の参加の行だけが出た場合（NOT_STARTED・PENDING・ENDING・SURVEY・未取得）は
     /// 候補にしない。後から本人が参加して STARTED になれば候補になり、本人退出後に他人の参加の行が出ても
     /// 候補にしない。huddleState が未取得の参加の行は、slack.exe の録音セッションが Active のときだけ候補にする。
@@ -1594,7 +3022,10 @@ mod tests {
             .unwrap();
         drop(file);
         let not_started = slack.poll_with_capture(2_000, false, Some(0), true);
-        assert_eq!(not_started.view.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert_eq!(
+            not_started.view.huddle_state.as_deref(),
+            Some("NOT_STARTED")
+        );
         assert!(!not_started.view.in_huddle_with_capture(false));
         assert!(!not_started.view.in_huddle_with_capture(true));
 
@@ -1626,7 +3057,10 @@ mod tests {
             .unwrap();
         drop(file);
         let after_leave = slack.poll_with_capture(8_000, false, Some(0), false);
-        assert_eq!(after_leave.view.room.as_ref().unwrap().kind, SlackLineKind::Join);
+        assert_eq!(
+            after_leave.view.room.as_ref().unwrap().kind,
+            SlackLineKind::Join
+        );
         assert_eq!(after_leave.view.huddle_state.as_deref(), Some("SURVEY"));
         assert!(!after_leave.view.in_huddle_with_capture(false));
         assert!(!after_leave.view.in_huddle_with_capture(true));
@@ -1799,7 +3233,10 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
 
         // 2 回目の切り替え: 回る直前に退出と NOT_STARTED が書かれていた場合、一時不在のあと残りを読んで終了する。
-        let mut f = std::fs::OpenOptions::new().append(true).open(&current).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current)
+            .unwrap();
         f.write_all(leave_line().as_bytes()).unwrap();
         f.write_all(state_line_named("NOT_STARTED").as_bytes())
             .unwrap();
@@ -1898,76 +3335,47 @@ mod tests {
         assert!(!bad.returned_to_log);
     }
 
-    /// 複数の場所に Slack のログがあるときは、監視中も検索の間隔ごとに確認し、更新がより新しいログへ切り替える。
-    /// 一時不在の猶予中は古い別ログへ切り替えない。
-    // [MTG-049][MTG-051]
+    /// 場所が一つのときは、最初に読んだ回、ログが回った回、見つけ直した回にも場所の変更を報告しない。
+    // [MTG-049][LOG-005]
     #[test]
-    fn switches_to_strictly_newer_log_in_another_install_on_search_interval() {
+    fn one_slack_install_does_not_report_a_log_switch() {
         let root = dir();
-        let local = root.path().join("local");
         let roaming = root.path().join("roaming");
-        let store_log = package_log(&local.join("Packages").join("91750D7E.Slack_publisher"));
-        let regular_log = roaming
-            .join("Slack")
-            .join("logs")
-            .join("default")
-            .join(LOG_FILE_NAME);
-        for path in [&store_log, &regular_log] {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-        }
-        let touch = |path: &Path, secs: u64| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
-                .unwrap();
-        };
+        let log = regular_log(&roaming);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "info: ready\n").unwrap();
+        let mut slack = SlackWatcher::with_roots(root.path().join("local"), roaming);
 
-        fs::write(&store_log, started_join_lines()).unwrap();
-        fs::write(&regular_log, leave_line()).unwrap();
-        touch(&store_log, 10);
-        touch(&regular_log, 5);
-
-        let mut slack = SlackWatcher::with_roots(&local, &roaming);
-        assert!(slack.poll(0, false, Some(0)).view.in_huddle());
-
-        // 更新時刻が同じだけでは切り替えない。
-        touch(&regular_log, 10);
-        assert!(slack.poll(SEARCH_INTERVAL_MS, false, Some(0)).view.in_huddle());
-
-        // 監視中のログが一時的に無い間（猶予内）は、古い別ログへ切り替えない。
-        let store_rotated = store_log.with_file_name(ROTATED_FILE_NAME);
-        fs::rename(&store_log, &store_rotated).unwrap();
-        let during_rotation = slack.poll(SEARCH_INTERVAL_MS + 2_000, false, Some(0));
-        assert_eq!(during_rotation.view.mode, SlackMode::Log);
-        assert!(during_rotation.view.in_huddle());
-        fs::write(&store_log, leave_line()).unwrap();
-        touch(&store_log, 15);
-        assert!(
-            !slack
-                .poll(SEARCH_INTERVAL_MS + 4_000, false, Some(0))
-                .view
-                .in_huddle()
-        );
-
-        // 別の場所のログがより新しくなったら、次の検索間隔でそちらへ切り替える。
-        fs::write(&regular_log, started_join_lines()).unwrap();
-        touch(&regular_log, 30);
-        assert!(
-            !slack
-                .poll(SEARCH_INTERVAL_MS * 2 - 1, false, Some(0))
-                .view
-                .in_huddle(),
-            "検索の間隔までは切り替えない"
-        );
-        assert!(
+        assert_eq!(slack.poll(0, false, None).switched_log_location, None);
+        fs::rename(&log, log.with_file_name(ROTATED_FILE_NAME)).unwrap();
+        fs::write(&log, "info: ready\n").unwrap();
+        assert_eq!(
             slack
-                .poll(SEARCH_INTERVAL_MS * 2, false, Some(0))
-                .view
-                .in_huddle(),
-            "更新がより新しい別場所のログへ切り替える"
+                .poll(SEARCH_INTERVAL_MS, false, None)
+                .switched_log_location,
+            None
         );
+
+        fs::remove_file(&log).unwrap();
+        let missing_at = SEARCH_INTERVAL_MS + 2_000;
+        assert_eq!(
+            slack.poll(missing_at, false, None).switched_log_location,
+            None
+        );
+        let fallback = slack.poll(missing_at + MISSING_GRACE_MS, false, None);
+        assert_eq!(
+            fallback.switched_to_microphone,
+            Some(SlackFallbackReason::NotFound)
+        );
+        assert_eq!(fallback.switched_log_location, None);
+        fs::write(&log, "info: ready\n").unwrap();
+        let returned = slack.poll(
+            missing_at + MISSING_GRACE_MS + SEARCH_INTERVAL_MS,
+            false,
+            None,
+        );
+        assert!(returned.returned_to_log);
+        assert_eq!(returned.switched_log_location, None);
     }
 
     fn set_mtime_secs(path: &Path, secs: u64) {
@@ -1977,220 +3385,6 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
-    }
-
-    /// 参加中および終了の猶予（20 秒）の間は、別の場所のログがより新しくても切り替わらず会議が続く。
-    /// 退出して猶予を過ぎたあとは、更新時刻がより新しい別場所のログへ切り替わる。
-    // [MTG-049][MTG-050][MTG-008]
-    #[test]
-    fn does_not_switch_to_newer_log_while_in_huddle_or_end_grace_and_switches_after_leave() {
-        use crate::meetings::{
-            CaptureSignal, CaptureSnap, MeetingApp, MeetingEvent, MeetingTracker, Observation,
-            Phase,
-        };
-        use std::io::Write;
-
-        let root = dir();
-        let local = root.path().join("local");
-        let roaming = root.path().join("roaming");
-        let store_log = package_log(&local.join("Packages").join("91750D7E.Slack_publisher"));
-        let regular_log = roaming
-            .join("Slack")
-            .join("logs")
-            .join("default")
-            .join(LOG_FILE_NAME);
-        for path in [&store_log, &regular_log] {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-        }
-
-        let slack_capture = |active: bool| {
-            let sessions = if active {
-                vec![CaptureSnap {
-                    name: "slack.exe".into(),
-                    state: "active".into(),
-                }]
-            } else {
-                Vec::new()
-            };
-            CaptureSignal {
-                opened: true,
-                complete: true,
-                sessions,
-            }
-        };
-        let obs = |view: SlackView, capture_active: bool| Observation {
-            slack: Some(view),
-            capture: Some(slack_capture(capture_active)),
-            ..Observation::default()
-        };
-
-        fs::write(&store_log, started_join_lines()).unwrap();
-        fs::write(&regular_log, leave_line()).unwrap();
-        set_mtime_secs(&store_log, 10);
-        set_mtime_secs(&regular_log, 5);
-
-        let mut slack = SlackWatcher::with_roots(&local, &roaming);
-        let mut tracker = MeetingTracker::default();
-
-        let initial = slack.poll_with_capture(0, false, Some(0), false);
-        assert!(initial.view.in_huddle_with_capture(false));
-        assert_eq!(tracker.observe(&obs(initial.view, false), None, 0), None);
-        let confirm = slack.poll_with_capture(4_000, false, Some(0), false);
-        assert_eq!(
-            tracker.observe(&obs(confirm.view, false), None, 4_000),
-            Some(MeetingEvent::started(MeetingApp::SlackHuddle))
-        );
-        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
-
-        // 1. 参加の行と STARTED で参加中: 別場所のログがより新しくても切り替わらず会議が続く。
-        set_mtime_secs(&regular_log, 30);
-        let at_interval = slack.poll_with_capture(SEARCH_INTERVAL_MS, false, Some(0), false);
-        assert!(
-            at_interval.view.in_huddle_with_capture(false),
-            "参加中は別場所のログが新しくても切り替えない"
-        );
-        assert_eq!(
-            tracker.observe(&obs(at_interval.view, false), None, SEARCH_INTERVAL_MS),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
-
-        // 2. slack.exe の一時的な未検出による終了の猶予（20 秒）の間も切り替えない。
-        let before_blip = SEARCH_INTERVAL_MS * 2 - 10_000;
-        let still_active = slack.poll_with_capture(before_blip, false, Some(0), false);
-        assert!(still_active.view.in_huddle_with_capture(false));
-        assert_eq!(
-            tracker.observe(&obs(still_active.view, false), None, before_blip),
-            None
-        );
-        let blip = slack.poll_with_capture(SEARCH_INTERVAL_MS * 2, false, None, false);
-        assert!(!blip.view.in_huddle_with_capture(false));
-        assert_eq!(
-            tracker.observe(&obs(blip.view, false), None, SEARCH_INTERVAL_MS * 2),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::SlackHuddle));
-        let recovered = slack.poll_with_capture(
-            before_blip + DEFAULT_END_GRACE_MS - 1,
-            false,
-            Some(0),
-            false,
-        );
-        assert!(
-            recovered.view.in_huddle_with_capture(false),
-            "終了の猶予の間に別ログへ切り替わらないため、slack.exe が戻れば参加中に戻る"
-        );
-        assert_eq!(
-            tracker.observe(
-                &obs(recovered.view, false),
-                None,
-                before_blip + DEFAULT_END_GRACE_MS - 1
-            ),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
-
-        // 3. 退出の行のあとも STARTED かつ録音セッション Active で参加中なら切り替えない。
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&store_log)
-            .unwrap();
-        f.write_all(leave_line().as_bytes()).unwrap();
-        drop(f);
-        set_mtime_secs(&store_log, 35);
-        set_mtime_secs(&regular_log, 40);
-        let held_by_capture =
-            slack.poll_with_capture(SEARCH_INTERVAL_MS * 3, true, Some(0), true);
-        assert!(
-            held_by_capture.view.in_huddle_with_capture(true),
-            "退出の行のあとでも STARTED かつ録音セッション Active の間は切り替えない"
-        );
-        assert_eq!(
-            tracker.observe(
-                &obs(held_by_capture.view, true),
-                None,
-                SEARCH_INTERVAL_MS * 3
-            ),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
-
-        // 録音セッションの一時的な非 Active による終了の猶予（20 秒）の間も切り替えない。
-        let before_mute = SEARCH_INTERVAL_MS * 4 - 10_000;
-        let still_held = slack.poll_with_capture(before_mute, true, Some(0), true);
-        assert!(still_held.view.in_huddle_with_capture(true));
-        assert_eq!(
-            tracker.observe(&obs(still_held.view, true), None, before_mute),
-            None
-        );
-        let muted = slack.poll_with_capture(SEARCH_INTERVAL_MS * 4, true, Some(0), false);
-        assert!(!muted.view.in_huddle_with_capture(false));
-        assert_eq!(
-            tracker.observe(&obs(muted.view, false), None, SEARCH_INTERVAL_MS * 4),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::SlackHuddle));
-        let unmuted = slack.poll_with_capture(
-            before_mute + DEFAULT_END_GRACE_MS - 1,
-            true,
-            Some(0),
-            true,
-        );
-        assert!(
-            unmuted.view.in_huddle_with_capture(true),
-            "終了の猶予の間に録音セッションが Active へ戻れば会議が続く"
-        );
-        assert_eq!(
-            tracker.observe(
-                &obs(unmuted.view, true),
-                None,
-                before_mute + DEFAULT_END_GRACE_MS - 1
-            ),
-            None
-        );
-        assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
-
-        // 4. 退出して終了の猶予を過ぎたあとは、更新時刻が同じなら切り替わらず、より新しければ切り替わる。
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&store_log)
-            .unwrap();
-        f.write_all(state_line_named("NOT_STARTED").as_bytes())
-            .unwrap();
-        drop(f);
-        set_mtime_secs(&store_log, 60);
-        let leave_at = before_mute + DEFAULT_END_GRACE_MS + 2_000;
-        let left = slack.poll_with_capture(leave_at, false, Some(0), false);
-        assert!(!left.view.in_huddle_with_capture(false));
-        assert_eq!(tracker.observe(&obs(left.view, false), None, leave_at), None);
-        let ended_at = before_mute + DEFAULT_END_GRACE_MS * 2;
-        let ended_poll = slack.poll_with_capture(ended_at, false, Some(0), false);
-        assert_eq!(
-            tracker.observe(&obs(ended_poll.view, false), None, ended_at),
-            Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
-        );
-
-        fs::write(&regular_log, started_join_lines()).unwrap();
-        set_mtime_secs(&regular_log, 60);
-        let same_mtime = slack.poll_with_capture(SEARCH_INTERVAL_MS * 5, false, Some(0), false);
-        assert!(
-            !same_mtime.view.in_huddle_with_capture(false),
-            "参加中でないときも更新時刻が同じだけでは切り替えない"
-        );
-
-        set_mtime_secs(&regular_log, 70);
-        assert!(
-            !slack
-                .poll_with_capture(SEARCH_INTERVAL_MS * 6 - 1, false, Some(0), false)
-                .view
-                .in_huddle_with_capture(false),
-            "次の確認の間隔までは切り替えない"
-        );
-        let switched = slack.poll_with_capture(SEARCH_INTERVAL_MS * 6, false, Some(0), false);
-        assert!(
-            switched.view.in_huddle_with_capture(false),
-            "退出して猶予を過ぎたあとは、より新しい別場所のログへ切り替える"
-        );
     }
 
     /// 監視中のファイルが 20 秒以上見つからないときの再検索で、別の場所のログが見つかる経路を確かめる。
@@ -2233,6 +3427,10 @@ mod tests {
         let after_expiry = slack.poll(2_000 + MISSING_GRACE_MS, false, Some(0));
         assert_eq!(after_expiry.view.mode, SlackMode::Log);
         assert!(after_expiry.switched_to_microphone.is_none());
+        assert_eq!(
+            after_expiry.switched_log_location,
+            Some(SlackLogLocation::Regular)
+        );
         assert!(!after_expiry.view.in_huddle());
         assert_eq!(
             after_expiry.view.room.as_ref().unwrap().kind,
@@ -2293,7 +3491,9 @@ mod tests {
     // [MTG-049][MTG-052]
     #[test]
     fn not_found_recovery_continues_active_huddle_and_mic_fallback_holds_log_while_active() {
-        use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation, Phase};
+        use crate::meetings::{
+            MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation, Phase,
+        };
 
         // 1. NotFound 中にマイク使用で開始した会議が、参加中のログの復帰でそのまま続く。
         let folder = dir();
@@ -2329,8 +3529,8 @@ mod tests {
         );
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
 
-        // 2. BadTimestamp でマイク判定フォールバック中に会議が続いている間は、
-        //    別場所の古い参加・退出履歴を含むログへ切り替えない。
+        // 2. BadTimestamp でマイクでの判定をしている間は、
+        //    別の場所のログにある古い参加・退出の行で、ログでの判定に戻さない。
         let root = dir();
         let local = root.path().join("local");
         let roaming = root.path().join("roaming");
@@ -2364,19 +3564,19 @@ mod tests {
         assert_eq!(
             during_mic.view.mode,
             SlackMode::Microphone,
-            "マイク判定フォールバックで会議中は別場所のログへ切り替えない"
+            "別の場所のログが新しくなっても、マイクでの判定を保つ"
         );
         assert!(!during_mic.returned_to_log);
 
-        // マイク使用が終わって終了の猶予を過ぎたあとは、別場所の新しいログへ切り替える。
+        // マイクの使用が終わっても、自分が参加するまではマイクでの判定を保つ。
         let idle_at = SEARCH_INTERVAL_MS + 2_000;
         assert_eq!(
             fallback_watcher.poll(idle_at, false, Some(0)).view.mode,
             SlackMode::Microphone
         );
         let after_grace = fallback_watcher.poll(SEARCH_INTERVAL_MS * 2, false, Some(0));
-        assert_eq!(after_grace.view.mode, SlackMode::Log);
-        assert!(after_grace.returned_to_log);
+        assert_eq!(after_grace.view.mode, SlackMode::Microphone);
+        assert!(!after_grace.returned_to_log);
     }
 
     /// ログの読み取りは PC の中だけ行い、通信の部品を使わない。
@@ -2390,5 +3590,3455 @@ mod tests {
         for forbidden in ["reqwest", "crate::http", "TcpStream", "std::net"] {
             assert!(!code.contains(forbidden), "{forbidden}");
         }
+    }
+
+    const REGULAR: bool = false;
+    const STORE: bool = true;
+
+    fn exe_of(store: bool) -> &'static str {
+        if store {
+            STORE_EXE
+        } else {
+            REGULAR_EXE
+        }
+    }
+
+    /// 2 種類の Slack のログとプロセスを用意し、会議の開始と終了を追う。
+    /// 読み取りの時刻と行の時刻は、どちらも `base` からの秒で決める。
+    struct Installs {
+        root: tempfile::TempDir,
+        slack: SlackWatcher,
+        tracker: crate::meetings::MeetingTracker,
+        base_ms: i64,
+        now: i64,
+        mic: bool,
+        /// マイクを使っている間、会議の検出に録音セッションの Active も渡す。
+        capture: bool,
+        /// 録音セッションの一覧を読み切れない間の、一覧を開けたか。読み切れるときは `None`。
+        unread_capture: Option<bool>,
+        running: Vec<(Option<&'static str>, Option<i64>)>,
+        /// 開始を真、終了を偽とした、会議の出来事と秒。
+        events: Vec<(i64, bool)>,
+        locations: Vec<(i64, SlackLogLocation)>,
+        recorder: crate::meeting_record::MeetingRecorder,
+    }
+
+    impl Installs {
+        fn running(stores: &[bool]) -> Self {
+            let root = dir();
+            let path = root.path();
+            Self {
+                slack: SlackWatcher::with_roots(path.join("local"), path.join("roaming")),
+                tracker: Default::default(),
+                base_ms: parse_stamp("11/28/26, 13:00:00:000").unwrap(),
+                now: -2,
+                mic: false,
+                capture: false,
+                unread_capture: None,
+                running: stores
+                    .iter()
+                    .map(|store| (Some(exe_of(*store)), Some(-100)))
+                    .collect(),
+                events: Vec::new(),
+                locations: Vec::new(),
+                recorder: Default::default(),
+                root,
+            }
+        }
+
+        fn path(&self, store: bool) -> PathBuf {
+            if store {
+                let packages = self.root.path().join("local").join("Packages");
+                package_log(&packages.join("91750D7E.Slack_abcd012345678"))
+            } else {
+                regular_log(&self.root.path().join("roaming"))
+            }
+        }
+
+        /// 関係の無い行と、`rows`（中身と秒）を足す。
+        fn write(&self, store: bool, rows: &[(&str, i64)]) {
+            use std::io::Write;
+
+            let path = self.path(store);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut options = OpenOptions::new();
+            let mut file = options.create(true).append(true).open(path).unwrap();
+            writeln!(file, "info: ready").unwrap();
+            for (row, at) in rows {
+                let at = Local
+                    .timestamp_millis_opt(self.base_ms + at * 1_000)
+                    .unwrap()
+                    .format("%m/%d/%y, %H:%M:%S:%3f");
+                writeln!(file, "[{at}] info: [HUDDLES] {row}").unwrap();
+            }
+        }
+
+        fn join(&mut self, store: bool, mic: bool) {
+            self.mic = mic;
+            let at = self.now;
+            self.write(
+                store,
+                &[("huddleState STARTED,", at), ("sh_room_join,", at + 1)],
+            );
+        }
+
+        fn leave(&mut self, store: bool) {
+            self.mic = false;
+            let at = self.now;
+            self.write(
+                store,
+                &[("huddleState NOT_STARTED,", at), ("sh_room_leave,", at + 1)],
+            );
+        }
+
+        /// `kind` の行（`sh_room_join` など）を、先頭の時刻を付けずに足す。
+        fn write_without_time(&self, store: bool, kind: &str) {
+            use std::io::Write;
+
+            self.write(store, &[]);
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(self.path(store))
+                .unwrap();
+            writeln!(file, "[HUDDLES] {kind},").unwrap();
+        }
+
+        /// ログのファイルを `secs` 秒の間だけ見つからなくする。
+        fn lose(&mut self, store: bool, secs: i64) {
+            let path = self.path(store);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            self.to(self.now + secs);
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+        }
+
+        /// ログを回し、元のファイルを `to` の場所の 1 つ前のファイルにする。
+        fn rotate(&self, from: bool, to: bool) {
+            let previous = self.path(to).with_file_name(ROTATED_FILE_NAME);
+            fs::create_dir_all(previous.parent().unwrap()).unwrap();
+            fs::rename(self.path(from), previous).unwrap();
+        }
+
+        /// 共有のログに参加し、`at` 秒に分かれる。元のファイルは `moved` なら Store 版の場所へ移る。
+        fn shared_then_split(stores: &[bool], mic: bool, at: i64, moved: bool) -> Self {
+            let mut s = Self::running(stores);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, mic);
+            s.to(at);
+            s.rotate(REGULAR, moved);
+            s
+        }
+
+        fn exit(&mut self, store: bool) {
+            self.running.retain(|(exe, _)| *exe != Some(exe_of(store)));
+        }
+
+        fn restart_app(&mut self) {
+            let path = self.root.path();
+            self.slack = SlackWatcher::with_roots(path.join("local"), path.join("roaming"));
+            self.tracker = Default::default();
+            self.events.clear();
+        }
+
+        /// `end` 秒まで、2 秒ごとに調べる。
+        fn to(&mut self, end: i64) {
+            use crate::meetings::{CaptureSignal, CaptureSnap, MeetingEvent, MicUser, Observation};
+
+            while self.now + 2 <= end {
+                self.now += 2;
+                let now_ms = self.base_ms + self.now * 1_000;
+                let processes: Vec<_> = self
+                    .running
+                    .iter()
+                    .map(|(exe, started)| {
+                        let started_ms = started.map(|at| self.base_ms + at * 1_000);
+                        SlackProcess::from_image_path(*exe, started_ms)
+                    })
+                    .collect();
+                let active = self.mic && self.unread_capture.is_none();
+                let capture = self.capture.then(|| CaptureSignal {
+                    opened: self.unread_capture.unwrap_or(true),
+                    complete: self.unread_capture.is_none(),
+                    sessions: active
+                        .then(|| CaptureSnap {
+                            name: "slack.exe".into(),
+                            state: "active".into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                });
+                let active = match &capture {
+                    Some(capture) => self.tracker.slack_capture_active(Some(capture), now_ms),
+                    None => self.mic,
+                };
+                let update = self
+                    .slack
+                    .poll_with_processes(now_ms, self.mic, &processes, active);
+                if let Some(location) = update.switched_log_location {
+                    self.locations.push((self.now, location));
+                }
+                let observation = Observation {
+                    slack: Some(update.view),
+                    mic_users: vec![MicUser {
+                        id: "slack.exe".into(),
+                        in_use: self.mic,
+                    }],
+                    capture,
+                    ..Observation::default()
+                };
+                let event = self.tracker.observe(&observation, None, now_ms);
+                let judged = self.tracker.judged(&observation);
+                self.recorder
+                    .record_parts(now_ms, &observation, &judged, event, None, None);
+                if let Some(event) = event {
+                    let started = matches!(event, MeetingEvent::Started { .. });
+                    self.events.push((self.now, started));
+                }
+            }
+        }
+
+        /// 書き出した会議の検出の記録を再生し、開始を真、終了を偽として返す。
+        fn replayed(&self) -> Vec<bool> {
+            use crate::meeting_record::{load_record, replay};
+
+            let record = serde_json::to_string(&self.recorder.export("0.0.0", None)).unwrap();
+            let events = replay(&load_record(&record).unwrap()).unwrap();
+            events.iter().map(|e| e.starts_with("started:")).collect()
+        }
+    }
+
+    // [MTG-049][MTG-050]
+    /// Store 版を入れ直し、専用のログが無くなった後は、通常版の場所のログですぐに検出する。
+    #[test]
+    fn reinstalled_store_is_detected_in_the_regular_log_without_delay() {
+        for mic in [true, false] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(STORE, &[]);
+            s.write(REGULAR, &[]);
+            s.to(10);
+            fs::remove_dir_all(s.root.path().join("local")).unwrap();
+            s.running.clear();
+            s.to(60);
+            s.running.push((Some(STORE_EXE), Some(61)));
+            s.to(70);
+            s.join(REGULAR, mic);
+            s.to(200);
+            s.leave(REGULAR);
+            s.to(260);
+            assert_eq!(s.events, [(76, true), (220, false)], "mic={mic}");
+        }
+    }
+
+    // [MTG-049][MTG-050][MTG-052]
+    /// 専用のログが無くなった Store 版が、通常版の場所に新しいログを作ったら、ログでの判定に戻す。
+    #[test]
+    fn a_regular_log_created_after_the_package_log_is_gone_is_used() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(STORE, &[]);
+        s.to(10);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(40);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.write(REGULAR, &[]);
+        s.to(100);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.join(REGULAR, false);
+        s.to(200);
+        s.leave(REGULAR);
+        s.to(260);
+        assert_eq!(s.events, [(106, true), (220, false)]);
+    }
+
+    // [MTG-050][MTG-051]
+    /// 参加していない側の専用のログが消えても、参加中の会議は続く。
+    #[test]
+    fn a_missing_log_of_the_other_install_does_not_affect_the_huddle() {
+        for gap in [10, 24] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(STORE, &[]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, false);
+            s.to(60);
+            s.rotate(STORE, STORE);
+            s.to(60 + gap);
+            s.write(STORE, &[]);
+            s.to(200);
+            s.leave(REGULAR);
+            s.to(260);
+            assert_eq!(s.events, [(8, true), (220, false)], "gap={gap}");
+        }
+    }
+
+    // [MTG-052]
+    /// 起動時刻を読めない間は、参加中にログが見つかっても、マイクでの判定で 1 つの会議を続ける。
+    #[test]
+    fn finding_a_log_keeps_the_mic_meeting_while_the_start_is_unreadable() {
+        for process in [(None, None), (Some(REGULAR_EXE), None)] {
+            // 初めて見つかる。
+            let mut s = Installs::running(&[]);
+            s.running.push(process);
+            s.mic = true;
+            s.to(30);
+            s.join(REGULAR, true);
+            s.to(200);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::StartUnavailable));
+            s.leave(REGULAR);
+            s.to(260);
+            assert_eq!(s.events, [(4, true), (220, false)], "{process:?}");
+
+            // 20 秒以上見つからなかった後に戻る。
+            let mut s = Installs::running(&[]);
+            s.running.push(process);
+            s.write(REGULAR, &[]);
+            s.to(0);
+            s.join(REGULAR, true);
+            s.to(100);
+            let path = s.path(REGULAR);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(130);
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+            s.to(300);
+            s.leave(REGULAR);
+            s.to(360);
+            assert_eq!(s.events, [(66, true), (320, false)], "{process:?}");
+        }
+    }
+
+    // [MTG-052]
+    /// 同時に見つけたログのどれかに対応する起動時刻を読めれば、ログでの判定に戻す。
+    #[test]
+    fn finding_several_logs_returns_to_log_when_any_start_is_readable() {
+        for older in [REGULAR, STORE] {
+            let mut s = Installs::running(&[STORE]);
+            s.to(10);
+            for (store, secs) in [(older, 10), (!older, 20)] {
+                s.write(store, &[]);
+                set_mtime_secs(&s.path(store), secs);
+            }
+            s.to(70);
+            assert_eq!(s.slack.mode, SlackMode::Log);
+            s.join(STORE, false);
+            s.to(200);
+            s.leave(STORE);
+            s.to(260);
+            assert_eq!(s.events, [(76, true), (220, false)]);
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// 共有のログが分かれても、どちらの Slack の参加も途切れず、退出の行で終わる。
+    #[test]
+    fn a_shared_huddle_ends_on_the_leave_line_after_the_logs_split() {
+        for store in [REGULAR, STORE] {
+            for moved in [false, true] {
+                for mic in [true, false] {
+                    // 2 秒は、参加の行と同じ回に分かれる場合。
+                    for (split_at, gap) in [(2, 0), (2, 6), (12, 0), (12, 2), (12, 16)] {
+                        for late in [false, true] {
+                            let case = format!(
+                                "store={store} moved={moved} mic={mic} {split_at}+{gap} late={late}"
+                            );
+                            let mut s =
+                                Installs::shared_then_split(&[store, !store], mic, split_at, moved);
+                            if late {
+                                // もう一方は、参加の後に起動した。
+                                s.running[1].1 = Some(3);
+                            }
+                            s.write(REGULAR, &[]);
+                            s.to(split_at + gap);
+                            s.write(STORE, &[]);
+                            s.to(60);
+                            // 参加していない側に出る、ほかの人の行には影響されない。
+                            s.write(!store, &[("sh_room_join,", 60), ("sh_room_leave,", 61)]);
+                            s.to(200);
+                            s.leave(store);
+                            s.to(260);
+                            s.write(!store, &[("sh_room_join,", 260)]);
+                            s.to(400);
+                            // 元のファイルが Store 版の場所へ移り、新しいログがまだ無い間は、
+                            // 移る直前に書かれた参加の行を読めない。
+                            let start = if moved && (split_at, gap) == (2, 6) {
+                                14
+                            } else {
+                                8
+                            };
+                            assert_eq!(s.events, [(start, true), (220, false)], "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// 分かれた後に Kiroscribe を再起動しても、終わったハドルは始まらない。
+    #[test]
+    fn restart_after_split_does_not_start_a_finished_huddle() {
+        for store in [REGULAR, STORE] {
+            for moved in [false, true] {
+                for participant_exits in [false, true] {
+                    for peer in [false, true] {
+                        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, moved);
+                        s.write(REGULAR, &[]);
+                        s.write(STORE, &[]);
+                        s.to(100);
+                        s.leave(store);
+                        s.to(150);
+                        if participant_exits {
+                            s.exit(store);
+                        }
+                        if peer {
+                            s.write(!store, &[("sh_room_join,", 150)]);
+                        }
+                        s.restart_app();
+                        s.to(200);
+                        s.write(!store, &[("sh_room_join,", 200)]);
+                        s.to(400);
+                        assert_eq!(
+                            s.events,
+                            [],
+                            "store={store} moved={moved} exits={participant_exits} peer={peer}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// 分かれた後の参加中に Kiroscribe を再起動しても、検出を続け、退出の行で終わる。
+    #[test]
+    fn restart_after_split_continues_the_huddle_until_the_leave_line() {
+        for store in [REGULAR, STORE] {
+            for moved in [false, true] {
+                for mic in [true, false] {
+                    for newer in [REGULAR, STORE] {
+                        let mut s = Installs::shared_then_split(&[REGULAR, STORE], mic, 12, moved);
+                        s.write(!newer, &[]);
+                        s.write(newer, &[]);
+                        set_mtime_secs(&s.path(!newer), 10);
+                        s.to(100);
+                        s.restart_app();
+                        s.to(200);
+                        s.leave(store);
+                        s.to(400);
+                        assert_eq!(
+                            s.events,
+                            [(106, true), (220, false)],
+                            "store={store} moved={moved} mic={mic} newer={newer}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // [MTG-049][MTG-050][MTG-051]
+    /// 別々のログは独立に読む。聞くだけの参加も、どちらの場所のログでも同じ時間に検出する。
+    #[test]
+    fn separate_logs_are_read_independently() {
+        for store in [REGULAR, STORE] {
+            // 参加の直後にログが回る。もう一方のログのほうが新しい。
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(STORE, &[]);
+            s.write(REGULAR, &[]);
+            set_mtime_secs(&s.path(store), 10);
+            s.to(10);
+            s.join(store, false);
+            s.to(30);
+            s.rotate(store, store);
+            s.write(store, &[]);
+            s.to(50);
+            s.write(
+                !store,
+                &[("huddleState NOT_STARTED,", 50), ("sh_room_join,", 51)],
+            );
+            s.to(200);
+            s.leave(store);
+            // 続けて、もう一方の Slack で参加する。
+            s.to(230);
+            s.join(!store, false);
+            s.to(400);
+            // 退出の行を書かずに、参加した側だけが終了する。
+            s.exit(!store);
+            s.to(600);
+            assert_eq!(
+                s.events,
+                [(16, true), (220, false), (236, true), (420, false)],
+                "store={store}"
+            );
+            let location = SlackInstall::from_image_path(exe_of(!store)).location();
+            assert_eq!(s.locations.last(), Some(&(232, location)));
+        }
+    }
+
+    /// 自分の参加の行を読めないハドルで、4 秒からマイクを使う。
+    /// 30 秒ごとに `peer_rows` が出る間、300 秒まで 1 つの会議が続くことを確かめる。
+    fn mic_meeting_with_peers(peer_rows: &[&str]) -> Installs {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", -10)]);
+        s.to(4);
+        s.mic = true;
+        for at in (30..300).step_by(30) {
+            s.to(at);
+            for row in peer_rows {
+                s.write(REGULAR, &[(row, at)]);
+            }
+        }
+        s.to(300);
+        assert_eq!(s.events, [(70, true)], "{peer_rows:?}");
+        s
+    }
+
+    // [MTG-052][MTG-007]
+    /// ほかの人の参加と退出の行が続いても、マイクの使用が終わるまで途切れない。
+    #[test]
+    fn peer_rows_do_not_interrupt_the_mic_meeting() {
+        for peer_rows in [
+            &["sh_room_join,"][..],
+            &["sh_room_leave,"],
+            &["sh_room_join,", "sh_room_leave,"],
+            &["sh_room_leave,", "sh_room_join,"],
+        ] {
+            let mut s = mic_meeting_with_peers(peer_rows);
+            s.mic = false;
+            s.to(400);
+            assert_eq!(s.events, [(70, true), (320, false)], "{peer_rows:?}");
+        }
+    }
+
+    // [MTG-052][MTG-007]
+    /// マイクでの判定中に参加の行を読んでいれば、マイクの使用が終わるとログでの判定に戻り、
+    /// ハドルの外の短い録音では始まらない。
+    #[test]
+    fn the_mic_meeting_returns_to_log_when_the_mic_stops_after_a_peer_join() {
+        let mut s = mic_meeting_with_peers(&["sh_room_join,"]);
+        s.mic = false;
+        s.to(302);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(400);
+        s.mic = true;
+        s.to(410);
+        s.mic = false;
+        s.to(500);
+        assert_eq!(s.events, [(70, true), (320, false)]);
+    }
+
+    // [MTG-051][MTG-052]
+    /// ログが 20 秒以上見つからずに戻っても、時刻の形が合わない行の後に正しい行を読んでも、途切れない。
+    #[test]
+    fn returning_to_a_readable_log_does_not_interrupt_the_mic_meeting() {
+        for missing in [true, false] {
+            let mut s = mic_meeting_with_peers(&[]);
+            let path = s.path(REGULAR);
+            if missing {
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(330);
+                assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+            } else {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                io::Write::write_all(&mut file, b"info: [HUDDLES] sh_room_join,\n").unwrap();
+                s.to(330);
+                assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+                s.write(REGULAR, &[("sh_room_join,", 330)]);
+            }
+            s.to(400);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            s.mic = false;
+            s.to(500);
+            assert_eq!(s.events, [(70, true), (420, false)], "missing={missing}");
+        }
+    }
+
+    // [MTG-050][MTG-052]
+    /// 自分の参加の行を読んだらログでの判定に戻り、マイクを使い続けても退出の行で終わる。
+    #[test]
+    fn own_join_returns_the_mic_meeting_to_log() {
+        let mut s = mic_meeting_with_peers(&["sh_room_join,"]);
+        s.join(REGULAR, true);
+        s.to(302);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(400);
+        s.leave(REGULAR);
+        s.mic = true;
+        s.to(440);
+        assert_eq!(s.events, [(70, true), (420, false)]);
+    }
+
+    // [MTG-050][MTG-007]
+    /// 自分の参加と `huddleState` の行を読めないハドルは、ほかの人の退出の行では終わらず、
+    /// 録音セッションが Active でなくなると終わる。
+    #[test]
+    fn peer_leaves_do_not_interrupt_the_huddle_while_the_state_is_missing() {
+        for own_leave in [false, true] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(4);
+            s.mic = true;
+            for at in (50..300).step_by(50) {
+                s.to(at);
+                s.write(REGULAR, &[("sh_room_join,", at)]);
+                s.to(at + 24);
+                s.write(REGULAR, &[("sh_room_leave,", at + 24)]);
+            }
+            s.to(300);
+            assert_eq!(s.slack.mode, SlackMode::Log);
+            if own_leave {
+                s.write(REGULAR, &[("sh_room_leave,", 300)]);
+            }
+            s.mic = false;
+            s.to(400);
+            assert_eq!(
+                s.events,
+                [(56, true), (320, false)],
+                "own_leave={own_leave}"
+            );
+        }
+    }
+
+    // [MTG-050][MTG-007]
+    /// `huddleState` の行を読めず、最後の行が退出のときは、ハドルの外の短い録音では始まらない。
+    /// 参加中に Kiroscribe を起動し直した場合は、マイクを 60 秒使うと始まる。
+    #[test]
+    fn a_recording_after_a_leave_row_does_not_start_while_the_state_is_missing() {
+        for (seconds, expected) in [(10, vec![]), (100, vec![(370, true), (424, false)])] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(60);
+            s.write(REGULAR, &[("sh_room_leave,", 60)]);
+            s.to(200);
+            s.restart_app();
+            s.to(304);
+            s.mic = true;
+            s.to(304 + seconds);
+            s.mic = false;
+            s.to(500);
+            assert_eq!(s.events, expected, "seconds={seconds}");
+        }
+    }
+
+    // [MTG-050][MTG-007]
+    /// ハドルの外の録音が始まり、会議の開始が確定する前に退出の行が出たら、会議は始まらない。
+    #[test]
+    fn a_leave_row_before_the_start_is_confirmed_cancels_the_meeting() {
+        for seconds in [0, 2] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(100);
+            s.mic = true;
+            s.to(100 + seconds);
+            s.write(REGULAR, &[("sh_room_leave,", 100 + seconds)]);
+            s.to(130);
+            s.mic = false;
+            s.to(200);
+            assert_eq!(s.events, [], "seconds={seconds}");
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// ほかの人の退出の後も続けた参加は、その後の出来事で終わり、次の短い録音では始まらない。
+    #[test]
+    fn a_huddle_kept_after_a_leave_row_does_not_remain_after_it_ends() {
+        for end in [
+            "capture",
+            "own_leave",
+            "state",
+            "started",
+            "exit",
+            "restart",
+            "rotate",
+            "missing",
+        ] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(4);
+            s.mic = true;
+            s.to(50);
+            s.write(REGULAR, &[("sh_room_leave,", 50)]);
+            s.to(100);
+            assert_eq!(s.events, [(10, true)], "{end}");
+            let path = s.path(REGULAR);
+            let mut ended = 120;
+            match end {
+                // 状態の行を読めたら、録音セッションが続いていても状態で決める。
+                "state" => {
+                    s.write(REGULAR, &[("huddleState NOT_STARTED,", 100)]);
+                    s.to(110);
+                }
+                // `STARTED` でも、退出の行の後は、録音セッションが終わったら終わる。
+                "started" => {
+                    s.write(REGULAR, &[("huddleState STARTED,", 100)]);
+                    s.to(102);
+                    ended = 122;
+                }
+                "own_leave" => s.write(REGULAR, &[("sh_room_leave,", 100)]),
+                "exit" | "restart" => s.running.clear(),
+                // ログが回っただけでは終わらない。
+                "rotate" => {
+                    s.rotate(REGULAR, REGULAR);
+                    s.write(REGULAR, &[]);
+                    s.to(200);
+                    ended = 220;
+                }
+                "missing" => fs::rename(&path, path.with_extension("kept")).unwrap(),
+                _ => {}
+            }
+            s.mic = false;
+            s.to(250);
+            if end == "missing" {
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+            }
+            if end == "restart" {
+                s.running = vec![(Some(REGULAR_EXE), Some(250))];
+            }
+            if end == "started" {
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", 250)]);
+            }
+            s.to(330);
+            s.mic = true;
+            s.to(340);
+            s.mic = false;
+            s.to(400);
+            assert_eq!(s.events, [(10, true), (ended, false)], "{end}");
+        }
+    }
+
+    // [MTG-049][MTG-050][MTG-052]
+    /// もう一方のログに、ほかの人の参加の行が続いても、参加中の会議は途切れない。
+    #[test]
+    fn peer_joins_in_the_other_log_do_not_interrupt_the_huddle() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(store, &[]);
+            s.write(!store, &[("huddleState NOT_STARTED,", -10)]);
+            s.to(48);
+            s.join(store, true);
+            s.to(56);
+            s.write(!store, &[]);
+            for at in [72, 126, 156, 186, 240, 300] {
+                s.to(at);
+                s.write(!store, &[("sh_room_join,", at)]);
+                s.to(at + 8);
+                s.write(store, &[]);
+            }
+            s.to(400);
+            s.leave(store);
+            s.to(500);
+            assert_eq!(s.events, [(54, true), (420, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050][MTG-051]
+    /// 参加中にログが回り、新しいファイルが 24 秒見つからなくても、戻ってから検出する。
+    #[test]
+    fn a_missing_log_is_detected_again_while_another_install_is_running() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(STORE, &[]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(store, false);
+            s.to(50);
+            s.rotate(store, store);
+            s.write(store, &[]);
+            s.to(100);
+            let path = s.path(store);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(124);
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+            s.to(200);
+            s.leave(store);
+            s.to(400);
+            assert_eq!(s.events, [(8, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050]
+    /// 参加の後に起動した Slack が、状態の行を書いてもマイクを使っても、参加中の会議は終わらない。
+    #[test]
+    fn an_install_launched_during_the_huddle_does_not_end_it() {
+        for mic in [true, false] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, mic);
+            s.to(50);
+            s.running.push((Some(STORE_EXE), Some(50)));
+            s.to(54);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 53)]);
+            s.to(66);
+            s.mic = true;
+            s.to(72);
+            s.mic = false;
+            s.to(82);
+            s.rotate(REGULAR, REGULAR);
+            s.write(REGULAR, &[]);
+            s.to(200);
+            s.leave(REGULAR);
+            s.to(400);
+            assert_eq!(s.events, [(8, true), (220, false)], "mic={mic}");
+        }
+    }
+
+    // [MTG-050]
+    /// 同じ Slack が参加の後に足したプロセスは、参加の後に起動した Slack とはみなさない。
+    #[test]
+    fn helper_processes_do_not_hide_the_end_of_a_shared_huddle() {
+        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, false);
+        s.running.push((Some(STORE_EXE), Some(5)));
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.to(200);
+        s.leave(STORE);
+        s.to(400);
+        assert_eq!(s.events, [(8, true), (220, false)]);
+    }
+
+    // [MTG-050][MTG-052]
+    /// Store 版の起動時刻だけを読めなくても、ログが分かれたときに会議は途切れない。
+    #[test]
+    fn an_unreadable_participant_start_does_not_interrupt_the_huddle_after_split() {
+        for moved in [false, true] {
+            for gap in [0, 6] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                s.running[1].1 = None;
+                s.write(REGULAR, &[]);
+                s.to(2);
+                s.join(REGULAR, true);
+                s.to(12);
+                s.rotate(REGULAR, moved);
+                s.write(REGULAR, &[]);
+                s.to(12 + gap);
+                s.write(STORE, &[]);
+                s.to(200);
+                s.leave(STORE);
+                s.to(400);
+                assert_eq!(s.events, [(8, true), (220, false)], "{moved} {gap}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 使っていない Slack の古いログがあっても、Slack の再起動より前の `STARTED` の後の参加を検出する。
+    #[test]
+    fn an_old_started_row_does_not_hide_a_new_join_next_to_an_unused_log() {
+        for store in [REGULAR, STORE] {
+            for mic in [true, false] {
+                let mut s = Installs::running(&[store]);
+                s.write(!store, &[]);
+                s.write(
+                    store,
+                    &[("huddleState STARTED,", -500), ("sh_room_join,", -499)],
+                );
+                s.to(50);
+                s.mic = mic;
+                s.capture = mic;
+                // 参加の行が先に出る。マイクを使うときは、`huddleState` の行が出ない。
+                s.write(store, &[("sh_room_join,", 50)]);
+                if !mic {
+                    s.write(store, &[("huddleState STARTED,", 51)]);
+                }
+                s.to(200);
+                s.leave(store);
+                s.to(260);
+                assert_eq!(
+                    s.events,
+                    [(56, true), (220, false)],
+                    "store={store} mic={mic}"
+                );
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 使っていない Slack の古いログがあっても、参加中に起動した Kiroscribe は、その後の参加と退出の行を使う。
+    #[test]
+    fn rows_after_startup_are_used_next_to_an_unused_log() {
+        for store in [REGULAR, STORE] {
+            // 状態の行が無い退出で終わる。
+            let mut s = Installs::running(&[store]);
+            s.write(!store, &[]);
+            s.write(
+                store,
+                &[("huddleState STARTED,", -30), ("sh_room_join,", -29)],
+            );
+            s.to(100);
+            s.write(store, &[("sh_room_leave,", 100)]);
+            s.to(200);
+            assert_eq!(s.events, [(4, true), (120, false)], "store={store}");
+
+            // ほかの人の退出の後に再起動し、次の参加の行で再び検出する。
+            let mut s = Installs::running(&[store]);
+            s.write(!store, &[]);
+            s.to(20);
+            s.join(store, false);
+            s.to(32);
+            s.write(store, &[("sh_room_leave,", 32)]);
+            s.to(40);
+            s.restart_app();
+            s.to(108);
+            s.write(store, &[("sh_room_join,", 108)]);
+            s.to(200);
+            s.leave(store);
+            s.to(260);
+            assert_eq!(s.events, [(114, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050][MTG-052]
+    /// 使っていない Slack の古いログがあっても、時刻の無い行の後の参加の行で、ログでの判定に戻る。
+    #[test]
+    fn a_join_returns_to_log_next_to_an_unused_log() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[store]);
+            s.write(!store, &[]);
+            s.write(
+                store,
+                &[("huddleState STARTED,", -500), ("sh_room_join,", -499)],
+            );
+            s.to(10);
+            s.write_without_time(store, "sh_room_join");
+            s.to(20);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+            s.write(store, &[("sh_room_join,", 20)]);
+            s.to(22);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+        }
+    }
+
+    /// 使っていない Slack のログに、最後の行が `last` の古い行を書く。
+    fn write_unused_log(s: &Installs, store: bool, last: &str) {
+        const OLD: i64 = -86_400;
+        let (started, join) = (("huddleState STARTED,", OLD), ("sh_room_join,", OLD + 1));
+        let leave = ("sh_room_leave,", OLD + 2);
+        match last {
+            "started" => s.write(store, &[join, started]),
+            "not_started" => s.write(
+                store,
+                &[started, join, leave, ("huddleState NOT_STARTED,", OLD + 3)],
+            ),
+            "join" => s.write(store, &[started, join]),
+            "leave" => s.write(store, &[started, join, leave]),
+            _ => {
+                s.write(store, &[started, join]);
+                s.write_without_time(store, "sh_room_leave");
+            }
+        }
+        set_mtime_secs(&s.path(store), 10);
+    }
+
+    // [MTG-049][MTG-050][MTG-052]
+    /// 使っていない Slack の古いログに残る行は、どの種類でも、開始と終了の時刻を変えない。
+    #[test]
+    fn old_rows_of_an_unused_slack_do_not_change_detection() {
+        for store in [REGULAR, STORE] {
+            for last in ["none", "started", "not_started", "join", "leave", "no_time"] {
+                let mut s = Installs::running(&[store]);
+                if last != "none" {
+                    write_unused_log(&s, !store, last);
+                }
+                s.write(store, &[]);
+                s.to(10);
+                // 参加していない間に、マイクを 10 秒使う。
+                s.mic = true;
+                s.to(20);
+                s.mic = false;
+                s.to(50);
+                // 聞くだけの参加を、状態の行が無い退出で終える。
+                s.join(store, false);
+                s.to(100);
+                s.write(store, &[("sh_room_leave,", 100)]);
+                s.to(200);
+                // マイクを使う参加中に、ログが 70 秒見つからない。その間に Kiroscribe を再起動する。
+                s.join(store, true);
+                s.to(240);
+                let path = s.path(store);
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(280);
+                assert_eq!(s.events, [(56, true), (120, false), (206, true)]);
+                s.restart_app();
+                s.to(310);
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+                s.to(400);
+                s.leave(store);
+                // 参加の行が無い参加中に、マイクでの判定に切り替わってから、ログが 24 秒見つからない。
+                s.to(450);
+                s.mic = true;
+                s.to(540);
+                s.lose(store, 24);
+                s.to(700);
+                s.mic = false;
+                s.to(800);
+                assert_eq!(
+                    s.events,
+                    [(286, true), (420, false), (516, true), (720, false)],
+                    "store={store} last={last}"
+                );
+            }
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// 動いている Slack のログが 20 秒以上見つからないときは、使っていないログが残っていても、マイクで判定する。
+    #[test]
+    fn an_unused_log_does_not_replace_a_lost_log() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[store]);
+            s.write(!store, &[]);
+            set_mtime_secs(&s.path(!store), 10);
+            s.write(store, &[]);
+            s.to(10);
+            s.join(store, true);
+            s.to(100);
+            s.lose(store, 70);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+            s.to(200);
+            assert_eq!(
+                s.slack.mode,
+                SlackMode::Log,
+                "見つけ直したら、ログで判定する"
+            );
+            s.leave(store);
+            s.to(260);
+            assert_eq!(s.events, [(16, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// 専用のログが無い Store 版の起動の直後に Kiroscribe を起動しても、マイクの継続時間は変わらない。
+    #[test]
+    fn the_mic_timer_starts_before_a_launched_slack_writes_its_first_row() {
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.running.push((Some(STORE_EXE), Some(-1)));
+        s.mic = true;
+        s.to(0);
+        s.write(REGULAR, &[]);
+        s.to(58);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(60);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+    }
+
+    // [MTG-049][MTG-052]
+    /// もう一方の Slack の後に起動した Slack が、自分のログを作るまでの間は、マイクでの判定に切り替えない。
+    #[test]
+    fn a_launching_slack_is_given_time_to_create_its_log() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(STORE, &[]);
+        s.to(10);
+        s.exit(STORE);
+        s.running.push((Some(REGULAR_EXE), Some(11)));
+        s.to(20);
+        s.write(REGULAR, &[]);
+        s.to(26);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.join(REGULAR, false);
+        s.to(100);
+        s.leave(REGULAR);
+        s.to(160);
+        assert_eq!(s.events, [(32, true), (120, false)]);
+    }
+
+    // [MTG-051][MTG-052]
+    /// マイクの使用で判定している間に初めて読んだログの過去の行では、ログでの判定に戻さない。
+    #[test]
+    fn past_rows_of_a_new_log_do_not_end_a_mic_meeting() {
+        let past = [("huddleState NOT_STARTED,", -50), ("sh_room_join,", -49)];
+        for store in [REGULAR, STORE] {
+            // 参加の行が無い参加中に、ログが 24 秒見つからない。
+            let mut s = Installs::running(&[store]);
+            s.write(!store, &[]);
+            set_mtime_secs(&s.path(!store), 10);
+            s.write(store, &past);
+            s.to(10);
+            s.mic = true;
+            s.to(100);
+            s.lose(store, 24);
+            s.to(170);
+            s.mic = false;
+            s.to(230);
+            assert_eq!(s.events, [(76, true), (190, false)], "store={store}");
+
+            // もう一方の Slack のログを、参加中に初めて見つける。
+            let mut s = Installs::running(&[store, !store]);
+            s.write(store, &[]);
+            s.write(!store, &past);
+            let path = s.path(!store);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(10);
+            s.mic = true;
+            s.to(100);
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+            s.to(200);
+            s.mic = false;
+            s.to(260);
+            assert_eq!(s.events, [(76, true), (220, false)], "store={store}");
+
+            // 時刻の無い行を読んだ回に、もう一方のログの過去の行も読む。
+            let mut s = Installs::running(&[store, !store]);
+            s.write_without_time(store, "sh_room_join");
+            s.write(!store, &past);
+            set_mtime_secs(&s.path(store), 10);
+            s.to(20);
+            assert_eq!(
+                s.slack.reason,
+                Some(SlackFallbackReason::BadTimestamp),
+                "store={store}"
+            );
+        }
+    }
+
+    // [MTG-050]
+    /// 初めから別々のログを使うときは、片方のログが一時的に消えて戻っても、参加を共有の行とみなさない。
+    #[test]
+    fn a_returned_log_does_not_turn_a_separate_huddle_into_a_shared_one() {
+        for store in [REGULAR, STORE] {
+            for exits in [false, true] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                s.write(REGULAR, &[]);
+                s.write(STORE, &[]);
+                s.to(10);
+                s.join(store, false);
+                s.to(50);
+                s.lose(!store, 24);
+                if exits {
+                    // 退出の行を書かずに、参加した側だけが終了する。
+                    s.to(200);
+                    s.exit(store);
+                } else {
+                    s.write(!store, &[("huddleState NOT_STARTED,", 74)]);
+                    s.to(200);
+                    s.leave(store);
+                }
+                s.to(320);
+                assert_eq!(
+                    s.events,
+                    [(16, true), (220, false)],
+                    "store={store} exits={exits}"
+                );
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// ログが分かれた後に、参加している Slack 自身が `STARTED` を書いても、聞くだけの参加は終わらない。
+    #[test]
+    fn a_started_row_does_not_end_a_shared_huddle() {
+        for moved in [false, true] {
+            let mut s = Installs::shared_then_split(&[REGULAR, STORE], false, 12, moved);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            s.to(60);
+            s.write(STORE, &[("huddleState STARTED,", 60)]);
+            s.to(200);
+            s.leave(STORE);
+            s.to(400);
+            assert_eq!(s.events, [(8, true), (220, false)], "moved={moved}");
+        }
+    }
+
+    // [MTG-050]
+    /// 終わりの行を読んだ後にもう一度参加しても、前の参加は残らない。
+    #[test]
+    fn a_later_started_row_does_not_hide_the_end_of_a_shared_huddle() {
+        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, false);
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.to(100);
+        s.leave(STORE);
+        s.to(150);
+        s.join(STORE, true);
+        s.to(160);
+        s.restart_app();
+        s.to(200);
+        // 退出の行を書かずに、参加した側だけが終了する。
+        s.mic = false;
+        s.exit(STORE);
+        s.to(400);
+        assert_eq!(s.events, [(166, true), (220, false)]);
+    }
+
+    // [MTG-050]
+    /// 参加の後に起動した Slack が、状態の行を書いて終了しても、参加中の会議は終わらない。
+    #[test]
+    fn an_install_that_came_and_went_during_the_huddle_does_not_end_it() {
+        for exit_at in [60, 80] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, false);
+            s.to(50);
+            s.running.push((Some(STORE_EXE), Some(50)));
+            s.to(54);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 53)]);
+            s.to(exit_at);
+            s.exit(STORE);
+            s.to(200);
+            s.leave(REGULAR);
+            s.to(400);
+            assert_eq!(s.events, [(8, true), (220, false)], "exit_at={exit_at}");
+        }
+    }
+
+    // [MTG-052]
+    /// 時刻の無い行は、動いている Slack が書くログに出たときだけ、マイクでの判定に切り替える。
+    #[test]
+    fn a_row_without_time_switches_only_in_a_log_in_use() {
+        for store in [REGULAR, STORE] {
+            // 使っていない側の古いログにある。
+            let mut s = Installs::running(&[store]);
+            s.write_without_time(!store, "sh_room_join");
+            s.write(store, &[]);
+            set_mtime_secs(&s.path(!store), 10);
+            s.to(10);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+            s.join(store, false);
+            s.to(100);
+            s.leave(store);
+            s.to(160);
+            assert_eq!(s.events, [(16, true), (120, false)], "store={store}");
+
+            // 両方が動いている。
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write_without_time(!store, "sh_room_join");
+            s.write(store, &[]);
+            s.to(0);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+
+            // Slack が動いていない間に読んだ古いログの行は、起動した Slack の検出に使わない。
+            let mut s = Installs::running(&[]);
+            s.write(store, &[]);
+            set_mtime_secs(&s.path(store), 10);
+            s.write_without_time(!store, "sh_room_join");
+            set_mtime_secs(&s.path(!store), 20);
+            s.to(10);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+            s.running.push((Some(exe_of(store)), Some(11)));
+            s.to(20);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+
+            // Slack が動いていないときと、どの Slack か分からないときは、更新の時刻が最も新しいログを使う。
+            for unknown in [false, true] {
+                for newest in [false, true] {
+                    let mut s = Installs::running(&[]);
+                    if unknown {
+                        s.running.push((None, Some(-100)));
+                    }
+                    s.write_without_time(store, "sh_room_join");
+                    s.write(!store, &[]);
+                    set_mtime_secs(&s.path(store), 20);
+                    set_mtime_secs(&s.path(!store), if newest { 10 } else { 30 });
+                    s.to(0);
+                    let reason = newest.then_some(SlackFallbackReason::BadTimestamp);
+                    assert_eq!(s.slack.reason, reason, "store={store} unknown={unknown}");
+                }
+            }
+        }
+    }
+
+    // [MTG-049]
+    /// パッケージのフォルダ名の大文字と小文字が定数と違っても、同じログを 1 回だけ登録する。
+    #[test]
+    fn a_package_folder_in_another_case_is_registered_once() {
+        let root = dir();
+        let local = root.path().join("local");
+        let packages = local.join("Packages");
+        let log = package_log(&packages.join("91750d7e.slack_ABCD012345678"));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, started_join_lines()).unwrap();
+        // 大文字と小文字を区別するファイルシステムでも、定数の表記のパスで同じファイルを開けるようにする。
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            packages.join("91750d7e.slack_ABCD012345678"),
+            packages.join("91750D7E.Slack_abcd012345678"),
+        )
+        .unwrap();
+        let mut slack = SlackWatcher::with_roots(&local, root.path().join("roaming"));
+        let processes = [SlackProcess::from_image_path(Some(STORE_EXE), Some(0))];
+        for now in [0, 2_000, SEARCH_INTERVAL_MS] {
+            let update = slack.poll_with_processes(now, false, &processes, false);
+            assert!(update.view.in_huddle());
+            assert_eq!(slack.logs.len(), 1, "{now} ms");
+        }
+    }
+
+    // [MTG-051]
+    /// 両方の場所のログを読んでいるときに、回ったファイルがもう一方の場所へ移っても、残りの行を読む。
+    #[test]
+    fn rows_left_in_a_file_moved_to_the_other_location_are_read() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            s.to(10);
+            s.join(store, false);
+            s.to(100);
+            s.leave(store);
+            s.rotate(store, !store);
+            s.write(store, &[]);
+            s.to(200);
+            assert_eq!(s.events, [(16, true), (120, false)], "store={store}");
+        }
+    }
+
+    // [MTG-049][MTG-050]
+    /// 共有のログが分かれた後に、もう一方の Slack で続けて参加しても、同じ時間で検出する。
+    #[test]
+    fn the_other_slack_can_join_next_after_the_logs_split() {
+        for store in [REGULAR, STORE] {
+            for moved in [false, true] {
+                for mic in [true, false] {
+                    let mut s = Installs::shared_then_split(&[REGULAR, STORE], mic, 12, moved);
+                    s.write(REGULAR, &[]);
+                    s.write(STORE, &[]);
+                    s.to(100);
+                    s.leave(store);
+                    s.to(150);
+                    s.join(!store, mic);
+                    s.to(250);
+                    s.leave(!store);
+                    s.to(400);
+                    assert_eq!(
+                        s.events,
+                        [(8, true), (120, false), (156, true), (270, false)],
+                        "store={store} moved={moved} mic={mic}"
+                    );
+                }
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 通常版で退出した後、終了の猶予の間に専用のログができても、終わった参加は参加中に戻らない。
+    #[test]
+    fn a_log_created_during_the_end_grace_does_not_resume_the_huddle() {
+        for mic in [true, false] {
+            for moved in [false, true] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                s.write(REGULAR, &[]);
+                s.to(2);
+                s.join(REGULAR, mic);
+                s.to(100);
+                s.leave(REGULAR);
+                s.to(106);
+                if moved {
+                    s.rotate(REGULAR, STORE);
+                    s.write(REGULAR, &[]);
+                }
+                s.write(STORE, &[]);
+                s.to(300);
+                assert_eq!(
+                    s.events,
+                    [(8, true), (120, false)],
+                    "mic={mic} moved={moved}"
+                );
+            }
+        }
+    }
+
+    // [MTG-049]
+    /// 参加中のログも最後に行を読んだログも無いときは、更新の時刻が最も新しいログを判定の様子に出す。
+    #[test]
+    fn the_most_recently_updated_log_is_shown() {
+        let mut s = Installs::running(&[]);
+        let packages = s.root.path().join("local").join("Packages");
+        let msix = package_log(&packages.join("com.tinyspeck.slackdesktop_fedc765432109"));
+        fs::create_dir_all(msix.parent().unwrap()).unwrap();
+        fs::write(&msix, "info: ready\n").unwrap();
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        let (regular, store) = (s.path(REGULAR), s.path(STORE));
+        for (path, secs) in [(&msix, 10), (&regular, 20), (&store, 30)] {
+            set_mtime_secs(path, secs);
+        }
+        s.to(0);
+        assert_eq!(s.slack.shown.as_ref(), Some(&store));
+        set_mtime_secs(&msix, 40);
+        fs::remove_file(&store).unwrap();
+        s.to(30);
+        assert_eq!(s.slack.shown.as_ref(), Some(&msix));
+    }
+
+    // [MTG-050]
+    /// 直前の参加の時刻は、終了の猶予が過ぎたときと、ログが見つからなくなったときに消す。
+    #[test]
+    fn the_last_huddle_time_is_cleared_after_the_grace() {
+        for lost in [false, true] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, false);
+            s.to(20);
+            assert!(s.slack.last_in_huddle_ms.is_some());
+            if lost {
+                fs::remove_file(s.path(REGULAR)).unwrap();
+                s.to(42);
+                assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+            } else {
+                s.leave(REGULAR);
+                s.to(38);
+                assert!(s.slack.last_in_huddle_ms.is_some());
+                s.to(40);
+            }
+            assert_eq!(s.slack.last_in_huddle_ms, None, "lost={lost}");
+        }
+    }
+
+    // [MTG-052]
+    /// 専用のログが無い Store 版を起動し直しても、次の参加の行まで、マイクでの判定を保つ。
+    #[test]
+    fn a_relaunched_store_without_its_own_log_keeps_the_mic_judgement() {
+        // 専用のログのフォルダだけが残っている場合も確かめる。
+        for leftover in [false, true] {
+            let mut s = Installs::running(&[]);
+            s.running.push((None, None));
+            s.write(REGULAR, &[]);
+            if leftover {
+                fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+            }
+            s.to(10);
+            s.mic = true;
+            s.to(50);
+            s.write(REGULAR, &[]);
+            s.to(100);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            s.mic = false;
+            s.running.clear();
+            s.to(130);
+            s.running.push((Some(STORE_EXE), Some(130)));
+            s.to(134);
+            s.write(REGULAR, &[]);
+            s.to(140);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            s.mic = true;
+            s.to(200);
+            s.mic = false;
+            s.to(240);
+            assert_eq!(
+                s.events,
+                [(76, true), (120, false), (146, true), (220, false)],
+                "leftover={leftover}"
+            );
+        }
+    }
+
+    // [MTG-052]
+    /// 専用のログが無い Store 版の起動の直後に、ログが見つからない扱いにしない。
+    #[test]
+    fn a_launched_store_without_its_own_log_is_given_time_to_write() {
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(10)));
+        for at in (12..=40).step_by(2) {
+            if at == 18 {
+                s.write(REGULAR, &[]);
+            }
+            s.to(at);
+            assert_eq!(s.slack.reason, None, "{at} 秒");
+        }
+
+        // 行を書く前に、ログが 18 秒見つからない。
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(10)));
+        s.to(18);
+        s.mic = true;
+        s.lose(REGULAR, 18);
+        s.write(REGULAR, &[]);
+        s.to(60);
+        s.mic = false;
+        s.to(100);
+        assert_eq!(s.events, []);
+
+        // 20 秒たっても書かないときは、使っていないログとする。
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(10)));
+        s.to(28);
+        assert_eq!(s.slack.reason, None);
+        s.to(30);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+    }
+
+    // [MTG-050]
+    /// もう一方のログの行で終わった共有の参加は、片方の Slack の終了や再起動の後も、参加中に戻らない。
+    #[test]
+    fn a_finished_shared_huddle_stays_finished_after_an_install_stops() {
+        for joined in [REGULAR, STORE] {
+            for moved in [false, true] {
+                for restarts in [false, true] {
+                    let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, moved);
+                    s.capture = true;
+                    s.write(REGULAR, &[]);
+                    s.write(STORE, &[]);
+                    s.to(100);
+                    if !restarts {
+                        s.exit(!joined);
+                    }
+                    s.to(200);
+                    s.leave(joined);
+                    s.to(210);
+                    if restarts {
+                        s.exit(!joined);
+                        s.running.push((Some(exe_of(!joined)), Some(210)));
+                    }
+                    s.to(300);
+                    // ハドルの外で、マイクを 10 秒使う。
+                    s.mic = true;
+                    s.to(310);
+                    s.mic = false;
+                    s.to(360);
+                    assert_eq!(
+                        s.events,
+                        [(8, true), (220, false)],
+                        "joined={joined} moved={moved} restarts={restarts}"
+                    );
+                }
+            }
+        }
+    }
+
+    // [MTG-052]
+    /// 動いている Slack の時刻の無い行で切り替えた後は、そのログが 20 秒以上消えても、マイクでの判定を保つ。
+    #[test]
+    fn a_lost_log_does_not_cancel_the_switch_by_a_row_without_time() {
+        for store in [REGULAR, STORE] {
+            for secs in [24, 50] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                s.write(REGULAR, &[]);
+                s.write(STORE, &[]);
+                s.to(10);
+                s.write_without_time(store, "sh_room_join");
+                s.mic = true;
+                s.to(30);
+                s.lose(store, secs);
+                s.to(200);
+                s.mic = false;
+                s.to(240);
+                assert_eq!(
+                    s.events,
+                    [(16, true), (220, false)],
+                    "store={store} secs={secs}"
+                );
+            }
+        }
+    }
+
+    // [MTG-052]
+    /// 時刻の無い行で切り替えた後に Slack が起動しても、その Slack が書くログの行なら、マイクでの判定を保つ。
+    #[test]
+    fn a_switch_by_a_row_without_time_is_kept_for_the_log_in_use() {
+        let bad = Some(SlackFallbackReason::BadTimestamp);
+        // 通常版の場所のログに、専用のログが無い Store 版が書く場合も確かめる。
+        for (log, launched) in [(REGULAR, REGULAR), (STORE, STORE), (REGULAR, STORE)] {
+            let mut s = Installs::running(&[]);
+            s.write_without_time(log, "sh_room_join");
+            set_mtime_secs(&s.path(log), 10);
+            s.to(10);
+            assert_eq!(s.slack.reason, bad);
+            s.running.push((Some(exe_of(launched)), Some(11)));
+            s.to(16);
+            assert_eq!(s.slack.reason, bad, "log={log} launched={launched}");
+            s.write(log, &[]);
+            s.to(60);
+            assert_eq!(s.slack.reason, bad, "log={log} launched={launched}");
+        }
+
+        // どの Slack か分からないプロセスが動いている間に切り替えた。
+        let mut s = Installs::running(&[]);
+        s.running.push((None, Some(-100)));
+        s.write(STORE, &[]);
+        set_mtime_secs(&s.path(STORE), 10);
+        s.write_without_time(REGULAR, "sh_room_join");
+        s.to(10);
+        s.running.push((Some(STORE_EXE), Some(11)));
+        s.to(60);
+        assert_eq!(s.slack.reason, bad);
+    }
+
+    // [MTG-052]
+    /// 参加の行でログでの判定に戻った後は、前に読んだ時刻の無い行を、次の切り替えの判定に使わない。
+    #[test]
+    fn a_recovered_row_without_time_does_not_keep_a_later_switch() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[store]);
+            s.write(store, &[]);
+            s.to(10);
+            s.write_without_time(store, "sh_room_join");
+            s.to(20);
+            s.join(store, false);
+            s.to(30);
+            s.leave(store);
+            s.to(32);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+            s.exit(store);
+            // Slack が動いていない間に、もう一方の古いログで切り替える。
+            set_mtime_secs(&s.path(store), 10);
+            s.write_without_time(!store, "sh_room_join");
+            set_mtime_secs(&s.path(!store), 20);
+            s.to(70);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+            s.running.push((Some(exe_of(store)), Some(71)));
+            s.to(80);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+        }
+    }
+
+    // [MTG-050]
+    /// 別々のログを使うとき、ほかの人の退出の後に Kiroscribe を再起動しても、次の参加の行で検出する。
+    #[test]
+    fn a_join_after_a_leave_is_used_when_both_installs_have_logs() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(store, &[]);
+            s.write(!store, &[("huddleState NOT_STARTED,", -50)]);
+            s.to(10);
+            s.join(store, false);
+            s.to(20);
+            s.write(store, &[("sh_room_leave,", 20)]);
+            s.to(50);
+            s.restart_app();
+            s.to(60);
+            s.write(store, &[("sh_room_join,", 60)]);
+            s.to(200);
+            s.leave(store);
+            s.to(260);
+            assert_eq!(s.events, [(66, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050]
+    /// 2 種類の Slack が動いていても、再起動より前の `STARTED` は、その後の参加と退出の行を隠さない。
+    #[test]
+    fn an_old_started_row_does_not_hide_new_rows_while_both_installs_run() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[store]);
+            s.running.push((Some(exe_of(!store)), Some(-1_000)));
+            s.capture = true;
+            s.write(!store, &[]);
+            s.write(
+                store,
+                &[("huddleState STARTED,", -500), ("sh_room_join,", -499)],
+            );
+            s.to(50);
+            s.mic = true;
+            s.write(store, &[("sh_room_join,", 50)]);
+            s.to(150);
+            s.write(store, &[("sh_room_leave,", 150)]);
+            s.to(200);
+            s.mic = false;
+            s.to(250);
+            s.mic = true;
+            s.to(260);
+            s.mic = false;
+            s.to(300);
+            assert_eq!(s.events, [(56, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050][MTG-052]
+    /// 共有の行による参加があっても、マイクでの判定からは、次の参加の行でログでの判定に戻る。
+    #[test]
+    fn a_join_returns_to_log_while_both_installs_run() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(!store, &[]);
+            s.write(
+                store,
+                &[("huddleState STARTED,", -50), ("sh_room_join,", -49)],
+            );
+            s.to(10);
+            s.write_without_time(store, "sh_room_join");
+            s.to(20);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+            s.write(store, &[("sh_room_join,", 20)]);
+            s.to(22);
+            assert_eq!(s.slack.mode, SlackMode::Log, "store={store}");
+        }
+    }
+
+    // [MTG-052]
+    /// ログが見つからなくなった後に Store 版が起動し直しても、20 秒以内に行を書けば、ハドルの外のマイクでは始めない。
+    #[test]
+    fn a_store_relaunched_after_losing_its_log_is_given_time_to_write() {
+        // 使っていない MSIX 版のログの有無と、Slack の終了がログの消失を確かめる前か後かを確かめる。
+        for stale in [false, true] {
+            for exit_at in [20, 54] {
+                let mut s = Installs::running(&[STORE]);
+                if stale {
+                    let packages = s.root.path().join("local").join("Packages");
+                    let msix =
+                        package_log(&packages.join("com.tinyspeck.slackdesktop_fedc765432109"));
+                    fs::create_dir_all(msix.parent().unwrap()).unwrap();
+                    fs::write(&msix, "info: ready\n").unwrap();
+                    set_mtime_secs(&msix, 5);
+                }
+                s.write(REGULAR, &[]);
+                s.to(10);
+                let path = s.path(REGULAR);
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(exit_at);
+                s.exit(STORE);
+                s.to(60);
+                fs::rename(path.with_extension("kept"), &path).unwrap();
+                set_mtime_secs(&path, 10);
+                s.to(90);
+                let case = format!("stale={stale} exit_at={exit_at}");
+                if exit_at == 54 {
+                    // 使っていないログがあっても、Slack の終了でログでの判定に戻さない。
+                    assert_eq!(
+                        s.slack.reason,
+                        Some(SlackFallbackReason::NotFound),
+                        "{case}"
+                    );
+                }
+                s.running.push((Some(STORE_EXE), Some(91)));
+                s.mic = true;
+                s.to(100);
+                s.write(REGULAR, &[]);
+                s.to(114);
+                s.mic = false;
+                s.to(160);
+                assert_eq!(s.events, [], "{case}");
+                assert_eq!(s.slack.mode, SlackMode::Log, "{case}");
+            }
+        }
+    }
+
+    // [MTG-052]
+    /// Slack が動いていないときは、動いていた Slack が書いたログを、ログでの判定に戻す根拠にする。
+    #[test]
+    fn a_log_written_by_a_stopped_slack_returns_to_log_while_no_slack_runs() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+        s.to(10);
+        s.exit(REGULAR);
+        s.running.push((Some(STORE_EXE), Some(11)));
+        s.to(40);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.exit(STORE);
+        s.to(42);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+    }
+
+    // [MTG-052]
+    /// 使っていない Store 版のログに行が増えても、ログがまだ無い通常版の起動の直後に、マイクでの判定へ切り替える。
+    #[test]
+    fn a_row_added_to_an_unused_log_does_not_delay_the_mic_judgement() {
+        for stale in [false, true] {
+            // Slack が動いていない間に行が増える。
+            let mut s = Installs::running(&[]);
+            s.capture = true;
+            if stale {
+                s.write(STORE, &[]);
+                set_mtime_secs(&s.path(STORE), 10);
+            }
+            s.to(10);
+            if stale {
+                s.write(STORE, &[]);
+            }
+            s.to(20);
+            s.running.push((Some(REGULAR_EXE), Some(20)));
+            s.mic = true;
+            s.to(38);
+            s.mic = false;
+            s.to(80);
+            assert_eq!(s.events, [(26, true), (58, false)], "stale={stale}");
+
+            // 通常版が動いている間に行が増え、通常版のログが消えてから起動し直す。
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            if stale {
+                s.write(STORE, &[]);
+                set_mtime_secs(&s.path(STORE), 10);
+            }
+            s.to(10);
+            if stale {
+                s.write(STORE, &[]);
+            }
+            s.to(20);
+            s.exit(REGULAR);
+            fs::remove_file(s.path(REGULAR)).unwrap();
+            s.to(46);
+            s.running.push((Some(REGULAR_EXE), Some(46)));
+            s.mic = true;
+            s.to(64);
+            s.mic = false;
+            s.to(100);
+            assert_eq!(s.events, [(52, true), (84, false)], "stale={stale}");
+
+            // 起動した直後の 1 回だけ、通常版のほかに、どの Slack か分からないプロセスが見える。
+            let mut s = Installs::running(&[]);
+            s.capture = true;
+            if stale {
+                s.write(STORE, &[]);
+                set_mtime_secs(&s.path(STORE), 10);
+            }
+            s.to(18);
+            s.running = vec![(Some(REGULAR_EXE), Some(19)), (None, None)];
+            s.to(20);
+            s.running.pop();
+            s.mic = true;
+            s.to(38);
+            s.mic = false;
+            s.to(80);
+            assert_eq!(s.events, [(26, true), (58, false)], "stale={stale}");
+        }
+    }
+
+    // [MTG-052]
+    /// 専用のログが無い Store 版の再起動まで行が増えなくても、次の参加の行まで、マイクでの判定を保つ。
+    #[test]
+    fn a_relaunched_store_keeps_the_mic_judgement_without_rows_before_the_exit() {
+        // 専用のログのフォルダだけが残っている場合も確かめる。
+        for leftover in [false, true] {
+            // マイクの使用が続いて切り替えた後に、起動し直す。
+            let mut s = Installs::running(&[]);
+            s.running.push((None, None));
+            s.write(REGULAR, &[]);
+            set_mtime_secs(&s.path(REGULAR), 10);
+            if leftover {
+                fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+            }
+            s.to(10);
+            s.mic = true;
+            s.to(100);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            s.mic = false;
+            s.running.clear();
+            s.to(130);
+            s.running.push((Some(STORE_EXE), Some(130)));
+            s.to(134);
+            s.write(REGULAR, &[]);
+            s.to(140);
+            s.mic = true;
+            s.to(200);
+            s.mic = false;
+            s.to(240);
+            assert_eq!(
+                s.events,
+                [(76, true), (120, false), (146, true), (220, false)],
+                "leftover={leftover}"
+            );
+
+            // 起動時刻を読めずに切り替えた後に、起動し直す。
+            let mut s = Installs::running(&[]);
+            s.running.push((None, None));
+            s.to(10);
+            s.write(REGULAR, &[]);
+            set_mtime_secs(&s.path(REGULAR), 10);
+            if leftover {
+                fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+            }
+            s.to(70);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::StartUnavailable));
+            s.running.clear();
+            s.to(100);
+            s.running.push((Some(STORE_EXE), Some(100)));
+            s.to(104);
+            s.write(REGULAR, &[]);
+            s.to(130);
+            s.mic = true;
+            s.to(180);
+            s.mic = false;
+            s.to(220);
+            assert_eq!(s.events, [(136, true), (200, false)], "leftover={leftover}");
+        }
+    }
+
+    // [MTG-052]
+    /// マイクでの判定中に、Slack が動いていない間の時刻の無い行を読んでも、Slack の起動でログでの判定に戻さない。
+    #[test]
+    fn a_row_without_time_read_while_stopped_does_not_cancel_the_mic_judgement() {
+        // 動いている Slack の時刻の無い行で切り替え、終了の直前の行も時刻が無い。
+        let bad = Some(SlackFallbackReason::BadTimestamp);
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(STORE, &[]);
+        set_mtime_secs(&s.path(STORE), 10);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.write_without_time(REGULAR, "sh_room_join");
+        s.to(20);
+        assert_eq!(s.slack.reason, bad);
+        s.exit(REGULAR);
+        s.write_without_time(REGULAR, "sh_room_leave");
+        s.to(24);
+        s.running.push((Some(STORE_EXE), Some(24)));
+        s.to(30);
+        s.running.push((Some(REGULAR_EXE), Some(30)));
+        s.to(40);
+        assert_eq!(s.slack.reason, bad);
+
+        // マイクの使用が続いて切り替え、終了した後に、使っていないログの時刻の無い行を読む。
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.to(10);
+        s.mic = true;
+        s.to(80);
+        s.mic = false;
+        s.exit(REGULAR);
+        s.write_without_time(STORE, "sh_room_join");
+        s.to(130);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+        s.running.push((Some(REGULAR_EXE), Some(130)));
+        s.to(140);
+        s.mic = true;
+        s.to(190);
+        s.mic = false;
+        s.to(220);
+        assert_eq!(
+            s.events,
+            [(76, true), (100, false), (146, true), (210, false)]
+        );
+
+        // 動いていない間の行による切り替えを取り消したら、動いていなかったことも残さない。
+        let mut s = Installs::running(&[]);
+        s.write(REGULAR, &[]);
+        set_mtime_secs(&s.path(REGULAR), 10);
+        s.write_without_time(STORE, "sh_room_join");
+        s.to(10);
+        assert_eq!(s.slack.reason, bad);
+        assert!(s.slack.switched_while_stopped);
+        s.running.push((Some(REGULAR_EXE), Some(11)));
+        s.to(12);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        assert!(!s.slack.switched_while_stopped);
+    }
+
+    // [MTG-050]
+    /// 参加とログの分割が同じ回の読み取りに入っても、分割の後のほかの人の退出の行で、聞くだけの参加を終わらせない。
+    #[test]
+    fn a_join_and_a_split_in_the_same_read_keep_the_huddle() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(0);
+        s.write(STORE, &[]);
+        s.write(
+            REGULAR,
+            &[
+                ("huddleState STARTED,", 1),
+                ("sh_room_join,", 1),
+                ("sh_room_leave,", 2),
+            ],
+        );
+        s.to(100);
+        s.leave(STORE);
+        s.to(140);
+        assert_eq!(s.events, [(6, true), (120, false)]);
+    }
+
+    // [MTG-050]
+    /// 分割の後に起動し直した通常版の参加の行は、起動より前の参加の行が残っていても使う。
+    #[test]
+    fn a_join_of_a_relaunched_install_is_used_after_the_split() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.write(REGULAR, &[("huddleState STARTED,", 2)]);
+        s.to(4);
+        s.write(STORE, &[]);
+        s.to(6);
+        s.write(REGULAR, &[("sh_room_join,", 6)]);
+        s.to(50);
+        s.exit(REGULAR);
+        s.running.push((Some(REGULAR_EXE), Some(50)));
+        s.to(90);
+        s.write(REGULAR, &[("sh_room_join,", 90)]);
+        s.to(92);
+        let log = s.slack.logs.iter().find(|log| log.path == s.path(REGULAR));
+        let join_at = log.unwrap().join_at_ms;
+        assert_eq!(join_at, Some(s.base_ms + 90_000));
+    }
+
+    // [MTG-050]
+    /// ほかの人の退出の後に Kiroscribe を再起動し、マイクを使って参加しても、次の参加の行を使う。
+    #[test]
+    fn a_join_after_a_leave_is_used_while_the_mic_is_on() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(store, &[]);
+            s.write(!store, &[("huddleState NOT_STARTED,", -50)]);
+            s.to(10);
+            s.join(store, false);
+            s.to(20);
+            s.write(store, &[("sh_room_leave,", 20)]);
+            s.to(50);
+            s.restart_app();
+            s.to(60);
+            s.mic = true;
+            s.write(store, &[("sh_room_join,", 60)]);
+            s.to(80);
+            s.mic = false;
+            s.to(200);
+            s.leave(store);
+            s.to(260);
+            assert_eq!(s.events, [(66, true), (220, false)], "store={store}");
+        }
+    }
+
+    // [MTG-050]
+    /// もう一方のログの行で共有の参加が終わった後に通常版を起動し直しても、参加の行だけで次の参加を検出する。
+    #[test]
+    fn a_join_without_a_state_row_is_used_after_a_shared_huddle_ends() {
+        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, false);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.to(200);
+        s.leave(STORE);
+        s.to(250);
+        s.exit(REGULAR);
+        s.running.push((Some(REGULAR_EXE), Some(250)));
+        s.to(300);
+        s.mic = true;
+        s.write(REGULAR, &[("sh_room_join,", 300)]);
+        s.to(420);
+        s.leave(REGULAR);
+        s.to(460);
+        assert_eq!(
+            s.events,
+            [(8, true), (220, false), (306, true), (440, false)]
+        );
+    }
+
+    // [MTG-050]
+    /// 分割の後の参加の行があっても、もう一方のログの行で終わった共有の参加は、Slack の終了の後も参加中に戻らない。
+    #[test]
+    fn a_shared_huddle_joined_after_the_split_stays_finished() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.write(REGULAR, &[("huddleState STARTED,", 2)]);
+        s.to(4);
+        s.rotate(REGULAR, REGULAR);
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.exit(REGULAR);
+        s.running.push((Some(REGULAR_EXE), Some(4)));
+        s.to(6);
+        s.write(REGULAR, &[("sh_room_join,", 6)]);
+        s.to(200);
+        s.leave(STORE);
+        s.to(210);
+        let joined = |line: &SlackKept| line.kind == SlackLineKind::Join;
+        for log in &s.slack.logs {
+            assert!(log.join_at_ms.is_none() && !log.room.as_ref().is_some_and(joined));
+        }
+        s.exit(STORE);
+        s.to(300);
+        s.mic = true;
+        s.to(310);
+        s.mic = false;
+        s.to(360);
+        assert_eq!(s.events, [(12, true), (220, false)]);
+    }
+
+    // [MTG-050]
+    /// 専用のログを見つける前に共有の参加が終わっても、起動し直した通常版は、参加の行だけで次の参加をすぐに検出する。
+    #[test]
+    fn a_join_without_a_state_row_is_used_after_a_huddle_ends_before_the_split_is_found() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(10);
+        s.mic = false;
+        // 専用のログは、12 秒の読み取りで見つかる。
+        let ended = [("huddleState NOT_STARTED,", 11), ("sh_room_leave,", 11)];
+        s.write(STORE, &ended);
+        s.to(50);
+        s.exit(REGULAR);
+        s.running.push((Some(REGULAR_EXE), Some(50)));
+        s.to(100);
+        s.mic = true;
+        s.write(REGULAR, &[("sh_room_join,", 100)]);
+        s.to(220);
+        s.leave(REGULAR);
+        s.to(260);
+        assert_eq!(
+            s.events,
+            [(8, true), (30, false), (106, true), (240, false)]
+        );
+    }
+
+    // [MTG-050]
+    /// 分かれた後に通常版で共有の参加を終えて起動し直すと、ハドルの外の短い録音では始まらない。
+    #[test]
+    fn a_recording_after_a_shared_huddle_ends_in_the_regular_log_does_not_start() {
+        let (leave, state) = (("sh_room_leave,", 100), ("huddleState NOT_STARTED,", 101));
+        for (rows, gap, ended) in [
+            ([leave, state], 0, 120),
+            ([leave, state], 4, 124),
+            ([state, leave], 0, 120),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, true);
+            s.to(4);
+            s.write(STORE, &[]);
+            s.to(100);
+            s.mic = false;
+            s.write(REGULAR, &rows[..1]);
+            s.to(100 + gap);
+            s.write(REGULAR, &rows[1..]);
+            s.to(150);
+            s.exit(REGULAR);
+            s.running.push((Some(REGULAR_EXE), Some(150)));
+            s.to(200);
+            s.mic = true;
+            s.to(210);
+            s.mic = false;
+            s.to(260);
+            assert_eq!(s.events, [(8, true), (ended, false)], "{rows:?} gap={gap}");
+        }
+    }
+
+    // [MTG-050]
+    /// 参加していない通常版が状態の行を書いて終了しても、Store 版の共有の参加は途切れない。
+    #[test]
+    fn a_state_row_of_the_other_slack_before_it_exits_does_not_interrupt_the_shared_huddle() {
+        let mut s = Installs::shared_then_split(&[REGULAR, STORE], true, 12, false);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[]);
+        s.to(40);
+        let rows = [
+            ("sh_room_leave,", 40),
+            ("sh_room_join,", 41),
+            ("huddleState NOT_STARTED,", 42),
+        ];
+        s.write(REGULAR, &rows);
+        s.to(50);
+        s.exit(REGULAR);
+        s.to(200);
+        s.leave(STORE);
+        s.to(260);
+        assert_eq!(s.events, [(8, true), (220, false)]);
+    }
+
+    // [MTG-050]
+    /// 分かれた後にほかの人の退出の行が出ても、起動時刻を 1 回読めないだけでは、聞くだけの参加は途切れない。
+    #[test]
+    fn unreadable_starts_after_a_peer_leave_do_not_interrupt_the_huddle_after_split() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[]);
+        s.to(20);
+        s.write(REGULAR, &[("sh_room_leave,", 20)]);
+        s.to(30);
+        let unreadable = vec![(Some(REGULAR_EXE), None), (Some(STORE_EXE), None)];
+        let readable = std::mem::replace(&mut s.running, unreadable);
+        s.to(32);
+        s.running = readable;
+        s.to(80);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(s.events, [(8, true), (100, false)]);
+    }
+
+    // [MTG-050]
+    /// 2 つの Slack の起動時刻を一時的に読めない間に、ほかの人の退出の行が出ても、聞くだけの参加は途切れない。
+    #[test]
+    fn a_peer_leave_while_the_starts_are_unreadable_does_not_interrupt_the_huddle_after_split() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[]);
+        s.to(20);
+        let readable =
+            std::mem::replace(&mut s.running, vec![(None, None), (Some(STORE_EXE), None)]);
+        s.write(REGULAR, &[("sh_room_leave,", 22)]);
+        s.to(24);
+        s.running = readable;
+        s.to(80);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(s.events, [(8, true), (100, false)]);
+    }
+    // [MTG-050]
+    /// 分かれた後のほかの人の退出の行の後に `STARTED` の行が出ても、共有の参加は途切れない。
+    #[test]
+    fn a_started_row_after_a_peer_leave_does_not_interrupt_the_shared_huddle() {
+        for (gap, mic) in [(0, false), (60, false), (0, true)] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, mic);
+            s.to(12);
+            s.write(STORE, &[]);
+            s.to(30);
+            s.write(REGULAR, &[("sh_room_leave,", 30)]);
+            s.to(30 + gap);
+            s.write(REGULAR, &[("huddleState STARTED,", 30 + gap)]);
+            if mic {
+                s.to(40);
+                s.mic = false;
+                s.to(70);
+                s.mic = true;
+            }
+            s.to(160);
+            s.leave(REGULAR);
+            s.to(200);
+            assert_eq!(s.events, [(8, true), (180, false)], "gap={gap} mic={mic}");
+        }
+    }
+
+    /// 4 秒からマイクを使い、64 秒にマイクでの判定へ切り替わる。`at` 秒の参加の行を `read` 秒に読む。
+    /// 120 秒にマイクを切り、次に調べた後の判定の方法を返す。
+    fn mode_after_the_mic_stops(s: &mut Installs, at: i64, read: i64) -> SlackMode {
+        s.capture = true;
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", -10)]);
+        s.to(2);
+        s.mic = true;
+        s.to(62);
+        s.now = read - 2;
+        s.write(REGULAR, &[("sh_room_join,", at)]);
+        s.to(120);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+        s.mic = false;
+        s.to(122);
+        s.slack.mode
+    }
+
+    // [MTG-052]
+    /// 起動時刻を確認できない参加の行は、マイクの使用が終わっても、ログでの判定に戻す根拠にしない。
+    #[test]
+    fn a_join_with_an_unreadable_start_does_not_end_the_mic_judgement() {
+        for (exe, at, read) in [
+            (Some(REGULAR_EXE), 64, 64),
+            (None, 64, 64),
+            (Some(REGULAR_EXE), 65, 66),
+        ] {
+            let mut s = Installs::running(&[]);
+            s.running = vec![(exe, None)];
+            let mode = mode_after_the_mic_stops(&mut s, at, read);
+            assert_eq!(mode, SlackMode::Microphone, "{exe:?} {at} {read}");
+            s.mic = true;
+            s.to(200);
+            s.mic = false;
+            s.to(240);
+            let started = read + 4;
+            assert_eq!(s.events, [(started, true), (220, false)], "{exe:?} {at}");
+        }
+    }
+
+    // [MTG-052]
+    /// 使っていない Slack のログの参加の行は、マイクの使用が終わっても、ログでの判定に戻す根拠にしない。
+    #[test]
+    fn a_join_in_an_unused_log_does_not_end_the_mic_judgement() {
+        let mut s = Installs::running(&[]);
+        s.running = vec![(Some(STORE_EXE), None)];
+        s.write(REGULAR, &[("sh_room_join,", 500)]);
+        let old = SystemTime::now() - Duration::from_secs(1_000);
+        let file = OpenOptions::new().append(true).open(s.path(REGULAR));
+        file.unwrap().set_modified(old).unwrap();
+        s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+        s.to(2);
+        s.mic = true;
+        s.to(80);
+        s.mic = false;
+        s.to(82);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+    }
+
+    // [MTG-052]
+    /// 参加の行を書いた Slack が別の Slack に替わったら、その行をログでの判定に戻す根拠にしない。
+    #[test]
+    fn a_join_written_by_an_exited_slack_does_not_end_the_mic_judgement() {
+        let mut s = Installs::running(&[REGULAR]);
+        assert_eq!(
+            mode_after_the_mic_stops(&mut s, 64, 64),
+            SlackMode::Log,
+            "書いた Slack が動いている"
+        );
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", -10)]);
+        s.to(2);
+        s.mic = true;
+        s.to(64);
+        s.write(REGULAR, &[("sh_room_join,", 64)]);
+        let written = SystemTime::UNIX_EPOCH + Duration::from_millis((s.base_ms + 64_000) as u64);
+        let file = OpenOptions::new().append(true).open(s.path(REGULAR));
+        file.unwrap().set_modified(written).unwrap();
+        s.to(68);
+        s.running = vec![(Some(STORE_EXE), Some(69))];
+        s.mic = false;
+        s.to(70);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+    }
+
+    // [MTG-052]
+    /// マイクでの判定へ切り替わった時刻から後の参加の行だけを、ログでの判定に戻す根拠にする。
+    #[test]
+    fn only_a_join_after_the_switch_ends_the_mic_judgement() {
+        for (at, expected) in [
+            (40, SlackMode::Microphone),
+            (63, SlackMode::Microphone),
+            (64, SlackMode::Log),
+            (66, SlackMode::Log),
+        ] {
+            let mut s = Installs::running(&[REGULAR]);
+            let mode = mode_after_the_mic_stops(&mut s, at, at.max(64));
+            assert_eq!(mode, expected, "{at}");
+        }
+    }
+
+    // [MTG-050][MTG-064]
+    /// 録音セッションの一覧を読み切れない回があっても、60 秒の間は、ほかの人の退出の後も途切れない。
+    /// 60 秒を過ぎるか、Slack が終了すると、参加中をやめる。記録の再生でも、同じ結果になる。
+    #[test]
+    fn an_unread_capture_list_does_not_interrupt_the_huddle_after_a_peer_leave() {
+        for opened in [false, true] {
+            for (leave, unread, until, ended) in [
+                (50, 60, 62, 170),
+                (54, 50, 52, 170),
+                (52, 50, 54, 170),
+                (50, 60, 110, 170),
+                (50, 60, 150, 140),
+            ] {
+                let mut s = Installs::running(&[REGULAR]);
+                s.capture = true;
+                s.write(REGULAR, &[("sh_room_join,", 0)]);
+                s.to(4);
+                s.mic = true;
+                for at in (6..=150).step_by(2) {
+                    s.unread_capture = (unread < at && at <= until).then_some(opened);
+                    if at == leave + 2 {
+                        s.write(REGULAR, &[("sh_room_leave,", leave)]);
+                    }
+                    s.to(at);
+                }
+                s.unread_capture = None;
+                s.mic = false;
+                s.to(200);
+                let expected = [(10, true), (ended, false)];
+                assert_eq!(s.events, expected, "{opened} {leave} {unread}..{until}");
+                assert_eq!(s.replayed(), [true, false], "{opened} {leave} {unread}");
+            }
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(4);
+            s.mic = true;
+            s.to(50);
+            s.write(REGULAR, &[("sh_room_leave,", 50)]);
+            s.to(60);
+            s.unread_capture = Some(opened);
+            s.to(70);
+            s.running.clear();
+            s.mic = false;
+            s.to(100);
+            assert_eq!(s.events, [(10, true), (90, false)], "exit {opened}");
+        }
+    }
+
+    // [MTG-051][MTG-052]
+    /// ログが見つからない間にマイクでの判定へ移ったハドルが終わったら、ログでの判定に戻り、
+    /// ハドルの外の短い録音では始まらない。マイクを使っている間は、ログが見つかっても途切れない。
+    #[test]
+    fn a_huddle_that_lost_its_log_does_not_leave_the_mic_judgement() {
+        for exit in [false, true] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, true);
+            s.to(50);
+            let path = s.path(REGULAR);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(80);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+            // 見つからない間に 2 回切り替わり、参加と状態の行が残らない。
+            s.write(REGULAR, &[]);
+            s.to(150);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+            if exit {
+                s.running.clear();
+                s.mic = false;
+            } else {
+                s.leave(REGULAR);
+            }
+            s.to(200);
+            assert_eq!(s.slack.mode, SlackMode::Log);
+            s.running = vec![(Some(REGULAR_EXE), Some(200))];
+            s.to(250);
+            s.mic = true;
+            s.to(270);
+            s.mic = false;
+            s.to(320);
+            assert_eq!(s.events, [(8, true), (170, false)], "exit={exit}");
+        }
+    }
+
+    // [MTG-052][MTG-007]
+    /// ログが見つからない間に始まった会議は、ログが見つかっても途切れず、マイクの使用が終わると終わる。
+    /// 会議の開始が確定する前にログが見つかったら、ログで判定し、短い録音では始まらない。
+    #[test]
+    fn a_mic_meeting_started_without_a_log_continues_after_the_log_is_found() {
+        for (mic_at, seconds, expected) in [
+            (44, 66, vec![(48, true), (128, false)]),
+            (38, 78, vec![(42, true), (134, false)]),
+            (44, 30, vec![(48, true), (92, false)]),
+            (58, 30, vec![]),
+        ] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.to(0);
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", 1)]);
+            s.to(mic_at - 2);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+            s.mic = true;
+            s.to(mic_at - 2 + seconds);
+            s.mic = false;
+            s.to(mic_at + seconds);
+            assert_eq!(s.slack.mode, SlackMode::Log, "{mic_at} {seconds}");
+            s.to(200);
+            s.mic = true;
+            s.to(210);
+            s.mic = false;
+            s.to(260);
+            let expected: Vec<(i64, bool)> = expected;
+            assert_eq!(s.events, expected, "{mic_at} {seconds}");
+        }
+    }
+
+    // [MTG-050][MTG-052]
+    /// ログが見つからない間に始まった会議は、再び読めたログで自分が参加中なら、ログでの判定に戻り、退出の行で終わる。
+    #[test]
+    fn a_mic_meeting_started_without_a_log_ends_on_the_leave_row_of_its_own_huddle() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.to(30);
+        s.join(REGULAR, true);
+        s.to(58);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.to(60);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.to(80);
+        s.leave(REGULAR);
+        s.mic = true;
+        s.to(90);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.mic = false;
+        s.to(140);
+        assert_eq!(s.events, [(36, true), (100, false)]);
+    }
+
+    // [MTG-052]
+    /// マイクでの判定中に参加の行を読んでいれば、Slack の終了でマイクの使用が終わっても、ログでの判定に戻る。
+    #[test]
+    fn the_mic_meeting_returns_to_log_when_slack_exits_after_a_peer_join() {
+        let mut s = mic_meeting_with_peers(&["sh_room_join,"]);
+        s.running.clear();
+        s.mic = false;
+        s.to(302);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+    }
+
+    // [MTG-050]
+    /// パスを読めないプロセスがあっても、起動時からある使っていない Store 版のログは、退出の行を使わない根拠にしない。
+    #[test]
+    fn an_unused_log_does_not_hide_a_leave_row_while_the_path_is_unreadable() {
+        for unused in [false, true] {
+            let mut s = Installs::running(&[]);
+            s.running = vec![(None, Some(-100))];
+            if unused {
+                s.write(STORE, &[("huddleState NOT_STARTED,", -90)]);
+            }
+            let joined = [("huddleState STARTED,", -50), ("sh_room_join,", -49)];
+            s.write(REGULAR, &joined);
+            s.to(40);
+            s.write(REGULAR, &[("sh_room_leave,", 40)]);
+            s.to(100);
+            assert_eq!(s.events, [(4, true), (60, false)], "unused={unused}");
+        }
+    }
+
+    // [MTG-050]
+    /// 専用のログを見つける前に共有の参加が終わっても、起動し直した Store 版は、参加の行だけで次の参加をすぐに検出する。
+    #[test]
+    fn a_relaunched_store_joins_without_a_state_row_after_a_huddle_ends_before_the_split_is_found()
+    {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(10);
+        s.mic = false;
+        let ended = [("huddleState NOT_STARTED,", 11), ("sh_room_leave,", 11)];
+        s.write(STORE, &ended);
+        s.to(50);
+        s.exit(STORE);
+        s.running.push((Some(STORE_EXE), Some(50)));
+        s.to(100);
+        s.mic = true;
+        s.write(STORE, &[("sh_room_join,", 100)]);
+        s.to(220);
+        s.leave(STORE);
+        s.to(260);
+        assert_eq!(
+            s.events,
+            [(8, true), (30, false), (106, true), (240, false)]
+        );
+    }
+
+    // [MTG-050][MTG-007]
+    /// 会議の開始が確定した後に PC の時計が戻っても、ほかの人の退出の行では終わらない。
+    #[test]
+    fn a_clock_rollback_does_not_interrupt_the_huddle_after_a_peer_leave() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[("sh_room_join,", 0)]);
+        s.to(98);
+        s.mic = true;
+        s.to(130);
+        s.now = 68;
+        s.to(70);
+        s.write(REGULAR, &[("sh_room_leave,", 72)]);
+        s.to(102);
+        s.mic = false;
+        s.to(140);
+        assert_eq!(s.events, [(104, true), (122, false)]);
+    }
+
+    // [MTG-050][MTG-052][MTG-007]
+    /// マイクでの判定で確定した会議は、ログでの判定に戻った直後の、ほかの人の退出の行では終わらない。
+    #[test]
+    fn a_mic_meeting_returned_to_log_is_not_interrupted_by_a_peer_leave() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.mic = true;
+        s.to(98);
+        s.write(REGULAR, &[("sh_room_join,", 99)]);
+        s.to(100);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.write(REGULAR, &[("sh_room_leave,", 101)]);
+        s.to(200);
+        s.mic = false;
+        s.to(240);
+        assert_eq!(s.events, [(68, true), (220, false)]);
+    }
+
+    // [MTG-050][MTG-007]
+    /// 会議の開始が確定した次の回から、退出の行で途切れない。次のハドルでは、確定するまで数え直す。
+    #[test]
+    fn a_leave_row_is_kept_only_after_each_meeting_start_is_confirmed() {
+        for (leave, expected) in [(112, vec![]), (114, vec![(114, true), (160, false)])] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[("sh_room_join,", 0)]);
+            s.to(4);
+            s.mic = true;
+            s.to(50);
+            s.mic = false;
+            s.to(108);
+            s.mic = true;
+            s.to(leave);
+            s.write(REGULAR, &[("sh_room_leave,", leave)]);
+            s.to(140);
+            s.mic = false;
+            s.to(200);
+            let mut events = vec![(10, true), (70, false)];
+            events.extend(expected);
+            assert_eq!(s.events, events, "leave={leave}");
+        }
+    }
+
+    // [MTG-050]
+    /// ほかの人の退出の後に参加の行が出たら、保留した退出の行は使わない。
+    #[test]
+    fn a_join_after_a_kept_leave_row_replaces_it() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[("sh_room_join,", 0)]);
+        s.to(4);
+        s.mic = true;
+        s.to(50);
+        s.write(REGULAR, &[("sh_room_leave,", 50)]);
+        s.to(60);
+        s.write(REGULAR, &[("sh_room_join,", 60)]);
+        s.to(100);
+        s.mic = false;
+        s.to(110);
+        s.mic = true;
+        s.to(150);
+        s.mic = false;
+        s.to(200);
+        assert_eq!(s.events, [(10, true), (170, false)]);
+    }
+
+    /// 共有のログに聞くだけで参加し、12 秒に分かれる。20〜24 秒に `running` のとおりに読めず、
+    /// その間にほかの人の退出の行が出る。80 秒に Store 版で退出する。
+    fn peer_leave_while_unreadable(
+        running: &[(Option<&'static str>, Option<i64>)],
+        seconds: i64,
+    ) -> Installs {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[]);
+        s.to(20);
+        let readable = std::mem::replace(&mut s.running, running.to_vec());
+        s.write(REGULAR, &[("sh_room_leave,", 22)]);
+        s.to(20 + seconds);
+        s.running = readable;
+        s.to(80);
+        s
+    }
+
+    // [MTG-050]
+    /// プロセスの情報を一部だけ読めない間に、ほかの人の退出の行が出ても、聞くだけの参加は途切れない。
+    #[test]
+    fn a_peer_leave_while_some_processes_are_unreadable_does_not_interrupt_the_huddle_after_split()
+    {
+        let (regular, store) = ((Some(REGULAR_EXE), None), (Some(STORE_EXE), None));
+        let unknown = (None, None);
+        for (running, seconds) in [
+            ([unknown, regular], 2),
+            ([regular, unknown], 2),
+            ([regular, store], 2),
+            ([unknown, unknown], 6),
+            ([(Some(REGULAR_EXE), Some(-100)), unknown], 6),
+        ] {
+            let mut s = peer_leave_while_unreadable(&running, seconds);
+            s.leave(STORE);
+            s.to(120);
+            let expected = [(8, true), (100, false)];
+            assert_eq!(s.events, expected, "{running:?} {seconds}");
+        }
+    }
+
+    // [MTG-050]
+    /// 起動時刻を読めない間が終了の猶予の近くまで続いても、その間のほかの人の退出の行では途切れない。
+    #[test]
+    fn a_peer_leave_during_a_long_unreadable_period_does_not_interrupt_the_huddle_after_split() {
+        let mut s = peer_leave_while_unreadable(&[(None, None), (Some(STORE_EXE), None)], 18);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(s.events, [(8, true), (100, false)]);
+    }
+
+    // [MTG-050]
+    /// 起動時刻を読めない間があっても、Slack が終了するか起動し直したら、直前の起動時刻は使わない。
+    #[test]
+    fn the_previous_start_is_not_used_after_slack_exits_or_relaunches() {
+        for stores in [&[REGULAR][..], &[REGULAR, STORE]] {
+            for relaunched in [None, Some(None), Some(Some(62))] {
+                let mut s = Installs::running(stores);
+                s.write(REGULAR, &[]);
+                s.to(2);
+                s.join(REGULAR, false);
+                s.to(40);
+                let exes: Vec<_> = s.running.iter().map(|(exe, _)| *exe).collect();
+                s.running = exes.iter().map(|exe| (*exe, None)).collect();
+                s.to(60);
+                s.running.clear();
+                s.to(62);
+                if let Some(started) = relaunched {
+                    s.running = exes.iter().map(|exe| (*exe, started)).collect();
+                }
+                s.to(120);
+                let expected = [(8, true), (80, false)];
+                assert_eq!(s.events, expected, "{} {relaunched:?}", stores.len());
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 別々のログを使う間は、もう一方の Slack の起動時刻を読めなくても、終了した Slack の参加を続けない。
+    #[test]
+    fn an_unreadable_start_of_the_other_slack_does_not_keep_a_finished_huddle() {
+        for store in [REGULAR, STORE] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            s.to(10);
+            s.join(store, false);
+            s.to(60);
+            s.running = vec![(Some(exe_of(!store)), None)];
+            s.to(120);
+            assert_eq!(s.events, [(16, true), (80, false)], "store={store}");
+        }
+    }
+    /// `store` のログの `name` のファイルに、`text` をそのまま足す。
+    fn append(s: &Installs, store: bool, name: &str, text: &str) {
+        use std::io::Write;
+
+        let path = s.path(store).with_file_name(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = OpenOptions::new().create(true).append(true).open(path);
+        file.unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    /// `base` から `at_ms` ミリ秒後の時刻の行。改行は付けない。
+    fn row_at(s: &Installs, at_ms: i64, row: &str) -> String {
+        let at = Local.timestamp_millis_opt(s.base_ms + at_ms).unwrap();
+        let at = at.format("%m/%d/%y, %H:%M:%S:%3f");
+        format!("[{at}] info: [HUDDLES] {row}")
+    }
+
+    /// `store` のログの更新の時刻を、ほかのログより古くする。
+    fn make_old(s: &Installs, store: bool) {
+        let old = SystemTime::now() - Duration::from_secs(1_000);
+        let file = OpenOptions::new().append(true).open(s.path(store));
+        file.unwrap().set_modified(old).unwrap();
+    }
+
+    // [MTG-049][MTG-052]
+    /// Slack の終了と同時にマイクの使用が終わっても、使っていないログの参加の行では、ログでの判定に戻さない。
+    #[test]
+    fn a_join_in_an_unused_log_does_not_end_the_mic_judgement_after_slack_exits() {
+        for started in [None, Some(-100)] {
+            for unused in [false, true] {
+                let mut s = Installs::running(&[]);
+                s.running = vec![(Some(STORE_EXE), started)];
+                s.capture = true;
+                if unused {
+                    s.write(REGULAR, &[("sh_room_join,", 500)]);
+                    make_old(&s, REGULAR);
+                }
+                s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+                s.to(2);
+                s.mic = true;
+                s.to(80);
+                s.mic = false;
+                s.running.clear();
+                s.to(82);
+                let reason = s.slack.reason;
+                assert_eq!(reason, Some(SlackFallbackReason::MicWhileIdle), "{unused}");
+                s.running = vec![(Some(STORE_EXE), started.map(|_| 100))];
+                s.to(100);
+                s.mic = true;
+                s.to(120);
+                s.mic = false;
+                s.to(160);
+                let expected = [(68, true), (100, false), (106, true), (140, false)];
+                assert_eq!(s.events, expected, "{started:?} unused={unused}");
+            }
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// 使っていたログが一時的に見つからない間に Slack が終了しても、古いログの有無で判定は変わらない。
+    #[test]
+    fn a_join_in_the_used_log_ends_the_mic_judgement_after_slack_exits_while_it_is_missing() {
+        for unused in [false, true] {
+            let mut s = Installs::running(&[STORE]);
+            s.capture = true;
+            if unused {
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", -500)]);
+                make_old(&s, REGULAR);
+            }
+            s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+            s.to(2);
+            s.mic = true;
+            s.to(70);
+            s.write(STORE, &[("sh_room_join,", 70)]);
+            s.to(80);
+            s.mic = false;
+            s.running.clear();
+            s.lose(STORE, 4);
+            assert_eq!(s.slack.mode, SlackMode::Log, "unused={unused}");
+        }
+    }
+
+    // [MTG-052]
+    /// 2 種類の Slack がどちらも終了していたら、更新の時刻が古いログの参加の行では、ログでの判定に戻さない。
+    #[test]
+    fn a_join_in_the_older_log_does_not_end_the_mic_judgement_after_both_slacks_exit() {
+        for first in [REGULAR, STORE] {
+            for known in [false, true] {
+                let mut s = Installs::running(&[first]);
+                s.capture = true;
+                if known {
+                    s.write(!first, &[("huddleState NOT_STARTED,", -500)]);
+                    make_old(&s, !first);
+                }
+                s.write(first, &[("huddleState NOT_STARTED,", -10)]);
+                s.to(2);
+                s.mic = true;
+                s.to(64);
+                s.write(first, &[("sh_room_join,", 66)]);
+                s.to(68);
+                make_old(&s, first);
+                s.running = vec![(Some(exe_of(!first)), Some(69))];
+                s.write(!first, &[("huddleState NOT_STARTED,", 72)]);
+                s.to(78);
+                s.mic = false;
+                s.running.clear();
+                s.to(80);
+                let reason = s.slack.reason;
+                let expected = Some(SlackFallbackReason::MicWhileIdle);
+                assert_eq!(reason, expected, "first={first} known={known}");
+            }
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// パスを読めず起動時刻だけを読める間は、更新の時刻が古いログの参加の行で、ログでの判定に戻さない。
+    #[test]
+    fn a_join_in_the_older_log_does_not_end_the_mic_judgement_while_the_path_is_unreadable() {
+        for (store, expected) in [(REGULAR, SlackMode::Microphone), (STORE, SlackMode::Log)] {
+            let mut s = Installs::running(&[]);
+            s.running = vec![(None, Some(-100))];
+            s.capture = true;
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", -500)]);
+            make_old(&s, REGULAR);
+            s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+            s.to(2);
+            s.mic = true;
+            s.to(80);
+            s.mic = false;
+            s.to(90);
+            s.write(store, &[("sh_room_join,", 90)]);
+            if store == REGULAR {
+                make_old(&s, REGULAR);
+            }
+            s.to(94);
+            assert_eq!(s.slack.mode, expected, "store={store}");
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// ログの消失と Slack の終了が重なっても、使っていない古いログの有無で、開始と終了の時刻は変わらない。
+    #[test]
+    fn an_unused_log_does_not_keep_the_mic_judgement_after_the_used_log_is_gone() {
+        for store in [REGULAR, STORE] {
+            for (exit, back, helper) in [(2, 40, false), (10, 24, false), (10, 24, true)] {
+                for unused in [false, true] {
+                    let mut s = Installs::running(&[store]);
+                    if helper {
+                        s.running.push((None, None));
+                    }
+                    s.capture = true;
+                    if unused {
+                        s.write(!store, &[("huddleState NOT_STARTED,", -500)]);
+                        make_old(&s, !store);
+                    }
+                    s.write(store, &[("huddleState NOT_STARTED,", -10)]);
+                    s.to(2);
+                    s.mic = true;
+                    s.to(80);
+                    s.mic = false;
+                    s.to(110);
+                    let path = s.path(store);
+                    fs::rename(&path, path.with_extension("kept")).unwrap();
+                    s.to(110 + exit);
+                    s.running.clear();
+                    s.to(110 + back);
+                    assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+                    fs::rename(path.with_extension("kept"), &path).unwrap();
+                    s.to(200);
+                    s.running = vec![(Some(exe_of(store)), Some(200))];
+                    s.to(204);
+                    s.mic = true;
+                    s.to(230);
+                    s.mic = false;
+                    s.to(300);
+                    let expected = [(68, true), (100, false)];
+                    assert_eq!(s.events, expected, "{store} {exit}-{back} unused={unused}");
+                }
+            }
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    /// Kiroscribe を起動してから Slack が一度も動いていない間は、ログがあればログでの判定を保つ。
+    #[test]
+    fn logs_found_before_slack_runs_keep_the_log_judgement() {
+        for logs in [&[REGULAR][..], &[STORE], &[REGULAR, STORE]] {
+            for store in logs.iter().copied() {
+                let mut s = Installs::running(&[]);
+                for log in logs {
+                    s.write(*log, &[("huddleState NOT_STARTED,", -500)]);
+                }
+                s.to(100);
+                assert_eq!(s.slack.mode, SlackMode::Log, "{logs:?}");
+                s.running = vec![(Some(exe_of(store)), Some(100))];
+                s.write(store, &[]);
+                s.to(110);
+                s.join(store, false);
+                s.to(160);
+                s.leave(store);
+                s.to(200);
+                assert_eq!(s.events, [(116, true), (180, false)], "{logs:?} {store}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 参加していない Slack の再起動の後に、参加した Slack の起動時刻を読めない回と、
+    /// ほかの人の退出の行が重なっても、聞くだけの共有の参加は途切れない。
+    #[test]
+    fn a_peer_leave_after_the_other_slack_relaunches_does_not_interrupt_the_shared_huddle() {
+        for store in [
+            (Some(STORE_EXE), None),
+            (None, None),
+            (Some(STORE_EXE), Some(-100)),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, false);
+            s.to(12);
+            s.write(STORE, &[]);
+            s.to(16);
+            s.running[0].1 = Some(16);
+            s.to(20);
+            s.running[1] = store;
+            s.write(REGULAR, &[("sh_room_leave,", 22)]);
+            s.to(22);
+            s.running[1] = (Some(STORE_EXE), Some(-100));
+            s.to(80);
+            s.leave(STORE);
+            s.to(120);
+            assert_eq!(s.events, [(8, true), (100, false)], "{store:?}");
+        }
+    }
+
+    /// 専用のログの最初の行を、見つけた回に共有の期間の終わりとして読めない場合。
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum FirstRow {
+        /// 比べるため、見つけた回に読める場合。
+        Readable,
+        /// 行の終わりの改行がまだ無い。
+        Unfinished,
+        /// ファイルを作った後で、まだ行が無い。
+        Empty,
+        /// 見つける前にログが回り、1 つ前のファイルに移った。
+        Rotated,
+        /// 前に探した時刻より前の時刻が付いている。
+        BeforeSearch,
+    }
+
+    /// 共有の間にどちらかの Slack で参加し、分かれた直後に終わる。`restarts` の Slack を起動し直し、
+    /// 次のハドルに状態の行なしで参加する。参加した秒と、会議の出来事を返す。
+    fn next_huddle_after_split(case: FirstRow, restarts: bool) -> (i64, Vec<(i64, bool)>) {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(if case == FirstRow::BeforeSearch {
+            60
+        } else {
+            10
+        });
+        s.mic = false;
+        let at_ms = if case == FirstRow::BeforeSearch {
+            59_500
+        } else {
+            11_000
+        };
+        let ended = row_at(&s, at_ms, "huddleState NOT_STARTED,");
+        let left = row_at(&s, at_ms, "sh_room_leave,");
+        match case {
+            FirstRow::Readable | FirstRow::BeforeSearch => {
+                append(&s, STORE, LOG_FILE_NAME, &format!("{ended}\n{left}\n"));
+            }
+            FirstRow::Unfinished | FirstRow::Empty => {
+                let half = if case == FirstRow::Empty {
+                    0
+                } else {
+                    ended.len()
+                };
+                append(&s, STORE, LOG_FILE_NAME, &ended[..half]);
+                s.to(12);
+                let rest = format!("{}\n{left}\n", &ended[half..]);
+                append(&s, STORE, LOG_FILE_NAME, &rest);
+            }
+            FirstRow::Rotated => {
+                append(&s, STORE, ROTATED_FILE_NAME, &format!("{ended}\n{left}\n"));
+                let next = row_at(&s, at_ms + 500, "ready");
+                append(&s, STORE, LOG_FILE_NAME, &format!("{next}\n"));
+            }
+        }
+        let relaunch = s.now + 40;
+        s.to(relaunch);
+        s.running[usize::from(restarts)].1 = Some(relaunch);
+        let joined = relaunch + 50;
+        s.to(joined);
+        s.mic = true;
+        s.write(restarts, &[("sh_room_join,", joined)]);
+        s.to(joined + 120);
+        s.leave(restarts);
+        s.to(joined + 160);
+        (joined, s.events)
+    }
+
+    // [MTG-050]
+    /// 分かれた直後に終わったハドルの後は、どちらの Slack を起動し直しても、次の参加をすぐに検出する。
+    #[test]
+    fn the_next_huddle_starts_without_delay_after_either_slack_relaunches() {
+        for case in [
+            FirstRow::Readable,
+            FirstRow::Unfinished,
+            FirstRow::Empty,
+            FirstRow::Rotated,
+            FirstRow::BeforeSearch,
+        ] {
+            for restarts in [REGULAR, STORE] {
+                let (joined, events) = next_huddle_after_split(case, restarts);
+                let expected = [(joined + 6, true), (joined + 140, false)];
+                assert_eq!(events[2..], expected, "{case:?} restarts={restarts}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 共有の参加が無くても、見つけた回に読んだ専用のログの最初の行は、共有の行としない。
+    /// 見つけた回に最初の行の時刻を確かめられないときは、見つけた時刻より前の行を共有の行とする。
+    /// このときに Store 版を起動し直すと、次の参加の検出は、マイクを 60 秒使った後になる。
+    #[test]
+    fn the_first_row_of_the_package_log_is_not_shared_without_a_shared_huddle() {
+        for found_first in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(10);
+            append(&s, STORE, LOG_FILE_NAME, "info: ready\n");
+            if found_first {
+                s.to(12);
+            }
+            let row = row_at(&s, 11_000, "huddleState NOT_STARTED,");
+            append(&s, STORE, LOG_FILE_NAME, &format!("{row}\n"));
+            s.to(50);
+            s.running[1].1 = Some(50);
+            s.to(100);
+            s.mic = true;
+            s.write(STORE, &[("sh_room_join,", 100)]);
+            s.to(220);
+            s.leave(STORE);
+            s.to(260);
+            let start = if found_first { 166 } else { 106 };
+            let expected = [(start, true), (240, false)];
+            assert_eq!(s.events, expected, "found_first={found_first}");
+        }
+    }
+
+    // [MTG-050]
+    /// 専用のログの 2 つ目以降の行の時刻が、時計の巻き戻りで前になっても、共有の期間を縮めない。
+    #[test]
+    fn a_clock_rollback_after_the_split_does_not_shorten_the_shared_period() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.running[0].1 = Some(3);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        s.write(STORE, &[("sh_room_join,", 12)]);
+        s.to(20);
+        s.now = -60;
+        s.write(STORE, &[("sh_room_join,", -60)]);
+        s.to(40);
+        assert_eq!(s.events, [(8, true)]);
+    }
+
+    // [MTG-050]
+    /// 専用のログの最初の行が後の時刻でも、共有の期間は、見つけた時刻までとする。
+    #[test]
+    fn a_future_first_row_does_not_extend_the_shared_period() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        let row = row_at(&s, 500_000, "ready");
+        append(&s, STORE, LOG_FILE_NAME, &format!("{row}\n"));
+        s.to(30);
+        s.write(REGULAR, &[("sh_room_leave,", 30)]);
+        s.to(100);
+        s.leave(STORE);
+        s.to(140);
+        assert_eq!(s.events, [(8, true), (120, false)]);
+    }
+    // [MTG-049][MTG-050]
+    /// 使っていない古いログに `STARTED` の行があっても、Kiroscribe の起動より前の、
+    /// 動いている Slack の状態の行の扱いは変わらない。
+    #[test]
+    fn an_old_started_row_in_an_unused_log_does_not_change_the_state_after_kiroscribe_restarts() {
+        for store in [REGULAR, STORE] {
+            for started in [false, true] {
+                for unused in [false, true] {
+                    let mut s = Installs::running(&[store]);
+                    if unused {
+                        let rows = [("huddleState STARTED,", -300), ("sh_room_join,", -299)];
+                        s.write(!store, &rows);
+                        make_old(&s, !store);
+                    }
+                    s.write(store, &[("huddleState NOT_STARTED,", 10)]);
+                    if started {
+                        // 退出の行を書かずに終了した。
+                        s.write(
+                            store,
+                            &[("huddleState STARTED,", 20), ("sh_room_join,", 21)],
+                        );
+                    }
+                    s.running[0].1 = Some(60);
+                    s.write(store, &[("sh_room_join,", 70)]);
+                    s.now = 80;
+                    s.capture = true;
+                    s.to(130);
+                    s.mic = true;
+                    s.to(200);
+                    s.mic = false;
+                    s.to(240);
+                    let expected = [(136, true), (220, false)];
+                    assert_eq!(s.events, expected, "{store} {started} unused={unused}");
+                }
+            }
+        }
+    }
+    // [MTG-050]
+    /// 共有の参加を終えた行より後の `STARTED` の行は、Slack の再起動より前なら、未取得のままにする。
+    #[test]
+    fn a_started_row_after_the_end_of_a_shared_huddle_is_not_used_after_a_relaunch() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(60);
+        // 前に探した時刻（60 秒）より前の時刻の行を、62 秒に見つける。Store 版は 61 秒に起動し直した。
+        for (at_ms, row) in [
+            (59_500, "huddleState NOT_STARTED,"),
+            (59_800, "huddleState STARTED,"),
+        ] {
+            append(&s, STORE, LOG_FILE_NAME, &(row_at(&s, at_ms, row) + "\n"));
+        }
+        s.running[1].1 = Some(61);
+        s.to(62);
+        s.exit(REGULAR);
+        s.to(100);
+        s.write(STORE, &[("sh_room_join,", 100)]);
+        s.to(140);
+        assert_eq!(s.events, [(8, true), (80, false)]);
+    }
+
+    /// `store` のログの更新の時刻を、`base` から `at` 秒後にする。
+    fn modify_at(s: &Installs, store: bool, at: i64) {
+        let at_ms = u64::try_from(s.base_ms + at * 1_000).unwrap();
+        let file = OpenOptions::new().append(true).open(s.path(store));
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms);
+        file.unwrap().set_modified(at).unwrap();
+    }
+
+    // [MTG-049][MTG-052]
+    /// Slack の終了後に見つけたログがあるときも、使っていないと確かめた古いログの参加の行では、
+    /// ログでの判定に戻さない。
+    #[test]
+    fn a_join_in_an_unused_log_is_ignored_for_a_log_found_after_slack_exits() {
+        for unused in [false, true] {
+            let mut s = Installs::running(&[STORE]);
+            s.capture = true;
+            if unused {
+                s.write(REGULAR, &[("sh_room_join,", 500)]);
+                modify_at(&s, REGULAR, -500);
+            }
+            s.to(2);
+            s.running.clear();
+            s.to(58);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 58)]);
+            s.to(60);
+            assert_eq!(s.slack.mode, SlackMode::Log, "unused={unused}");
+            s.mic = true;
+            s.to(130);
+            s.mic = false;
+            s.to(132);
+            let reason = s.slack.reason;
+            assert_eq!(reason, Some(SlackFallbackReason::MicWhileIdle), "{unused}");
+            s.running = vec![(Some(STORE_EXE), Some(150))];
+            s.to(150);
+            s.mic = true;
+            s.to(170);
+            s.mic = false;
+            s.to(210);
+            let expected = [(126, true), (150, false), (156, true), (190, false)];
+            assert_eq!(s.events, expected, "unused={unused}");
+        }
+    }
+
+    // [MTG-049]
+    /// Slack が一度も動いていない間のログは、起動した Slack がこれから作るログを待つ根拠にしない。
+    #[test]
+    fn a_log_never_used_does_not_wait_for_the_log_of_a_launched_slack() {
+        for old in [false, true] {
+            let mut s = Installs::running(&[]);
+            if old {
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", -500)]);
+                modify_at(&s, REGULAR, -500);
+            }
+            s.to(10);
+            s.running = vec![(Some(STORE_EXE), Some(11))];
+            s.write(STORE, &[("huddleState NOT_STARTED,", 11)]);
+            s.to(12);
+            let reason = s.slack.reason;
+            assert_eq!(reason, Some(SlackFallbackReason::NotFound), "old={old}");
+            s.mic = true;
+            s.to(24);
+            s.mic = false;
+            s.to(80);
+            assert_eq!(s.events, [(18, true), (44, false)], "old={old}");
+        }
+    }
+
+    // [MTG-050]
+    /// 専用のログの最初の行がハドルの行でなくても、その後の、時刻が前の行で、共有の期間を縮めない。
+    #[test]
+    fn a_clock_rollback_after_a_plain_first_row_does_not_shorten_the_shared_period() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.running[0].1 = Some(3);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(12);
+        let ready = row_at(&s, 12_000, "ready").replace("[HUDDLES] ", "");
+        append(&s, STORE, LOG_FILE_NAME, &format!("{ready}\n"));
+        s.to(20);
+        s.now = -62;
+        s.write(STORE, &[("sh_room_join,", -60)]);
+        s.to(40);
+        assert_eq!(s.events, [(8, true)]);
+    }
+
+    // [MTG-050]
+    /// 専用のログが消えて戻った後に、消える前の時刻の行を読んでも、聞くだけの共有の参加は途切れない。
+    #[test]
+    fn a_row_before_the_package_log_was_lost_does_not_interrupt_the_shared_huddle() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 0)]);
+        s.to(10);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        s.to(102);
+        s.join(REGULAR, false);
+        s.to(112);
+        s.running[0].1 = Some(112);
+        s.to(120);
+        let ready = row_at(&s, 120_000, "ready").replace("[HUDDLES] ", "");
+        append(&s, STORE, LOG_FILE_NAME, &format!("{ready}\n"));
+        s.to(124);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 5)]);
+        s.to(160);
+        s.leave(STORE);
+        s.to(200);
+        assert_eq!(s.events, [(108, true), (180, false)]);
+    }
+
+    // [MTG-050]
+    /// 専用のログを見つけた後に、前に探した時刻より前の行を読んでも、聞くだけの共有の参加は途切れない。
+    #[test]
+    fn a_row_before_the_last_search_does_not_interrupt_the_shared_huddle() {
+        for first in ["ready", ""] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.to(60);
+            let rows = [("huddleState STARTED,", 62), ("sh_room_join,", 62)];
+            s.write(REGULAR, &rows);
+            s.to(62);
+            s.running[0].1 = Some(63);
+            s.to(64);
+            let ready = row_at(&s, 64_000, "ready").replace("[HUDDLES] ", "");
+            let text = if first.is_empty() {
+                first.into()
+            } else {
+                ready + "\n"
+            };
+            append(&s, STORE, LOG_FILE_NAME, &text);
+            s.to(66);
+            let row = row_at(&s, 59_500, "sh_room_join,");
+            append(&s, STORE, LOG_FILE_NAME, &(row + "\n"));
+            s.to(100);
+            s.leave(STORE);
+            s.to(140);
+            let start = s.events[0].0;
+            assert!((66..=68).contains(&start), "{first:?} {start}");
+            assert_eq!(s.events, [(start, true), (120, false)], "{first:?}");
+        }
+    }
+
+    // [MTG-050]
+    /// 共有の参加を終えた行から、専用のログを見つけるまでの間に Slack を起動し直しても、
+    /// 起動し直す前の状態の行は未取得とし、次の参加をすぐに検出する。
+    /// もう一方の Slack が後で終了するか起動し直す場合と、起動時刻を一時的に読めない場合も同じとする。
+    #[test]
+    fn a_relaunch_before_the_split_is_found_does_not_delay_the_next_huddle() {
+        for case in [
+            FirstRow::Readable,
+            FirstRow::Unfinished,
+            FirstRow::Empty,
+            FirstRow::Rotated,
+            FirstRow::BeforeSearch,
+        ] {
+            for restarts in [REGULAR, STORE] {
+                for (exits, unreadable) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let mut s = Installs::running(&[REGULAR, STORE]);
+                    s.capture = true;
+                    s.write(REGULAR, &[]);
+                    s.to(2);
+                    s.join(REGULAR, true);
+                    let before = case == FirstRow::BeforeSearch;
+                    s.to(if before { 60 } else { 10 });
+                    s.mic = false;
+                    let (at_ms, relaunch) = if before { (59_500, 61) } else { (11_000, 13) };
+                    if !before {
+                        s.to(12);
+                    }
+                    let process = usize::from(restarts);
+                    s.running[process].1 = Some(relaunch).filter(|_| !unreadable);
+                    let ended = row_at(&s, at_ms, "huddleState NOT_STARTED,");
+                    let left = row_at(&s, at_ms, "sh_room_leave,");
+                    let rows = format!("{ended}\n{left}\n");
+                    let half = if case == FirstRow::Empty {
+                        0
+                    } else {
+                        ended.len()
+                    };
+                    match case {
+                        FirstRow::Readable | FirstRow::BeforeSearch => {
+                            append(&s, STORE, LOG_FILE_NAME, &rows);
+                        }
+                        FirstRow::Unfinished | FirstRow::Empty => {
+                            append(&s, STORE, LOG_FILE_NAME, &rows[..half]);
+                            s.to(14);
+                            append(&s, STORE, LOG_FILE_NAME, &rows[half..]);
+                        }
+                        FirstRow::Rotated => {
+                            append(&s, STORE, ROTATED_FILE_NAME, &rows);
+                            let next = row_at(&s, 13_500, "ready");
+                            append(&s, STORE, LOG_FILE_NAME, &(next + "\n"));
+                        }
+                    }
+                    s.to(s.now + 2);
+                    s.running[process].1 = Some(relaunch);
+                    if exits {
+                        s.exit(!restarts);
+                    } else {
+                        s.running[usize::from(!restarts)].1 = Some(s.now + 2);
+                    }
+                    s.to(100);
+                    s.mic = true;
+                    s.write(restarts, &[("sh_room_join,", 100)]);
+                    s.to(220);
+                    s.leave(restarts);
+                    s.to(260);
+                    let label = format!("{case:?} {restarts} exits={exits} {unreadable}");
+                    assert_eq!(s.events[2..], [(106, true), (240, false)], "{label}");
+                }
+            }
+        }
+    }
+
+    // [MTG-050]
+    /// 共有の参加を終えた行より後の `STARTED` の行も、そのログの Slack の起動時刻だけと比べる。
+    /// もう一方の Slack が動き続けていても、Slack の再起動より前の `STARTED` は使わない。
+    #[test]
+    fn a_started_row_after_the_end_is_not_used_while_the_other_slack_keeps_running() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(60);
+        for (at_ms, row) in [
+            (59_500, "huddleState NOT_STARTED,"),
+            (59_800, "huddleState STARTED,"),
+        ] {
+            append(&s, STORE, LOG_FILE_NAME, &(row_at(&s, at_ms, row) + "\n"));
+        }
+        s.running[1].1 = Some(61);
+        s.to(100);
+        s.write(STORE, &[("sh_room_join,", 100)]);
+        s.to(140);
+        assert_eq!(s.events, [(8, true), (80, false)]);
+    }
+
+    // [MTG-050]
+    /// 共有の参加が終わった後に補う起動時刻は、ログと同じ種類の Slack の起動時刻とする。
+    #[test]
+    fn the_start_kept_after_a_shared_huddle_ends_is_of_the_slack_of_the_log() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, true);
+        s.to(60);
+        s.mic = false;
+        let ended = row_at(&s, 59_500, "huddleState NOT_STARTED,");
+        append(&s, STORE, LOG_FILE_NAME, &(ended + "\n"));
+        s.running[1].1 = Some(61);
+        s.to(64);
+        s.running[1].1 = None;
+        s.to(66);
+        s.mic = true;
+        s.write(STORE, &[("sh_room_join,", 66)]);
+        s.to(90);
+        s.running[1].1 = Some(61);
+        s.to(120);
+        s.leave(STORE);
+        s.to(160);
+        assert_eq!(s.events, [(8, true), (140, false)]);
+    }
+
+    // [MTG-052]
+    /// Slack の終了後に更新の新しいログが見つかっても、動いていた Slack が書いたログの参加の行で、
+    /// ログでの判定に戻す。
+    #[test]
+    fn a_join_in_the_used_log_ends_the_mic_judgement_after_a_newer_log_is_found() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[("huddleState NOT_STARTED,", -10)]);
+        modify_at(&s, STORE, -10);
+        s.to(2);
+        s.mic = true;
+        s.to(70);
+        s.write(STORE, &[("sh_room_join,", 70)]);
+        modify_at(&s, STORE, 70);
+        s.to(110);
+        s.running.clear();
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 118)]);
+        modify_at(&s, REGULAR, 118);
+        s.to(124);
+        assert_eq!(s.slack.logs.len(), 2);
+        s.mic = false;
+        s.to(126);
+        assert_eq!(s.slack.mode, SlackMode::Log);
     }
 }

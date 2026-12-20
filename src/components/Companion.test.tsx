@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
@@ -233,6 +233,19 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText(FOLDER)).toBeInTheDocument();
     expect(within(area).getByRole("button", { name: "索引を作り直す" })).toBeDisabled();
     await expect(backend.rebuildSearchIndex()).rejects.toBe("会議の相棒がオフのときは、索引を作り直せません");
+  });
+
+  it("[IDX-008] 相棒をオンにした通知が完了の後に届いても、作成中の表示に戻らない", async () => {
+    const user = userEvent.setup();
+    const { backend } = setup({ companion: false });
+    const area = await section();
+    await user.click(companionCheck());
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    const accepted = (await backend.getSearchIndexStatus()).revision + 1;
+    act(() => backend.setSearchIndexStatus({ state: "ready", files: 3, updatedAt: null, revision: accepted + 1 }));
+    expect(within(area).getByText("索引に入っています: 3 件")).toBeInTheDocument();
+    act(() => backend.setSearchIndexStatus({ state: "building", revision: accepted }));
+    expect(within(area).getByText("索引に入っています: 3 件")).toBeInTheDocument();
   });
 
   it("[IDX-008] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {

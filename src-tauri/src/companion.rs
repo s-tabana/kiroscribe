@@ -271,6 +271,9 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     };
     #[cfg(not(windows))]
     let indexer = Indexer::spawn(index_path, on_status);
+    if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
+        indexer.set_debug_log((*log).clone());
+    }
     if settings.companion {
         indexer.enable(folders);
     } else {
@@ -339,16 +342,15 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     let state = app.state::<AppState>();
     let companion_changed = before.map(|b| b.companion) != Some(saved.companion);
     if companion_changed {
-        if saved.companion {
+        let status = if saved.companion {
             let db = state.db();
             let folders = db.load_search_folders().unwrap_or_default();
-            companion.indexer.enable(folders);
+            companion.indexer.enable(folders)
         } else {
-            // 設定の画面は開いたままなので、消し始めたこと（「消している」）をすぐ知らせる。
-            // 消し終えた知らせが先に届いていても、画面は番号の小さい古い状態で上書きしない
-            let status = companion.indexer.disable();
-            let _ = app.emit(EVENT_SEARCH_INDEX_STATUS, &status);
-        }
+            companion.indexer.disable()
+        };
+        // 設定画面に受け付け時の状態を知らせる。完了の通知が先に届いても、画面は番号の新しい状態を保つ。
+        let _ = app.emit(EVENT_SEARCH_INDEX_STATUS, &status);
     }
     if companion_changed || before.map(notes_on) != Some(notes_on(saved)) {
         sync_notes(app, saved);
@@ -410,13 +412,11 @@ pub async fn add_search_folder(
         Some(Overlap::Same(existing)) => {
             let position = folders.iter().position(|row| std::ptr::eq(row, existing)).expect("一覧の中の行");
             if let Some(reselected) = existing.reselected(&folder) {
-                if &reselected == existing {
-                    return Ok(Some(companion.indexer.status()));
+                let previous = std::mem::replace(&mut folders[position], reselected);
+                if previous != folders[position] {
+                    db.save_search_folders(&folders)?;
                 }
-                // 同じ実体を選び直したときは、確認した実際の場所だけを保存する。
-                folders[position] = reselected;
-                db.save_search_folders(&folders)?;
-                return Ok(Some(companion.indexer.set_folder_options(folders)));
+                return Ok(Some(companion.indexer.reselect_folder(&previous, folders)));
             }
             // 実体が替わったときは、選び直したフォルダの実体を登録する。
             folders[position] = SearchFolder { no_content: existing.no_content, ..folder };

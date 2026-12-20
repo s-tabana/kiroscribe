@@ -16,6 +16,10 @@ const row = (state: BrowserExtensionStatus["state"], version: string | null): Br
 });
 
 describe("meetingSignals", () => {
+  it("[MTG-062] Slack の起動時刻を確認できないときは理由を表示する", () => {
+    expect(slackStatusText("startUnavailable")).toBe("Slack の起動時刻を確認できないため、マイクの使用で検出中");
+  });
+
   it("[MTG-062] 拡張機能・Slack・Zoom・マイクの状態を、決めた文にする", () => {
     expect(browserExtensionStatusText(row("connected", "0.4.3"))).toBe("接続済み（0.4.3）");
     expect(browserExtensionStatusText(row("missing", null))).toBe("未接続");

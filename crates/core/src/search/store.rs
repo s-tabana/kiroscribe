@@ -1,6 +1,6 @@
 //! 資料の索引の保存先（アプリのデータフォルダの `search-index.db`。ノートのデータベースとは別のファイル）と検索。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
@@ -89,6 +89,8 @@ pub struct Hit {
 
 pub struct SearchIndex {
     conn: Connection,
+    #[cfg(test)]
+    lock_waits: Option<std::sync::mpsc::Sender<()>>,
     /// 索引のファイルのパス（メモリの中の索引は None）。消去待ちのあいだは検索しない（[`is_search_suspended`]）
     path: Option<PathBuf>,
     /// 開いたときの、索引のファイルの世代（[`remove_index_files`] で進む）。世代が古い接続からは検索しない
@@ -112,6 +114,12 @@ pub fn stamp_of_file(file: &FileEntry) -> Stamp {
     (file.modified, file.size, file.online_only)
 }
 
+/// SQLite の引数の上限に収まるよう、パス一覧を JSON の引数 1 つにまとめる。
+fn paths_json<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<String> {
+    let paths: Vec<_> = paths.into_iter().map(Path::to_string_lossy).collect();
+    Ok(serde_json::to_string(&paths)?)
+}
+
 fn stamp_of(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Stamp> {
     Ok((row.get::<_, i64>(at)?, row.get::<_, i64>(at + 1)? as u64, row.get::<_, bool>(at + 2)?))
 }
@@ -125,25 +133,45 @@ pub fn index_files(path: &Path) -> [PathBuf; 3] {
     })
 }
 
-/// 消去待ちの記録のファイル（索引の中の資料を検索から外せなかったときに作り、消し終えるまで残す）。
+/// 消去待ちと未完了の作り直しに共通の記録。作り直す場合は資料を読み終えるまで残す。
 pub fn erase_marker(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push("-erase");
     PathBuf::from(name)
 }
 
-/// 消去待ちの記録を作れなかった索引（同じプロセスのあいだ、検索しない）。
-static SUSPENDED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// 記録がある索引の検索可否。起動時は消去待ちとして扱う。
+#[derive(PartialEq)]
+enum SearchState {
+    Suspended,
+    Rebuilding,
+}
+
+static SEARCH_STATES: std::sync::Mutex<BTreeMap<PathBuf, SearchState>> = std::sync::Mutex::new(BTreeMap::new());
+
+pub(super) fn stop_search(path: &Path) {
+    SEARCH_STATES.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned(), SearchState::Suspended);
+}
+
+/// 空にした索引を検索できるようにする。作り直しの記録は残す。
+pub(super) fn search_during_rebuild(path: &Path) {
+    SEARCH_STATES.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned(), SearchState::Rebuilding);
+}
+
+/// 起動し直したときは前回の検索許可を引き継がず、記録を確認する。
+pub(super) fn inherit_suspension(path: &Path) -> bool {
+    let mut states = SEARCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if states.get(path) == Some(&SearchState::Suspended) {
+        return true;
+    }
+    states.remove(path);
+    has_erase_marker(path)
+}
 
 /// 索引を消去待ちにして、検索を止める。記録のファイルに残せたら Ok（アプリを起動し直しても、消し終えるまで検索しない）。
 /// 残せなくても、このプロセスのあいだは検索しない。
 pub fn suspend_search(path: &Path) -> std::io::Result<()> {
-    {
-        let mut suspended = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
-        if !suspended.iter().any(|p| p == path) {
-            suspended.push(path.to_path_buf());
-        }
-    }
+    stop_search(path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -156,18 +184,25 @@ pub fn suspend_search(path: &Path) -> std::io::Result<()> {
 /// 消し終えた索引の消去待ちを解き、検索を再開する。記録のファイルを消せなければエラー（検索は止めたまま）。
 pub fn resume_search(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(erase_marker(path)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            stop_search(path);
+            return Err(err);
+        }
         _ => {}
     }
-    SUSPENDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != path);
+    SEARCH_STATES.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     Ok(())
 }
 
-/// 索引が消去待ちか（記録のファイルがある・あるかを確かめられない・このプロセスで記録を作れなかった）。
+/// 記録を作れなかった場合も消去待ちを優先する。空にした後の読み直し中は検索できる。
 pub fn is_search_suspended(path: &Path) -> bool {
-    if SUSPENDED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path) {
-        return true;
+    match SEARCH_STATES.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        Some(state) => *state == SearchState::Suspended,
+        None => has_erase_marker(path),
     }
+}
+
+fn has_erase_marker(path: &Path) -> bool {
     !matches!(std::fs::symlink_metadata(erase_marker(path)), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -193,6 +228,10 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
         Some((_, epoch)) => *epoch += 1,
         None => epochs.push((key, 1)),
     }
+    #[cfg(all(test, unix))]
+    if test_hooks::DENY_REMOVAL_ONCE.take() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let mut result = Ok(());
     for file in index_files(path) {
         match std::fs::remove_file(&file) {
@@ -207,10 +246,13 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
     result
 }
 
-/// テスト用: 索引のファイルを消せなかった時点で、検索を止めていたか（[`remove_index_files`] が、消せなかったときに記録する）。
+/// テストで索引を開くときの待ちと、ファイルを消せなかった時点の検索の停止を記録する。
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        #[cfg(unix)]
+        pub(crate) static DENY_REMOVAL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static OPEN_WAITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         pub(crate) static SUSPENDED_WHEN_REMOVAL_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 }
@@ -230,6 +272,77 @@ fn is_corrupt(err: &crate::CoreError) -> bool {
 }
 
 impl SearchIndex {
+    /// 資料の走査中にノートを再試行するときだけ、ロックの解除を待たない。
+    pub(super) fn set_lock_wait(&mut self, wait: bool) -> Result<()> {
+        #[cfg(test)]
+        if wait {
+            if let Some(tx) = self.lock_waits.clone() {
+                self.conn.busy_handler(Some(move |_| {
+                    tx.send(()).unwrap();
+                    false
+                }))?;
+                return Ok(());
+            }
+        }
+        self.conn.busy_timeout(if wait { BUSY_TIMEOUT } else { std::time::Duration::ZERO })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_lock_waits(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lock_waits = Some(tx);
+        self.set_lock_wait(true).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_wait_ms(&self) -> i64 {
+        self.conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_lock_wait(&mut self, action: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut action = Some(action);
+        self.conn.busy_handler(Some(move |_| {
+            tx.send(()).unwrap();
+            if let Some(action) = action.take() {
+                action();
+            }
+            false
+        })).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_free_pages(&self) {
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        self.conn.pragma_update(None, "max_page_count", pages + 8).unwrap();
+    }
+
+    /// 登録の変更と解除ではロックを維持し、索引を空にするときに解除する。
+    #[cfg(test)]
+    pub(super) fn unlock_during_clear(&mut self, lock: Connection) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut waits = 0;
+        self.conn.busy_handler(Some(move |_| {
+            tx.send(()).unwrap();
+            waits += 1;
+            if waits == 3 {
+                lock.execute_batch("ROLLBACK").unwrap();
+                return true;
+            }
+            false
+        })).unwrap();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_query_only(&self, enabled: bool) {
+        self.conn.pragma_update(None, "query_only", enabled).unwrap();
+    }
+
     /// 索引を開く（なければ作る）。壊れている（SQLite のファイルでない・中身の検査に通らない）ときだけ、ファイルを消して作り直す。
     /// 書き込みのロック・容量不足・版の移行の失敗など、壊れていると確かめられない失敗では、ファイルを残してエラーにする
     /// （接続していないドライブの資料など、読み直せない行を消さないように。呼び出し側が、あとで開き直す）。
@@ -259,7 +372,11 @@ impl SearchIndex {
         if version != SCHEMA_VERSION {
             return Err(crate::CoreError::Other("索引の形が違います".into()));
         }
-        Ok(Self { conn, path: Some(path.to_path_buf()), epoch })
+        Ok(Self {
+            conn, path: Some(path.to_path_buf()), epoch,
+            #[cfg(test)]
+            lock_waits: None,
+        })
     }
 
     /// この接続を開いたあとに、索引のファイルが消されていないか（消されていたら、開き直して検索する）。
@@ -279,6 +396,17 @@ impl SearchIndex {
         let conn = Connection::open(path)?;
         // 検索用の接続と重なっても、ロックが外れるのを待つ（待っても外れなければ、壊れていないエラーとして返す）
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        #[cfg(test)]
+        let conn = {
+            let mut conn = conn;
+            if test_hooks::OPEN_WAITS.get().is_some() {
+                conn.busy_handler(Some(|_| {
+                    test_hooks::OPEN_WAITS.set(test_hooks::OPEN_WAITS.get().map(|n| n + 1));
+                    false
+                }))?;
+            }
+            conn
+        };
         let ok: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         if ok != "ok" {
             return Err(crate::CoreError::Other(CORRUPT.into()));
@@ -314,7 +442,11 @@ impl SearchIndex {
             }
             tx.commit()?;
         }
-        Ok(Self { conn, path, epoch })
+        Ok(Self {
+            conn, path, epoch,
+            #[cfg(test)]
+            lock_waits: None,
+        })
     }
 
     /// ファイルを索引に入れる（あれば置き換える）。
@@ -356,24 +488,21 @@ impl SearchIndex {
     }
 
     pub fn remove_path(&self, path: &Path) -> Result<()> {
-        self.conn.execute("DELETE FROM docs WHERE path = ?1", [path.to_string_lossy()])?;
-        Ok(())
+        self.remove_paths(&[path]).map(|_| ())
     }
 
     /// 複数のファイルの行を、1 つの書き込みで消す。
-    pub(super) fn remove_paths(&self, paths: &[PathBuf]) -> Result<()> {
+    pub(super) fn remove_paths(&self, paths: &[impl AsRef<Path>]) -> Result<usize> {
         match paths {
-            [] => return Ok(()),
-            [path] => return self.remove_path(path),
+            [] => return Ok(0),
+            [path] => return Ok(self.conn.execute("DELETE FROM docs WHERE path = ?1", [path.as_ref().to_string_lossy()])?),
             _ => {}
         }
-        // パスの一覧を 1 つの引数で渡し、件数が SQL の引数の上限を超えてもまとめて消す。
-        let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
-        let paths = serde_json::to_string(&paths)?;
+        let paths = paths_json(paths.iter().map(AsRef::as_ref))?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        Self::delete_docs(&tx, "path IN (SELECT value FROM json_each(?1))", &paths)?;
+        let removed = Self::delete_docs(&tx, "path IN (SELECT value FROM json_each(?1))", &paths)?;
         tx.commit()?;
-        Ok(())
+        Ok(removed)
     }
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
@@ -410,7 +539,7 @@ impl SearchIndex {
         Ok(())
     }
 
-    fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<()> {
+    fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<usize> {
         // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
         let merge: bool = tx.query_row(
             &format!("WITH sizes AS NOT MATERIALIZED (
@@ -428,7 +557,7 @@ impl SearchIndex {
             // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
             tx.execute("INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)", [])?;
         }
-        tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
+        let removed = tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
         if merge {
             // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
             tx.execute_batch(
@@ -436,7 +565,7 @@ impl SearchIndex {
                  INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 1);",
             )?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// フォルダの行を、出どころを確かめられないものにする（検索に出さない。行は、あとで消す）。
@@ -489,9 +618,14 @@ impl SearchIndex {
 
     /// フォルダの、検索に出す行の数（出どころを確かめられない行は数えない）。
     pub fn count_folder(&self, folder: &Path) -> Result<usize> {
+        self.count_folder_excluding(folder, std::iter::empty())
+    }
+
+    pub(super) fn count_folder_excluding<'a>(&self, folder: &Path, excluded: impl IntoIterator<Item = &'a Path>) -> Result<usize> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)",
-            [folder.to_string_lossy()],
+            "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)
+             AND path NOT IN (SELECT value FROM json_each(?2))",
+            params![folder.to_string_lossy(), paths_json(excluded)?],
             |row| row.get::<_, i64>(0),
         )? as usize)
     }
@@ -530,17 +664,21 @@ impl SearchIndex {
     /// 消去待ちの索引（[`suspend_search`]）と、索引のファイルを消す前に開いた接続からは、何も返さない
     /// （開き直した接続で検索する）。
     pub fn search(&self, terms: &[String], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, None, limit)
+        self.search_scoped(terms, None, &[], limit)
     }
 
     /// [`SearchIndex::search`] と同じく探し、`scope` のフォルダの行だけを返す。`scope` は、いま登録しているフォルダと、
     /// その足したときの実体（索引の記録 `bindings.place` と同じ形）の組。記録の実体が一致するフォルダの行だけを、
     /// 件数を絞る前に選ぶ（外したフォルダ・別の実体を同じパスに登録し直したフォルダの古い行で、上限を埋めないように）。
     pub fn search_in(&self, terms: &[String], scope: &[(String, String)], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, Some(scope), limit)
+        self.search_in_excluding(terms, scope, &[], limit)
     }
 
-    fn search_scoped(&self, terms: &[String], scope: Option<&[(String, String)]>, limit: usize) -> Result<Vec<Hit>> {
+    pub(super) fn search_in_excluding(&self, terms: &[String], scope: &[(String, String)], excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
+        self.search_scoped(terms, Some(scope), excluded, limit)
+    }
+
+    fn search_scoped(&self, terms: &[String], scope: Option<&[(String, String)]>, excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
         // 検索を終えるまで、索引のファイルを消させない
         let epochs = EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = self.path.as_deref() {
@@ -571,20 +709,24 @@ impl SearchIndex {
         };
         let scope = scope.unwrap_or_default();
         let query_parameter = n + 2 * scope.len() + 1;
+        let excluded_parameter = query_parameter + 1;
         // FTS5 で絞ってから、元の列で一致と順位を確かめる。同順位の行はフォルダ索引の順を保つ。
         let sql = format!(
             "SELECT path, folder, title, file_name, body, name_only, modified, matched, named FROM (
                SELECT id, path, folder, title, file_name, body, name_only, modified, ({matched}) AS matched, ({named}) AS named
                FROM docs_fts CROSS JOIN docs ON docs.id = docs_fts.rowid
                WHERE docs_fts MATCH ?{query_parameter} AND folder IN ({bound})
+                 AND docs.path NOT IN (SELECT value FROM json_each(?{excluded_parameter}))
              ) WHERE matched > 0 ORDER BY matched DESC, named DESC, modified DESC, folder, id LIMIT {limit}"
         );
         let query = substring::query(&terms);
+        let excluded = paths_json(excluded.iter().map(PathBuf::as_path))?;
         let values: Vec<&str> = terms
             .iter()
             .map(String::as_str)
             .chain(scope.iter().flat_map(|(folder, place)| [folder.as_str(), place.as_str()]))
             .chain(std::iter::once(query.as_str()))
+            .chain(std::iter::once(excluded.as_str()))
             .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
@@ -1267,7 +1409,7 @@ mod tests {
         assert!(erase_marker(&path).exists(), "消去待ちを記録する");
         assert!(index.search(&terms(&["経費"]), 8).unwrap().is_empty(), "開いていた接続からも検索しない");
         // 起動し直したあと（このプロセスの記憶がない）も、記録のファイルがあれば検索しない
-        SUSPENDED.lock().unwrap().retain(|p| p != &path);
+        SEARCH_STATES.lock().unwrap().remove(&path);
         assert!(is_search_suspended(&path));
         assert!(SearchIndex::open(&path).unwrap().search(&terms(&["経費"]), 8).unwrap().is_empty());
         index.close().unwrap();
@@ -1773,7 +1915,7 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(SCHEMA).unwrap();
             conn.pragma_update(None, "user_version", SCHEMA_VERSION_WITHOUT_NOTES).unwrap();
-            let index = SearchIndex { conn, path: None, epoch: 0 };
+            let index = SearchIndex { conn, path: None, epoch: 0, lock_waits: None };
             bound(&index, "/r");
             index.upsert(Path::new("/r"), &entry("/r/a.txt", 1), &content(None, "経費")).unwrap();
         }
@@ -1801,7 +1943,7 @@ mod tests {
             conn.execute_batch(SCHEMA).unwrap();
             conn.execute_batch(SCHEMA_NOTES).unwrap();
             conn.pragma_update(None, "user_version", SCHEMA_VERSION_WITHOUT_FTS).unwrap();
-            let index = SearchIndex { conn, path: None, epoch: 0 };
+            let index = SearchIndex { conn, path: None, epoch: 0, lock_waits: None };
             bound(&index, "/r");
             index.upsert(Path::new("/r"), &entry("/r/a.txt", 1), &content(None, "経費")).unwrap();
             index.upsert_note(&note("n", "定例", 1, "経費", "", "")).unwrap();

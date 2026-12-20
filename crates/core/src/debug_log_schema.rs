@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::browser_signals::{safe_browser_exe, safe_host, sanitize_browser_view, BrowserView};
+use crate::browser_signals::{
+    is_safe_extension_version, safe_browser_exe, safe_host, sanitize_browser_view, BrowserView,
+};
 use crate::companion::limits::AiOperation;
 use crate::debug_log::{
     format_ms, sanitize_text, shrink_to_budget, Level, Line, Source, LINE_VERSION, MAX_VALUES,
@@ -23,7 +25,7 @@ use crate::recording_check::{CheckAction, EndSign};
 use crate::settings::{
     TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
 };
-use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackMode};
+use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackLogLocation, SlackMode};
 use crate::transcribe::TranscriptDrop;
 use crate::transcript::Speaker;
 
@@ -1317,6 +1319,10 @@ pub enum LogEvent {
         op: AiOperation,
         diagnostic: ErrorDiagnostic,
     },
+    IndexFileWriteFailed {
+        op: IndexFileOp,
+        diagnostic: ErrorDiagnostic,
+    },
     CompanionSuggested,
     CompanionStopped {
         reason: CompanionStopReason,
@@ -1353,6 +1359,9 @@ pub enum LogEvent {
     MeetingSlackSwitched {
         mode: SlackMode,
         reason: Option<SlackFallbackReason>,
+    },
+    MeetingSlackLogSwitched {
+        location: SlackLogLocation,
     },
     MeetingStarted {
         app: MeetingApp,
@@ -1488,6 +1497,14 @@ pub enum CompanionWindowTrigger {
     AppQuit,
 }
 
+/// 資料の索引への書き込み操作（`companion.index.write_failed` の `op`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexFileOp {
+    Upsert,
+    Remove,
+}
+
 /// 相棒のウィンドウを作成できなかった失敗の分類（`companion.window.failed` の `kind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1583,6 +1600,7 @@ impl LogEvent {
             | Self::TranscriptionFailed { .. }
             | Self::AiFailed { .. }
             | Self::CompanionFailed { .. }
+            | Self::IndexFileWriteFailed { .. }
             | Self::CompanionWindowFailed { .. }
             | Self::CompanionWindowProtection {
                 status: ContentProtectionStatus::Failed,
@@ -1660,6 +1678,7 @@ impl LogEvent {
             Self::CompanionStarted { .. } => "companion.started",
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
+            Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
             Self::CompanionSuggested => "companion.suggested",
             Self::CompanionStopped { .. } => "companion.stopped",
             Self::CompanionWindowState { .. } => "companion.window.state",
@@ -1671,6 +1690,7 @@ impl LogEvent {
             Self::MeetingHostCleanupFailed { .. } => "meeting_host.cleanup_failed",
             Self::MeetingCheck(_) => "meeting.check",
             Self::MeetingSlackSwitched { .. } => "meeting.slack.switched",
+            Self::MeetingSlackLogSwitched { .. } => "meeting.slack.log_switched",
             Self::MeetingStarted { .. } => "meeting.started",
             Self::MeetingCaptureOnlyCleared { .. } => "meeting.capture_only_cleared",
             Self::MeetingEnded { .. } => "meeting.ended",
@@ -2200,6 +2220,13 @@ impl LogEvent {
                     fields.insert("osError".into(), json!(code));
                 }
             }
+            Self::IndexFileWriteFailed { op, diagnostic } => {
+                fields.insert("op".into(), json!(op));
+                fields.insert("kind".into(), json!(diagnostic.kind));
+                if let Some(code) = diagnostic.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
+            }
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
                 fields.insert("reason".into(), json!(reason));
@@ -2258,6 +2285,9 @@ impl LogEvent {
                 if let Some(reason) = reason {
                     fields.insert("reason".into(), json!(reason.name()));
                 }
+            }
+            Self::MeetingSlackLogSwitched { location } => {
+                fields.insert("location".into(), json!(location));
             }
             Self::MeetingStarted { app, capture_only } => {
                 fields.insert("app".into(), json!(app));
@@ -2518,6 +2548,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.started"
             | "companion.finished"
             | "companion.failed"
+            | "companion.index.write_failed"
             | "companion.suggested"
             | "companion.stopped"
             | "companion.window.state"
@@ -2529,6 +2560,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "meeting_host.cleanup_failed"
             | "meeting.check"
             | "meeting.slack.switched"
+            | "meeting.slack.log_switched"
             | "meeting.started"
             | "meeting.capture_only_cleared"
             | "meeting.ended"
@@ -2911,6 +2943,11 @@ fn validate_event_fields(
                 copy_i32(raw, &mut out, "osError");
             }
         }
+        "companion.index.write_failed" => {
+            copy_typed::<IndexFileOp>(raw, &mut out, "op");
+            copy_typed::<ErrorKind>(raw, &mut out, "kind");
+            copy_i32(raw, &mut out, "sqliteCode");
+        }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
         }
@@ -2985,6 +3022,9 @@ fn validate_event_fields(
             {
                 out.insert("reason".into(), Value::String(reason.name().into()));
             }
+        }
+        "meeting.slack.log_switched" => {
+            copy_typed::<SlackLogLocation>(raw, &mut out, "location");
         }
         "meeting.started" => {
             copy_typed::<MeetingApp>(raw, &mut out, "app");
@@ -3306,7 +3346,13 @@ fn validate_browser_object(raw: &Map<String, Value>) -> Map<String, Value> {
                     }
                 }
                 copy_bool(proc_map, &mut proc_out, "ended");
-                copy_version(proc_map, &mut proc_out, "helloVersion", false);
+                if let Some(version) = proc_map
+                    .get("helloVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| is_safe_extension_version(v))
+                {
+                    proc_out.insert("helloVersion".into(), Value::String(version.to_string()));
+                }
                 if let Some(tabs) = proc_map.get("tabs").and_then(Value::as_array) {
                     let safe_tabs: Vec<Value> = tabs
                         .iter()
@@ -3635,6 +3681,26 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
+    // [LOG-005][MTG-052]
+    #[test]
+    fn slack_check_accepts_only_known_reasons() {
+        for reason in [
+            "notFound",
+            "startUnavailable",
+            "badTimestamp",
+            "micWhileIdle",
+            "unknown",
+        ] {
+            let input = json!({"reason": reason});
+            let fields = validate_slack_object(input.as_object().unwrap());
+            if reason == "unknown" {
+                assert!(!fields.contains_key("reason"));
+            } else {
+                assert_eq!(fields["reason"], reason);
+            }
+        }
+    }
+
     // [LOG-009][LOG-012]
     #[test]
     fn companion_zip_fields_accept_only_fixed_values_and_numbers() {
@@ -3847,6 +3913,32 @@ mod tests {
             false,
         );
         assert_eq!(Value::Object(missing_unknown_event), json!({ "hadPanic": false }));
+    }
+
+    // [LOG-009][LOG-012][IDX-035]
+    #[test]
+    fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
+        for (op, name) in [(IndexFileOp::Upsert, "upsert"), (IndexFileOp::Remove, "remove")] {
+            let event = LogEvent::IndexFileWriteFailed {
+                op,
+                diagnostic: ErrorDiagnostic {
+                    sqlite_code: Some(13),
+                    os_error: Some(5),
+                    ..ErrorDiagnostic::new(ErrorKind::DiskFull)
+                },
+            };
+            let key = event.event_name();
+            assert_eq!(key, "companion.index.write_failed");
+            assert!(is_known_event(key));
+            let expected = json!({ "op": name, "kind": "diskFull", "sqliteCode": 13 });
+            let mut fields = event.into_fields();
+            assert_eq!(fields, *expected.as_object().unwrap());
+            fields.insert("path".into(), json!("sample/file.txt"));
+            fields.insert("body".into(), json!("資料の本文"));
+            fields.insert("osError".into(), json!(5));
+            fields.insert("status".into(), json!(500));
+            assert_eq!(Value::Object(validate_event_fields(key, &fields, false)), expected);
+        }
     }
 
     /// 相棒のウィンドウのログは状態・きっかけ・件数・失敗分類・保護結果だけを通し、
@@ -4493,6 +4585,13 @@ mod tests {
                 op: AiOperation::Judge,
                 diagnostic: diag,
             },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Upsert,
+                diagnostic: ErrorDiagnostic {
+                    sqlite_code: Some(5),
+                    ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
+                },
+            },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
                 reason: CompanionStopReason::Limit,
@@ -4532,6 +4631,9 @@ mod tests {
             LogEvent::MeetingSlackSwitched {
                 mode: SlackMode::Microphone,
                 reason: Some(SlackFallbackReason::NotFound),
+            },
+            LogEvent::MeetingSlackLogSwitched {
+                location: SlackLogLocation::Store,
             },
             LogEvent::MeetingStarted {
                 app: MeetingApp::Discord,
@@ -4654,6 +4756,7 @@ mod tests {
                 LogEvent::CompanionStarted { .. } => "CompanionStarted",
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
+                LogEvent::IndexFileWriteFailed { .. } => "IndexFileWriteFailed",
                 LogEvent::CompanionSuggested => "CompanionSuggested",
                 LogEvent::CompanionStopped { .. } => "CompanionStopped",
                 LogEvent::CompanionWindowState { .. } => "CompanionWindowState",
@@ -4665,6 +4768,7 @@ mod tests {
                 LogEvent::MeetingHostCleanupFailed { .. } => "MeetingHostCleanupFailed",
                 LogEvent::MeetingCheck(_) => "MeetingCheck",
                 LogEvent::MeetingSlackSwitched { .. } => "MeetingSlackSwitched",
+                LogEvent::MeetingSlackLogSwitched { .. } => "MeetingSlackLogSwitched",
                 LogEvent::MeetingStarted { .. } => "MeetingStarted",
                 LogEvent::MeetingCaptureOnlyCleared { .. } => "MeetingCaptureOnlyCleared",
                 LogEvent::MeetingEnded { .. } => "MeetingEnded",

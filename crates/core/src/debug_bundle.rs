@@ -122,7 +122,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
-         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけの実行ファイル名\n\
+         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
@@ -297,6 +297,35 @@ mod tests {
     use crate::meeting_record::MeetingRecorder;
     use crate::meetings::{MicUser, Observation};
 
+    // [LOG-005][LOG-011]
+    #[test]
+    fn extension_versions_survive_bundle_validation() {
+        fn bundled_process(version: &str) -> Value {
+            let line = serde_json::json!({
+                "v": 2, "at": "2026-06-15T12:00:00.000Z", "level": "info",
+                "source": "app", "event": "meeting.check",
+                "fields": {"browser": {"processes": [{"helloVersion": version}]}}
+            });
+            let bytes = log_for_bundle(line.to_string().as_bytes());
+            let bundled: Value = serde_json::from_slice(&bytes).unwrap();
+            bundled["fields"]["browser"]["processes"][0].clone()
+        }
+
+        for len in std::iter::once(1).chain(33..=64) {
+            let version = "1".repeat(len);
+            assert_eq!(bundled_process(&version)["helloVersion"], version);
+        }
+        for invalid in [
+            r"C:\Users\SampleUser\memo",
+            "1 bad",
+            &"1".repeat(65),
+            "sk-test-abc",
+        ] {
+            let process = bundled_process(invalid);
+            assert!(process.get("helloVersion").is_none(), "{process}");
+        }
+    }
+
     /// Windows のビルド番号を読めないとき（空のとき）は、空の文字列でなく「なし」にする。
     // [LOG-003]
     #[test]
@@ -401,6 +430,8 @@ mod tests {
             ..Observation::default()
         };
         recorder.record(0, &meeting, None);
+        recorder.record(2_000, &meeting, None);
+        recorder.record(192_000, &meeting, None);
         let record = recorder.export("0.5.0", None);
         let out = dir.path().join("debug.zip");
         let names = write_bundle(
@@ -446,6 +477,8 @@ mod tests {
             crate::meeting_record::FORMAT,
             "回帰テストの材料と同じ形"
         );
+        assert_eq!(record.entries.len(), 2);
+        assert_eq!(record.entries[1].previous_at, Some(2_000));
         let stored = serde_json::to_string(&record).unwrap();
         assert!(!stored.contains("windowTitles"), "{stored}");
         assert!(stored.contains("meet.google.com"), "{stored}");
@@ -839,7 +872,166 @@ mod tests {
         );
     }
 
-    /// インストール先の ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
+    // [LOG-005][LOG-009][MTG-052]
+    #[test]
+    fn slack_fallback_reasons_survive_bundle_validation_and_replay() {
+        use crate::meeting_record::{load_record, replay};
+        use crate::slack_log::{SlackFallbackReason, SlackView};
+
+        for reason in [
+            SlackFallbackReason::NotFound,
+            SlackFallbackReason::StartUnavailable,
+        ] {
+            let line = serde_json::json!({
+                "v": 2, "at": "2026-12-06T12:00:03.000+09:00", "level": "info",
+                "source": "app", "event": "meeting.slack.switched",
+                "fields": {"mode": "microphone", "reason": reason.name()}
+            });
+            let cleaned: Value =
+                serde_json::from_slice(&log_for_bundle(line.to_string().as_bytes())).unwrap();
+            assert_eq!(cleaned["fields"], line["fields"]);
+
+            let mut recorder = MeetingRecorder::default();
+            recorder.record(
+                0,
+                &Observation {
+                    slack: Some(SlackView::microphone(reason)),
+                    ..Observation::default()
+                },
+                None,
+            );
+            let record = recorder.export("0.5.11", None).redacted();
+            let loaded = load_record(&serde_json::to_string(&record).unwrap()).unwrap();
+            assert_eq!(
+                loaded.entries[0]
+                    .signals
+                    .slack
+                    .as_ref()
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some(reason.name())
+            );
+            assert!(replay(&loaded).unwrap().is_empty());
+        }
+    }
+
+    /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
+    // [LOG-005][LOG-009][LOG-011][MTG-049]
+    #[test]
+    fn slack_log_switches_survive_zip_without_paths_or_user_names() {
+        use crate::debug_log::{DebugLog, LogEvent};
+        use crate::slack_log::{SlackProcess, SlackWatcher, SEARCH_INTERVAL_MS};
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("ExampleSlackUser");
+        let local = profile.join("AppData").join("Local");
+        let roaming = profile.join("AppData").join("Roaming");
+        let slack_log = "Slack/logs/default/webapp-console.log";
+        let packaged = |family| {
+            local
+                .join("Packages")
+                .join(family)
+                .join("LocalCache/Roaming")
+                .join(slack_log)
+        };
+        let regular = roaming.join(slack_log);
+        let store = packaged("91750D7E.Slack_abcd012345678");
+        let msix = packaged("com.tinyspeck.slackdesktop_fedc765432109");
+        let write_log = |path: &Path, seconds| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "info: ready\n").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+
+        let mut slack = SlackWatcher::with_roots(local, roaming);
+        let log = DebugLog::open(dir.path()).unwrap();
+        write_log(&regular, 1);
+        assert_eq!(
+            slack
+                .poll_with_processes(0, false, &[], false)
+                .switched_log_location,
+            None
+        );
+        // 判定の様子に出すログの場所が変わった回に記録する。
+        let exes = [
+            r"C:\Program Files\WindowsApps\91750D7E.Slack_5.0.0.0_x64__abcd012345678\app\Slack.exe",
+            r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_5.0.0.0_x64__fedc765432109\app\Slack.exe",
+            r"C:\Program Files\Slack\slack.exe",
+        ];
+        for (index, path) in [&store, &msix, &regular].into_iter().enumerate() {
+            write_log(path, index as u64 + 2);
+            std::fs::write(
+                path,
+                "[11/28/26, 13:00:00:000] [HUDDLES] huddleState STARTED,\n\
+                 [11/28/26, 13:00:01:000] [HUDDLES] sh_room_join,\n",
+            )
+            .unwrap();
+            let now_ms = (index as i64 + 1) * SEARCH_INTERVAL_MS;
+            let running = [SlackProcess::from_image_path(Some(exes[index]), Some(0))];
+            let update = slack.poll_with_processes(now_ms, false, &running, false);
+            log.record(LogEvent::MeetingSlackLogSwitched {
+                location: update.switched_log_location.unwrap(),
+            });
+        }
+
+        let log_files = log.files();
+        let raw = std::fs::read_to_string(&log_files[0]).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for (line, location) in lines.iter().zip(["store", "msix", "regular"]) {
+            assert_eq!(line["event"], "meeting.slack.log_switched");
+            assert_eq!(line["fields"], serde_json::json!({"location": location}));
+        }
+        assert!(!raw.contains("ExampleSlackUser"));
+
+        let environment = Environment {
+            app_version: "0.5.11".into(),
+            os: "test".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2025-04-17T20:08:30+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        };
+        let (zip_bytes, names) = build_bundle(&BundleInput {
+            log_files: &log_files,
+            environment: &environment,
+            meeting_record: &MeetingRecorder::default().export("0.5.11", None),
+        })
+        .unwrap();
+        let log_entry = names.iter().find(|name| name.starts_with("logs/")).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut zipped = String::new();
+        archive
+            .by_name(log_entry)
+            .unwrap()
+            .read_to_string(&mut zipped)
+            .unwrap();
+        assert_eq!(raw, zipped);
+
+        let mut modified = lines[0].clone();
+        modified["fields"]["path"] = serde_json::json!(store);
+        modified["fields"]["userName"] = serde_json::json!("ExampleSlackUser");
+        let cleaned: Value =
+            serde_json::from_slice(&log_for_bundle(modified.to_string().as_bytes())).unwrap();
+        assert_eq!(cleaned, lines[0]);
+        modified["fields"]["location"] = serde_json::json!(profile);
+        let cleaned: Value =
+            serde_json::from_slice(&log_for_bundle(modified.to_string().as_bytes())).unwrap();
+        assert!(cleaned.get("fields").is_none());
+    }
+
+    /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
     /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
     /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
     // [LOG-005][LOG-009][LOG-011][MTG-058][MTG-059]
@@ -1059,17 +1251,18 @@ mod tests {
             .iter()
             .map(|u| u["app"].as_str().unwrap())
             .collect();
+        // 再生に使う会議記録では、マイクを使用したアプリの観測順を保つ。
         assert_eq!(
             record_users,
             vec![
+                "newmeet.exe",
+                "teams-next.exe",
                 "com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g",
                 "devsample.meetapp_publisher",
-                "newmeet.exe",
                 "other",
                 "other",
                 "other",
                 "other",
-                "teams-next.exe",
             ]
         );
         let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]["sessions"]
