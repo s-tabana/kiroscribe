@@ -31,15 +31,26 @@ export function tauriDriverBinary() {
   return process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${EXE}`);
 }
 
+export function driverPorts() {
+  // 最初のポートを解放すると、次の割り当てで同じ番号が選ばれることがある。
+  return withReservedPort(async (port) => [port, await freePort()]);
+}
+
 export function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
+  return withReservedPort((port) => port);
+}
+
+async function withReservedPort(use) {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
+    server.listen(0, "127.0.0.1", resolve);
   });
+  try {
+    return await use(server.address().port);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 }
 
 /** 起動した tauri-driver とアプリ。テストが途中で打ち切られても残さないよう、このプロセスの終了時に止める */
@@ -268,7 +279,7 @@ export class App {
 
   /** tauri-driver を起動し、その下でアプリを起動する。環境変数は tauri-driver → ネイティブのドライバー → アプリへ引き継がれる */
   static async launch(workspace, { index = 1, waitForMain = true, args: appArgs = [], binary = appBinary() } = {}) {
-    const [port, nativePort] = [await freePort(), await freePort()];
+    const [port, nativePort] = await driverPorts();
     const logFile = workspace.file(`app-${index}.log`);
     const log = fs.openSync(logFile, "a");
     const args = ["--port", String(port), "--native-port", String(nativePort)];
