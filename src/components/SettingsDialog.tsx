@@ -109,23 +109,33 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       .catch((err) => setDeviceError(errorMessage(err)));
   }, [backend]);
 
-  /** 読み直し中のタスクトレイからの変更を検出する。 */
-  const saved = useRef<Settings | null>(null);
-  const editedAuto = useRef(false);
-  const reloading = useRef(false);
+  // 保存や読み直しの応答を受け取ったときに、最新の通知と編集を参照する。
+  const sync = useRef({
+    saved: null as Settings | null,
+    editedAuto: false,
+    reloading: false,
+    models: {} as Partial<Record<TranscriptionProvider, { value: string; edited: boolean }>>,
+  });
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
   const rememberSavedSettings = useCallback((stored: Settings) => {
-    saved.current = stored;
+    sync.current.saved = stored;
     setSavedSettings(stored);
   }, []);
-  /** 接続先を切り替えても、編集中のモデル名を接続先ごとに保つ */
-  const modelDrafts = useRef<Partial<Record<TranscriptionProvider, string>>>({});
 
   useEffect(() => {
     mounted.current = true;
     let active = true;
     let unsubscribe: (() => void) | undefined;
     let trayAutoRecord: boolean | undefined;
+
+    // 保存完了より遅れて届いた通知は、現在の保存値で確かめる。
+    const confirmAuto = (notified: Settings) => {
+      void backend.getSettings().then(({ autoRecordMeetings }) => {
+        if (!active || sync.current.saved !== notified || autoRecordMeetings === notified.autoRecordMeetings) return;
+        rememberSavedSettings({ ...notified, autoRecordMeetings });
+        if (!sync.current.editedAuto) setSettings((shown) => shown && { ...shown, autoRecordMeetings });
+      }).catch(() => undefined);
+    };
 
     const load = async () => {
       // 購読の登録前に切り替えた値も読み込めるように、登録の完了を待つ。
@@ -134,22 +144,13 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
         // 古い表示のまま保存してトレイの変更を元に戻さないよう、変更項目だけ反映する。
         // トレイから変更できる設定を増やすときは、ここにも追加する。
         trayAutoRecord = autoRecordMeetings;
-        editedAuto.current = false;
-        const before = saved.current;
+        sync.current.editedAuto = false;
+        const before = sync.current.saved;
         if (!before) return;
         const notified = { ...before, autoRecordMeetings };
         rememberSavedSettings(notified);
         setSettings((shown) => shown && { ...shown, autoRecordMeetings });
-        // 保存完了より遅れて届いた通知は、現在の保存値で確かめる。
-        if (pendingWrites.has(backend) || reloading.current) return;
-        void backend.getSettings().then((stored) => {
-          if (!active || saved.current !== notified || stored.autoRecordMeetings === autoRecordMeetings) return;
-          const confirmed = { ...notified, autoRecordMeetings: stored.autoRecordMeetings };
-          rememberSavedSettings(confirmed);
-          if (!editedAuto.current) {
-            setSettings((shown) => shown && { ...shown, autoRecordMeetings: confirmed.autoRecordMeetings });
-          }
-        }).catch(() => undefined);
+        if (!pendingWrites.has(backend) && !sync.current.reloading) confirmAuto(notified);
       });
       if (!active) return unsubscribe();
 
@@ -159,19 +160,18 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
         const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
         if (!active || (!refresh && refreshing)) return;
         const next = { ...stored, autoRecordMeetings: trayAutoRecord ?? stored.autoRecordMeetings };
-        const before = saved.current;
+        const before = sync.current.saved;
         rememberSavedSettings(next);
         const provider = next.transcriptionProvider;
-        const draft = modelDrafts.current[provider];
-        const keepDraft = draft !== undefined &&
-          (before?.transcriptionProvider !== provider || draft !== before.transcriptionModel);
-        if (!keepDraft) modelDrafts.current[provider] = next.transcriptionModel;
-        const keepAuto = editedAuto.current;
+        const draft = sync.current.models[provider];
+        const model = draft?.edited ? draft : { value: next.transcriptionModel, edited: false };
+        sync.current.models[provider] = model;
+        const keepAuto = sync.current.editedAuto;
         setSettings((shown) => {
           if (!shown || !before) return next;
           const merged = mergeSavedSettings(before, next, shown, keepAuto);
           if (!keepAuto) merged.autoRecordMeetings = next.autoRecordMeetings;
-          if (keepDraft && merged.transcriptionProvider === provider) merged.transcriptionModel = draft;
+          if (merged.transcriptionProvider === provider) merged.transcriptionModel = model.value;
           return merged;
         });
         setKeys((current) => refresh ? status : current ?? status);
@@ -184,10 +184,15 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       await previousWrite.catch(() => undefined);
       if (!active) return;
       refreshing = true;
+      sync.current.reloading = true;
       try {
         await read(true);
       } finally {
-        if (active) setSaving(null);
+        sync.current.reloading = false;
+        if (active) {
+          if (trayAutoRecord !== undefined && sync.current.saved) confirmAuto(sync.current.saved);
+          setSaving(null);
+        }
       }
     };
 
@@ -205,7 +210,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     else showFailure();
     void load().catch((err) => {
       if (!active) return;
-      if (!saved.current) {
+      if (!sync.current.saved) {
         unsubscribe?.();
         unsubscribe = undefined;
       }
@@ -233,11 +238,10 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const changeTranscriptionProvider = (next: TranscriptionProvider) => {
     setSettings((prev) => {
       if (!prev) return prev;
-      modelDrafts.current[prev.transcriptionProvider] = prev.transcriptionModel;
       return {
         ...prev,
         transcriptionProvider: next,
-        transcriptionModel: modelDrafts.current[next] ?? (
+        transcriptionModel: sync.current.models[next]?.value ?? (
           next === "openai" ? TRANSCRIPTION_MODEL : next === "openrouter" ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL : ""
         ),
       };
@@ -245,22 +249,20 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   };
 
   const updateTranscriptionModel = (value: string) => {
-    setSettings((prev) => {
-      if (!prev) return prev;
-      modelDrafts.current[prev.transcriptionProvider] = value;
-      return { ...prev, transcriptionModel: value };
-    });
+    if (!settings) return;
+    sync.current.models[settings.transcriptionProvider] = { value, edited: true };
+    update("transcriptionModel", value);
   };
 
   const reloadSavedState = async (applyAuto = false) => {
-    reloading.current = true;
+    sync.current.reloading = true;
     while (true) {
-      const before = saved.current;
+      const before = sync.current.saved;
       const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
       // トレイで設定が変わった場合は、その変更後の設定を読み直す。
-      if (saved.current !== before) continue;
+      if (sync.current.saved !== before) continue;
       rememberSavedSettings(stored);
-      if (applyAuto && !editedAuto.current) {
+      if (applyAuto && !sync.current.editedAuto) {
         setSettings((shown) => shown && { ...shown, autoRecordMeetings: stored.autoRecordMeetings });
       }
       setKeys(status);
@@ -273,17 +275,17 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const save = async () => {
     if (!settings || saving) return;
     setSaving("settings");
-    editedAuto.current = false;
-    const before = saved.current;
+    sync.current.editedAuto = false;
+    const before = sync.current.saved;
     try {
       const changed = settings.autoRecordMeetings !== savedSettings?.autoRecordMeetings;
       const { deletedCustomKey, ...stored } = await trackWrite(backend, backend.saveSettings(settings, changed));
       if (!mounted.current) return;
-      const trayChanged = saved.current !== before;
+      const trayChanged = sync.current.saved !== before;
       rememberSavedSettings(stored);
       const provider = settings.transcriptionProvider;
-      if ((modelDrafts.current[provider] ?? settings.transcriptionModel) === settings.transcriptionModel) {
-        modelDrafts.current[provider] = stored.transcriptionModel;
+      if ((sync.current.models[provider]?.value ?? settings.transcriptionModel) === settings.transcriptionModel) {
+        sync.current.models[provider] = { value: stored.transcriptionModel, edited: false };
       }
       setSettings((shown) => shown && mergeSavedSettings(settings, stored, shown, trayChanged));
       if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
@@ -299,7 +301,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       setMessage(unseenErrors.get(backend) ?? { kind: "error", text: errorMessage(err) });
       await reloadSavedState().catch(() => undefined);
     } finally {
-      reloading.current = false;
+      sync.current.reloading = false;
       setSaving(null);
     }
   };
@@ -520,7 +522,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                 <MeetingDetectionSection
                   settings={settings}
                   onAutoRecordChange={(value) => {
-                    editedAuto.current = true;
+                    sync.current.editedAuto = true;
                     update("autoRecordMeetings", value);
                   }}
                   onLaunchChange={(value) => update("launchAtLogin", value)}
