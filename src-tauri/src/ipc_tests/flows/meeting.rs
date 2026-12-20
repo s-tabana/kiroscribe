@@ -2593,7 +2593,7 @@ fn auth_error_during_finishing_keeps_manual_recording_without_error_popup() {
 // [POP-016][MTG-010][MTG-011][MTG-019][MTG-064][LOG-005]
 #[test]
 fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfirm_same_meeting() {
-    use crate::meeting_watch::{expire_pending_confirm, CONFIRM_TIMEOUT_MS};
+    use crate::meeting_watch::{expire_pending_confirm, expire_pending_confirm_at, CONFIRM_TIMEOUT_MS};
     use kiroscribe_core::slack_log::SlackLineKind;
 
     let h = Harness::new();
@@ -2753,8 +2753,8 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
         .state::<crate::meeting_watch::MeetingState>()
         .pending_confirm_asked_at()
         .expect("確認の開始時刻");
-    assert!(!expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS - 1));
-    assert!(expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS));
+    assert!(!expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS - 1)));
+    assert!(expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS)));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
@@ -2780,7 +2780,7 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
 #[test]
 fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_before_timeout() {
     use crate::meeting_watch::{
-        expire_pending_confirm, expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS,
+        expire_pending_confirm, expire_pending_confirm_at, expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS,
     };
 
     let h = Harness::new();
@@ -2872,9 +2872,9 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
         .state::<crate::meeting_watch::MeetingState>()
         .pending_confirm_asked_at()
         .expect("確認を出した時刻");
-    assert!(!expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS - 1));
+    assert!(!expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS - 1)));
     assert_eq!(h.popup()["kind"], "confirmStart");
-    assert!(expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS));
+    assert!(expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS)));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")

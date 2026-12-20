@@ -351,11 +351,11 @@ impl MeetingState {
     }
 
     #[cfg(all(test, feature = "e2e"))]
-    pub(crate) fn pending_confirm_asked_at(&self) -> Option<i64> {
+    pub(crate) fn pending_confirm_asked_at(&self) -> Option<Moment> {
         self.pending_start
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .map(|pending| pending.asked_at.wall_ms)
+            .map(|pending| pending.asked_at)
     }
 
     fn set_deferred_start(&self, deferred: DeferredStart) {
@@ -597,10 +597,15 @@ fn withdraw_expired_confirm(app: &AppHandle, request_id: u64) {
 /// テスト用の同期更新（`handle_at` を直接呼ぶ結合テストで、キューを通さずに期限切れの確認を取り下げる）。
 #[cfg(all(test, feature = "e2e"))]
 pub(crate) fn expire_pending_confirm(app: &AppHandle, now: i64) -> bool {
+    expire_pending_confirm_at(app, Moment::simulated(now, now))
+}
+
+#[cfg(all(test, feature = "e2e"))]
+pub(crate) fn expire_pending_confirm_at(app: &AppHandle, now: Moment) -> bool {
     let Some(state) = app.try_state::<MeetingState>() else {
         return false;
     };
-    let Some(request_id) = state.expired_pending_confirm_id(Moment::simulated(now, now)) else {
+    let Some(request_id) = state.expired_pending_confirm_id(now) else {
         return false;
     };
     withdraw_expired_confirm(app, request_id);

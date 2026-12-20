@@ -123,8 +123,9 @@ impl ActiveRecording {
     }
 
     fn status_for_event(&mut self, now: Moment) -> RecordingStatus {
-        self.notified_since = self.time.running_since(now);
-        self.snapshot(now)
+        let status = self.snapshot(now);
+        self.notified_since = status.running_since;
+        status
     }
 
     // 時計の読み取りと丸めによる差だけなら、直近の通知と同じ起点を使う。
@@ -991,10 +992,11 @@ async fn start_inner(
             language: safe_language(&settings.language),
         },
     );
+    let started = Moment::now();
     let mut recording = ActiveRecording {
         note_id,
         session,
-        time: RecordingTime::start(Moment::now()),
+        time: RecordingTime::start(started),
         notified_since: None,
         auto,
         silence,
@@ -1007,7 +1009,7 @@ async fn start_inner(
         #[cfg(all(test, feature = "e2e"))]
         sink: sink_for_test,
     };
-    let status = recording.status_for_event(Moment::now());
+    let status = recording.status_for_event(started);
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
     let companion_handle = Arc::clone(&recording.companion);
@@ -1091,7 +1093,7 @@ pub async fn resume_recording(
             note_id: SafeNoteId::from_raw(&recording.note_id),
         },
     );
-    let status = recording.status_for_event(Moment::now());
+    let status = recording.status_for_event(now);
     emit_status(&app, &status);
     drop(active);
     if let Some(snapshot) = companion_snapshot {
