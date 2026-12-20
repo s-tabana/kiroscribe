@@ -706,13 +706,13 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
 
     // 1. 503 を 1 回返した後に 200 で回復し、次の区間も順番どおり処理される
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
+    let transcription = Mock::given(method("POST"))
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([503])),
             ok_count: AtomicUsize::new(0),
         })
-        .mount(&server)
+        .mount_as_scoped(&server)
         .await;
     let transcriber = Arc::new(
         OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
@@ -724,7 +724,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(transcription.received_requests().await.len(), 3);
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。", "発話2。"]);
     assert!(sink.errors.lock().unwrap().is_empty());
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
@@ -740,13 +740,13 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
 
     // 2. 上限（4 回）まで 503 が続くと失敗を知らせ、次の区間は続けて文字起こしする
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
+    let transcription = Mock::given(method("POST"))
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([503, 503, 503, 503])),
             ok_count: AtomicUsize::new(0),
         })
-        .mount(&server)
+        .mount_as_scoped(&server)
         .await;
     let transcriber = Arc::new(
         OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
@@ -758,7 +758,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert_eq!(transcription.received_requests().await.len(), 5);
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。"]);
     assert_eq!(sink.errors.lock().unwrap().len(), 1);
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
@@ -782,13 +782,13 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
 
     // 3. 401 は再試行せず、認証エラーとして 1 回だけ知らせて後続を送らない
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
+    let transcription = Mock::given(method("POST"))
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([401, 401])),
             ok_count: AtomicUsize::new(0),
         })
-        .mount(&server)
+        .mount_as_scoped(&server)
         .await;
     let transcriber = Arc::new(
         OpenAiTranscriber::new("sk-bad", "gpt-transcribe", "ja").with_base_url(&server.uri()),
@@ -800,7 +800,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(transcription.received_requests().await.len(), 1);
     assert!(sink.transcripts.lock().unwrap().is_empty());
     assert!(sink.errors.lock().unwrap().is_empty());
     assert_eq!(sink.auth_errors.lock().unwrap().len(), 1);
@@ -847,12 +847,12 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     }
 
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
+    let transcription = Mock::given(method("POST"))
         .and(path("/audio/transcriptions"))
         .respond_with(FailOnceThenOk {
             statuses: Mutex::new(VecDeque::from([503])),
         })
-        .mount(&server)
+        .mount_as_scoped(&server)
         .await;
 
     let or_settings = Settings {
@@ -875,7 +875,7 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     run_transcription_worker(rx, transcriber, sink.clone(), fast()).await;
 
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["回復した発話。"]);
-    let requests = server.received_requests().await.unwrap();
+    let requests = transcription.received_requests().await;
     assert_eq!(requests.len(), 2);
     for req in &requests {
         assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-or-v1-OPENROUTER");

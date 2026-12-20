@@ -21,7 +21,7 @@ use crate::error::{
     AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
 };
 use crate::retry::{retry_async_with_attempt, RetryPolicy};
-use crate::time::{now_ms, CaptureClock};
+use crate::time::CaptureClock;
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
 
@@ -214,6 +214,8 @@ impl TranscriptObservation {
 
 /// 実時間より音声が遅れたとみなす差。これを超えたら無音を補う。
 const GAP_TOLERANCE_MS: i64 = 500;
+/// 背景雑音の推定に使う 100 フレーム（各 30 ミリ秒）を超えたら区切り直す。
+const LONG_GAP_MS: i64 = 3_000;
 const LEVEL_INTERVAL_SAMPLES: usize = (TARGET_SAMPLE_RATE / 10) as usize;
 
 /// 1 つの音源（マイクまたはシステム音声）の加工を担う。
@@ -261,7 +263,7 @@ impl SourceProcessor {
     }
 
     /// 音声が届かない間も時計を確認する。無音の補完は次の取り込みまで待つ。
-    pub(crate) fn observe_idle(&mut self, now: i64) {
+    fn observe_idle(&mut self, now: i64) {
         self.clock.observe(now);
     }
 
@@ -291,15 +293,32 @@ impl SourceProcessor {
             captured_at - frame_ms
         });
 
-        // 音声が届かなかった時間（ループバックは無音のあいだデータが来ない）を無音で埋め、
-        // 発話の時刻が実時間とずれないようにする
+        // ループバックでは、無音の間は音声が届かない。
         let audio_end_ms = base + self.samples_to_ms(self.input_samples) + frame_ms;
         let gap = captured_at - audio_end_ms;
-        if gap > GAP_TOLERANCE_MS {
+        if gap > LONG_GAP_MS {
+            self.restart_after_gap(captured_at - frame_ms, base);
+        } else if gap > GAP_TOLERANCE_MS {
             let missing = (gap as u64 * self.input_rate as u64 / 1000) as usize;
             self.feed(&vec![0.0; missing]);
         }
         self.feed(samples);
+    }
+
+    fn restart_after_gap(&mut self, frame_start: i64, base: i64) {
+        for chunk in self.chunker.push(&self.resampler.drain_tail()) {
+            self.send(chunk);
+        }
+        if let Some(chunk) = self.chunker.finish_before_gap() {
+            self.send(chunk);
+        }
+        self.resampler.reset();
+        let prefix_ms = self.chunker.reset_after_gap(frame_start - base);
+        self.base_ms = Some(frame_start - prefix_ms);
+        self.input_samples = (prefix_ms as u64 * u64::from(self.input_rate)).div_ceil(1000);
+        self.level_sum = 0.0;
+        self.level_count = 0;
+        self.sink.on_level(self.speaker, 0.0);
     }
 
     fn feed(&mut self, samples: &[f32]) {
@@ -362,18 +381,31 @@ impl SourceProcessor {
 pub fn spawn_source_thread(
     mut processor: SourceProcessor,
     frames: std::sync::mpsc::Receiver<AudioFrame>,
+    capture_start: i64,
+    interval: std::time::Duration,
+    now: impl Fn() -> i64 + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let name = format!("kiroscribe-audio-{}", processor.speaker.as_str());
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
-            use std::time::Duration;
+            processor.observe_idle(capture_start);
+            let mut received_audio = false;
 
             loop {
-                match frames.recv_timeout(Duration::from_millis(250)) {
-                    Ok(frame) => processor.process(&frame),
-                    Err(RecvTimeoutError::Timeout) => processor.observe_idle(now_ms()),
+                match frames.recv_timeout(interval) {
+                    Ok(frame) => {
+                        processor.process(&frame);
+                        received_audio = true;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        processor.observe_idle(now());
+                        if received_audio {
+                            processor.sink.on_level(processor.speaker, 0.0);
+                            received_audio = false;
+                        }
+                    }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -671,6 +703,140 @@ mod tests {
                 jobs.push(job);
             }
             jobs
+        }
+    }
+
+    // [TRN-006][REC-012]
+    #[test]
+    fn two_hours_without_frames_do_not_delay_the_next_frame() {
+        let mut h = harness(Speaker::Them);
+        h.play(&tone(1.5));
+        h.idle(3_600_000);
+        h.idle(-30_000);
+        h.idle(3_600_000);
+        let start = std::time::Instant::now();
+        h.play(&tone(0.01));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(h.sink.levels.lock().unwrap().len() < 20);
+        h.play(&tone(1.2));
+        h.processor.finish();
+        let jobs = h.drain_jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].started_at, T0);
+        assert_eq!(jobs[1].started_at, T0 + 7_201_200);
+        assert_eq!(jobs[1].ended_at, T0 + 7_202_710);
+    }
+
+    // [TRN-006][REC-012]
+    #[test]
+    fn idle_thread_observes_rollback_and_keeps_the_next_utterance() {
+        let Harness {
+            processor,
+            sink,
+            mut jobs,
+            ..
+        } = harness(Speaker::Them);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tick, observed) = std::sync::mpsc::channel();
+        tx.send(AudioFrame {
+            captured_at: T0 + 1_500,
+            samples: tone(1.5),
+        })
+        .unwrap();
+        let clock = Arc::new(AtomicI64::new(T0 + 21_500));
+        let idle = clock.clone();
+        let thread = spawn_source_thread(processor, rx, T0, Duration::from_millis(1), move || {
+            let now = idle.load(Ordering::SeqCst);
+            tick.send(now).unwrap();
+            now
+        });
+
+        // 次の読み取りまで待ち、前の時刻が処理されたことを確認する。
+        let wait_for = |time| {
+            while observed.recv_timeout(Duration::from_secs(5)).unwrap() != time {}
+        };
+        wait_for(T0 + 21_500);
+        clock.store(T0 - 8_500, Ordering::SeqCst);
+        wait_for(T0 - 8_500);
+        assert_eq!(
+            sink.levels.lock().unwrap().last(),
+            Some(&(Speaker::Them, 0.0))
+        );
+        tx.send(AudioFrame {
+            captured_at: T0 - 7_300,
+            samples: tone(1.2),
+        })
+        .unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert_eq!(jobs.try_recv().unwrap().started_at, T0);
+        let second = jobs.try_recv().unwrap();
+        // 21,500 ミリ秒を含む判定フレームの先頭から、語頭の余白を引く。
+        assert_eq!(second.started_at, T0 + 21_500 / 30 * 30 - 300);
+        assert_eq!(second.ended_at, T0 + 22_700);
+        assert!(jobs.is_empty());
+    }
+
+    // [TRN-006]
+    #[test]
+    fn both_sources_use_the_recording_start_before_the_first_frame() {
+        let first = |speaker, time| {
+            let Harness {
+                processor,
+                mut jobs,
+                ..
+            } = harness(speaker);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(AudioFrame {
+                captured_at: time,
+                samples: tone(0.01),
+            })
+            .unwrap();
+            tx.send(AudioFrame {
+                captured_at: time + 1_200,
+                samples: tone(1.2),
+            })
+            .unwrap();
+            drop(tx);
+            spawn_source_thread(processor, rx, T0, crate::session::IDLE_INTERVAL, || T0)
+                .join()
+                .unwrap();
+            jobs.try_recv().unwrap().started_at
+        };
+        let mic = first(Speaker::Me, T0);
+        let system = first(Speaker::Them, T0 - 30_000);
+        assert_eq!(mic, T0 - 10);
+        assert_eq!(system, mic);
+    }
+
+    // [TRN-006][TRN-005]
+    #[test]
+    fn gap_boundary_preserves_timestamps_and_wav() {
+        for gap in [500, 2_990, 3_000, 3_010, 60_000] {
+            let record = |fill| {
+                let mut h = harness_with_rate(Speaker::Them, TARGET_SAMPLE_RATE);
+                h.play(&tone(1.5));
+                if fill {
+                    if gap > 500 {
+                        h.play(&silence(gap as f32 / 1000.0));
+                    }
+                } else {
+                    h.idle(gap);
+                }
+                h.play(&tone(1.2));
+                h.processor.finish();
+                h.drain_jobs()
+            };
+            let expected = record(true);
+            let actual = record(false);
+            assert_eq!(actual.len(), if gap == 500 { 1 } else { 2 });
+            assert_eq!(actual.len(), expected.len());
+            for (job, reference) in actual.iter().zip(expected) {
+                assert_eq!(job.started_at, reference.started_at, "{gap} ms");
+                assert_eq!(job.ended_at, reference.ended_at, "{gap} ms");
+                assert_eq!(job.continues_utterance, reference.continues_utterance);
+                assert!(job.wav == reference.wav, "{gap} ms");
+            }
         }
     }
 

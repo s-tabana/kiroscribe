@@ -57,3 +57,13 @@ fn a_five_second_rollback_keeps_three_recorded_seconds() {
     time.pause(8_000);
     assert_eq!(time.elapsed_ms(10_000), 3_000);
 }
+
+// [TRN-006]
+#[test]
+fn capture_clock_counts_subsecond_rollbacks() {
+    let mut clock = CaptureClock::default();
+    assert_eq!(clock.observe(10_000), 10_000);
+    assert_eq!(clock.observe(9_000), 10_000);
+    assert_eq!(clock.observe(8_999), 10_000);
+    assert_eq!(clock.observe(9_249), 10_250);
+}

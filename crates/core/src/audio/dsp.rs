@@ -118,6 +118,18 @@ impl Resampler {
         out
     }
 
+    /// 長い無音の前に、フィルターに残った語尾を取り出す。
+    pub(crate) fn drain_tail(&mut self) -> Vec<f32> {
+        if self.is_passthrough() {
+            return Vec::new();
+        }
+        for _ in 0..self.taps.len() {
+            let filtered = self.low_pass(0.0);
+            self.pending.push(filtered);
+        }
+        self.process(&[])
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0.0;
         self.pending.clear();

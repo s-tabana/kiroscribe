@@ -905,11 +905,11 @@ mod tests {
         for body in [html_body, missing_text_body] {
             for (provider, expected_service, expected_service_str, expected_message) in cases {
                 let server = MockServer::start().await;
-                Mock::given(method("POST"))
+                let transcription = Mock::given(method("POST"))
                     .and(path("/audio/transcriptions"))
                     .respond_with(ResponseTemplate::new(200).set_body_string(body))
                     .expect(1)
-                    .mount(&server)
+                    .mount_as_scoped(&server)
                     .await;
 
                 let transcriber = match provider {
@@ -943,7 +943,7 @@ mod tests {
                 .unwrap_err();
 
                 assert!(!is_retryable(&err), "{provider:?}");
-                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                assert_eq!(transcription.received_requests().await.len(), 1);
 
                 let message = err.to_string();
                 assert_eq!(message, expected_message, "{provider:?}");

@@ -231,6 +231,33 @@ impl Chunker {
         })
     }
 
+    /// 長い無音のうち、直前の発話を区切る分だけを処理する。
+    pub(crate) fn finish_before_gap(&mut self) -> Option<Chunk> {
+        let mut frame = std::mem::take(&mut self.partial);
+        while !frame.is_empty() || self.in_speech {
+            frame.resize(self.frame_len, 0.0);
+            if let Some(chunk) = self.process_frame(&frame) {
+                return Some(chunk);
+            }
+            frame.clear();
+        }
+        None
+    }
+
+    /// 語頭の余白と判定中のフレームを復元し、先頭に補った長さを返す。
+    pub(crate) fn reset_after_gap(&mut self, elapsed_ms: i64) -> i64 {
+        self.reset();
+        self.recent_levels.clear();
+        self.recent_levels.resize(self.cfg.noise_window_frames, 0.0);
+        self.recent_index = 0;
+        let partial_ms = (elapsed_ms % i64::from(self.cfg.frame_ms)) as u32;
+        self.partial.resize(self.ms_to_samples(partial_ms), 0.0);
+        self.current
+            .resize(self.ms_to_samples(self.cfg.preroll_ms), 0.0);
+        self.consumed = self.current.len() as u64;
+        i64::from(self.cfg.preroll_ms + partial_ms)
+    }
+
     /// 録音停止・一時停止時に、途中の発話を確定させる。
     pub fn flush(&mut self) -> Option<Chunk> {
         let partial = std::mem::take(&mut self.partial);

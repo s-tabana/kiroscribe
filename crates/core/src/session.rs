@@ -12,6 +12,8 @@ use crate::retry::RetryPolicy;
 use crate::transcribe::Transcribe;
 use crate::transcript::Speaker;
 
+pub(crate) const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
     pub mic_device_id: Option<String>,
@@ -65,15 +67,20 @@ impl RecordingSession {
         let mut speakers = Vec::new();
         for source in sources {
             let (job_tx, job_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut processor = SourceProcessor::new(
+            let processor = SourceProcessor::new(
                 source.speaker,
                 source.sample_rate,
                 paused.clone(),
                 job_tx,
                 sink.clone(),
             );
-            processor.observe_idle(capture_start);
-            processor_threads.push(spawn_source_thread(processor, source.frames));
+            processor_threads.push(spawn_source_thread(
+                processor,
+                source.frames,
+                capture_start,
+                IDLE_INTERVAL,
+                crate::time::now_ms,
+            ));
             workers.push(runtime.spawn(run_transcription_worker_shared(
                 job_rx,
                 transcriber.clone(),
@@ -194,6 +201,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::finish_session_handles;
+
+    // [TRN-006]
+    #[test]
+    fn recording_checks_the_clock_every_quarter_second() {
+        assert_eq!(super::IDLE_INTERVAL, Duration::from_millis(250));
+    }
 
     /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば true を返し、完了した処理の結果が残る。
     // [TRY-012]

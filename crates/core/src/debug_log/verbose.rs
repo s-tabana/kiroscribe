@@ -173,6 +173,25 @@ mod tests {
 
     // [LOG-010]
     #[test]
+    fn periodic_checkpoint_saves_remaining_time_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let start = now_ms();
+        log.set_verbose_at(&db, true, || start).unwrap();
+        // 先に半日後を観測し、定期保存時に時計が戻るようにする。
+        log.verbose_until(start + VERBOSE_MS / 2);
+        assert!(log.needs_verbose_checkpoint());
+        log.checkpoint_verbose(&db).unwrap();
+        let until = db.get_value(UNTIL_KEY).unwrap().unwrap();
+        assert_eq!(
+            db.get_value(REMAINING_KEY).unwrap().unwrap(),
+            format!("{until}:{}", VERBOSE_MS / 2)
+        );
+    }
+
+    // [LOG-010]
+    #[test]
     fn verbose_restart_preserves_remaining_and_counts_time_while_closed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();

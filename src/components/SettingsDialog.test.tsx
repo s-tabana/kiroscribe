@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -10,7 +10,7 @@ import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
 import { DEFAULT_SETTINGS } from "../lib/types";
-import type { LogSubmission, Settings } from "../lib/types";
+import type { DebugLogStatus, LogSubmission, Settings } from "../lib/types";
 
 function setup(settings: Partial<Settings> = {}) {
   const backend = createMemoryBackend({ settings });
@@ -22,7 +22,7 @@ function setup(settings: Partial<Settings> = {}) {
 }
 
 function openSettingsDialog(backend: MemoryBackend, onClose: () => void = () => {}) {
-  render(
+  return render(
     <BackendContext.Provider value={backend}>
       <SettingsDialogWithUpdater onClose={onClose} />
     </BackendContext.Provider>,
@@ -472,7 +472,9 @@ describe("SettingsDialog: デバッグ用のログ", () => {
       .mockResolvedValue({ verboseUntil: null });
     vi.useFakeTimers();
     try {
-      await act(async () => openSettingsDialog(backend));
+      await act(async () => {
+        openSettingsDialog(backend);
+      });
       expect(screen.getByText(/11\/27 10:00 まで/)).toBeInTheDocument();
       await act(async () => vi.advanceTimersByTimeAsync(2000));
       expect(screen.getByText(/11\/27 9:50 まで/)).toBeInTheDocument();
@@ -481,6 +483,98 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("[LOG-010] 詳しい記録の期限の再読み込み", () => {
+    const until = new Date(2026, 10, 27, 10, 0).getTime();
+    const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function open(verboseUntil: number | null = until) {
+      const backend = createMemoryBackend();
+      const read = vi.spyOn(backend, "getDebugLogStatus").mockResolvedValue({ verboseUntil });
+      const write = vi.spyOn(backend, "setDebugVerbose");
+      let view!: ReturnType<typeof render>;
+      await act(async () => {
+        view = openSettingsDialog(backend);
+      });
+      const check = screen.getByRole("checkbox", { name: /詳しい記録を残す/ });
+      return { read, write, check, unmount: view.unmount };
+    }
+
+    function pendingStatus() {
+      let resolve!: (status: DebugLogStatus) => void;
+      const promise = new Promise<DebugLogStatus>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    }
+
+    it("2秒ごとに読み直し、閉じると停止する", async () => {
+      const { read, unmount } = await open();
+      await advance(10_000);
+      expect(read).toHaveBeenCalledTimes(6);
+      unmount();
+      await advance(20_000);
+      expect(read).toHaveBeenCalledTimes(6);
+    });
+
+    it("オフの間は初回だけ読み込む", async () => {
+      const { read } = await open(null);
+      await advance(20_000);
+      expect(read).toHaveBeenCalledOnce();
+    });
+
+    it("オフにした後に古い応答が届いてもオンに戻らない", async () => {
+      const { read, write, check } = await open();
+      const old = pendingStatus();
+      read.mockReturnValueOnce(old.promise);
+      await advance(2000);
+      expect(read).toHaveBeenCalledTimes(2);
+      write.mockResolvedValue({ verboseUntil: null });
+      await act(async () => {
+        fireEvent.click(check);
+      });
+      expect(check).not.toBeChecked();
+      await act(async () => old.resolve({ verboseUntil: until }));
+      expect(check).not.toBeChecked();
+      await advance(5000);
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+
+    it("切り替え中は古い応答を反映せず、読み直しも止める", async () => {
+      const { read, write, check } = await open();
+      const old = pendingStatus();
+      const change = pendingStatus();
+      read.mockReturnValueOnce(old.promise);
+      await advance(2000);
+      write.mockReturnValueOnce(change.promise);
+      fireEvent.click(check);
+      await act(async () => old.resolve({ verboseUntil: null }));
+      expect(check).toBeChecked();
+      expect(check).toBeDisabled();
+      await advance(10_000);
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => change.resolve({ verboseUntil: null }));
+      expect(check).not.toBeChecked();
+      expect(check).toBeEnabled();
+    });
+
+    it("失敗したら前の期限を残し、次に成功したときに更新する", async () => {
+      const { read } = await open();
+      read.mockRejectedValueOnce(new Error("読み込み失敗"));
+      await advance(2000);
+      expect(screen.getByText(/11\/27 10:00 まで/)).toBeInTheDocument();
+      read.mockResolvedValue({ verboseUntil: until - 600_000 });
+      await advance(2000);
+      expect(screen.getByText(/11\/27 9:50 まで/)).toBeInTheDocument();
+    });
   });
 
   it("[LOG-010] 切り替えの途中は、次の切り替えを受け付けない", async () => {
