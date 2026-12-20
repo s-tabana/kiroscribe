@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import type { PopupPayload } from "../lib/types";
-import { elapsedMs, formatElapsed } from "../lib/elapsed";
+import { formatElapsed } from "../lib/elapsed";
 import { displayTitle } from "../lib/notes";
-import { useNow } from "../hooks/useNow";
+import { useRecordingElapsed, useRemaining } from "../hooks/useRecordingTime";
 import { useRecordingStatus } from "../hooks/useRecordingStatus";
 import { CloseIcon, LogoMark, SparklesIcon, StopIcon } from "./icons";
 
@@ -29,7 +29,8 @@ export function MeetingPopup() {
   const [stoppedHere, setStoppedHere] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status] = useRecordingStatus(backend);
-  const now = useNow(payload?.kind === "recording" || payload?.kind === "confirmEnd");
+  const elapsed = useRecordingElapsed(status);
+  const remaining = useRemaining(payload?.kind === "confirmEnd" ? payload.deadline : null);
   /** このポップアップが自分で出した仕上げ中の表示（本体からの知らせで入れ替わったら、あとから上書きしない） */
   const localFinishing = useRef<PopupPayload | null>(null);
 
@@ -202,7 +203,7 @@ export function MeetingPopup() {
           <p className="popup-message">
             <span className="rec-dot is-live" aria-hidden="true" />
             自動で録音・文字起こしを始めました
-            {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsedMs(status, now))}</strong>}
+            {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsed)}</strong>}
             {payload.captureOnly && <span>通話を抜けたら停止を押してください</span>}
           </p>
           <div className="popup-actions">
@@ -252,7 +253,7 @@ export function MeetingPopup() {
           <p className="popup-message">
             <strong>会議は終わりましたか？</strong>
             <span>
-              <span role="timer">{formatElapsed(Math.max(0, payload.deadline - now))}</span> 後に止めて保存します
+              <span role="timer">{formatElapsed(remaining)}</span> 後に止めて保存します
             </span>
           </p>
           <div className="popup-actions">

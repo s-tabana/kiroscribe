@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import { companionCopyText, COMPANION_SOURCE_LABEL } from "../lib/companion";
-import { elapsedMs, formatElapsed } from "../lib/elapsed";
+import { formatElapsed } from "../lib/elapsed";
 import type { CompanionResult, CompanionWindowPayload } from "../lib/types";
-import { useNow } from "../hooks/useNow";
+import { useRecordingElapsed } from "../hooks/useRecordingTime";
 import { useRecordingStatus } from "../hooks/useRecordingStatus";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, LogoMark } from "./icons";
 
@@ -43,7 +43,7 @@ export function CompanionWindow() {
 
   const [recordingStatus] = useRecordingStatus(backend);
   const isExpanded = payload?.mode === "expanded";
-  const now = useNow(isExpanded);
+  const elapsed = useRecordingElapsed(recordingStatus);
 
   const mountedRef = useRef(true);
   const lastNoteIdRef = useRef<string | null>(null);
@@ -360,7 +360,7 @@ export function CompanionWindow() {
         {recordingThis && (
           <span className="cw-timer" role="timer">
             <span className="rec-dot" aria-hidden="true" />
-            {formatElapsed(elapsedMs(recordingStatus, now))}
+            {formatElapsed(elapsed)}
           </span>
         )}
         <button

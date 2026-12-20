@@ -28,7 +28,7 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(TICK).await;
-            tick(&app, now_ms()).await;
+            tick_with_clock(&app, now_ms).await;
         }
     });
 }
@@ -43,7 +43,12 @@ fn note_title(app: &AppHandle, note_id: &str) -> String {
 
 /// 1 回ぶん進める。`now_ms` は、いまの時刻（テストでは先の時刻を渡す）。
 /// 確認を出す・取り下げる・止め始めるのは、録音のロックの中で行う（その間に止めた・答えた録音を取り違えないように）。
+#[cfg(all(test, feature = "e2e"))]
 pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
+    tick_with_clock(app, || now_ms).await;
+}
+
+async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> i64) {
     let meeting_detected = app.state::<MeetingState>().current_meeting().is_some();
     let on_step = |step: &CheckStep| match step.action {
         CheckAction::Ask(_) => ask(app, step),
@@ -57,7 +62,7 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
         ),
         CheckAction::Withdraw => withdraw_confirm_end(app, &step.note_id, step.auto.map(MeetingApp::label)),
     };
-    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, now_ms, on_step).await else {
+    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, clock, on_step).await else {
         return;
     };
     crate::debug::record(
@@ -126,7 +131,7 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
                 keep: true,
             },
         );
-        match recorder.keep(&note_id, deadline, now_ms(), withdraw).await {
+        match recorder.keep(&note_id, deadline, withdraw).await {
             Answer::Applied(()) => return Ok(()),
             Answer::Stale { note_busy } => note_busy,
         }

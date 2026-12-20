@@ -491,3 +491,21 @@ fn auth_error_during_check_finishing_shows_error_for_auto_and_stopped_for_manual
         })
     );
 }
+
+// [REC-025][POP-014]
+#[test]
+fn rollback_accepts_both_answers_to_the_original_question() {
+    for keep in [true, false] {
+        let h = Harness::new();
+        let note = h.note("打ち合わせ", "");
+        h.ok("start_recording", json!({ "noteId": note }));
+        let now = now_ms() + 61 * MIN;
+        h.check_at(now);
+        let deadline = h.deadline();
+        h.check_at(now + MIN);
+        h.check_at(now - 9 * MIN);
+        assert_eq!(h.answer_to(&note, deadline, keep), Value::Null);
+        assert_eq!(h.recording_state(), if keep { "recording" } else { "idle" });
+        assert_ne!(h.popup()["kind"], "confirmEnd");
+    }
+}

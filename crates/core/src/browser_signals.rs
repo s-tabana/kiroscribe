@@ -365,6 +365,23 @@ struct FrameState {
     mic_count: u64,
     connection_count: u64,
     notified_at_ms: i64,
+    /// 通知の有効期間を測る起点。記録にはホストの受信時刻を残す。
+    since_ms: i64,
+}
+
+impl FrameState {
+    fn advance(&mut self, previous: i64, now: i64) {
+        if now < previous {
+            let age = previous.saturating_sub(self.since_ms).max(0);
+            self.since_ms = now.saturating_sub(age);
+        } else if self.since_ms > now {
+            // 調査開始後に追記された通知は、次の調査でも未来のときだけ補正する。
+            self.since_ms = previous;
+        }
+        if self.since_ms != self.notified_at_ms && now.saturating_sub(self.since_ms) > STALE_MS {
+            self.mic_count = 0;
+        }
+    }
 }
 
 struct ParsedLine {
@@ -431,6 +448,7 @@ impl BrowserSignals {
                         mic_count: 0,
                         connection_count: 0,
                         notified_at_ms: parsed.received_at_ms,
+                        since_ms: parsed.received_at_ms,
                     },
                 );
             }
@@ -448,6 +466,7 @@ impl BrowserSignals {
                         mic_count,
                         connection_count,
                         notified_at_ms: parsed.received_at_ms,
+                        since_ms: parsed.received_at_ms,
                     },
                 );
             }
@@ -646,6 +665,7 @@ pub struct BrowserSignalWatcher {
     offset: u64,
     caught_up: bool,
     signals: BrowserSignals,
+    last_poll_ms: Option<i64>,
 }
 
 impl BrowserSignalWatcher {
@@ -664,11 +684,22 @@ impl BrowserSignalWatcher {
             offset: 0,
             caught_up: false,
             signals: BrowserSignals::default(),
+            last_poll_ms: None,
         }
     }
 
     /// 1 回読む。読めなかったときはファイルを閉じ、位置を進めずに、前の状態のまま次の回にやり直す。
     pub fn poll(&mut self, now_ms: i64, running: &[RunningProcess]) -> BrowserView {
+        // 前回までの通知だけを補正する。今回読んだ行で同じフレームを更新できる。
+        if let Some(previous) = self.last_poll_ms.replace(now_ms) {
+            for process in self.signals.processes.values_mut() {
+                for frames in process.tabs.values_mut() {
+                    for frame in frames.values_mut() {
+                        frame.advance(previous, now_ms);
+                    }
+                }
+            }
+        }
         if !self.caught_up {
             if self.catch_up(now_ms, running).is_ok() {
                 self.caught_up = true;
@@ -1237,5 +1268,58 @@ mod tests {
             "Zen の会議を検出するには、Kiroscribe の拡張機能を入れてください"
         );
         assert!(notices.next(&["notepad.exe"], &empty, || true).is_none());
+    }
+
+    fn notify(watcher: &mut BrowserSignalWatcher, offset: i64, now: i64, startup: bool) {
+        let message = r#"{"kind":"mics","tabId":3,"frameId":0,"host":"meet.google.com","micCount":1,"connectionCount":1}"#;
+        watcher.apply_chunk(&line(&at_ms(offset), message), now, &[running(7)], startup);
+    }
+
+    // [MTG-046][MTG-047]
+    #[test]
+    fn rollback_preserves_the_notification_age() {
+        let start = parse_time(STARTED).unwrap();
+        for rollback in [30_000, 600_000] {
+            let mut watcher = BrowserSignalWatcher::with_dir("no-signal-files");
+            notify(&mut watcher, 0, start, true);
+            let mut active = |now| !active_tabs(&watcher.poll(now, &[running(7)]), now).is_empty();
+            assert!(active(start + 50_000));
+            let shifted = start - rollback;
+            assert!(active(shifted + 50_000));
+            assert!(active(shifted + STALE_MS));
+            assert!(!active(shifted + STALE_MS + 1));
+            assert!(!active(shifted - 1), "期限切れの通知を使い直さない");
+        }
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_keeps_a_meeting_with_regular_notifications() {
+        let start = parse_time(STARTED).unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir("no-signal-files");
+        for offset in [0, 5_000, -595_000, -590_000] {
+            let now = start + offset;
+            watcher.poll(now, &[running(7)]);
+            notify(&mut watcher, offset, now, false);
+            assert_eq!(active_tabs(&watcher.poll(now, &[running(7)]), now).len(), 1);
+        }
+        let now = start - 590_000 + STALE_MS;
+        assert_eq!(active_tabs(&watcher.poll(now, &[running(7)]), now).len(), 1);
+    }
+
+    // [MTG-047]
+    #[test]
+    fn rollback_limits_future_notifications_but_allows_concurrent_writes() {
+        let start = parse_time(STARTED).unwrap();
+        for offset in [300, 600_000] {
+            let mut watcher = BrowserSignalWatcher::with_dir("no-signal-files");
+            notify(&mut watcher, offset, start, true);
+            let mut active = |now| !active_tabs(&watcher.poll(now, &[running(7)]), now).is_empty();
+            assert!(active(start));
+            assert!(active(start + 2_000));
+            let until = start + STALE_MS + if offset == 300 { 300 } else { 0 };
+            assert!(active(until));
+            assert!(!active(until + 1));
+        }
     }
 }

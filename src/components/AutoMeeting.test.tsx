@@ -566,3 +566,34 @@ describe("メイン画面との連携: ポップアップからの操作", () =>
     expect(backend.popupClosed).toBe(true);
   });
 });
+
+it.each(["recording", "confirmEnd"] as const)(
+  "[POP-003][POP-014] 時計が戻っても %s の表示は経過時間を引き継ぐ",
+  async (kind) => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      const backend = await meetingBackend();
+      const note = backend.simulateMeetingNote("定例");
+      await backend.startRecording(note.id);
+      const popup = { app: "Zoom", noteId: note.id, title: note.title };
+      backend.setPopup(kind === "recording" ? { ...popup, kind } : { ...popup, kind, deadline: Date.now() + 120_000 });
+      await act(async () => renderWith(backend, <MeetingPopup />));
+      act(() => { vi.advanceTimersByTime(30_000); });
+      const timer = screen.getByRole("timer");
+      expect(timer).toHaveTextContent(kind === "recording" ? "0:30" : "1:30");
+      vi.setSystemTime(Date.now() - 600_000);
+      act(() => { vi.advanceTimersByTime(1_500); });
+      expect(timer).toHaveTextContent(kind === "recording" ? "0:31" : "1:29");
+      if (kind === "recording") {
+        await act(async () => { await backend.pauseRecording(); });
+        expect(timer).toHaveTextContent("0:31");
+        await act(async () => { await backend.resumeRecording(); });
+        act(() => { vi.advanceTimersByTime(2_000); });
+        expect(timer).toHaveTextContent("0:33");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
