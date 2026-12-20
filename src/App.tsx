@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage, useBackend } from "./lib/backend";
-import { toSummary } from "./lib/notes";
-import type { HelpTab, Note, NoteSummary, RecordingStatus } from "./lib/types";
+import { useNoteList } from "./hooks/useNoteList";
+import type { HelpTab, RecordingStatus } from "./lib/types";
 import { useRecordingStatus } from "./hooks/useRecordingStatus";
 import { useUpdateNotice, useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
@@ -26,10 +26,7 @@ function toNotice(err: unknown): Notice {
 
 export function App() {
   const backend = useBackend();
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [justCreatedId, setJustCreatedId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [query, setQuery] = useState("");
   /** メモの本文・議事録・文字起こしまで含めた検索の結果（どの検索の文字に対するものかと、当てはまるノート） */
@@ -41,16 +38,8 @@ export function App() {
   const recordingStatus = useRecordingStatus(backend);
   const [recordingBusy, setRecordingBusy] = useState(false);
 
-  useEffect(() => {
-    backend
-      .listNotes()
-      .then((list) => {
-        setNotes(list);
-        setSelectedId(list[0]?.id ?? null);
-      })
-      .catch((err) => setNotice(toNotice(err)))
-      .finally(() => setLoading(false));
-  }, [backend]);
+  const reportError = useCallback((error: unknown) => setNotice(toNotice(error)), []);
+  const { notes, selectedId, loading, reload, add, update, remove, select } = useNoteList(backend, reportError);
 
   // 検索: タイトルとプレビューは画面でその場で絞り込み（Sidebar）、メモの本文・議事録・文字起こしは本体に問い合わせる。
   // ノートの内容が変わったときも問い合わせ直す
@@ -78,15 +67,6 @@ export function App() {
   useEffect(() => backend.onRecordingError((e) => setNotice(toNotice(e.message))), [backend]);
   useEffect(() => backend.onCompanionNotice(setNotice), [backend]);
 
-  // 会議の自動検出でノートが作られたら一覧に加える（ウィンドウを閉じてもトレイに常駐し、録音は続く）
-  useEffect(
-    () =>
-      backend.onNoteCreated((note) =>
-        setNotes((prev) => (prev.some((n) => n.id === note.id) ? prev : [toSummary(note), ...prev])),
-      ),
-    [backend],
-  );
-
   // ポップアップ・相棒ウィンドウから「ノートを開く」「議事録を作成」「設定を開く」「詳細」
   const [enhanceRequestId, setEnhanceRequestId] = useState<string | null>(null);
   const [companionDetailRequest, setCompanionDetailRequest] = useState<{
@@ -98,18 +78,18 @@ export function App() {
     const offOpen = backend.onOpenNote(({ noteId, enhance }) => {
       setSettingsOpen(false);
       setQuery("");
-      setSelectedId(noteId);
+      select(noteId);
       setEnhanceRequestId(enhance ? noteId : null);
       // 一覧にまだなければ読み直す
-      void backend.listNotes().then(setNotes);
+      void reload();
     });
     const offCompanionDetail = backend.onOpenCompanionDetail(({ noteId, segmentId }) => {
       setSettingsOpen(false);
       setHelpTab(null);
       setQuery("");
-      setSelectedId(noteId);
+      select(noteId);
       setCompanionDetailRequest((prev) => ({ noteId, segmentId, seq: (prev?.seq ?? 0) + 1 }));
-      void backend.listNotes().then(setNotes);
+      void reload();
     });
     const offSettings = backend.onOpenSettings(() => setSettingsOpen(true));
     return () => {
@@ -117,19 +97,19 @@ export function App() {
       offCompanionDetail();
       offSettings();
     };
-  }, [backend]);
+  }, [backend, reload, select]);
 
   const createNote = useCallback(async () => {
     try {
       const note = await backend.createNote();
-      setNotes((prev) => [toSummary(note), ...prev]);
+      add(note);
       setQuery("");
-      setSelectedId(note.id);
+      select(note.id);
       setJustCreatedId(note.id);
     } catch (err) {
       setNotice(toNotice(err));
     }
-  }, [backend]);
+  }, [backend, add, select]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -142,10 +122,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [createNote]);
 
-  const handleChanged = useCallback((note: Note) => {
-    setNotes((prev) => prev.map((s) => (s.id === note.id ? toSummary(note) : s)));
-  }, []);
-
   const deleteNote = async (id: string) => {
     const ok = await backend.confirm(
       "このノートを削除しますか？\nメモ・文字起こし・議事録もすべて削除され、元に戻せません。",
@@ -154,10 +130,7 @@ export function App() {
     if (!ok) return;
     try {
       await backend.deleteNote(id);
-      const index = notes.findIndex((n) => n.id === id);
-      const next = notes.filter((n) => n.id !== id);
-      setNotes(next);
-      setSelectedId(next[Math.min(index, next.length - 1)]?.id ?? null);
+      remove(id);
     } catch (err) {
       setNotice(toNotice(err));
     }
@@ -182,9 +155,9 @@ export function App() {
       startInNewNote: () =>
         void run(async () => {
           const note = await backend.createNote();
-          setNotes((prev) => [toSummary(note), ...prev]);
+          add(note);
           setQuery("");
-          setSelectedId(note.id);
+          select(note.id);
           setJustCreatedId(note.id);
           return backend.startRecording(note.id);
         }),
@@ -192,7 +165,7 @@ export function App() {
       resume: () => void run(() => backend.resumeRecording()),
       stop: () => void run(() => backend.stopRecording()),
     };
-  }, [backend, recordingStatus, recordingBusy]);
+  }, [backend, recordingStatus, recordingBusy, add, select]);
 
   return (
     <div className="app">
@@ -211,7 +184,7 @@ export function App() {
           dismissUpdated();
         }}
         onQueryChange={setQuery}
-        onSelect={setSelectedId}
+        onSelect={select}
         onCreate={() => void createNote()}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenHelp={() => setHelpTab("guide")}
@@ -249,9 +222,9 @@ export function App() {
             noteId={selectedId}
             autoFocusTitle={selectedId === justCreatedId}
             recording={recording}
-            onChanged={handleChanged}
+            onChanged={update}
             onDelete={(id) => void deleteNote(id)}
-            onOpenNote={setSelectedId}
+            onOpenNote={select}
             onOpenSettings={() => setSettingsOpen(true)}
             dialogOpen={settingsOpen || helpTab !== null}
             onError={(message) => setNotice(toNotice(message))}
