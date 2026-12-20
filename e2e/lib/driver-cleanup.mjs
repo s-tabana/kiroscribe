@@ -6,7 +6,7 @@ export function onTestExit(cleanup) {
   return () => cleanups.delete(cleanup);
 }
 
-function cleanupAll() {
+export function cleanupAll() {
   for (const cleanup of cleanups) {
     cleanups.delete(cleanup);
     try {

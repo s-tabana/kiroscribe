@@ -62,7 +62,7 @@ function driverProcess() {
   return Object.assign(new EventEmitter(), { pid: process.pid, exitCode: null, signalCode: null });
 }
 
-async function listen(t, handler) {
+async function listen(t, handler, host = "127.0.0.1") {
   const server = http.createServer((req, res) => {
     if (req.method !== "GET" || req.url !== "/status") {
       res.writeHead(404).end();
@@ -72,7 +72,7 @@ async function listen(t, handler) {
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+    server.listen(0, host, resolve);
   });
   t.after(() => {
     server.closeAllConnections();
@@ -85,6 +85,14 @@ function listening(pid = process.pid) {
   const name = process.platform === "win32" ? "node" : fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim();
   return `待ち受け中（PID ${pid}、${name}）`;
 }
+
+test("IPv6 の全アドレスで IPv4 の接続を受けるプロセスの番号と名前を示す", async (t) => {
+  const port = await listen(t, (_, res) => res.end("ok"), "::");
+  const response = await fetch(`http://127.0.0.1:${port}/status`);
+  assert.equal(await response.text(), "ok");
+  const { message } = driverState(driverProcess(), "tauri-driver", port);
+  assert.ok(message.includes(listening()), message);
+});
 
 test("準備中のままなら、転送先で待ち受けるプロセスの番号と名前を示す", async (t) => {
   const driver = driverProcess();
@@ -206,7 +214,7 @@ test("時間切れのときは最後の通信エラーを示す", async (t) => {
   });
 });
 
-test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗の理由を示す", async (t) => {
+function mockPowerShell(t) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "win32" });
   const command = t.mock.method(childProcess, "execFileSync", () => {
@@ -218,6 +226,31 @@ test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗
     command.mock.restore();
     syncBuiltinESMExports();
   });
+  return command;
+}
+
+test("Windows では IPv4 の接続を受ける IPv6 の待ち受けを示し、127.0.0.1 を優先する", (t) => {
+  const command = mockPowerShell(t);
+  const rows = [
+    "8001 local", "8002 shared", "8003 mapped",
+    "TCP [::]:32001 [::]:0 LISTENING 8002",
+    "TCP [::ffff:127.0.0.1]:32002 [::]:0 LISTENING 8003",
+    "TCP [::1]:32003 [::]:0 LISTENING 8002",
+  ];
+  command.mock.mockImplementation(() => rows.join("\r\n"));
+  const state = (port) => driverState(driverProcess(), "tauri-driver", port).message;
+  assert.match(state(32001), /PID 8002、shared/);
+  assert.match(command.mock.calls[0].arguments[1].at(-1), /^netstat\.exe -ano$/m);
+  assert.match(state(32002), /PID 8003、mapped/);
+  assert.match(state(32003), /待ち受けなし/);
+  rows.unshift("TCP 127.0.0.1:32001 0.0.0.0:0 LISTENING 8001");
+  assert.match(state(32001), /PID 8001、local/);
+  rows.reverse();
+  assert.match(state(32001), /PID 8001、local/);
+});
+
+test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗の理由を示す", async (t) => {
+  const command = mockPowerShell(t);
   const driver = driverProcess();
   const port = await listen(t, (_, res) => res.end('{"value":{"ready":true}}'));
   await waitForServer(driver, "tauri-driver", port, { nativePort: 31002 });
@@ -245,11 +278,41 @@ test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗
 });
 
 if (process.platform === "linux") {
+  test("tcp6 がなくても IPv4 の待ち受けを示す", async (t) => {
+    const port = await listen(t, (_, res) => res.end());
+    const read = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (file, ...args) => {
+      if (file === "/proc/net/tcp6") throw Object.assign(new Error(), { code: "ENOENT" });
+      return read(file, ...args);
+    });
+    assert.ok(driverState(driverProcess(), "tauri-driver", port).message.includes(listening()));
+  });
+
+  test("Linux では IPv4 に対応する IPv6 アドレスを検出し、127.0.0.1 を優先する", (t) => {
+    const tables = {
+      "/proc/net/tcp": "0: 0100007F:7D01 00000000:0000 0A 0 0 0 0 0 81",
+      "/proc/net/tcp6": [
+        "0: 00000000000000000000000000000000:7D01 0:0 0A 0 0 0 0 0 82",
+        "1: 0000000000000000FFFF00000100007F:7D02 0:0 0A 0 0 0 0 0 83",
+        "2: 00000000000000000000000001000000:7D03 0:0 0A 0 0 0 0 0 82",
+      ].join("\n"),
+    };
+    t.mock.method(fs, "readFileSync", (file) => tables[file] ?? "sample");
+    t.mock.method(fs, "readdirSync", (dir) => dir === "/proc" ? ["81", "82", "83"] : ["1"]);
+    t.mock.method(fs, "readlinkSync", (file) => `socket:[${file.split("/")[2]}]`);
+    const state = (port) => driverState(driverProcess(), "tauri-driver", port).message;
+    assert.match(state(32001), /PID 81、sample/);
+    assert.match(state(32002), /PID 83、sample/);
+    assert.match(state(32003), /待ち受けなし/);
+  });
+
   test("待ち受けていない TCP 接続を競合とみなさない", (t) => {
     const read = fs.readFileSync;
-    t.mock.method(fs, "readFileSync", (file, ...args) => file === "/proc/net/tcp"
-      ? "0: 0100007F:7919 0100007F:791A 01 0 0 0 0 0 42"
-      : read(file, ...args));
+    t.mock.method(fs, "readFileSync", (file, ...args) => {
+      if (file === "/proc/net/tcp") return "0: 0100007F:7919 0100007F:791A 01 0 0 0 0 0 42";
+      if (file === "/proc/net/tcp6") return "";
+      return read(file, ...args);
+    });
     assert.match(driverState(driverProcess(), "geckodriver", 31001).message, /待ち受けなし/);
   });
 

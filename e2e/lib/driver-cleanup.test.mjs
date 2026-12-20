@@ -1,11 +1,131 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import childProcess, { spawn, spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { App, Context, Workspace } from "./app.mjs";
+import { cleanupAll, onTestExit } from "./driver-cleanup.mjs";
+import { Session } from "./webdriver.mjs";
+
+test("中断後に終了処理を再度呼んでも、登録した処理は1回だけ実行する", (t) => {
+  const cleanup = t.mock.fn();
+  onTestExit(cleanup);
+  cleanupAll();
+  cleanupAll();
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+function mockApp(t, failure) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stop-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const workspace = new Workspace(dir);
+  fs.writeFileSync(workspace.file("app.pid"), "8202");
+  const signals = [];
+  const driver = Object.assign(new EventEmitter(), {
+    pid: 8201, exitCode: null, signalCode: null,
+    kill: () => process.kill(8201, "SIGTERM"),
+  });
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (signal === 0) return true;
+    const target = Math.abs(pid) === driver.pid ? "driver" : "app";
+    signals.push([Math.abs(pid), signal]);
+    if (failure.includes(target)) throw Object.assign(new Error(`EPERM ${target}`), { code: "EPERM" });
+    return true;
+  });
+  const pid = t.mock.method(workspace, "pid");
+  t.after(cleanupAll);
+  return {
+    workspace,
+    driver,
+    checkStopped() {
+      assert.deepEqual(signals, expectedSignals);
+      const reads = pid.mock.callCount();
+      cleanupAll();
+      assert.equal(pid.mock.callCount(), reads);
+      assert.deepEqual(signals, expectedSignals);
+    },
+  };
+}
+
+const expectedSignals = [[8201, "SIGTERM"], [8202, "SIGKILL"]];
+for (const failure of ["driver", "app", "driver app"]) {
+  test(`起動失敗時に理由とログの後に停止エラーを示す（${failure}）`, async (t) => {
+    const { workspace, driver, checkStopped } = mockApp(t, failure);
+    const spawnDriver = t.mock.method(childProcess, "spawn", () => driver);
+    syncBuiltinESMExports();
+    t.after(() => {
+      spawnDriver.mock.restore();
+      syncBuiltinESMExports();
+    });
+    fs.writeFileSync(workspace.file("app-1.log"), "診断用の末尾");
+    t.mock.method(globalThis, "fetch", async () => Response.json({ value: { ready: true } }));
+    t.mock.method(Session, "create", async () => { throw new Error("セッションの起動失敗"); });
+    await assert.rejects(App.launch(workspace), (error) => {
+      for (const target of failure.split(" ")) {
+        assert.match(error.message, new RegExp(`セッションの起動失敗[^]*診断用の末尾[^]*EPERM ${target}`));
+      }
+      return true;
+    });
+    checkStopped();
+  });
+}
+
+for (const failure of ["", "driver", "app", "driver app"]) {
+  test(`通常終了で残ったアプリを止め、app.pid を削除して停止結果を返す（${failure || "成功"}）`, async (t) => {
+    const { workspace, driver, checkStopped } = mockApp(t, failure);
+    const app = new App(workspace, driver);
+    app.session = { quit: async () => {} };
+    const wait = t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
+    if (failure) {
+      await assert.rejects(app.stop(), (error) => {
+        for (const target of failure.split(" ")) assert.match(error.message, new RegExp(`EPERM ${target}`));
+        return true;
+      });
+    } else {
+      await app.stop();
+    }
+    checkStopped();
+    assert.equal(fs.existsSync(workspace.file("app.pid")), false);
+    assert.equal(wait.mock.calls.filter(({ arguments: [, ms] }) => ms === 100).length, 100);
+    if (process.platform === "win32") assert.equal(wait.mock.calls.at(-1).arguments[1], 1500);
+  });
+}
+
+test("ドライバーの kill が error イベントで返す停止失敗を呼び出し元に伝える", (t) => {
+  const driver = new EventEmitter();
+  driver.once("error", () => {});
+  driver.kill = () => driver.emit("error", Object.assign(new Error("EPERM"), { code: "EPERM" }));
+  const app = new App({ pid: () => null }, driver);
+  t.after(cleanupAll);
+  assert.throws(() => app.stopDriver(), /EPERM/);
+  assert.equal(driver.listenerCount("error"), 0);
+});
+
+test("テスト終了時にアプリの停止に失敗しても、模擬サーバーを停止して失敗を返す", async (t) => {
+  const { workspace } = mockApp(t, "");
+  const stop = t.mock.fn(async () => { throw new Error("停止失敗"); });
+  const server = { stop: t.mock.fn(async () => {}) };
+  const context = new Context("終了処理", server, workspace);
+  context.app = { stop };
+  await assert.rejects(context.dispose(), /停止失敗/);
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(server.stop.mock.callCount(), 1);
+  assert.equal(fs.existsSync(workspace.dir), false);
+  assert.equal(context.app, null);
+});
+
+test("テスト自体の失敗を残し、終了時の停止失敗を追記する", async (t) => {
+  const { workspace } = mockApp(t, "");
+  const context = new Context("終了処理", { stop: async () => {} }, workspace);
+  context.app = { stop: async () => { throw new Error("停止失敗"); } };
+  const error = new Error("テスト失敗");
+  await context.dispose(error);
+  assert.equal(error.message, "テスト失敗\n停止失敗");
+});
 
 function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;

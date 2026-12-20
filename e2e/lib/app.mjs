@@ -279,15 +279,11 @@ export class App {
       }
       return app;
     } catch (err) {
-      try {
-        app.stopDriver();
-      } finally {
-        app.stopApp();
-      }
+      const errors = await app.stopProcesses();
       throw new Error(
         `アプリ（${binary}）を起動できませんでした: ${err.message}\n` +
           `（Windows では、msedgedriver と WebView2 のバージョンが合っていないと、ここで止まることがあります）\n` +
-          tail(logFile),
+          tail(logFile) + errors.map((error) => `\n${error.message}`).join(""),
       );
     }
   }
@@ -363,26 +359,53 @@ export class App {
   }
 
   stopDriver() {
-    // Linux では親が終了しても残る子を含めて停止する。
+    // ChildProcess.kill は権限エラーを同期的に error イベントで通知する。
+    const onError = (error) => { throw error; };
     try {
-      if (IS_WINDOWS || !this.driver.pid) this.driver.kill();
-      else process.kill(-this.driver.pid, "SIGTERM");
+      if (IS_WINDOWS || !this.driver.pid) {
+        this.driver.once("error", onError);
+        this.driver.kill();
+      } else {
+        // Linux では親が終了しても残る子を含めて停止する。
+        process.kill(-this.driver.pid, "SIGTERM");
+      }
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
+    } finally {
+      this.unregisterDriver();
+      this.driver.off("error", onError);
     }
-    this.unregisterDriver();
   }
 
   // トレイに常駐するアプリは、ドライバーが止まっても残ることがある。
-  stopApp(pid = this.workspace.pid()) {
-    if (pid !== null && isAlive(pid)) {
+  stopApp(pid) {
+    try {
+      if (pid === undefined) pid = this.workspace.pid();
+      if (pid !== null && isAlive(pid)) process.kill(pid, "SIGKILL");
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    } finally {
+      this.unregisterApp();
+    }
+  }
+
+  // 起動失敗時はその場で両方を止める。通常終了時は終了前に取得した PID で停止を待つ。
+  async stopProcesses(pid) {
+    const errors = [];
+    for (const [name, stop] of [
+      ["ドライバー", () => this.stopDriver()],
+      ["アプリ", () => this.stopApp(pid)],
+    ]) {
       try {
-        process.kill(pid, "SIGKILL");
+        stop();
       } catch (error) {
-        if (error.code !== "ESRCH") throw error;
+        errors.push(new Error(`${name}の停止に失敗しました（${error.message}）`, { cause: error }));
+      }
+      if (pid != null) {
+        for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
       }
     }
-    this.unregisterApp();
+    return errors;
   }
 
   /** アプリを終了する */
@@ -390,14 +413,13 @@ export class App {
     const pid = this.workspace.pid();
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
-    this.stopDriver();
-    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
-    this.stopApp(pid);
-    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
+    const errors = await this.stopProcesses(pid);
     fs.rmSync(this.workspace.file("app.pid"), { force: true });
     // Windows では、ウェブビューのプロセスが少し遅れて終わる。同じデータのまますぐ起動し直すと、
     // 前のプロセスがデータフォルダをつかんでいて起動に失敗することがあるので、少し待つ
     if (IS_WINDOWS) await sleep(1_500);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
   }
 }
 
@@ -492,8 +514,9 @@ export class Context {
 
   /** アプリを終了する（データはそのまま残る） */
   async stop() {
-    await this.app.stop();
+    const app = this.app;
     this.app = null;
+    await app.stop();
   }
 
   /**
@@ -576,8 +599,13 @@ export class Context {
     return dir;
   }
 
-  async dispose() {
-    if (this.app) await this.app.stop().catch(() => {});
+  async dispose(testError) {
+    let stopError;
+    try {
+      if (this.app) await this.stop();
+    } catch (error) {
+      stopError = error;
+    }
     await this.server.stop();
     try {
       fs.rmSync(this.work.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -585,6 +613,9 @@ export class Context {
       // ウェブビューのプロセスが少し遅れて終わり、ファイルをつかんでいることがある（一時フォルダなので残っても害はない）
       console.warn(`作業フォルダを消せませんでした（${this.work.dir}）: ${err.message}`);
     }
+    if (!stopError) return;
+    if (!testError) throw stopError;
+    testError.message += `\n${stopError.message}`;
   }
 }
 
@@ -601,16 +632,18 @@ export function test(name, options, fn) {
   const { timeout = 180_000, skip = false, ...contextOptions } = options;
   nodeTest(name, { timeout, skip }, async () => {
     const context = await Context.create(name, contextOptions);
+    let testError;
     try {
       await fn(context);
     } catch (error) {
+      testError = error;
       const dir = await context.saveArtifacts(error).catch((err) => `（保存できませんでした: ${err.message}）`);
       error.message += `\n調べるための材料: ${dir}`;
       // ジョブのログだけでも様子が分かるよう、画面に出ていた文字とログの末尾を出す
       console.error(`\n===== 失敗: ${name} =====\n${error.message}\n${context.failureSummary ?? ""}\n=====`);
       throw error;
     } finally {
-      await context.dispose();
+      await context.dispose(testError);
     }
   });
 }

@@ -33,15 +33,31 @@ function readProcess(read) {
   }
 }
 
+// :: が IPv6 専用（ipv6Only）かどうかは、どちらの OS の一覧でも判別できない。
+// 127.0.0.1 を明示した待ち受けがあれば、一覧の順序にかかわらず優先する。
+function selectListener(listeners, port, id, loopback) {
+  if (loopback || !listeners.has(port)) listeners.set(port, id);
+}
+
 function linuxListeners(ports) {
-  const sockets = new Map();
-  const states = new Map();
-  for (const line of fs.readFileSync("/proc/net/tcp", "utf8").split("\n")) {
+  const listeners = new Map();
+  const tcp = fs.readFileSync("/proc/net/tcp", "utf8");
+  const tcp6 = readProcess(() => fs.readFileSync("/proc/net/tcp6", "utf8")) ?? "";
+  for (const line of `${tcp}\n${tcp6}`.split("\n")) {
     const [, local, , state, , , , , , inode] = line.trim().split(/\s+/);
     if (state !== "0A") continue; // TCP_LISTEN
     const [host, hex] = local.split(":");
     const port = parseInt(hex, 16);
-    if (!ports.includes(port) || (host !== "0100007F" && host !== "00000000")) continue;
+    if (!ports.includes(port)) continue;
+    // /proc はアドレスを 32 ビットごとにリトルエンディアンで表す。
+    const loopback = host === "0100007F" || host === "0000000000000000FFFF00000100007F";
+    if (loopback || host === "00000000" || host === "00000000000000000000000000000000") {
+      selectListener(listeners, port, inode, loopback);
+    }
+  }
+  const sockets = new Map();
+  const states = new Map();
+  for (const [port, inode] of listeners) {
     states.set(port, listener());
     if (inode !== "0") sockets.set(`socket:[${inode}]`, port);
   }
@@ -66,7 +82,7 @@ function windowsListeners() {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
-    "netstat.exe -ano -p TCP",
+    "netstat.exe -ano",
     "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
     'Get-Process | ForEach-Object { "{0} {1}" -f $_.Id, $_.ProcessName }',
   ].join("\n");
@@ -78,8 +94,13 @@ function windowsListeners() {
   for (const line of output.split(/\r?\n/)) {
     const pair = /^(\d+) (.+)$/.exec(line);
     if (pair) names.set(pair[1], pair[2]);
-    const match = /^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$/.exec(line);
-    if (match) listeners.set(Number(match[1]), match[2]);
+    const match = /^\s*TCP\s+(\S+):(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)\s*$/i.exec(line);
+    if (!match) continue;
+    const [, host, port, pid] = match;
+    const loopback = host === "127.0.0.1" || host.toLowerCase() === "[::ffff:127.0.0.1]";
+    if (loopback || host === "0.0.0.0" || host === "[::]") {
+      selectListener(listeners, Number(port), pid, loopback);
+    }
   }
   const states = new Map();
   for (const [port, pid] of listeners) states.set(port, listener(Number(pid), names.get(pid)));

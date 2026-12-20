@@ -608,14 +608,15 @@ export async function startChromium(chromium) {
   let context = null;
   let browserPid = null;
   const notes = [];
-  const unregister = onTestExit(() => {
+  function stopChromium() {
     if (browserPid === null) return;
     try {
       process.kill(browserPid, "SIGKILL");
     } catch {
       // 終了済み
     }
-  });
+  }
+  const unregister = onTestExit(stopChromium);
 
   const session = {
     logPath,
@@ -685,25 +686,17 @@ export async function startChromium(chromium) {
       await this.page.close();
     },
     async dispose() {
-      try {
-        await disposeAll(dir, [
-          async () => {
-            if (!context) return;
-            await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
-          },
-          async () => {
-            if (browserPid === null) return;
-            try {
-              process.kill(browserPid, "SIGKILL");
-            } catch {
-              // 終了済み
-            }
-          },
-          async () => removeWorkDir(tmp),
-        ]);
-      } finally {
-        unregister();
-      }
+      await disposeAll(dir, [
+        async () => {
+          if (!context) return;
+          await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
+        },
+        () => {
+          stopChromium();
+          unregister();
+        },
+        async () => removeWorkDir(tmp),
+      ]);
     },
     browserNote() {
       return notes.join("\n");

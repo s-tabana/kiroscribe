@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { cleanupAll } from "../lib/driver-cleanup.mjs";
 import {
   HOST_NAME,
   HOST_SOURCE,
@@ -18,6 +19,7 @@ import {
   parseLog,
   removeWorkDir,
   signalProblems,
+  startChromium,
 } from "./harness.mjs";
 
 const version = "0.5.1";
@@ -107,4 +109,33 @@ test("作業フォルダは、停止が失敗しても消える", async () => {
   ]);
   assert.equal(called, true);
   assert.equal(fs.existsSync(dir), false);
+});
+
+test("Chromium の信号処理を無効にし、一時フォルダの削除中に中断しても再度停止しない", async (t) => {
+  const mkdtemp = fs.mkdtempSync;
+  t.mock.method(fs, "mkdtempSync", (prefix) => mkdtemp(path.join(os.tmpdir(), path.basename(prefix))));
+  const kill = t.mock.method(process, "kill", () => true);
+  const launchPersistentContext = t.mock.fn(async () => ({
+    browser: () => ({ process: () => ({ pid: 8301 }) }),
+    on() {},
+    async close() {},
+  }));
+  const session = await startChromium({ launchPersistentContext });
+  const remove = fs.rmSync;
+  const deletion = t.mock.method(fs, "rmSync", (...args) => {
+    cleanupAll();
+    remove(...args);
+  });
+  try {
+    await session.open();
+    const [, options] = launchPersistentContext.mock.calls[0].arguments;
+    assert.equal(options.handleSIGINT, false);
+    assert.equal(options.handleSIGTERM, false);
+    assert.equal(options.handleSIGHUP, false);
+  } finally {
+    t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
+    await session.dispose();
+  }
+  assert.ok(deletion.mock.callCount() > 0);
+  assert.deepEqual(kill.mock.calls.map((call) => call.arguments), [[8301, "SIGKILL"]]);
 });
