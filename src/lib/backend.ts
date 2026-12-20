@@ -60,7 +60,7 @@ export interface Backend {
   deleteNote(id: string): Promise<void>;
   getSettings(): Promise<Settings>;
   /** 前のホスト用のキーを削除したときは deletedCustomKey を返す。 */
-  saveSettings(settings: Settings): Promise<Settings & { deletedCustomKey?: true }>;
+  saveSettings(settings: Settings, autoRecordChanged?: boolean): Promise<Settings & { deletedCustomKey?: true }>;
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
@@ -433,7 +433,7 @@ export function createTauriBackend(): Backend {
     updateNote: (id, patch) => invoke("update_note", { id, patch }),
     deleteNote: (id) => invoke("delete_note", { id }),
     getSettings: () => invoke("get_settings"),
-    saveSettings: (settings) => invoke("save_settings", { settings }),
+    saveSettings: (settings, autoRecordChanged) => invoke("save_settings", { settings, autoRecordChanged }),
     getApiKeyStatus: () => invoke("get_api_key_status"),
     setApiKey: (provider, value) => invoke("set_api_key", { provider, value }),
     confirm: (message, title = "Kiroscribe", kind = "warning") => ask(message, { title, kind }),

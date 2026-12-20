@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
-use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason};
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent};
 use kiroscribe_core::settings::Settings;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -130,6 +130,8 @@ pub struct BackgroundState {
     popup: Mutex<Option<PopupPayload>>,
     pub(crate) companion_window: Mutex<crate::companion::window::CompanionWindowState>,
     tray_auto_item: Mutex<Option<CheckMenuItem<Runtime>>>,
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) tray_auto_checked: AtomicBool,
     tray_stop_item: Mutex<Option<MenuItem<Runtime>>>,
     /// 出した Windows の通知の文（テストで確かめる）
     notices: Mutex<Vec<String>>,
@@ -524,11 +526,22 @@ pub fn open_settings_from_popup(app: AppHandle) {
     close_popup_window(&app);
 }
 
+fn tray_auto_item(app: &AppHandle) -> Option<CheckMenuItem<Runtime>> {
+    // メニューの操作はメインスレッドを待つので、先にロックを外す。
+    app.state::<BackgroundState>().tray_auto_item.lock().unwrap().clone()
+}
+
+fn set_tray_checked(app: &AppHandle, checked: bool) {
+    #[cfg(all(test, feature = "e2e"))]
+    app.state::<BackgroundState>().tray_auto_checked.store(checked, Ordering::SeqCst);
+    if let Some(item) = tray_auto_item(app) {
+        let _ = item.set_checked(checked);
+    }
+}
+
 /// 設定の変更を、トレイのチェックと自動起動の登録に反映する。
 pub fn apply_settings(app: &AppHandle, settings: &Settings) {
-    if let Some(item) = app.state::<BackgroundState>().tray_auto_item.lock().unwrap().as_ref() {
-        let _ = item.set_checked(settings.auto_record_meetings);
-    }
+    set_tray_checked(app, settings.auto_record_meetings);
     if registers_autostart() {
         if let Err(err) = set_launch_at_login(app, settings.launch_at_login) {
             eprintln!("自動起動の設定を変更できませんでした: {err}");
@@ -573,20 +586,49 @@ fn registers_autostart() -> bool {
     }
 }
 
-/// トレイのメニューの「会議を検出したら自動で録音」: 設定のオン・オフを入れ替えて保存する。
+/// 保存中に届いたクリックは、メインスレッドを止めずにチェックの反映を待つ。
+pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u64) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let _save = state.settings_save.lock().await;
+    if revision != state.tray_revision() {
+        return Ok(());
+    }
+    let result = {
+        let db = state.db();
+        crate::debug::load_settings(app, &db).map(|before| {
+            let saved = db.save_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            (before, saved)
+        })
+    };
+    let (before, saved) = match result {
+        Ok((before, Ok(saved))) => (before, saved),
+        Ok((before, Err(err))) => {
+            set_tray_checked(app, before.auto_record_meetings);
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &before);
+            return Err(tray_save_failed(app, err));
+        }
+        Err(err) => {
+            set_tray_checked(app, !checked);
+            return Err(tray_save_failed(app, err));
+        }
+    };
+    apply_settings(app, &saved);
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    crate::meeting_watch::settings_changed(app, before.auto_record_meetings, &saved);
+    Ok(())
+}
+
+fn tray_save_failed(app: &AppHandle, err: kiroscribe_core::CoreError) -> crate::error::CommandError {
+    let diagnostic = kiroscribe_core::error::ErrorDiagnostic::from_core(&err);
+    crate::debug::record(app, LogEvent::TraySaveFailed { diagnostic });
+    err.into()
+}
+
+#[cfg(all(test, feature = "e2e"))]
 pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
     let state = app.state::<AppState>();
-    let settings = {
-        let db = state.db();
-        let mut settings = crate::debug::load_settings(app, &db)?;
-        settings.auto_record_meetings = !settings.auto_record_meetings;
-        db.save_settings(settings)?
-    };
-    apply_settings(app, &settings);
-    // 開いている設定画面の表示を合わせる（古い表示のまま保存されて、切り替えが元に戻らないように）
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &settings);
-    crate::meeting_watch::settings_changed(app, !settings.auto_record_meetings, &settings);
-    Ok(())
+    let checked = !state.db().load_settings()?.auto_record_meetings;
+    tauri::async_runtime::block_on(save_tray_choice(app, checked, state.next_tray_revision()))
 }
 
 /// アプリの終了処理に入ったことを記録する。
@@ -663,9 +705,17 @@ pub(crate) fn on_tray_menu(app: &AppHandle, id: &str) {
             });
         }
         "auto-record" => {
-            if let Err(err) = toggle_auto_record(app) {
-                eprintln!("設定を保存できませんでした: {}", err.0);
-            }
+            // クリックで反転済みのチェックを、保存を待つ前に読み取る。
+            let Some(checked) = tray_auto_item(app).and_then(|item| item.is_checked().ok()) else {
+                return;
+            };
+            let revision = app.state::<AppState>().next_tray_revision();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = save_tray_choice(&app, checked, revision).await {
+                    eprintln!("設定を保存できませんでした: {}", err.0);
+                }
+            });
         }
         "quit" => quit(app),
         _ => {}

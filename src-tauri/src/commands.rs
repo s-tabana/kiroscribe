@@ -75,17 +75,44 @@ pub struct SaveSettingsResult {
     deleted_custom_key: Option<bool>,
 }
 
-#[tauri::command]
+pub(crate) mod dialog {
+    use super::*;
+
+    #[tauri::command]
+    pub async fn save_settings(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        settings: Settings,
+        auto_record_changed: Option<bool>,
+    ) -> CmdResult<SaveSettingsResult> {
+        if auto_record_changed.unwrap_or(true) {
+            super::save_settings(app, state, settings).await
+        } else {
+            save_settings_inner(app, state, settings, None).await
+        }
+    }
+}
+
 pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<SaveSettingsResult> {
+    let revision = state.tray_revision();
+    save_settings_inner(app, state, settings, Some(revision)).await
+}
+
+async fn save_settings_inner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+    tray_revision: Option<u64>,
+) -> CmdResult<SaveSettingsResult> {
     let _save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
     let (before, saved, companion_sync) = recorder
         .with_companion(|active| {
-            crate::companion::live::save_settings(&app, &state, active, settings)
+            crate::companion::live::save_settings(&app, &state, active, settings, tray_revision)
         })
         .await?;
     if let Some((snapshot, cause)) = companion_sync {

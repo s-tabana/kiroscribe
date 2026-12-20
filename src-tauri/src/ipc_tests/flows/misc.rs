@@ -490,3 +490,101 @@ fn exit_after_tray_quit_or_startup_failure_is_consistent() {
         assert_eq!(exits[0]["fields"]["reason"], "startupFailed");
     }
 }
+
+fn tray_checked(h: &Harness) -> bool {
+    use tauri::Manager;
+    h.app.state::<crate::background::BackgroundState>().tray_auto_checked.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+// [TRY-004][IPC-002]
+#[test]
+fn saving_other_fields_preserves_the_tray_choice() {
+    let h = Harness::new();
+    let mut draft = h.settings();
+    draft.my_name = "試験用".into();
+    crate::background::toggle_auto_record(h.app.handle()).unwrap();
+    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": false }));
+    assert_eq!(saved["myName"], "試験用");
+    assert_eq!(saved["autoRecordMeetings"], false);
+    assert!(!h.settings().auto_record_meetings);
+    assert!(!tray_checked(&h));
+    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+}
+
+// [TRY-004]
+#[test]
+fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
+    use crate::background::{apply_settings, save_tray_choice};
+    let h = Harness::new();
+    let app = h.app.handle();
+    let state = h.state();
+    tauri::async_runtime::block_on(async {
+        let save = state.settings_save.lock().await;
+        let draft = h.settings();
+        let stored = state.db().save_settings(draft).unwrap();
+        let revision = state.next_tray_revision();
+        let click = save_tray_choice(app, false, revision);
+        tokio::pin!(click);
+        tokio::select! {
+            biased;
+            _ = &mut click => panic!("チェックを反映する前にトレイの処理が終わりました"),
+            _ = std::future::ready(()) => {}
+        }
+        apply_settings(app, &stored);
+        assert!(tray_checked(&h));
+        drop(save);
+        click.await.unwrap();
+    });
+    assert!(!h.settings().auto_record_meetings);
+    assert!(!tray_checked(&h));
+    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+}
+
+// [TRY-004][LOG-009]
+#[test]
+fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tray-read-only.db");
+    let writable = kiroscribe_core::Database::open(&path).unwrap();
+    writable.save_settings(h.settings()).unwrap();
+    drop(writable);
+    *h.state().db() = kiroscribe_core::Database::open_read_only(&path).unwrap();
+    assert!(crate::background::toggle_auto_record(h.app.handle()).is_err());
+    assert!(h.settings().auto_record_meetings);
+    assert!(tray_checked(&h));
+    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    let events = h.debug_log_events("settings.tray_save_failed");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["fields"]["kind"], "readOnly");
+}
+
+// [TRY-004]
+#[test]
+fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in_reverse() {
+    use crate::background::save_tray_choice;
+    let h = Harness::new();
+    let app = h.app.handle();
+    let state = h.state();
+    let mut draft = h.settings();
+    draft.auto_record_meetings = false;
+    tauri::async_runtime::block_on(async {
+        let guard = state.settings_save.lock().await;
+        let save = crate::commands::dialog::save_settings(app.clone(), h.state(), draft, Some(true));
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            _ = &mut save => panic!("保存用のロックを待ちませんでした"),
+            _ = std::future::ready(()) => {}
+        }
+        let first = state.next_tray_revision();
+        let last = state.next_tray_revision();
+        drop(guard);
+        assert!(save.await.unwrap().settings.auto_record_meetings);
+        save_tray_choice(app, true, last).await.unwrap();
+        save_tray_choice(app, false, first).await.unwrap();
+    });
+    assert!(h.settings().auto_record_meetings);
+    assert!(tray_checked(&h));
+    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+}

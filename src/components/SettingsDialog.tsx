@@ -57,6 +57,29 @@ const LANGUAGES = [
   { value: "auto", label: "自動判定" },
 ];
 
+// 保存中に開き直した画面も、書き込みの終了後に設定とキーの状態を読む。
+const pendingWrites = new WeakMap<Backend, Promise<unknown>>();
+
+async function trackWrite<T>(backend: Backend, write: Promise<T>): Promise<T> {
+  pendingWrites.set(backend, write);
+  try {
+    return await write;
+  } finally {
+    if (pendingWrites.get(backend) === write) pendingWrites.delete(backend);
+  }
+}
+
+function mergeSavedSettings(sent: Settings, stored: Settings, shown: Settings, trayChanged: boolean): Settings {
+  const result = { ...stored };
+  const keepEdit = <K extends keyof Settings>(key: K) => {
+    if (shown[key] !== sent[key]) result[key] = shown[key];
+  };
+  (Object.keys(sent) as (keyof Settings)[]).forEach(keepEdit);
+  if (shown.transcriptionProvider !== sent.transcriptionProvider) result.transcriptionModel = shown.transcriptionModel;
+  if (trayChanged) result.autoRecordMeetings = shown.autoRecordMeetings;
+  return result;
+}
+
 export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const backend = useBackend();
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -98,6 +121,8 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       // 購読の登録前に切り替えた値も読み込めるように、登録の完了を待つ。
       unsubscribe = await backend.onSettingsChanged(({ autoRecordMeetings }) => {
         if (!active) return;
+        // 古い表示のまま保存してトレイの変更を元に戻さないよう、変更項目だけ反映する。
+        // トレイから変更できる設定を増やすときは、ここにも追加する。
         trayAutoRecord = autoRecordMeetings;
         const before = saved.current;
         if (!before) return;
@@ -106,6 +131,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       });
       if (!active) return unsubscribe();
 
+      const pending = pendingWrites.get(backend);
+      if (pending) {
+        await pending.catch(() => undefined);
+        if (!active) return;
+      }
       const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
       if (!active) return;
       const initial = { ...stored, autoRecordMeetings: trayAutoRecord ?? stored.autoRecordMeetings };
@@ -189,13 +219,15 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     setSaving("settings");
     const before = saved.current;
     try {
-      const { deletedCustomKey, ...stored } = await backend.saveSettings(settings);
+      const changed = settings.autoRecordMeetings !== before?.autoRecordMeetings;
+      const { deletedCustomKey, ...stored } = await trackWrite(backend, backend.saveSettings(settings, changed));
       const trayChanged = saved.current !== before;
       rememberSavedSettings(stored);
-      modelDrafts.current[stored.transcriptionProvider] = stored.transcriptionModel;
-      setSettings((shown) =>
-        trayChanged && shown ? { ...stored, autoRecordMeetings: shown.autoRecordMeetings } : stored,
-      );
+      const provider = settings.transcriptionProvider;
+      if (modelDrafts.current[provider] === settings.transcriptionModel) {
+        modelDrafts.current[provider] = stored.transcriptionModel;
+      }
+      setSettings((shown) => shown && mergeSavedSettings(settings, stored, shown, trayChanged));
       if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
       if (trayChanged) await reloadSavedState().catch(() => undefined);
       else await refreshApiKeyStatus();
@@ -216,7 +248,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     if (saving) return false;
     setSaving("apiKey");
     try {
-      setKeys(await backend.setApiKey(provider, value));
+      setKeys(await trackWrite(backend, backend.setApiKey(provider, value)));
       setMessage({ kind: "ok", text: message });
       return true;
     } catch (err) {

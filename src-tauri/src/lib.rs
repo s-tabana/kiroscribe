@@ -251,7 +251,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             commands::update_note,
             commands::delete_note,
             commands::get_settings,
-            commands::save_settings,
+            commands::dialog::save_settings,
             commands::get_api_key_status,
             commands::set_api_key,
             commands::export_markdown,

@@ -165,7 +165,7 @@ describe("SettingsDialog", () => {
     // ［設定を保存］を押すまでは保存しない
     expect((await backend.getSettings()).autoUpdate).toBe(false);
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
-    expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ autoUpdate: true }));
+    expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ autoUpdate: true }), false);
     expect(await screen.findByText("設定を保存しました")).toBeInTheDocument();
     expect((await backend.getSettings()).autoUpdate).toBe(true);
 
@@ -278,8 +278,134 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
       autoRecordMeetings: expected,
       transcriptionProvider: "custom",
       transcriptionModel: "test-model",
-    }));
+    }), false);
     expect((await backend.getSettings()).autoRecordMeetings).toBe(expected);
+  });
+});
+
+describe("SettingsDialog: 保存中の操作", () => {
+  const auto = () => screen.getByLabelText(/会議を検出したら自動で録音/);
+  const name = () => screen.getByLabelText("議事録での自分の呼び名");
+  const save = () => fireEvent.click(screen.getByRole("button", { name: "設定を保存" }));
+
+  async function startSave(edit?: () => void) {
+    const backend = createMemoryBackend({
+      settings: { transcriptionProvider: "openrouter", transcriptionModel: "first" },
+    });
+    const write = backend.saveSettings;
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    const request = vi.spyOn(backend, "saveSettings").mockImplementationOnce(async (...args) => {
+      await waiting;
+      return write(...args);
+    });
+    const { unmount } = openSettingsDialog(backend);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    edit?.();
+    save();
+    expect(request).toHaveBeenCalledOnce();
+    return { backend, finish, unmount, request };
+  }
+
+  it("[TRY-004] 書き込みの前にトレイでオフにすると、保存後もオフになる", async () => {
+    const { backend, finish } = await startSave();
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    await act(async () => finish());
+    expect(auto()).not.toBeChecked();
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+  });
+
+  it("[TRY-004] 画面でオフにした場合は変更を指定し、保存中にオンに戻した編集も残す", async () => {
+    const { backend, finish, request } = await startSave(() => fireEvent.click(auto()));
+    fireEvent.click(auto());
+    await act(async () => finish());
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ autoRecordMeetings: false }), true);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+    expect(auto()).toBeChecked();
+    await act(async () => { save(); });
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(true);
+  });
+
+  it("[SET-002] 保存中に変えた呼び名と接続先ごとのモデル名を次の保存まで残す", async () => {
+    const { backend, finish } = await startSave();
+    fireEvent.change(name(), { target: { value: "試験用" } });
+    fireEvent.change(screen.getByLabelText("モデル"), { target: { value: "second" } });
+    fireEvent.change(screen.getByLabelText("接続先"), { target: { value: "openai" } });
+    await act(async () => finish());
+    expect.soft(name()).toHaveValue("試験用");
+    expect.soft(screen.getByLabelText("接続先")).toHaveValue("openai");
+    fireEvent.change(screen.getByLabelText("接続先"), { target: { value: "openrouter" } });
+    expect(screen.getByLabelText("モデル")).toHaveValue("second");
+    await act(async () => { save(); });
+    expect(await backend.getSettings()).toMatchObject({ myName: "試験用", transcriptionModel: "second" });
+  });
+
+  it.each([{ toggle: false }, { toggle: true }])("[SET-002][TRY-004] 保存中に開き直してから設定とキーの状態を読む（トレイ操作 $toggle）", async ({ toggle }) => {
+    const { backend, finish, unmount } = await startSave(() =>
+      fireEvent.change(name(), { target: { value: "試験用" } }),
+    );
+    unmount();
+    const read = vi.spyOn(backend, "getSettings");
+    const status = vi.spyOn(backend, "getApiKeyStatus");
+    await act(async () => { openSettingsDialog(backend); });
+    if (toggle) await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    expect.soft(read).not.toHaveBeenCalled();
+    expect.soft(status).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect.soft(name()).toHaveValue("試験用");
+    expect(auto()).toHaveProperty("checked", !toggle);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(!toggle);
+    expect(status).toHaveBeenCalled();
+  });
+
+  it("[SET-002] 前の画面の保存に失敗しても、開き直した画面で保存できる", async () => {
+    const backend = createMemoryBackend();
+    let fail!: () => void;
+    vi.spyOn(backend, "saveSettings").mockReturnValueOnce(new Promise((_, reject) => {
+      fail = () => reject("保存失敗");
+    }));
+    const { unmount } = openSettingsDialog(backend);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    save();
+    unmount();
+    await act(async () => { openSettingsDialog(backend); });
+    expect(screen.getByRole("button", { name: "設定を保存" })).toBeDisabled();
+    await act(async () => fail());
+    fireEvent.change(name(), { target: { value: "再試行" } });
+    await act(async () => { save(); });
+    expect((await backend.getSettings()).myName).toBe("再試行");
+  });
+
+  it("[TRY-004] 書き込み後のトレイの変更を古い保存応答で戻さない", async () => {
+    const backend = createMemoryBackend();
+    const write = backend.saveSettings;
+    let respond!: () => void;
+    vi.spyOn(backend, "saveSettings").mockImplementationOnce(async (...args) => {
+      const saved = await write(...args);
+      await new Promise<void>((resolve) => { respond = resolve; });
+      return saved;
+    });
+    openSettingsDialog(backend);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    await act(async () => { save(); });
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    await act(async () => respond());
+    expect(auto()).not.toBeChecked();
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+  });
+
+  it("[KEY-001] 設定の応答前に保存した API キーは古い応答の後も設定済みと表示する", async () => {
+    const backend = createMemoryBackend();
+    let respond!: (settings: Settings) => void;
+    vi.spyOn(backend, "getSettings").mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }));
+    await act(async () => { openSettingsDialog(backend); });
+    const input = screen.getByLabelText("Anthropic（Claude） の API キー");
+    const field = within(input.closest(".api-key") as HTMLElement);
+    fireEvent.change(input, { target: { value: "test-key" } });
+    await userEvent.click(field.getByRole("button", { name: "保存" }));
+    expect(field.getByText("設定済み")).toBeInTheDocument();
+    await act(async () => respond(DEFAULT_SETTINGS));
+    expect(field.getByText("設定済み")).toBeInTheDocument();
   });
 });
 
