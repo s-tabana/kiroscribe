@@ -76,7 +76,7 @@ test("[REL-004] タグに続く字下げしたコメントを除く場合だけ�
     const separated = tag.replace("\n<img", "\n\n<img") + code;
     assert.equal(extractReleaseNotes(title + separated), separated);
   }
-  for (const text of ["- 次", "普通の文", "    補足", "      <!-- コード -->"]) {
+  for (const text of ["- 次", "普通の文", "    補足", "  <br>", "      <!-- コード -->"]) {
     assert.equal(extractReleaseNotes(title + tag + text), tag + text);
   }
 });
