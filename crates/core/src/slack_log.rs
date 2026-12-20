@@ -332,6 +332,8 @@ struct SlackLog {
     /// ファイルが最初に見つからなくなった時刻（UNIX ミリ秒）。
     missing_since_ms: Option<i64>,
     last_seen_ms: i64,
+    /// 通常版の場所では起動時の最後の終了、専用ログでは反映を待つ終了の時刻。
+    startup_end: Option<i64>,
     room: Option<SlackKept>,
     /// 参加中に読んだ、自分の退出かほかの人の退出かが分からない行。参加中でなくなったら `room` にする。
     pending_leave: Option<SlackKept>,
@@ -341,6 +343,7 @@ struct SlackLog {
     state_at_ms: Option<i64>,
     /// 終了を反映した状態は、時計が戻っても共有の行に戻さない。
     local_state: bool,
+    store_end: bool,
     /// `STARTED` 以外の、終了を示す `huddleState` の行。反映を待つ間は保持する。
     ended: Option<EndedState>,
     /// 最後に受けた参加の行の時刻（UNIX ミリ秒）。退出では消さない。
@@ -395,6 +398,8 @@ struct EndedState {
     at_ms: i64,
     /// 行を読んだ回の、書ける Slack の最も早い起動時刻。その Slack の終了後も保持する。
     launched_ms: Option<i64>,
+    /// 終了の行を読んだときに書き手を特定できた Store 版。
+    store: Option<SlackInstall>,
 }
 
 /// 専用のログが無いパッケージ版が、通常版の場所のログに書けた期間。
@@ -486,20 +491,24 @@ impl LogRow<'_> {
         self.log.huddle_state.as_deref() == Some("STARTED") && self.running(poll) != Some(false)
     }
 
-    fn ended_by(&self, other: &SlackLog, poll: &Poll) -> Option<i64> {
-        let EndedState { at_ms, launched_ms } = *other.ended.as_ref()?;
+    fn ended_by(&self, other: &SlackLog, poll: &Poll) -> Option<(i64, bool)> {
+        let exit = other.ended.as_ref()?;
+        let at_ms = exit.at_ms;
         let peer = other.install.as_ref()?;
         // 専用ログで参加していても、消失中の退出は通常版の場所に書かれる。
         let end = self.watcher.row(other, at_ms);
-        let moved = end
+        let period = end
             .period(self.log.install.as_ref())
-            .is_some_and(|p| p.from_ms != i64::MIN);
-        if !self.started(poll) || !moved && self.period(Some(peer)).is_none() {
-            return None;
-        }
+            .filter(|p| p.from_ms != i64::MIN)
+            .or_else(|| self.period(Some(peer)))?;
+        let single = period.from_ms != i64::MIN
+            && !self.watcher.regular_seen
+            && exit.store.as_ref() == Some(&period.package)
+            && poll.store_only() == Some(&period.package);
         // 参加の後に起動した Slack の行は、その Slack の終了後も、この参加の終わりを示さない。
-        let launched = launched_ms.is_some_and(|at| at >= self.at_ms && at <= at_ms);
-        (at_ms > self.at_ms && !launched).then_some(at_ms)
+        let later = |at| at >= self.at_ms && at <= at_ms;
+        (self.started(poll) && at_ms > self.at_ms && !exit.launched_ms.is_some_and(later))
+            .then_some((at_ms, single))
     }
 }
 
@@ -515,6 +524,13 @@ struct Poll<'a> {
 }
 
 impl Poll<'_> {
+    fn store_only(&self) -> Option<&SlackInstall> {
+        let package = self.processes.first()?.install.as_ref()?;
+        let same = |p: &SlackProcess| p.started_ms.is_some() && p.install.as_ref() == Some(package);
+        (matches!(package, SlackInstall::Store(_)) && self.processes.iter().all(same))
+            .then_some(package)
+    }
+
     fn is_launching(&self, process: &SlackProcess) -> bool {
         process
             .started_ms
@@ -541,6 +557,11 @@ pub struct SlackWatcher {
     /// ログで最後に参加中と判定した時刻（UNIX ミリ秒）。
     /// 起動時刻を読めないプロセスがあるときに、直前の起動時刻を終了の猶予（20 秒）まで使うために持つ。
     last_in_huddle_ms: Option<i64>,
+    /// 起動後に通常版を一度でも確認した場合は、終了の行の書き手を限定しない。
+    regular_seen: bool,
+    /// 起動時にマイクが未使用なら、専用ログを初めて読むまで終了を調べる。
+    checking_startup: bool,
+    lingering_capture: bool,
     /// 参加中になった時刻（UNIX ミリ秒）。マイクでの判定では、Slack がマイクを使っている間を参加中とする。
     /// 会議の開始の確定まで続いたら [`START_CONFIRMED`] にし、参加中でなくなったら消す。
     in_huddle_since_ms: Option<i64>,
@@ -581,6 +602,9 @@ impl SlackWatcher {
             reason: None,
             switched_while_stopped: false,
             last_in_huddle_ms: None,
+            regular_seen: false,
+            checking_startup: false,
+            lingering_capture: false,
             in_huddle_since_ms: None,
             mic_since_ms: None,
             removed_huddle: false,
@@ -598,11 +622,14 @@ impl SlackWatcher {
         slack_capture_active: bool,
     ) -> SlackUpdate {
         let (prev_mode, prev_reason) = (self.mode, self.reason);
+        let mut previous = self.view();
+        if slack_mic && self.shown_log().is_some_and(|l| l.store_end) {
+            previous.huddle_state = None;
+        }
+        let recent = |at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS;
         let continuing = prev_mode == SlackMode::Log
-            && (self.view().in_huddle_with_capture(slack_capture_active)
-                || self
-                    .last_in_huddle_ms
-                    .is_some_and(|at| now_ms.saturating_sub(at) < DEFAULT_END_GRACE_MS));
+            && (previous.in_huddle_with_capture(slack_capture_active)
+                || self.last_in_huddle_ms.is_some_and(recent));
         let mut starts = processes.to_vec();
         for q in self.starts.iter().filter(|q| q.started_ms.is_some()) {
             let unknown = !processes.iter().any(|r| r.install == q.install);
@@ -637,6 +664,9 @@ impl SlackWatcher {
                 }
             }
         }
+        if self.last_search_ms.is_none() {
+            self.checking_startup = !slack_mic;
+        }
         self.find_logs(&poll);
         let read: Vec<_> = (0..self.logs.len())
             .filter_map(|index| Some((index, self.read(index, now_ms)?)))
@@ -645,6 +675,15 @@ impl SlackWatcher {
         self.last_poll_ms = now_ms;
         self.refresh_used(&poll);
         self.refresh_not_found(&read, &mut poll);
+        self.regular_seen |= processes
+            .iter()
+            .any(|p| p.install == Some(SlackInstall::Regular));
+        // 残った録音セッションが終了した回は、保留中の終了を新しい参加より先に反映する。
+        if !self.regular_seen && self.lingering_capture && !slack_mic && !slack_capture_active {
+            self.end_shared_huddles(&poll);
+        }
+        self.lingering_capture = !slack_mic && slack_capture_active;
+        let read_package = read.iter().any(|(i, _)| self.logs[*i].package().is_some());
         for (index, rows) in read {
             // 初めて読んだログの過去の行は、マイクでの判定からログでの判定に戻す根拠にしない。
             let first = self.logs[index].identity.replace(rows.identity).is_none();
@@ -669,8 +708,9 @@ impl SlackWatcher {
                 }
             }
         }
+        self.checking_startup &= !read_package;
         // すべての場所の終了を反映してから、表示を決める。
-        if !slack_mic && !slack_capture_active {
+        if !slack_mic {
             self.end_shared_huddles(&poll);
         }
         for index in 0..self.logs.len() {
@@ -1038,16 +1078,56 @@ impl SlackWatcher {
                         row.local = log.package().is_some() && !moved;
                         row.moved = moved;
                         let launched_ms = row.start(poll.processes);
-                        self.logs[index].ended = Some(EndedState { at_ms, launched_ms });
+                        self.logs[index].ended = Some(EndedState {
+                            at_ms,
+                            launched_ms,
+                            store: poll.store_only().cloned(),
+                        });
                     }
                 }
+                let log = &self.logs[index];
+                let leave = previous.filter(|l| ended && l.kind == SlackLineKind::Leave);
+                let startup_end = if self.checking_startup && log.install == regular {
+                    // アンケートや招待の時刻で、直前の終了を上書きしない。
+                    let end = match name.as_str() {
+                        "NOT_STARTED" | "ENDING" => at_ms,
+                        _ => leave.as_ref().and_then(|l| {
+                            match stamp_at_start(l.at_text.as_deref()?) {
+                                Stamp::Present { at_ms, .. } => Some(at_ms),
+                                _ => None,
+                            }
+                        }),
+                    };
+                    // 後の状態の時刻が戻っていれば、時計が戻る前の終了を使わない。
+                    end.or(log.startup_end)
+                        .filter(|end| at_ms.is_none_or(|at| *end <= at))
+                } else if local && !ended {
+                    // Slack の再起動前の状態は未取得のままにする。
+                    let exit = if first && self.checking_startup {
+                        self.logs
+                            .iter()
+                            .find(|r| r.install == regular)
+                            .and_then(|r| r.startup_end)
+                    } else {
+                        log.startup_end
+                    };
+                    at_ms.and_then(|at| {
+                        let mut row = self.row(log, at);
+                        row.local = true;
+                        exit.filter(|exit| *exit > at && row.running(poll) != Some(false))
+                    })
+                } else {
+                    None
+                };
                 let log = &mut self.logs[index];
+                log.startup_end = startup_end;
+                log.store_end = false;
                 log.huddle_state = Some(name);
                 log.state_at_ms = at_ms;
                 log.local_state = local;
                 log.moved_state = moved;
                 // 判定に使わなかった退出の行も、直後に `STARTED` 以外の行があれば、この Slack の退出として使う。
-                if let Some(leave) = previous.filter(|l| ended && l.kind == SlackLineKind::Leave) {
+                if let Some(leave) = leave {
                     log.room = Some(leave);
                 }
             }
@@ -1167,27 +1247,48 @@ impl SlackWatcher {
         let running = |row: LogRow| row.running(poll) == Some(true);
         let before_join = log.join_at_ms.is_some_and(|at| running(self.row(log, at)));
         self.logs[index].slack_running_before_huddle_state =
-            self.state_row(log).is_none_or(running);
+            log.store_end && log.local_state && !poll.slack_mic
+                || self.state_row(log).is_none_or(running);
         self.logs[index].slack_running_before_join = before_join;
     }
 
-    /// マイクも録音セッションも使っていないときだけ、もう一方のログの状態で共有の参加を終える。
+    /// 書き手が複数考えられる場合は、録音セッションの終了まで待つ。
     fn end_shared_huddles(&mut self, poll: &Poll) {
-        for index in 0..self.logs.len() {
+        if !poll.slack_capture_active {
+            for log in &mut self.logs {
+                if log.package().is_some() && log.startup_end.take().is_some() {
+                    log.local_state = false;
+                }
+            }
+        }
+        // 同時に読んだ再参加には、専用ログに残る以前の終了を適用しない。
+        let last = |l: &SlackLog| poll.slack_capture_active && l.package().is_none();
+        let regular = self.logs.iter().position(last);
+        let order = (0..self.logs.len()).filter(|i| Some(*i) != regular);
+        for index in order.chain(regular) {
             let Some(row) = self.state_row(&self.logs[index]) else {
                 continue;
             };
-            let mut peers = self.logs.iter().enumerate();
-            let ended = peers.find_map(|(i, log)| Some((i, row.ended_by(log, poll)?)));
+            let ended = self.logs.iter().enumerate().find_map(|(i, log)| {
+                let (at_ms, single) = row.ended_by(log, poll)?;
+                (single || !poll.slack_capture_active).then_some((i, at_ms))
+            });
             if let Some((peer, at_ms)) = ended {
                 let other = &mut self.logs[peer];
+                other.store_end |= Some(peer) == regular;
                 other.local_state = other.package().is_some() && !other.moved_state
                     || other.huddle_state.as_deref() != Some("STARTED");
+                let rejoined = other.store_end && !other.local_state;
                 let log = &mut self.logs[index];
+                if rejoined {
+                    log.ended = None;
+                }
                 log.huddle_state = Some("NOT_STARTED".into());
                 log.state_at_ms = Some(at_ms);
                 log.local_state = true;
-                (log.room, log.join_at_ms, log.pending_leave) = (None, None, None);
+                if log.join_at_ms.is_none_or(|join| join <= at_ms) {
+                    (log.room, log.join_at_ms, log.pending_leave) = (None, None, None);
+                }
             }
         }
     }
@@ -3910,8 +4011,13 @@ mod tests {
         fn replayed(&self) -> Vec<bool> {
             use crate::meeting_record::{load_record, replay};
 
-            let record = serde_json::to_string(&self.recorder.export("0.0.0", None)).unwrap();
-            let events = replay(&load_record(&record).unwrap()).unwrap();
+            let record = self.recorder.export("0.0.0", None);
+            let play = |record| {
+                let json = serde_json::to_string(record).unwrap();
+                replay(&load_record(&json).unwrap()).unwrap()
+            };
+            let events = play(&record);
+            assert_eq!(play(&record.redacted()), events);
             events.iter().map(|e| e.starts_with("started:")).collect()
         }
     }
@@ -8835,25 +8941,34 @@ mod tests {
 
     // [MTG-050]
     #[test]
-    fn a_regular_end_does_not_override_the_store_rejoin_when_both_run_at_startup() {
-        let mut s = Installs::running(&[REGULAR, STORE]);
-        s.write(
-            REGULAR,
-            &[("sh_room_join,", 10), ("huddleState NOT_STARTED,", 103)],
-        );
-        s.write(
-            STORE,
-            &[
-                ("huddleState NOT_STARTED,", 60),
-                ("huddleState STARTED,", 61),
-                ("sh_room_join,", 62),
-            ],
-        );
-        modify_at(&s, REGULAR, 103);
-        modify_at(&s, STORE, 106);
-        s.now = 406;
-        s.to(440);
-        assert_eq!(s.events, [(412, true)]);
+    fn startup_checks_the_regular_exit_even_without_a_previous_started_state() {
+        for exit in [59, 103] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 10), ("huddleState NOT_STARTED,", exit)],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 61),
+                    ("sh_room_join,", 62),
+                ],
+            );
+            modify_at(&s, REGULAR, exit);
+            modify_at(&s, STORE, 106);
+            s.now = 406;
+            s.to(440);
+            assert_eq!(
+                s.events,
+                if exit == 59 {
+                    vec![(412, true)]
+                } else {
+                    vec![]
+                }
+            );
+        }
     }
 
     // [MTG-052][MTG-064]
@@ -8911,5 +9026,1241 @@ mod tests {
         assert!(s.slack.mic_since_ms.is_none());
         s.to(180);
         assert_eq!(s.events, [(16, true), (170, false)]);
+    }
+
+    // [MTG-050][MTG-064]
+    #[test]
+    fn store_exit_after_a_gap_ends_even_with_a_lingering_capture() {
+        for mic in [false, true] {
+            for lag in [Some(0), Some(12), Some(40), Some(120), None] {
+                let mut s = both_logs(&[STORE]);
+                s.capture = true;
+                s.to(60);
+                let path = s.path(STORE);
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(62);
+                regular_rows(&s, 63_000, &["huddleState STARTED,", "sh_room_join,"]);
+                s.mic = mic;
+                s.to(64);
+                fs::rename(path.with_extension("kept"), path).unwrap();
+                s.to(198);
+                s.capture_only = true;
+                s.to(200);
+                s.leave(STORE);
+                if let Some(seconds) = lag {
+                    s.to(200 + seconds);
+                } else {
+                    s.unread_capture = Some(false);
+                }
+                s.capture_only = false;
+                s.to(360);
+                assert_eq!(s.events, [(68, true), (220, false)], "{lag:?} mic={mic}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn store_exit_during_a_gap_ends_even_with_a_lingering_capture() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.to(20);
+        s.join(STORE, true);
+        s.to(98);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(100);
+        s.capture_only = true;
+        s.leave(REGULAR);
+        s.to(102);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.to(160);
+        assert_eq!(s.events, [(26, true), (120, false)]);
+    }
+
+    // [MTG-050][MTG-064]
+    #[test]
+    fn another_install_cannot_end_the_captured_huddle_after_a_gap() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        s.capture = true;
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(22);
+        s.join(REGULAR, true);
+        s.to(26);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.to(100);
+        s.leave(STORE);
+        s.capture_only = true;
+        s.to(140);
+        assert_eq!(s.events, [(28, true)]);
+        s.capture_only = false;
+        s.to(180);
+        assert_eq!(s.events, [(28, true), (160, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_checks_the_last_exit_before_and_after_the_store_log_returns() {
+        for both in [false, true] {
+            for (join, exit, restart, back) in [
+                (14, 33, 38, 36),
+                (140, 164, 165, 166),
+                (238, 246, 246, 248),
+                (254, 270, 270, 272),
+                (60, 103, 104, 106),
+                (60, 103, 406, 106),
+            ] {
+                let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+                s.write(REGULAR, &[]);
+                s.to(2);
+                s.join(REGULAR, true);
+                s.to(10);
+                s.write(STORE, &[]);
+                s.to(join);
+                s.leave(STORE);
+                s.join(STORE, true);
+                s.to(exit - 4);
+                let path = s.path(STORE);
+                let kept = path.with_extension("kept");
+                fs::rename(&path, &kept).unwrap();
+                s.to(exit - 2);
+                s.mic = false;
+                if exit != 246 && exit != 270 {
+                    s.write(REGULAR, &[("sh_room_leave,", exit)]);
+                }
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", exit)]);
+                modify_at(&s, REGULAR, exit);
+                if restart >= back {
+                    fs::rename(&kept, &path).unwrap();
+                    modify_at(&s, STORE, back);
+                }
+                s.to(restart);
+                s.restart_app();
+                s.now = restart - 2;
+                s.to(restart);
+                if restart < back {
+                    s.to(back);
+                    fs::rename(&kept, &path).unwrap();
+                    modify_at(&s, STORE, back);
+                }
+                s.to(restart + 120);
+                assert!(s.events.is_empty(), "{both} {restart} {:?}", s.events);
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_checks_the_exit_after_multiple_store_joins() {
+        for both in [false, true] {
+            for before in [false, true] {
+                let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+                s.write(
+                    REGULAR,
+                    &[
+                        ("huddleState STARTED,", 10),
+                        ("sh_room_join,", 11),
+                        ("huddleState NOT_STARTED,", 14),
+                        ("sh_room_leave,", 15),
+                        ("huddleState NOT_STARTED,", 103),
+                        ("sh_room_leave,", 104),
+                    ],
+                );
+                modify_at(&s, REGULAR, 104);
+                s.now = 104;
+                if before {
+                    s.to(106);
+                }
+                s.write(
+                    STORE,
+                    &[
+                        ("huddleState STARTED,", 30),
+                        ("sh_room_join,", 31),
+                        ("huddleState NOT_STARTED,", 60),
+                        ("sh_room_leave,", 61),
+                        ("huddleState STARTED,", 80),
+                        ("sh_room_join,", 81),
+                    ],
+                );
+                modify_at(&s, STORE, 106);
+                s.to(220);
+                assert!(s.events.is_empty(), "{both} {before} {:?}", s.events);
+            }
+        }
+    }
+
+    fn restart_with_regular_end(end: &str, capture: bool) -> Installs {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(
+            REGULAR,
+            &[
+                ("huddleState STARTED,", 10),
+                ("sh_room_join,", 11),
+                (end, 103),
+            ],
+        );
+        s.write(
+            STORE,
+            &[
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 61),
+                ("sh_room_join,", 62),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        modify_at(&s, STORE, 106);
+        s.capture = true;
+        s.capture_only = capture;
+        s.now = 110;
+        s.to(124);
+        s
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_distinguishes_ending_from_an_invitation() {
+        let ended = restart_with_regular_end("huddleState ENDING,", false);
+        assert!(ended.events.is_empty());
+        let invited = restart_with_regular_end("huddleState PENDING,", false);
+        assert_eq!(invited.events, [(116, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_defers_the_exit_until_capture_stops() {
+        let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
+        s.capture_only = false;
+        s.to(200);
+        assert_eq!(s.events, [(116, true), (144, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_join_or_mic_use_does_not_cancel_the_deferred_startup_exit() {
+        for mic in [false, true] {
+            let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
+            s.mic = mic;
+            if !mic {
+                s.write(STORE, &[("sh_room_join,", 125)]);
+            }
+            s.to(130);
+            s.capture_only = false;
+            if mic {
+                s.to(160);
+                s.mic = false;
+            }
+            s.to(200);
+            let stop = if mic { 180 } else { 150 };
+            assert_eq!(s.events, [(116, true), (stop, false)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_later_store_started_supersedes_the_deferred_startup_exit() {
+        for started in [102, 103, 125] {
+            let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
+            s.write(STORE, &[("huddleState STARTED,", started)]);
+            s.to(130);
+            s.capture_only = false;
+            s.to(200);
+            if started < 103 {
+                assert_eq!(s.events, [(116, true), (150, false)]);
+            } else {
+                assert_eq!(s.events, [(116, true)]);
+            }
+        }
+    }
+
+    fn restart_with_delayed_state(both: bool, end: &str, state: &str, restart: i64) -> Installs {
+        let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+        s.write(
+            REGULAR,
+            &[
+                ("huddleState STARTED,", 10),
+                ("sh_room_join,", 11),
+                ("huddleState NOT_STARTED,", 14),
+                ("sh_room_leave,", 15),
+                (end, 103),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        s.now = restart - 2;
+        if restart < 108 {
+            s.to(106);
+        }
+        s.write(REGULAR, &[(state, 108)]);
+        modify_at(&s, REGULAR, 108);
+        s.to(110);
+        s.write(
+            STORE,
+            &[
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 61),
+                ("sh_room_join,", 62),
+            ],
+        );
+        modify_at(&s, STORE, 112);
+        s.to(200);
+        s
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_keeps_the_end_before_a_survey_or_invitation() {
+        for both in [false, true] {
+            for restart in [110, 114] {
+                for end in ["huddleState NOT_STARTED,", "huddleState ENDING,"] {
+                    for state in ["huddleState SURVEY,", "huddleState PENDING,"] {
+                        let s = restart_with_delayed_state(both, end, state, restart);
+                        assert!(s.events.is_empty(), "{both} {restart} {end} {state}");
+                    }
+                }
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_updates_the_end_until_the_store_log_returns() {
+        for both in [false, true] {
+            for state in ["STARTED", "SURVEY", "PENDING", "NOT_STARTED", "ENDING"] {
+                let row = format!("huddleState {state},");
+                let s = restart_with_delayed_state(both, "huddleState NOT_STARTED,", &row, 104);
+                let time = match state {
+                    "NOT_STARTED" | "ENDING" => 108,
+                    _ => 103,
+                };
+                assert_eq!(
+                    regular_state(&s).startup_end,
+                    Some(s.base_ms + time * 1_000)
+                );
+                assert!(s.events.is_empty(), "{both} {state}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_uses_the_first_end_written_while_the_store_log_is_missing() {
+        for both in [false, true] {
+            let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+            s.write(REGULAR, &[("sh_room_join,", 11)]);
+            modify_at(&s, REGULAR, 11);
+            s.now = 102;
+            s.to(104);
+            assert!(regular_state(&s).startup_end.is_none());
+            s.write(REGULAR, &[("huddleState ENDING,", 108)]);
+            s.to(110);
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 61),
+                    ("sh_room_join,", 62),
+                ],
+            );
+            modify_at(&s, STORE, 112);
+            s.to(200);
+            assert!(s.events.is_empty());
+            assert_eq!(regular_state(&s).startup_end, Some(s.base_ms + 108_000));
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_ignores_an_exit_before_a_clock_rollback_detected_by_a_survey() {
+        for (state, at, expected_end) in [
+            ("huddleState SURVEY,", 89, None),
+            ("huddleState ENDING,", 79, Some(79)),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 11), ("huddleState NOT_STARTED,", 103)],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 80),
+                    ("sh_room_join,", 81),
+                ],
+            );
+            s.write(REGULAR, &[(state, at)]);
+            modify_at(&s, REGULAR, at);
+            modify_at(&s, STORE, 90);
+            s.now = 92;
+            s.to(150);
+            assert_eq!(s.events, [(98, true)]);
+            assert_eq!(
+                regular_state(&s).startup_end,
+                expected_end.map(|t: i64| s.base_ms + t * 1_000)
+            );
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_join_at_the_exact_time_of_the_exit_is_discarded_in_the_same_poll() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(94);
+        s.lose(STORE, 4);
+        s.mic = false;
+        s.capture_only = true;
+        regular_rows(&s, 98_100, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+        let join = row_at(&s, 98_100, "sh_room_join,");
+        append(&s, STORE, LOG_FILE_NAME, &(join + "\n"));
+        s.to(100);
+        let store = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+        assert_eq!(store.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert!(store.room.is_none() && store.join_at_ms.is_none());
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_join_after_the_exit_survives_until_started_arrives() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(94);
+        s.lose(STORE, 4);
+        s.mic = false;
+        s.capture_only = true;
+        regular_rows(&s, 98_100, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+        s.write(STORE, &[("sh_room_join,", 99)]);
+        s.to(100);
+        s.write(STORE, &[("huddleState STARTED,", 101)]);
+        s.to(148);
+        s.capture_only = false;
+        s.to(220);
+        s.leave(STORE);
+        s.to(280);
+        assert_eq!(s.events, [(26, true), (240, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_preserves_an_active_store_rejoin() {
+        for both in [false, true] {
+            let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+            s.write(REGULAR, &[]);
+            s.to(10);
+            s.join(REGULAR, false);
+            s.to(20);
+            s.write(STORE, &[]);
+            s.to(60);
+            s.leave(STORE);
+            s.join(STORE, false);
+            modify_at(&s, REGULAR, 11);
+            modify_at(&s, STORE, 61);
+            s.to(100);
+            s.restart_app();
+            s.to(144);
+            assert_eq!(s.events, [(106, true)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_known_shared_join_protects_the_next_store_join_after_clock_rollback() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, false);
+        s.to(60);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 40)]);
+        s.to(84);
+        assert_eq!(s.events, [(16, true), (80, false)]);
+        s.now = 30;
+        s.join(STORE, false);
+        s.to(50);
+        s.leave(REGULAR);
+        s.to(90);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(
+            s.events,
+            [(16, true), (80, false), (36, true), (110, false)]
+        );
+    }
+
+    // [MTG-050][MTG-052]
+    #[test]
+    fn a_new_join_or_mic_use_after_a_silent_restart_starts_recording() {
+        for mic in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.to(10);
+            s.join(REGULAR, true);
+            s.to(20);
+            s.write(STORE, &[]);
+            s.to(60);
+            s.leave(STORE);
+            s.join(STORE, false);
+            s.to(100);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(102);
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", 103)]);
+            s.to(104);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            modify_at(&s, REGULAR, 103);
+            modify_at(&s, STORE, 106);
+            s.to(116);
+            s.restart_app();
+            s.to(140);
+            assert!(s.events.is_empty());
+            if mic {
+                s.mic = true;
+            } else {
+                s.join(STORE, false);
+            }
+            s.to(220);
+            let start = if mic { 206 } else { 146 };
+            assert_eq!(s.events, [(start, true)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_survey_in_the_regular_log_does_not_cancel_the_store_join_at_restart() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, true);
+        s.to(20);
+        s.write(STORE, &[]);
+        s.to(60);
+        s.leave(STORE);
+        s.to(64);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.write(REGULAR, &[("huddleState SURVEY,", 69)]);
+        s.to(70);
+        s.restart_app();
+        s.to(76);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.write(
+            STORE,
+            &[("huddleState STARTED,", 68), ("sh_room_join,", 68)],
+        );
+        s.to(90);
+        assert_eq!(s.events, [(82, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_store_end_in_the_regular_log_still_has_a_known_state() {
+        for join in [99, 101] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.capture_only = true;
+            s.mic = false;
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", join), ("huddleState NOT_STARTED,", 100)],
+            );
+            s.to(102);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(160);
+            assert_eq!(s.events, [(26, true), (118, false)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_deferred_end_preserves_the_join_in_the_next_gap() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(18);
+        s.join(REGULAR, true);
+        s.to(24);
+        s.write(STORE, &[]);
+        s.to(32);
+        s.mic = false;
+        s.capture_only = true;
+        s.write(STORE, &[("huddleState NOT_STARTED,", 33)]);
+        s.to(38);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(44);
+        s.write(REGULAR, &[("sh_room_join,", 45)]);
+        s.capture_only = false;
+        s.to(48);
+        s.write(REGULAR, &[("huddleState STARTED,", 49)]);
+        s.to(56);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.to(100);
+        assert_eq!(s.events, [(24, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn an_uncertain_writer_during_a_huddle_keeps_the_end_pending() {
+        for (process, from, until) in [
+            ((Some(REGULAR_EXE), Some(2)), 6, 10),
+            ((Some(REGULAR_EXE), Some(20)), 38, 40),
+            ((None, Some(20)), 98, 100),
+            ((Some(STORE_EXE), None), 98, 100),
+        ] {
+            let mut s = Installs::running(&[STORE]);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            s.capture = true;
+            for t in (0..=102).step_by(2) {
+                s.to(t);
+                if t == from {
+                    s.running.push(process);
+                }
+                if t == until {
+                    s.running.pop();
+                }
+                let path = s.path(STORE);
+                match t {
+                    20 => s.join(STORE, true),
+                    96 => fs::rename(&path, path.with_extension("kept")).unwrap(),
+                    98 => {
+                        s.capture_only = true;
+                        s.leave(REGULAR);
+                    }
+                    102 => fs::rename(path.with_extension("kept"), path).unwrap(),
+                    _ => {}
+                }
+            }
+            s.to(142);
+            assert_eq!(s.events, [(26, true)]);
+            s.capture_only = false;
+            s.to(180);
+            assert_eq!(s.events, [(26, true), (162, false)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_regular_join_before_restart_does_not_interrupt_the_store_huddle() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        s.join(REGULAR, false);
+        s.to(40);
+        s.exit(REGULAR);
+        s.to(50);
+        s.join(STORE, false);
+        modify_at(&s, REGULAR, 21);
+        modify_at(&s, STORE, 51);
+        s.to(70);
+        s.restart_app();
+        s.to(110);
+        s.lose(STORE, 10);
+        s.to(160);
+        assert_eq!(s.events, [(76, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn only_the_exit_and_its_application_require_known_store_processes() {
+        for process in [(None, Some(-100)), (Some(STORE_EXE), None)] {
+            for unknown_at in [38, 98, 104] {
+                let mut s = both_logs(&[STORE]);
+                s.capture = true;
+                let store = s.running[0];
+                let path = s.path(STORE);
+                for t in (20..=106).step_by(2) {
+                    s.to(t);
+                    s.running[0] = if unknown_at == t { process } else { store };
+                    match t {
+                        20 => s.join(STORE, true),
+                        96 => fs::rename(&path, path.with_extension("kept")).unwrap(),
+                        98 => s.write(REGULAR, &[("huddleState NOT_STARTED,", 99)]),
+                        102 => fs::rename(path.with_extension("kept"), &path).unwrap(),
+                        104 => {
+                            s.capture_only = true;
+                            s.mic = false;
+                        }
+                        _ => {}
+                    }
+                }
+                s.to(140);
+                if unknown_at == 98 {
+                    assert_eq!(s.events, [(26, true)]);
+                } else {
+                    let stop = if unknown_at == 104 { 126 } else { 124 };
+                    assert_eq!(s.events, [(26, true), (stop, false)]);
+                }
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_rejoin_in_the_same_read_survives_an_older_end_after_clock_rollback() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.capture_only = true;
+        s.to(100);
+        s.leave(STORE);
+        s.to(104);
+        s.now = 50;
+        s.join(STORE, false);
+        s.to(80);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(82);
+        regular_rows(
+            &s,
+            83_000,
+            &[
+                "huddleState NOT_STARTED,",
+                "sh_room_leave,",
+                "sh_room_join,",
+                "huddleState STARTED,",
+            ],
+        );
+        s.to(86);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.to(130);
+        assert_eq!(s.events, [(56, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn an_unknown_process_cannot_revive_a_join_after_a_store_end() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(96);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(98);
+        s.capture_only = true;
+        s.mic = false;
+        regular_rows(&s, 99_000, &["huddleState NOT_STARTED,", "sh_room_join,"]);
+        s.to(102);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.to(140);
+        s.join(STORE, false);
+        s.to(170);
+        s.leave(STORE);
+        s.to(180);
+        s.running[0].0 = None;
+        s.to(220);
+        assert_eq!(
+            s.events,
+            [(26, true), (118, false), (146, true), (190, false)]
+        );
+    }
+
+    // [MTG-050]
+    #[test]
+    fn either_audio_signal_protects_the_store_rejoin_at_startup() {
+        for mic in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[
+                    ("huddleState STARTED,", 10),
+                    ("sh_room_join,", 11),
+                    ("huddleState NOT_STARTED,", 103),
+                ],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 61),
+                    ("sh_room_join,", 62),
+                ],
+            );
+            modify_at(&s, REGULAR, 103);
+            modify_at(&s, STORE, 106);
+            s.capture = true;
+            s.mic = mic;
+            s.capture_only = !mic;
+            s.unread_capture = mic.then_some(false);
+            s.now = 406;
+            s.to(440);
+            assert_eq!(s.events, [(412, true)]);
+            if mic {
+                assert!(s.slack.logs.iter().all(|l| l.startup_end.is_none()));
+            } else {
+                s.capture_only = false;
+                s.to(468);
+                assert_eq!(s.events, [(412, true), (460, false)]);
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_shared_join_ended_before_the_split_still_identifies_a_rejoin_after_clock_rollback() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, false);
+        s.to(20);
+        s.leave(REGULAR);
+        s.to(60);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 40)]);
+        s.to(84);
+        assert_eq!(s.events, [(16, true), (40, false)]);
+        s.now = 30;
+        s.join(STORE, false);
+        s.to(50);
+        s.leave(REGULAR);
+        s.to(90);
+        s.leave(STORE);
+        s.to(120);
+        assert_eq!(
+            s.events,
+            [(16, true), (40, false), (36, true), (110, false)]
+        );
+    }
+
+    // [MTG-050]
+    #[test]
+    fn the_initial_shared_join_waits_for_capture_to_end_after_the_first_split() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, true);
+        s.to(60);
+        s.mic = false;
+        s.capture_only = true;
+        s.write(STORE, &[("huddleState NOT_STARTED,", 60)]);
+        s.to(100);
+        assert_eq!(s.events, [(16, true)]);
+        s.capture_only = false;
+        s.to(140);
+        assert_eq!(s.events, [(16, true), (120, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn only_known_store_processes_can_identify_the_writer_of_an_end() {
+        for (image, second, known) in [
+            (STORE_EXE, STORE_EXE, true),
+            (MSIX_EXE, MSIX_EXE, false),
+            (REGULAR_EXE, REGULAR_EXE, false),
+            (STORE_EXE, REGULAR_EXE, false),
+        ] {
+            let processes = [
+                SlackProcess::from_image_path(Some(image), Some(1)),
+                SlackProcess::from_image_path(Some(second), Some(2)),
+            ];
+            let poll = Poll {
+                now_ms: 10_000,
+                slack_mic: false,
+                processes: &processes,
+                slack_capture_active: true,
+                starts: &processes,
+                switched: None,
+            };
+            assert_eq!(poll.store_only().is_some(), known);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn only_the_regular_log_can_supply_a_previous_exit_at_startup() {
+        for last in ["SURVEY", "STARTED"] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            let state = format!("huddleState {last},");
+            for store in [REGULAR, STORE] {
+                s.write(
+                    store,
+                    &[
+                        ("huddleState STARTED,", 10),
+                        ("sh_room_join,", 11),
+                        ("sh_room_leave,", 30),
+                        ("huddleState NOT_STARTED,", 31),
+                        (&state, 32),
+                    ],
+                );
+            }
+            s.now = 40;
+            s.to(42);
+            assert_eq!(s.slack.logs.len(), 2);
+            for log in &s.slack.logs {
+                assert_eq!(
+                    log.startup_end,
+                    log.package().is_none().then_some(s.base_ms + 31_000)
+                );
+            }
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", 44)]);
+            s.to(46);
+            assert!(s.slack.logs.iter().all(|log| log.startup_end.is_none()));
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_survey_after_an_earlier_leave_does_not_end_a_later_join() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(
+            REGULAR,
+            &[
+                ("huddleState STARTED,", 10),
+                ("sh_room_join,", 11),
+                ("huddleState NOT_STARTED,", 25),
+                ("sh_room_leave,", 25),
+                ("huddleState SURVEY,", 103),
+            ],
+        );
+        s.write(
+            STORE,
+            &[
+                ("huddleState STARTED,", 34),
+                ("sh_room_join,", 35),
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 80),
+                ("sh_room_join,", 81),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        modify_at(&s, STORE, 106);
+        s.now = 130;
+        s.to(200);
+        assert_eq!(s.events, [(136, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_compares_the_join_with_both_exit_times() {
+        for (rejoin, exit, started) in [
+            (79, 103, false),
+            (80, 103, false),
+            (81, 103, false),
+            (79, 79, true),
+            (79, 78, true),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[
+                    ("huddleState STARTED,", 10),
+                    ("sh_room_join,", 11),
+                    ("sh_room_leave,", exit),
+                    ("huddleState SURVEY,", exit),
+                ],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState STARTED,", 30),
+                    ("sh_room_join,", 31),
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", rejoin),
+                    ("sh_room_join,", rejoin + 1),
+                ],
+            );
+            modify_at(&s, REGULAR, exit);
+            modify_at(&s, STORE, 106);
+            s.now = 110;
+            s.to(150);
+            assert_eq!(s.events, if started { vec![(116, true)] } else { vec![] });
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn the_startup_exit_applies_only_to_the_first_read_of_each_log() {
+        for startup in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 60)]);
+            s.now = 110;
+            if !startup {
+                s.to(112);
+            }
+            s.write(
+                REGULAR,
+                &[
+                    ("huddleState STARTED,", 10),
+                    ("sh_room_join,", 11),
+                    ("huddleState NOT_STARTED,", 103),
+                ],
+            );
+            s.to(114);
+            let regular = s.slack.logs.iter().find(|l| l.package().is_none()).unwrap();
+            assert_eq!(regular.startup_end.is_some(), startup);
+            s.write(
+                STORE,
+                &[("huddleState STARTED,", 61), ("sh_room_join,", 62)],
+            );
+            s.to(130);
+            assert_eq!(s.events, [(120, true)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn the_capture_must_outlast_the_microphone_to_be_pending() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(38);
+        assert!(!s.slack.lingering_capture);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(40);
+        assert!(s.slack.lingering_capture);
+        s.capture_only = false;
+        s.to(42);
+        assert!(!s.slack.lingering_capture);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn the_store_exit_is_retained_only_until_the_next_state() {
+        for capture in [false, true] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.capture_only = capture;
+            s.leave(REGULAR);
+            s.to(100);
+            let regular = s.slack.logs.iter().find(|l| l.package().is_none()).unwrap();
+            assert_eq!(regular.store_end, capture);
+            s.write(REGULAR, &[("huddleState STARTED,", 101)]);
+            s.to(102);
+            assert!(s.slack.logs.iter().all(|l| !l.store_end));
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn only_resumed_mic_use_carries_the_start_across_a_store_end() {
+        for mic in [true, false] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.capture_only = true;
+            s.mic = false;
+            regular_rows(&s, 99_000, &["sh_room_join,", "huddleState NOT_STARTED,"]);
+            s.to(128);
+            s.running[0].1 = None;
+            s.join(REGULAR, mic);
+            s.to(130);
+            assert_eq!(s.slack.view().slack_running_before_join, mic);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_later_regular_end_prevents_restart_even_if_a_join_mentions_started() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(
+            REGULAR,
+            &[
+                ("sh_room_join, huddleState STARTED,", 10),
+                ("huddleState NOT_STARTED,", 103),
+            ],
+        );
+        s.write(
+            STORE,
+            &[
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 61),
+                ("sh_room_join,", 62),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        modify_at(&s, STORE, 106);
+        s.now = 110;
+        s.to(150);
+        assert!(s.events.is_empty());
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_join_mentioning_started_does_not_set_the_huddle_state() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[("sh_room_join, huddleState STARTED,", 10)]);
+        s.to(20);
+        let log = regular_state(&s);
+        assert_eq!(log.join_at_ms, Some(s.base_ms + 10_000));
+        assert!(log.huddle_state.is_none());
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_deferred_end_respects_current_mic_use_and_the_previous_capture() {
+        for (both, lingering, mic) in [
+            (false, true, false),
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(18);
+            s.join(REGULAR, true);
+            s.to(24);
+            s.write(STORE, &[]);
+            s.to(32);
+            s.mic = !lingering;
+            s.capture_only = lingering;
+            s.write(STORE, &[("huddleState NOT_STARTED,", 33)]);
+            s.to(38);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(44);
+            s.write(REGULAR, &[("sh_room_join,", 45)]);
+            let processes: Vec<_> = s
+                .running
+                .iter()
+                .map(|(exe, _)| SlackProcess::from_image_path(*exe, Some(s.base_ms - 100_000)))
+                .collect();
+            s.slack
+                .poll_with_processes(s.base_ms + 46_000, mic, &processes, false);
+            let r = s.slack.logs.iter().find(|l| l.package().is_none()).unwrap();
+            assert_eq!(r.join_at_ms.is_some(), mic || lingering && !both);
+            assert_eq!(
+                r.huddle_state.as_deref(),
+                Some(if mic { "STARTED" } else { "NOT_STARTED" })
+            );
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_pending_store_exit_cannot_erase_a_join_while_capture_continues() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(96);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(98);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 99)]);
+        s.to(100);
+        s.mic = false;
+        s.capture_only = true;
+        let process = s.running[0];
+        s.running[0].0 = None;
+        s.to(102);
+        s.running[0] = process;
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.write(STORE, &[("huddleState STARTED,", 103)]);
+        s.to(150);
+        assert_eq!(s.events, [(26, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn an_earlier_or_simultaneous_regular_exit_keeps_the_store_rejoin_local() {
+        for exit in [78, 79] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[
+                    ("huddleState STARTED,", 10),
+                    ("sh_room_join,", 11),
+                    ("huddleState NOT_STARTED,", exit),
+                ],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 79),
+                    ("sh_room_join,", 80),
+                ],
+            );
+            modify_at(&s, REGULAR, exit);
+            modify_at(&s, STORE, 106);
+            s.now = 110;
+            s.to(130);
+            let store = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+            assert!(store.local_state);
+            assert_eq!(s.events, [(116, true)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_dedicated_end_is_discarded_only_for_a_confirmed_store_rejoin() {
+        for (both, rejoin) in [(false, false), (false, true), (true, true)] {
+            let mut s = both_logs(if both { &[REGULAR, STORE] } else { &[STORE] });
+            s.capture = true;
+            s.capture_only = !both;
+            s.leave(STORE);
+            s.to(30);
+            s.join(STORE, false);
+            s.to(80);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(82);
+            regular_rows(&s, 83_000, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+            if rejoin {
+                regular_rows(&s, 83_500, &["sh_room_join,", "huddleState STARTED,"]);
+            }
+            s.to(86);
+            let store = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+            assert_eq!(store.ended.is_none(), rejoin && !both);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn the_confirmed_store_end_does_not_override_mic_use_or_a_later_store_launch() {
+        for rejoin in [false, true] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.capture_only = true;
+            s.leave(REGULAR);
+            if rejoin {
+                regular_rows(&s, 99_100, &["sh_room_join,", "huddleState STARTED,"]);
+            }
+            s.to(102);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(110);
+            if rejoin {
+                s.running[0].1 = Some(111);
+            } else {
+                s.mic = true;
+            }
+            s.to(112);
+            let r = s.slack.logs.iter().find(|l| l.package().is_none()).unwrap();
+            assert!(!r.slack_running_before_huddle_state);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn mic_use_cannot_resume_an_ordinary_join_after_a_local_exit() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, false);
+        s.to(60);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 61)]);
+        s.to(90);
+        s.running[0].1 = None;
+        s.join(STORE, true);
+        s.to(92);
+        assert!(!s.slack.view().slack_running_before_join);
     }
 }

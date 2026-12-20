@@ -46,6 +46,7 @@ jobs:
   preflight:
     name: タグ・バージョン・リリースノートの確認
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -58,10 +59,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # スクリプトは Node.js の標準の機能だけを使うので、依存関係のインストールは要らない
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+
+      - name: リリースノートの解析に使う依存関係のインストール
+        run: npm ci --ignore-scripts
 
       # タグの push ならそのタグ、手動の実行なら入力したバージョンから「v0.2.0」の形のタグ名を決める
       - name: リリースするタグの決定
