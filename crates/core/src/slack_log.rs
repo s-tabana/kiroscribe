@@ -8027,4 +8027,21 @@ mod tests {
             assert_eq!(s.events, [(16, true), (80, false)]);
         }
     }
+
+    // [MTG-050]
+    #[test]
+    fn equal_state_times_in_the_same_shared_period_do_not_end_a_join() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, false);
+        s.to(20);
+        s.write(
+            STORE,
+            &[("info: ready", 21), ("huddleState NOT_STARTED,", 10)],
+        );
+        s.to(50);
+        assert_eq!(s.slack.shared_periods[0].until_ms, s.base_ms + 21_000);
+        assert_eq!(s.events, [(16, true)]);
+    }
 }
