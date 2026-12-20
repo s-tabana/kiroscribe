@@ -64,7 +64,11 @@ impl Session {
         })
     }
 
-    fn ok(&mut self, command: &str, args: Value) -> Value {
+    fn ok(&mut self, command: &str, mut args: Value) -> Value {
+        // 型の見本には、画面が自動録音を変えずに保存するときの省略可能な引数も含める。
+        if command == "save_settings" {
+            args.as_object_mut().unwrap().entry("autoRecordChanged").or_insert(json!(false));
+        }
         self.call(command, args)
             .unwrap_or_else(|err| panic!("{command} が失敗しました: {err}"))
     }
