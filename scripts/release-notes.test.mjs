@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createTestKey, signForTest } from "./lib/minisign-fixture.mjs";
@@ -14,6 +14,7 @@ const repo = "s-tabana/kiroscribe";
 const sha = "a".repeat(40);
 const env = { GITHUB_REPOSITORY: repo, GITHUB_SHA: sha };
 const pr = {
+  number: 123,
   base: { ref: "main", repo: { full_name: repo } },
   merged_at: "2026-12-01T00:00:00Z",
   merge_commit_sha: sha,
@@ -55,8 +56,7 @@ test("[REL-004] 見出しの欠落と空の節は配布前と main 向けの版�
 });
 
 test("[REL-004][REL-005] タグと手動の両方で、シェルの記号を含む本文をそのまま公開用と latest.json に使う", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "kiroscribe-notes-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = tempDir(t);
   const notes = "- $(echo test) `echo test` '引用' \"引用\"\n\n- 2 行目";
   const body = ("## リリースノート\n" + notes + "\n").replaceAll("\n", "\r\n");
   checkPullRequest({ ...pr, body }, "0.2.0", "0.3.0");
@@ -77,18 +77,102 @@ test("[REL-004][REL-005] タグと手動の両方で、シェルの記号を含�
   }
 });
 
+// このリポジトリの YAML の字下げに合わせ、指定したキーの子だけを読む。
+function workflow(name) {
+  return readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), "utf8")
+    .replaceAll("\r\n", "\n").replace(/^ *#.*$| +#.*$/gm, "").replace(/^ *\n/gm, "");
+}
+
+function block(source, key) {
+  const lines = source.split("\n");
+  const start = lines.indexOf(key + ":");
+  assert.notEqual(start, -1, key);
+  const children = [];
+  for (const line of lines.slice(start + 1)) {
+    if (!line.startsWith("  ")) break;
+    children.push(line.slice(2));
+  }
+  return children.join("\n");
+}
+
+function steps(job) {
+  return block(job, "steps").split(/^- /m).slice(1)
+    .map((step) => step.trimEnd().replace(/\n  /g, "\n"));
+}
+
+function value(source, key) {
+  return source.split("\n").find((line) => line.startsWith(key + ": "))?.slice(key.length + 2);
+}
+
+function requiredStep(job, pattern) {
+  const matches = steps(job).filter((step) => pattern.test(step));
+  assert.equal(matches.length, 1, pattern.source);
+  assert.equal(value(matches[0], "continue-on-error"), undefined);
+  assert.equal(value(matches[0], "if"), undefined);
+  return matches[0];
+}
+
+function commandsOf(step) {
+  assert.equal(value(step, "shell"), "bash");
+  assert.equal(value(step, "run"), "|");
+  return block(step.replace("run: |", "run:"), "run").replace(/\\\n +/g, " ");
+}
+
+test("[REL-004] 開いている PR の編集でも main 向けなら版と本文を検査する", () => {
+  const check = workflow("release-notes-check");
+  assert.equal(block(check, "on"), "pull_request:\n  types: [opened, synchronize, reopened, edited]");
+  assert.equal(block(check, "permissions"), "contents: read");
+  const job = block(block(check, "jobs"), "check");
+  assert.equal(value(job, "if"), "github.event.pull_request.state == 'open'");
+  assert.equal(value(job, "runs-on"), "ubuntu-latest");
+  assert.equal(value(block(job, "concurrency"), "group"), "release-notes-check-${{ github.event.pull_request.number }}");
+  assert.doesNotMatch(check, /continue-on-error:|secrets\.|npm (ci|install)/);
+  assert.equal(steps(job).length, 4);
+  const [skip, checkout, setup, run] = steps(job);
+  assert.equal(value(skip, "if"), "github.base_ref != 'main'");
+  assert.match(value(skip, "run"), /^echo /);
+  for (const step of [checkout, setup, run]) assert.equal(value(step, "if"), "github.base_ref == 'main'");
+  assert.match(value(checkout, "uses"), /^actions\/checkout@[\da-f]{40}$/);
+  assert.equal(value(block(checkout, "with"), "fetch-depth"), "2");
+  assert.match(value(setup, "uses"), /^actions\/setup-node@[\da-f]{40}$/);
+  assert.equal(value(run, "run"), "node scripts/release-notes.mjs --check-pr");
+  assert.doesNotMatch(check + workflow("ci") + workflow("release"), /github\.event\.pull_request\.body/);
+});
+
 test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には確認したファイルを使う", () => {
-  const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-  const [preflight, publish] = workflow.split("\n  installer-e2e:");
-  assert.match(preflight, /node scripts\/release-notes\.mjs --output "\$NOTES_FILE"/);
-  assert.match(preflight, /upload-artifact@[\da-f]+[\s\S]*path: \$\{\{ env.NOTES_FILE \}\}/);
-  assert.doesNotMatch(publish, /release-notes\.mjs/);
-  assert.match(publish, /download-artifact@[\da-f]+[\s\S]*name: \$\{\{ needs.preflight.outputs.notes \}\}/);
-  assert.match(publish, /--notes "\$NOTES_FILE"/);
+  const release = workflow("release").replaceAll("${NOTES_FILE}", "$NOTES_FILE");
+  const jobs = block(release, "jobs");
+  const preflight = block(jobs, "preflight");
+  const installer = block(jobs, "installer-e2e");
+  const publish = block(jobs, "release");
+  for (const job of [preflight, installer, publish]) {
+    assert.equal(value(job, "if"), undefined);
+    assert.equal(value(job, "continue-on-error"), undefined);
+  }
+  assert.equal(value(installer, "needs"), "preflight");
+  assert.deepEqual(value(publish, "needs").slice(1, -1).split(/, */).sort(), ["installer-e2e", "preflight"]);
+  assert.equal(release.match(/release-notes\.mjs/g)?.length, 1);
+  const extract = requiredStep(preflight, /release-notes\.mjs/);
+  assert.equal(commandsOf(extract),
+    'node scripts/release-notes.mjs --output "$NOTES_FILE"\ncat "$NOTES_FILE" >> "$GITHUB_STEP_SUMMARY"');
+  const upload = requiredStep(preflight, /^uses: actions\/upload-artifact@[\da-f]{40}$/m);
+  assert.ok(steps(preflight).indexOf(extract) < steps(preflight).indexOf(upload));
+  const artifact = value(block(preflight, "outputs"), "notes");
+  assert.ok(artifact);
+  assert.equal(value(block(upload, "with"), "name"), artifact);
+  assert.equal(value(block(upload, "with"), "path"), "${{ env.NOTES_FILE }}");
+  assert.equal(value(block(upload, "with"), "if-no-files-found"), "error");
+  const download = requiredStep(publish, /^uses: actions\/download-artifact@[\da-f]{40}$/m);
+  assert.equal(value(block(download, "with"), "name"), "${{ needs.preflight.outputs.notes }}");
+  assert.equal(value(block(download, "with"), "path"), posix.dirname(value(block(release, "env"), "NOTES_FILE")));
+  const latest = requiredStep(publish, /node scripts\/make-latest-json\.mjs/);
+  const github = requiredStep(publish, /gh release create/);
+  assert.ok(steps(publish).indexOf(download) < steps(publish).indexOf(latest));
+  assert.match(commandsOf(latest), /^node scripts\/make-latest-json\.mjs .* --notes "\$NOTES_FILE" /m);
+  const commands = commandsOf(github);
+  assert.match(commands, /^ *gh release create .* --notes-file "\$NOTES_FILE" /m);
+  assert.match(commands, /^ *gh release edit .* --notes-file "\$NOTES_FILE" /m);
   assert.equal(publish.match(/--notes-file "\$NOTES_FILE"/g)?.length, 2);
-  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-  assert.match(ci, /node scripts\/release-notes\.mjs --check-pr/);
-  assert.doesNotMatch(ci + workflow, /github\.event\.pull_request\.body/);
 });
 
 test("[REL-004] 引数が足りなければ、使い方を添えて終了コード 1 にする", () => {
@@ -108,4 +192,126 @@ test("[REL-004] GitHub Actions の中では、エラーを注釈（::error::）�
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /^::error::引数が足りません: --output%0A使い方: /);
+});
+
+test("[REL-004] コメントは除き、コードのコメントと見出しはそのまま残す", () => {
+  const title = "## リリースノート";
+  const example = "<!--\n" + title + "\nひな型\n-->";
+  const code = "```html\n<!-- 例 -->\n## 例\n```";
+  assert.equal(extractReleaseNotes([example, title, "本文<!-- 注 -->", code].join("\n")), "本文\n" + code);
+  assert.equal(extractReleaseNotes(pr.body + "\n<!--\n## 例\n-->\n続き"), "- 更新しました。\n\n\n\n続き");
+  assert.throws(() => extractReleaseNotes("<!-- 例 -->" + pr.body), /行を分け/);
+  assert.throws(() => extractReleaseNotes(pr.body + "\n<!-- 例"), /閉じていない/);
+  assert.throws(() => extractReleaseNotes(example), /節がありません/);
+  assert.throws(() => extractReleaseNotes(title + "\n<!-- 例 -->"), /本文がありません/);
+  assert.throws(() => extractReleaseNotes(pr.body + "\n## 確認\n" + pr.body), /複数/);
+});
+
+test("[REL-004] 第 1・第 2 レベルの見出しと下線の見出しで区切る", () => {
+  for (const next of ["#", "##", "# 確認", "   ## 確認", "確認\n---", "確認\n==="]) {
+    assert.equal(extractReleaseNotes("   ## リリースノート\n本文\n\n" + next + "\n非公開"), "本文");
+  }
+  const list = "- 更新しました。\n\n   ## 小見出し\n   説明";
+  assert.equal(extractReleaseNotes("## リリースノート\n" + list + "\n## 確認"), list);
+  assert.equal(extractReleaseNotes("```a`b\n" + pr.body), "- 更新しました。");
+  for (const code of ["- ```md\n  ## 例\n  ```", "- 項目\n  ```\n  <!-- 例 -->\n  ```", "> ```\n> <!-- 例 -->\n> ```"]) {
+    assert.equal(extractReleaseNotes("## リリースノート\n" + code + "\n## 確認"), code);
+  }
+  assert.throws(() => extractReleaseNotes(pr.body + "\n  ```md\n  例\n- 更新\n## 確認"), /リスト/);
+});
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), "kiroscribe-notes-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// 版の異なる 2 つの親を持つマージ結果を作る。
+function mergeFixture(t, version) {
+  const cwd = tempDir(t);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  function tree(value) {
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ version: value }));
+    git("add", "package.json");
+    return git("write-tree");
+  }
+  const base = git("commit-tree", tree("0.2.0"), "-m", "main");
+  const head = git("commit-tree", tree("0.3.0"), "-m", "PR");
+  const merge = git("commit-tree", tree(version), "-p", base, "-p", head, "-m", "merge");
+  git("update-ref", "HEAD", merge);
+  return { cwd, base };
+}
+
+for (const [name, ref, version, body, error] of [
+  ["記入済み", "main", "0.3.0", pr.body],
+  ["節なし", "main", "0.3.0", "本文", /節がありません/],
+  ["空欄", "main", "0.3.0", "## リリースノート", /本文がありません/],
+  ["コメントだけ", "main", "0.3.0", "## リリースノート\n<!-- 後で -->", /本文がありません/],
+  ["main が先へ進んだ", "main", "0.3.0", pr.body],
+  ["next 向け", "next", "0.3.0", null],
+  ["版の変更なし", "main", "0.2.0", null],
+]) {
+  test(`[REL-004] --check-pr で検査する（${name}）`, (t) => {
+    const { cwd, base } = mergeFixture(t, version);
+    const event = join(cwd, "event.json");
+    const summary = join(cwd, "summary.md");
+    const baseSha = name === "main が先へ進んだ" ? sha : base;
+    writeFileSync(event, JSON.stringify({ pull_request: { body, base: { ref, sha: baseSha } } }));
+    const result = spawnSync(process.execPath, [SCRIPT, "--check-pr"], {
+      cwd, encoding: "utf8",
+      env: { ...process.env, GITHUB_ACTIONS: "", GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: summary },
+    });
+    assert.equal(result.status, error ? 1 : 0, result.stderr);
+    if (error) assert.match(result.stderr, error);
+    else assert.equal(result.stderr, "");
+    if (body === pr.body) assert.equal(readFileSync(summary, "utf8").trim(), "- 更新しました。");
+    else assert.equal(existsSync(summary), false);
+  });
+}
+
+test("[REL-004] --preview は標準入力から公開する文だけを表示する", () => {
+  const result = spawnSync(process.execPath, [SCRIPT, "--preview"], {
+    input: pr.body + "\n## 確認\n非公開", encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "- 更新しました。\n");
+});
+
+function outputCommand(t, body) {
+  const cwd = tempDir(t);
+  // gh api の代わりに Node.js で api ファイルを実行する。Windows でもシェルを使わない。
+  copyFileSync(process.execPath, join(cwd, process.platform === "win32" ? "gh.exe" : "gh"));
+  writeFileSync(join(cwd, "api"), `console.log(process.env.FAKE_PULLS);`);
+  const output = join(cwd, "notes.md");
+  const result = spawnSync(process.execPath, [SCRIPT, "--output", output], {
+    cwd, encoding: "utf8",
+    env: {
+      ...process.env, ...env, GITHUB_ACTIONS: "",
+      PATH: cwd + delimiter + process.env.PATH,
+      FAKE_PULLS: JSON.stringify([[{ ...pr, body }]]),
+    },
+  });
+  return { ...result, output };
+}
+
+test("[REL-004] --output は公開する文をファイルに書き出す", (t) => {
+  const result = outputCommand(t, pr.body);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.equal(readFileSync(result.output, "utf8"), "- 更新しました。");
+});
+
+test("[REL-004] --output は節がないと PR 番号を示し、終了コード 1 で何も書き出さない", (t) => {
+  const result = outputCommand(t, "本文");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /PR #123.*節がありません/);
+  assert.equal(existsSync(result.output), false);
+});
+
+test("[REL-004] 本文の編集では Windows の CI を起動しない", () => {
+  const ci = workflow("ci");
+  assert.doesNotMatch(ci, /\bedited\b|--check-pr/);
 });

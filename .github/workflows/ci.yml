@@ -11,7 +11,6 @@ on:
       - main
       - next
   pull_request:
-    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 # プルリクエストでは、新しいコミットが来たら古いコミットの実行を止める（グループはプルリクエストごと）。
@@ -34,16 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2 # PR のマージ結果と取り込み先の版を比較する
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-
-      - name: 配布用のプルリクエストのリリースノートの確認
-        if: github.event_name == 'pull_request' && github.base_ref == 'main'
-        run: node scripts/release-notes.mjs --check-pr
 
       # このアクションにはバージョンのタグがないので、master ブランチのコミットで固定し、
       # ツールチェーンは入力で指定する（@stable と書くのと同じ動き）
