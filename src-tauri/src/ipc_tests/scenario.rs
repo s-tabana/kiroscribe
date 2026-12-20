@@ -540,8 +540,11 @@ fn ipc_contract_matches_the_frontend() {
     check_at(61);
     let asked = s.wait_for_popup("confirmEnd");
     assert_eq!(asked["noteId"], long.as_str());
+    let question = json!({ "noteId": long, "deadline": asked["deadline"] });
+    assert_eq!(s.ok("get_recording_check_remaining", question.clone()), json!(120_000));
     let answer = json!({ "noteId": long, "deadline": asked["deadline"], "keep": true });
     assert_eq!(s.ok("answer_recording_check", answer), Value::Null);
+    assert_eq!(s.ok("get_recording_check_remaining", question), Value::Null);
     check_at(31);
     let asked = s.wait_for_popup("confirmEnd");
     check_at(34);
