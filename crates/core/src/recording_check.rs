@@ -6,58 +6,55 @@
 //!
 //! ここでは判定だけを行う（OS にも画面にも依存しないのでテストできる）。録音を止める・知らせるのはアプリの側。
 
-use crate::time::Elapsed;
+use crate::time::Moment;
 
 /// 自分と相手のうち最後の発話からの経過時間。
 pub struct Silence {
-    quiet: Elapsed,
+    quiet: Moment,
 }
 
 impl Silence {
-    pub fn new(now: i64) -> Self {
-        Self { quiet: Elapsed::new(now) }
+    pub fn new(now: Moment) -> Self {
+        Self { quiet: now }
     }
 
-    pub fn speech(&mut self, ended_at: i64, now: i64) {
-        self.quiet.observe(now);
-        // 音声のサンプル数から求めた発話の終わりは、時計が戻ると未来になることがある。
-        if ended_at > self.quiet.since_ms() {
-            self.quiet = Elapsed::new(ended_at);
-            self.quiet.observe(now);
+    pub fn speech(&mut self, ended_at: Moment) {
+        if ended_at.since(self.quiet) > 0 {
+            self.quiet = ended_at;
         }
     }
 
-    pub fn quiet_ms(&mut self, now: i64) -> i64 {
-        self.quiet.observe(now)
+    pub fn quiet_ms(&self, now: Moment) -> i64 {
+        now.since(self.quiet)
     }
 }
 
 /// 一時停止を除いた録音時間。
 pub struct RecordingTime {
     pub elapsed_before_ms: i64,
-    running: Option<Elapsed>,
+    running: Option<Moment>,
 }
 
 impl RecordingTime {
-    pub fn start(now: i64) -> Self {
-        Self { elapsed_before_ms: 0, running: Some(Elapsed::new(now)) }
+    pub fn start(now: Moment) -> Self {
+        Self { elapsed_before_ms: 0, running: Some(now) }
     }
 
-    pub fn running_since(&self) -> Option<i64> {
-        self.running.as_ref().map(Elapsed::since_ms)
+    pub fn running_since(&self, now: Moment) -> Option<i64> {
+        self.running.map(|start| start.wall_at(now))
     }
 
-    pub fn elapsed_ms(&mut self, now: i64) -> i64 {
-        self.elapsed_before_ms + self.running.as_mut().map_or(0, |timer| timer.observe(now))
+    pub fn elapsed_ms(&mut self, now: Moment) -> i64 {
+        self.elapsed_before_ms + self.running.map_or(0, |start| now.since(start))
     }
 
-    pub fn pause(&mut self, now: i64) {
+    pub fn pause(&mut self, now: Moment) {
         self.elapsed_before_ms = self.elapsed_ms(now);
         self.running = None;
     }
 
-    pub fn resume(&mut self, now: i64) {
-        self.running.get_or_insert_with(|| Elapsed::new(now));
+    pub fn resume(&mut self, now: Moment) {
+        self.running.get_or_insert(now);
     }
 }
 
@@ -127,7 +124,7 @@ pub struct RecordingCheck {
     /// 次に確かめる録音の時間（一時停止を除く）
     next_check_ms: i64,
     /// 画面に渡した期限（回答の照合用）と、確認からの経過時間。
-    question: Option<(i64, Elapsed)>,
+    question: Option<(i64, Moment)>,
     /// この録音の間に会議を検出したか
     meeting_seen: bool,
 }
@@ -152,15 +149,15 @@ impl RecordingCheck {
         self.timing
     }
 
-    /// 画面に渡した期限（UNIX ミリ秒）。時計が戻っても回答の照合に同じ値を使う。
+    /// 画面に渡した期限（UNIX ミリ秒）。時計を変更しても回答の照合に同じ値を使う。
     pub fn deadline(&self) -> Option<i64> {
         self.question.map(|(deadline, _)| deadline)
     }
 
     /// 確認画面を開いた時点で、回答を待つ残り時間。照合用の期限は変更しない。
-    pub fn remaining_ms(&mut self, now: i64) -> Option<i64> {
+    pub fn remaining_ms(&mut self, now: Moment) -> Option<i64> {
         let (_, wait) = self.question.as_mut()?;
-        Some((self.timing.answer_ms - wait.observe(now)).max(0))
+        Some((self.timing.answer_ms - now.since(*wait)).max(0))
     }
 
     fn end_sign(&self, signals: &Signals) -> Option<EndSign> {
@@ -174,13 +171,13 @@ impl RecordingCheck {
     }
 
     /// 録音の様子を受けて 1 回ぶん進める。録音の間は、数秒ごとに呼ぶ。
-    pub fn tick(&mut self, signals: &Signals, now_ms: i64) -> Option<CheckAction> {
+    pub fn tick(&mut self, signals: &Signals, now: Moment) -> Option<CheckAction> {
         if signals.meeting_detected {
             self.meeting_seen = true;
         }
         let sign = self.end_sign(signals);
         if let Some((_, wait)) = &mut self.question {
-            if wait.observe(now_ms) < self.timing.answer_ms {
+            if now.since(*wait) < self.timing.answer_ms {
                 return None;
             }
             self.question = None;
@@ -197,7 +194,7 @@ impl RecordingCheck {
         }
         match sign {
             Some(sign) => {
-                self.question = Some((now_ms + self.timing.answer_ms, Elapsed::new(now_ms)));
+                self.question = Some((now.wall_ms + self.timing.answer_ms, now));
                 Some(CheckAction::Ask(sign))
             }
             None => {
@@ -217,6 +214,11 @@ impl RecordingCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample(wall: i64, real: i64) -> Moment { Moment::simulated(wall, real) }
+
+    fn at(ms: i64) -> Moment {
+        sample(ms, ms)
+    }
 
     const MIN: i64 = 60_000;
     const T0: i64 = 1_700_000_000_000;
@@ -232,7 +234,7 @@ mod tests {
 
     /// 経過時間と時刻を同じだけ進めながら、1 分ごとに呼ぶ。最初に何かが起きた分と、その結果を返す。
     fn run(check: &mut RecordingCheck, from_min: i64, to_min: i64, at: impl Fn(i64) -> Signals) -> Option<(i64, CheckAction)> {
-        (from_min..=to_min).find_map(|minute| check.tick(&at(minute), T0 + minute * MIN).map(|action| (minute, action)))
+        (from_min..=to_min).find_map(|minute| check.tick(&at(minute), sample(T0 + minute * MIN, T0 + minute * MIN)).map(|action| (minute, action)))
     }
 
     /// 時間の値は、設定では変えない決まった値。
@@ -257,7 +259,7 @@ mod tests {
     fn nothing_is_checked_during_the_first_hour() {
         let mut check = RecordingCheck::default();
         assert_eq!(run(&mut check, 0, 59, |m| signals(m, false, m)), None);
-        assert_eq!(check.tick(&signals(60, false, 60), T0 + 60 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&signals(60, false, 60), at(T0 + 60 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
     }
 
     /// 会議が続いている様子なら、1 時間を超えても確認は出さず、5 分ごとに確かめ直す。
@@ -271,7 +273,7 @@ mod tests {
         let mut check = RecordingCheck::default();
         let quiet_from_63 = |m: i64| signals(m, true, (m - 63).max(0));
         assert_eq!(run(&mut check, 0, 74, quiet_from_63), None);
-        assert_eq!(check.tick(&quiet_from_63(75), T0 + 75 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&quiet_from_63(75), at(T0 + 75 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
     }
 
     /// 一時停止している間は確かめない。一時停止の時間は、録音の時間に入れない。
@@ -280,9 +282,9 @@ mod tests {
     fn a_paused_recording_is_not_checked() {
         let mut check = RecordingCheck::default();
         let paused = Signals { paused: true, ..signals(90, false, 90) };
-        assert_eq!(check.tick(&paused, T0), None);
-        assert_eq!(check.tick(&signals(59, false, 59), T0), None, "一時停止を除いた時間が 1 時間に満たない");
-        assert_eq!(check.tick(&signals(60, false, 10), T0), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&paused, at(T0)), None);
+        assert_eq!(check.tick(&signals(59, false, 59), at(T0)), None, "一時停止を除いた時間が 1 時間に満たない");
+        assert_eq!(check.tick(&signals(60, false, 10), at(T0)), Some(CheckAction::Ask(EndSign::Silence)));
     }
 
     /// この録音の間に検出していた会議が消えていれば、話し声があっても、終わったとみなす。
@@ -304,12 +306,12 @@ mod tests {
     fn keeping_on_waits_thirty_minutes() {
         let mut check = RecordingCheck::default();
         let quiet = |m: i64| signals(m, false, m);
-        assert_eq!(check.tick(&quiet(60), T0 + 60 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&quiet(60), at(T0 + 60 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
         assert_eq!(check.deadline(), Some(T0 + 62 * MIN));
         check.keep(61 * MIN);
         assert_eq!(check.deadline(), None);
         assert_eq!(run(&mut check, 61, 90, quiet), None);
-        assert_eq!(check.tick(&quiet(91), T0 + 91 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&quiet(91), at(T0 + 91 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
     }
 
     /// 答えがなければ 2 分後に止める。その時点で会議が続いている様子に戻っていれば、確認を取り下げ、5 分後にまた確かめる。
@@ -318,29 +320,29 @@ mod tests {
     fn an_unanswered_question_stops_the_recording_after_two_minutes() {
         let mut check = RecordingCheck::default();
         let quiet = |m: i64| signals(m, false, m);
-        assert_eq!(check.tick(&quiet(60), T0 + 60 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
-        assert_eq!(check.tick(&quiet(61), T0 + 61 * MIN), None);
-        assert_eq!(check.tick(&quiet(61), T0 + 62 * MIN - 1), None);
-        assert_eq!(check.tick(&quiet(62), T0 + 62 * MIN), Some(CheckAction::Stop(EndSign::Silence)));
+        assert_eq!(check.tick(&quiet(60), at(T0 + 60 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&quiet(61), at(T0 + 61 * MIN)), None);
+        assert_eq!(check.tick(&quiet(61), at(T0 + 62 * MIN - 1)), None);
+        assert_eq!(check.tick(&quiet(62), at(T0 + 62 * MIN)), Some(CheckAction::Stop(EndSign::Silence)));
 
         // 確認のあとに話し始めた
         let mut check = RecordingCheck::default();
-        assert_eq!(check.tick(&quiet(60), T0 + 60 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
-        assert_eq!(check.tick(&signals(62, false, 0), T0 + 62 * MIN), Some(CheckAction::Withdraw));
+        assert_eq!(check.tick(&quiet(60), at(T0 + 60 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&signals(62, false, 0), at(T0 + 62 * MIN)), Some(CheckAction::Withdraw));
         assert_eq!(run(&mut check, 63, 66, |m| signals(m, false, m - 62)), None);
-        assert_eq!(check.tick(&signals(67, false, 10), T0 + 67 * MIN), Some(CheckAction::Ask(EndSign::Silence)));
+        assert_eq!(check.tick(&signals(67, false, 10), at(T0 + 67 * MIN)), Some(CheckAction::Ask(EndSign::Silence)));
 
         // 検出が消えた会議は、話し声があっても止める
         let mut check = RecordingCheck::default();
-        check.tick(&signals(10, true, 0), T0 + 10 * MIN);
-        assert_eq!(check.tick(&signals(60, false, 0), T0 + 60 * MIN), Some(CheckAction::Ask(EndSign::MeetingGone)));
-        assert_eq!(check.tick(&signals(62, false, 0), T0 + 62 * MIN), Some(CheckAction::Stop(EndSign::MeetingGone)));
+        check.tick(&signals(10, true, 0), at(T0 + 10 * MIN));
+        assert_eq!(check.tick(&signals(60, false, 0), at(T0 + 60 * MIN)), Some(CheckAction::Ask(EndSign::MeetingGone)));
+        assert_eq!(check.tick(&signals(62, false, 0), at(T0 + 62 * MIN)), Some(CheckAction::Stop(EndSign::MeetingGone)));
 
         // 一時停止していても、答えがなければ止める
         let mut check = RecordingCheck::default();
-        check.tick(&quiet(60), T0 + 60 * MIN);
+        check.tick(&quiet(60), at(T0 + 60 * MIN));
         let paused = Signals { paused: true, ..quiet(60) };
-        assert_eq!(check.tick(&paused, T0 + 62 * MIN), Some(CheckAction::Stop(EndSign::Silence)));
+        assert_eq!(check.tick(&paused, at(T0 + 62 * MIN)), Some(CheckAction::Stop(EndSign::Silence)));
     }
 
     // [REC-026]
@@ -348,14 +350,14 @@ mod tests {
     fn rollback_preserves_the_answer_wait_and_deadline() {
         for rollback in [30_000, 10 * MIN] {
             let mut check = RecordingCheck::default();
-            check.tick(&signals(59, true, 0), T0 - MIN);
+            check.tick(&signals(59, true, 0), at(T0 - MIN));
             let gone = signals(60, false, 0);
-            assert_eq!(check.tick(&gone, T0), Some(CheckAction::Ask(EndSign::MeetingGone)));
-            assert_eq!(check.tick(&gone, T0 + MIN), None);
-            assert_eq!(check.tick(&gone, T0 + MIN - rollback), None);
+            assert_eq!(check.tick(&gone, at(T0)), Some(CheckAction::Ask(EndSign::MeetingGone)));
+            assert_eq!(check.tick(&gone, at(T0 + MIN)), None);
+            assert_eq!(check.tick(&gone, sample(T0 + MIN - rollback, T0 + MIN)), None);
             assert_eq!(check.deadline(), Some(T0 + 2 * MIN));
-            assert_eq!(check.tick(&gone, T0 + 2 * MIN - rollback - 1), None);
-            assert_eq!(check.tick(&gone, T0 + 2 * MIN - rollback), Some(CheckAction::Stop(EndSign::MeetingGone)));
+            assert_eq!(check.tick(&gone, sample(T0 + 2 * MIN - rollback - 1, T0 + 2 * MIN - 1)), None);
+            assert_eq!(check.tick(&gone, sample(T0 + 2 * MIN - rollback, T0 + 2 * MIN)), Some(CheckAction::Stop(EndSign::MeetingGone)));
             assert_eq!(check.deadline(), None);
         }
     }
@@ -366,25 +368,25 @@ mod tests {
         for rollback in [30_000, 10 * MIN] {
             let mut check = RecordingCheck::default();
             let quiet = signals(60, false, 60);
-            assert_eq!(check.remaining_ms(T0), None);
-            assert_eq!(check.tick(&quiet, T0), Some(CheckAction::Ask(EndSign::Silence)));
-            assert_eq!(check.tick(&quiet, T0 + 30_000), None);
-            let now = T0 + 30_000 - rollback;
+            assert_eq!(check.remaining_ms(at(T0)), None);
+            assert_eq!(check.tick(&quiet, at(T0)), Some(CheckAction::Ask(EndSign::Silence)));
+            assert_eq!(check.tick(&quiet, at(T0 + 30_000)), None);
+            let now = sample(T0 + 30_000 - rollback, T0 + 30_000);
             assert_eq!(check.tick(&quiet, now), None);
-            assert_eq!(check.remaining_ms(now + 3_000), Some(87_000));
+            assert_eq!(check.remaining_ms(now.offset(3_000)), Some(87_000));
             assert_eq!(check.deadline(), Some(T0 + 2 * MIN));
-            assert_eq!(check.remaining_ms(now + 91_000), Some(0));
+            assert_eq!(check.remaining_ms(now.offset(91_000)), Some(0));
             check.keep(60 * MIN);
-            assert_eq!(check.remaining_ms(now + 91_000), None);
+            assert_eq!(check.remaining_ms(now.offset(91_000)), None);
         }
     }
 
     // [REC-008]
     #[test]
     fn resuming_a_running_timer_preserves_the_start() {
-        let mut time = RecordingTime::start(T0);
-        time.resume(T0 + MIN);
-        assert_eq!(time.elapsed_ms(T0 + 2 * MIN), 2 * MIN);
+        let mut time = RecordingTime::start(sample(T0, T0));
+        time.resume(at(T0 + MIN));
+        assert_eq!(time.elapsed_ms(at(T0 + 2 * MIN)), 2 * MIN);
     }
 
     // [POP-014][REC-026]
@@ -393,9 +395,9 @@ mod tests {
         for rollback in [30_000, 10 * MIN] {
             let mut check = RecordingCheck::default();
             let quiet = signals(60, false, 60);
-            assert_eq!(check.tick(&quiet, T0), Some(CheckAction::Ask(EndSign::Silence)));
-            assert_eq!(check.tick(&quiet, T0 + 30_000), None);
-            assert_eq!(check.remaining_ms(T0 + 31_000 - rollback), Some(90_000));
+            assert_eq!(check.tick(&quiet, at(T0)), Some(CheckAction::Ask(EndSign::Silence)));
+            assert_eq!(check.tick(&quiet, at(T0 + 30_000)), None);
+            assert_eq!(check.remaining_ms(sample(T0 + 31_000 - rollback, T0 + 31_000)), Some(89_000));
             assert_eq!(check.deadline(), Some(T0 + 2 * MIN));
         }
     }
@@ -405,61 +407,61 @@ mod tests {
     fn reading_zero_remaining_time_leaves_the_stop_to_the_next_poll() {
         let mut check = RecordingCheck::default();
         let quiet = signals(60, false, 60);
-        check.tick(&quiet, T0);
-        assert_eq!(check.remaining_ms(T0 + 121_000), Some(0));
-        assert_eq!(check.remaining_ms(T0 + 122_000), Some(0));
-        assert_eq!(check.tick(&quiet, T0 + 123_000), Some(CheckAction::Stop(EndSign::Silence)));
+        check.tick(&quiet, at(T0));
+        assert_eq!(check.remaining_ms(at(T0 + 121_000)), Some(0));
+        assert_eq!(check.remaining_ms(at(T0 + 122_000)), Some(0));
+        assert_eq!(check.tick(&quiet, at(T0 + 123_000)), Some(CheckAction::Stop(EndSign::Silence)));
     }
 
     // [REC-024]
     #[test]
     fn speech_immediately_after_rollback_restarts_silence() {
-        let mut silence = Silence::new(T0);
-        assert_eq!(silence.quiet_ms(T0 + MIN), MIN);
+        let mut silence = Silence::new(at(T0));
+        assert_eq!(silence.quiet_ms(at(T0 + MIN)), MIN);
         let now = T0 + MIN + 1_000 - 10 * MIN;
-        silence.speech(now, now);
-        assert_eq!(silence.quiet_ms(now + 5_000), 5_000);
+        silence.speech(sample(now, T0 + MIN + 1_000));
+        assert_eq!(silence.quiet_ms(sample(now + 5_000, T0 + MIN + 6_000)), 5_000);
     }
 
     // [REC-023]
     #[test]
     fn rollback_preserves_recorded_time_across_pauses() {
-        let mut time = RecordingTime::start(T0);
-        assert_eq!(time.elapsed_ms(T0 + 5 * MIN), 5 * MIN);
-        time.pause(T0 - 5 * MIN);
-        assert_eq!(time.elapsed_ms(T0 + MIN), 5 * MIN);
-        time.resume(T0 + MIN);
-        assert_eq!(time.elapsed_ms(T0 + 3 * MIN), 7 * MIN);
-        assert_eq!(time.elapsed_ms(T0 + 2 * MIN), 7 * MIN);
-        assert_eq!(time.elapsed_ms(T0 + 3 * MIN), 8 * MIN);
-        time.pause(T0 + 4 * MIN);
-        assert_eq!(time.elapsed_ms(T0), 9 * MIN);
+        let mut time = RecordingTime::start(sample(T0, T0));
+        assert_eq!(time.elapsed_ms(at(T0 + 5 * MIN)), 5 * MIN);
+        time.pause(sample(T0 - 5 * MIN, T0 + 5 * MIN));
+        assert_eq!(time.elapsed_ms(sample(T0 + MIN, T0 + 11 * MIN)), 5 * MIN);
+        time.resume(sample(T0 + MIN, T0 + 11 * MIN));
+        assert_eq!(time.elapsed_ms(sample(T0 + 3 * MIN, T0 + 13 * MIN)), 7 * MIN);
+        assert_eq!(time.elapsed_ms(sample(T0 + 2 * MIN, T0 + 13 * MIN)), 7 * MIN);
+        assert_eq!(time.elapsed_ms(sample(T0 + 3 * MIN, T0 + 14 * MIN)), 8 * MIN);
+        time.pause(sample(T0 + 4 * MIN, T0 + 15 * MIN));
+        assert_eq!(time.elapsed_ms(sample(T0, T0 + 15 * MIN)), 9 * MIN);
     }
 
     // [REC-024]
     #[test]
     fn rollback_preserves_silence_until_the_next_speech() {
-        let mut silence = Silence::new(T0);
-        assert_eq!(silence.quiet_ms(T0 + 8 * MIN), 8 * MIN);
-        assert_eq!(silence.quiet_ms(T0 - 2 * MIN), 8 * MIN);
-        assert_eq!(silence.quiet_ms(T0), 10 * MIN);
-        silence.speech(T0 + 10 * MIN, T0);
-        assert_eq!(silence.quiet_ms(T0 + MIN), MIN);
-        silence.speech(T0 + MIN, T0 + MIN);
-        silence.speech(T0, T0 + MIN);
-        assert_eq!(silence.quiet_ms(T0 + 2 * MIN), MIN);
+        let mut silence = Silence::new(at(T0));
+        assert_eq!(silence.quiet_ms(at(T0 + 8 * MIN)), 8 * MIN);
+        assert_eq!(silence.quiet_ms(sample(T0 - 2 * MIN, T0 + 8 * MIN)), 8 * MIN);
+        assert_eq!(silence.quiet_ms(sample(T0, T0 + 10 * MIN)), 10 * MIN);
+        silence.speech(at(T0 + 10 * MIN));
+        assert_eq!(silence.quiet_ms(sample(T0 + MIN, T0 + 11 * MIN)), MIN);
+        silence.speech(sample(T0 + MIN, T0 + 11 * MIN));
+        silence.speech(sample(T0, T0 + 10 * MIN));
+        assert_eq!(silence.quiet_ms(sample(T0 + 2 * MIN, T0 + 12 * MIN)), MIN);
     }
 
     // [REC-023][REC-024][REC-026]
     #[test]
-    fn rollback_before_or_during_the_question_delays_stop_by_at_most_one_poll() {
+    fn rollback_before_or_during_the_question_keeps_the_exact_stop_time() {
         for rollback in [30_000, 600_000] {
             for at in [30 * MIN, 61 * MIN] {
                 let mut check = RecordingCheck::default();
-                let mut time = RecordingTime::start(T0);
+                let mut time = RecordingTime::start(sample(T0, T0));
                 let mut actions = Vec::new();
                 for real in (0..=63 * MIN).step_by(5_000) {
-                    let now = T0 + real - if real >= at { rollback } else { 0 };
+                    let now = sample(T0 + real - if real >= at { rollback } else { 0 }, T0 + real);
                     let signals = Signals {
                         elapsed_ms: time.elapsed_ms(now),
                         ..signals(0, real < 10 * MIN, 0)
@@ -472,10 +474,83 @@ mod tests {
                     }
                 }
                 assert_eq!(actions, [
-                    (60 * MIN + if at < 60 * MIN { 5_000 } else { 0 }, CheckAction::Ask(EndSign::MeetingGone)),
-                    (62 * MIN + 5_000, CheckAction::Stop(EndSign::MeetingGone)),
+                    (60 * MIN, CheckAction::Ask(EndSign::MeetingGone)),
+                    (62 * MIN, CheckAction::Stop(EndSign::MeetingGone)),
                 ]);
             }
         }
+    }
+
+
+    fn unanswered(shift: impl Fn(i64) -> i64) {
+        let mut check = RecordingCheck::default();
+        let quiet = signals(60, false, 60);
+        let mut stopped = None;
+        for ms in (0..=120_000).step_by(5_000) {
+            let now = sample(T0 + ms + shift(ms), T0 + ms);
+            match check.tick(&quiet, now) {
+                Some(CheckAction::Ask(EndSign::Silence)) => assert_eq!(ms, 0),
+                Some(CheckAction::Stop(EndSign::Silence)) => {
+                    stopped = Some(ms);
+                    break;
+                }
+                other => assert_eq!(other, None),
+            }
+            assert_eq!(check.deadline(), Some(T0 + 120_000));
+        }
+        assert_eq!(stopped, Some(120_000));
+    }
+
+    // [REC-026]
+    #[test]
+    fn restored_thirty_seconds_keeps_answer_wait() {
+        unanswered(|ms| if (20_000..40_000).contains(&ms) { -30_000 } else { 0 });
+    }
+
+    // [REC-026]
+    #[test]
+    fn restored_ten_minutes_keeps_answer_wait() {
+        unanswered(|ms| if (20_000..40_000).contains(&ms) { -600_000 } else { 0 });
+    }
+
+    // [REC-026]
+    #[test]
+    fn forward_change_keeps_answer_wait() {
+        unanswered(|ms| if ms >= 20_000 { 600_000 } else { 0 });
+    }
+
+    // [REC-023][REC-024]
+    #[test]
+    fn restored_clock_during_a_meeting_does_not_trigger_a_question() {
+        let mut time = RecordingTime::start(sample(T0, T0));
+        let mut silence = Silence::new(sample(T0, T0));
+        let mut check = RecordingCheck::default();
+        for ms in (0..=80 * MIN).step_by(5_000) {
+            let shift = if (70 * MIN..71 * MIN).contains(&ms) { -10 * MIN } else { 0 };
+            let now = sample(T0 + ms + shift, T0 + ms);
+            if ms <= 69 * MIN || ms >= 73 * MIN {
+                silence.speech(now);
+            }
+            let state = Signals {
+                elapsed_ms: time.elapsed_ms(now),
+                quiet_ms: silence.quiet_ms(now),
+                ..signals(0, true, 0)
+            };
+            assert_eq!(check.tick(&state, now), None, "{ms}");
+        }
+    }
+
+    // [REC-023][REC-026]
+    #[test]
+    fn sleep_counts_but_adjusting_the_clock_does_not() {
+        let mut time = RecordingTime::start(sample(T0, T0));
+        let mut check = RecordingCheck::default();
+        let quiet = signals(60, false, 60);
+        check.tick(&quiet, sample(T0, T0));
+        let changed = sample(T0 + 600_000, T0);
+        assert_eq!(check.remaining_ms(changed), Some(120_000));
+        let resumed = sample(T0 + 720_000, T0 + 120_000);
+        assert_eq!(time.elapsed_ms(resumed), 120_000);
+        assert_eq!(check.tick(&quiet, resumed), Some(CheckAction::Stop(EndSign::Silence)));
     }
 }
