@@ -8591,4 +8591,24 @@ mod tests {
         s.to(140);
         assert_eq!(s.events, [(86, true)]);
     }
+
+    // [MTG-050][MTG-051]
+    #[test]
+    fn a_regular_file_moved_during_a_long_gap_uses_the_gap_period() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(46);
+        s.join(REGULAR, false);
+        s.rotate(REGULAR, STORE);
+        s.write(STORE, &[]);
+        s.to(54);
+        let log = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+        let row = s.slack.state_row(log).unwrap();
+        let period = row.period(Some(&SlackInstall::Regular)).unwrap();
+        assert_eq!(period.from_ms, s.base_ms + 20_000);
+        s.to(80);
+        s.leave(REGULAR);
+        s.to(140);
+        assert_eq!(s.events, [(52, true), (100, false)]);
+    }
 }
