@@ -23,6 +23,7 @@ export async function freePorts(count) {
 const listening = "待ち受け中";
 const occupied = "別のプロセスが使用中";
 const absent = "待ち受けなし";
+const unknownOwner = "使用中（持ち主は確認不可）";
 
 function ownsSocket(pid, inode) {
   const dir = `/proc/${pid}/fd`;
@@ -43,12 +44,24 @@ function ownsSocket(pid, inode) {
   return false;
 }
 
-// tauri-driver は /status をそのまま転送する。
-// 同じ応答を返す別の WebDriver もあるので、待ち受けているプロセスを照合する。
-function linuxListeners(pid, ports) {
-  const children = pid && ports.length > 1
-    ? fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).filter(Boolean)
-    : [];
+// Linux では tauri-driver が終了しても、子孫のプロセスグループは変わらない。
+function groupMembers(pid) {
+  const members = [];
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || Number(entry) === pid) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
+      // プロセス名には空白や閉じ括弧が含まれる場合がある。
+      const [, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(group) === pid) members.push(Number(entry));
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
+    }
+  }
+  return members;
+}
+
+function linuxListeners(pid, ports, running) {
   const sockets = new Map();
   for (const line of fs.readFileSync("/proc/net/tcp", "utf8").split("\n")) {
     const [, local, , state, , , , , , inode] = line.trim().split(/\s+/);
@@ -59,45 +72,56 @@ function linuxListeners(pid, ports) {
   return ports.map((port, index) => {
     const inode = sockets.get(port);
     if (!inode) return absent;
-    const owners = index === 0 ? [pid] : children;
-    if (owners.some((owner) => owner && ownsSocket(owner, inode))) return listening;
-    return occupied;
+    if (!pid || inode === "0") return unknownOwner;
+    const owners = index === 0 ? (running ? [pid] : []) : groupMembers(pid);
+    return owners.some((owner) => ownsSocket(owner, inode)) ? listening : occupied;
   });
 }
 
-function windowsListeners(pid, ports, timeout) {
+function windowsListeners(pid, ports, running) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    pid && ports.length > 1
-      ? `Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${pid}' | ForEach-Object { $_.ProcessId }`
-      : "",
     "netstat.exe -ano -p TCP",
-    "exit $LASTEXITCODE",
+    "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    ports.length > 1
+      ? 'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { "{0} {1}" -f $_.ProcessId, $_.ParentProcessId }'
+      : "",
   ].join("\n");
   const output = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    encoding: "utf8", windowsHide: true, timeout,
+    encoding: "utf8", windowsHide: true, timeout: 2_000,
   });
-  const children = new Set();
+  const parents = new Map();
   const listeners = new Map();
   for (const line of output.split(/\r?\n/)) {
-    if (/^\d+$/.test(line)) children.add(Number(line));
+    const pair = /^(\d+) (\d+)$/.exec(line);
+    if (pair) parents.set(Number(pair[1]), Number(pair[2]));
     const match = /^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$/.exec(line);
     if (match) listeners.set(Number(match[1]), Number(match[2]));
   }
   return ports.map((port, index) => {
-    const owner = listeners.get(port);
-    if (!owner) return absent;
-    return (index === 0 ? owner === pid : children.has(owner)) ? listening : occupied;
+    let owner = listeners.get(port);
+    if (owner === undefined) return absent;
+    if (!owner || !pid) return unknownOwner;
+    if (index === 0) return running && owner === pid ? listening : occupied;
+    if (owner === pid) return occupied;
+    const seen = new Set();
+    while (owner) {
+      if (seen.has(owner) || !parents.has(owner)) return unknownOwner;
+      seen.add(owner);
+      owner = parents.get(owner);
+      if (owner === pid) return listening;
+    }
+    return occupied;
   });
 }
 
-export function driverState(driver, name, port, nativePort, timeout) {
+export function driverState(driver, name, port, nativePort) {
   const running = driver.pid && driver.exitCode === null && driver.signalCode === null;
   const ports = nativePort ? [port, nativePort] : [port];
   let states;
   try {
     const listeners = process.platform === "win32" ? windowsListeners : linuxListeners;
-    states = listeners(running ? driver.pid : null, ports, timeout);
+    states = listeners(driver.pid, ports, running);
   } catch (error) {
     states = ports.map(() => `待ち受けの確認不可（${error.code ?? error.status}）`);
   }
@@ -106,5 +130,5 @@ export function driverState(driver, name, port, nativePort, timeout) {
     const native = process.platform === "win32" ? "msedgedriver" : "WebKitWebDriver";
     details.push(`${native}（ポート ${nativePort}）は${states[1]}`);
   }
-  return { ready: states.every((state) => state === listening), message: details.join("。\n") };
+  return { message: details.join("。\n") };
 }

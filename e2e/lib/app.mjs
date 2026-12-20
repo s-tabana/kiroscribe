@@ -11,6 +11,7 @@ import path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 import { freePorts } from "./driver-ports.mjs";
+import { onTestExit } from "./driver-cleanup.mjs";
 import { ANTHROPIC_KEY, OPENAI_KEY, startMockServer } from "./mock-server.mjs";
 import { Session, waitForServer } from "./webdriver.mjs";
 
@@ -43,7 +44,7 @@ function stopDriver(driver) {
 
 /** 起動した tauri-driver とアプリ。テストが途中で打ち切られても残さないよう、このプロセスの終了時に止める */
 const spawned = { drivers: new Set(), workspaces: new Set() };
-process.on("exit", () => {
+onTestExit(() => {
   for (const driver of spawned.drivers) stopDriver(driver);
   for (const workspace of spawned.workspaces) {
     const pid = workspace.pid();
@@ -294,10 +295,15 @@ export class App {
     failed.catch(() => {}); // 正常に止めたときの「終了しました」は無視する
 
     const baseUrl = `http://127.0.0.1:${port}`;
-    let session;
     try {
       await waitForServer(driver, "tauri-driver", port, { nativePort });
-      session = await Promise.race([Session.create(baseUrl, { application: binary, args: appArgs }), failed]);
+      const session = await Promise.race([Session.create(baseUrl, { application: binary, args: appArgs }), failed]);
+      const app = new App(workspace, driver, session, logFile);
+      if (waitForMain) {
+        app.mainHandle = await session.currentWindow();
+        await session.$(".sidebar", { timeout: 30_000 });
+      }
+      return app;
     } catch (err) {
       stopDriver(driver);
       spawned.drivers.delete(driver);
@@ -307,12 +313,6 @@ export class App {
           tail(logFile),
       );
     }
-    const app = new App(workspace, driver, session, logFile);
-    if (waitForMain) {
-      app.mainHandle = await session.currentWindow();
-      await session.$(".sidebar", { timeout: 30_000 });
-    }
-    return app;
   }
 
   /** メインウィンドウを操作の対象にする */

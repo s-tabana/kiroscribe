@@ -343,41 +343,37 @@ export async function request(baseUrl, method, path, body, timeout = REQUEST_TIM
   return value;
 }
 
-/** 転送先を含めて WebDriver が応答し、起動したプロセスが待ち受けていることを確かめる。 */
+/** 転送先を含めて WebDriver が準備完了になるまで待つ。 */
 export async function waitForServer(driver, name, port, { nativePort, timeout = 15_000 } = {}) {
   const url = `http://127.0.0.1:${port}/status`;
-  const deadline = performance.now() + timeout;
   const stopped = new AbortController();
   const onError = (error) => stopped.abort(error);
   const onExit = (code, signal) => stopped.abort(new Error(`${name} が終了しました（${signal ?? code}）`));
   driver.once("error", onError);
   driver.once("exit", onExit);
   const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(timeout)]);
-  let state;
   let lastError;
   try {
     for (;;) {
-      let response;
       try {
-        response = await fetch(url, { signal, redirect: "manual" });
+        const response = await fetch(url, { signal, redirect: "manual" });
+        if (response.status === 200) {
+          if ((await response.json())?.value?.ready === true) {
+            signal.throwIfAborted();
+            return;
+          }
+        } else {
+          await response.body?.cancel();
+        }
+        lastError = new Error(`WebDriver が準備完了を返しません（HTTP ${response.status}）`);
       } catch (error) {
+        signal.throwIfAborted();
         lastError = error.cause ?? error;
-        await delay(100, undefined, { signal });
-        continue;
       }
-      lastError = undefined;
-      if (!response.ok) await response.body?.cancel();
-      if (!response.ok || (await response.json())?.value?.ready !== true) {
-        throw new Error(`WebDriver が準備完了を返しません（HTTP ${response.status}）`);
-      }
-      const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new Error("時間切れ");
-      state = driverState(driver, name, port, nativePort, remaining);
-      if (!state.ready) throw new Error("ドライバーの待ち受けを確認できません");
-      return;
+      await delay(100, undefined, { signal });
     }
   } catch (error) {
-    state ??= driverState(driver, name, port, nativePort, 2_000);
+    const state = driverState(driver, name, port, nativePort);
     const reason = stopped.signal.reason ?? lastError ?? error;
     throw new Error(`${url} が正常に応答しません（${reason.message}）。\n${state.message}`, { cause: error });
   } finally {

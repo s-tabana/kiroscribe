@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { freePorts } from "../lib/driver-ports.mjs";
+import { onTestExit } from "../lib/driver-cleanup.mjs";
 import { waitForServer } from "../lib/webdriver.mjs";
 import { chromiumIdFromKey } from "../../scripts/check-browser-extension.mjs";
 
@@ -46,7 +47,7 @@ function syncCleanup() {
   }
 }
 
-process.on("exit", syncCleanup);
+onTestExit(syncCleanup);
 
 export function redact(text) {
   return String(text)
@@ -518,7 +519,7 @@ export async function startFirefox({ mode, binary, driver = null }) {
   ready.catch(() => {}); // open で失敗を報告する。
   collect(child.stdout, stdout);
   collect(child.stderr, stderr);
-  const unregister = registerCleanup(() => {
+  const stopDriver = () => {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
@@ -528,7 +529,8 @@ export async function startFirefox({ mode, binary, driver = null }) {
         // 終了済み
       }
     }
-  });
+  };
+  const unregister = registerCleanup(stopDriver);
 
   let client = null;
   const session = {
@@ -593,15 +595,7 @@ export async function startFirefox({ mode, binary, driver = null }) {
             ]);
           },
           async () => {
-            try {
-              process.kill(-child.pid, "SIGKILL");
-            } catch {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // 終了済み
-              }
-            }
+            stopDriver();
             child.stdout?.destroy();
             child.stderr?.destroy();
           },
