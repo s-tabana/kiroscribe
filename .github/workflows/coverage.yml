@@ -95,6 +95,10 @@ jobs:
       - name: 依存関係のインストール
         run: npm ci
 
+      - name: 経過時間とロックの規則のテストと検査
+        timeout-minutes: 1
+        run: npm run lint
+
       # 対象は src/ のうち、テストのファイルを除いたもの（指定は package.json の test:web:coverage）
       # （shell: bash と明示しているのは、テストが失敗したときに、tee へのパイプで失敗が隠れないようにするため）
       - name: 網羅率の計測
