@@ -5,186 +5,138 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { parse, postprocess, preprocess } from "micromark";
+import { gfm } from "micromark-extension-gfm";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 import { trimBlankLines } from "./lib/notes.mjs";
 
 const HEADING = "リリースノート";
-const QUOTE = /^ {0,3}>[ \t]?/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
-const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$/;
-const UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/;
-const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/;
-const DEFINITION = /^ {0,3}\[.+\]:/;
-const HTML = /^ {0,3}<\/?[a-z][\w-]*(?:[ \t]|\/?>|$)/i;
 
-function lineError(index, message) {
-  return new UsageError(`${index + 1} 行目: ${message}`);
+function lineError(line, message) {
+  return new UsageError(`${line} 行目: ${message}`);
 }
 
-// 同じ長さのバッククォートが閉じるまで、コメントの記号も文字として扱う。
-function stripComments(raw, index, comment) {
-  let line = "";
-  let start = 0;
-  let ticks = 0;
-  let markerInCode = false;
-  for (const { 0: token, index: pos } of raw.matchAll(/`+|<!--|-->/g)) {
-    if (comment !== undefined) {
-      if (token === "-->") {
-        comment = undefined;
-        start = pos + token.length;
-      }
-    } else if (ticks) {
-      if (token === "<!--") markerInCode = true;
-      if (token[0] === "`" && token.length === ticks) {
-        ticks = 0;
-        markerInCode = false;
-      }
-    } else if (token[0] === "`") {
-      if (raw[pos - 1] !== "\\") ticks = token.length;
-    } else if (token === "<!--") {
-      const before = raw.slice(start, pos);
-      if (before.endsWith("\\") || before.includes("](") || DEFINITION.test(before)) {
-        throw lineError(index, "コメントの記号はコードスパンに入れ、リンク先とは分けてください");
-      }
-      line += before;
-      comment = index;
-    }
+// micromark の開始・終了イベントを順に読み、文書直下の見出しだけを記録する。
+function parseBody(source) {
+  // 成立しない脚注や行内コメントの候補ごとに、解析済みの範囲を再走査しない。
+  const disable = [];
+  if (!source.includes("[^")) disable.push("gfmPotentialFootnoteCall");
+  if (!source.includes("-->")) disable.push("htmlText");
+  const parser = parse({ extensions: [gfm(), { disable: { null: disable } }] });
+  // 字下げしたコードの次では、段落を中断せずに任意の番号からリストを開始できる。
+  // partial を指定し、次の行の中断判定にコードの解析状態を残さない。
+  const { flowInitial } = parser.constructs;
+  for (const [code, constructs] of Object.entries(flowInitial)) {
+    flowInitial[code] = constructs.map((rule) =>
+      rule.name === "codeIndented" ? { tokenize: rule.tokenize, partial: true } : rule
+    );
   }
-  if (markerInCode) throw lineError(index, "コメントの記号を含むコードスパンは同じ行で閉じてください");
-  if (comment === undefined) line += raw.slice(start);
-  return { line, comment };
-}
-
-// コードとコメントを区別し、本文と同じ行番号で見出しの位置を記録する。
-function parseBody(body) {
-  const lines = body.replace(/^\uFEFF/, "").split(/\r\n?|\n/);
+  const events = postprocess(parser.document().write(preprocess()(source, "utf8", true)));
   const headings = [];
+  const html = [];
+  let depth = 0;
   let fence;
-  let comment;
-  let htmlEnd;
-  let afterBlock = false;
-  let listIndent;
-  let paragraph;
-  for (const [index, raw] of lines.entries()) {
-    // コード内ではコメントも見出しも解釈しない。
-    if (fence) {
-      const content = raw.replace(fence.prefix, "");
-      if (raw.trim() && !fence.prefix.test(raw)) {
-        throw lineError(index, "リストや引用の中のコードブロックを閉じてください");
-      }
-      const marker = FENCE.exec(content);
-      if (marker && marker[1].startsWith(fence.mark) && /^[ \t]*$/.test(marker[2])) fence = undefined;
+  let title;
+  let container;
+  let adjacentHtml;
+  const missingBlank = new Set();
+  for (const [action, token] of events) {
+    if (action === "exit") {
+      if (token === title) title = undefined;
+      depth--;
       continue;
     }
-
-    if (comment !== undefined && listIndent !== undefined && ATX.test(raw) &&
-        raw.search(/\S/) < listIndent) {
-      throw lineError(index, "リスト内のコメントは見出しの前に閉じてください");
+    const { type, start, end } = token;
+    if (type === "lineEndingBlank") {
+      adjacentHtml = undefined;
+    } else if (adjacentHtml && start.line === adjacentHtml.end.line + 1 &&
+               !["linePrefix", "listItemIndent", "lineEnding"].includes(type)) {
+      missingBlank.add(adjacentHtml);
+      adjacentHtml = undefined;
     }
-
-    if (htmlEnd) {
-      if (ATX.test(raw) || UNDERLINE.test(raw) || FENCE.test(raw)) {
-        throw lineError(index, "HTML と見出しや区切り線の間に空行を入れてください");
-      }
-      if (htmlEnd.test(raw)) htmlEnd = undefined;
+    if (depth === 0 && ["listOrdered", "listUnordered", "blockQuote"].includes(type)) {
+      container = token;
     }
-
-    if (comment === undefined && raw.trim()) {
-      const indent = raw.match(/^[ \t]*/)[0].replaceAll("\t", "    ").length;
-      if (indent < listIndent) listIndent = undefined;
-      const underline = paragraph !== undefined && UNDERLINE.test(raw);
-      const item = RULE.test(raw) || underline ? null : ITEM.exec(raw);
-      if (item) listIndent = item[0] === raw ? raw.trimEnd().length + 1 : item[0].length;
-      const prefix = QUOTE.test(raw) ? QUOTE : new RegExp(`^ {${listIndent ?? 0}}`);
-      const content = item ? raw.slice(item[0].length) : raw.replace(prefix, "");
-      const marker = FENCE.exec(content);
-      if (marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
-        fence = { mark: marker[1], prefix, index };
-        afterBlock = true;
-        paragraph = undefined;
-        continue;
-      }
-      if (/^(?: {4}|\t)/.test(content) && paragraph === undefined) {
-        afterBlock = true;
-        continue;
+    // 字下げや引用記号を省いた行は、解析上は直前のリストや引用に含まれる場合がある。
+    if (type === "htmlFlow" && container && (
+      (depth === 0 && start.line === container.end.line + 1) ||
+      (depth === 1 && parser.lazy[start.line] && start.line <= container.end.line)
+    )) {
+      adjacentHtml = token;
+    }
+    if (depth === 0 && (type === "atxHeading" || type === "setextHeading")) {
+      headings.push({ type, start, end, title: "" });
+    } else if (depth === 1 && type === "atxHeadingSequence") {
+      headings.at(-1).level ??= end.offset - start.offset;
+    } else if (depth === 1 && (type === "atxHeadingText" || type === "setextHeadingText")) {
+      title = token;
+    } else if (title && depth === 2) {
+      if (type !== "htmlText" || !source.startsWith("<!--", start.offset)) {
+        headings.at(-1).title += source.slice(start.offset, end.offset);
       }
     }
-
-    const inComment = comment !== undefined;
-    const stripped = stripComments(raw, index, comment);
-    const line = stripped.line;
-    comment = stripped.comment;
-    if (((inComment || comment !== undefined) && line.trim()) ||
-        (line !== raw && ATX.test(line) && !ATX.test(raw))) {
-      throw lineError(index, "複数行のコメントや見出しは、前後の文と行を分けてください");
+    if (type === "htmlFlow" || type === "htmlText") {
+      html.push(token);
+    } else if (type === "codeFenced" && end.offset === source.length) {
+      // 文書末尾に達したブロックでは、開始記号とは別に終了記号が必要。
+      fence = start;
+    } else if (type === "codeFencedFence" && fence && start.offset !== fence.offset) {
+      fence = undefined;
     }
-    lines[index] = line;
-    if (!line.trim()) {
-      paragraph = undefined;
-      afterBlock = false;
-      continue;
-    }
-
-    // HTML ブロックは空行まで続く。pre などは空行を越えて終了タグまで続く。
-    if (!htmlEnd && HTML.test(line) && !/^ {0,3}<\/(pre|script|style|textarea)>/i.test(line)) {
-      const tag = /^ {0,3}<(pre|script|style|textarea)\b/i.exec(line)?.[1];
-      htmlEnd = tag ? new RegExp(`</${tag}>`, "i") : /^\s*$/;
-      if (htmlEnd.test(line)) htmlEnd = undefined;
-    }
-    // 項目や引用の続きは字下げを省くことがある。空行か見出しまで段落の開始を保留する。
-    if (listIndent !== undefined || QUOTE.test(line)) {
-      paragraph = undefined;
-      afterBlock = true;
-      continue;
-    }
-
-    const heading = ATX.exec(line);
-    if (heading) {
-      if (afterBlock && line.startsWith("  ")) {
-        throw lineError(index, "リストの続きと区別するため、見出しを行頭に置いてください");
-      }
-      const title = (heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
-      if (heading[1].length <= 2) {
-        headings.push({ index, notes: heading[1] === "##" && title === HEADING });
-      }
-      paragraph = undefined;
-      afterBlock = false;
-    } else if (UNDERLINE.test(line)) {
-      if (paragraph !== undefined) {
-        if (line.includes("-") && lines[paragraph].trim() === HEADING && paragraph === index - 1) {
-          throw lineError(paragraph, "リリースノートの見出しは「## リリースノート」と書いてください");
-        }
-        headings.push({ index: paragraph, notes: false });
-      } else if (afterBlock) {
-        const previous = lines[index - 1];
-        if (!RULE.test(line) || RULE.test(previous) || !(ITEM.test(previous) || QUOTE.test(previous))) {
-          throw lineError(index, "区切り線の前に空行を入れてください");
-        }
-      }
-      afterBlock = paragraph === undefined;
-      paragraph = undefined;
-    } else if (afterBlock || RULE.test(line) || HTML.test(line) || line.includes("|") || DEFINITION.test(line)) {
-      paragraph = undefined;
-      afterBlock = true;
-    } else {
-      paragraph ??= index;
-    }
+    depth++;
   }
-  if (fence) throw lineError(fence.index, "リリースノートの範囲を確認するため、コードブロックを閉じてください");
-  if (comment !== undefined) throw lineError(comment, "PR の本文に閉じていない HTML コメントがあります");
-  return { lines, headings };
+  return { headings, html, fence, missingBlank };
+}
+
+function sectionBounds(headings, source) {
+  let start;
+  let end = source.length;
+  for (const heading of headings) {
+    if (heading.level > 2) continue;
+    if (start && end === source.length) end = heading.start.offset;
+    if (heading.title.trim() !== HEADING) continue;
+    if (heading.type === "setextHeading") {
+      throw lineError(heading.start.line, "下線形式の見出しを「## リリースノート」に変更してください");
+    }
+    if (heading.level !== 2) continue;
+    if (start) {
+      throw lineError(heading.start.line, "「## リリースノート」の節が複数あります。1 つにまとめてください");
+    }
+    start = heading.end;
+  }
+  return { start, end };
 }
 
 export function extractReleaseNotes(body) {
-  const { lines, headings } = parseBody(body ?? "");
-  const start = headings.findIndex((heading) => heading.notes);
-  if (start < 0) throw new UsageError("PR の本文に「## リリースノート」の節がありません");
-  if (headings.slice(start + 1).some((heading) => heading.notes)) {
-    throw new UsageError("PR の本文に「## リリースノート」の節が複数あります");
+  const source = (body ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const { headings, html, fence, missingBlank } = parseBody(source);
+  const { start, end } = sectionBounds(headings, source);
+  if (fence && fence.offset < end) {
+    throw lineError(fence.line, "開始記号と同じ種類の記号でコードブロックを閉じてください");
   }
-  const notes = trimBlankLines(lines.slice(headings[start].index + 1, headings[start + 1]?.index));
-  if (!notes) throw new UsageError("PR の「## リリースノート」の節に本文がありません");
+  let cursor = start?.offset ?? end;
+  let notes = "";
+  for (const token of html) {
+    const { start: from, end: to } = token;
+    if (from.offset >= end) break;
+    const fragment = source.slice(from.offset, to.offset);
+    if (missingBlank.has(token) && !fragment.startsWith("<!--")) {
+      throw lineError(from.line, "HTML のタグの後に空行を入れてください");
+    }
+    for (const match of fragment.matchAll(/<!--[\s\S]*?(?:-->|$)/g)) {
+      if (!match[0].endsWith("-->") && to.offset === source.length) {
+        const line = from.line + fragment.slice(0, match.index).split("\n").length - 1;
+        throw lineError(line, "閉じていない HTML コメントを「-->」で閉じてください");
+      }
+      const offset = from.offset + match.index;
+      if (offset < cursor) continue;
+      notes += source.slice(cursor, offset) + match[0].replace(/[^\n]/g, "");
+      cursor = offset + match[0].length;
+    }
+  }
+  if (!start) throw lineError(1, "「## リリースノート」の節がありません。本文に追加してください");
+  notes = trimBlankLines((notes + source.slice(cursor, end)).split("\n"));
+  if (!notes) throw lineError(start.line, "「## リリースノート」に本文がありません。変更内容を記入してください");
   return notes;
 }
 

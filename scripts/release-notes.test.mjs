@@ -22,6 +22,37 @@ const pr = {
 };
 const api = (...pages) => () => JSON.stringify(pages);
 
+for (const [name, input, expected = input] of [
+  ["コメント直後の文と区切り線", "<!-- #12 --> 設定が変わります。\n---\n- 変更", " 設定が変わります。\n---\n- 変更"],
+  ["入れ子の後の段落と区切り線", "- 改善\n  - 詳細\n\n  続きの説明です。\n---\n- 変更"],
+  ["入れ子の後の項目内の見出し", "- 改善\n  - 詳細\n\n  ## 小見出し\n- 変更"],
+  ["番号を含む下線形式の見出し", "- 変更\n\n手順は次のとおりです。\n2. を押します。\n---\n非公開", "- 変更"],
+  ["字下げしたコード直後に始まる番号付きリスト", "    例\n2. 項目\n   ## 詳細\n   説明"],
+  ["字下げしたコード直後の番号付きリストと区切り線", "    例\n2. 項目\n続き\n---\n- 変更"],
+  ["複数行のコードスパン", "例 `abc\n本文 <!-- メモ --> 続き\ndef`"],
+  ["バックスラッシュ 2 個の後のコードスパン", "\\\\`<!-- 例 -->`"],
+  ["空白とタブで字下げしたコード", " \t<!-- 例 -->"],
+  ["項目の先頭のコード", "-     <!-- 例 -->"],
+  ["項目内のコードに続く文書直下の見出し", "- 改善\n続き\n  ```\n  a\n## 確認\n  ```\n非公開", "- 改善\n続き\n  ```\n  a"],
+  ["リンクの後のコメント", "- [#12](https://example.com/12) の修正 <!-- メモ -->", "- [#12](https://example.com/12) の修正 "],
+  ["項目内のコードの空行", "- 項目\n  ```\n  a\n\n  b\n  ```"],
+  ["小見出しの直後の区切り線", "### 更新\n---\n- 改善"],
+  ["大文字の HTML タグと空行", "<PRE>\n\n## 例\n</PRE>\n続き"],
+  ["1 行の pre の直後の見出し", "<pre>a</pre>\n## 確認\n非公開", "<pre>a</pre>"],
+  ["引用の中の見出し", "> ## 確認\n> 例\n\n- 続き"],
+  ["項目内の引用の中のコード", "- > ```\n  > ## 確認\n  > ```"],
+]) {
+  test(`[REL-004] 公開範囲（${name}）`, () => {
+    assert.equal(extractReleaseNotes("## リリースノート\n\n" + input), expected);
+  });
+}
+
+test("[REL-004] main 向けでは桁数が増える変更も版を下げる変更も検査する", () => {
+  for (const [base, version] of [["0.5.9", "0.5.10"], ["0.5.9", "0.5.8"]]) {
+    assert.throws(() => checkPullRequest({ ...pr, body: null }, base, version), /節がありません/);
+  }
+});
+
 test("[REL-004] 次の第 2 レベルの見出しまでを読み、コードブロック内の見出しは無視する", () => {
   for (const fence of ["````", "~~~~"]) {
     const example = [fence + "md", fence.slice(1), "## リリースノート", fence + "説明", "## 例", fence];
@@ -126,20 +157,24 @@ test("[REL-004] 開いている PR の編集でも main 向けなら版と本文
   const job = block(block(check, "jobs"), "check");
   assert.equal(value(job, "if"), "github.event.pull_request.state == 'open'");
   assert.equal(value(job, "runs-on"), "ubuntu-latest");
+  assert.equal(value(job, "timeout-minutes"), "10");
   assert.equal(value(block(job, "concurrency"), "group"), "release-notes-check-${{ github.event.pull_request.number }}");
   assert.equal(value(block(job, "concurrency"), "cancel-in-progress"), "true");
   assert.doesNotMatch(check, /GITHUB_EVENT_PATH:|working-directory:/);
-  assert.doesNotMatch(check, /continue-on-error:|secrets\.|npm (ci|install)/);
-  assert.equal(steps(job).length, 4);
-  const [skip, checkout, setup, run] = steps(job);
+  assert.doesNotMatch(check, /continue-on-error:|secrets\.|npm install/);
+  assert.equal(steps(job).length, 5);
+  const [skip, checkout, setup, install, run] = steps(job);
   assert.equal(value(skip, "if"), "github.base_ref != 'main'");
   assert.match(value(skip, "run"), /^echo /);
-  for (const step of [checkout, setup, run]) assert.equal(value(step, "if"), "github.base_ref == 'main'");
+  for (const step of [checkout, setup, install, run]) assert.equal(value(step, "if"), "github.base_ref == 'main'");
   assert.match(value(checkout, "uses"), /^actions\/checkout@[\da-f]{40}$/);
   assert.equal(value(block(checkout, "with"), "fetch-depth"), "2");
   assert.deepEqual(block(checkout, "with").split("\n").sort(), ["fetch-depth: 2", "persist-credentials: false"]);
   assert.equal(value(block(setup, "with"), "node-version"), "22");
   assert.match(value(setup, "uses"), /^actions\/setup-node@[\da-f]{40}$/);
+  assert.equal(value(install, "run"), "npm ci --ignore-scripts");
+  assert.doesNotMatch(install, /env:|token/i);
+  assert.equal(check.match(/npm ci/g)?.length, 1);
   assert.equal(value(run, "run"), "node scripts/release-notes.mjs --check-pr");
   assert.doesNotMatch(check + workflow("ci") + workflow("release"), /github\.event\.pull_request\.body/);
 });
@@ -148,6 +183,7 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   const release = workflow("release").replaceAll("${NOTES_FILE}", "$NOTES_FILE");
   const jobs = block(release, "jobs");
   const preflight = block(jobs, "preflight");
+  assert.equal(value(preflight, "timeout-minutes"), "10");
   const installer = block(jobs, "installer-e2e");
   const publish = block(jobs, "release");
   for (const job of [preflight, installer, publish]) {
@@ -159,6 +195,10 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.deepEqual(value(publish, "needs").slice(1, -1).split(/, */).sort(), ["installer-e2e", "preflight"]);
   assert.equal(release.match(/release-notes\.mjs/g)?.length, 1);
   const extract = requiredStep(preflight, /release-notes\.mjs/);
+  const install = requiredStep(preflight, /npm ci/);
+  assert.equal(value(install, "run"), "npm ci --ignore-scripts");
+  assert.doesNotMatch(install, /env:|token/i);
+  assert.ok(steps(preflight).indexOf(install) < steps(preflight).indexOf(extract));
   assert.equal(value(block(extract, "env"), "GH_TOKEN"), "${{ github.token }}");
   assert.equal(commandsOf(extract),
     'node scripts/release-notes.mjs --output "$NOTES_FILE"\ncat "$NOTES_FILE" >> "$GITHUB_STEP_SUMMARY"');
@@ -213,9 +253,9 @@ test("[REL-004] コメントは除き、コードのコメントと見出しは�
   const code = "```html\n<!-- 例 -->\n## 例\n```";
   assert.equal(extractReleaseNotes([example, title, "本文<!-- 注 -->", code].join("\n")), "本文\n" + code);
   assert.equal(extractReleaseNotes(pr.body + "\n<!--\n## 例\n-->\n続き"), "- 更新しました。\n\n\n\n続き");
-  assert.throws(() => extractReleaseNotes("<!-- 例 -->" + pr.body), /行を分け/);
+  assert.throws(() => extractReleaseNotes("<!-- 例 -->" + pr.body), /1 行目.*節がありません.*追加/);
   assert.throws(() => extractReleaseNotes(pr.body + "\n<!-- 例"), /閉じていない/);
-  assert.throws(() => extractReleaseNotes(pr.body + "\n  <!--\n## 確認\n  -->\n非公開"), /4 行目/);
+  assert.equal(extractReleaseNotes(pr.body + "\n  <!--\n## 確認\n  -->\n非公開"), "- 更新しました。");
   assert.throws(() => extractReleaseNotes(example), /節がありません/);
   assert.throws(() => extractReleaseNotes(title + "\n<!-- 例 -->"), /本文がありません/);
   assert.throws(() => extractReleaseNotes(pr.body + "\n## 確認\n" + pr.body), /複数/);
@@ -231,7 +271,15 @@ test("[REL-004] 第 1・第 2 レベルの見出しと下線の見出しで区�
   for (const code of ["- ```md\n  ## 例\n  ```", "- 項目\n  ```\n  <!-- 例 -->\n  ```", "> ```\n> <!-- 例 -->\n> ```"]) {
     assert.equal(extractReleaseNotes("## リリースノート\n" + code + "\n## 確認"), code);
   }
-  assert.throws(() => extractReleaseNotes(pr.body + "\n  ```md\n  例\n- 更新\n## 確認"), /リスト/);
+  assert.equal(extractReleaseNotes(pr.body + "\n  ```md\n  例\n- 更新\n## 確認"),
+    "- 更新しました。\n  ```md\n  例\n- 更新");
+});
+
+test("[REL-004] 節名では HTML コメントだけを除き、見出しの末尾の記号は数えない", () => {
+  assert.equal(extractReleaseNotes("## リリースノート\n### 更新<!-- 注 -->\n詳細"), "### 更新\n詳細");
+  assert.equal(extractReleaseNotes("## リリースノート <!-- 注 --> ###\n本文"), "本文");
+  assert.throws(() => extractReleaseNotes("## リリースノート `<!-- 例 -->`\n本文"), /節がありません/);
+  assert.equal(extractReleaseNotes(pr.body + "\n\n文<!-- 注\n補足 -->末尾"), "- 更新しました。\n\n文\n末尾");
 });
 
 test("[REL-004] 同じ行のコードスパンではコメントの記号も公開する", () => {
@@ -242,20 +290,20 @@ test("[REL-004] 同じ行のコードスパンではコメントの記号も公�
   }
 });
 
-test("[REL-004] コメントを判別できない行の番号を示す", () => {
+test("[REL-004] HTML コメントにならない文字列はそのまま残す", () => {
   for (const line of ["文<!--", "\\<!-- 例 -->", "[例](https://example.com/<!--b-->)"]) {
-    assert.throws(() => extractReleaseNotes(pr.body + "\n" + line), /3 行目/);
+    assert.equal(extractReleaseNotes(pr.body + "\n" + line), "- 更新しました。\n" + line);
   }
 });
 
-test("[REL-004] 下線と区切り線を判別できないときは空行を案内する", () => {
+test("[REL-004] 下線形式の見出しにならない記号と後続の文を残す", () => {
   for (const block of [
     "- 項目\n続き", "> 引用\n続き", "| 版 | 内容 |\n| --- | --- |\n| 1 | a |",
     "版 | 内容\n--- | ---\n1 | a", "</details>", "<br>", "[a]: https://example.com", "***", "- - -", "---",
   ]) {
     for (const rule of ["---", "==="]) {
       const body = [pr.body, "", block, rule, "- 続き"].join("\n");
-      assert.throws(() => extractReleaseNotes(body), /空行/, block);
+      assert.equal(extractReleaseNotes(body), ["- 更新しました。", "", block, rule, "- 続き"].join("\n"));
     }
   }
 });
@@ -273,13 +321,31 @@ test("[REL-004] 空の項目と段落直後の下線を区別する", () => {
     const notes = [item, "---", "- 続き"].join("\n");
     assert.equal(extractReleaseNotes("## リリースノート\n" + notes), notes);
   }
-  assert.throws(() => extractReleaseNotes(pr.body + "\n続き\n  ## 例\n本文"), /4 行目/);
+  assert.equal(extractReleaseNotes(pr.body + "\n続き\n  ## 例\n本文"), "- 更新しました。\n続き\n  ## 例\n本文");
 });
 
-test("[REL-004] HTML の中で見出しと区別できない行は拒否する", () => {
+test("[REL-004] リストや引用と後続の文に挟まれた HTML タグには空行を案内する", () => {
+  const title = "## リリースノート\n";
+  for (const [before, tag, after, line] of [
+    ["2. 二番", "<br>", "===\n---\n\n<https://e.com>", 3],
+    ["改善しました。続きの文です。\n\n> 続き\n| 1 | `<!--` |", '<img src="a.png">', "[リンク](https://e.com/a_(b))\n---", 6],
+    ["- 項目", "<pre>例</pre>", "## 確認\n非公開", 3],
+  ]) {
+    const notes = before + "\n" + tag;
+    assert.throws(() => extractReleaseNotes(title + notes + "\n" + after),
+      new RegExp(line + " 行目.*HTML のタグの後に空行を入れてください"));
+    assert.equal(extractReleaseNotes(title + notes), notes);
+    assert.equal(extractReleaseNotes(title + notes + "\n\n## 確認"), notes);
+    assert.equal(extractReleaseNotes(title + notes + "\n \t\n- 続き"), notes + "\n \t\n- 続き");
+  }
+  assert.equal(extractReleaseNotes(title + "- 項目\n\n<pre>例</pre>\n## 確認"), "- 項目\n\n<pre>例</pre>");
+  assert.equal(extractReleaseNotes(title + "- 項目\n<!-- 注 -->\n## 確認"), "- 項目");
+});
+
+test("[REL-004] HTML の中の見出しに似た行はそのまま残す", () => {
   for (const tag of ["details", "pre", "div", "table", "textarea"]) {
     const body = [pr.body, "", "<" + tag + ">", "## 例", "</" + tag + ">", "続き"];
-    assert.throws(() => extractReleaseNotes(body.join("\n")), /5 行目/);
+    assert.equal(extractReleaseNotes(body.join("\n")), body.join("\n").slice("## リリースノート\n".length));
   }
 });
 
@@ -292,6 +358,19 @@ test("[REL-004] 節の前後の空行だけを除き、先頭の字下げと行�
 test("[REL-004] 閉じ忘れたコードブロックと下線形式の節名は拒否する", () => {
   assert.throws(() => extractReleaseNotes(pr.body + "\n```\n## 確認\n非公開"), /3 行目.*閉じ/);
   assert.throws(() => extractReleaseNotes(pr.body + "\n\nリリースノート\n---"), /4 行目.*見出し/);
+});
+
+test("[REL-004] 節の終わりより前に始まり、文書末尾まで続く閉じ忘れだけを拒否する", () => {
+  for (const marker of ["~~~", "<!--"]) {
+    assert.throws(() => extractReleaseNotes(marker + "\n" + pr.body), /1 行目.*閉じ/);
+    assert.throws(() => extractReleaseNotes(pr.body + "\n" + marker + "\n"), /3 行目.*閉じ/);
+    assert.equal(extractReleaseNotes(pr.body + "\n## 確認\n" + marker), "- 更新しました。");
+  }
+  assert.equal(extractReleaseNotes(pr.body + "\n> ~~~\n> 例\n## 確認"), "- 更新しました。\n> ~~~\n> 例");
+  assert.throws(() => extractReleaseNotes("リリースノート\n===\n本文"), /1 行目.*見出し/);
+  assert.throws(() => extractReleaseNotes("# リリースノート\n本文"), /節がありません/);
+  assert.throws(() => extractReleaseNotes(pr.body + "\n" + pr.body), /3 行目.*複数.*まとめ/);
+  assert.throws(() => extractReleaseNotes("概要\n## リリースノート\n<!-- 例 -->"), /2 行目.*本文.*記入/);
 });
 
 test("[REL-004] 見出しの末尾の記号と改行形式、項目内のタブを区別する", () => {
