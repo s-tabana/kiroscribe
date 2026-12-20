@@ -615,12 +615,13 @@ pub(crate) fn save_settings(
     state: &AppState,
     live: Option<&LiveCompanion>,
     settings: Settings,
+    tray_revision: Option<u64>,
 ) -> Result<(Option<Settings>, Settings, Option<(LiveSnapshot, SyncCause)>)> {
     let live = live.map(|companion| (companion, companion.state.lock().unwrap()));
     let (before, saved) = {
         let db = state.db();
-        let before = crate::debug::load_settings(app, &db).ok();
-        (before, db.save_settings(settings)?)
+        let before = crate::debug::load_settings(app, &db);
+        db.save_dialog_settings(settings, before, tray_revision == Some(state.tray_revision()))?
     };
     let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &saved));
     Ok((before, saved, sync))

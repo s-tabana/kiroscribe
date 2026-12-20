@@ -738,7 +738,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     async getSettings() {
       return { ...settings };
     },
-    async saveSettings(next) {
+    async saveSettings(next, autoRecordChanged = true) {
       const companionBefore = settings.companion;
       let normalizedUrl = "";
       let model = next.transcriptionModel.trim();
@@ -756,6 +756,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       }
       settings = {
         ...next,
+        autoRecordMeetings: autoRecordChanged ? next.autoRecordMeetings : settings.autoRecordMeetings,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
         transcriptionBaseUrl: normalizedUrl,
         transcriptionModel: model,
@@ -1313,7 +1314,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return version;
     },
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
-    onSettingsChanged: (cb) => settingsEvents.on(cb),
+    onSettingsChanged: async (cb) => settingsEvents.on(cb),
     async toggleAutoRecordFromTray() {
       settings = { ...settings, autoRecordMeetings: !settings.autoRecordMeetings };
       settingsEvents.emit({ ...settings });

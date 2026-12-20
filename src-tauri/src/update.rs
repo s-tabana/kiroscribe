@@ -677,6 +677,9 @@ pub(crate) async fn auto_update_step(app: &AppHandle) {
         emit_status(app, &status);
     }
 
+    if state.lock().downloaded() {
+        background::wait_for_settings(app).await;
+    }
     // インストーラを起動する直前の状態で判定する（ダウンロード中に録音が始まった・ウィンドウを開いた等）
     let (input, version) = auto_install_input(app).await;
     log_auto_decision(app, &input, version.as_deref());
@@ -911,6 +914,7 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
         })?,
     };
 
+    background::wait_for_settings(app).await;
     // ダウンロード中に会議を検出して録音が始まっていたら、その録音を止めない
     if let Err((reason, err)) = ensure_can_update(app).await {
         crate::debug::record(
