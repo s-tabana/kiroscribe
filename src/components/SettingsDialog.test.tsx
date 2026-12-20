@@ -317,6 +317,236 @@ describe("SettingsDialog: 保存中の操作", () => {
     return { backend, finish, unmount, request };
   }
 
+  function captureNotice(backend: MemoryBackend) {
+    const listen = backend.onSettingsChanged;
+    let notify!: (settings: Settings) => void;
+    vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
+      notify = cb;
+      return listen(cb);
+    });
+    return (autoRecordMeetings: boolean) => notify({ ...DEFAULT_SETTINGS, autoRecordMeetings });
+  }
+
+  function pauseRead(backend: MemoryBackend) {
+    const read = backend.getSettings;
+    let resume!: () => void;
+    const wait = new Promise<void>((resolve) => { resume = resolve; });
+    const requests = vi.spyOn(backend, "getSettings").mockImplementationOnce(async () => {
+      const snapshot = await read();
+      await wait;
+      return snapshot;
+    });
+    return { requests, resume };
+  }
+
+  it.each([true, false])("[TRY-004] 初回の読み込み中の古い通知をまとめて確認する（初期値 %s）", async (initial) => {
+    const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
+    let checked = initial;
+    const stop = await backend.onSettingsChanged((value) => { checked = value.autoRecordMeetings; });
+    await backend.toggleAutoRecordFromTray();
+    await backend.toggleAutoRecordFromTray();
+    stop();
+    const notify = captureNotice(backend);
+    const { requests, resume } = pauseRead(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    act(() => {
+      notify(initial);
+      notify(!initial);
+    });
+    expect(requests).toHaveBeenCalledOnce();
+    await act(async () => resume());
+    expect(checked).toBe(initial);
+    expect(auto()).toHaveProperty("checked", checked);
+    expect(requests).toHaveBeenCalledTimes(2);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(checked);
+  });
+
+  it.each(["保存中", "失敗後の読み直し中", "通知の確認中"])(
+    "[TRY-004] 保存失敗と古い通知が重なっても再保存で自動録音を変更しない（%s）",
+    async (timing) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: false } });
+      const notify = captureNotice(backend);
+      await act(async () => { openSettingsDialog(backend); });
+      let fail!: () => void;
+      const write = vi.spyOn(backend, "saveSettings").mockImplementationOnce(() =>
+        new Promise((_, reject) => { fail = () => reject("入力エラー"); }),
+      );
+      const { requests, resume } = pauseRead(backend);
+      if (timing === "通知の確認中") await act(async () => notify(true));
+      save();
+      if (timing === "保存中") act(() => notify(true));
+      await act(async () => fail());
+      if (timing === "失敗後の読み直し中") act(() => notify(true));
+      expect(screen.getByRole("status")).toHaveTextContent("入力エラー");
+      await act(async () => resume());
+      expect.soft(auto()).not.toBeChecked();
+      expect(requests).toHaveBeenCalledTimes(timing === "保存中" ? 1 : 2);
+      expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+      await act(async () => { save(); });
+      expect(write).toHaveBeenLastCalledWith(expect.anything(), false);
+      expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+    },
+  );
+
+  it("[TRY-004] 保存失敗後も古い通知で編集を失わず再保存できる", async () => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    const write = vi.spyOn(backend, "saveSettings").mockRejectedValueOnce("入力エラー");
+    fireEvent.click(auto());
+    await act(async () => {
+      save();
+      notify(true);
+    });
+    expect(auto()).not.toBeChecked();
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(true);
+    await act(async () => { save(); });
+    expect(write).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: false }), true);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+  });
+
+  it("[TRY-004] 開き直して保存結果を読み直した後の通知も確認する", async () => {
+    const { backend, finish, unmount } = await startSave(() => fireEvent.click(auto()));
+    unmount();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    await act(async () => finish());
+    const read = vi.spyOn(backend, "getSettings");
+    await act(async () => notify(true));
+    expect(read).toHaveBeenCalledOnce();
+    expect(auto()).not.toBeChecked();
+  });
+
+  it("[TRY-004] 通知の確認中に再び切り替えたら最後の読み込みだけを反映する", async () => {
+    const { backend } = setup();
+    await screen.findByLabelText("議事録での自分の呼び名");
+    const { resume } = pauseRead(backend);
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    expect(auto()).toBeChecked();
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    await act(async () => resume());
+    expect(auto()).toBeChecked();
+  });
+
+  it.each(["編集前", "編集後"])("[TRY-004] 古い通知では編集を保ち、新しい切り替えを反映する（通知は%s）", async (when) => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    const { resume } = pauseRead(backend);
+    if (when === "編集前") act(() => notify(false));
+    fireEvent.click(auto());
+    if (when === "編集後") act(() => notify(true));
+    await act(async () => resume());
+    expect(auto()).not.toBeChecked();
+    fireEvent.click(auto());
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    expect(auto()).not.toBeChecked();
+  });
+
+  it.each([false, true])("[TRY-004] 通知の確認に失敗したときは最後の通知の値を表示する（通知 %s）", async (value) => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    if (value) fireEvent.click(auto());
+    vi.spyOn(backend, "getSettings").mockRejectedValueOnce("読み込みエラー");
+    await act(async () => notify(value));
+    expect(auto()).toHaveProperty("checked", value);
+  });
+
+  it("[TRY-004] 保存失敗後は未編集の自動録音を保存値に合わせる", async () => {
+    const backend = createMemoryBackend();
+    vi.spyOn(backend, "onSettingsChanged").mockResolvedValue(() => {});
+    await act(async () => { openSettingsDialog(backend); });
+    await backend.toggleAutoRecordFromTray();
+    const write = vi.spyOn(backend, "saveSettings").mockRejectedValueOnce("入力エラー");
+    await act(async () => { save(); });
+    expect(auto()).not.toBeChecked();
+    await act(async () => { save(); });
+    expect(write).toHaveBeenLastCalledWith(expect.anything(), false);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+  });
+
+  it.each([true, false])("[TRY-004] キー保存中の通知も完了後にまとめて確認する（成功 %s）", async (success) => {
+    const backend = createMemoryBackend();
+    await act(async () => { openSettingsDialog(backend); });
+    const read = vi.spyOn(backend, "getSettings");
+    const write = backend.setApiKey;
+    let finish!: () => void;
+    vi.spyOn(backend, "setApiKey").mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      if (!success) throw new Error("キーの保存失敗");
+      return write(...args);
+    });
+    const key = screen.getByLabelText("Anthropic（Claude） の API キー");
+    fireEvent.change(key, { target: { value: "test-key" } });
+    fireEvent.click(within(key.closest(".api-key") as HTMLElement).getByRole("button", { name: "保存" }));
+    await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(read).toHaveBeenCalledOnce();
+    expect(auto()).not.toBeChecked();
+  });
+
+  it("[TRY-004] 保存前に開始した通知の確認結果で保存後の表示を戻さない", async () => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    const { requests, resume } = pauseRead(backend);
+    act(() => notify(true));
+    fireEvent.click(auto());
+    let finish!: (settings: Settings) => void;
+    requests.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { save(); });
+    expect(requests).toHaveBeenCalledTimes(2);
+    await act(async () => resume());
+    expect(auto()).not.toBeChecked();
+    await act(async () => finish({ ...DEFAULT_SETTINGS, autoRecordMeetings: false }));
+    expect(auto()).not.toBeChecked();
+  });
+
+  it("[TRY-004] 初回の読み込みに失敗しても通知を確認し、設定の保存は無効に保つ", async () => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    const { requests, resume } = pauseRead(backend);
+    vi.spyOn(backend, "getApiKeyStatus").mockImplementationOnce(async () => {
+      notify(false);
+      resume();
+      throw new Error("キーの読み込み失敗");
+    });
+    await act(async () => { openSettingsDialog(backend); });
+    expect(requests).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "設定を保存" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("キーの読み込み失敗");
+  });
+
+  it.each([false, true])("[TRY-004] 開き直して編集した後は前の保存とトレイの変更を区別する（トレイ操作 %s）", async (tray) => {
+    const backend = createMemoryBackend();
+    const write = backend.saveSettings;
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(backend, "saveSettings").mockImplementationOnce(async (...args) => {
+      if (!tray) await wait;
+      const saved = await write(...args);
+      await wait;
+      return saved;
+    });
+    const first = openSettingsDialog(backend);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    if (!tray) fireEvent.click(auto());
+    await act(async () => { save(); });
+    first.unmount();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    fireEvent.click(auto());
+    fireEvent.click(auto());
+    expect(auto()).toBeChecked();
+    if (tray) await act(async () => { await backend.toggleAutoRecordFromTray(); });
+    else act(() => notify(true));
+    await act(async () => finish());
+    expect(auto()).toHaveProperty("checked", !tray);
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+  });
+
   it("[TRY-004] 通知の直後に再描画を待たず保存しても、トレイのオフを保つ", async () => {
     const { backend, saveSettings } = setup();
     await screen.findByLabelText("議事録での自分の呼び名");
@@ -349,7 +579,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     await act(async () => { save(); });
     act(() => notify(DEFAULT_SETTINGS));
     if (edit) {
-      fireEvent.click(auto());
+      expect(auto()).not.toBeChecked();
       fireEvent.click(auto());
     }
     await act(async () => finish());

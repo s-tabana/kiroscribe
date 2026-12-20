@@ -672,7 +672,7 @@ pub(super) fn assert_waits_for_tray_save<T>(h: &Harness, action: impl std::futur
             _ = &mut action => panic!("保存前に処理が完了しました"),
             _ = std::future::ready(()) => {}
         }
-        assert_eq!(background.tray_completed.receiver_count(), 1);
+        assert_eq!(background.tray_waiter_count(), 1);
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::select! {
             biased;
@@ -682,7 +682,7 @@ pub(super) fn assert_waits_for_tray_save<T>(h: &Harness, action: impl std::futur
         assert!(h.settings().auto_record_meetings);
         drop(save);
         // 保存は Tauri の別のランタイムで進む。完了の通知まで仮想時計を止めておく。
-        wait_until("トレイの保存完了", || (*background.tray_completed.borrow() == 1).then_some(()));
+        wait_until("トレイの保存完了", || (background.completed_tray_revision() == 1).then_some(()));
         let result = action.await;
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert!(!h.settings().auto_record_meetings);
@@ -745,16 +745,16 @@ fn windows_exit_waits_for_the_pending_tray_save() {
     });
     // 実時間のしきい値を設けず、保存を再開した時点と終了時点の順序を確かめる。
     wait_until("終了時の保存待ち", || {
-        (background.tray_completed.receiver_count() > 0 || exit.is_finished()).then_some(())
+        (background.tray_waiter_count() > 0 || exit.is_finished()).then_some(())
     });
-    let waiting = background.is_exit_waiting() && background.tray_completed.receiver_count() > 0;
+    let waiting = background.is_exit_waiting() && background.tray_waiter_count() > 0;
     let before = h.settings().auto_record_meetings;
     let held = started.elapsed();
     drop(save);
     let elapsed = exit.join().unwrap();
     assert!(waiting && before);
     assert!(elapsed >= held);
-    assert_eq!(*background.tray_completed.borrow(), 1);
+    assert_eq!(background.completed_tray_revision(), 1);
     assert!(!h.settings().auto_record_meetings);
     assert!(!background.is_exit_waiting());
 }

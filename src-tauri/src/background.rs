@@ -140,7 +140,7 @@ pub struct BackgroundState {
     pub(crate) tray_auto_checked: AtomicBool,
     /// クリックの処理で読み込みに失敗したときの復元先。
     tray_auto_saved: AtomicBool,
-    pub(crate) tray_completed: tokio::sync::watch::Sender<u64>,
+    tray_completed: tokio::sync::watch::Sender<u64>,
     exit_started: tokio::sync::Notify,
     tray_stop_item: Mutex<Option<MenuItem<Runtime>>>,
     /// 出した Windows の通知の文（テストで確かめる）
@@ -161,6 +161,18 @@ impl BackgroundState {
 
     pub(crate) fn is_exit_waiting(&self) -> bool {
         self.exit_waiting.load(Ordering::SeqCst)
+    }
+
+    /// 保存が完了した最後のトレイ操作の番号。
+    #[cfg(all(test, feature = "e2e"))]
+    pub fn completed_tray_revision(&self) -> u64 {
+        *self.tray_completed.borrow()
+    }
+
+    /// トレイの保存完了を待つ処理の数。
+    #[cfg(all(test, feature = "e2e"))]
+    pub fn tray_waiter_count(&self) -> usize {
+        self.tray_completed.receiver_count()
     }
 
     /// これまでに出した Windows の通知の文。
@@ -908,6 +920,22 @@ mod tests {
 
         recording_changed(app, RecordingState::Idle);
         assert!(!stop.is_enabled().unwrap());
+    }
+
+    // [TRY-012]
+    #[test]
+    fn exit_skips_new_tray_checks() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let state = app.state::<BackgroundState>();
+        let _exit = begin_exit_wait(app.handle()).unwrap();
+        tauri::async_runtime::block_on(async {
+            tokio::select! {
+                biased;
+                _ = dispatch_tray_check(&state, |_| panic!("終了待機中に反映を依頼しました")) => {}
+                _ = std::future::ready(()) => panic!("終了待機中に反映を待っています"),
+            }
+        });
     }
 
     // [TRY-012]
