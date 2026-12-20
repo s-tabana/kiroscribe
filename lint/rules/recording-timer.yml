@@ -1,0 +1,80 @@
+id: recording-timer
+language: TypeScript
+severity: error
+message: >-
+  PC の時計が補正されると、録音時間や回答の残り時間の表示が変わります。
+  本体の値を基準に performance.now() で経過時間を測ってください。
+files:
+  - src/hooks/useRecordingTime.ts
+  - src/hooks/useNow.ts
+  - src/lib/elapsed.ts
+rule:
+  matches: wall-time
+  any:
+    - inside:
+        pattern: setInterval($$$)
+        # 初期値と演算は後続の用途で判定する。
+        stopBy:
+          any:
+            - kind: variable_declarator
+            - kind: binary_expression
+    - matches: timer-use
+    - inside:
+        stopBy: &parentheses { not: { kind: parenthesized_expression } }
+        kind: variable_declarator
+        field: value
+        all:
+          - has: { field: name, pattern: $CLOCK }
+          - inside:
+              any:
+                # 宣言だけのコード片では用途が分からないので検出する。
+                - not: { precedes: { regex: '.' } }
+                - precedes:
+                    stopBy: end
+                    has:
+                      stopBy: end
+                      kind: identifier
+                      pattern: $CLOCK
+                      matches: timer-use
+    - inside:
+        stopBy: *parentheses
+        kind: required_parameter
+        field: value
+utils:
+  wall-time:
+    any:
+      - pattern: Date.now()
+      - pattern: window.Date.now()
+      - pattern: globalThis.Date.now()
+  timer-use:
+    any:
+      - inside:
+          stopBy: *parentheses
+          any:
+            - pattern: $END - $START
+            - pattern: $NOW + $LEFT
+          # 本体との同期時に時計の補正と初回の取得時期を確認する。
+          not:
+            any:
+              - pattern: $WALL - performance.now()
+              - pattern: $WALL - (performance.now())
+              - inside:
+                  stopBy: *parentheses
+                  kind: variable_declarator
+                  all:
+                    - has: { field: name, pattern: $AGE }
+                    - inside:
+                        kind: lexical_declaration
+                        precedes:
+                          stopBy: end
+                          has:
+                            stopBy: end
+                            pattern: poll($SYNC, $AGE < 0 || $AGE >= $LIMIT)
+      - inside:
+          stopBy: *parentheses
+          kind: arguments
+          inside:
+            any:
+              - pattern: display($$$)
+              - pattern: setNow($$$)
+              - pattern: setRemaining($$$)

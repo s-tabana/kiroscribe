@@ -1,0 +1,31 @@
+id: db-match
+language: Rust
+severity: error
+message: >-
+  データベースのロック中に画面を表示・更新すると、ほかの操作が待たされます。
+  データベース操作の結果を let で変数に受けてから分岐してください。
+files:
+  - src-tauri/src/**/*.rs
+rule:
+  pattern: $STATE.db()
+  inside:
+    # ブロック末尾の一時値と、ブロックから返すロックは分岐中も残る。
+    stopBy:
+      kind: let_declaration
+      not:
+        all:
+          - pattern: let $GUARD = $OWNER.db();
+          - precedes:
+              stopBy: end
+              kind: identifier
+              pattern: $GUARD
+    kind: match_expression
+    field: value
+    has:
+      field: body
+      has:
+        stopBy: end
+        kind: call_expression
+        has:
+          field: function
+          matches: window-update

@@ -1,0 +1,186 @@
+id: companion-lock
+snapshots:
+  "RecorderState::with_companion(&recorder, |_| (crate::companion::settings_changed)(app, before, saved)).await;":
+    labels:
+    - source: (crate::companion::settings_changed)(app, before, saved)
+      style: primary
+      start: 45
+      end: 101
+    - source: RecorderState::with_companion
+      style: secondary
+      start: 0
+      end: 29
+    - source: >-
+        RecorderState::with_companion(&recorder, |_|
+        (crate::companion::settings_changed)(app, before, saved))
+      style: secondary
+      start: 0
+      end: 102
+    - source: (crate::companion::settings_changed)
+      style: secondary
+      start: 45
+      end: 81
+  "RecorderState::with_companion::<()>(&recorder, |_| (crate::background::show_main)(app)).await;":
+    labels:
+    - source: (crate::background::show_main)(app)
+      style: primary
+      start: 51
+      end: 86
+    - source: RecorderState::with_companion
+      style: secondary
+      start: 0
+      end: 29
+    - source: RecorderState::with_companion::<()>
+      style: secondary
+      start: 0
+      end: 35
+    - source: >-
+        RecorderState::with_companion::<()>(&recorder, |_|
+        (crate::background::show_main)(app))
+      style: secondary
+      start: 0
+      end: 87
+    - source: (crate::background::show_main)
+      style: secondary
+      start: 51
+      end: 81
+  "fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }":
+    labels:
+    - source: companion.sync_window(snapshot, cause)
+      style: primary
+      start: 49
+      end: 87
+    - source: save_settings
+      style: secondary
+      start: 3
+      end: 16
+    - source: "(live: Option<&LiveCompanion>)"
+      style: secondary
+      start: 16
+      end: 46
+    - source: "fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }"
+      style: secondary
+      start: 0
+      end: 90
+    - source: companion.sync_window
+      style: secondary
+      start: 49
+      end: 70
+  "fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }":
+    labels:
+    - source: super::settings_changed(app, before, saved)
+      style: primary
+      start: 49
+      end: 92
+    - source: save_settings
+      style: secondary
+      start: 3
+      end: 16
+    - source: "(live: Option<&LiveCompanion>)"
+      style: secondary
+      start: 16
+      end: 46
+    - source: "fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }"
+      style: secondary
+      start: 0
+      end: 95
+    - source: super::settings_changed
+      style: secondary
+      start: 49
+      end: 72
+  recorder.with_companion(|_| (show_main)(app)).await;:
+    labels:
+    - source: (show_main)(app)
+      style: primary
+      start: 28
+      end: 44
+    - source: recorder.with_companion
+      style: secondary
+      start: 0
+      end: 23
+    - source: recorder.with_companion(|_| (show_main)(app))
+      style: secondary
+      start: 0
+      end: 45
+    - source: (show_main)
+      style: secondary
+      start: 28
+      end: 39
+  recorder.with_companion(|_| open_companion_window(app)).await;:
+    labels:
+    - source: open_companion_window(app)
+      style: primary
+      start: 28
+      end: 54
+    - source: recorder.with_companion
+      style: secondary
+      start: 0
+      end: 23
+    - source: recorder.with_companion(|_| open_companion_window(app))
+      style: secondary
+      start: 0
+      end: 55
+    - source: open_companion_window
+      style: secondary
+      start: 28
+      end: 49
+  "recorder.with_companion(|_| open_note_in_main(app, id, true)).await;":
+    labels:
+    - source: open_note_in_main(app, id, true)
+      style: primary
+      start: 28
+      end: 60
+    - source: recorder.with_companion
+      style: secondary
+      start: 0
+      end: 23
+    - source: recorder.with_companion(|_| open_note_in_main(app, id, true))
+      style: secondary
+      start: 0
+      end: 61
+    - source: open_note_in_main
+      style: secondary
+      start: 28
+      end: 45
+  "recorder.with_companion(|active| { window::sync_snapshot(active); }).await;":
+    labels:
+    - source: window::sync_snapshot(active)
+      style: primary
+      start: 35
+      end: 64
+    - source: recorder.with_companion
+      style: secondary
+      start: 0
+      end: 23
+    - source: recorder.with_companion(|active| { window::sync_snapshot(active); })
+      style: secondary
+      start: 0
+      end: 68
+    - source: window::sync_snapshot
+      style: secondary
+      start: 35
+      end: 56
+  "recorder.with_companion::<()>(|_| crate::companion::settings_changed(app, before, saved)).await;":
+    labels:
+    - source: crate::companion::settings_changed(app, before, saved)
+      style: primary
+      start: 34
+      end: 88
+    - source: recorder.with_companion
+      style: secondary
+      start: 0
+      end: 23
+    - source: recorder.with_companion::<()>
+      style: secondary
+      start: 0
+      end: 29
+    - source: >-
+        recorder.with_companion::<()>(|_| crate::companion::settings_changed(app,
+        before, saved))
+      style: secondary
+      start: 0
+      end: 89
+    - source: crate::companion::settings_changed
+      style: secondary
+      start: 34
+      end: 68

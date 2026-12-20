@@ -1,0 +1,97 @@
+id: monotonic-time
+language: Rust
+severity: error
+message: >-
+  PC の時計が補正されると、録音時間や発話時刻、期限の判定が変わります。
+  経過時間は Moment::now() と Moment::since で測ってください。
+  Moment::since の中では単調時計の ticks の差を使ってください。
+files:
+  - src-tauri/src/{meeting_watch,recording,recording_check}.rs
+  - src-tauri/src/companion/window.rs
+  - crates/core/src/{meetings,recording_check,recorder,session,time}.rs
+  - crates/core/src/audio/capture.rs
+  - crates/core/src/debug_log/verbose.rs
+rule:
+  all:
+    - any:
+        - kind: call_expression
+          has:
+            field: function
+            regex: '(^|::)(now_ms|SystemTime::now)$'
+        - pattern: $MOMENT.wall_ms
+    - any:
+        - matches: timer-use
+        - inside:
+            stopBy: &parentheses { not: { kind: parenthesized_expression } }
+            kind: let_declaration
+            field: value
+            all:
+              - has: { field: pattern, pattern: $CLOCK }
+              - any:
+                  # 宣言だけのコード片では用途が分からないので検出する。
+                  - not: { precedes: { regex: '.' } }
+                  - precedes:
+                      stopBy: end
+                      has:
+                        stopBy: end
+                        kind: identifier
+                        pattern: $CLOCK
+                        matches: timer-use
+utils:
+  timer-use:
+    any:
+      - inside:
+          stopBy: *parentheses
+          pattern: $NOW - $START
+          field: left
+      - inside:
+          stopBy: *parentheses
+          kind: field_expression
+          field: value
+          has:
+            field: field
+            any:
+              - regex: &subtraction '^(saturating_sub|checked_sub|wrapping_sub|overflowing_sub)$'
+              - regex: '^elapsed$'
+      # 関連関数では第1引数がメソッドの呼び出し元に当たる。
+      - nthChild: 1
+        inside:
+          stopBy:
+            any:
+              - not: { kind: parenthesized_expression }
+              - not: { nthChild: 1 }
+          kind: arguments
+          inside:
+            kind: call_expression
+            has:
+              field: function
+              kind: scoped_identifier
+              has:
+                field: name
+                regex: *subtraction
+      - inside:
+          stopBy: *parentheses
+          kind: field_initializer
+          has:
+            field: field
+            regex: '^(captured_at|asked_at|started_at)(_ms)?$'
+      - inside:
+          stopBy: *parentheses
+          kind: arguments
+          inside:
+            kind: call_expression
+            has:
+              field: function
+              regex: '(^|::|\.)(elapsed_ms|remaining_ms|status_for_event|snapshot|pause|resume|speech|tick|observe|handle_at|on_started|checkpoint|deadline_at|RecordingTime::start|Silence::new)$'
+      # wall_ms への加算と、記録済みの終了時刻からの減算は除く。
+      - not: { kind: field_expression }
+        inside:
+          stopBy: *parentheses
+          any:
+            - pattern: $BASE + $DURATION
+              not:
+                inside:
+                  kind: arguments
+                  inside: { pattern: $ENABLED.then_some($VALUE) }
+            - pattern: $END - $NOW
+              not: { pattern: $JOB.ended_at - $AT }
