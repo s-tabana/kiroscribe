@@ -356,6 +356,24 @@ impl Database {
         Ok(())
     }
 
+    /// 画面の保存では、変更していない自動録音の値を読み込み時点に戻さない。
+    /// トレイの操作が保存の受付より後なら、その値も保つ。
+    pub fn save_dialog_settings(
+        &self,
+        mut draft: Settings,
+        previous: Result<Settings>,
+        apply_auto_record: bool,
+    ) -> Result<(Option<Settings>, Settings)> {
+        let before = if apply_auto_record {
+            previous.ok()
+        } else {
+            let stored = previous?;
+            draft.auto_record_meetings = stored.auto_record_meetings;
+            Some(stored)
+        };
+        Ok((before, self.save_settings(draft)?))
+    }
+
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
         let settings = settings.validated()?;
         let json = serde_json::to_string(&settings)?;
@@ -393,6 +411,39 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [TRY-004][SET-002]
+    #[test]
+    fn dialog_preserves_the_tray_value_unless_applying_an_explicit_change() {
+        let db = Database::open_in_memory().unwrap();
+        let mut draft = db.load_settings().unwrap();
+        draft.my_name = "試験用".into();
+        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
+        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), false).unwrap();
+        assert!(!saved.auto_record_meetings);
+        assert_eq!(saved.my_name, "試験用");
+        assert_eq!(db.load_settings().unwrap(), saved);
+        let (_, updated) = db.save_dialog_settings(draft, db.load_settings(), true).unwrap();
+        assert!(updated.auto_record_meetings);
+        assert_eq!(db.load_settings().unwrap(), updated);
+    }
+
+    // [TRY-004][SET-002]
+    #[test]
+    fn dialog_returns_the_settings_from_before_the_write() {
+        let db = Database::open_in_memory().unwrap();
+        for apply in [true, false] {
+            let before = db.load_settings().unwrap();
+            let draft = Settings {
+                auto_record_meetings: !before.auto_record_meetings,
+                my_name: format!("{}試験", before.my_name),
+                ..before.clone()
+            };
+            let (previous, saved) = db.save_dialog_settings(draft, db.load_settings(), apply).unwrap();
+            assert_ne!(saved, before);
+            assert_eq!(previous, Some(before));
+        }
+    }
 
     // [SET-001]
     #[test]
