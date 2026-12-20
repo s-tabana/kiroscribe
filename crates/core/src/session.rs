@@ -39,6 +39,7 @@ impl RecordingSession {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let capture_sink = sink.clone();
+        let capture_start = crate::time::now_ms();
         let capture_thread = std::thread::Builder::new()
             .name("kiroscribe-capture".into())
             .spawn(move || {
@@ -64,13 +65,14 @@ impl RecordingSession {
         let mut speakers = Vec::new();
         for source in sources {
             let (job_tx, job_rx) = tokio::sync::mpsc::unbounded_channel();
-            let processor = SourceProcessor::new(
+            let mut processor = SourceProcessor::new(
                 source.speaker,
                 source.sample_rate,
                 paused.clone(),
                 job_tx,
                 sink.clone(),
             );
+            processor.observe_idle(capture_start);
             processor_threads.push(spawn_source_thread(processor, source.frames));
             workers.push(runtime.spawn(run_transcription_worker_shared(
                 job_rx,

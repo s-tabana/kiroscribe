@@ -463,6 +463,26 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(await screen.findByRole("checkbox", { name: /詳しい記録を残す（24 時間）/ })).not.toBeChecked();
   });
 
+  it("[LOG-010] 設定を開いたままでも補正した期限と自動終了を表示する", async () => {
+    const backend = createMemoryBackend();
+    const until = new Date(2026, 10, 27, 10, 0).getTime();
+    vi.spyOn(backend, "getDebugLogStatus")
+      .mockResolvedValueOnce({ verboseUntil: until })
+      .mockResolvedValueOnce({ verboseUntil: until - 600_000 })
+      .mockResolvedValue({ verboseUntil: null });
+    vi.useFakeTimers();
+    try {
+      await act(async () => openSettingsDialog(backend));
+      expect(screen.getByText(/11\/27 10:00 まで/)).toBeInTheDocument();
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(screen.getByText(/11\/27 9:50 まで/)).toBeInTheDocument();
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(screen.getByRole("checkbox", { name: /詳しい記録を残す/ })).not.toBeChecked();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("[LOG-010] 切り替えの途中は、次の切り替えを受け付けない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();

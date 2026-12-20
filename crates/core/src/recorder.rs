@@ -21,6 +21,7 @@ use crate::error::{
     AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
 };
 use crate::retry::{retry_async_with_attempt, RetryPolicy};
+use crate::time::{now_ms, CaptureClock};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
 
@@ -223,6 +224,7 @@ pub struct SourceProcessor {
     chunker: Chunker,
     /// 区切りの時刻の基準（開始・再開後に最初に届いた音声の先頭時刻）。未確定なら None
     base_ms: Option<i64>,
+    clock: CaptureClock,
     /// 基準時刻以降に受け取った入力サンプル数
     input_samples: u64,
     paused: Arc<AtomicBool>,
@@ -247,6 +249,7 @@ impl SourceProcessor {
             resampler: Resampler::new(input_rate, TARGET_SAMPLE_RATE),
             chunker: Chunker::new(ChunkerConfig::default()),
             base_ms: None,
+            clock: CaptureClock::default(),
             input_samples: 0,
             was_paused: paused.load(Ordering::SeqCst),
             paused,
@@ -257,8 +260,14 @@ impl SourceProcessor {
         }
     }
 
+    /// 音声が届かない間も時計を確認する。無音の補完は次の取り込みまで待つ。
+    pub(crate) fn observe_idle(&mut self, now: i64) {
+        self.clock.observe(now);
+    }
+
     /// 取り込んだモノラル音声（入力のサンプルレートのまま）を処理する。
     pub fn process(&mut self, frame: &AudioFrame) {
+        let captured_at = self.clock.observe(frame.captured_at);
         if self.paused.load(Ordering::SeqCst) {
             if !self.was_paused {
                 // 一時停止した時点までの発話は確定させる。一時停止中の音声は捨てる
@@ -279,13 +288,13 @@ impl SourceProcessor {
         let frame_ms = self.samples_to_ms(samples.len() as u64);
         let base = *self.base_ms.get_or_insert_with(|| {
             self.input_samples = 0;
-            frame.captured_at - frame_ms
+            captured_at - frame_ms
         });
 
         // 音声が届かなかった時間（ループバックは無音のあいだデータが来ない）を無音で埋め、
         // 発話の時刻が実時間とずれないようにする
         let audio_end_ms = base + self.samples_to_ms(self.input_samples) + frame_ms;
-        let gap = frame.captured_at - audio_end_ms;
+        let gap = captured_at - audio_end_ms;
         if gap > GAP_TOLERANCE_MS {
             let missing = (gap as u64 * self.input_rate as u64 / 1000) as usize;
             self.feed(&vec![0.0; missing]);
@@ -358,8 +367,15 @@ pub fn spawn_source_thread(
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
-            while let Ok(frame) = frames.recv() {
-                processor.process(&frame);
+            use std::sync::mpsc::RecvTimeoutError;
+            use std::time::Duration;
+
+            loop {
+                match frames.recv_timeout(Duration::from_millis(250)) {
+                    Ok(frame) => processor.process(&frame),
+                    Err(RecvTimeoutError::Timeout) => processor.observe_idle(now_ms()),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             processor.finish();
         })
@@ -610,11 +626,15 @@ mod tests {
     }
 
     fn harness(speaker: Speaker) -> Harness {
+        harness_with_rate(speaker, RATE)
+    }
+
+    fn harness_with_rate(speaker: Speaker, input_rate: u32) -> Harness {
         let clock = Arc::new(AtomicI64::new(T0));
         let paused = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(TestSink::default());
         let (tx, rx) = mpsc::unbounded_channel();
-        let processor = SourceProcessor::new(speaker, RATE, paused.clone(), tx, sink.clone());
+        let processor = SourceProcessor::new(speaker, input_rate, paused.clone(), tx, sink.clone());
         Harness {
             clock,
             paused,
@@ -631,9 +651,18 @@ mod tests {
                 let captured_at = self.clock.fetch_add(10, Ordering::SeqCst) + 10;
                 self.processor.process(&AudioFrame {
                     captured_at,
-                    samples: block.to_vec(),
+                    samples: block
+                        .iter()
+                        .step_by((RATE / self.processor.input_rate) as usize)
+                        .copied()
+                        .collect(),
                 });
             }
+        }
+
+        fn idle(&mut self, delta_ms: i64) {
+            let now = self.clock.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms;
+            self.processor.observe_idle(now);
         }
 
         fn drain_jobs(&mut self) -> Vec<TranscribeJob> {
@@ -662,6 +691,110 @@ mod tests {
         assert_eq!(job.wav.len() as i64, 44 + (job.ended_at - job.started_at) * 32);
         // 入力レベルが通知されている
         assert!(h.sink.levels.lock().unwrap().iter().any(|(_, l)| *l > 0.1));
+    }
+
+    fn check_rollback(gap_ms: i64, rollback_ms: i64) {
+        for speaker in [Speaker::Them, Speaker::Me] {
+            let times = |rollback| {
+                let mut h = harness_with_rate(speaker, TARGET_SAMPLE_RATE);
+                h.play(&tone(1.0));
+                h.play(&silence(1.0));
+                for tick in 0..gap_ms / 250 {
+                    h.idle(250 - if tick == 30 { rollback } else { 0 });
+                }
+                h.play(&tone(1.0));
+                h.processor.finish();
+                let jobs = h.drain_jobs();
+                assert_eq!(jobs.len(), 2);
+                (jobs[1].started_at, jobs[1].ended_at)
+            };
+            let expected = times(0);
+            let actual = times(rollback_ms);
+            assert!(
+                (actual.0 - expected.0).abs() <= 250,
+                "{speaker:?} 開始差 {} ms",
+                actual.0 - expected.0
+            );
+            assert!(
+                (actual.1 - expected.1).abs() <= 250,
+                "{speaker:?} 終了差 {} ms",
+                actual.1 - expected.1
+            );
+        }
+    }
+
+    // [TRN-006]
+    #[test]
+    fn rollback_30s_during_20s_gap() {
+        check_rollback(20_000, 30_000);
+    }
+
+    // [TRN-006]
+    #[test]
+    fn rollback_30s_during_60s_gap() {
+        check_rollback(60_000, 30_000);
+    }
+
+    // [TRN-006]
+    #[test]
+    fn rollback_10m_during_60s_gap() {
+        check_rollback(60_000, 600_000);
+    }
+
+    // [TRN-006][REC-006][REC-007][REC-009]
+    #[test]
+    fn rollback_across_pause_keeps_capture_times_until_finish() {
+        let mut h = harness(Speaker::Me);
+        h.play(&tone(1.0));
+        h.paused.store(true, Ordering::SeqCst);
+        h.play(&silence(1.0));
+        h.idle(-30_000);
+        h.idle(5_000);
+        h.paused.store(false, Ordering::SeqCst);
+        h.play(&tone(1.0));
+        h.processor.finish();
+        let jobs = h.drain_jobs();
+        assert_eq!(jobs.len(), 2);
+        assert!((jobs[0].ended_at - (T0 + 1_000)).abs() <= 60);
+        assert!((jobs[1].started_at - (T0 + 7_000)).abs() <= 60);
+        assert!((jobs[1].ended_at - (T0 + 8_000)).abs() <= 60);
+    }
+
+    // [TRN-006][REC-007]
+    #[test]
+    fn rollback_across_pause_keeps_the_gap_after_resume() {
+        let mut h = harness_with_rate(Speaker::Them, TARGET_SAMPLE_RATE);
+        h.play(&silence(1.0));
+        h.paused.store(true, Ordering::SeqCst);
+        h.play(&silence(1.0));
+        h.idle(-30_000);
+        h.paused.store(false, Ordering::SeqCst);
+        h.play(&silence(1.0));
+        h.idle(5_000);
+        h.play(&tone(1.0));
+        h.processor.finish();
+        let jobs = h.drain_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert!((jobs[0].started_at - (T0 + 7_700)).abs() <= 120);
+    }
+
+    // [TRN-006]
+    #[test]
+    fn rollback_before_first_frame_and_during_audio_keeps_the_next_gap() {
+        let mut h = harness(Speaker::Them);
+        h.idle(0);
+        h.idle(-30_000);
+        h.idle(1_000);
+        h.play(&tone(1.0));
+        h.clock.fetch_sub(600_000, Ordering::SeqCst);
+        h.play(&silence(1.0));
+        h.idle(5_000);
+        h.play(&tone(1.0));
+        h.processor.finish();
+        let jobs = h.drain_jobs();
+        assert_eq!(jobs.len(), 2);
+        assert!((jobs[0].started_at - (T0 + 1_000)).abs() <= 60);
+        assert!((jobs[1].started_at - (T0 + 7_700)).abs() <= 120);
     }
 
     // [TRN-006]

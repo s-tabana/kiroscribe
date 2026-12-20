@@ -802,6 +802,7 @@ pub fn spawn(app: AppHandle) {
             crate::e2e::tune_tracker(&mut tracker);
             loop {
                 std::thread::sleep(poll_interval());
+                crate::debug::checkpoint_verbose(&app);
                 #[cfg(feature = "e2e")]
                 let simulated = crate::e2e::simulated_detection(tracker.active());
                 #[cfg(not(feature = "e2e"))]
