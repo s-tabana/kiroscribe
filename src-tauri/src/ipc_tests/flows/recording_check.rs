@@ -560,6 +560,49 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
 
 // [REC-016]
 #[test]
+fn recording_start_corrections_accumulate_since_the_last_event() {
+    let h = Harness::new();
+    let note = h.note("定例", "");
+    let initial = h.ok("start_recording", json!({ "noteId": note }));
+    let ticks = initial["runningSince"].as_i64().unwrap() + MIN;
+    let wall = ticks + 2 * MIN;
+    h.clear_events();
+    h.check_clocks(wall, ticks);
+    let events = h.events("recording-status");
+    assert_eq!(events.len(), 1);
+    let base = events[0]["runningSince"].as_i64().unwrap();
+    h.clear_events();
+
+    let check = |offset: i64, notify: bool| {
+        h.check_clocks(wall + offset, ticks);
+        let events = h.events("recording-status");
+        assert_eq!(events.len(), usize::from(notify), "補正量 {offset} ミリ秒");
+        if notify {
+            assert_eq!(events[0]["runningSince"], base + offset);
+        }
+        h.clear_events();
+    };
+    check(8, false);
+    check(16, false);
+    check(17, true);
+    for offset in 18..=33 {
+        check(offset, false);
+    }
+
+    // 別の窓が補正後の起点を取得しても、次の通知の基準は変わらない。
+    *h.app.state::<RecorderState>().status_time.lock().unwrap() =
+        Some(kiroscribe_core::time::Moment::simulated(wall + 34, ticks));
+    assert_eq!(
+        h.ok("get_recording_status", json!({}))["runningSince"],
+        base + 34
+    );
+    assert!(h.events("recording-status").is_empty());
+    check(34, true);
+    check(17, true);
+}
+
+// [REC-016]
+#[test]
 fn status_updates_hold_the_recording_lock_until_delivery() {
     let h = Harness::new();
     let note = h.note("定例", "");

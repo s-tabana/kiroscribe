@@ -428,9 +428,18 @@ mod tests {
     fn rollback_preserves_recorded_time_across_pauses() {
         let mut time = RecordingTime::start(sample(T0, T0));
         assert_eq!(time.elapsed_ms(at(T0 + 5 * MIN)), 5 * MIN);
+        assert_eq!(
+            time.running_since(sample(T0 - 5 * MIN, T0 + 5 * MIN)),
+            Some(T0 - 10 * MIN)
+        );
         time.pause(sample(T0 - 5 * MIN, T0 + 5 * MIN));
+        assert_eq!(time.running_since(sample(T0 + MIN, T0 + 11 * MIN)), None);
         assert_eq!(time.elapsed_ms(sample(T0 + MIN, T0 + 11 * MIN)), 5 * MIN);
         time.resume(sample(T0 + MIN, T0 + 11 * MIN));
+        assert_eq!(
+            time.running_since(sample(T0 + 3 * MIN, T0 + 13 * MIN)),
+            Some(T0 + MIN)
+        );
         assert_eq!(time.elapsed_ms(sample(T0 + 3 * MIN, T0 + 13 * MIN)), 7 * MIN);
         assert_eq!(time.elapsed_ms(sample(T0 + 2 * MIN, T0 + 13 * MIN)), 7 * MIN);
         assert_eq!(time.elapsed_ms(sample(T0 + 3 * MIN, T0 + 14 * MIN)), 8 * MIN);

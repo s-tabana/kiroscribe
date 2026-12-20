@@ -82,6 +82,16 @@ impl CaptureClock {
 
 // [REC-023]
 #[test]
+fn monotonic_ticks_start_at_wall_time() {
+    // 単調時計の起点を初期化し、2 ミリ秒待ってから時刻を比べる。
+    Moment::now();
+    std::thread::sleep(Duration::from_millis(2));
+    let now = Moment::now();
+    assert!(now.ticks.abs_diff(now.wall_ms) < 1_000);
+}
+
+// [REC-023]
+#[test]
 fn a_five_second_rollback_keeps_three_recorded_seconds() {
     let mut time = crate::recording_check::RecordingTime::start(Moment::simulated(10_000, 0));
     assert_eq!(time.elapsed_ms(Moment::simulated(13_000, 3_000)), 3_000);

@@ -319,8 +319,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let log = DebugLog::open_with_clock(dir.path(), || at(START)).unwrap();
+        assert_eq!(log.current_verbose_until(), None);
         log.set_verbose(&db, true).unwrap();
         let until = START + VERBOSE_MS;
+        assert_eq!(log.current_verbose_until(), Some(until));
         db.delete_value(REMAINING_KEY).unwrap();
         log.checkpoint_verbose(&db).unwrap();
         assert_eq!(db.get_value(UNTIL_KEY).unwrap(), Some(until.to_string()));
