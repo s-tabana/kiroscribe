@@ -2011,7 +2011,7 @@ impl Worker {
         self.watch(&folders);
         let mut done = 0;
         let mut total = 0;
-        for (position, folder) in folders.iter().enumerate() {
+        for folder in &folders {
             if self.stale(generation) {
                 return;
             }
@@ -2020,9 +2020,8 @@ impl Worker {
             if self.missing.contains(&root) && !self.unplaced.contains(&root) && is_network_path(&root) {
                 continue;
             }
-            if position > 0 {
-                self.emit_changed_counts(generation, Some((done, total)));
-            }
+            // 見張りの開始時に復帰したドライブは、最初の一覧を取る前に反映する。
+            self.emit_changed_counts(generation, Some((done, total)));
             if self.stale(generation) || !self.scan_folder(&root, all, generation, &mut done, &mut total) {
                 return;
             }
@@ -2281,6 +2280,7 @@ impl Worker {
         // 見張れるようになったフォルダは、見張っていないあいだの変更を拾うため、すべて調べ直す
         let rewatched = self.rewatch();
         roots.extend(rewatched.iter().cloned());
+        let mut checked_return = !rewatched.is_empty();
         let mut changed = changed;
         changed.extend(rewatched);
         // 見張れないフォルダも、今回の対象に含まれるものだけ先に復帰を確かめる。
@@ -2288,6 +2288,7 @@ impl Worker {
             if !(self.missing.contains(root) || self.unplaced.contains(root)) || !is_network_path(root) || self.stale(generation) {
                 return true;
             }
+            checked_return = true;
             if self.check_return(root) {
                 changed.insert(root.clone());
                 return true;
@@ -2334,7 +2335,8 @@ impl Worker {
                     self.emit_changed_counts(generation, Some((done, total)));
                     false
                 } else {
-                    if self.reopen_pending {
+                    // 別のドライブの復帰も、個別の変更で一覧を取り直す前に反映する。
+                    if self.reopen_pending || checked_return {
                         self.emit_changed_counts(generation, None);
                     }
                     let single: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&root) && *p != &root).collect();
@@ -6194,6 +6196,56 @@ mod tests {
             assert_eq!((status.files, status.folders[0].unconfirmed), (1, active));
         }
         assert_eq!(indexer.status().folders, before.folders);
+    }
+
+    // [IDX-001][IDX-010]
+    #[test]
+    fn folder_update_return_while_starting_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let [first, returning, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        std::fs::rename(&returning, returning.with_extension("old")).unwrap();
+        worker.check_roots();
+        assert!(indexer.status().folders[1].missing);
+        worker.on_status = Arc::new(move |status| {
+            if status.folders[1].missing && !returning.exists() {
+                std::fs::rename(returning.with_extension("old"), &returning).unwrap();
+            }
+        });
+        let reader = indexer.clone();
+        ON_WALK.set(Some((first, Box::new(move || {
+            let row = &reader.status().folders[1];
+            assert_eq!((row.missing, row.files), (false, 0));
+        }))));
+        worker.build(1, false, worker.changes);
+        assert!(ON_WALK.take().is_none());
+        assert_eq!(indexer.status().folders[1].files, 1);
+    }
+
+    // [IDX-001][IDX-010]
+    #[test]
+    fn folder_update_return_before_directory_removal_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folders = rebuild_folders(dir.path());
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let [first, returning, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        let removed = first.join("削除");
+        std::fs::create_dir(&removed).unwrap();
+        std::fs::rename(&returning, returning.with_extension("old")).unwrap();
+        worker.check_roots();
+        assert!(indexer.status().folders[1].missing);
+        std::fs::rename(returning.with_extension("old"), &returning).unwrap();
+        std::fs::remove_dir(&removed).unwrap();
+        let reader = indexer.clone();
+        ON_WALK.set(Some((first, Box::new(move || {
+            let row = &reader.status().folders[1];
+            assert_eq!((row.missing, row.files), (false, 0));
+        }))));
+        worker.apply_changes([removed].into());
+        assert!(ON_WALK.take().is_none());
+        assert_eq!(indexer.status().folders[1].files, 1);
     }
 
     fn check_notified_count(indexer: &Indexer, root: &Path, expected: usize) {
