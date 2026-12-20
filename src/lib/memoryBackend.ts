@@ -131,6 +131,7 @@ export interface MemoryBackend extends Backend {
   emitError(noteId: string, message: string): void;
   /** 会議の自動検出を再現する（テスト・プレビュー用） */
   simulateMeetingNote(title: string): Note;
+  simulateMeetingNoteDeletion(id: string): Promise<void>;
   /** タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする */
   toggleAutoRecordFromTray(): Promise<void>;
   requestOpenNote(request: OpenNoteRequest): void;
@@ -342,6 +343,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let chatId = 0;
   let lastCopied: string | null = null;
   const noteCreatedEvents = new Emitter<Note>();
+  const noteDeletedEvents = new Emitter<string>();
   const openNoteEvents = new Emitter<OpenNoteRequest>();
   const openCompanionDetailEvents = new Emitter<OpenCompanionDetailRequest>();
   const openSettingsEvents = new Emitter<void>();
@@ -679,13 +681,14 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   return {
     isPreview: true,
     async listNotes() {
-      return [...notes.values()].sort((a, b) => b.createdAt - a.createdAt).map(toSummary);
+      return [...notes.values()].reverse().sort((a, b) => b.createdAt - a.createdAt).map(toSummary);
     },
     async searchNotes(query) {
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
       const contains = (text: string | null) => !!text && text.toLowerCase().includes(needle);
       return [...notes.values()]
+        .reverse()
         .sort((a, b) => b.createdAt - a.createdAt)
         .filter(
           (note) =>
@@ -723,7 +726,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         userNotes: patch.userNotes ?? note.userNotes,
         enhancedNotes: clearsMinutes ? null : (patch.enhancedNotes ?? note.enhancedNotes),
         enhancedAt: clearsMinutes ? null : note.enhancedAt,
-        updatedAt: Math.max(now(), note.updatedAt),
+        updatedAt: Math.max(now(), note.updatedAt + 1),
       };
       notes.set(id, updated);
       return { ...updated };
@@ -1029,7 +1032,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       autoInstall();
       return stopped;
     },
-    onRecordingStatus: (cb) => statusEvents.on(cb),
+    onRecordingStatus(cb, onReady) {
+      const off = statusEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onSegment(cb, onReady) {
       const off = segmentEvents.on(cb);
       if (onReady) queueMicrotask(onReady);
@@ -1038,7 +1045,16 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     onTranscriptBreak: (cb) => breakEvents.on(cb),
     onLevel: (cb) => levelEvents.on(cb),
     onRecordingError: (cb) => errorEvents.on(cb),
-    onNoteCreated: (cb) => noteCreatedEvents.on(cb),
+    onNoteCreated(cb, onReady) {
+      const off = noteCreatedEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
+    onNoteDeleted(cb, onReady) {
+      const off = noteDeletedEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onOpenNote: (cb) => openNoteEvents.on(cb),
     onOpenSettings: (cb) => openSettingsEvents.on(() => cb()),
     async getPopupState() {
@@ -1116,6 +1132,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       noteCreatedEvents.emit({ ...note });
       return { ...note };
     },
+    async simulateMeetingNoteDeletion(id) {
+      await this.deleteNote(id);
+      noteDeletedEvents.emit(id);
+    },
     requestOpenNote(request) {
       openNoteEvents.emit(request);
     },
@@ -1138,12 +1158,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         await streamText("enhance", noteId, text, (delta) => enhanceEvents.emit({ noteId, delta }), signal);
         const [first, ...rest] = text.split("\n");
         const t = now();
+        const current = find(noteId);
         const updated: Note = {
-          ...find(noteId),
-          title: note.title.trim() ? note.title : first.replace(/^#\s*/, ""),
+          ...current,
+          title: current.title.trim() ? current.title : first.replace(/^#\s*/, ""),
           enhancedNotes: rest.join("\n").trim(),
           enhancedAt: t,
-          updatedAt: Math.max(t, note.updatedAt),
+          updatedAt: Math.max(t, current.updatedAt + 1),
         };
         notes.set(noteId, updated);
         return { ...updated };

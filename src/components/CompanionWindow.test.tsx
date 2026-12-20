@@ -70,6 +70,24 @@ describe("CompanionWindow", () => {
     vi.useRealTimers();
   });
 
+  it("[CMP-049] 登録後の取得だけで窓を表示し、遅れて届いた初回の空の応答を無視する", async () => {
+    const backend = createMemoryBackend();
+    let finish!: (state: CompanionWindowPayload | null) => void;
+    let ready!: () => void;
+    vi.spyOn(backend, "getCompanionWindowState")
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(payload({ mode: "expanded" }));
+    vi.spyOn(backend, "onCompanionWindowUpdate").mockImplementation((_, onReady) => {
+      ready = onReady!;
+      return () => {};
+    });
+    renderWindow(backend);
+    await act(async () => ready());
+    expect(screen.getByText("会議の相棒")).toBeInTheDocument();
+    await act(async () => finish(null));
+    expect(screen.getByText("会議の相棒")).toBeInTheDocument();
+  });
+
   it("[REC-011][REC-016] 折りたたみ中の起点の補正を反映し、広げると録音時間が進む", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();

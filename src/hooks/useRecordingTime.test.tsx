@@ -195,3 +195,32 @@ it("[REC-011] 表示中に届いた録音開始の通知では次の更新まで
   advance(250);
   expect(result.current).toBe(400);
 });
+
+it("[REC-007] 時計が戻った後に一時停止して再開しても、停止中の時間を含めない", () => {
+  const { result, rerender } = renderHook((s) => useRecordingElapsed(s), { initialProps: recording("a", 0, start) });
+  advance(90_000);
+  vi.setSystemTime(Date.now() - 600_000);
+  advance(500);
+  rerender(recording("a", 90_500, null));
+  advance(300_000);
+  rerender(recording("a", 90_500, Date.now()));
+  expect(result.current).toBe(90_500);
+  advance(1_000);
+  expect(result.current).toBe(91_500);
+});
+
+it("[REC-011] 折りたたみ中に時計が戻っても、広げると本体の録音時間に追いつく", () => {
+  const { result, rerender } = renderHook(
+    ({ since, active }) => useRecordingElapsed(recording("a", 0, since), active),
+    { initialProps: { since: start, active: true } },
+  );
+  advance(1_800_000);
+  rerender({ since: start, active: false });
+  advance(120_000);
+  vi.setSystemTime(Date.now() - 600_000);
+  const since = Date.now() - 1_920_000;
+  rerender({ since, active: false });
+  advance(1_000);
+  rerender({ since, active: true });
+  expect(result.current).toBe(1_921_000);
+});
