@@ -1075,6 +1075,10 @@ impl Worker {
                     self.reset_watcher();
                 }
                 let changed = std::mem::take(&mut pending);
+                // 同じフォルダの再試行が続く間は、直前の通知が間引かれていることがある。
+                if !file_retries.is_empty() && !changed.is_empty() {
+                    self.emit_changed_counts(self.handled_generation, None);
+                }
                 self.apply_changes(changed);
             }
             // オフのあいだに消せなかった索引・前回の起動から消去待ちの索引を、消し直す（消し終えて消去待ちを解くまで続ける）
@@ -2055,6 +2059,7 @@ impl Worker {
             self.erase_folder(root);
             return true;
         };
+        let was_unavailable = self.missing.contains(root) || self.unplaced.contains(root);
         let Some(opened) = self.open_root(root) else {
             if self.unplaced.contains(root) {
                 self.set_aside_unplaced(root);
@@ -2077,7 +2082,8 @@ impl Worker {
             }
             return true;
         }
-        if !self.is_bound(root, &place, opened.id()) {
+        let rebind = !self.is_bound(root, &place, opened.id());
+        if rebind {
             if self.folder_writes_paused() {
                 self.clear_scan_result(root);
                 self.defer_folder(root);
@@ -2104,14 +2110,16 @@ impl Worker {
                     return true;
                 }
             }
-            // 実体の変更で古い資料を消した場合も、一覧を取得する前に反映する。
+        }
+        // 走査中の復帰と、登録し直して消えた資料を一覧の取得前に反映する。
+        if rebind || was_unavailable {
             self.emit_changed_counts(generation, Some((*done, *total)));
         }
-        // 「一部だけ」の表示は件数の通知まで保ち、一覧を調べた結果で更新する。
-        if replaced {
-            self.clear_scan_result(root);
-        }
+        // 「一部だけ」は一覧の取得結果で更新する。中断時には前の実体の記録を残さない。
         if self.stale(generation) {
+            if replaced {
+                self.clear_scan_result(root);
+            }
             return false;
         }
         #[cfg(test)]
@@ -2372,7 +2380,11 @@ impl Worker {
                 // Windows では改名前のパスでも開けることがある。
                 // 再走査で古い行を消してから、新しい行を入れる。
                 Ok(None) => return false,
-                Ok(Some(meta)) if meta.is_dir() => return false,
+                Ok(Some(meta)) if meta.is_dir() => {
+                    // フォルダの追加で一覧を取り直す前に、未通知の件数を反映する。
+                    self.emit_changed_counts(generation, None);
+                    return false;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     if !index.contains(path).unwrap_or(false) {
                         return false;
@@ -2612,7 +2624,8 @@ impl Worker {
         if rescan && !self.stale(generation) {
             drop(opened);
             let (mut done, mut total) = (0, 0);
-            if self.scan_folder(root, false, generation, &mut done, &mut total) {
+            self.emit_changed_counts(generation, None);
+            if !self.stale(generation) && self.scan_folder(root, false, generation, &mut done, &mut total) {
                 self.emit(generation, IndexState::Ready, (0, 0), true, None);
             }
         }
@@ -2690,7 +2703,7 @@ impl Worker {
         self.emit(generation, state, progress, force, None);
     }
 
-    /// 次の一覧や資料の読み込みを待たず、件数が変わったときだけ知らせる。
+    /// 次の一覧や資料の読み込みを待たず、件数やフォルダの状態が変わったときだけ知らせる。
     fn emit_changed_counts(&mut self, generation: u64, scan: Option<(usize, usize)>) {
         let (state, progress) = match scan {
             Some(progress) => (IndexState::Building, progress),
@@ -2769,7 +2782,10 @@ impl Worker {
                 return;
             }
             // 同じ世代の行は登録順に並ぶ。まだ表示していない行は初回の通知に任せる。
-            if counts_only && !rows.iter().zip(&shared.status.folders).any(|(row, prior)| row.files != prior.files) {
+            if counts_only && !rows.iter().zip(&shared.status.folders).any(|(row, prior)| {
+                row.files != prior.files || row.missing != prior.missing
+                    || row.unconfirmed != prior.unconfirmed || row.truncated != prior.truncated
+            }) {
                 return;
             }
             // 調べているあいだに「中身を送らない」が変わっていたら、いまの値にする
@@ -2793,7 +2809,7 @@ impl Worker {
             shared.set_status(status);
             shared.status.clone()
         };
-        // 件数だけの通知では、次の進捗を知らせる時刻を遅らせない。
+        // 件数やフォルダの状態だけの通知では、次の進捗を知らせる時刻を遅らせない。
         if !counts_only {
             self.last_emit = Instant::now();
         }
@@ -5270,7 +5286,7 @@ mod tests {
         worker.on_status = Arc::new(move |status| {
             let hits = reader.search(&["初回版".into()], None, 8).0;
             tx.send((status.clone(), hits.iter().filter(|h| h.path.starts_with(&second)).count())).unwrap();
-            if status.folders[1].missing && !first.exists() {
+            if status.folders[1].missing && status.done == 1 && !first.exists() {
                 // 最後のフォルダの進捗通知で、先頭の 2 つを戻す。
                 std::fs::rename(first.with_extension("old"), &first).unwrap();
                 if recreated {
@@ -5288,11 +5304,18 @@ mod tests {
         worker.last_emit -= Duration::from_millis(300);
         worker.apply_changes(changed);
         let events: Vec<_> = events.try_iter().collect();
-        assert!(events[0].0.folders[1].missing);
+        let (early, hits) = &events[0];
+        assert_eq!((early.state, early.done, early.total), (IndexState::Ready, 0, 0));
+        assert_eq!((early.files, early.folders[1].files, *hits), (4, 2, 2));
+        assert!(early.folders[0].missing && early.folders[1].missing);
+        let (progress, hits) = &events[1];
+        assert_eq!((progress.state, progress.done, progress.total), (IndexState::Building, 1, 1));
+        assert_eq!((progress.files, progress.folders[1].files, *hits), (4, 2, 2));
+        assert!(progress.folders[0].missing && progress.folders[1].missing);
         assert!(events.iter().any(|(s, _)| s.done == 2));
         assert!(events.iter().any(|(s, _)| s.done == 3));
         let expected = if recreated { 1 } else { limit };
-        for (status, hits) in &events[1..] {
+        for (status, hits) in &events[2..] {
             let row = &status.folders[1];
             assert!(!row.missing);
             if status.state == IndexState::Building {
@@ -5877,6 +5900,300 @@ mod tests {
         assert_eq!((status.state, status.files), (IndexState::Building, 0));
         assert!(status.folders.iter().all(|row| row.files == 0));
         assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
+    }
+
+    // [IDX-001][IDX-010]
+    #[test]
+    fn folder_update_return_during_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let [first, returning, last] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders);
+        std::fs::rename(&returning, returning.with_extension("old")).unwrap();
+        worker.check_roots();
+        assert!(indexer.status().folders[1].missing);
+        let reader = indexer.clone();
+        ON_WALK.set(Some((first, Box::new(move || {
+            std::fs::rename(returning.with_extension("old"), &returning).unwrap();
+            ON_WALK.set(Some((last, Box::new(move || {
+                let row = &reader.status().folders[1];
+                assert_eq!((row.missing, row.files), (false, 1));
+            }))));
+        }))));
+        worker.build(1, false, worker.changes);
+        assert!(ON_WALK.take().is_none());
+    }
+
+    // [IDX-001][IDX-010]
+    #[test]
+    fn folder_update_empty_return() {
+        check_empty_return(false);
+    }
+
+    // [IDX-001][IDX-027]
+    #[test]
+    fn folder_update_location_confirmed() {
+        check_empty_return(true);
+    }
+
+    fn check_empty_return(unconfirmed: bool) {
+        use super::super::walk::test_hooks::hide_real;
+        let dir = tempfile::tempdir().unwrap();
+        let mut folders = rebuild_folders(dir.path());
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let [first, next, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        std::fs::remove_file(first.join("a.txt")).unwrap();
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        if unconfirmed {
+            hide_real(&first, true);
+            worker.check_roots();
+            hide_real(&first, false);
+        } else {
+            std::fs::rename(&first, first.with_extension("old")).unwrap();
+            worker.check_roots();
+            std::fs::rename(first.with_extension("old"), &first).unwrap();
+        }
+        let row = &indexer.status().folders[0];
+        assert_eq!((row.files, row.missing, row.unconfirmed), (0, !unconfirmed, unconfirmed));
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        let reader = indexer.clone();
+        ON_WALK.set(Some((next.clone(), Box::new(move || {
+            let row = &reader.status().folders[0];
+            assert_eq!((row.files, row.missing, row.unconfirmed), (0, false, false));
+        }))));
+        worker.apply_changes([first, next].into());
+        assert!(ON_WALK.take().is_none());
+    }
+
+    // [IDX-001][IDX-010]
+    #[test]
+    fn folder_update_missing_before_large_file() {
+        check_before_large_file(true);
+    }
+
+    // [IDX-001][IDX-003]
+    #[test]
+    fn folder_update_limit_before_large_file() {
+        check_before_large_file(false);
+    }
+
+    fn check_before_large_file(missing: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folders = rebuild_folders(dir.path());
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let [first, next, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        worker.limits.max_files = 1;
+        let changed = if missing {
+            std::fs::rename(&first, first.with_extension("old")).unwrap();
+            first
+        } else {
+            let extra = first.join("b.txt");
+            std::fs::write(&extra, "追加資料").unwrap();
+            extra
+        };
+        let large = next.join("a.txt");
+        std::fs::write(&large, "初回版".repeat(150_000)).unwrap();
+        let reader = indexer.clone();
+        ON_CONTENT_READ.set(Some(Box::new(move || {
+            let row = &reader.status().folders[0];
+            assert_eq!((row.files, row.missing, row.truncated), (1, missing, !missing));
+        })));
+        worker.apply_changes([changed, large].into());
+        assert!(ON_CONTENT_READ.take().is_none());
+    }
+
+    // [IDX-001][IDX-035]
+    #[test]
+    fn folder_update_retry_before_new_directory() {
+        check_retry_before_new_directory(true);
+    }
+
+    // [IDX-001][IDX-035]
+    #[test]
+    fn folder_update_retry_without_count_change() {
+        check_retry_before_new_directory(false);
+    }
+
+    fn check_retry_before_new_directory(changed: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        let file = root.join("a.txt");
+        assert!(worker.defer_file_writes(&root, std::slice::from_ref(&file)));
+        worker.emit_file_counts(1, true);
+        assert_eq!(indexer.status().files, 0);
+        let events = folder_notifications(&mut worker);
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        if !changed {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let (folder, path) = worker.files_to_retry(1).pop_front().unwrap();
+        assert!(!worker.retry_file(&folder, &path, 1));
+        worker.emit_file_counts(1, false);
+        assert_eq!(events.try_iter().count(), 0);
+        let subdir = root.join("追加");
+        std::fs::create_dir(&subdir).unwrap();
+        let reader = indexer.clone();
+        ON_WALK.set(Some((root.clone(), Box::new(move || {
+            check_notified_count(&reader, &root, usize::from(changed));
+        }))));
+        worker.apply_changes([subdir].into());
+        assert_eq!(events.try_iter().count(), 1 + usize::from(changed));
+        assert!(ON_WALK.take().is_none());
+    }
+
+    // [IDX-001]
+    #[test]
+    fn folder_update_same_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let [first, second, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        assert!(worker.defer_file_writes(&first, &[first.join("a.txt")]));
+        worker.emit_file_counts(1, true);
+        assert_eq!(indexer.status().files, 1);
+        worker.finish_file_writes(&first, &[first.join("a.txt")]);
+        assert!(worker.defer_file_writes(&second, &[second.join("a.txt")]));
+        worker.emit_changed_counts(1, None);
+        check_notified_count(&indexer, &first, 1);
+        check_notified_count(&indexer, &second, 0);
+    }
+
+    // [IDX-001]
+    #[test]
+    fn folder_update_keeps_progress_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = Path::new(&folders[0].path);
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        worker.emit(1, IndexState::Building, (2, 5), true, Some(123));
+        worker.last_emit -= Duration::from_secs(1);
+        let last_emit = worker.last_emit;
+        assert!(worker.defer_file_writes(root, &[root.join("a.txt")]));
+        worker.emit_changed_counts(1, None);
+        let status = indexer.status();
+        assert_eq!((status.files, status.updated_at), (0, Some(123)));
+        assert_eq!((status.state, status.done, status.total), (IndexState::Building, 2, 5));
+        assert_eq!(worker.last_emit, last_emit);
+    }
+
+    // [IDX-003][IDX-035]
+    #[test]
+    fn folder_update_replaced_while_writes_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root) = truncated_folder(dir.path());
+        let file = root.join("a.txt");
+        let lock = rusqlite::Connection::open(&worker.index_path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waits = worker.index.as_mut().unwrap().on_lock_wait(move || drop(lock));
+        std::fs::write(&file, "改訂した資料").unwrap();
+        worker.apply_changes([file].into());
+        assert_eq!(waits.try_iter().count(), 1);
+        assert!(worker.folder_writes_paused() && indexer.status().folders[0].truncated);
+        replace_watched_folder(&root);
+        worker.apply_changes([root.clone()].into());
+        assert!(worker.deferred_folders.contains(&root));
+        let row = &indexer.status().folders[0];
+        assert_eq!((row.files, row.truncated), (0, false));
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_update_stops_before_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let [first, second, last] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        let (_indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders);
+        ON_WALK.set(Some((first, Box::new(move || {
+            std::fs::rename(&second, second.with_extension("old")).unwrap();
+            ON_OPEN.set(Some((last, Box::new(|| panic!("古い世代で次のフォルダを開いた")))));
+        }))));
+        let shared = worker.shared.clone();
+        worker.on_status = Arc::new(move |status| {
+            if status.folders[1].missing {
+                shared.lock().unwrap().generation += 1;
+            }
+        });
+        worker.build(1, false, worker.changes);
+        assert_eq!(worker.generation(), 2);
+        assert!(ON_OPEN.take().is_some());
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_update_stops_before_rebound_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let (_indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        replace_watched_folder(&root);
+        ON_WALK.set(Some((root.clone(), Box::new(|| panic!("古い世代で一覧を取得した")))));
+        let shared = worker.shared.clone();
+        worker.on_status = Arc::new(move |status| {
+            assert_eq!(status.files, 0);
+            shared.lock().unwrap().generation += 1;
+        });
+        worker.apply_changes([root].into());
+        assert_eq!(worker.generation(), 2);
+        assert!(ON_WALK.take().is_some());
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_update_stops_before_large_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let (_indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        let small = root.join("b.txt");
+        let large = root.join("c.txt");
+        std::fs::write(&small, "資料").unwrap();
+        std::fs::write(&large, "初回版".repeat(150_000)).unwrap();
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        let shared = worker.shared.clone();
+        worker.on_status = Arc::new(move |status| {
+            assert_eq!(status.files, 2);
+            shared.lock().unwrap().generation += 1;
+        });
+        CONTENT_READS.set(Some(Vec::new()));
+        worker.apply_changes([small.clone(), large].into());
+        assert_eq!(worker.generation(), 2);
+        assert_eq!(CONTENT_READS.take().unwrap(), [small]);
+    }
+
+    // [IDX-001][IDX-003][IDX-027]
+    #[test]
+    fn folder_update_status_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        let before = indexer.status();
+        let events = folder_notifications(&mut worker);
+        let id = Root::open(&root).unwrap().id();
+        for active in [true, false] {
+            if active {
+                worker.truncated.insert(root.clone(), id);
+            } else {
+                worker.truncated.remove(&root);
+            }
+            worker.emit_changed_counts(1, None);
+            let status = events.try_recv().unwrap();
+            assert_eq!((status.files, status.folders[0].truncated), (1, active));
+        }
+        for active in [true, false] {
+            if active {
+                worker.unplaced.insert(root.clone());
+            } else {
+                worker.unplaced.remove(&root);
+            }
+            worker.emit_changed_counts(1, None);
+            let status = events.try_recv().unwrap();
+            assert_eq!((status.files, status.folders[0].unconfirmed), (1, active));
+        }
+        assert_eq!(indexer.status().folders, before.folders);
     }
 
     fn check_notified_count(indexer: &Indexer, root: &Path, expected: usize) {
