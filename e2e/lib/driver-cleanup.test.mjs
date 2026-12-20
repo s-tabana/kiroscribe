@@ -35,7 +35,7 @@ async function launch(t, options = {}, args = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drivers-"));
   const file = path.join(dir, "pids");
   const marker = path.join(dir, options.FAIL_AT ? "failed" : "ready");
-  const env = { ...process.env, DRIVER_DIR: dir, DRIVER_PIDS: file, ...options };
+  const env = { ...process.env, DRIVER_DIR: dir, ...options };
   delete env.NODE_TEST_CONTEXT;
   const runner = spawn(process.execPath, [...args, path.join(import.meta.dirname, "fixtures/launch-drivers.mjs")], {
     env,

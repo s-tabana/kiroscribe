@@ -11,17 +11,29 @@ process.env.TAURI_DRIVER = driver;
 const mkdtemp = fs.mkdtempSync;
 fs.mkdtempSync = (prefix) => mkdtemp(path.join(dir, path.basename(prefix)));
 
+// 並列実行中に別のテストへ接続しないよう、模擬ドライバーが確保した番号を使う。
+const request = globalThis.fetch;
+let active = "app";
+globalThis.fetch = async (url, init) => {
+  const target = new URL(url);
+  target.port = fs.readFileSync(path.join(dir, active), "utf8");
+  return request(target, init);
+};
+
 const app = await App.launch(new Workspace(dir), { waitForMain: process.env.FAIL_AT === "window" }).catch((error) => {
   if (!process.env.FAIL_AT || !error.message.includes("起動失敗")) throw error;
   fs.writeFileSync(path.join(dir, "failed"), String(process.pid));
   setInterval(() => {}, 1000);
   return new Promise(() => {});
 });
+active = "firefox";
 const firefox = await startFirefox({ binary: "firefox", driver });
 await firefox.open();
 fs.writeFileSync(path.join(dir, "ready"), String(process.pid));
 if (process.env.STOP_DRIVERS) {
+  active = "app";
   await app.stop();
+  active = "firefox";
   await firefox.dispose();
   process.exit(0);
 }

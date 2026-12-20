@@ -2,28 +2,35 @@
 // tauri-driver と geckodriver の代わりに、子プロセスを起動して待ち受ける。
 import { fork } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import http from "node:http";
 import { once } from "node:events";
 
-function serve(port) {
-  return http.createServer((req, res) => {
+async function serve() {
+  const server = http.createServer((req, res) => {
     if (process.env.FAIL_AT && req.url.endsWith("/" + process.env.FAIL_AT)) {
       res.statusCode = 500;
       return res.end(JSON.stringify({ value: { message: "起動失敗" } }));
     }
     res.end(JSON.stringify({ value: { ready: true, sessionId: "mock" } }));
-  }).listen(port, "127.0.0.1");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
 }
 
 if (process.argv[2] === "native") {
-  await once(serve(Number(process.argv[3])), "listening");
-  process.send("ready");
+  process.send(await serve());
 } else {
-  const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
-  const index = process.argv.indexOf("--native-port");
-  const nativePort = index < 0 ? 0 : Number(process.argv[index + 1]);
-  const child = fork(import.meta.filename, ["native", nativePort]);
-  fs.appendFileSync(process.env.DRIVER_PIDS, `${process.pid} ${child.pid}\n`);
-  await once(child, "message");
-  serve(port);
+  const child = fork(import.meta.filename, ["native"]);
+  const dir = process.env.DRIVER_DIR;
+  if (dir) fs.appendFileSync(path.join(dir, "pids"), `${process.pid} ${child.pid}\n`);
+  const [nativePort] = await once(child, "message");
+  const port = await serve();
+  if (dir) {
+    const file = path.join(dir, process.argv.includes("--native-port") ? "app" : "firefox");
+    fs.writeFileSync(file + ".tmp", String(port));
+    fs.renameSync(file + ".tmp", file);
+  } else {
+    console.log(JSON.stringify({ port, nativePort }));
+  }
 }

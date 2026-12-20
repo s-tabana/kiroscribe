@@ -375,7 +375,8 @@ export async function waitForServer(driver, name, port, { nativePort, timeout = 
   } catch (error) {
     const state = driverState(driver, name, port, nativePort);
     const reason = stopped.signal.reason ?? lastError ?? error;
-    throw new Error(`${url} が正常に応答しません（${reason.message}）。\n${state.message}`, { cause: error });
+    const timeoutNote = !stopped.signal.aborted && lastError ? "時間切れ。最後のエラーは" : "";
+    throw new Error(`${url} が正常に応答しません（${timeoutNote}${reason.message}）。\n${state.message}`, { cause: error });
   } finally {
     driver.off("error", onError);
     driver.off("exit", onExit);
