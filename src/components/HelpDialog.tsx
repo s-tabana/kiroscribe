@@ -14,13 +14,13 @@ interface HelpDialogProps {
 const TAB_LABEL: Record<HelpTab, string> = { guide: "使い方", releases: "リリースノート" };
 const TABS = Object.keys(TAB_LABEL) as HelpTab[];
 
-/** 読み込みの状態。error は取得のコマンドそのものが失敗したとき（内容は同梱版まで含めて必ず返るので、通常は起きない） */
+/** 読み込みの状態。error は取得のコマンドそのものが失敗したとき */
 type Loaded<T> =
   | { state: "loading" }
   | { state: "ready"; data: T }
   | { state: "error"; message: string };
 
-/** ヘルプ画面（使い方・リリースノート）。内容は GitHub から取得し、取得できないときは保存済みか同梱の内容を表示する */
+/** ヘルプ画面（使い方・リリースノート） */
 export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
   const backend = useBackend();
   const [tab, setTab] = useState<HelpTab>(initialTab);
@@ -140,11 +140,18 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
             <Markdown text={guide.data.markdown} onOpenLink={openLink} />
           )}
           {tab === "releases" && releases?.state === "ready" && (
-            <ReleaseList
-              releases={releases.data.releases}
-              currentVersion={version}
-              onOpenLink={openLink}
-            />
+            releases.data.source === "unavailable" ? (
+              <Markdown
+                text="[GitHub でリリース一覧を見る](https://github.com/s-tabana/kiroscribe/releases)"
+                onOpenLink={openLink}
+              />
+            ) : (
+              <ReleaseList
+                releases={releases.data.releases}
+                currentVersion={version}
+                onOpenLink={openLink}
+              />
+            )
           )}
         </div>
       </div>
@@ -153,7 +160,7 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
 }
 
 interface SourceNoticeProps {
-  source: ContentSource;
+  source: ContentSource | ReleaseNotes["source"];
   fetchedAt: number | null;
   onReload(): void;
 }
@@ -164,9 +171,9 @@ function SourceNotice({ source, fetchedAt, onReload }: SourceNoticeProps) {
   return (
     <p className="help-source" role="note">
       <span>
-        {source === "cache"
-          ? "オンラインの最新版を取得できないため、保存済みの内容を表示しています"
-          : "オンラインの最新版を取得できないため、アプリに同梱の内容を表示しています"}
+        {source === "unavailable" && "リリースノートを取得できませんでした。"}
+        {source === "cache" && "オンラインの最新版を取得できないため、保存済みの内容を表示しています"}
+        {source === "bundled" && "オンラインの最新版を取得できないため、アプリに同梱の内容を表示しています"}
         {source === "cache" && fetchedAt !== null && `（${shortDateTimeLabel(fetchedAt)} に取得）`}
       </span>
       <button type="button" className="link-button" onClick={onReload}>

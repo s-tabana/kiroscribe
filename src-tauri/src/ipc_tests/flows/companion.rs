@@ -477,6 +477,49 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     });
 }
 
+// [TRY-004][SET-002]
+#[test]
+fn tray_click_during_search_wait_is_saved_before_quit() {
+    use crate::background::{on_tray_menu, prepare_quit};
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.note("経費精算の手順", "");
+    h.note("経費精算の例", "");
+    h.save_settings(|settings| settings.companion = true);
+    let item = super::misc::register_auto_item(&h);
+    let companion = h.app.state::<CompanionState>();
+    let (release, search) = hold_note_search(&companion.indexer, &["経費精算".into()]);
+    let mut settings = h.settings();
+    settings.companion = false;
+    let app = h.app.handle().clone();
+    let save = tauri::async_runtime::spawn(async move {
+        crate::commands::save_settings(app.clone(), app.state(), settings).await
+    });
+    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    assert!(h.state().settings_save.try_lock().is_err());
+    item.set_checked(false).unwrap();
+    on_tray_menu(h.app.handle(), "auto-record");
+    assert_eq!(h.state().tray_revision(), 1);
+    assert!(h.settings().auto_record_meetings);
+
+    tauri::async_runtime::block_on(async {
+        let quit = prepare_quit(h.app.handle());
+        tokio::pin!(quit);
+        tokio::select! {
+            biased;
+            _ = &mut quit => panic!("保存中に終了しました"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(release);
+        quit.await;
+        assert!(!h.settings().auto_record_meetings);
+        assert!(!item.is_checked().unwrap());
+        assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+        save.await.unwrap().unwrap();
+    });
+    search.join().unwrap();
+}
+
 // [CMP-038][SET-005][IDX-008]
 #[test]
 fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
