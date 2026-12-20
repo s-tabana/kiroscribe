@@ -4,7 +4,7 @@
 //! 調査を再開したときや時計が戻ったときも記録する。
 //! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名と、Start と Stop の生の値（フルパスは残さない）
 //! - 拡張機能の通知は、タブとフレームの番号、ホスト名、マイクの数、接続中の数、ブラウザのプロセスだけ
-//! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、`huddleState` の状態の名前、参加の前から slack.exe が動いていたかだけ
+//! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、`huddleState` の状態の名前、参加前から slack.exe が動いていたか、参加中の専用ログを外したかだけ
 //! - Zoom の会議の窓は、あるかないかだけを残す。クラス名と題は残さない。欄の無い記録は、窓が無かったものとして読む
 //! - 録音セッションは、列挙できたか、読み切ったか、実行ファイルの名前と状態だけを残す。表示名とフルパスは残さない
 //! - 記録はメモリーにだけ置き（新しいものから [`CAPACITY`] 件）、利用者が書き出すまでディスクには書かない
@@ -85,6 +85,8 @@ pub struct RecordedSlack {
     pub room_at: Option<String>,
     #[serde(default)]
     pub slack_running_before_join: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_huddle: bool,
     /// 直近に残した行の種類（`join`・`leave`・`huddleState`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_kind: Option<String>,
@@ -136,6 +138,7 @@ impl RecordedSlack {
                 .and_then(|line| line.at_text.as_deref())
                 .and_then(sanitize_slack_timestamp),
             slack_running_before_join: view.slack_running_before_join,
+            removed_huddle: view.removed_huddle,
             line_kind: view
                 .last_line
                 .as_ref()
@@ -169,6 +172,7 @@ impl RecordedSlack {
                 .map(|kind| kind.name().to_string()),
             room_at: self.room_at.as_deref().and_then(sanitize_slack_timestamp),
             slack_running_before_join: self.slack_running_before_join,
+            removed_huddle: self.removed_huddle,
             line_kind: self
                 .line_kind
                 .as_deref()
@@ -198,6 +202,7 @@ impl RecordedSlack {
             last_line: kept(self.line_kind.as_deref(), self.line_at.clone())?,
             huddle_state: self.huddle_state.clone(),
             slack_running_before_join: self.slack_running_before_join,
+            removed_huddle: self.removed_huddle,
         })
     }
 }
