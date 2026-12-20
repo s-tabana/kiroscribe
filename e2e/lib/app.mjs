@@ -6,11 +6,11 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { freePorts } from "./driver-ports.mjs";
 import { ANTHROPIC_KEY, OPENAI_KEY, startMockServer } from "./mock-server.mjs";
 import { Session, waitForServer } from "./webdriver.mjs";
 
@@ -31,21 +31,20 @@ export function tauriDriverBinary() {
   return process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${EXE}`);
 }
 
-export function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
+// Linux では tauri-driver がポートを確保できずに終了しても、子プロセスが残ることがある。
+function stopDriver(driver) {
+  if (IS_WINDOWS || !driver.pid) return driver.kill();
+  try {
+    process.kill(-driver.pid, "SIGTERM");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
 }
 
 /** 起動した tauri-driver とアプリ。テストが途中で打ち切られても残さないよう、このプロセスの終了時に止める */
 const spawned = { drivers: new Set(), workspaces: new Set() };
 process.on("exit", () => {
-  for (const driver of spawned.drivers) driver.kill();
+  for (const driver of spawned.drivers) stopDriver(driver);
   for (const workspace of spawned.workspaces) {
     const pid = workspace.pid();
     if (pid === null) continue;
@@ -268,19 +267,24 @@ export class App {
 
   /** tauri-driver を起動し、その下でアプリを起動する。環境変数は tauri-driver → ネイティブのドライバー → アプリへ引き継がれる */
   static async launch(workspace, { index = 1, waitForMain = true, args: appArgs = [], binary = appBinary() } = {}) {
-    const [port, nativePort] = [await freePort(), await freePort()];
+    const [port, nativePort] = await freePorts(2);
     const logFile = workspace.file(`app-${index}.log`);
     const log = fs.openSync(logFile, "a");
     const args = ["--port", String(port), "--native-port", String(nativePort)];
     if (process.env.KIROSCRIBE_E2E_NATIVE_DRIVER) {
       args.push("--native-driver", process.env.KIROSCRIBE_E2E_NATIVE_DRIVER);
     }
-    const driver = spawn(tauriDriverBinary(), args, {
-      env: appEnvironment(workspace),
-      stdio: ["ignore", log, log],
-      windowsHide: true,
-    });
-    fs.closeSync(log);
+    let driver;
+    try {
+      driver = spawn(tauriDriverBinary(), args, {
+        env: appEnvironment(workspace),
+        detached: !IS_WINDOWS,
+        stdio: ["ignore", log, log],
+        windowsHide: true,
+      });
+    } finally {
+      fs.closeSync(log);
+    }
     spawned.drivers.add(driver);
     spawned.workspaces.add(workspace);
     const failed = new Promise((_, reject) => {
@@ -292,10 +296,11 @@ export class App {
     const baseUrl = `http://127.0.0.1:${port}`;
     let session;
     try {
-      await Promise.race([waitForServer(baseUrl), failed]);
+      await waitForServer(driver, "tauri-driver", port, { nativePort });
       session = await Promise.race([Session.create(baseUrl, { application: binary, args: appArgs }), failed]);
     } catch (err) {
-      driver.kill();
+      stopDriver(driver);
+      spawned.drivers.delete(driver);
       throw new Error(
         `アプリ（${binary}）を起動できませんでした: ${err.message}\n` +
           `（Windows では、msedgedriver と WebView2 のバージョンが合っていないと、ここで止まることがあります）\n` +
@@ -385,7 +390,7 @@ export class App {
     const pid = this.workspace.pid();
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
-    this.driver.kill();
+    stopDriver(this.driver);
     // トレイに常駐するアプリなので、ドライバーが止まっても残ることがある。残っていたら止める
     if (pid !== null) {
       for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);

@@ -5,10 +5,11 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import https from "node:https";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { freePorts } from "../lib/driver-ports.mjs";
+import { waitForServer } from "../lib/webdriver.mjs";
 import { chromiumIdFromKey } from "../../scripts/check-browser-extension.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -194,17 +195,6 @@ export function encodeFrame(value) {
   const header = Buffer.alloc(4);
   header.writeUInt32LE(body.length, 0);
   return Buffer.concat([header, body]);
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 function commandOnPath(name) {
@@ -490,20 +480,6 @@ function firefoxCapabilities(binary) {
   };
 }
 
-async function waitForStatus(port) {
-  const started = Date.now();
-  while (Date.now() - started < 15_000) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/status`);
-      if (response.ok) return;
-    } catch {
-      // まだ待ち受ける前
-    }
-    await sleep(100);
-  }
-  throw new Error("geckodriver が応答しません");
-}
-
 function copySource(dir) {
   const target = path.join(dir, "source");
   fs.mkdirSync(target, { recursive: true });
@@ -529,14 +505,17 @@ export async function startFirefox({ mode, binary, driver = null }) {
     hostManifest(wrapper, ids, "firefox"),
   );
   const extensionPath = mode === "signed" ? path.join(EXTENSION_DIR, "signed", "kiroscribe-meeting-signals.xpi") : copySource(dir);
-  const port = await freePort();
+  const executable = driver ?? (await geckodriverBinary());
+  const [port] = await freePorts(1);
   const stderr = { text: "" };
   const stdout = { text: "" };
-  const child = spawn(driver ?? (await geckodriverBinary()), ["--host", "127.0.0.1", "--port", String(port)], {
+  const child = spawn(executable, ["--host", "127.0.0.1", "--port", String(port)], {
     detached: true,
     env: isolatedEnv(dir, tmp),
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const ready = waitForServer(child, "geckodriver", port);
+  ready.catch(() => {}); // open で失敗を報告する。
   collect(child.stdout, stdout);
   collect(child.stderr, stderr);
   const unregister = registerCleanup(() => {
@@ -556,7 +535,7 @@ export async function startFirefox({ mode, binary, driver = null }) {
     logPath,
     version: ids.version,
     async open() {
-      await waitForStatus(port);
+      await ready;
       const created = await new WebDriver(`http://127.0.0.1:${port}`, "").send("POST", "/session", firefoxCapabilities(binary));
       const id = created?.sessionId;
       if (!id) throw new Error("Firefox のセッションを作れませんでした");

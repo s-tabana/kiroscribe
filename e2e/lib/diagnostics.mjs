@@ -4,7 +4,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { appBinary, appEnvironment, cleanLog, freePort, tauriDriverBinary } from "./app.mjs";
+import { appBinary, appEnvironment, cleanLog, tauriDriverBinary } from "./app.mjs";
+import { freePorts } from "./driver-ports.mjs";
 import { request, waitForServer } from "./webdriver.mjs";
 
 const IS_WINDOWS = process.platform === "win32";
@@ -124,7 +125,7 @@ export function devToolsPorts(workspace) {
  */
 export async function probeNativeDriver(workspace) {
   if (!IS_WINDOWS) return "（Windows 以外では行いません）";
-  const port = await freePort();
+  const [port] = await freePorts(1);
   const logFile = workspace.file("msedgedriver-verbose.log");
   const driver = spawn(nativeDriver(), [`--port=${port}`, "--verbose", `--log-path=${logFile}`], {
     env: { ...appEnvironment(workspace), TAURI_WEBVIEW_AUTOMATION: "true" },
@@ -134,7 +135,7 @@ export async function probeNativeDriver(workspace) {
   const lines = [];
   try {
     const baseUrl = `http://127.0.0.1:${port}`;
-    await waitForServer(baseUrl);
+    await waitForServer(driver, "msedgedriver", port);
     const capabilities = {
       alwaysMatch: {
         browserName: "webview2",
