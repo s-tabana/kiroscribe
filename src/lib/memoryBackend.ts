@@ -291,6 +291,9 @@ function demoMeetingSignals(): MeetingSignalStatus {
 
 export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend {
   const now = options.now ?? (() => Date.now());
+  const ticks = options.now ?? (() => Math.floor(performance.now()));
+  let started = 0;
+  let answerUntil = 0;
   const notes = new Map<string, Note>();
   const segments = new Map<string, Segment[]>();
   const breaks = new Map<string, TranscriptBreak[]>();
@@ -516,6 +519,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     return note;
   };
   const setRecording = (next: RecordingStatus) => {
+    if (next.state === "recording" && recording.state !== "recording") started = ticks();
     recording = next;
     statusEvents.emit({ ...next });
     return { ...next };
@@ -951,6 +955,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return [...(breaks.get(noteId) ?? [])];
     },
     async getRecordingStatus() {
+      if (recording.runningSince !== null) {
+        const since = now() - (ticks() - started);
+        if (Math.abs(since - recording.runningSince) > 16) return { ...recording, runningSince: since };
+      }
       return { ...recording };
     },
     async startRecording(noteId) {
@@ -1006,7 +1014,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return setRecording({
         ...recording,
         state: "paused",
-        elapsedMs: elapsedMs(recording, now()),
+        elapsedMs: elapsedMs({ ...recording, runningSince: started }, ticks()),
         runningSince: null,
       });
     },
@@ -1062,7 +1070,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async getRecordingCheckRemaining(noteId, deadline) {
       if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
-      return Math.max(0, deadline - now());
+      return Math.max(0, answerUntil - ticks());
     },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {
@@ -1140,6 +1148,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       openNoteEvents.emit(request);
     },
     setPopup(payload) {
+      if (payload?.kind === "confirmEnd") answerUntil = ticks() + (payload.deadline - now());
       popup = payload;
       if (payload) popupEvents.emit(payload);
     },

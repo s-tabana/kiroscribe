@@ -2699,6 +2699,19 @@ mod tests {
     // [MTG-008][MTG-064]
     #[test]
     fn wall_change_alone_does_not_end_a_meeting() {
+        let mut live = MeetingTracker::default();
+        let zoom = Observation { zoom_meeting_window: true, ..Observation::default() };
+        live.observe_live(&zoom, None, Moment::simulated(0, 0));
+        let changed = Moment::simulated(600_000, 2_000);
+        assert_eq!(live.observe_live(&zoom, None, changed), None);
+        assert_eq!(live.confirming_ms(changed), Some(2_000));
+        assert_eq!(live.observe_live(&zoom, None, changed.offset(2_000)), Some(MeetingEvent::started(MeetingApp::Zoom)));
+        let active = opened(vec![snap("slack.exe", "active")]);
+        let mut sessions = MeetingTracker::default();
+        assert!(sessions.slack_capture_active_live(Some(&active), Moment::simulated(0, 0)));
+        assert!(sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed));
+        assert!(!sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed.offset(58_001)));
+
         let mut tracker = MeetingTracker::default();
         let meeting = found(MeetingApp::Zoom, false);
         tracker.tick(meeting, false, 0);

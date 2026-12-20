@@ -1,6 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IDLE_STATUS, type RecordingStatus } from "../lib/types";
+import { BackendContext } from "../lib/backend";
+import { createMemoryBackend } from "../lib/memoryBackend";
 import { useRecordingElapsed, useRemaining } from "./useRecordingTime";
 
 const start = 1_700_000_000_000;
@@ -44,7 +46,7 @@ function afterRollback() {
   const hook = renderHook((s) => useRecordingElapsed(s), { initialProps: recording("a", 0, start - 90_000) });
   vi.setSystemTime(start - 600_000);
   advance(500);
-  expect(hook.result.current).toBe(90_000);
+  expect(hook.result.current).toBe(90_500);
   return hook;
 }
 
@@ -64,14 +66,14 @@ it("[REC-011] 同じノートでも停止後に録音し直すと 0 から数え
 it("[REC-007] 時計が戻って本体の起点が変わっても、同じ時間を二重に数えない", () => {
   const { result, rerender } = afterRollback();
   rerender(recording("a", 0, Date.now() - 89_000));
-  expect(result.current).toBe(90_000);
+  expect(result.current).toBe(90_500);
   advance(1_000);
-  expect(result.current).toBe(91_000);
+  expect(result.current).toBe(91_500);
   rerender(recording("a", 90_000, null));
-  expect(result.current).toBe(91_000);
+  expect(result.current).toBe(91_500);
   rerender(recording("a", 90_000, Date.now()));
   advance(500);
-  expect(result.current).toBe(91_500);
+  expect(result.current).toBe(92_000);
 });
 
 const question = { noteId: "a", deadline: start + 120_000 };
@@ -92,7 +94,7 @@ it("[POP-014] 表示中に時計が戻っても残り時間を増やさず、0 �
   advance(500);
   vi.setSystemTime(start - 30_000);
   advance(500);
-  expect(result.current).toBe(1_000);
+  expect(result.current).toBe(500);
   advance(3_000);
   expect(result.current).toBe(0);
 });
@@ -223,4 +225,34 @@ it("[REC-011] 折りたたみ中に時計が戻っても、広げると本体の
   advance(1_000);
   rerender({ since, active: true });
   expect(result.current).toBe(1_921_000);
+});
+
+it("[REC-011][POP-014] 時計を進めても録音時間と残り時間は実際の経過で更新する", async () => {
+  const backend = { getRecordingCheckRemaining: async () => 120_000 };
+  const timer = renderHook(() => useRecordingElapsed(recording("a", 0, start)));
+  const remaining = renderHook(() => useRemaining(backend, question));
+  await act(async () => {});
+  vi.setSystemTime(start + 600_000);
+  advance(500);
+  expect(timer.result.current).toBe(500);
+  expect(remaining.result.current).toBe(119_500);
+});
+
+it("[POP-014] 画面の時計が止まった後に本体から残り時間を取得する", async () => {
+  const backend = { getRecordingCheckRemaining: vi.fn().mockResolvedValueOnce(120_000).mockResolvedValue(55_000) };
+  const { result } = renderHook(() => useRemaining(backend, question));
+  await act(async () => {});
+  await act(async () => { vi.advanceTimersByTime(5_000); });
+  expect(result.current).toBe(55_000);
+});
+
+it("[REC-011] 画面の時計が止まった後に本体の録音時間に合わせる", async () => {
+  const backend = createMemoryBackend();
+  const initial = recording("a", 0, start);
+  vi.spyOn(backend, "getRecordingStatus").mockResolvedValue(recording("a", 0, start - 60_000));
+  const { result } = renderHook(() => useRecordingElapsed(initial), {
+    wrapper: ({ children }) => <BackendContext.Provider value={backend}>{children}</BackendContext.Provider>,
+  });
+  await act(async () => { vi.advanceTimersByTime(5_000); });
+  expect(result.current).toBe(65_000);
 });

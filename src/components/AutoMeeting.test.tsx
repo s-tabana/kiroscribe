@@ -627,7 +627,7 @@ it.each(["recording", "confirmEnd"] as const)(
       expect(timer).toHaveTextContent(kind === "recording" ? "0:30" : "1:30");
       vi.setSystemTime(Date.now() - 600_000);
       act(() => { vi.advanceTimersByTime(1_500); });
-      expect(timer).toHaveTextContent(kind === "recording" ? "0:31" : "1:29");
+      expect(timer).toHaveTextContent(kind === "recording" ? "0:31" : "1:28");
       if (kind === "recording") {
         await act(async () => { await backend.pauseRecording(); });
         expect(timer).toHaveTextContent("0:31");

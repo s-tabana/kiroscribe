@@ -123,8 +123,8 @@ pub struct RecordingCheck {
     timing: CheckTiming,
     /// 次に確かめる録音の時間（一時停止を除く）
     next_check_ms: i64,
-    /// 画面に渡した期限（回答の照合用）と、確認からの経過時間。
-    question: Option<(i64, Moment)>,
+    /// 確認を出した時点。
+    question: Option<Moment>,
     /// この録音の間に会議を検出したか
     meeting_seen: bool,
 }
@@ -149,15 +149,15 @@ impl RecordingCheck {
         self.timing
     }
 
-    /// 画面に渡した期限（UNIX ミリ秒）。時計を変更しても回答の照合に同じ値を使う。
+    /// 最初に取得した UNIX 時刻を基準に単調時計で期限を計算し、回答の照合に使う。
     pub fn deadline(&self) -> Option<i64> {
-        self.question.map(|(deadline, _)| deadline)
+        self.question.map(|asked| asked.ticks + self.timing.answer_ms)
     }
 
     /// 確認画面を開いた時点で、回答を待つ残り時間。照合用の期限は変更しない。
     pub fn remaining_ms(&mut self, now: Moment) -> Option<i64> {
-        let (_, wait) = self.question.as_mut()?;
-        Some((self.timing.answer_ms - now.since(*wait)).max(0))
+        let wait = self.question?;
+        Some((self.timing.answer_ms - now.since(wait).max(0)).max(0))
     }
 
     fn end_sign(&self, signals: &Signals) -> Option<EndSign> {
@@ -176,8 +176,8 @@ impl RecordingCheck {
             self.meeting_seen = true;
         }
         let sign = self.end_sign(signals);
-        if let Some((_, wait)) = &mut self.question {
-            if now.since(*wait) < self.timing.answer_ms {
+        if let Some(wait) = self.question {
+            if now.since(wait) < self.timing.answer_ms {
                 return None;
             }
             self.question = None;
@@ -194,7 +194,7 @@ impl RecordingCheck {
         }
         match sign {
             Some(sign) => {
-                self.question = Some((now.wall_ms + self.timing.answer_ms, now));
+                self.question = Some(now);
                 Some(CheckAction::Ask(sign))
             }
             None => {
@@ -552,5 +552,18 @@ mod tests {
         let resumed = sample(T0 + 720_000, T0 + 120_000);
         assert_eq!(time.elapsed_ms(resumed), 120_000);
         assert_eq!(check.tick(&quiet, resumed), Some(CheckAction::Stop(EndSign::Silence)));
+    }
+
+    // [REC-025][POP-014]
+    #[test]
+    fn repeated_wall_time_does_not_reuse_an_answer_deadline() {
+        let mut check = RecordingCheck::default();
+        let first = signals(60, false, 60);
+        check.tick(&first, at(T0));
+        let deadline = check.deadline().unwrap();
+        check.keep(first.elapsed_ms);
+        let next = signals(90, false, 90);
+        check.tick(&next, sample(T0, T0 + 30 * MIN));
+        assert_eq!(check.deadline(), Some(deadline + 30 * MIN));
     }
 }
