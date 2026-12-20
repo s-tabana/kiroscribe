@@ -192,7 +192,13 @@ fn order_breaks(breaks: &mut [TranscriptBreak]) {
 /// 表示順の区切りに対し、発話の入る回の位置を返す。最初の回は 0。
 fn round_index(breaks: &[TranscriptBreak], round: Option<i64>, id: i64, started_at: i64) -> usize {
     if let Some(number) = round {
-        return breaks.iter().take_while(|b| b.round <= number).count();
+        // 旧版の区切りは時刻順なので、表示順と番号順が異なることがある。
+        return breaks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.round <= number)
+            .max_by_key(|(_, b)| b.round)
+            .map_or(0, |(i, _)| i + 1);
     }
     // 旧版の発話は、次に新版で再開した位置までの区切りだけを使う。
     let mut index = 0;
@@ -242,11 +248,12 @@ pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> 
 
 impl Database {
     /// 文字起こしが 1 件以上あるノートで録音を始めるときに、`started_at` の位置に区切りを足す。
-    /// 保存済みの発話の回番号は再利用しない。文字起こしがなければ何もしない。
+    /// 保存済みの発話と区切りの回番号は再利用しない。文字起こしがなければ何もしない。
     pub fn add_break_if_resumed(&self, note_id: &str, started_at: i64) -> Result<Option<TranscriptBreak>> {
         let mut stmt = self.conn().prepare(
             "INSERT INTO transcript_breaks (note_id, round, started_at, previous_segment_id)
-             SELECT ?1, max((SELECT count(*) + 2 FROM transcript_breaks WHERE note_id = ?1),
+             SELECT ?1, max((SELECT max(count(*) + 2, coalesce(max(round), 1) + 1)
+                             FROM transcript_breaks WHERE note_id = ?1),
                             coalesce(max(round), 1) + 1), ?2, max(id)
              FROM transcript_segments WHERE note_id = ?1 HAVING count(*) > 0
              RETURNING *",
@@ -380,6 +387,97 @@ mod tests {
             .unwrap();
         assert_eq!(db.add_break_if_resumed(&b, 50).unwrap().unwrap().round, 5);
         assert_eq!(db.add_break_if_resumed(&a, 60).unwrap().unwrap().round, 3);
+    }
+
+    // [TRN-011][TRN-023]
+    #[test]
+    fn listing_uses_the_same_snapshot_for_breaks_and_segments() {
+        use rusqlite::functions::FunctionFlags;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.db");
+        let db = Database::open(&path).unwrap();
+        let id = db.create_note().unwrap().id;
+        let first = db.add_segment(&id, Speaker::Me, 10, 11, "開始").unwrap();
+        db.add_break_if_resumed(&id, 20).unwrap();
+
+        // 区切りを読む間に、別の接続から発話を保存する。
+        let reader = Database::open_read_only(&path).unwrap();
+        let note_id = id.clone();
+        reader
+            .conn()
+            .create_scalar_function("save_segment", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                db.add_segment_in_round(&note_id, 2, Speaker::Them, 21, 22, "再開")
+                    .unwrap();
+                Ok(20)
+            })
+            .unwrap();
+        reader
+            .conn()
+            .execute_batch(
+                "CREATE TEMP VIEW transcript_breaks AS
+             SELECT id, note_id, round, previous_segment_id, save_segment() AS started_at
+             FROM main.transcript_breaks",
+            )
+            .unwrap();
+        assert_eq!(reader.list_segments(&id).unwrap(), [first]);
+        reader.conn().execute_batch("DROP VIEW temp.transcript_breaks").unwrap();
+        assert_eq!(reader.list_segments(&id).unwrap().len(), 2);
+    }
+
+    // [TRN-023][TRY-012]
+    #[test]
+    fn resuming_after_still_running_skips_the_empty_break() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        db.add_segment_in_round(&id, 4, Speaker::Me, 40, 41, "区切りのない発話")
+            .unwrap();
+        let pending = db.add_break_if_resumed(&id, 50).unwrap().unwrap();
+        assert!(!crate::session::SessionEnd::StillRunning.can_remove_break());
+        let next = db.add_break_if_resumed(&id, 60).unwrap().unwrap();
+        assert_eq!((pending.round, next.round), (5, 6));
+        db.add_segment_in_round(&id, next.round, Speaker::Me, 10, 11, "再開")
+            .unwrap();
+        db.add_segment_in_round(&id, pending.round, Speaker::Them, 20, 21, "遅れて保存")
+            .unwrap();
+        let segments = db.list_segments(&id).unwrap();
+        let rounds = split_rounds(&segments, &db.list_breaks(&id).unwrap());
+        assert_eq!(
+            rounds
+                .iter()
+                .map(|r| (r.number, r.segments[0].round))
+                .collect::<Vec<_>>(),
+            [(1, Some(4)), (5, Some(5)), (6, Some(6))]
+        );
+    }
+
+    // [TRN-023]
+    #[test]
+    fn resuming_after_removing_a_middle_break_skips_the_last_number() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        db.add_segment(&id, Speaker::Me, 10, 11, "開始").unwrap();
+        let middle = db.add_break_if_resumed(&id, 20).unwrap().unwrap();
+        let last = db.add_break_if_resumed(&id, 30).unwrap().unwrap();
+        assert!(db.remove_break_if_empty(middle.id).unwrap());
+        let next = db.add_break_if_resumed(&id, 40).unwrap().unwrap();
+        assert_eq!((last.round, next.round), (3, 4));
+        let segments = db.list_segments(&id).unwrap();
+        let rounds = split_rounds(&segments, &db.list_breaks(&id).unwrap());
+        assert_eq!(rounds.iter().map(|r| r.number).collect::<Vec<_>>(), [1, 3, 4]);
+        assert!(rounds[2].segments.is_empty());
+    }
+
+    // [TRN-024][DAT-002]
+    #[test]
+    fn missing_round_uses_the_highest_earlier_number_even_in_legacy_time_order() {
+        let breaks = [brk(1, 2, 80), brk(2, 3, 40), brk(3, 5, 20)];
+        let segments = [Segment {
+            round: Some(4),
+            ..seg(1, 10)
+        }];
+        let rounds = split_rounds(&segments, &breaks);
+        assert_eq!(rounds.iter().map(|r| r.number).collect::<Vec<_>>(), [5, 3, 2]);
+        assert_eq!(rounds[1].segments, segments);
     }
 
     fn legacy_segment(db: &Database, id: &str, at: i64, text: &str) -> i64 {

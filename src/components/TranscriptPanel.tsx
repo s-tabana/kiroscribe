@@ -20,7 +20,10 @@ export function groupSegments(segments: Segment[], maxGapMs = 60_000, splitAfter
   for (const segment of segments) {
     const last = groups[groups.length - 1];
     const prev = last?.[last.length - 1];
-    if (prev && prev.speaker === segment.speaker && segment.startedAt - prev.endedAt <= maxGapMs && !splitAfter?.(prev.id)) {
+    // 区切りの通知が届く前も、録音の回番号が異なる発話を一緒にしない。
+    const differentRounds = prev?.round != null && segment.round != null && prev.round !== segment.round;
+    if (prev && !differentRounds && prev.speaker === segment.speaker
+      && segment.startedAt - prev.endedAt <= maxGapMs && !splitAfter?.(prev.id)) {
       last.push(segment);
     } else {
       groups.push([segment]);
@@ -69,12 +72,14 @@ export function splitRounds(segments: Segment[], breaks: TranscriptBreak[]): Tra
   const numbered = new Map(rounds.map((r) => [r.start?.round ?? 1, r]));
   for (const segment of segments) {
     if (segment.round != null) {
-      // 発話が区切りの通知に先行した場合も、ほかの回とまとめない。
+      // 区切りがない番号は、表示順にかかわらず直前の番号の回に入れる。
       let target = numbered.get(segment.round);
       if (!target) {
-        target = { start: null, segments: [] };
-        numbered.set(segment.round, target);
-        rounds.push(target);
+        target = rounds[0];
+        for (const round of rounds) {
+          const number = round.start?.round ?? 1;
+          if (number <= segment.round && number > (target.start?.round ?? 1)) target = round;
+        }
       }
       target.segments.push(segment);
       continue;

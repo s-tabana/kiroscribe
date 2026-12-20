@@ -429,6 +429,111 @@ describe("録音: 文字起こしの区切り", () => {
     expect(screen.getByText("保存済みの発話")).toBeInTheDocument();
   });
 
+  it("[TRN-024] 区切りの再読み込みが成功したら前の失敗を消す", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const id = await currentNoteId(backend);
+    const loads = vi.spyOn(backend, "listTranscriptBreaks").mockRejectedValueOnce(new Error("区切りの取得に失敗"));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    expect(await screen.findByText("区切りの取得に失敗")).toHaveClass("error-text");
+    await act(async () => { await backend.startRecording(id); });
+    expect(loads).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("区切りの取得に失敗")).not.toBeInTheDocument();
+  });
+
+  it.each(["listSegments", "getNote"] as const)(
+    "[TRN-024] 区切りの読み込みに失敗しても再読み込みに成功しても %s の失敗を残す",
+    async (method) => {
+      const backend = createMemoryBackend({ seed: true });
+      await backend.setApiKey("openai", "sk-test");
+      const id = await currentNoteId(backend);
+      vi.spyOn(backend, method).mockRejectedValueOnce(new Error("データの取得に失敗"));
+      let reject!: (err: Error) => void;
+      const loads = vi.spyOn(backend, "listTranscriptBreaks")
+        .mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+      render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+      await screen.findByText("データの取得に失敗");
+      await act(async () => reject(new Error("区切りの取得に失敗")));
+      expect(screen.getByText("データの取得に失敗")).toHaveClass("error-text");
+      await act(async () => { await backend.startRecording(id); });
+      expect(loads).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("データの取得に失敗")).toHaveClass("error-text");
+    },
+  );
+
+  it("[TRN-024] メモの保存に成功しても区切りの読み込み失敗を残す", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    vi.spyOn(backend, "listTranscriptBreaks").mockRejectedValueOnce(new Error("区切りの取得に失敗"));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByText("区切りの取得に失敗");
+    const user = userEvent.setup();
+    await user.type(screen.getByRole("textbox", { name: "自分のメモ" }), "追記");
+    await user.tab();
+    await screen.findByText("保存しました");
+    expect(screen.getByText("区切りの取得に失敗")).toHaveClass("error-text");
+  });
+
+  it("[TRN-024] 区切りの再読み込みに成功しても保存の失敗を残す", async () => {
+    const backend = await setup();
+    const id = await currentNoteId(backend);
+    vi.spyOn(backend, "updateNote").mockRejectedValueOnce(new Error("メモの保存に失敗"));
+    const user = userEvent.setup();
+    await user.type(screen.getByRole("textbox", { name: "自分のメモ" }), "追記");
+    await user.tab();
+    await screen.findByText("メモの保存に失敗");
+    const loads = vi.spyOn(backend, "listTranscriptBreaks");
+    await act(async () => { await backend.startRecording(id); });
+    expect(loads).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("メモの保存に失敗")).toHaveClass("error-text");
+  });
+
+  it("[TRN-024] 停止後に削除された区切りを次の録音に持ち越さない", async () => {
+    const backend = await setup();
+    const id = await currentNoteId(backend);
+    act(() => { backend.emitSegment(id, "me", "冒頭"); });
+    await act(async () => { await backend.startRecording(id); });
+    expect(screen.getByText(/2回目の録音/)).toBeInTheDocument();
+    vi.spyOn(backend, "onTranscriptBreak").mockReturnValue(() => {});
+    await act(async () => { await backend.stopRecording(); });
+    vi.spyOn(backend, "listTranscriptBreaks").mockRejectedValueOnce(new Error("区切りの取得に失敗"));
+    await act(async () => { await backend.startRecording(id); });
+    expect(screen.getByText("区切りの取得に失敗")).toBeInTheDocument();
+    expect(screen.queryByText(/2回目の録音/)).not.toBeInTheDocument();
+  });
+
+  it("[TRN-024] 録音中に読み込みの応答より先に届いた区切りを残す", async () => {
+    const backend = await setup();
+    const id = await currentNoteId(backend);
+    act(() => { backend.emitSegment(id, "me", "冒頭"); });
+    let finish!: (loaded: TranscriptBreak[]) => void;
+    vi.spyOn(backend, "listTranscriptBreaks").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { await backend.startRecording(id); });
+    expect(screen.getByText(/2回目の録音/)).toBeInTheDocument();
+    await act(async () => finish([]));
+    expect(screen.getByText(/2回目の録音/)).toBeInTheDocument();
+  });
+
+  it("[TRN-011] 同じ時刻の発話は保存順に並べる", () => {
+    const rounds = splitRounds([segment(2, 10), segment(1, 10)], []);
+    expect(rounds[0].segments.map((s) => s.id)).toEqual([1, 2]);
+  });
+
+  it("[DAT-002] 同じ時刻の旧版の区切りは保存順に並べる", () => {
+    const rounds = splitRounds([segment(1, 10)], [brk(2, 2, 10), brk(1, 3, 10)]);
+    expect(rounds.map((r) => r.start?.id)).toEqual([undefined, 1, 2]);
+    expect(rounds[2].segments.map((s) => s.id)).toEqual([1]);
+  });
+
+  it("[TRN-024] 区切りのない発話は番号が直前の回に入れ、該当しなければ1回目に入れる", () => {
+    const segments = [{ ...segment(1, 40), round: 4 }, { ...segment(2, 10), round: 1 }];
+    const shape = (breaks: TranscriptBreak[]) =>
+      splitRounds(segments, breaks).map((r) => [r.start?.round ?? 1, r.segments.map((s) => s.id)]);
+    expect(shape([brk(1, 5, 20)])).toEqual([[1, [2, 1]], [5, []]]);
+    expect(shape([brk(1, 2, 80), brk(2, 3, 40), brk(3, 5, 20)])).toEqual([
+      [1, [2]], [5, []], [3, [1]], [2, []],
+    ]);
+  });
+
   it("[TRN-024] ノートの切り替え後に届いた区切りの読み込み失敗は表示しない", async () => {
     const backend = createMemoryBackend({ seed: true });
     const [note, other] = await backend.listNotes();

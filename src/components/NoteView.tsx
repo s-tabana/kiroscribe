@@ -76,7 +76,9 @@ export function NoteView({
   const [editingMinutes, setEditingMinutes] = useState(false);
   const [streaming, setStreaming] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [breaksError, setBreaksError] = useState<string | null>(null);
+  const error = noteError ?? breaksError;
   const [segments, setSegments] = useState<Segment[]>([]);
   const [breaks, setBreaks] = useState<TranscriptBreak[]>([]);
   const [askingResume, setAskingResume] = useState(false);
@@ -132,7 +134,7 @@ export function NoteView({
         const enhancing = currentEnhanceRun(backend, noteId) !== null;
         setView(loadedMinutes !== null || enhancing ? "minutes" : "notes");
       })
-      .catch((err) => !cancelled && setError(errorMessage(err)));
+      .catch((err) => !cancelled && setNoteError(errorMessage(err)));
     return () => {
       cancelled = true;
     };
@@ -155,7 +157,7 @@ export function NoteView({
           const ids = new Set(loaded.map((s) => s.id));
           return [...loaded, ...prev.filter((s) => !ids.has(s.id))];
         });
-      }).catch((err) => !cancelled && setError(errorMessage(err)));
+      }).catch((err) => !cancelled && setNoteError(errorMessage(err)));
     });
     return () => {
       cancelled = true;
@@ -173,11 +175,12 @@ export function NoteView({
     });
     void backend.listTranscriptBreaks(noteId).then((loaded) => {
       if (cancelled) return;
+      setBreaksError(null);
       // 録音中は、読み込みより先に届いた区切りも残す。録音していなければ、保存されているものだけにする
       setBreaks((prev) =>
         recordingHere ? [...loaded, ...prev.filter((b) => !loaded.some((l) => l.id === b.id))] : loaded,
       );
-    }).catch((err) => !cancelled && setError(errorMessage(err)));
+    }).catch((err) => !cancelled && setBreaksError(errorMessage(err)));
     return () => {
       cancelled = true;
       unsubscribe();
@@ -239,12 +242,12 @@ export function NoteView({
         failedPatch.current = {};
         onChangedRef.current(saved);
         setSaveState("saved");
-        setError(null);
+        setNoteError(null);
         return true;
       } catch (err) {
         failedPatch.current = edits;
         setSaveState("error");
-        setError(errorMessage(err));
+        setNoteError(errorMessage(err));
         return false;
       }
     });

@@ -267,6 +267,46 @@ mod tests {
         assert!(handle.is_finished());
     }
 
+    // [TRY-012]
+    #[tokio::test]
+    async fn stop_waits_for_each_audio_thread_after_transcription_finishes() {
+        for wait_for_capture in [true, false] {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (finished, done) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                if blocked.recv().is_ok() {
+                    finished.send(()).unwrap();
+                }
+            });
+            let (capture, processors) = if wait_for_capture {
+                (Some(thread), vec![])
+            } else {
+                (None, vec![thread])
+            };
+            let worker = tokio::spawn(async {});
+            let stop = finish_session_handles(capture, processors, vec![worker], Some(Duration::from_secs(2)));
+            tokio::pin!(stop);
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut stop)
+                .await
+                .is_err());
+            release.send(()).unwrap();
+            assert_eq!(stop.await, SessionEnd::Completed);
+            done.try_recv().unwrap();
+        }
+    }
+
+    // [TRY-012]
+    #[tokio::test]
+    async fn stop_without_timeout_waits_for_transcription_and_returns_completed() {
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move { blocked.await.unwrap() });
+        let stop = finish_session_handles(None, vec![], vec![worker], None);
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        release.send(()).unwrap();
+        assert_eq!(stop.await, SessionEnd::Completed);
+    }
+
     /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば Completed を返し、完了した処理の結果が残る。
     // [TRY-012]
     #[tokio::test]
