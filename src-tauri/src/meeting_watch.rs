@@ -2900,6 +2900,19 @@ mod tests {
 
     // [MTG-019]
     #[test]
+    fn capture_returning_at_the_grace_limit_expires_suppression() {
+        let app = MeetingApp::Discord;
+        let mut sup = CaptureSuppression::default();
+        sup.observe(&[app], 100_000, 20_000);
+        sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup.observe(&[], 118_000, 20_000).is_empty());
+        assert_eq!(sup.observe(&[app], 120_000, 20_000), vec![(app, 1)]);
+        sup.expire(app, 1);
+        assert!(sup.suppressed_reason(app).is_none());
+    }
+
+    // [MTG-019]
+    #[test]
     fn rollback_keeps_a_declined_call_suppressed() {
         let app = MeetingApp::Discord;
         let mut sup = CaptureSuppression::default();

@@ -43,7 +43,7 @@ export function CompanionWindow() {
 
   const [recordingStatus] = useRecordingStatus(backend);
   const isExpanded = payload?.mode === "expanded";
-  const elapsed = useRecordingElapsed(recordingStatus);
+  const elapsed = useRecordingElapsed(recordingStatus, isExpanded);
 
   const mountedRef = useRef(true);
   const lastNoteIdRef = useRef<string | null>(null);

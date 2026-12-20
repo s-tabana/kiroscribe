@@ -143,13 +143,15 @@ export interface Backend {
   onOpenSettings(cb: () => void): Unsubscribe;
   /** ポップアップ用 */
   getPopupState(): Promise<PopupPayload | null>;
+  /** 回答を待つ残りミリ秒。確認が終了していれば null */
+  getRecordingCheckRemaining(noteId: string, deadline: number): Promise<number | null>;
   onPopupUpdate(cb: (payload: PopupPayload) => void): Unsubscribe;
   closePopup(): Promise<void>;
   openNoteFromPopup(noteId: string, enhance: boolean): Promise<void>;
   openSettingsFromPopup(): Promise<void>;
   /**
    * 会議が終わったかの確認に答える。keep なら録音を続け、そうでなければ止めて保存する。
-   * deadline は、答える確認の止める時刻（どの確認への答えかを表す。もう出していない確認への答えは、録音に触れない）
+   * deadline は回答の照合用の期限。すでに終了した確認への答えは録音に反映しない。
    */
   answerRecordingCheck(noteId: string, deadline: number, keep: boolean): Promise<void>;
   /**
@@ -500,6 +502,7 @@ export function createTauriBackend(): Backend {
     onOpenNote: (cb) => subscribe("open-note", cb),
     onOpenSettings: (cb) => subscribe("open-settings", () => cb()),
     getPopupState: () => invoke("get_popup_state"),
+    getRecordingCheckRemaining: (noteId, deadline) => invoke("get_recording_check_remaining", { noteId, deadline }),
     onPopupUpdate: (cb) => subscribe("meeting-popup", cb),
     closePopup: () => invoke("close_popup"),
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),

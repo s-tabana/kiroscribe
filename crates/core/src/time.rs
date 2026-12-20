@@ -34,3 +34,12 @@ impl Elapsed {
         now.saturating_sub(self.since_ms)
     }
 }
+
+// [REC-023]
+#[test]
+fn a_five_second_rollback_keeps_three_recorded_seconds() {
+    let mut time = crate::recording_check::RecordingTime::start(10_000);
+    assert_eq!(time.elapsed_ms(13_000), 3_000);
+    time.pause(8_000);
+    assert_eq!(time.elapsed_ms(10_000), 3_000);
+}

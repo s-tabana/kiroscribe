@@ -96,6 +96,9 @@ export const called = {
   getPopupState: [
     [],
   ] satisfies Called<"getPopupState">[],
+  getRecordingCheckRemaining: [
+    ["…",0],
+  ] satisfies Called<"getRecordingCheckRemaining">[],
   getRecordingStatus: [
     [],
   ] satisfies Called<"getRecordingStatus">[],
@@ -298,6 +301,10 @@ export const returned = {
     {"app":"…","kind":"stopped","noteId":"…","title":"…"},
     {"app":"…","kind":"stoppedUnanswered","noteId":"…","title":"…"},
   ] satisfies Returned<"getPopupState">[],
+  getRecordingCheckRemaining: [
+    0,
+    null,
+  ] satisfies Returned<"getRecordingCheckRemaining">[],
   getRecordingStatus: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
     {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},

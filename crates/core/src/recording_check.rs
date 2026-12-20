@@ -157,6 +157,12 @@ impl RecordingCheck {
         self.question.map(|(deadline, _)| deadline)
     }
 
+    /// 確認画面を開いた時点で、回答を待つ残り時間。照合用の期限は変更しない。
+    pub fn remaining_ms(&mut self, now: i64) -> Option<i64> {
+        let (_, wait) = self.question.as_mut()?;
+        Some((self.timing.answer_ms - wait.observe(now)).max(0))
+    }
+
     fn end_sign(&self, signals: &Signals) -> Option<EndSign> {
         if self.meeting_seen && !signals.meeting_detected {
             Some(EndSign::MeetingGone)
@@ -352,6 +358,35 @@ mod tests {
             assert_eq!(check.tick(&gone, T0 + 2 * MIN - rollback), Some(CheckAction::Stop(EndSign::MeetingGone)));
             assert_eq!(check.deadline(), None);
         }
+    }
+
+    // [POP-014][REC-026]
+    #[test]
+    fn opening_after_rollback_uses_the_remaining_answer_time() {
+        for rollback in [30_000, 10 * MIN] {
+            let mut check = RecordingCheck::default();
+            let quiet = signals(60, false, 60);
+            assert_eq!(check.remaining_ms(T0), None);
+            assert_eq!(check.tick(&quiet, T0), Some(CheckAction::Ask(EndSign::Silence)));
+            assert_eq!(check.tick(&quiet, T0 + 30_000), None);
+            let now = T0 + 30_000 - rollback;
+            assert_eq!(check.tick(&quiet, now), None);
+            assert_eq!(check.remaining_ms(now + 3_000), Some(87_000));
+            assert_eq!(check.deadline(), Some(T0 + 2 * MIN));
+            assert_eq!(check.remaining_ms(now + 91_000), Some(0));
+            check.keep(60 * MIN);
+            assert_eq!(check.remaining_ms(now + 91_000), None);
+        }
+    }
+
+    // [REC-024]
+    #[test]
+    fn speech_immediately_after_rollback_restarts_silence() {
+        let mut silence = Silence::new(T0);
+        assert_eq!(silence.quiet_ms(T0 + MIN), MIN);
+        let now = T0 + MIN + 1_000 - 10 * MIN;
+        silence.speech(now, now);
+        assert_eq!(silence.quiet_ms(now + 5_000), 5_000);
     }
 
     // [REC-023]

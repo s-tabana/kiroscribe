@@ -20,6 +20,33 @@ async function meetingBackend(): Promise<MemoryBackend> {
 }
 
 describe("会議検出のポップアップ", () => {
+  it.each([30_000, 600_000])("[POP-014] 開く前に %i ミリ秒戻ると、本体の残り時間から数える", async (back) => {
+    vi.useFakeTimers();
+    try {
+      const backend = await meetingBackend();
+      const note = backend.simulateMeetingNote("定例");
+      await backend.startRecording(note.id);
+      const deadline = Date.now() + 120_000;
+      const question = { kind: "confirmEnd" as const, app: "Zoom", noteId: note.id, title: note.title, deadline };
+      backend.setPopup(question);
+      const remaining = vi.spyOn(backend, "getRecordingCheckRemaining")
+        .mockResolvedValueOnce(87_000)
+        .mockResolvedValueOnce(119_000);
+      vi.setSystemTime(Date.now() + 33_000 - back);
+      await act(async () => renderWith(backend, <MeetingPopup />));
+      expect(remaining).toHaveBeenCalledWith(note.id, deadline);
+      expect(screen.getByRole("timer")).toHaveTextContent("1:27");
+      act(() => { vi.advanceTimersByTime(1_000); });
+      expect(screen.getByRole("timer")).toHaveTextContent("1:26");
+
+      await act(async () => backend.setPopup({ ...question, deadline: deadline + 300_000 }));
+      expect(remaining).toHaveBeenLastCalledWith(note.id, deadline + 300_000);
+      expect(screen.getByRole("timer")).toHaveTextContent("1:59");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("[POP-003][POP-004][POP-005][POP-008][REC-016] 録音中の表示から停止でき、停止後は議事録の作成へ進める", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();

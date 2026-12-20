@@ -1075,6 +1075,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     async getPopupState() {
       return popup;
     },
+    async getRecordingCheckRemaining(noteId, deadline) {
+      if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
+      return Math.max(0, deadline - now());
+    },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {
       if (popup?.kind === "confirmStart") popup = null;

@@ -1,4 +1,6 @@
-import { useLayoutEffect, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useState } from "react";
+import type { Backend } from "../lib/backend";
+import { elapsedMs } from "../lib/elapsed";
 import type { RecordingStatus } from "../lib/types";
 
 interface Timer {
@@ -6,50 +8,72 @@ interface Timer {
   since: number | null;
   last: number;
   elapsed: number;
+  rolledBack: boolean;
 }
 
-/** 表示の更新間隔ごとに、時計が進んだ分だけを加える。 */
-export function useRecordingElapsed({ noteId: id, runningSince: since, elapsedMs: base }: RecordingStatus) {
-  const [timer, setTimer] = useState<Timer>({ id: null, since: null, last: 0, elapsed: 0 });
+/** 時計が戻った録音だけ、画面で計測済みの時間を一時停止や再開の後も保持する。 */
+export function useRecordingElapsed(status: RecordingStatus, active = status.state === "recording") {
+  const { noteId: id, runningSince: since, elapsedMs: base, state } = status;
+  const [timer, setTimer] = useState<Timer | null>(null);
+  const update = useEffectEvent((tick: boolean) => {
+    const now = Date.now();
+    setTimer((previous) => {
+      const same = previous !== null && id !== null && id === previous.id && state !== "finishing";
+      const rolledBack = same && (previous.rolledBack || now < previous.last);
+      // 通常は画面の更新時刻と本体の値だけで計算し、一時停止の通知の遅れを含めない。
+      const last = tick || !previous || rolledBack ? now : previous.last;
+      let elapsed = elapsedMs(status, last);
+      if (rolledBack) {
+        // 本体の起点が変わったときは、同じ区間を二重に数えない。
+        const delta = since !== null && since === previous.since ? Math.max(0, now - previous.last) : 0;
+        elapsed = Math.max(elapsed, previous.elapsed + delta);
+      }
+      return { id: state === "finishing" ? null : id, since, last, elapsed, rolledBack };
+    });
+  });
   useLayoutEffect(() => {
-    function update() {
-      const now = Date.now();
-      setTimer((previous) => {
-        const same = id !== null && id === previous.id;
-        // 本体の前回の計測後に画面で表示した時間も、一時停止と再開をまたいで保持する。
-        const recorded = same ? Math.max(base, previous.elapsed) : base;
-        if (since === null) return { id, since, last: now, elapsed: recorded };
-        const continuing = same && previous.since === since;
-        const delta = Math.max(0, now - (continuing ? previous.last : since));
-        // 本体が時計の戻りを反映して区間の起点を更新した場合は、同じ区間を二重に数えない。
-        const adjusted = same && previous.since !== null && !continuing;
-        const elapsed = adjusted ? Math.max(recorded, base + delta) : recorded + delta;
-        return { id, since, last: now, elapsed };
-      });
-    }
-    update();
-    if (since === null) return;
-    const interval = setInterval(update, 500);
+    update(false);
+  }, [id, since, base, state]);
+  useLayoutEffect(() => {
+    if (!active) return;
+    update(true);
+    const interval = setInterval(() => update(true), 500);
     return () => clearInterval(interval);
-  }, [id, since, base]);
-  return timer.id === id ? timer.elapsed : base;
+  }, [active]);
+  return timer?.id === id ? timer.elapsed : base;
 }
 
-/** 回答の照合に使う期限は変えず、表示する残り時間だけを減らす。 */
-export function useRemaining(deadline: number | null) {
-  const [remaining, setRemaining] = useState(0);
+/** 回答の照合に使う期限は変えず、窓を開いた時点の残り時間から減らす。 */
+export function useRemaining(
+  backend: Pick<Backend, "getRecordingCheckRemaining">,
+  question: { noteId: string; deadline: number } | null,
+) {
+  const [remaining, setRemaining] = useState<number | null>(null);
+  const noteId = question?.noteId;
+  const deadline = question?.deadline;
   useLayoutEffect(() => {
-    if (deadline === null) return;
-    let last = Date.now();
-    let left = Math.max(0, deadline - last);
-    setRemaining(left);
-    const interval = setInterval(() => {
-      const now = Date.now();
-      left = Math.max(0, left - Math.max(0, now - last));
-      last = now;
+    setRemaining(null);
+    if (noteId === undefined || deadline === undefined) return;
+    let active = true;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    void backend.getRecordingCheckRemaining(noteId, deadline).then((initial) => {
+      if (!active || initial === null) return;
+      let last = Date.now();
+      let left = initial;
       setRemaining(left);
-    }, 500);
-    return () => clearInterval(interval);
-  }, [deadline]);
+      interval = setInterval(() => {
+        const now = Date.now();
+        left = Math.max(0, left - Math.max(0, now - last));
+        last = now;
+        setRemaining(left);
+      }, 500);
+    }).catch(() => {
+      // 時間を取得できなくても、確認への回答は受け付ける。
+    });
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [backend, noteId, deadline]);
   return remaining;
 }

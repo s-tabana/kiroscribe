@@ -29,15 +29,17 @@ export function MeetingPopup() {
   const [stoppedHere, setStoppedHere] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status] = useRecordingStatus(backend);
-  const elapsed = useRecordingElapsed(status);
-  const remaining = useRemaining(payload?.kind === "confirmEnd" ? payload.deadline : null);
+  const elapsed = useRecordingElapsed(status, payload?.kind === "recording" || payload?.kind === "confirmEnd");
+  const remaining = useRemaining(backend, payload?.kind === "confirmEnd" ? payload : null);
   /** このポップアップが自分で出した仕上げ中の表示（本体からの知らせで入れ替わったら、あとから上書きしない） */
   const localFinishing = useRef<PopupPayload | null>(null);
 
   useEffect(() => {
     let active = true;
-    void backend.getPopupState().then((p) => active && p && setPayload(p));
+    let updated = false;
+    void backend.getPopupState().then((p) => active && !updated && p && setPayload(p));
     const off = backend.onPopupUpdate((p) => {
+      updated = true;
       localFinishing.current = null;
       setPayload(p);
       setStoppedHere(false);
@@ -252,9 +254,11 @@ export function MeetingPopup() {
         <>
           <p className="popup-message">
             <strong>会議は終わりましたか？</strong>
-            <span>
-              <span role="timer">{formatElapsed(remaining)}</span> 後に止めて保存します
-            </span>
+            {remaining !== null && (
+              <span>
+                <span role="timer">{formatElapsed(remaining)}</span> 後に止めて保存します
+              </span>
+            )}
           </p>
           <div className="popup-actions">
             <button type="button" className="button" onClick={() => void answer(true)} disabled={busy}>

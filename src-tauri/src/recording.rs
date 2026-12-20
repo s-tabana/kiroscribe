@@ -111,7 +111,7 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
-    /// `note_id` の録音で、止める時刻が `deadline` の確認を、いま出しているか。
+    /// `note_id` の録音で、照合用の期限が `deadline` の確認を、いま出しているか。
     fn asks(&self, note_id: &str, deadline: i64) -> bool {
         self.note_id == note_id && self.check.deadline() == Some(deadline)
     }
@@ -187,7 +187,7 @@ pub struct CheckStep {
     pub note_id: String,
     pub auto: Option<MeetingApp>,
     pub action: CheckAction,
-    /// 確認を出していれば、答えがないときに止める時刻（UNIX ミリ秒）
+    /// 確認を出していれば、回答の照合用の期限（UNIX ミリ秒）
     pub deadline: Option<i64>,
 }
 
@@ -295,7 +295,7 @@ impl RecorderState {
         Some((step, taken))
     }
 
-    /// 確認に「続ける」と答えた。`deadline` は、答えた確認の、止める時刻（どの確認への答えかを表す）。
+    /// 確認に「続ける」と答えた。`deadline` は、回答の照合用の期限。
     /// その確認をいま出している録音なら、30 分後まで確かめないようにし、録音のロックを持ったまま `on_kept` を呼ぶ。
     pub(crate) async fn keep(
         &self,
@@ -740,6 +740,20 @@ pub fn list_transcript_breaks(state: State<'_, AppState>, note_id: String) -> Cm
 #[tauri::command]
 pub async fn get_recording_status(recorder: State<'_, RecorderState>) -> CmdResult<RecordingStatus> {
     Ok(recorder.status().await)
+}
+
+/// 確認の通知から窓が開くまでの時間も、回答を待つ時間に含める。
+#[tauri::command]
+pub async fn get_recording_check_remaining(
+    recorder: State<'_, RecorderState>,
+    note_id: String,
+    deadline: i64,
+) -> CmdResult<Option<i64>> {
+    let mut active = recorder.active.lock().await;
+    Ok(active
+        .as_mut()
+        .filter(|recording| recording.asks(&note_id, deadline))
+        .and_then(|recording| recording.check.remaining_ms(now_ms())))
 }
 
 /// 録音開始に失敗したときの、利用者向けエラーと構造化された診断情報。
