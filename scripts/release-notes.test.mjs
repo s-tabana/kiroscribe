@@ -31,6 +31,10 @@ for (const before of ["1. 手順", "- 項目", "> 引用", "[^1]: 注"]) {
 }
 
 for (const [name, input, expected = input] of [
+  ["空行を挟む連番", "1. 項目1\n\n2. 項目2"],
+  ["番号付きリストの入れ子", "3. 親\n   1. 子\n\n4. 次"],
+  ["字下げしたコードの空行", "    code1\n\n    code2"],
+  ["リンクを含む項目の行末の空白", "- [#12](https://example.com/12) の修正 "],
   ["画像の代替テキスト", '<img src="a.png" alt="<!-- 例 -->">'],
   ["リンク先の属性値", '<a href="https://example.com/<!--x-->">リンク</a>'],
   ["行内の属性値", '文 <a href="https://example.com" title="<!-- x -->">リンク</a> 続き'],
@@ -62,7 +66,7 @@ for (const [name, input, expected = input] of [
 
 function assertComment(body, line) {
   assert.throws(() => extractReleaseNotes(body), {
-    message: `${line} 行目: HTML コメントを「## リリースノート」の節の外に書いてください`,
+    message: `${line} 行目: HTML コメントを消すか、「## リリースノート」の節の外に書いてください`,
   });
 }
 
@@ -118,6 +122,16 @@ for (const [name, input, line] of [
     assertComment("## リリースノート\n\n" + input, line);
   });
 }
+
+test("[REL-004] 空のコメントの後に文があっても閉じたコメントとして扱う", () => {
+  const body = "本文\n<!----> 後続";
+  assertComment("## リリースノート\n" + body, 3);
+  assert.throws(() => extractReleaseNotes(body), /1 行目.*節がありません/);
+});
+
+test("[REL-004] 同じ HTML ブロックの最初のコメントの行を示す", () => {
+  assertComment("## リリースノート\n<pre>\n<!-- x -->\n<!-- y -->\n</pre>", 3);
+});
 
 test("[REL-004] リンクと画像の参照に含まれるコメントを拒否する", () => {
   const definitions = "\n\n[foo<!-- x -->]: https://right.example/a.png\n[foo]: https://wrong.example/b.png";
@@ -459,7 +473,7 @@ test("[REL-004] 節が終わった後のタグの空行とコメントは検査�
 
 test("[REL-004] コメントだけの節は検査と配布の両方で同じ行を示す", () => {
   const invalid = { ...pr, body: "## リリースノート\n\n<!-- 注 -->" };
-  const message = "3 行目: HTML コメントを「## リリースノート」の節の外に書いてください";
+  const message = "3 行目: HTML コメントを消すか、「## リリースノート」の節の外に書いてください";
   assert.throws(() => checkPullRequest(invalid, "0.5.9", "0.5.10"), { message });
   assert.throws(() => releaseNotesForCommit(env, api([invalid])), {
     message: "PR #123 のリリースノートを確認してください。" + message,
@@ -474,7 +488,7 @@ test("[REL-004] 節の外のコメントは無視し、コードのコメント�
   assertComment([example, title, "本文<!-- 注 -->", code].join("\n"), 6);
   assertComment(pr.body + "\n<!--\n## 例\n-->\n続き", 3);
   assert.throws(() => extractReleaseNotes("<!-- 例 -->" + pr.body), /1 行目.*節がありません.*追加/);
-  assert.throws(() => extractReleaseNotes(pr.body + "\n<!-- 例"), /閉じていない/);
+  assertComment(pr.body + "\n<!-- 例", 3);
   assert.equal(extractReleaseNotes(pr.body + "\n## 確認\n非公開"), "- 更新しました。");
   assertComment(pr.body + "\n  <!--\n## 確認\n  -->\n非公開", 3);
   assert.throws(() => extractReleaseNotes(example), /節がありません/);
@@ -592,9 +606,10 @@ test("[REL-004] 閉じ忘れたコードブロックと下線形式の節名は�
 });
 
 test("[REL-004] 節の終わりより前に始まり、文書末尾まで続く閉じ忘れだけを拒否する", () => {
+  assertComment(pr.body + "\n<!--\n", 3);
+  assert.throws(() => extractReleaseNotes(pr.body + "\n~~~\n"), /3 行目.*閉じ/);
   for (const marker of ["~~~", "<!--"]) {
     assert.throws(() => extractReleaseNotes(marker + "\n" + pr.body), /1 行目.*閉じ/);
-    assert.throws(() => extractReleaseNotes(pr.body + "\n" + marker + "\n"), /3 行目.*閉じ/);
     assert.equal(extractReleaseNotes(pr.body + "\n## 確認\n" + marker), "- 更新しました。");
   }
   assert.equal(extractReleaseNotes(pr.body + "\n> ~~~\n> 例\n## 確認"), "- 更新しました。\n> ~~~\n> 例");
@@ -639,7 +654,7 @@ for (const [name, ref, version, body, error] of [
   ["記入済み", "main", "0.3.0", pr.body],
   ["節なし", "main", "0.3.0", "本文", /節がありません/],
   ["空欄", "main", "0.3.0", "## リリースノート", /本文がありません/],
-  ["コメントだけ", "main", "0.3.0", "## リリースノート\n<!-- 後で -->", /2 行目: HTML コメントを「## リリースノート」の節の外に書いてください/],
+  ["コメントだけ", "main", "0.3.0", "## リリースノート\n<!-- 後で -->", /2 行目: HTML コメントを消すか、「## リリースノート」の節の外に書いてください/],
   ["main が先へ進んだ", "main", "0.3.0", pr.body],
   ["next 向け", "next", "0.3.0", null],
   ["版の変更なし", "main", "0.2.0", null],

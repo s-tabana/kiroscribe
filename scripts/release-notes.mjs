@@ -147,11 +147,11 @@ function checkComments(source, html, start, end) {
     for (const match of fragment.matchAll(tagOrComment)) {
       if (!match[0].startsWith("<!--")) continue;
       const line = token.start.line + fragment.slice(0, match.index).split("\n").length - 1;
+      if (start && token.start.offset >= start.offset) {
+        throw lineError(line, "HTML コメントを消すか、「## リリースノート」の節の外に書いてください");
+      }
       if (!match[0].endsWith("-->") && token.end.offset === source.length) {
         throw lineError(line, "閉じていない HTML コメントを「-->」で閉じてください");
-      }
-      if (start && token.start.offset >= start.offset) {
-        throw lineError(line, "HTML コメントを「## リリースノート」の節の外に書いてください");
       }
     }
   }
