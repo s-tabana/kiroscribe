@@ -168,6 +168,7 @@ export function App() {
     <div className="app">
       <Sidebar
         notes={notes}
+        loading={loading}
         selectedId={selectedId}
         recordingStatus={recordingStatus}
         query={query}
