@@ -68,6 +68,7 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "resume_recording",
     "stop_recording",
     "answer_recording_check",
+    "get_recording_check_remaining",
     "answer_meeting_confirm",
     "enhance_note",
     "cancel_ai",
