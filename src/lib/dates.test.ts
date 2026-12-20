@@ -53,7 +53,7 @@ describe("shortDateTimeLabel", () => {
 });
 
 describe("releaseDateLabel", () => {
-  it("[HLP-008] 日付だけのとき（同梱の変更履歴）はそのまま読む", () => {
+  it("[HLP-008] 日付だけのときはそのまま読む", () => {
     expect(releaseDateLabel("2026-11-21")).toBe("2026年11月21日");
     expect(releaseDateLabel(" 2026-1-5 ")).toBe("2026年1月5日");
   });

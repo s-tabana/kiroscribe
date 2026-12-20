@@ -24,7 +24,7 @@ pub async fn get_guide(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     Ok(help::resolve_guide(&state.db(), &app_version(&app), fetched, now_ms()))
 }
 
-/// リリースノート。取得できなければ、前回取得した内容かアプリ同梱の CHANGELOG を返す。
+/// リリースノート。取得できなければ、前回取得した内容か空の一覧 を返す。
 #[tauri::command]
 pub async fn get_release_notes(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ReleaseNotes> {
     let fetched = HelpClient::new().fetch_releases().await;
