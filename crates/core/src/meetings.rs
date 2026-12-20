@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
-use crate::slack_log::SlackView;
+use crate::slack_log::{SlackFallbackReason, SlackView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1744,7 +1744,18 @@ impl MeetingTracker {
         let found = meeting_candidates(observation, own_exe);
         let detected = detect_from_candidates(&found);
         let continuing = self.active.is_some_and(|active| {
-            still_active_in_candidates(&found, &active) || same_service_continues(&active, &found)
+            // ログを外した後の録音セッションは、進行中のハドルの継続にだけ使う。
+            let slack_audio = active.app == MeetingApp::SlackHuddle
+                && observation.slack.as_ref().is_some_and(|view| {
+                    matches!(
+                        view.reason,
+                        Some(SlackFallbackReason::MicWhileIdle | SlackFallbackReason::NotFound)
+                    )
+                })
+                && slack_exe_capture_active(observation.capture.as_ref());
+            slack_audio
+                || still_active_in_candidates(&found, &active)
+                || same_service_continues(&active, &found)
         });
         let non_capture_confirmed = self
             .active
