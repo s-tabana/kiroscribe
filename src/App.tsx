@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage, useBackend } from "./lib/backend";
 import { useNoteList } from "./hooks/useNoteList";
-import type { HelpTab, RecordingStatus } from "./lib/types";
+import type { HelpTab } from "./lib/types";
 import { useRecordingController } from "./hooks/useRecordingStatus";
 import { useUpdateNotice, useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
@@ -39,7 +39,7 @@ export function App() {
   const [recordingBusy, setRecordingBusy] = useState(false);
 
   const reportError = useCallback((error: unknown) => setNotice(toNotice(error)), []);
-  const { notes, selectedId, loading, reload, create, update, deleteNote, select } = useNoteList(backend, reportError);
+  const { notes, selectedId, loading, create, update, deleteNote, select } = useNoteList(backend, reportError);
 
   // 検索: タイトルとプレビューは画面でその場で絞り込み（Sidebar）、メモの本文・議事録・文字起こしは本体に問い合わせる。
   // ノートの内容が変わったときも問い合わせ直す
@@ -74,21 +74,23 @@ export function App() {
     segmentId: number;
     seq: number;
   } | null>(null);
+  const openNote = useCallback((id: string) => {
+    select(id, true);
+  }, [select]);
+
   useEffect(() => {
     const offOpen = backend.onOpenNote(({ noteId, enhance }) => {
       setSettingsOpen(false);
       setQuery("");
-      select(noteId);
+      openNote(noteId);
       setEnhanceRequestId(enhance ? noteId : null);
-      void reload();
     });
     const offCompanionDetail = backend.onOpenCompanionDetail(({ noteId, segmentId }) => {
       setSettingsOpen(false);
       setHelpTab(null);
       setQuery("");
-      select(noteId);
+      openNote(noteId);
       setCompanionDetailRequest((prev) => ({ noteId, segmentId, seq: (prev?.seq ?? 0) + 1 }));
-      void reload();
     });
     const offSettings = backend.onOpenSettings(() => setSettingsOpen(true));
     return () => {
@@ -96,7 +98,7 @@ export function App() {
       offCompanionDetail();
       offSettings();
     };
-  }, [backend, reload, select]);
+  }, [backend, openNote]);
 
   const createNote = useCallback(async () => {
     try {
@@ -136,10 +138,10 @@ export function App() {
   };
 
   const recording: RecordingControls = useMemo(() => {
-    const run = async (action: () => Promise<RecordingStatus | undefined>) => {
+    const run = async (action: () => Promise<void>) => {
       setRecordingBusy(true);
       try {
-        await runRecording(action);
+        await action();
       } catch (err) {
         setNotice(toNotice(err));
       } finally {
@@ -149,16 +151,16 @@ export function App() {
     return {
       status: recordingStatus,
       busy: recordingBusy,
-      start: (noteId) => void run(() => backend.startRecording(noteId)),
+      start: (noteId) => void run(() => runRecording(() => backend.startRecording(noteId))),
       // 新しいノートを作って開き、そこで録音を始める（作れなかったら録音しない）
       startInNewNote: () =>
         void run(async () => {
           const id = await createNote();
-          if (id) return backend.startRecording(id);
+          if (id) await runRecording(() => backend.startRecording(id));
         }),
-      pause: () => void run(() => backend.pauseRecording()),
-      resume: () => void run(() => backend.resumeRecording()),
-      stop: () => void run(() => backend.stopRecording()),
+      pause: () => void run(() => runRecording(() => backend.pauseRecording())),
+      resume: () => void run(() => runRecording(() => backend.resumeRecording())),
+      stop: () => void run(() => runRecording(() => backend.stopRecording())),
     };
   }, [backend, recordingStatus, recordingBusy, runRecording, createNote]);
 
@@ -219,7 +221,7 @@ export function App() {
             recording={recording}
             onChanged={update}
             onDelete={(id) => void confirmDelete(id)}
-            onOpenNote={select}
+            onOpenNote={openNote}
             onOpenSettings={() => setSettingsOpen(true)}
             dialogOpen={settingsOpen || helpTab !== null}
             onError={(message) => setNotice(toNotice(message))}

@@ -1,6 +1,7 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { useRecordingController } from "../hooks/useRecordingStatus";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
 import { IDLE_STATUS, type RecordingStatus } from "../lib/types";
@@ -122,4 +123,116 @@ it.each([
     if (action === "停止") await stop.mock.results[0].value;
   });
   expect(screen.getByRole("button", { name: next })).toBeEnabled();
+});
+
+it.each([false, true])("[REC-016] 停止中に登録が完了したら次の録音を保つ（取得が先 %s）", async (first) => {
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [note, other] = await backend.listNotes();
+  await backend.startRecording(note.id);
+  let ready!: () => void;
+  backend.onRecordingStatus = (_, registered) => {
+    ready = registered!;
+    return () => {};
+  };
+  let finish!: () => void;
+  backend.stopRecording = () => new Promise((resolve) => { finish = () => resolve(IDLE_STATUS); });
+  render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  fireEvent.click(await screen.findByRole("button", { name: "停止" }));
+  const next: RecordingStatus = { ...IDLE_STATUS, state: "recording", noteId: other.id };
+  let respond!: () => void;
+  const get = vi.spyOn(backend, "getRecordingStatus")
+    .mockReturnValueOnce(new Promise((resolve) => { respond = () => resolve(next); }))
+    .mockResolvedValue(next);
+  act(ready);
+  if (first) await act(async () => respond());
+  await act(async () => finish());
+  if (!first) await act(async () => respond());
+  expect(screen.getByText(/別のノートで録音中/)).toBeInTheDocument();
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it("[REC-016] 一時停止中に前の通知が届いたら、応答後に状態を読み直す", async () => {
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [note] = await backend.listNotes();
+  const recording = await backend.startRecording(note.id);
+  let notify!: (status: RecordingStatus) => void;
+  backend.onRecordingStatus = (cb) => {
+    notify = cb;
+    return () => {};
+  };
+  render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  const pause = await screen.findByRole("button", { name: "一時停止" });
+  const get = vi.spyOn(backend, "getRecordingStatus");
+  await act(async () => {
+    pause.click();
+    notify(recording);
+  });
+  expect(get).toHaveBeenCalledOnce();
+  expect(screen.getByRole("button", { name: "再開" })).toBeEnabled();
+});
+
+it("[REC-016] 開始の応答より遅れた初回取得で録音中の表示を戻さない", async () => {
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  backend.onRecordingStatus = () => () => {};
+  let finish!: () => void;
+  backend.getRecordingStatus = () => new Promise((resolve) => { finish = () => resolve(IDLE_STATUS); });
+  render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  fireEvent.click(await screen.findByRole("button", { name: "録音を開始" }));
+  await screen.findByRole("button", { name: "一時停止" });
+  await act(async () => finish());
+  expect(screen.getByRole("button", { name: "一時停止" })).toBeEnabled();
+});
+
+it.each([false, true])("[REC-016] 新しいノートの作成中に停止の通知が届く（作成後に削除 %s）", async (deleted) => {
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [note] = await backend.listNotes();
+  await backend.startRecording(note.id);
+  backend.emitSegment(note.id, "me", "前回の発言");
+  await backend.stopRecording();
+  await backend.updateNote(note.id, { enhancedNotes: "前回の議事録" });
+  let notify!: (status: RecordingStatus) => void;
+  backend.onRecordingStatus = (cb) => {
+    notify = cb;
+    return () => {};
+  };
+  const start = vi.spyOn(backend, "startRecording");
+  const create = backend.createNote;
+  backend.createNote = async () => {
+    const created = await create();
+    notify(IDLE_STATUS);
+    if (deleted) await backend.simulateMeetingNoteDeletion(created.id);
+    return created;
+  };
+  render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  fireEvent.click(await screen.findByRole("button", { name: "録音を再開" }));
+  const get = vi.spyOn(backend, "getRecordingStatus");
+  await act(async () => screen.getByRole("button", { name: "新しいノートで録音" }).click());
+  if (deleted) {
+    expect(start).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("タイトル")).toHaveValue(note.title);
+  } else {
+    expect(screen.getByRole("button", { name: "一時停止" })).toBeEnabled();
+    expect(get).not.toHaveBeenCalled();
+  }
+});
+
+it("[REC-016] 窓を閉じた後の操作の応答では状態を再取得しない", async () => {
+  const backend = createMemoryBackend();
+  const get = vi.spyOn(backend, "getRecordingStatus");
+  const { result, unmount } = renderHook(() => useRecordingController(backend));
+  let finish!: () => void;
+  const operation = result.current.run(() => new Promise((resolve) => {
+    finish = () => resolve(IDLE_STATUS);
+  }));
+  await act(async () => {});
+  expect(get).toHaveBeenCalledTimes(2);
+  unmount();
+  get.mockClear();
+  finish();
+  await operation;
+  expect(get).not.toHaveBeenCalled();
 });

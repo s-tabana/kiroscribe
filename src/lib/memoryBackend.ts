@@ -1047,12 +1047,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     onRecordingError: (cb) => errorEvents.on(cb),
     onNoteCreated(cb, onReady) {
       const off = noteCreatedEvents.on(cb);
-      onReady?.();
+      if (onReady) queueMicrotask(onReady);
       return off;
     },
     onNoteDeleted(cb, onReady) {
       const off = noteDeletedEvents.on(cb);
-      onReady?.();
+      if (onReady) queueMicrotask(onReady);
       return off;
     },
     onOpenNote: (cb) => openNoteEvents.on(cb),
