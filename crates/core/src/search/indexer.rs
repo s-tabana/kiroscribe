@@ -178,6 +178,8 @@ enum Message {
     /// ノートが削除された
     RemoveNote(String),
     SetDebugLog(DebugLog),
+    #[cfg(test)]
+    TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -1021,6 +1023,11 @@ impl Worker {
                 Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     self.set_rebuild_pending(false);
                     return;
+                }
+                #[cfg(test)]
+                Ok(Message::TestStep(step)) => {
+                    step(&mut self);
+                    false
                 }
                 Ok(Message::Rescan) => {
                     pending.extend(self.folders().iter().map(|folder| PathBuf::from(&folder.path)));
@@ -2863,6 +2870,8 @@ fn list_folders(shared: &mut Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod recovery;
 
     const INDEX_WAIT: Duration = Duration::from_secs(20);
 

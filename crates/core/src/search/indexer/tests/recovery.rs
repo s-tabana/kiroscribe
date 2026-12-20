@@ -1,0 +1,656 @@
+//! 同じ操作を正常時と障害時に実行し、自動再試行後の検索と表示を比較する。
+
+use super::*;
+use crate::search::fault::{Fault, Plan};
+use std::io::Write;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Initial,
+    Add,
+    Remove,
+    Rebuild,
+    Change,
+    Rescan,
+    DeleteNote,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResultSet {
+    files: Vec<Hit>,
+    notes: Vec<NoteHit>,
+    status: IndexStatus,
+    stored_files: usize,
+    stored_notes: Vec<String>,
+}
+
+fn observe(dir: &Path, indexer: &Indexer) -> ResultSet {
+    let path = &indexer.inner.index_path;
+    assert!(!is_search_suspended(path) && !erase_marker(path).exists());
+    {
+        let shared = indexer.inner.shared.lock().unwrap();
+        assert!(shared.hidden_folders.is_empty() && shared.file_retry.is_empty());
+        assert!(!shared.notes_stale && shared.unsynced_notes.is_empty());
+    }
+    let index = SearchIndex::open_existing(path).unwrap();
+    let (mut files, mut notes) = indexer.search(&["記録".into()], None, 10);
+    let mut status = indexer.status();
+    assert!(status.updated_at.is_some());
+    // 試行ごとに異なる一時ディレクトリを除く。
+    for hit in &mut files {
+        hit.path = hit.path.strip_prefix(dir).unwrap().into();
+        hit.folder = hit.folder.strip_prefix(dir).unwrap().into();
+    }
+    for row in &mut status.folders {
+        row.path = Path::new(&row.path)
+            .strip_prefix(dir)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into();
+    }
+    // [IDX-014] 検索順位を保ち、同順位で隣り合う結果だけ順不同で比べる。
+    let rank = |hit: &Hit| (hit.matched_terms, hit.named, hit.modified);
+    for tied in files.chunk_by_mut(|a, b| rank(a) == rank(b)) {
+        tied.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    let rank = |hit: &NoteHit| (hit.matched_terms, hit.in_title, hit.created_at);
+    for tied in notes.chunk_by_mut(|a, b| rank(a) == rank(b)) {
+        tied.sort_by(|a, b| a.note_id.cmp(&b.note_id));
+    }
+    let mut stored_notes = index.note_ids().unwrap();
+    stored_notes.sort();
+    ResultSet {
+        files,
+        notes,
+        status,
+        stored_files: index.count().unwrap(),
+        stored_notes,
+    }
+}
+
+fn check_unrelated(indexer: &Indexer) {
+    let (files, notes) = indexer.search(&["固定".into()], None, 10);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_name, "keep.txt");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note_id, "keep");
+}
+
+// 再試行の間隔だけを短縮する。各回に 1 件ずつ処理する資料 3 件とノート 2 件、
+// 連続 2 回の失敗とフォルダの再登録を含め、12 回で打ち切る。
+fn retry(
+    indexer: &Indexer,
+    mut worker: Worker,
+    rx: Receiver<Message>,
+    check_during: bool,
+    follow_up: Option<FollowUp>,
+) {
+    worker.intervals.purge_retry = Duration::ZERO;
+    for _ in 0..12 {
+        let reader = indexer.clone();
+        let step = move |worker: &mut Worker| {
+            // [IDX-027] 索引全体を消したときだけ、固定ノートの再登録を待つ。
+            let reset = Plan::failed_at("folders") || Plan::failed_at("unbind");
+            if check_during
+                && !(reset && (worker.suspended || worker.note_queue.iter().any(|id| id == "keep")))
+            {
+                check_unrelated(&reader);
+            }
+            if !worker.missing.is_empty() {
+                worker.last_root_check -= worker.intervals.root_check;
+            }
+        };
+        indexer
+            .inner
+            .tx
+            .send(Message::TestStep(Box::new(step)))
+            .unwrap();
+    }
+    if let Some(follow_up) = follow_up {
+        let reader = indexer.clone();
+        let step = move |worker: &mut Worker| follow_up(&reader, worker);
+        indexer
+            .inner
+            .tx
+            .send(Message::TestStep(Box::new(step)))
+            .unwrap();
+    }
+    indexer.inner.tx.send(Message::Shutdown).unwrap();
+    worker.run(rx);
+}
+
+type FollowUp = fn(&Indexer, &mut Worker);
+
+// 操作前の更新時刻を過去に固定し、同じミリ秒に処理が終わっても更新を判別する。
+const PREVIOUS: i64 = 1_600_000_000_000;
+
+fn write_file(path: &Path, body: &str, seconds: u64) {
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn run(op: Operation, plan: Plan, follow_up: Option<FollowUp>) -> (ResultSet, Plan) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("target");
+    let other = dir.path().join("other");
+    let file = root.join("report.txt");
+    let obsolete = root.join("old.txt");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    write_file(&file, "記録 初版", 1_700_000_000);
+    write_file(&obsolete, "記録 旧資料", 1_600_000_000);
+    write_file(&other.join("keep.txt"), "固定 記録", 1_800_000_000);
+    let folders = [&other, &root].map(|p| SearchFolder::register(p).unwrap());
+    let before = if op == Operation::Add {
+        &folders[..1]
+    } else {
+        &folders[..]
+    };
+    let path = dir.path().join(INDEX_FILE_FOR_TEST);
+    let (indexer, mut worker, rx) = pending_indexer(&path, before);
+    let source = MemoryNotes::with(vec![
+        note_doc("keep", "固定 記録"),
+        note_doc("remove", "記録 旧ノート"),
+    ]);
+    indexer.set_note_source(source.clone());
+    if op != Operation::Initial {
+        Plan::normal().run(|| worker.handle(1, Command::Enable(before.to_vec())));
+        worker.reset_notes(indexer.set_notes(true));
+        assert!(matches!(rx.try_recv(), Ok(Message::ResetNotes(_))));
+        worker.load_next_note();
+        worker.load_next_note();
+        check_unrelated(&indexer);
+        let mut shared = indexer.inner.shared.lock().unwrap();
+        assert!(shared.status.updated_at.is_some());
+        shared.status.updated_at = Some(PREVIOUS);
+    }
+    let check_during = !matches!(op, Operation::Initial | Operation::Rebuild);
+    let plan = plan.run(|| {
+        match op {
+            Operation::Initial => {
+                indexer.enable(folders.to_vec());
+                process_command(&mut worker, &rx);
+                indexer.set_notes(true);
+            }
+            Operation::Add | Operation::Remove => {
+                indexer.set_folders(if op == Operation::Add {
+                    folders.to_vec()
+                } else {
+                    folders[..1].to_vec()
+                });
+                process_command(&mut worker, &rx);
+            }
+            Operation::Rebuild => {
+                let pending = indexer.rebuild().unwrap();
+                assert_eq!(pending.files, 0);
+                assert!(pending.folders.iter().all(|row| row.files == 0));
+                indexer.set_notes(true);
+                let reader = indexer.clone();
+                worker.on_status = Arc::new(move |status| {
+                    if status.state == IndexState::Ready && status.files > 0 {
+                        assert!(!reader.search(&["記録".into()], None, 10).0.is_empty());
+                    }
+                });
+                process_command(&mut worker, &rx);
+            }
+            Operation::Change | Operation::Rescan => {
+                write_file(&file, "記録 改訂第二版", 1_900_000_000);
+                std::fs::remove_file(&obsolete).unwrap();
+                let changes = if op == Operation::Change {
+                    BTreeSet::from([file, obsolete])
+                } else {
+                    BTreeSet::from([root])
+                };
+                worker.apply_changes(changes);
+            }
+            Operation::DeleteNote => {
+                source
+                    .notes
+                    .lock()
+                    .unwrap()
+                    .retain(|n| n.note_id != "remove");
+                indexer.note_removed("remove");
+                let Message::RemoveNote(id) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                worker.remove_note(id);
+            }
+        }
+        retry(&indexer, worker, rx, check_during, follow_up);
+    });
+    check_unrelated(&indexer);
+    (observe(dir.path(), &indexer), plan)
+}
+
+// 先のフォルダを読み込んでいる間に次のフォルダの資料が更新され、登録時にロックされる。
+fn change_during_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = rebuild_folders(dir.path());
+    let (indexer, mut worker, rx) =
+        pending_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+    let next = PathBuf::from(&folders[1].path);
+    let observer = indexer.clone();
+    ON_CONTENT_READ.set(Some(Box::new(move || {
+        std::fs::write(next.join("a.txt"), "改訂版").unwrap();
+        ON_OPEN.set(Some((
+            next,
+            Box::new(move || {
+                assert_eq!(observer.status().folders[0].files, 1);
+            }),
+        )));
+    })));
+    let plan = Plan::new(Fault::Locked, 3, 1).run(|| {
+        worker.handle(1, Command::Enable(folders[..2].to_vec()));
+        assert!(ON_CONTENT_READ.take().is_none() && ON_OPEN.take().is_none());
+        retry(&indexer, worker, rx, false, None);
+    });
+    assert_eq!(plan.failed, ["rebind"]);
+    assert_eq!(indexer.search(&["改訂版".into()], None, 10).0.len(), 1);
+    assert_eq!(indexer.status().files, 2);
+}
+
+// 各開始位置で、最初の失敗と、その直後に失敗する処理を照合する。
+// 読み取りと集計の末尾では次の呼び出しがない。
+fn sites(op: Operation, fault: Fault) -> Vec<(&'static str, Option<&'static str>)> {
+    use Operation::*;
+    let pair = |a, b| (a, Some(b));
+    let locked = fault == Fault::Locked;
+    match fault {
+        Fault::Locked | Fault::Full | Fault::ReadOnly => match op {
+            Initial => {
+                let next = if locked { "clear_notes" } else { "rebind" };
+                vec![
+                    pair("rebind", next),
+                    pair("upsert", next),
+                    pair("rebind", "clear_notes"),
+                    pair("upsert", "clear_notes"),
+                    pair("upsert", "clear_notes"),
+                    pair("clear_notes", "clear_notes"),
+                    pair("upsert_note", "upsert_note"),
+                    pair("upsert_note", "upsert_note"),
+                ]
+            }
+            Add => vec![
+                pair("rebind", "rebind"),
+                pair("upsert", "upsert"),
+                pair("upsert", "upsert"),
+            ],
+            Remove => vec![pair("remove_folder", "unbind")],
+            Rebuild => vec![
+                pair("clear", "rebind"),
+                pair("rebind", if locked { "clear_notes" } else { "rebind" }),
+                pair("clear_notes", "upsert"),
+                pair("upsert_note", "upsert"),
+                pair("upsert", if locked { "upsert_note" } else { "rebind" }),
+                pair("rebind", "upsert_note"),
+                pair("upsert_note", "upsert"),
+                pair("upsert", "upsert"),
+                pair("upsert", "upsert"),
+            ],
+            Change | Rescan => vec![pair("remove_paths", "upsert"), pair("upsert", "upsert")],
+            DeleteNote => vec![pair("remove_note", "remove_note")],
+        },
+        Fault::Read => {
+            let binding = pair("binding", "stored_rows");
+            let rows = pair("stored_rows", "known_files");
+            let files = pair("known_files", "binding");
+            let folders = pair("folders", "binding");
+            let last = ("known_files", None);
+            match op {
+                Initial => vec![
+                    pair("open", "open"),
+                    folders,
+                    binding,
+                    rows,
+                    files,
+                    binding,
+                    rows,
+                    last,
+                ],
+                Add => vec![folders, binding, binding, files, binding, rows, last],
+                Remove => vec![
+                    folders,
+                    binding,
+                    pair("stored_rows", "binding"),
+                    binding,
+                    last,
+                ],
+                Rebuild => vec![binding, rows, files, binding, rows, last],
+                Change => vec![
+                    pair("binding", "binding"),
+                    pair("contains", "binding"),
+                    ("stamp", None),
+                ],
+                Rescan => vec![binding, last],
+                DeleteNote => vec![],
+            }
+        }
+        Fault::Count => {
+            let calls = match op {
+                Initial | Rebuild => 12,
+                Add => 10,
+                Remove => 3,
+                Change => 4,
+                Rescan => 6,
+                DeleteNote => 0,
+            };
+            let count = "count_folder_excluding";
+            (1..=calls)
+                .map(|i| (count, (i < calls).then_some(count)))
+                .collect()
+        }
+        Fault::OpenFolder => {
+            let calls = match op {
+                Initial | Add | Rebuild => 4,
+                Remove | Rescan => 2,
+                Change => 1,
+                DeleteNote => 0,
+            };
+            vec![pair("Root::open", "Root::open"); calls]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownFailure {
+    FinalCount,
+    DeletedFile,
+    RemovalTime,
+}
+
+fn exception(op: Operation, plan: &Plan, calls: usize) -> Option<KnownFailure> {
+    use Operation::*;
+    match (
+        op,
+        plan.fault,
+        plan.first,
+        plan.length,
+        plan.failed.as_slice(),
+    ) {
+        (Remove, Fault::Locked | Fault::Full | Fault::ReadOnly, 1, 1, ["remove_folder"]) => {
+            Some(KnownFailure::RemovalTime)
+        }
+        (Rescan, Fault::Read, 2, 1 | 2, ["known_files"]) => Some(KnownFailure::DeletedFile),
+        (_, Fault::Count, first, _, failed) if !failed.is_empty() => {
+            // 完了通知の集計は、取り外しでは最後の 1 行、ほかは最後の 2 行。
+            let rows = if op == Remove { 1 } else { 2 };
+            let final_count = first + failed.len() - 1 > calls - rows;
+            assert_eq!(
+                final_count,
+                !plan.failed_counts.is_empty(),
+                "{op:?} {plan:?}"
+            );
+            final_count.then_some(KnownFailure::FinalCount)
+        }
+        _ => None,
+    }
+}
+
+fn compare(
+    op: Operation,
+    plan: &Plan,
+    actual: &ResultSet,
+    expected: &ResultSet,
+    known: Option<KnownFailure>,
+) {
+    let (a, b) = (&actual.status, &expected.status);
+    let before = (op != Operation::Initial).then_some(PREVIOUS);
+    let context = format!("{op:?} {plan:?}");
+    if known != Some(KnownFailure::RemovalTime) {
+        assert_eq!(
+            a.updated_at.cmp(&before),
+            b.updated_at.cmp(&before),
+            "{context}"
+        );
+    }
+    assert_eq!(
+        (&actual.notes, &actual.stored_notes),
+        (&expected.notes, &expected.stored_notes),
+        "{context}"
+    );
+    assert_eq!(actual.stored_files, actual.files.len(), "{context}");
+    let stale = known == Some(KnownFailure::DeletedFile);
+    if stale {
+        let retained = actual.files.iter().filter(|hit| hit.file_name != "old.txt");
+        assert!(retained.eq(&expected.files), "{context}");
+    } else {
+        assert_eq!(actual.files, expected.files, "{context}");
+        assert_eq!(actual.stored_files, expected.stored_files, "{context}");
+    }
+    assert_eq!(
+        (a.state, a.done, a.total),
+        (b.state, b.done, b.total),
+        "{context}"
+    );
+    assert_eq!(a.folders.len(), b.folders.len(), "{context}");
+    for (row, reference) in a.folders.iter().zip(&b.folders) {
+        let missed = known == Some(KnownFailure::FinalCount)
+            && plan
+                .failed_counts
+                .iter()
+                .any(|p| p.ends_with(&reference.path));
+        if stale {
+            assert_eq!(
+                row.files,
+                actual
+                    .files
+                    .iter()
+                    .filter(|hit| hit.folder == Path::new(&row.path))
+                    .count(),
+                "{context}"
+            );
+        }
+        if missed || (stale && reference.path == "target") {
+            let flags = |r: &FolderStatus| (r.no_content, r.missing, r.truncated, r.unconfirmed);
+            assert_eq!(row.path, reference.path, "{context}");
+            assert_eq!(flags(row), flags(reference), "{context}");
+        } else {
+            assert_eq!(row, reference, "{context}");
+        }
+    }
+    assert_eq!(
+        a.files,
+        a.folders.iter().map(|row| row.files).sum::<usize>(),
+        "{context}"
+    );
+    if !stale && known != Some(KnownFailure::FinalCount) {
+        assert_eq!(a.files, b.files, "{context}");
+    }
+}
+
+fn sweep(
+    fault: Fault,
+    baselines: &[(Operation, ResultSet)],
+) -> (usize, Vec<(KnownFailure, Operation, Plan)>) {
+    let mut runs = 0;
+    let mut excluded = Vec::new();
+    for (op, expected) in baselines {
+        let op = *op;
+        let sites = sites(op, fault);
+        for length in [1, 2] {
+            for first in 1.. {
+                let (actual, plan) = run(op, Plan::new(fault, first, length), None);
+                runs += 1;
+                let mut failures = Vec::new();
+                if let Some(&(site, next)) = sites.get(first - 1) {
+                    failures.push(site);
+                    if length == 2 {
+                        failures.extend(next);
+                    }
+                }
+                assert_eq!(plan.failed, failures, "{op:?} {plan:?}");
+                let known = exception(op, &plan, sites.len());
+                compare(op, &plan, &actual, expected, known);
+                if plan.failed.is_empty() {
+                    assert_eq!(first, plan.calls + 1, "{op:?} {plan:?}");
+                    break;
+                }
+                if let Some(issue) = known {
+                    excluded.push((issue, op, plan));
+                }
+            }
+        }
+    }
+    (runs, excluded)
+}
+
+fn elapsed(name: &str, started: Instant) {
+    writeln!(
+        std::io::stderr(),
+        "索引の障害注入テスト {name} {:?}",
+        started.elapsed()
+    )
+    .unwrap();
+}
+
+// [IDX-008][IDX-009][IDX-010][IDX-011][IDX-017][IDX-027][IDX-035]
+#[test]
+fn recovery_after_each_failure() {
+    use Operation::*;
+    let started = Instant::now();
+    change_during_scan();
+    let operations = [Initial, Add, Remove, Rebuild, Change, Rescan, DeleteNote];
+    let baselines = operations.map(|op| {
+        let expected = run(op, Plan::normal(), None).0;
+        let time = expected.status.updated_at.unwrap();
+        if op == DeleteNote {
+            assert_eq!(time, PREVIOUS);
+        } else {
+            assert!(time > PREVIOUS, "{op:?}");
+        }
+        (op, expected)
+    });
+
+    // 同じ種類の障害は呼び出し順に実行し、種類ごとに独立したスレッドで検証する。
+    let faults = [
+        Fault::Locked,
+        Fault::Full,
+        Fault::ReadOnly,
+        Fault::Read,
+        Fault::OpenFolder,
+        Fault::Count,
+    ];
+    let results = std::thread::scope(|scope| {
+        let baselines = &baselines;
+        let tests = faults.map(|fault| scope.spawn(move || sweep(fault, baselines)));
+        tests.map(|test| test.join().unwrap())
+    });
+    let excluded: Vec<_> = results.iter().flat_map(|(_, cases)| cases).collect();
+    for (issue, op, plan) in &excluded {
+        eprintln!("比較対象外 {issue:?} {op:?} {plan:?}");
+    }
+    let count = |issue| {
+        excluded
+            .iter()
+            .filter(|(item, _, _)| *item == issue)
+            .count()
+    };
+    assert_eq!(count(KnownFailure::FinalCount), 28);
+    assert_eq!(count(KnownFailure::DeletedFile), 2);
+    assert_eq!(count(KnownFailure::RemovalTime), 3);
+    let runs = results.iter().map(|(runs, _)| runs).sum::<usize>();
+    elapsed(&format!("{runs} 試行"), started);
+}
+
+// 既知の不具合。完了通知の集計に失敗した行は次の通知まで 0 件になる。
+#[test]
+fn failed_final_count_until_next_notification() {
+    let started = Instant::now();
+    let (after, plan) = run(
+        Operation::Initial,
+        Plan::new(Fault::Count, 12, 1),
+        Some(|reader, worker| {
+            let status = reader.status();
+            assert_eq!(reader.search(&["記録".into()], None, 10).0.len(), 3);
+            assert_eq!(
+                (
+                    status.folders[0].files,
+                    status.folders[1].files,
+                    status.files
+                ),
+                (1, 0, 1)
+            );
+            worker.emit(
+                worker.handled_generation,
+                IndexState::Ready,
+                (0, 0),
+                true,
+                None,
+            );
+        }),
+    );
+    assert_eq!(plan.failed, ["count_folder_excluding"]);
+    assert_eq!(
+        (
+            after.status.folders[0].files,
+            after.status.folders[1].files,
+            after.status.files
+        ),
+        (1, 2, 3)
+    );
+    elapsed("完了通知", started);
+}
+
+// 既知の不具合。既存行の取得に失敗すると次の再走査まで削除済みの資料が残る。
+#[test]
+fn deleted_file_until_next_rescan() {
+    let started = Instant::now();
+    let (after, plan) = run(
+        Operation::Rescan,
+        Plan::new(Fault::Read, 2, 1),
+        Some(|reader, worker| {
+            let status = reader.status();
+            let old = reader.search(&["旧資料".into()], None, 10).0;
+            assert_eq!(
+                old.first().map(|hit| hit.file_name.as_str()),
+                Some("old.txt")
+            );
+            assert_eq!((status.folders[1].files, status.files), (2, 3));
+            worker.apply_changes(BTreeSet::from([PathBuf::from(&status.folders[1].path)]));
+        }),
+    );
+    assert_eq!(plan.failed, ["known_files"]);
+    assert_eq!(
+        after
+            .files
+            .iter()
+            .map(|hit| hit.file_name.as_str())
+            .collect::<Vec<_>>(),
+        ["report.txt", "keep.txt"]
+    );
+    assert_eq!(
+        (
+            after.status.folders[1].files,
+            after.status.files,
+            after.stored_files
+        ),
+        (1, 2, 2)
+    );
+    elapsed("再走査", started);
+}
+
+// 既知の不具合。取り外しで削除を再試行すると、次の資料更新まで更新時刻が進まない。
+#[test]
+fn retried_removal_time_until_next_change() {
+    let started = Instant::now();
+    for fault in [Fault::Locked, Fault::Full, Fault::ReadOnly] {
+        let (after, plan) = run(
+            Operation::Remove,
+            Plan::new(fault, 1, 1),
+            Some(|reader, worker| {
+                assert_eq!(worker.index.as_ref().unwrap().count().unwrap(), 1);
+                assert_eq!(reader.status().updated_at, Some(PREVIOUS));
+                let file = Path::new(&reader.status().folders[0].path).join("keep.txt");
+                write_file(&file, "固定 記録 改訂", 1_900_000_000);
+                worker.apply_changes(BTreeSet::from([file]));
+            }),
+        );
+        assert_eq!(plan.failed, ["remove_folder"]);
+        assert!(after.status.updated_at > Some(PREVIOUS));
+        assert_eq!(after.files[0].modified, 1_900_000_000_000);
+    }
+    elapsed("取り外し", started);
+}

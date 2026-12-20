@@ -349,6 +349,8 @@ impl SearchIndex {
     /// 書き込みのロック・容量不足・版の移行の失敗など、壊れていると確かめられない失敗では、ファイルを残してエラーにする
     /// （接続していないドライブの資料など、読み直せない行を消さないように。呼び出し側が、あとで開き直す）。
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(test)]
+        super::fault::read("open")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -413,6 +415,11 @@ impl SearchIndex {
         if ok != "ok" {
             return Err(crate::CoreError::Other(CORRUPT.into()));
         }
+        // 障害注入テストの一時索引だけ、コミットごとのディスクへの同期を省く。
+        #[cfg(test)]
+        if super::fault::active() {
+            conn.pragma_update(None, "synchronous", "OFF")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn, Some(path.to_path_buf()), epoch)
     }
@@ -453,6 +460,8 @@ impl SearchIndex {
 
     /// ファイルを索引に入れる（あれば置き換える）。
     pub fn upsert(&self, folder: &Path, file: &FileEntry, content: &Extracted) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("upsert")?;
         let file_name = file.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let stem = file.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let title = content.title.clone().unwrap_or(stem);
@@ -484,6 +493,8 @@ impl SearchIndex {
 
     /// フォルダの、いま索引にあるファイルと、その目印（更新日時・大きさ・クラウドにだけあるか）。
     pub fn known_files(&self, folder: &Path) -> Result<HashMap<PathBuf, Stamp>> {
+        #[cfg(test)]
+        super::fault::read("known_files")?;
         let mut stmt = self.conn.prepare("SELECT path, modified, size, online_only FROM docs WHERE folder = ?1")?;
         let rows = stmt.query_map([folder.to_string_lossy()], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), stamp_of(row, 1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -495,6 +506,8 @@ impl SearchIndex {
 
     /// 複数のファイルの行を、1 つの書き込みで消す。
     pub(super) fn remove_paths(&self, paths: &[impl AsRef<Path>]) -> Result<usize> {
+        #[cfg(test)]
+        super::fault::write("remove_paths")?;
         match paths {
             [] => return Ok(0),
             [path] => return Ok(self.conn.execute("DELETE FROM docs WHERE path = ?1", [path.as_ref().to_string_lossy()])?),
@@ -509,6 +522,8 @@ impl SearchIndex {
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
     pub fn remove_folder(&self, folder: &Path) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("remove_folder")?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = folder.to_string_lossy();
         tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
@@ -519,6 +534,8 @@ impl SearchIndex {
 
     /// フォルダの行を、どの実体から読んだかの記録（なければ None）。
     pub fn binding(&self, folder: &Path) -> Result<Option<Binding>> {
+        #[cfg(test)]
+        super::fault::read("binding")?;
         let mut stmt = self.conn.prepare("SELECT place, root FROM bindings WHERE folder = ?1")?;
         let mut rows = stmt.query([folder.to_string_lossy()])?;
         Ok(match rows.next()? {
@@ -529,6 +546,8 @@ impl SearchIndex {
 
     /// フォルダのそれまでの行をすべて消し、これから `binding` の実体から読むと記録する（1 つの書き込みで行う）。
     pub fn rebind(&self, folder: &Path, binding: &Binding) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("rebind")?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = folder.to_string_lossy();
         Self::delete_docs(&tx, "folder = ?1", &folder)?;
@@ -572,12 +591,16 @@ impl SearchIndex {
 
     /// フォルダの行を、出どころを確かめられないものにする（検索に出さない。行は、あとで消す）。
     pub fn unbind(&self, folder: &Path) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("unbind")?;
         self.conn.execute("DELETE FROM bindings WHERE folder = ?1", [folder.to_string_lossy()])?;
         Ok(())
     }
 
     /// フォルダの、索引に残っている行の数（出どころを確かめられない行も数える）。
     pub fn stored_rows(&self, folder: &Path) -> Result<usize> {
+        #[cfg(test)]
+        super::fault::read("stored_rows")?;
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM docs WHERE folder = ?1", [folder.to_string_lossy()], |row| row.get::<_, i64>(0))?
@@ -586,6 +609,8 @@ impl SearchIndex {
 
     /// 索引を空にする。消した内容が、本体と `-wal` のファイルに残らないところまで済ませる。
     pub fn clear(&self) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("clear")?;
         let tx = self.conn.unchecked_transaction()?;
         substring::drop_index(&tx, "docs")?;
         substring::drop_index(&tx, "notes")?;
@@ -610,6 +635,8 @@ impl SearchIndex {
 
     /// そのパスのファイルの、索引にある目印（なければ None）。
     pub fn stamp(&self, path: &Path) -> Result<Option<Stamp>> {
+        #[cfg(test)]
+        super::fault::read("stamp")?;
         let mut stmt = self.conn.prepare("SELECT modified, size, online_only FROM docs WHERE path = ?1")?;
         let mut rows = stmt.query([path.to_string_lossy()])?;
         Ok(match rows.next()? {
@@ -624,6 +651,8 @@ impl SearchIndex {
     }
 
     pub(super) fn count_folder_excluding<'a>(&self, folder: &Path, excluded: impl IntoIterator<Item = &'a Path>) -> Result<usize> {
+        #[cfg(test)]
+        super::fault::count(folder)?;
         // 除外がなければ path を参照せず、docs_folder の索引だけで行を数える。
         let mut excluded = excluded.into_iter().peekable();
         if excluded.peek().is_none() {
@@ -647,6 +676,8 @@ impl SearchIndex {
 
     /// 索引に行か記録があるフォルダ。
     pub fn folders(&self) -> Result<Vec<PathBuf>> {
+        #[cfg(test)]
+        super::fault::read("folders")?;
         let mut stmt = self.conn.prepare("SELECT folder FROM docs WHERE source = ?1 UNION SELECT folder FROM bindings")?;
         let rows = stmt.query_map([SOURCE_FOLDER], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -654,6 +685,8 @@ impl SearchIndex {
 
     /// そのパスのファイルが索引にあるか。
     pub fn contains(&self, path: &Path) -> Result<bool> {
+        #[cfg(test)]
+        super::fault::read("contains")?;
         Ok(self.conn.query_row("SELECT COUNT(*) FROM docs WHERE path = ?1", [path.to_string_lossy()], |row| row.get::<_, i64>(0))? > 0)
     }
 
@@ -807,6 +840,8 @@ pub struct NoteHit {
 impl SearchIndex {
     /// ノートを索引に入れる（あれば置き換える）。
     pub fn upsert_note(&self, note: &NoteDoc) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("upsert_note")?;
         self.conn.execute(
             "INSERT INTO notes (note_id, title, created_at, memo, minutes, transcript, norm_title, norm_memo, norm_minutes, norm_transcript)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -830,12 +865,16 @@ impl SearchIndex {
     }
 
     pub fn remove_note(&self, note_id: &str) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("remove_note")?;
         self.conn.execute("DELETE FROM notes WHERE note_id = ?1", [note_id])?;
         Ok(())
     }
 
     /// ノートの索引を空にする。
     pub fn clear_notes(&self) -> Result<()> {
+        #[cfg(test)]
+        super::fault::write("clear_notes")?;
         let tx = self.conn.unchecked_transaction()?;
         substring::drop_index(&tx, "notes")?;
         tx.execute("DELETE FROM notes", [])?;
