@@ -35,6 +35,20 @@ impl Elapsed {
     }
 }
 
+/// 録音開始時の時計を基準に、時計が戻った分だけ取り込み時刻を補正する。
+/// 一時停止や音源の切り替えをまたいで同じ基準を保つ。
+#[derive(Default)]
+pub(crate) struct CaptureClock {
+    origin: Option<(i64, Elapsed)>,
+}
+
+impl CaptureClock {
+    pub(crate) fn observe(&mut self, now: i64) -> i64 {
+        let (start, elapsed) = self.origin.get_or_insert_with(|| (now, Elapsed::new(now)));
+        start.saturating_add(elapsed.observe(now))
+    }
+}
+
 // [REC-023]
 #[test]
 fn a_five_second_rollback_keeps_three_recorded_seconds() {
@@ -42,4 +56,14 @@ fn a_five_second_rollback_keeps_three_recorded_seconds() {
     assert_eq!(time.elapsed_ms(13_000), 3_000);
     time.pause(8_000);
     assert_eq!(time.elapsed_ms(10_000), 3_000);
+}
+
+// [TRN-006]
+#[test]
+fn capture_clock_counts_subsecond_rollbacks() {
+    let mut clock = CaptureClock::default();
+    assert_eq!(clock.observe(10_000), 10_000);
+    assert_eq!(clock.observe(9_000), 10_000);
+    assert_eq!(clock.observe(8_999), 10_000);
+    assert_eq!(clock.observe(9_249), 10_250);
 }
