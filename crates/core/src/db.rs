@@ -75,16 +75,6 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE transcript_segments ADD COLUMN round INTEGER;
     ALTER TABLE transcript_breaks ADD COLUMN previous_segment_id INTEGER;
-    CREATE INDEX idx_breaks_previous ON transcript_breaks(note_id, previous_segment_id);
-
-    -- 旧版の発話は、次に回番号を記録する録音の直前までをまとめて時刻順にする。
-    CREATE VIEW ordered_segments AS
-    SELECT s.*, coalesce(s.round,
-        (SELECT min(b.round) - 1 FROM transcript_breaks b
-         WHERE b.note_id = s.note_id AND b.previous_segment_id >= s.id),
-        (SELECT max(b.round) FROM transcript_breaks b WHERE b.note_id = s.note_id),
-        1) AS sort_round
-    FROM transcript_segments s;
     "#,
 ];
 
@@ -152,6 +142,17 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [DAT-002]
+    #[test]
+    fn newer_schema_is_left_intact() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        db.conn.pragma_update(None, "user_version", 5).unwrap();
+        let reopened = Database::init(db.conn).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 5);
+        assert_eq!(reopened.get_note(&id).unwrap().id, id);
+    }
 
     // [DAT-001][DAT-002]
     #[test]

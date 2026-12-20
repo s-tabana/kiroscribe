@@ -111,11 +111,34 @@ impl Database {
 
     /// 録音の回、発話の開始時刻、保存順で並べる。
     pub fn list_segments(&self, note_id: &str) -> Result<Vec<Segment>> {
-        let mut stmt = self
-            .conn()
-            .prepare("SELECT * FROM ordered_segments WHERE note_id = ?1 ORDER BY sort_round, started_at, id")?;
-        let rows = stmt.query_map([note_id], row_to_segment)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        self.ordered_transcript_rows(
+            note_id,
+            "SELECT * FROM transcript_segments WHERE note_id = ?1",
+            row_to_segment,
+        )
+    }
+
+    /// 発話と相棒の結果を同じ順に並べる。区切りと発話は同じ時点のデータを読む。
+    pub(crate) fn ordered_transcript_rows<T>(
+        &self,
+        note_id: &str,
+        sql: &str,
+        read: fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let tx = self.conn().unchecked_transaction()?;
+        let breaks = self.list_breaks(note_id)?;
+        let mut rows = tx
+            .prepare(sql)?
+            .query_map([note_id], |row| {
+                let id = row.get("id")?;
+                let at = row.get("started_at")?;
+                let index = round_index(&breaks, row.get("round")?, id, at);
+                Ok(((index, at, id), read(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        rows.sort_unstable_by_key(|(key, _)| *key);
+        Ok(rows.into_iter().map(|(_, value)| value).collect())
     }
 }
 
@@ -125,7 +148,7 @@ impl Database {
 pub struct TranscriptBreak {
     pub id: i64,
     pub note_id: String,
-    /// 何回目の録音か（最初の区切りが 2。1 回目には区切りを付けない）
+    /// 何回目の録音か。1 回目には区切りを付けない。
     pub round: i64,
     /// 再開直前の最後の発話 ID。回番号のない旧版の発話だけに使う。
     pub previous_segment_id: Option<i64>,
@@ -166,7 +189,27 @@ fn order_breaks(breaks: &mut [TranscriptBreak]) {
     }
 }
 
-/// 録音の回と開始時刻で並べた発話を分ける。旧版の発話に限り、同じ期間の旧版の区切りを時刻で照合する。
+/// 表示順の区切りに対し、発話の入る回の位置を返す。最初の回は 0。
+fn round_index(breaks: &[TranscriptBreak], round: Option<i64>, id: i64, started_at: i64) -> usize {
+    if let Some(number) = round {
+        return breaks.iter().take_while(|b| b.round <= number).count();
+    }
+    // 旧版の発話は、次に新版で再開した位置までの区切りだけを使う。
+    let mut index = 0;
+    for (i, brk) in breaks.iter().enumerate() {
+        if let Some(previous) = brk.previous_segment_id {
+            if id <= previous {
+                break;
+            }
+        } else if started_at < brk.started_at {
+            continue;
+        }
+        index = i + 1;
+    }
+    index
+}
+
+/// 録音の回と開始時刻で並べた発話を分ける。
 pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> Vec<Round<'a>> {
     let mut breaks = breaks.to_vec();
     order_breaks(&mut breaks);
@@ -175,20 +218,7 @@ pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> 
     let mut number = 1;
     let mut started_at = segments.first().map_or(0, |s| s.started_at);
     for (i, brk) in breaks.iter().enumerate() {
-        let end = match brk.previous_segment_id {
-            Some(previous) => {
-                start
-                    + segments[start..].partition_point(|s| s.round.map_or(s.id <= previous, |round| round < brk.round))
-            }
-            None => {
-                let next = breaks[i + 1..].iter().find_map(|b| b.previous_segment_id);
-                start
-                    + segments[start..].partition_point(|s| match s.round {
-                        Some(round) => round < brk.round,
-                        None => next.is_none_or(|id| s.id <= id) && s.started_at < brk.started_at,
-                    })
-            }
-        };
+        let end = start + segments[start..].partition_point(|s| round_index(&breaks, s.round, s.id, s.started_at) <= i);
         if number != 1 || end > start {
             rounds.push(Round {
                 number,
@@ -212,16 +242,18 @@ pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> 
 
 impl Database {
     /// 文字起こしが 1 件以上あるノートで録音を始めるときに、`started_at` の位置に区切りを足す。
-    /// 回の番号は、それまでの区切りの数 + 2。文字起こしがなければ何もしない。
+    /// 保存済みの発話の回番号は再利用しない。文字起こしがなければ何もしない。
     pub fn add_break_if_resumed(&self, note_id: &str, started_at: i64) -> Result<Option<TranscriptBreak>> {
         let mut stmt = self.conn().prepare(
             "INSERT INTO transcript_breaks (note_id, round, started_at, previous_segment_id)
-             SELECT ?1, (SELECT count(*) + 2 FROM transcript_breaks WHERE note_id = ?1), ?2, max(id)
+             SELECT ?1, max((SELECT count(*) + 2 FROM transcript_breaks WHERE note_id = ?1),
+                            coalesce(max(round), 1) + 1), ?2, max(id)
              FROM transcript_segments WHERE note_id = ?1 HAVING count(*) > 0
              RETURNING *",
         )?;
-        let mut rows = stmt.query_map(params![note_id, started_at], row_to_break)?;
-        Ok(rows.next().transpose()?)
+        // RETURNING の行を返した後に起きるコミットの失敗も受け取る。
+        let rows = stmt.query_map(params![note_id, started_at], row_to_break)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.pop())
     }
 
     /// ノートの区切りを、文字起こしを表示する順に返す。
@@ -253,6 +285,216 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [TRN-023][TRN-024][MIN-021]
+    #[test]
+    fn an_empty_break_does_not_mix_the_next_recording_into_minutes_or_export() {
+        use crate::export::{note_to_markdown, ExportOptions};
+        use crate::prompts::MeetingContext;
+        let db = Database::open_in_memory().unwrap();
+        let note = db.create_note().unwrap();
+        let id = &note.id;
+        db.add_segment(id, Speaker::Them, 50, 51, "冒頭").unwrap();
+        let empty = db.add_break_if_resumed(id, 30).unwrap().unwrap();
+        let next = db.add_break_if_resumed(id, 20).unwrap().unwrap();
+        assert_eq!((empty.round, next.round), (2, 3));
+        db.add_segment_in_round(id, next.round, Speaker::Me, 10, 11, "再開")
+            .unwrap();
+        let breaks = db.list_breaks(id).unwrap();
+        let segments = db.list_segments(id).unwrap();
+        let text = MeetingContext {
+            title: "",
+            created_at: 0,
+            user_notes: "",
+            enhanced_notes: None,
+            segments: &segments,
+            breaks: &breaks,
+            my_name: "",
+        }
+        .transcript_text();
+        assert!(!text.contains("2回目の録音"));
+        let (first, third) = text.split_once("3回目の録音").unwrap();
+        assert!(first.contains("冒頭"));
+        assert!(third.contains("再開"));
+        let options = ExportOptions {
+            minutes: false,
+            notes: false,
+            transcript: true,
+        };
+        let markdown = note_to_markdown(&note, &segments, options, "");
+        assert!(markdown.find("冒頭").unwrap() < markdown.find("再開").unwrap());
+        assert!(db.remove_break_if_empty(empty.id).unwrap());
+        assert_eq!(db.list_breaks(id).unwrap(), [next]);
+    }
+
+    // [CMP-006][TRN-011]
+    #[test]
+    fn context_keeps_only_the_six_previous_segments_in_order() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        for at in (1..=8).rev() {
+            db.add_segment(&id, Speaker::Me, at, at + 1, &at.to_string()).unwrap();
+        }
+        let target = db.add_segment(&id, Speaker::Them, 9, 10, "対象").unwrap();
+        let expected: Vec<_> = (3..=8).map(|n| (Speaker::Me, n.to_string())).collect();
+        assert_eq!(db.companion_context(&target).unwrap(), expected);
+        db.delete_note(&id).unwrap();
+        assert!(db.companion_context(&target).unwrap().is_empty());
+    }
+
+    // [TRN-023]
+    #[test]
+    fn break_commit_failure_is_reported() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        db.add_segment(&id, Speaker::Me, 10, 11, "開始").unwrap();
+        // 遅延外部キー制約で、行を返した後のコミットだけを失敗させる。
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE checks (note TEXT REFERENCES notes(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_break AFTER INSERT ON transcript_breaks
+             BEGIN INSERT INTO checks VALUES ('missing'); END;",
+            )
+            .unwrap();
+        let result = db.add_break_if_resumed(&id, 20);
+        assert!(db.list_breaks(&id).unwrap().is_empty());
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    // [TRN-023]
+    #[test]
+    fn break_numbers_and_empty_rounds_are_local_to_the_note() {
+        let db = Database::open_in_memory().unwrap();
+        let a = db.create_note().unwrap().id;
+        let b = db.create_note().unwrap().id;
+        for id in [&a, &b] {
+            db.add_segment(id, Speaker::Me, 10, 11, "開始").unwrap();
+        }
+        let second = db.add_break_if_resumed(&a, 20).unwrap().unwrap();
+        db.add_segment_in_round(&a, second.round, Speaker::Me, 20, 21, "再開")
+            .unwrap();
+        let empty = db.add_break_if_resumed(&b, 30).unwrap().unwrap();
+        assert_eq!(empty.round, 2);
+        assert!(db.remove_break_if_empty(empty.id).unwrap());
+        db.add_segment_in_round(&b, 4, Speaker::Me, 40, 41, "区切りのない発話")
+            .unwrap();
+        assert_eq!(db.add_break_if_resumed(&b, 50).unwrap().unwrap().round, 5);
+        assert_eq!(db.add_break_if_resumed(&a, 60).unwrap().unwrap().round, 3);
+    }
+
+    fn legacy_segment(db: &Database, id: &str, at: i64, text: &str) -> i64 {
+        db.conn()
+            .execute(
+                "INSERT INTO transcript_segments (note_id, speaker, started_at, ended_at, text)
+            VALUES (?1, 'me', ?2, ?2 + 1, ?3)",
+                params![id, at, text],
+            )
+            .unwrap();
+        db.conn().last_insert_rowid()
+    }
+
+    // [DAT-002][TRN-011][CMP-006][CMP-025]
+    #[test]
+    fn mixed_versions_share_one_order_inside_the_round() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        let first = db.add_segment(&id, Speaker::Me, 100, 101, "開始").unwrap();
+        db.add_break_if_resumed(&id, 110).unwrap();
+        let last = db
+            .add_segment_in_round(&id, 2, Speaker::Them, 120, 121, "最後")
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO transcript_breaks (note_id, round, started_at) VALUES (?1, 3, 130)",
+                [&id],
+            )
+            .unwrap();
+        let early = legacy_segment(&db, &id, 105, "先");
+        let tie = legacy_segment(&db, &id, 105, "同時");
+        let end = legacy_segment(&db, &id, 140, "旧版の末尾");
+        let expected = [first.id, early, tie, last.id, end];
+        for segment_id in expected {
+            db.conn()
+                .execute(
+                    "INSERT INTO companion_results (segment_id, title, source, location, clues)
+                VALUES (?1, '手順', 'folder', '資料', '[]')",
+                    [segment_id],
+                )
+                .unwrap();
+        }
+        let segments = db.list_segments(&id).unwrap();
+        assert_eq!(segments.iter().map(|s| s.id).collect::<Vec<_>>(), expected);
+        let rounds = split_rounds(&segments, &db.list_breaks(&id).unwrap());
+        assert_eq!(rounds[1].segments, &segments[1..4]);
+        let results = db.list_companion_results(&id).unwrap();
+        assert_eq!(results.iter().map(|r| r.segment_id).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            db.companion_context(&last).unwrap(),
+            [
+                (Speaker::Me, "開始".into()),
+                (Speaker::Me, "先".into()),
+                (Speaker::Me, "同時".into())
+            ]
+        );
+    }
+
+    // [DAT-002][TRN-011]
+    #[test]
+    fn two_resumptions_preserve_the_last_legacy_segment() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        legacy_segment(&db, &id, 10, "冒頭");
+        let last = legacy_segment(&db, &id, 20, "結び");
+        for round in [2, 3] {
+            let brk = db.add_break_if_resumed(&id, 30).unwrap().unwrap();
+            assert_eq!(brk.round, round);
+            db.add_segment_in_round(&id, round, Speaker::Me, 5, 6, "再開").unwrap();
+            let segments = db.list_segments(&id).unwrap();
+            let rounds = split_rounds(&segments, &db.list_breaks(&id).unwrap());
+            assert_eq!(rounds[0].segments.len(), 2);
+            assert_eq!(rounds[0].segments[1].id, last);
+            assert_eq!(rounds.len(), round as usize);
+            assert_eq!(rounds.last().unwrap().segments[0].round, Some(round));
+        }
+    }
+
+    // [DAT-002][TRN-023]
+    #[test]
+    fn legacy_boundaries_follow_time_and_id_between_new_recordings() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        legacy_segment(&db, &id, 10, "最初");
+        for round in [2, 3] {
+            db.conn()
+                .execute(
+                    "INSERT INTO transcript_breaks (note_id, round, started_at) VALUES (?1, ?2, 20)",
+                    params![id, round],
+                )
+                .unwrap();
+        }
+        legacy_segment(&db, &id, 20, "同時");
+        db.add_break_if_resumed(&id, 30).unwrap();
+        db.add_segment_in_round(&id, 4, Speaker::Me, 30, 31, "新版").unwrap();
+        legacy_segment(&db, &id, 5, "時計が戻った後");
+        db.add_break_if_resumed(&id, 40).unwrap();
+        legacy_segment(&db, &id, 1, "最後");
+        let segments = db.list_segments(&id).unwrap();
+        let rounds = split_rounds(&segments, &db.list_breaks(&id).unwrap());
+        let shape: Vec<_> = rounds
+            .iter()
+            .map(|r| (r.number, r.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (1, vec!["最初"]),
+                (2, vec![]),
+                (3, vec!["同時"]),
+                (4, vec!["時計が戻った後", "新版"]),
+                (5, vec!["最後"])
+            ]
+        );
+    }
 
     // [TRN-023][REC-015]
     #[test]

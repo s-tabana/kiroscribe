@@ -16,7 +16,7 @@ use kiroscribe_core::recorder::{
 };
 use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, RecordingTime, Signals, Silence};
 use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
-use kiroscribe_core::session::{RecordingSession, SessionOptions};
+use kiroscribe_core::session::{RecordingSession, SessionEnd, SessionOptions};
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::transcribe::OpenAiTranscriber;
 use kiroscribe_core::transcript::{Segment, Speaker, TranscriptBreak};
@@ -1309,7 +1309,7 @@ pub(crate) async fn finish_stop(
 }
 
 /// [`finish_stop`] と同じ。`deadline` を指定したときは、その時刻を過ぎたら残りの文字起こし待ちを打ち切り、
-/// `recording.stopped` を書かずに後始末（空の再開区切りの削除・状態の復帰）を行って `(_, false)` を返す。
+/// `recording.stopped` を書かずに状態を戻して `(_, false)` を返す。
 async fn finish_stop_with_deadline(
     app: &AppHandle,
     taken: TakenRecording,
@@ -1346,7 +1346,8 @@ async fn finish_stop_with_deadline(
     let finishing_since = std::time::Instant::now();
     let stats = recording.stats.clone();
     let timeout = deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
-    let completed = recording.session.stop_with_timeout(timeout).await;
+    let end = recording.session.stop_with_timeout(timeout).await;
+    let completed = end == SessionEnd::Completed;
     if completed {
         crate::debug::record(
             app,
@@ -1361,8 +1362,8 @@ async fn finish_stop_with_deadline(
             },
         );
     }
-    // 何も話さないまま止めた回の区切りは残さない
-    if let Some(break_id) = recording.resumed_break {
+    // 中断後も保存が続く可能性があれば、区切りを残す。
+    if let Some(break_id) = recording.resumed_break.filter(|_| end.can_remove_break()) {
         if let Err(err) = app.state::<AppState>().db().remove_break_if_empty(break_id) {
             eprintln!("空の区切りを消せませんでした: {err}");
         }

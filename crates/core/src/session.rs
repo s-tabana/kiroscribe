@@ -18,6 +18,21 @@ pub struct SessionOptions {
     pub capture_system_audio: bool,
 }
 
+/// 録音の停止時に確認できた文字起こしの状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    Completed,
+    Aborted,
+    /// 中断後も同期処理が続き、発話が保存される可能性がある。
+    StillRunning,
+}
+
+impl SessionEnd {
+    pub fn can_remove_break(self) -> bool {
+        self != Self::StillRunning
+    }
+}
+
 pub struct RecordingSession {
     paused: Arc<AtomicBool>,
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
@@ -120,8 +135,8 @@ impl RecordingSession {
     }
 
     /// 取り込みを止め、残っている発話の文字起こしが終わるまで待つ。
-    /// `timeout` を指定したときは、その時間内に終わらなければ残りの文字起こしワーカーを中断して `false` を返す。
-    pub async fn stop_with_timeout(mut self, timeout: Option<Duration>) -> bool {
+    /// 上限を指定したときは、中断後の終了確認もその時間に含める。
+    pub async fn stop_with_timeout(mut self, timeout: Option<Duration>) -> SessionEnd {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
@@ -138,7 +153,7 @@ async fn finish_session_handles(
     processor_threads: Vec<JoinHandle<()>>,
     mut workers: Vec<tokio::task::JoinHandle<()>>,
     timeout: Option<Duration>,
-) -> bool {
+) -> SessionEnd {
     // スレッドの終了待ちは同期処理なので、非同期ランタイムを塞がないよう別スレッドで待つ
     let drain_threads = tokio::task::spawn_blocking(move || {
         if let Some(handle) = capture_thread {
@@ -148,32 +163,40 @@ async fn finish_session_handles(
             let _ = handle.join();
         }
     });
-    let Some(limit) = timeout else {
+    let drain = async {
         let _ = drain_threads.await;
-        for worker in workers {
-            let _ = worker.await;
-        }
-        return true;
+        wait_workers(&mut workers).await;
     };
+    let Some(limit) = timeout else {
+        drain.await;
+        return SessionEnd::Completed;
+    };
+
+    // 残り時間のうち最大 100 ミリ秒を、中断後の保存の終了確認に使う。
     let deadline = tokio::time::Instant::now() + limit;
-    if tokio::time::timeout_at(deadline, drain_threads).await.is_err() {
-        for worker in &workers {
-            worker.abort();
-        }
-        return false;
+    let reserve = (limit / 4).min(Duration::from_millis(100));
+    if tokio::time::timeout_at(deadline - reserve, drain).await.is_ok() {
+        return SessionEnd::Completed;
     }
-    let wait_workers = async {
-        for worker in &mut workers {
-            let _ = worker.await;
-        }
-    };
-    if tokio::time::timeout_at(deadline, wait_workers).await.is_err() {
-        for worker in &workers {
-            worker.abort();
-        }
-        return false;
+    for worker in &workers {
+        worker.abort();
     }
-    true
+    if tokio::time::timeout_at(deadline, wait_workers(&mut workers))
+        .await
+        .is_ok()
+    {
+        SessionEnd::Aborted
+    } else {
+        SessionEnd::StillRunning
+    }
+}
+
+/// 中断後に同じ JoinHandle を再度待たないように、終了したものから取り除く。
+async fn wait_workers(workers: &mut Vec<tokio::task::JoinHandle<()>>) {
+    while let Some(worker) = workers.last_mut() {
+        let _ = worker.await;
+        workers.pop();
+    }
 }
 
 impl Drop for RecordingSession {
@@ -191,9 +214,60 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::finish_session_handles;
+    use super::{finish_session_handles, SessionEnd};
 
-    /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば true を返し、完了した処理の結果が残る。
+    // [TRY-012][TRN-023]
+    #[tokio::test]
+    async fn a_blocked_save_keeps_the_break_until_it_finishes() {
+        use crate::{transcript::Speaker, Database};
+        let db = Arc::new(std::sync::Mutex::new(Database::open_in_memory().unwrap()));
+        let id = db.lock().unwrap().create_note().unwrap().id;
+        db.lock()
+            .unwrap()
+            .add_segment(&id, Speaker::Me, 10, 11, "開始")
+            .unwrap();
+        let second = db.lock().unwrap().add_break_if_resumed(&id, 20).unwrap().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let (saved, done) = tokio::sync::oneshot::channel();
+        let writer = db.clone();
+        let note_id = id.clone();
+        // 同期処理に入った発話の保存を、終了待ちが終わるまで止める。
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            writer
+                .lock()
+                .unwrap()
+                .add_segment_in_round(&note_id, second.round, Speaker::Me, 21, 22, "保存中")
+                .unwrap();
+            saved.send(()).unwrap();
+        });
+        ready.await.unwrap();
+        let result = finish_session_handles(None, vec![], vec![worker], Some(Duration::from_millis(100))).await;
+        if result.can_remove_break() {
+            db.lock().unwrap().remove_break_if_empty(second.id).unwrap();
+        }
+        resume.send(()).unwrap();
+        done.await.unwrap();
+        let db = db.lock().unwrap();
+        assert_eq!(db.list_breaks(&id).unwrap(), [second]);
+        assert_eq!(db.add_break_if_resumed(&id, 30).unwrap().unwrap().round, 3);
+    }
+
+    // [TRY-012][TRN-023]
+    #[tokio::test]
+    async fn stop_waits_for_aborted_workers_to_finish() {
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let handle = worker.abort_handle();
+        let completed = tokio::spawn(async {});
+        let end = finish_session_handles(None, vec![], vec![worker, completed], Some(Duration::from_millis(500))).await;
+        assert_eq!(end, SessionEnd::Aborted);
+        assert!(end.can_remove_break());
+        assert!(handle.is_finished());
+    }
+
+    /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば Completed を返し、完了した処理の結果が残る。
     // [TRY-012]
     #[tokio::test]
     async fn finish_session_handles_completes_within_timeout() {
@@ -213,11 +287,12 @@ mod tests {
             Some(Duration::from_secs(2)),
         )
         .await;
-        assert!(completed);
+        assert_eq!(completed, SessionEnd::Completed);
+        assert!(completed.can_remove_break());
         assert_eq!(saved.load(Ordering::SeqCst), 1);
     }
 
-    /// 文字起こしワーカーが上限時間を超えたら待機を打ち切って false を返し、残りのワーカーを中断する。
+    /// 文字起こしワーカーが上限時間を超えたら待機を打ち切り、残りのワーカーを中断する。
     // [TRY-012]
     #[tokio::test]
     async fn finish_session_handles_aborts_workers_after_timeout() {
@@ -242,7 +317,7 @@ mod tests {
             Some(Duration::from_millis(120)),
         )
         .await;
-        assert!(!completed);
+        assert_eq!(completed, SessionEnd::Aborted);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(saved.load(Ordering::SeqCst), 1, "上限までに終わった発話は保存されている");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -273,7 +348,7 @@ mod tests {
         )
         .await;
         let _ = release_tx.send(());
-        assert!(!completed);
+        assert_eq!(completed, SessionEnd::Aborted);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!worker_finished.load(Ordering::SeqCst));
     }

@@ -28,8 +28,8 @@ pub struct CompanionResult {
 
 const SELECT_RESULT: &str = "
     SELECT r.segment_id, r.title, r.source, r.location, r.part, r.excerpt, r.passage,
-           r.clues, s.text, r.source_note_id
-    FROM companion_results r JOIN ordered_segments s ON r.segment_id = s.id
+           r.clues, s.text, r.source_note_id, s.id, s.round, s.started_at
+    FROM companion_results r JOIN transcript_segments s ON r.segment_id = s.id
     WHERE s.note_id = ?1";
 
 fn row_to_result(row: &Row<'_>) -> rusqlite::Result<CompanionResult> {
@@ -104,11 +104,7 @@ impl Database {
     }
 
     pub fn list_companion_results(&self, note_id: &str) -> Result<Vec<CompanionResult>> {
-        let mut stmt = self
-            .conn()
-            .prepare(&format!("{SELECT_RESULT} ORDER BY s.sort_round, s.started_at, s.id"))?;
-        let rows = stmt.query_map([note_id], row_to_result)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.ordered_transcript_rows(note_id, SELECT_RESULT, row_to_result)
     }
 
     pub fn get_companion_result(&self, note_id: &str, segment_id: i64) -> Result<CompanionResult> {
@@ -141,19 +137,12 @@ impl Database {
 
     /// 発言より前の、同じノートの文字起こしを、件数を絞って読む。
     pub fn companion_context(&self, segment: &Segment) -> Result<Vec<(Speaker, String)>> {
-        let mut stmt = self.conn().prepare(
-            "SELECT speaker, text FROM ordered_segments
-             WHERE note_id = ?1 AND (sort_round, started_at, id) <
-                 (SELECT sort_round, started_at, id FROM ordered_segments WHERE id = ?2 AND note_id = ?1)
-             ORDER BY sort_round DESC, started_at DESC, id DESC LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(
-            params![segment.note_id, segment.id, super::ai::CONTEXT_UTTERANCES as i64],
-            |row| Ok((Speaker::parse(&row.get::<_, String>(0)?), row.get(1)?)),
-        )?;
-        let mut previous = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        previous.reverse();
-        Ok(previous)
+        let segments = self.list_segments(&segment.note_id)?;
+        let Some(end) = segments.iter().position(|s| s.id == segment.id) else {
+            return Ok(Vec::new());
+        };
+        let start = end.saturating_sub(super::ai::CONTEXT_UTTERANCES);
+        Ok(segments[start..end].iter().map(|s| (s.speaker, s.text.clone())).collect())
     }
 }
 
