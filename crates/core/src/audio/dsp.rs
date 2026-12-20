@@ -23,6 +23,7 @@ pub fn rms(samples: &[f32]) -> f32 {
 ///
 /// 間引くとき（48kHz → 16kHz など）は、窓関数付き sinc の FIR ローパスで新しいナイキスト周波数より
 /// 上の成分を落としてから線形補間する（折り返し雑音の防止）。音声認識の入力としては十分な品質。
+#[derive(Clone)]
 pub struct Resampler {
     step: f64,
     pos: f64,

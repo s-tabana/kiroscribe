@@ -236,10 +236,17 @@ impl Chunker {
         // 一時停止を挟んで再開する場合、補った無音は背景雑音の推定に含めない。
         let levels = self.recent_levels.clone();
         let index = self.recent_index;
+        let consumed = self.consumed;
+        let partial_len = self.partial.len();
         let mut chunks = self.push(tail);
         if let Some(chunk) = self.finish_with_silence() {
             chunks.push(chunk);
         }
+        // 遅れて届く音声のため、判定区間の位置だけを残し、確定した音声は除く。
+        self.reset();
+        self.consumed = consumed;
+        self.current_start = consumed;
+        self.partial.resize(partial_len, 0.0);
         self.recent_levels = levels;
         self.recent_index = index;
         chunks

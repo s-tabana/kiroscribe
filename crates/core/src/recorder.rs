@@ -309,34 +309,34 @@ impl SourceProcessor {
         // ループバックでは、無音の間は音声が届かない。
         let audio_end_ms = base + self.samples_to_ms(self.input_samples) + frame_ms;
         let gap = captured_at - audio_end_ms;
-        if gap > LONG_GAP_MS || gap_finalized {
+        if gap > LONG_GAP_MS {
             if !gap_finalized {
                 self.finish_before_gap();
             }
-            self.restart_after_gap(captured_at - frame_ms, base, gap);
+            let frame_start = captured_at - frame_ms;
+            let prefix_ms = self.chunker.reset_after_gap(frame_start - base);
+            self.restart_after_gap(frame_start, prefix_ms);
         } else if gap > GAP_TOLERANCE_MS {
+            // 先に発話を確定した場合も、実際の空きで雑音と語頭の余白を更新する。
             let missing = (gap as u64 * self.input_rate as u64 / 1000) as usize;
             self.feed(&vec![0.0; missing]);
+        } else if gap_finalized {
+            self.chunker.reset();
+            self.restart_after_gap(captured_at - frame_ms, 0);
         }
         self.feed(samples);
     }
 
     fn finish_before_gap(&mut self) {
-        let tail = self.resampler.drain_tail();
+        // 確定用の無音で、次の音声の変換位置を進めない。
+        let tail = self.resampler.clone().drain_tail();
         for chunk in self.chunker.finish_before_gap(&tail) {
             self.send(chunk);
         }
     }
 
-    fn restart_after_gap(&mut self, frame_start: i64, base: i64, gap: i64) {
+    fn restart_after_gap(&mut self, frame_start: i64, prefix_ms: i64) {
         self.resampler.reset();
-        let prefix_ms = if gap > LONG_GAP_MS {
-            self.chunker.reset_after_gap(frame_start - base)
-        } else {
-            // 確定後に遅れて届いた音声は、余白を補わず取り込み時刻から始める。
-            self.chunker.reset();
-            0
-        };
         self.base_ms = Some(frame_start - prefix_ms);
         self.input_samples = (prefix_ms as u64 * u64::from(self.input_rate)).div_ceil(1000);
         self.level_sum = 0.0;
@@ -702,8 +702,12 @@ mod tests {
     impl Harness {
         /// 10ms ずつ実時間を進めながら、取り込み時刻付きで音声を入れる（実際の取り込みと同じ）
         fn play(&mut self, audio: &[f32]) {
-            for block in audio.chunks((RATE / 100) as usize) {
-                let captured_at = self.clock.fetch_add(10, Ordering::SeqCst) + 10;
+            self.play_in_blocks(audio, 10);
+        }
+
+        fn play_in_blocks(&mut self, audio: &[f32], block_ms: i64) {
+            for block in audio.chunks((i64::from(RATE) * block_ms / 1000) as usize) {
+                let captured_at = self.clock.fetch_add(block_ms, Ordering::SeqCst) + block_ms;
                 self.processor.process(&AudioFrame {
                     captured_at,
                     samples: block
@@ -833,10 +837,64 @@ mod tests {
         assert!(actual.wav == expected.wav);
     }
 
-    // [TRN-016][TRN-006][TRN-010]
+    fn check_short_gap_after_idle(noise: f32, gap: i64, wait: i64, block_ms: i64, expected_start: i64) {
+        let mut before = if noise > 0.0 { vec![noise; RATE as usize * 4] } else { Vec::new() };
+        before.extend(tone(1.5).into_iter().map(|v| v + noise));
+        let gain = if noise > 0.0 { 0.08 / 0.3 } else { 1.0 };
+        let duration = if block_ms == 20 { 1.0 } else { 1.2 };
+        let after: Vec<_> = tone(duration).into_iter().map(|v| v * gain).collect();
+
+        for rate in [TARGET_SAMPLE_RATE, RATE] {
+            let record = |timeout| {
+                let mut h = harness_with_rate(Speaker::Them, rate);
+                h.play_in_blocks(&before, 20);
+                let end = h.clock.load(Ordering::SeqCst);
+                if timeout {
+                    h.processor.observe_idle(end + wait);
+                    assert_eq!(h.jobs.len(), 1);
+                }
+                h.clock.store(end + gap, Ordering::SeqCst);
+                h.play_in_blocks(&after, block_ms);
+                h.processor.finish();
+                h.drain_jobs()
+            };
+            let expected = record(false);
+            let actual = record(true);
+            assert_eq!(expected.len(), 2);
+            assert_eq!(actual.len(), 2);
+            assert_eq!(actual[1].started_at, T0 + expected_start);
+            for (job, original) in actual.iter().zip(expected) {
+                assert_eq!(job.started_at, original.started_at);
+                assert_eq!(job.ended_at, original.ended_at);
+                assert_eq!(job.continues_utterance, original.continues_utterance);
+                assert!(job.wav == original.wav);
+            }
+        }
+    }
+
+    // [TRN-005][TRN-016]
+    #[test]
+    fn short_gap_after_idle_keeps_quiet_speech() {
+        check_short_gap_after_idle(0.05, 2_990, 3_005, 20, 8_190);
+    }
+
+    // [TRN-005][TRN-016]
+    #[test]
+    fn short_gap_after_idle_keeps_preroll() {
+        check_short_gap_after_idle(0.0, 2_990, 3_005, 20, 4_170);
+    }
+
+    // [TRN-005][TRN-016]
+    #[test]
+    fn short_gap_after_idle_keeps_quiet_batch() {
+        check_short_gap_after_idle(0.05, 2_050, 3_240, 1_200, 7_230);
+    }
+
+    // [TRN-005][TRN-016][TRN-006][TRN-010]
     #[test]
     fn idle_then_delayed_batch_preserves_audio_and_capture_times() {
-        for gap in [0, 500, 2_000, 3_000] {
+        // 語頭の余白は、発話の先頭を含む30ミリ秒の判定区間から300ミリ秒前まで。
+        for (gap, prefix_ms) in [(0, 0), (500, 0), (2_000, 320), (3_000, 300)] {
             let mut h = harness_with_rate(Speaker::Them, TARGET_SAMPLE_RATE);
             h.play(&tone(1.5));
             h.idle(3_250);
@@ -852,9 +910,11 @@ mod tests {
             assert_eq!(jobs.len(), 2);
             let second = &jobs[1];
             assert!(!second.continues_utterance);
-            assert_eq!(second.started_at, start);
+            assert_eq!(second.started_at, start - prefix_ms);
             assert_eq!(second.ended_at, start + 4_200);
-            assert!(second.wav == encode_wav_mono_i16(&samples, TARGET_SAMPLE_RATE));
+            let mut expected = vec![0.0; prefix_ms as usize * 16];
+            expected.extend(samples);
+            assert!(second.wav == encode_wav_mono_i16(&expected, TARGET_SAMPLE_RATE));
         }
     }
 
