@@ -41,7 +41,7 @@ export function CompanionWindow() {
   const [cardStatus, setCardStatus] = useState<CardStatus | null>(null);
   const [working, setWorking] = useState(false);
 
-  const [recordingStatus] = useRecordingStatus(backend);
+  const recordingStatus = useRecordingStatus(backend);
   const isExpanded = payload?.mode === "expanded";
   const elapsed = useRecordingElapsed(recordingStatus, isExpanded);
 

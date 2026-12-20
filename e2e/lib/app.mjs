@@ -6,11 +6,12 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { freePorts } from "./driver-ports.mjs";
+import { onTestExit } from "./driver-cleanup.mjs";
 import { ANTHROPIC_KEY, OPENAI_KEY, startMockServer } from "./mock-server.mjs";
 import { Session, waitForServer } from "./webdriver.mjs";
 
@@ -30,32 +31,6 @@ export function appBinary() {
 export function tauriDriverBinary() {
   return process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${EXE}`);
 }
-
-export function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-/** 起動した tauri-driver とアプリ。テストが途中で打ち切られても残さないよう、このプロセスの終了時に止める */
-const spawned = { drivers: new Set(), workspaces: new Set() };
-process.on("exit", () => {
-  for (const driver of spawned.drivers) driver.kill();
-  for (const workspace of spawned.workspaces) {
-    const pid = workspace.pid();
-    if (pid === null) continue;
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // 既に終了している
-    }
-  }
-});
 
 function isAlive(pid) {
   try {
@@ -258,56 +233,63 @@ export class Workspace {
 
 /** 起動したアプリ 1 つ（tauri-driver のプロセスと、WebDriver のセッション） */
 export class App {
-  constructor(workspace, driver, session, logFile) {
+  constructor(workspace, driver, logFile) {
     this.workspace = workspace;
     this.driver = driver;
-    this.session = session;
+    this.unregisterDriver = onTestExit(() => this.stopDriver());
+    this.unregisterApp = onTestExit(() => this.stopApp());
     this.logFile = logFile;
     this.mainHandle = null;
   }
 
   /** tauri-driver を起動し、その下でアプリを起動する。環境変数は tauri-driver → ネイティブのドライバー → アプリへ引き継がれる */
   static async launch(workspace, { index = 1, waitForMain = true, args: appArgs = [], binary = appBinary() } = {}) {
-    const [port, nativePort] = [await freePort(), await freePort()];
+    const [port, nativePort] = await freePorts(2);
     const logFile = workspace.file(`app-${index}.log`);
     const log = fs.openSync(logFile, "a");
     const args = ["--port", String(port), "--native-port", String(nativePort)];
     if (process.env.KIROSCRIBE_E2E_NATIVE_DRIVER) {
       args.push("--native-driver", process.env.KIROSCRIBE_E2E_NATIVE_DRIVER);
     }
-    const driver = spawn(tauriDriverBinary(), args, {
-      env: appEnvironment(workspace),
-      stdio: ["ignore", log, log],
-      windowsHide: true,
-    });
-    fs.closeSync(log);
-    spawned.drivers.add(driver);
-    spawned.workspaces.add(workspace);
+    let driver;
+    try {
+      driver = spawn(tauriDriverBinary(), args, {
+        env: appEnvironment(workspace),
+        detached: !IS_WINDOWS,
+        stdio: ["ignore", log, log],
+        windowsHide: true,
+      });
+    } finally {
+      fs.closeSync(log);
+    }
+    const app = new App(workspace, driver, logFile);
     const failed = new Promise((_, reject) => {
       driver.once("error", (err) => reject(new Error(`tauri-driver を起動できません（${tauriDriverBinary()}）: ${err.message}`)));
-      driver.once("exit", (code) => reject(new Error(`tauri-driver が終了しました（終了コード ${code}）。ログ: ${logFile}`)));
+      driver.once("exit", (code, signal) => reject(new Error(`tauri-driver が終了しました（${signal ?? code}）。ログ: ${logFile}`)));
     });
     failed.catch(() => {}); // 正常に止めたときの「終了しました」は無視する
 
     const baseUrl = `http://127.0.0.1:${port}`;
-    let session;
     try {
-      await Promise.race([waitForServer(baseUrl), failed]);
-      session = await Promise.race([Session.create(baseUrl, { application: binary, args: appArgs }), failed]);
+      await waitForServer(driver, "tauri-driver", port, { nativePort });
+      app.session = await Promise.race([Session.create(baseUrl, { application: binary, args: appArgs }), failed]);
+      if (waitForMain) {
+        app.mainHandle = await app.session.currentWindow();
+        await app.session.$(".sidebar", { timeout: 30_000 });
+      }
+      return app;
     } catch (err) {
-      driver.kill();
+      try {
+        app.stopDriver();
+      } finally {
+        app.stopApp();
+      }
       throw new Error(
         `アプリ（${binary}）を起動できませんでした: ${err.message}\n` +
           `（Windows では、msedgedriver と WebView2 のバージョンが合っていないと、ここで止まることがあります）\n` +
           tail(logFile),
       );
     }
-    const app = new App(workspace, driver, session, logFile);
-    if (waitForMain) {
-      app.mainHandle = await session.currentWindow();
-      await session.$(".sidebar", { timeout: 30_000 });
-    }
-    return app;
   }
 
   /** メインウィンドウを操作の対象にする */
@@ -380,26 +362,39 @@ export class App {
     return pid !== null && isAlive(pid);
   }
 
+  stopDriver() {
+    // Linux では親が終了しても残る子を含めて停止する。
+    try {
+      if (IS_WINDOWS || !this.driver.pid) this.driver.kill();
+      else process.kill(-this.driver.pid, "SIGTERM");
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+    this.unregisterDriver();
+  }
+
+  // トレイに常駐するアプリは、ドライバーが止まっても残ることがある。
+  stopApp(pid = this.workspace.pid()) {
+    if (pid !== null && isAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+    }
+    this.unregisterApp();
+  }
+
   /** アプリを終了する */
   async stop() {
     const pid = this.workspace.pid();
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
-    this.driver.kill();
-    // トレイに常駐するアプリなので、ドライバーが止まっても残ることがある。残っていたら止める
-    if (pid !== null) {
-      for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
-      if (isAlive(pid)) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // 既に終了している
-        }
-        for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
-      }
-    }
+    this.stopDriver();
+    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
+    this.stopApp(pid);
+    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
     fs.rmSync(this.workspace.file("app.pid"), { force: true });
-    spawned.drivers.delete(this.driver);
     // Windows では、ウェブビューのプロセスが少し遅れて終わる。同じデータのまますぐ起動し直すと、
     // 前のプロセスがデータフォルダをつかんでいて起動に失敗することがあるので、少し待つ
     if (IS_WINDOWS) await sleep(1_500);
@@ -584,7 +579,6 @@ export class Context {
   async dispose() {
     if (this.app) await this.app.stop().catch(() => {});
     await this.server.stop();
-    spawned.workspaces.delete(this.work);
     try {
       fs.rmSync(this.work.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch (err) {
