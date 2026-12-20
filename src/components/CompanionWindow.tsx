@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import { companionCopyText, COMPANION_SOURCE_LABEL } from "../lib/companion";
-import { elapsedMs, formatElapsed } from "../lib/elapsed";
+import { formatElapsed } from "../lib/elapsed";
 import type { CompanionResult, CompanionWindowPayload } from "../lib/types";
-import { useNow } from "../hooks/useNow";
+import { useRecordingElapsed } from "../hooks/useRecordingTime";
 import { useRecordingStatus } from "../hooks/useRecordingStatus";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, LogoMark } from "./icons";
 
@@ -43,7 +43,7 @@ export function CompanionWindow() {
 
   const [recordingStatus] = useRecordingStatus(backend);
   const isExpanded = payload?.mode === "expanded";
-  const now = useNow(isExpanded);
+  const elapsed = useRecordingElapsed(recordingStatus, isExpanded);
 
   const mountedRef = useRef(true);
   const lastNoteIdRef = useRef<string | null>(null);
@@ -68,19 +68,25 @@ export function CompanionWindow() {
 
   useEffect(() => {
     mountedRef.current = true;
+    // 購読開始の前後に状態を取得する。新しい取得や通知があれば古い応答は使わない。
+    let active = true;
+    let latest = 0;
     const load = () => {
+      const request = ++latest;
       void backend.getCompanionWindowState().then((state) => {
-        if (mountedRef.current) applyPayload(state);
+        if (active && request === latest) applyPayload(state);
       });
     };
     load();
     const off = backend.onCompanionWindowUpdate(
       (next) => {
-        if (mountedRef.current) applyPayload(next);
+        latest++;
+        if (active) applyPayload(next);
       },
       () => load(),
     );
     return () => {
+      active = false;
       mountedRef.current = false;
       off();
       clearTimeout(copyTimerRef.current);
@@ -360,7 +366,7 @@ export function CompanionWindow() {
         {recordingThis && (
           <span className="cw-timer" role="timer">
             <span className="rec-dot" aria-hidden="true" />
-            {formatElapsed(elapsedMs(recordingStatus, now))}
+            {formatElapsed(elapsed)}
           </span>
         )}
         <button

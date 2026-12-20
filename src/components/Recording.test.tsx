@@ -26,6 +26,42 @@ function currentNoteId(backend: MemoryBackend) {
 }
 
 describe("録音", () => {
+  it.each([true, false])("[REC-016] 初回取得より先に一時停止の通知が届いた場合だけ通知を優先する（%s）", async (pause) => {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const recording = await backend.startRecording(await currentNoteId(backend));
+    let finish!: (status: typeof recording) => void;
+    vi.spyOn(backend, "getRecordingStatus").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue("プロダクト定例");
+    if (pause) await act(async () => { await backend.pauseRecording(); });
+    await act(async () => finish(recording));
+    expect(screen.getByRole("timer")).toHaveTextContent(pause ? "一時停止中" : "録音中");
+  });
+
+  it("[REC-013] 録音の起点を補正した通知の後に別のノートを開いても録音時間を保つ", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    const [note, other] = await backend.listNotes();
+    let notify!: Parameters<typeof backend.onRecordingStatus>[0];
+    vi.spyOn(backend, "onRecordingStatus").mockImplementation((cb) => {
+      notify = cb;
+      return () => {};
+    });
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue(note.title);
+    vi.useFakeTimers();
+    try {
+      const status = { noteId: note.id, state: "recording" as const, elapsedMs: 0, runningSince: Date.now() - 1_800_000, sources: [] };
+      await act(async () => notify(status));
+      vi.setSystemTime(Date.now() - 600_000);
+      await act(async () => notify({ ...status, runningSince: Date.now() - 1_800_000 }));
+      await act(async () => { screen.getAllByText(other.title)[0].click(); });
+      expect(screen.getByText("別のノートで録音中 30:00")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("[REC-001][REC-009][REC-014][TRN-016][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
     const user = userEvent.setup();
     const backend = await setup();
