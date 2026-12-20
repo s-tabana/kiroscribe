@@ -26,12 +26,12 @@ function lineError(line, message) {
   return new UsageError(`${line} 行目: ${message}`);
 }
 
-function parseMarkdown(source, inlineHtml) {
+function parseMarkdown(source) {
   const [{ parse, postprocess, preprocess }, { gfm }] = requireMarkdown();
   // 成立しない脚注や行内コメントの候補ごとに、解析済みの範囲を再走査しない。
   const disable = [];
   if (!source.includes("[^")) disable.push("gfmPotentialFootnoteCall");
-  if (!inlineHtml) disable.push("htmlText");
+  if (!source.includes("-->")) disable.push("htmlText");
   const parser = parse({ extensions: [gfm(), { disable: { null: disable } }] });
   // 字下げしたコードの次では、段落を中断せずに任意の番号からリストを開始できる。
   // partial を指定し、次の行の中断判定にコードの解析状態を残さない。
@@ -45,13 +45,9 @@ function parseMarkdown(source, inlineHtml) {
   return { events, lazy: parser.lazy };
 }
 
-function lineStart(source, offset) {
-  return source.lastIndexOf("\n", offset - 1) + 1;
-}
-
 // micromark の開始・終了イベントを順に読み、文書直下の見出しだけを記録する。
 function parseBody(source) {
-  const { events, lazy } = parseMarkdown(source, source.includes("-->"));
+  const { events, lazy } = parseMarkdown(source);
   const headings = [];
   const html = [];
   let depth = 0;
@@ -142,92 +138,23 @@ function sectionBounds(headings, source) {
 }
 
 // 引用符付きの属性値を含むタグは、途中でコメントの記号が現れても最後まで読む。
-function replaceComments(html, replace) {
-  return html.replace(/<[a-zA-Z](?:[^<>"']|"[^"]*"|'[^']*')*>|<!--(?:-?>|[\s\S]*?-->|[\s\S]*$)/g,
-    (match, index) => match.startsWith("<!--") ? replace(match, index) : match);
-}
-
-// 原文の HTML はエスケープして、Markdown から生成したタグと区別する。
-function enterHtml() {
-  this.buffer();
-}
-
-function exitHtml(token) {
-  this.resume();
-  const fragment = this.sliceSerialize(token);
-  // 行内のコメントは、画像の alt 属性に入るかが決まってから除く。
-  if (token.type === "htmlText" && fragment.startsWith("<!--")) {
-    this.raw("<!--" + this.encode(fragment) + "-->");
-    return;
-  }
-  const text = this.encode(replaceComments(fragment, (comment) => comment.includes("\n") ? "\n" : ""));
-  if (token.type === "htmlFlow" && fragment.startsWith("<!--") && text.trim()) {
-    this.raw("<p>" + text + "</p>");
-  } else {
-    this.raw(text);
-  }
-}
-
-// 比較用の HTML では、リストの行間にかかわらず段落をタグで囲む。
-const comparisonHtml = {
-  enter: {
-    htmlFlow: enterHtml,
-    htmlText: enterHtml,
-    paragraph() {
-      this.setData("slurpAllLineEndings");
-      this.tag("<p>");
-    },
-  },
-  exit: {
-    htmlFlow: exitHtml,
-    htmlText: exitHtml,
-    paragraph() {
-      this.tag("</p>");
-    },
-  },
-};
-
-function rendered(source, inlineHtml) {
-  const [{ compile }, { gfmHtml }] = requireMarkdown();
-  const html = compile({
-    // リンク先を省略せずに比較する。この HTML は表示にも出力にも使わない。
-    allowDangerousProtocol: true,
-    htmlExtensions: [gfmHtml(), comparisonHtml],
-  })(parseMarkdown(source, inlineHtml).events);
-  // 各項目に表示番号を付けてから、隣り合う同種のリストの境界を除く。
-  const lists = [];
-  const visible = replaceComments(html, (comment) => comment.includes("\n") ? "\n" : "");
-  return visible.replace(/<ol(?: start="(\d+)")?>|<ul>|<\/[ou]l>|<li>/g, (tag, start) => {
-    if (tag === "<li>") {
-      const list = lists.at(-1);
-      return list?.number === undefined ? tag : '<li value="' + list.number++ + '">';
+function checkComments(source, html, start, end) {
+  const tagOrComment = /<[a-zA-Z](?:[^<>"']|"[^"]*"|'[^']*')*>|<!--(?:-?>|[\s\S]*?-->|[\s\S]*$)/g;
+  for (const token of html) {
+    if (token.start.offset >= end) break;
+    const fragment = source.slice(token.start.offset, token.end.offset);
+    if (!fragment.includes("<!--")) continue;
+    for (const match of fragment.matchAll(tagOrComment)) {
+      if (!match[0].startsWith("<!--")) continue;
+      const line = token.start.line + fragment.slice(0, match.index).split("\n").length - 1;
+      if (!match[0].endsWith("-->") && token.end.offset === source.length) {
+        throw lineError(line, "閉じていない HTML コメントを「-->」で閉じてください");
+      }
+      if (start && token.start.offset >= start.offset) {
+        throw lineError(line, "HTML コメントを「## リリースノート」の節の外に書いてください");
+      }
     }
-    if (tag.startsWith("</")) lists.pop();
-    else lists.push({ number: tag === "<ul>" ? undefined : Number(start ?? 1) });
-    return tag.startsWith("<ol") ? "<ol>" : tag;
-  })
-    .replace(/<\/([ou]l)>\s*<\1>/g, "")
-    .replace(/<\/code><\/pre>\s*<pre><code>/g, "\n")
-    .replace(/<pre><code>[\s\S]*?<\/code><\/pre>|<code>[\s\S]*?<\/code>|[^<]+|<[^>]+>/g, (part) =>
-      part.startsWith("<pre>") ? part.replace(/\n{2,}/g, "\n") : part.trim());
-}
-
-function checkDisplay(original, notes, comments, remove) {
-  const inlineHtml = original.includes("-->");
-  const expected = rendered(original, inlineHtml);
-  if (rendered(notes, inlineHtml) === expected) return;
-  // 先頭から除くコメントの数を変え、表示が変わる境界の行を求める。
-  let left = 0;
-  let right = comments.length;
-  while (right - left > 1) {
-    const middle = Math.floor((left + right) / 2);
-    if (rendered(remove(middle), inlineHtml) === expected) left = middle;
-    else right = middle;
   }
-  const { line, standalone } = comments[left];
-  throw lineError(line, standalone
-    ? "コメントを消すか、別の場所に書いてください"
-    : "コメントは単独の行に書き、前後に空行を入れてください");
 }
 
 export function extractReleaseNotes(body) {
@@ -237,56 +164,21 @@ export function extractReleaseNotes(body) {
   if (fence && fence.offset < end) {
     throw lineError(fence.line, "開始記号と同じ種類の記号でコードブロックを閉じてください");
   }
+  checkComments(source, html, start, end);
   const invalidTable = invalidTables.find(({ offset }) => start?.offset <= offset && offset < end);
   if (invalidTable) {
     throw lineError(invalidTable.line, "表の前に空行を入れ、見出しの行と区切りの行の列の数を合わせてください");
   }
-  const comments = [];
-  for (const token of html) {
-    const { start: from, end: to } = token;
-    if (from.offset >= end) break;
-    const fragment = source.slice(from.offset, to.offset);
-    if (missingBlank.has(token) && !fragment.startsWith("<!--")) {
-      throw lineError(from.line, `HTML のタグの${missingBlank.get(token)}に空行を入れてください`);
-    }
-    if (!fragment.includes("<!--")) continue;
-    const first = comments.length;
-    const remaining = replaceComments(fragment, (comment, index) => {
-      const line = from.line + fragment.slice(0, index).split("\n").length - 1;
-      if (!comment.endsWith("-->") && to.offset === source.length) {
-        throw lineError(line, "閉じていない HTML コメントを「-->」で閉じてください");
-      }
-      if (start && from.offset >= start.offset) {
-        const begin = from.offset + index;
-        const after = begin + comment.length;
-        const standalone = token.type === "htmlFlow" && fragment.trim() === comment;
-        comments.push({ begin, after, line, standalone, text: comment.replace(/[^\n]/g, "") });
-      }
-      return "";
-    });
-    // コメントで始まるブロックに文が残る場合だけ、独立した段落にする。
-    if (comments.length > first && token.type === "htmlFlow" && fragment.startsWith("<!--") && remaining.trim()) {
-      const comment = comments[first];
-      comment.begin = lineStart(source, from.offset);
-      comment.text = "\n" + source.slice(comment.begin, from.offset) + comment.text;
-      const last = comments.at(-1);
-      last.text += source.slice(last.after, to.offset) + "\n";
-      last.after = to.offset;
+  for (const [token, side] of missingBlank) {
+    if (token.start.offset >= end) break;
+    const fragment = source.slice(token.start.offset, token.end.offset);
+    if (!fragment.trimStart().startsWith("<!--")) {
+      throw lineError(token.start.line, `HTML のタグの${side}に空行を入れてください`);
     }
   }
   if (!start) throw lineError(1, "「## リリースノート」の節がありません。本文に追加してください");
-  function remove(count) {
-    let cursor = start.offset;
-    let notes = "";
-    for (const { begin, after, text } of comments.slice(0, count)) {
-      notes += source.slice(cursor, begin) + text;
-      cursor = after;
-    }
-    return trimBlankLines((notes + source.slice(cursor, end)).split("\n"));
-  }
-  const notes = remove(comments.length);
+  const notes = trimBlankLines(source.slice(start.offset, end).split("\n"));
   if (!notes) throw lineError(start.line, "「## リリースノート」に本文がありません。変更内容を記入してください");
-  if (comments.length) checkDisplay(source.slice(start.offset, end), notes, comments, remove);
   return notes;
 }
 

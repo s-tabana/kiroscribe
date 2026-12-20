@@ -22,31 +22,21 @@ const pr = {
 };
 const api = (...pages) => () => JSON.stringify(pages);
 
+for (const before of ["1. 手順", "- 項目", "> 引用", "[^1]: 注"]) {
+  test(`[REL-004] 節の前で「${before}」に続く字下げしたコメントをタグと区別する`, () => {
+    const indent = before === "- 項目" ? " " : "  ";
+    const intro = "## 概要\n" + before + "\n" + indent + "<!-- 注 -->\n続き\n\n";
+    assert.equal(extractReleaseNotes(intro + pr.body), "- 更新しました。");
+  });
+}
+
 for (const [name, input, expected = input] of [
-  ["コメント直後の文と区切り線", "<!-- #12 --> 設定が変わります。\n---\n- 変更", " 設定が変わります。\n\n---\n- 変更"],
-  ["コメント直後の文の前後", "- 項目\n<!-- 注 --> 説明\n次の段落", "- 項目\n\n 説明\n\n次の段落"],
-  ["短いコメントの後の文", "<!--> 本文が消える\n- 次の項目", " 本文が消える\n\n- 次の項目"],
-  ["項目中の短いコメント", "- 項目\n  <!---> 項目の続き\n- 次", "- 項目\n\n   項目の続き\n\n- 次"],
-  ["末尾の短いコメント", "<!--> 本文", " 本文"],
-  ["行内 HTML とコメント", '- <a title="`">a</a> <!-- x --> <a title="`">b</a>', '- <a title="`">a</a>  <a title="`">b</a>'],
-  ["分類のコメント", "- 項目1\n\n<!-- 分類 -->\n\n- 項目2", "- 項目1\n\n\n\n- 項目2"],
-  ["番号が続く項目", "1. 項目1\n\n<!-- 分類 -->\n\n2. 項目2", "1. 項目1\n\n\n\n2. 項目2"],
-  ["入れ子を含む連番", "3. 親\n   1. 子\n\n<!-- 注 -->\n\n4. 次", "3. 親\n   1. 子\n\n\n\n4. 次"],
-  ["字下げしたコードの間", "    code1\n\n<!-- メモ -->\n\n    code2", "    code1\n\n\n\n    code2"],
-  ["項目間の見出しを含むコメント", "- 変更\n<!--\n## メモ\n-->\n- 変更2", "- 変更\n\n\n\n- 変更2"],
-  ["項目間の短いコメント", "- 改善\n\n<!-->\n\n- 修正", "- 改善\n\n\n\n- 修正"],
-  ["項目の末尾と項目間のコメント", "- 項目1 <!-- 注 -->\n<!-- メモ -->\n- 項目2", "- 項目1 \n\n- 項目2"],
-  ["項目内のコメント行", "- 項目1\n  <!-- メモ -->\n- 項目2", "- 項目1\n  \n- 項目2"],
-  ["項目末尾の複数行のコメント", "- 項目1<!--\nメモ\n-->\n- 項目2", "- 項目1\n\n\n- 項目2"],
-  ["項目の説明の前", "- 項目1\n- <!-- メモ --> 説明\n- 項目3", "- 項目1\n\n-  説明\n\n- 項目3"],
-  ["引用内の HTML ブロック", "> <pre><!-- x --></pre>\n> 続き", "> <pre></pre>\n> 続き"],
-  ["引用内で終わるコメント", "> <!-- unclosed\n\n行1<br>行2", "> \n\n行1<br>行2"],
-  ["項目内で終わるコメント", "- <!-- unclosed\n\n<kbd>Ctrl</kbd>", "- \n\n<kbd>Ctrl</kbd>"],
   ["画像の代替テキスト", '<img src="a.png" alt="<!-- 例 -->">'],
   ["リンク先の属性値", '<a href="https://example.com/<!--x-->">リンク</a>'],
   ["行内の属性値", '文 <a href="https://example.com" title="<!-- x -->">リンク</a> 続き'],
   ["コードの言語名", '<pre lang="<!-- x -->js">code</pre>'],
-  ["属性値とコメント", "<pre title='><!-- x -->'><!-- y -->文</pre>", "<pre title='><!-- x -->'>文</pre>"],
+  ["一重引用符の属性値", "<pre title='><!-- x -->'>文</pre>"],
+  ["複数行の属性値", '<pre title="例\n<!-- 注 -->">本文</pre>'],
   ["最初の見出しで終了", "- 変更\n## 確認結果\n内部\n# 完了条件\n内部", "- 変更"],
   ["入れ子の後の段落と区切り線", "- 改善\n  - 詳細\n\n  続きの説明です。\n---\n- 変更"],
   ["入れ子の後の項目内の見出し", "- 改善\n  - 詳細\n\n  ## 小見出し\n- 変更"],
@@ -58,7 +48,6 @@ for (const [name, input, expected = input] of [
   ["空白とタブで字下げしたコード", " \t<!-- 例 -->"],
   ["項目の先頭のコード", "-     <!-- 例 -->"],
   ["項目内のコードに続く文書直下の見出し", "- 改善\n続き\n  ```\n  a\n## 確認\n  ```\n非公開", "- 改善\n続き\n  ```\n  a"],
-  ["リンクの後のコメント", "- [#12](https://example.com/12) の修正 <!-- メモ -->", "- [#12](https://example.com/12) の修正 "],
   ["項目内のコードの空行", "- 項目\n  ```\n  a\n\n  b\n  ```"],
   ["小見出しの直後の区切り線", "### 更新\n---\n- 改善"],
   ["大文字の HTML タグと空行", "<PRE>\n\n## 例\n</PRE>\n続き"],
@@ -71,7 +60,34 @@ for (const [name, input, expected = input] of [
   });
 }
 
+function assertComment(body, line) {
+  assert.throws(() => extractReleaseNotes(body), {
+    message: `${line} 行目: HTML コメントを「## リリースノート」の節の外に書いてください`,
+  });
+}
+
 for (const [name, input, line] of [
+  ["コメント直後の文と区切り線", "<!-- #12 --> 設定が変わります。\n---\n- 変更", 3],
+  ["コメント直後の文の前後", "- 項目\n<!-- 注 --> 説明\n次の段落", 4],
+  ["短いコメントの後の文", "<!--> 本文が消える\n- 次の項目", 3],
+  ["項目中の短いコメント", "- 項目\n  <!---> 項目の続き\n- 次", 4],
+  ["末尾の短いコメント", "<!--> 本文", 3],
+  ["行内 HTML とコメント", '- <a title="`">a</a> <!-- x --> <a title="`">b</a>', 3],
+  ["分類のコメント", "- 項目1\n\n<!-- 分類 -->\n\n- 項目2", 5],
+  ["番号が続く項目", "1. 項目1\n\n<!-- 分類 -->\n\n2. 項目2", 5],
+  ["入れ子を含む連番", "3. 親\n   1. 子\n\n<!-- 注 -->\n\n4. 次", 6],
+  ["字下げしたコードの間", "    code1\n\n<!-- メモ -->\n\n    code2", 5],
+  ["項目間の見出しを含むコメント", "- 変更\n<!--\n## メモ\n-->\n- 変更2", 4],
+  ["項目間の短いコメント", "- 改善\n\n<!-->\n\n- 修正", 5],
+  ["項目の末尾と項目間のコメント", "- 項目1 <!-- 注 -->\n<!-- メモ -->\n- 項目2", 3],
+  ["項目内のコメント行", "- 項目1\n  <!-- メモ -->\n- 項目2", 4],
+  ["項目末尾の複数行のコメント", "- 項目1<!--\nメモ\n-->\n- 項目2", 3],
+  ["項目の説明の前", "- 項目1\n- <!-- メモ --> 説明\n- 項目3", 4],
+  ["引用内の HTML ブロック", "> <pre><!-- x --></pre>\n> 続き", 3],
+  ["引用内で終わるコメント", "> <!-- unclosed\n\n行1<br>行2", 3],
+  ["項目内で終わるコメント", "- <!-- unclosed\n\n<kbd>Ctrl</kbd>", 3],
+  ["属性値とコメント", "<pre title='><!-- x -->'><!-- y -->文</pre>", 3],
+  ["リンクの後のコメント", "- [#12](https://example.com/12) の修正 <!-- メモ -->", 3],
   ["自動リンクのパス", "https://example.com<!-- x -->/evil", 3],
   ["自動リンク同士の結合", "https://example.com/<!-- 注 -->https://example.org", 3],
   ["自動リンクのドメイン", "https://example.com<!-- x -->.evil.example", 3],
@@ -79,7 +95,7 @@ for (const [name, input, line] of [
   ["メール", "user@example.com<!-- x -->.evil.example", 3],
   ["画像の代替テキスト", "![図<!-- x -->](https://example.com/a.png)", 3],
   ["表の自動リンク", "| URL | 内容 |\n| --- | --- |\n| https://example.com<!-- x -->/evil | 例 |", 5],
-  ["複数のコメント", "文<!-- 注 -->字\n\nhttps://example.com<!-- 注 -->/path\n\n文<!-- 注 -->字", 5],
+  ["複数のコメント", "文<!-- 注 -->字\n\nhttps://example.com<!-- 注 -->/path\n\n文<!-- 注 -->字", 3],
   ["段落の分割", "文の前<!--\nメモ\n-->文の後", 3],
   ["同じ行の閉じ記号", "### 見出し ###<!-- x -->", 3],
   ["表の区切り", "| a | b |\n| ---<!-- x --> | --- |", 4],
@@ -88,23 +104,31 @@ for (const [name, input, line] of [
   ["引用", '<img src="a.png">\n<!-- 例 -->\n> 引用\n## 引用の見出し', 4],
   ["コードスパン", "<!-- 注 --> `コード`", 3],
   ["強調", "<!-- 注 --> **説明**", 3],
+  ["閉じていないタグの次の行", "<pre>\n<a\n<!-- 注 -->\n</pre>", 5],
+  ["属性値の次の行", '<pre title="<!-- 例 -->">\n<!-- 注 --></pre>', 4],
+  ["画像の間", '<img src="a.png">\n\n<!-- 注 -->\n\n<img src="b.png">', 5],
+  ["複数行の項目", "- 変更 <!-- 注 -->\n  詳細", 3],
+  ["引用の途中", "> <!-- 注 --> 説明\n> 続き", 3],
+  ["改行を含むコメント", "<pre>a<!--\n-->b</pre>", 3],
+  ["同じ行の複数のコメント", "1. a\n\n<!-- 注 --><!-- 補足 -->\n\n5. b", 5],
+  ["字下げしたコメント", "1. 手順\n  <!-- 注 -->\n2. 次", 4],
+  ["表の列数とコメント", "文<!-- 注 -->\n\n前文\n| --- | --- |\n| :--- | ---: |", 3],
 ]) {
-  test(`[REL-004] コメントの削除で書式が変わる場合は元の行を示す（${name}）`, () => {
-    assert.throws(() => extractReleaseNotes("## リリースノート\n\n" + input),
-      new RegExp(line + " 行目.*コメントは単独の行に書き、前後に空行を入れてください"));
+  test(`[REL-004] 節内の最初のコメントの行を示す（${name}）`, () => {
+    assertComment("## リリースノート\n\n" + input, line);
   });
 }
 
-test("[REL-004] コメントの削除で参照先が変わるリンクと画像を拒否する", () => {
+test("[REL-004] リンクと画像の参照に含まれるコメントを拒否する", () => {
   const definitions = "\n\n[foo<!-- x -->]: https://right.example/a.png\n[foo]: https://wrong.example/b.png";
   for (const ref of ["[foo<!-- x -->]", "[foo<!-- x -->][]", "![foo<!-- x -->]"]) {
-    assert.throws(() => extractReleaseNotes("## リリースノート\n" + ref + definitions), /2 行目.*コメント/);
+    assertComment("## リリースノート\n" + ref + definitions, 2);
   }
 });
 
-test("[REL-004] 番号が飛ぶ場合は番号を変えるコメントの行を示す", () => {
+test("[REL-004] 番号付きリストでも最初のコメントの行を示す", () => {
   const body = "## リリースノート\n1. a <!-- 注 -->\n\n<!-- 分類 -->\n\n5. b";
-  assert.throws(() => extractReleaseNotes(body), /4 行目.*コメントを消すか、別の場所に書いてください/);
+  assertComment(body, 2);
 });
 
 test("[REL-004] タグの後の空行を挟んで同じ項目や脚注が続く場合はタグの前に空行を求める", () => {
@@ -113,17 +137,19 @@ test("[REL-004] タグの後の空行を挟んで同じ項目や脚注が続く�
     ["- 親\n  - 子", "<br>", "  確認\n  ---\n非公開"],
     ["- 項目", "<br>", "  補足\n\n  ## 確認\n非公開"],
     ["- 項目", "</pre>", "   ~~~\n## 確認\n非公開"],
-    ["[^1]: 注", '<img src="a.png">', "    <!-- 例 -->\n- 次"],
+    ["[^1]: 注", '<img src="a.png">', "    補足\n- 次"],
   ]) {
     const body = ["## リリースノート", before, tag, "", after].join("\n");
     assert.throws(() => extractReleaseNotes(body),
       new RegExp((before.split("\n").length + 2) + " 行目.*HTML のタグの前に空行を入れてください"));
   }
+  assertComment('## リリースノート\n[^1]: 注\n<img src="a.png">\n\n    <!-- 例 -->\n- 次', 5);
   const title = "## リリースノート\n";
   const tag = '- 項目\n<img src="a.png">\n\n';
   for (const indent of ["    ", "\t"]) {
     const code = indent + "<!-- 例 -->\n- 次";
-    assert.throws(() => extractReleaseNotes(title + tag + code),
+    assertComment(title + tag + code, 5);
+    assert.throws(() => extractReleaseNotes(title + tag + indent + "例\n- 次"),
       /3 行目.*HTML のタグの前に空行を入れてください/);
     const separated = tag.replace("\n<img", "\n\n<img") + code;
     assert.equal(extractReleaseNotes(title + separated), separated);
@@ -154,6 +180,8 @@ test("[REL-004] 列数の合わない表の直後に表が続く場合は区切�
     assert.throws(() => extractReleaseNotes(body),
       /4 行目.*表の前に空行を入れ、見出しの行と区切りの行の列の数を合わせてください/);
   }
+  const aligned = invalid.replace("| --- | --- |", "| :--- | ---: |");
+  assert.throws(() => extractReleaseNotes(pr.body + "\n\n" + aligned + "\n" + table), /5 行目.*表の前/);
   const pair = invalid + "\n" + table;
   const intro = "## 概要\n\n" + pair + "\n\n";
   assert.equal(extractReleaseNotes(intro + pr.body), "- 更新しました。");
@@ -424,17 +452,33 @@ test("[REL-004] GitHub Actions の中では、エラーを注釈（::error::）�
   assert.match(result.stderr, /^::error::引数が足りません: --output%0A使い方: /);
 });
 
-test("[REL-004] コメントは除き、コードのコメントと見出しはそのまま残す", () => {
+test("[REL-004] 節が終わった後のタグの空行とコメントは検査しない", () => {
+  const after = "\n## 確認\n- 項目\n<br>\n続き\n<!-- 注 -->";
+  assert.equal(extractReleaseNotes(pr.body + after), "- 更新しました。");
+});
+
+test("[REL-004] コメントだけの節は検査と配布の両方で同じ行を示す", () => {
+  const invalid = { ...pr, body: "## リリースノート\n\n<!-- 注 -->" };
+  const message = "3 行目: HTML コメントを「## リリースノート」の節の外に書いてください";
+  assert.throws(() => checkPullRequest(invalid, "0.5.9", "0.5.10"), { message });
+  assert.throws(() => releaseNotesForCommit(env, api([invalid])), {
+    message: "PR #123 のリリースノートを確認してください。" + message,
+  });
+});
+
+test("[REL-004] 節の外のコメントは無視し、コードのコメントと見出しは残す", () => {
   const title = "## リリースノート";
   const example = "<!--\n" + title + "\nひな型\n-->";
   const code = "```html\n<!-- 例 -->\n## 例\n```";
-  assert.equal(extractReleaseNotes([example, title, "本文<!-- 注 -->", code].join("\n")), "本文\n" + code);
-  assert.equal(extractReleaseNotes(pr.body + "\n<!--\n## 例\n-->\n続き"), "- 更新しました。\n\n\n\n続き");
+  assert.equal(extractReleaseNotes([example, title, "本文", code].join("\n")), "本文\n" + code);
+  assertComment([example, title, "本文<!-- 注 -->", code].join("\n"), 6);
+  assertComment(pr.body + "\n<!--\n## 例\n-->\n続き", 3);
   assert.throws(() => extractReleaseNotes("<!-- 例 -->" + pr.body), /1 行目.*節がありません.*追加/);
   assert.throws(() => extractReleaseNotes(pr.body + "\n<!-- 例"), /閉じていない/);
-  assert.equal(extractReleaseNotes(pr.body + "\n  <!--\n## 確認\n  -->\n非公開"), "- 更新しました。");
+  assert.equal(extractReleaseNotes(pr.body + "\n## 確認\n非公開"), "- 更新しました。");
+  assertComment(pr.body + "\n  <!--\n## 確認\n  -->\n非公開", 3);
   assert.throws(() => extractReleaseNotes(example), /節がありません/);
-  assert.throws(() => extractReleaseNotes(title + "\n<!-- 例 -->"), /本文がありません/);
+  assertComment(title + "\n<!-- 例 -->", 2);
   assert.throws(() => extractReleaseNotes(pr.body + "\n## 確認\n" + pr.body), /複数/);
 });
 
@@ -453,17 +497,20 @@ test("[REL-004] 第 1・第 2 レベルの見出しと下線の見出しで区�
 });
 
 test("[REL-004] 節名では HTML コメントだけを除き、見出しの末尾の記号は数えない", () => {
-  assert.equal(extractReleaseNotes("## リリースノート\n### 更新<!-- 注 -->\n詳細"), "### 更新\n詳細");
+  assert.equal(extractReleaseNotes("## リリースノート\n### 更新\n詳細"), "### 更新\n詳細");
+  assertComment("## リリースノート\n### 更新<!-- 注 -->\n詳細", 2);
   assert.equal(extractReleaseNotes("## リリースノート <!-- 注 --> ###\n本文"), "本文");
   assert.throws(() => extractReleaseNotes("## リリースノート `<!-- 例 -->`\n本文"), /節がありません/);
-  assert.equal(extractReleaseNotes(pr.body + "\n\n文<!-- 注\n補足 -->末尾"), "- 更新しました。\n\n文\n末尾");
+  assertComment(pr.body + "\n\n文<!-- 注\n補足 -->末尾", 4);
 });
 
 test("[REL-004] 同じ行のコードスパンではコメントの記号も公開する", () => {
   for (const code of ["`<!-- 例 -->`", "`<!--`", "``a`<!-- 例 -->``"]) {
     const notes = "- " + code + " を表示";
-    const body = ["## 概要", code, "## リリースノート", notes + "<!-- 注 -->", "## 検査", code];
+    const body = ["## 概要", code, "## リリースノート", notes, "## 検査", code];
     assert.equal(extractReleaseNotes(body.join("\n")), notes);
+    body[3] += "<!-- 注 -->";
+    assertComment(body.join("\n"), 4);
   }
 });
 
@@ -522,7 +569,8 @@ test("[REL-004] リストや引用と後続の文に挟まれた HTML タグに�
     assert.equal(extractReleaseNotes(title + notes + "\n \t\n- 続き"), notes + "\n \t\n- 続き");
   }
   assert.equal(extractReleaseNotes(title + "- 項目\n\n<pre>例</pre>\n## 確認"), "- 項目\n\n<pre>例</pre>");
-  assert.equal(extractReleaseNotes(title + "- 項目\n<!-- 注 -->\n## 確認"), "- 項目");
+  assert.equal(extractReleaseNotes(title + "- 項目\n## 確認"), "- 項目");
+  assertComment(title + "- 項目\n<!-- 注 -->\n## 確認", 3);
 });
 
 test("[REL-004] HTML の中の見出しに似た行はそのまま残す", () => {
@@ -553,7 +601,8 @@ test("[REL-004] 節の終わりより前に始まり、文書末尾まで続く�
   assert.throws(() => extractReleaseNotes("リリースノート\n===\n本文"), /1 行目.*見出し/);
   assert.throws(() => extractReleaseNotes("# リリースノート\n本文"), /節がありません/);
   assert.throws(() => extractReleaseNotes(pr.body + "\n" + pr.body), /3 行目.*複数.*まとめ/);
-  assert.throws(() => extractReleaseNotes("概要\n## リリースノート\n<!-- 例 -->"), /2 行目.*本文.*記入/);
+  assert.throws(() => extractReleaseNotes("概要\n## リリースノート\n"), /2 行目.*本文.*記入/);
+  assertComment("概要\n## リリースノート\n<!-- 例 -->", 3);
 });
 
 test("[REL-004] 見出しの末尾の記号と改行形式、項目内のタブを区別する", () => {
@@ -590,7 +639,7 @@ for (const [name, ref, version, body, error] of [
   ["記入済み", "main", "0.3.0", pr.body],
   ["節なし", "main", "0.3.0", "本文", /節がありません/],
   ["空欄", "main", "0.3.0", "## リリースノート", /本文がありません/],
-  ["コメントだけ", "main", "0.3.0", "## リリースノート\n<!-- 後で -->", /本文がありません/],
+  ["コメントだけ", "main", "0.3.0", "## リリースノート\n<!-- 後で -->", /2 行目: HTML コメントを「## リリースノート」の節の外に書いてください/],
   ["main が先へ進んだ", "main", "0.3.0", pr.body],
   ["next 向け", "next", "0.3.0", null],
   ["版の変更なし", "main", "0.2.0", null],
