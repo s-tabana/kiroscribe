@@ -64,11 +64,13 @@ function page() {
   const posts = [];
   const timers = [];
   let now = 1_000_000;
+  let elapsed = 0;
   const pageWindow = {
     posts,
     timers,
-    advance(ms) {
-      now += ms;
+    advance(ms, wallMs = ms) {
+      elapsed += ms;
+      now += wallMs;
     },
     navigator: {
       mediaDevices: {
@@ -94,6 +96,7 @@ function page() {
       return timers.length;
     },
     Date: { now: () => now },
+    performance: { now: () => elapsed },
     WeakRef,
   };
   return pageWindow;
@@ -138,6 +141,49 @@ test("[MTG-042] ミュートの音声トラックを数え、stop のあとの�
   win.advance(5000);
   win.timers[0].fn();
   assert.equal(win.posts.at(-1).micCount, 1);
+});
+
+test("[MTG-043] 時計が30秒または10分戻っても5秒ごとにマイクの数を送る", async () => {
+  for (const rollback of [30_000, 600_000]) {
+    const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true });
+    const win = page();
+    const track = audioTrack();
+    win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+    sandbox.installMeetingSignals(win);
+    await win.navigator.mediaDevices.getUserMedia({});
+    const initial = win.posts.length;
+    for (let elapsed = 500; elapsed <= 80_000; elapsed += 500) {
+      win.advance(500, elapsed === 2_000 ? 500 - rollback : 500);
+      win.timers[0].fn();
+      assert.equal(win.posts.length, initial + Math.floor(elapsed / 5000), String(elapsed));
+      assert.equal(win.posts.at(-1).micCount, 1);
+    }
+  }
+});
+
+test("[MTG-043][MTG-046] 拡張機能 0.5.1 の送信時刻とマイク数が会議検出のテストデータと一致する", async () => {
+  const dir = join(root, "scripts/fixtures/meeting-extension-0.5.1");
+  const source = readFileSync(join(dir, "content-main.js"), "utf8");
+  const cases = [];
+  for (const rollbackMs of [0, 30_000, 600_000]) {
+    const win = page();
+    const track = audioTrack();
+    const signals = [];
+    let elapsed = 0;
+    win.postMessage = ({ micCount, connectionCount }) => signals.push([elapsed, micCount, connectionCount]);
+    win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+    vm.runInNewContext(source, win);
+    await win.navigator.mediaDevices.getUserMedia({});
+    const timer = win.timers[0];
+    assert.equal(timer.ms, 500);
+    for (elapsed = timer.ms; elapsed <= 740_000; elapsed += timer.ms) {
+      win.advance(timer.ms, elapsed === 30_000 ? timer.ms - rollbackMs : timer.ms);
+      if (elapsed === 740_000) track.readyState = "ended";
+      timer.fn();
+    }
+    cases.push({ rollbackMs, signals });
+  }
+  assert.deepEqual(cases, JSON.parse(readFileSync(join(dir, "signals.json"), "utf8")));
 });
 
 test("[MTG-043] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {

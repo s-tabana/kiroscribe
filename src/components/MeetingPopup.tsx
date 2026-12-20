@@ -28,7 +28,7 @@ export function MeetingPopup() {
   /** このポップアップの「停止」で止めた（会議が終わって自動で止まったのではない） */
   const [stoppedHere, setStoppedHere] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [status] = useRecordingStatus(backend);
+  const status = useRecordingStatus(backend);
   const elapsed = useRecordingElapsed(status, payload?.kind === "recording" || payload?.kind === "confirmEnd");
   const remaining = useRemaining(backend, payload?.kind === "confirmEnd" ? payload : null);
   /** このポップアップが自分で出した仕上げ中の表示（本体からの知らせで入れ替わったら、あとから上書きしない） */
@@ -203,7 +203,10 @@ export function MeetingPopup() {
       {payload.kind === "recording" && (
         <>
           <p className="popup-message">
-            <span className="rec-dot is-live" aria-hidden="true" />
+            <span
+              className={recordingThis(payload.noteId) && status.state === "recording" ? "rec-dot is-live" : "rec-dot"}
+              aria-hidden="true"
+            />
             自動で録音・文字起こしを始めました
             {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsed)}</strong>}
             {payload.captureOnly && <span>通話を抜けたら停止を押してください</span>}

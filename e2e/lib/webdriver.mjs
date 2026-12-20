@@ -2,6 +2,9 @@
 // 使う命令が少ないので、外部のライブラリには頼らず fetch だけで書いてある。
 // 仕様: https://www.w3.org/TR/webdriver2/
 
+import { setTimeout as delay } from "node:timers/promises";
+import { driverState } from "./driver-ports.mjs";
+
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const REQUEST_TIMEOUT_MS = 60_000;
 /**
@@ -340,16 +343,42 @@ export async function request(baseUrl, method, path, body, timeout = REQUEST_TIM
   return value;
 }
 
-/** WebDriver のサーバー（tauri-driver）が応答するようになるまで待つ */
-export async function waitForServer(baseUrl, { timeout = 15_000 } = {}) {
-  const deadline = Date.now() + timeout;
-  for (;;) {
-    try {
-      await fetch(`${baseUrl}/status`);
-      return;
-    } catch (err) {
-      if (Date.now() >= deadline) throw new Error(`${baseUrl} が応答しません: ${err.message}`);
-      await sleep(100);
+/** 転送先を含めて WebDriver が準備完了になるまで待つ。 */
+export async function waitForServer(driver, name, port, { nativePort, timeout = 15_000 } = {}) {
+  const url = `http://127.0.0.1:${port}/status`;
+  const stopped = new AbortController();
+  const onError = (error) => stopped.abort(error);
+  const onExit = (code, signal) => stopped.abort(new Error(`${name} が終了しました（${signal ?? code}）`));
+  driver.once("error", onError);
+  driver.once("exit", onExit);
+  const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(timeout)]);
+  let lastError;
+  try {
+    for (;;) {
+      try {
+        const response = await fetch(url, { signal, redirect: "manual" });
+        if (response.status === 200) {
+          if ((await response.json())?.value?.ready === true) {
+            signal.throwIfAborted();
+            return;
+          }
+        } else {
+          await response.body?.cancel();
+        }
+        lastError = new Error(`WebDriver が準備完了を返しません（HTTP ${response.status}）`);
+      } catch (error) {
+        signal.throwIfAborted();
+        lastError = error.cause ?? error;
+      }
+      await delay(100, undefined, { signal });
     }
+  } catch (error) {
+    const state = driverState(driver, name, port, nativePort);
+    const reason = stopped.signal.reason ?? lastError ?? error;
+    const timeoutNote = !stopped.signal.aborted && lastError ? "時間切れ。最後のエラーは" : "";
+    throw new Error(`${url} が正常に応答しません（${timeoutNote}${reason.message}）。\n${state.message}`, { cause: error });
+  } finally {
+    driver.off("error", onError);
+    driver.off("exit", onExit);
   }
 }

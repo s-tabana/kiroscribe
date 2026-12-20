@@ -68,7 +68,7 @@
     function publish(force) {
       var micCount = countMics();
       var connectionCount = countConnections();
-      var now = root.Date.now();
+      var now = root.performance.now();
       var changed = micCount !== publishedMic || connectionCount !== publishedConn;
       var heartbeat = micCount >= 1 && now - lastHeartbeat >= HEARTBEAT_MS;
       if (!force && !changed && !heartbeat) return;
