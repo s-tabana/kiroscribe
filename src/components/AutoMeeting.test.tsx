@@ -20,6 +20,22 @@ async function meetingBackend(): Promise<MemoryBackend> {
 }
 
 describe("会議検出のポップアップ", () => {
+  it("[POP-014] 確認の通知を優先し、残り時間は取得後に表示する", async () => {
+    const backend = await meetingBackend();
+    let initial!: (value: Awaited<ReturnType<Backend["getPopupState"]>>) => void;
+    let remaining!: (ms: number) => void;
+    vi.spyOn(backend, "getPopupState").mockReturnValue(new Promise((resolve) => { initial = resolve; }));
+    vi.spyOn(backend, "getRecordingCheckRemaining").mockReturnValue(new Promise((resolve) => { remaining = resolve; }));
+    renderWith(backend, <MeetingPopup />);
+    const note = { app: "Zoom", noteId: "a", title: "定例" };
+    await act(async () => backend.setPopup({ ...note, kind: "confirmEnd", deadline: Date.now() + 120_000 }));
+    expect(screen.queryByText(/後に止めて保存します/)).toBeNull();
+    await act(async () => initial({ ...note, kind: "recording" }));
+    expect(screen.getByText("会議は終わりましたか？")).toBeInTheDocument();
+    await act(async () => remaining(100_000));
+    expect(screen.getByRole("timer")).toHaveTextContent("1:40");
+  });
+
   it.each([30_000, 600_000])("[POP-014] 開く前に %i ミリ秒戻ると、本体の残り時間から数える", async (back) => {
     vi.useFakeTimers();
     try {

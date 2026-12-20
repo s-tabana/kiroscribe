@@ -111,3 +111,87 @@ it("[POP-014] 確認の出し直しでは、前の確認の遅れた応答を使
   advance(1_000);
   expect(result.current).toBe(118_000);
 });
+
+it.each(["a", "b"])("[REC-011] 停止後に時計が戻ってもノート %s の次の録音は 0 から数える", (id) => {
+  const { result, rerender } = renderHook((s) => useRecordingElapsed(s), { initialProps: recording("a", 0, start) });
+  advance(300_000);
+  rerender(IDLE_STATUS);
+  vi.setSystemTime(Date.now() - 600_000);
+  advance(60_000);
+  rerender(recording(id, 0, Date.now()));
+  expect(result.current).toBe(0);
+  advance(1_000);
+  expect(result.current).toBe(1_000);
+});
+
+it.each([
+  ["待機", IDLE_STATUS],
+  ["一時停止", recording("a", 30_000, null)],
+] as const)("[REC-011] %s中に時計が戻っても新しいノートでは 0 から数える", (_, status) => {
+  const { result, rerender } = renderHook((s) => useRecordingElapsed(s), { initialProps: status });
+  advance(300_000);
+  vi.setSystemTime(Date.now() - 600_000);
+  advance(60_000);
+  rerender(recording("b", 0, Date.now()));
+  expect(result.current).toBe(0);
+});
+
+it("[REC-011] 表示の再開時にすぐ更新し、非表示と終了時にタイマーを解除する", () => {
+  const status = recording("a", 0, start);
+  const { result, rerender, unmount } = renderHook((active) => useRecordingElapsed(status, active), { initialProps: true });
+  advance(1_000);
+  rerender(false);
+  expect(vi.getTimerCount()).toBe(0);
+  advance(5_000);
+  rerender(true);
+  expect(result.current).toBe(6_000);
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  ["確認が終了済み", async (): Promise<null> => null],
+  ["取得に失敗", async () => { throw new Error("取得失敗"); }],
+] as const)("[POP-014] %sの場合は残り時間を表示しない", async (_, getRecordingCheckRemaining) => {
+  const backend = { getRecordingCheckRemaining };
+  const { result } = renderHook(() => useRemaining(backend, question));
+  await act(async () => {});
+  advance(1_000);
+  expect(result.current).toBeNull();
+});
+
+it("[POP-014] 確認を出し直すと前の残り時間とタイマーを破棄する", async () => {
+  let finish!: (ms: number) => void;
+  const backend = {
+    getRecordingCheckRemaining: vi.fn()
+      .mockResolvedValueOnce(5_000)
+      .mockReturnValueOnce(new Promise<number>((resolve) => { finish = resolve; })),
+  };
+  const { result, rerender } = renderHook((q) => useRemaining(backend, q), { initialProps: question });
+  await act(async () => {});
+  advance(300);
+  rerender({ ...question, deadline: start + 500_000 });
+  expect(result.current).toBeNull();
+  advance(100);
+  await act(async () => finish(120_000));
+  advance(250);
+  expect(result.current).toBe(120_000);
+  advance(250);
+  expect(result.current).toBe(119_500);
+});
+
+it("[REC-006] 一時停止中は録音時間を更新しない", () => {
+  const { rerender } = renderHook((s) => useRecordingElapsed(s), { initialProps: recording("a", 0, start) });
+  advance(1_000);
+  rerender(recording("a", 1_000, null));
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("[REC-011] 表示中に届いた録音開始の通知では次の更新まで通知の遅れを加えない", () => {
+  const { result, rerender } = renderHook((s) => useRecordingElapsed(s, true), { initialProps: IDLE_STATUS });
+  advance(250);
+  rerender(recording("a", 0, start + 100));
+  expect(result.current).toBe(0);
+  advance(250);
+  expect(result.current).toBe(400);
+});

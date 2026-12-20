@@ -21,7 +21,7 @@ export function useRecordingElapsed(status: RecordingStatus, active = status.sta
       const same = previous !== null && id !== null && id === previous.id && state !== "finishing";
       const rolledBack = same && (previous.rolledBack || now < previous.last);
       // 通常は画面の更新時刻と本体の値だけで計算し、一時停止の通知の遅れを含めない。
-      const last = tick || !previous || rolledBack ? now : previous.last;
+      const last = tick || !previous || rolledBack ? now : Math.min(now, previous.last);
       let elapsed = elapsedMs(status, last);
       if (rolledBack) {
         // 本体の起点が変わったときは、同じ区間を二重に数えない。

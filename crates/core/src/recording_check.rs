@@ -379,6 +379,38 @@ mod tests {
         }
     }
 
+    // [REC-008]
+    #[test]
+    fn resuming_a_running_timer_preserves_the_start() {
+        let mut time = RecordingTime::start(T0);
+        time.resume(T0 + MIN);
+        assert_eq!(time.elapsed_ms(T0 + 2 * MIN), 2 * MIN);
+    }
+
+    // [POP-014][REC-026]
+    #[test]
+    fn opening_before_the_next_poll_accounts_for_rollback() {
+        for rollback in [30_000, 10 * MIN] {
+            let mut check = RecordingCheck::default();
+            let quiet = signals(60, false, 60);
+            assert_eq!(check.tick(&quiet, T0), Some(CheckAction::Ask(EndSign::Silence)));
+            assert_eq!(check.tick(&quiet, T0 + 30_000), None);
+            assert_eq!(check.remaining_ms(T0 + 31_000 - rollback), Some(90_000));
+            assert_eq!(check.deadline(), Some(T0 + 2 * MIN));
+        }
+    }
+
+    // [POP-014][REC-026]
+    #[test]
+    fn reading_zero_remaining_time_leaves_the_stop_to_the_next_poll() {
+        let mut check = RecordingCheck::default();
+        let quiet = signals(60, false, 60);
+        check.tick(&quiet, T0);
+        assert_eq!(check.remaining_ms(T0 + 121_000), Some(0));
+        assert_eq!(check.remaining_ms(T0 + 122_000), Some(0));
+        assert_eq!(check.tick(&quiet, T0 + 123_000), Some(CheckAction::Stop(EndSign::Silence)));
+    }
+
     // [REC-024]
     #[test]
     fn speech_immediately_after_rollback_restarts_silence() {

@@ -509,3 +509,43 @@ fn rollback_accepts_both_answers_to_the_original_question() {
         assert_ne!(h.popup()["kind"], "confirmEnd");
     }
 }
+
+// [REC-016]
+#[test]
+fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
+    let h = Harness::new();
+    h.check_at(now_ms());
+    assert!(h.events("recording-status").is_empty());
+    let note = h.note("定例", "");
+    let initial = h.ok("start_recording", json!({ "noteId": note }));
+    let start = initial["runningSince"].as_i64().unwrap();
+    h.clear_events();
+    h.check_at(start + MIN);
+    assert!(h.events("recording-status").is_empty());
+
+    // 別の窓の取得で、次の判定より先に時計の戻りを検出する。
+    let corrected = h.ok("get_recording_status", json!({}));
+    assert_ne!(corrected["runningSince"], initial["runningSince"]);
+    assert!(h.events("recording-status").is_empty());
+    let poll = now_ms() + 5_000;
+    h.check_at(poll);
+    assert_eq!(h.events("recording-status"), vec![corrected.clone()]);
+    h.check_at(poll + 5_000);
+    assert_eq!(h.events("recording-status").len(), 1);
+
+    h.clear_events();
+    h.check_at(poll + 5_000 - 2 * MIN);
+    let events = h.events("recording-status");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["state"], "recording");
+    assert_eq!(events[0]["runningSince"], corrected["runningSince"].as_i64().unwrap() - 2 * MIN);
+
+    h.ok("pause_recording", json!({}));
+    h.clear_events();
+    h.check_at(start - 2 * MIN);
+    assert!(h.events("recording-status").is_empty());
+    h.ok("resume_recording", json!({}));
+    h.clear_events();
+    h.check_at(now_ms() + 5_000);
+    assert!(h.events("recording-status").is_empty());
+}

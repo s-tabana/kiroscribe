@@ -62,7 +62,7 @@ async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> i64) {
         ),
         CheckAction::Withdraw => withdraw_confirm_end(app, &step.note_id, step.auto.map(MeetingApp::label)),
     };
-    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, clock, on_step).await else {
+    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, clock, on_step, app).await else {
         return;
     };
     crate::debug::record(

@@ -68,19 +68,25 @@ export function CompanionWindow() {
 
   useEffect(() => {
     mountedRef.current = true;
+    // 購読開始の前後に状態を取得する。新しい取得や通知があれば古い応答は使わない。
+    let active = true;
+    let latest = 0;
     const load = () => {
+      const request = ++latest;
       void backend.getCompanionWindowState().then((state) => {
-        if (mountedRef.current) applyPayload(state);
+        if (active && request === latest) applyPayload(state);
       });
     };
     load();
     const off = backend.onCompanionWindowUpdate(
       (next) => {
-        if (mountedRef.current) applyPayload(next);
+        latest++;
+        if (active) applyPayload(next);
       },
       () => load(),
     );
     return () => {
+      active = false;
       mountedRef.current = false;
       off();
       clearTimeout(copyTimerRef.current);

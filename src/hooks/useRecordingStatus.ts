@@ -7,8 +7,12 @@ export function useRecordingStatus(backend: Backend) {
   const [status, setStatus] = useState<RecordingStatus>(IDLE_STATUS);
   useEffect(() => {
     let active = true;
-    const unsubscribe = backend.onRecordingStatus((next) => active && setStatus(next));
-    void backend.getRecordingStatus().then((next) => active && setStatus(next));
+    let updated = false;
+    const unsubscribe = backend.onRecordingStatus((next) => {
+      updated = true;
+      if (active) setStatus(next);
+    });
+    void backend.getRecordingStatus().then((next) => active && !updated && setStatus(next));
     return () => {
       active = false;
       unsubscribe();
