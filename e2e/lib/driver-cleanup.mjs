@@ -3,18 +3,29 @@ const cleanups = new Set();
 
 export function onTestExit(cleanup) {
   cleanups.add(cleanup);
-  process.on("exit", cleanup);
+  return () => cleanups.delete(cleanup);
 }
 
+function cleanupAll() {
+  for (const cleanup of cleanups) {
+    cleanups.delete(cleanup);
+    try {
+      cleanup();
+    } catch {
+      // 1件の失敗で残りの停止を中断しない。
+    }
+  }
+}
+
+process.on("exit", cleanupAll);
 if (process.platform === "linux") {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.once(signal, () => {
-      try {
-        for (const cleanup of cleanups) cleanup();
-      } finally {
-        process.kill(process.pid, signal);
-      }
-    });
+    function interrupt() {
+      cleanupAll();
+      process.off(signal, interrupt);
+      process.kill(process.pid, signal);
+    }
+    process.on(signal, interrupt);
   }
 
   // node --test の本体だけが SIGHUP で終了すると、ファイルごとの子には信号が届かない。

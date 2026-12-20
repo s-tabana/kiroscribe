@@ -31,6 +31,6 @@ if (process.argv[2] === "native") {
     fs.writeFileSync(file + ".tmp", String(port));
     fs.renameSync(file + ".tmp", file);
   } else {
-    console.log(JSON.stringify({ port, nativePort }));
+    console.log(JSON.stringify({ port, nativePort, pid: process.pid, nativePid: child.pid }));
   }
 }

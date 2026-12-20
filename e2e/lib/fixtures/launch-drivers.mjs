@@ -1,4 +1,5 @@
 // 中断時の終了状態を親プロセスから調べる。
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { App, Workspace, writeFileAtomic } from "../app.mjs";
@@ -17,10 +18,24 @@ let active = "app";
 globalThis.fetch = async (url, init) => {
   const target = new URL(url);
   target.port = fs.readFileSync(path.join(dir, active), "utf8");
-  return request(target, init);
+  const response = await request(target, init);
+  // 初回の要素取得に失敗した時点で表示待ちの期限を過ぎた状態にする。
+  if (target.pathname.endsWith("/elements")) Date.now = () => Infinity;
+  return response;
 };
 
-const app = await App.launch(new Workspace(dir), { waitForMain: process.env.FAIL_AT === "window" }).catch((error) => {
+const workspace = new Workspace(dir);
+if (!process.env.STOP_DRIVERS && process.env.FAIL_AT !== "session") {
+  const tray = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  fs.appendFileSync(workspace.file("pids"), tray.pid + "\n");
+  fs.writeFileSync(workspace.file("app.pid"), String(tray.pid));
+}
+const kill = process.kill;
+process.kill = (pid, signal) => {
+  if (signal) fs.appendFileSync(workspace.file("order"), pid + "\n");
+  return kill(pid, signal);
+};
+const app = await App.launch(workspace, { waitForMain: !!process.env.FAIL_AT }).catch((error) => {
   if (!process.env.FAIL_AT || !error.message.includes("起動失敗")) throw error;
   writeFileAtomic(path.join(dir, "failed"), String(process.pid));
   setInterval(() => {}, 1000);

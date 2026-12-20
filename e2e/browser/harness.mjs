@@ -35,20 +35,6 @@ const PAGE = `<!doctype html>
 <p>meeting</p>
 `;
 
-const cleanups = new Set();
-
-function syncCleanup() {
-  for (const cleanup of cleanups) {
-    try {
-      cleanup();
-    } catch {
-      // プロセスの終了時は、残ったものだけを止める
-    }
-  }
-}
-
-onTestExit(syncCleanup);
-
 export function redact(text) {
   return String(text)
     .replace(/\/home\/[^/\s'"]+/g, "/home/<user>")
@@ -219,11 +205,6 @@ export async function disposeAll(dir, steps) {
     }
   }
   removeWorkDir(dir);
-}
-
-function registerCleanup(fn) {
-  cleanups.add(fn);
-  return () => cleanups.delete(fn);
 }
 
 export async function geckodriverBinary() {
@@ -408,7 +389,7 @@ export async function startMeetServer() {
   });
   const { port } = server.address();
   const url = `https://${MEET_HOST}:${port}/${ROOM_MARKER}`;
-  const unregister = registerCleanup(() => {
+  const unregister = onTestExit(() => {
     server.closeAllConnections?.();
     server.close();
   });
@@ -530,7 +511,7 @@ export async function startFirefox({ mode, binary, driver = null }) {
       }
     }
   };
-  const unregister = registerCleanup(stopDriver);
+  const unregister = onTestExit(stopDriver);
 
   let client = null;
   const session = {
@@ -585,25 +566,22 @@ export async function startFirefox({ mode, binary, driver = null }) {
       await client.send("DELETE", `/session/${client.id}/window`);
     },
     async dispose() {
-      try {
-        await disposeAll(dir, [
-          async () => {
-            if (!client) return;
-            await Promise.race([
-              client.send("DELETE", `/session/${client.id}`).catch(() => {}),
-              sleep(5_000),
-            ]);
-          },
-          async () => {
-            stopDriver();
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-          },
-          async () => removeWorkDir(tmp),
-        ]);
-      } finally {
-        unregister();
-      }
+      await disposeAll(dir, [
+        async () => {
+          if (!client) return;
+          await Promise.race([
+            client.send("DELETE", `/session/${client.id}`).catch(() => {}),
+            sleep(5_000),
+          ]);
+        },
+        async () => {
+          stopDriver();
+          unregister();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        },
+        async () => removeWorkDir(tmp),
+      ]);
     },
     browserNote() {
       return redact(stderr.text || stdout.text).slice(-2_000);
@@ -630,7 +608,7 @@ export async function startChromium(chromium) {
   let context = null;
   let browserPid = null;
   const notes = [];
-  const unregister = registerCleanup(() => {
+  const unregister = onTestExit(() => {
     if (browserPid === null) return;
     try {
       process.kill(browserPid, "SIGKILL");
@@ -646,6 +624,9 @@ export async function startChromium(chromium) {
       context = await chromium.launchPersistentContext(userData, {
         // 同梱の headless shell は拡張機能を読めない。chromium チャンネルは、通常の Chromium を headless で起動する。
         channel: "chromium",
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
         headless: true,
         acceptDownloads: false,
         ignoreHTTPSErrors: true,

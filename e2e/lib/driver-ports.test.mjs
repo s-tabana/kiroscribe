@@ -35,6 +35,7 @@ function simulatePorts(t, failAt) {
 
 test("App.launch は tauri-driver とネイティブドライバーに異なるポートを渡す", async (t) => {
   const held = simulatePorts(t);
+  const close = t.mock.method(fs, "closeSync");
   const spawn = t.mock.method(childProcess, "spawn", () => {
     assert.equal(held.size, 0);
     throw new Error("起動引数を取得");
@@ -46,7 +47,8 @@ test("App.launch は tauri-driver とネイティブドライバーに異なる�
   });
   await assert.rejects(App.launch({ file: () => os.devNull }), /起動引数を取得/);
   assert.equal(spawn.mock.callCount(), 1);
-  const args = spawn.mock.calls[0].arguments[1];
+  const [, args, options] = spawn.mock.calls[0].arguments;
+  assert.ok(close.mock.calls.some(({ arguments: [fd] }) => fd === options.stdio[1]));
   assert.deepEqual(args.slice(0, 4), ["--port", "31001", "--native-port", "31002"]);
 });
 
@@ -79,7 +81,12 @@ async function listen(t, handler) {
   return server.address().port;
 }
 
-test("準備中のままなら、ネイティブ用のポートを別のプロセスが使用中と示す", async (t) => {
+function listening(pid = process.pid) {
+  const name = process.platform === "win32" ? "node" : fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+  return `待ち受け中（PID ${pid}、${name}）`;
+}
+
+test("準備中のままなら、転送先で待ち受けるプロセスの番号と名前を示す", async (t) => {
   const driver = driverProcess();
   let ready = true;
   const port = await listen(t, (_, res) => res.end(JSON.stringify({ value: { ready } })));
@@ -88,8 +95,8 @@ test("準備中のままなら、ネイティブ用のポートを別のプロ�
   await waitForServer(driver, "geckodriver", port);
   ready = false;
   await assert.rejects(waitForServer(driver, "tauri-driver", port, { nativePort, timeout: 300 }), (error) => {
-    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は実行中、待ち受け中`));
-    assert.match(error.message, new RegExp(`(WebKitWebDriver|msedgedriver)（ポート ${nativePort}）は別のプロセスが使用中`));
+    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は実行中、${listening()}`));
+    assert.match(error.message, new RegExp(`(WebKitWebDriver|msedgedriver)（ポート ${nativePort}）は${listening()}`));
     return true;
   });
 });
@@ -105,8 +112,8 @@ test("応答がないときは通信を打ち切り、両方のポートと待�
   const port = await listen(t, () => {});
   const nativePort = await listen(t, () => {});
   await assert.rejects(waitForServer(driver, "tauri-driver", port, { nativePort, timeout: 20 }), (error) => {
-    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は実行中、待ち受け中`));
-    assert.ok(error.message.includes(`（ポート ${nativePort}）は別のプロセスが使用中`));
+    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は実行中、${listening()}`));
+    assert.ok(error.message.includes(`（ポート ${nativePort}）は${listening()}`));
     return true;
   });
   assert.equal(driver.listenerCount("exit"), 0);
@@ -121,8 +128,8 @@ test("tauri-driver が終了したら応答待ちを中止し、両方のポー�
   });
   const nativePort = await listen(t, () => {});
   await assert.rejects(waitForServer(driver, "tauri-driver", port, { nativePort }), (error) => {
-    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は停止中、別のプロセスが使用中`));
-    assert.ok(error.message.includes(`（ポート ${nativePort}）は別のプロセスが使用中`));
+    assert.ok(error.message.includes(`tauri-driver（ポート ${port}）は停止中、${listening()}`));
+    assert.ok(error.message.includes(`（ポート ${nativePort}）は${listening()}`));
     return true;
   });
 });
@@ -162,7 +169,7 @@ test("接続拒否の後に100ミリ秒待ち、待ち受けが始まれば成�
   assert.ok(interval >= 95);
 });
 
-for (const problem of ["本文の途中で切断", "HTTP 201", "HTTP 503", "準備中"]) {
+for (const problem of ["本文の途中で切断", "HTTP 201", "HTTP 302", "ready: 1", "HTTP 503", "準備中"]) {
   test(`${problem} の後に HTTP 200 で準備完了になれば成功する`, async (t) => {
     const request = t.mock.method(globalThis, "fetch");
     let count = 0;
@@ -173,6 +180,8 @@ for (const problem of ["本文の途中で切断", "HTTP 201", "HTTP 503", "準�
           res.write("{", () => res.destroy());
           return;
         }
+        if (problem === "HTTP 302") return res.writeHead(302, { Location: "/status" }).end();
+        if (problem === "ready: 1") return res.end('{"value":{"ready":1}}');
         if (problem === "準備中") return res.end('{"value":{"ready":false}}');
         res.statusCode = Number(problem.split(" ")[1]);
       }
@@ -197,7 +206,7 @@ test("時間切れのときは最後の通信エラーを示す", async (t) => {
   });
 });
 
-test("Windows の照合は失敗時に限り実行し、照合できないときは確認不可と示す", async (t) => {
+test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗の理由を示す", async (t) => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "win32" });
   const command = t.mock.method(childProcess, "execFileSync", () => {
@@ -215,18 +224,24 @@ test("Windows の照合は失敗時に限り実行し、照合できないとき
   assert.equal(command.mock.callCount(), 0);
   const pending = await listen(t, (_, res) => res.end('{"value":{"ready":false}}'));
   await assert.rejects(waitForServer(driver, "tauri-driver", pending, { nativePort: 31002, timeout: 100 }), /確認不可（ETIMEDOUT）/);
-  assert.equal(command.mock.calls[0].arguments[2].timeout, 2000);
+  assert.equal(command.mock.callCount(), 1);
+  const [program, args, options] = command.mock.calls[0].arguments;
+  assert.equal(program, "powershell");
+  assert.match(args.at(-1), /netstat\.exe[^]*Get-Process[^]*ProcessName/);
+  assert.equal(options.timeout, 2000);
   command.mock.mockImplementation(() => [
-    `7001 ${driver.pid}`, "7002 7001",
+    "7002 other service",
     "TCP 0.0.0.0:31002 0.0.0.0:0 LISTENING 7002",
     "TCP 127.0.0.1:31001 127.0.0.1:31003 ESTABLISHED 7001",
   ].join("\r\n"));
   const message = driverState(driver, "tauri-driver", 31001, 31002).message;
   assert.match(message, /実行中、待ち受けなし/);
-  assert.match(message, /msedgedriver（ポート 31002）は待ち受け中/);
+  assert.match(message, /msedgedriver（ポート 31002）は待ち受け中（PID 7002、other service）/);
   driver.exitCode = 1;
   command.mock.mockImplementation(() => "TCP 0.0.0.0:31002 0.0.0.0:0 LISTENING 7002");
-  assert.match(driverState(driver, "tauri-driver", 31001, 31002).message, /使用中（持ち主は確認不可）/);
+  assert.match(driverState(driver, "tauri-driver", 31001, 31002).message, /待ち受け中（プロセスは確認不可）/);
+  command.mock.mockImplementation(() => { throw { status: null, signal: "SIGTERM" }; });
+  assert.match(driverState(driver, "tauri-driver", 31001).message, /確認不可（SIGTERM）/);
 });
 
 if (process.platform === "linux") {
@@ -238,47 +253,55 @@ if (process.platform === "linux") {
     assert.match(driverState(driverProcess(), "geckodriver", 31001).message, /待ち受けなし/);
   });
 
-  async function startDriver(t, wrapper) {
-    const binary = path.join(import.meta.dirname, "fixtures/mock-driver.mjs");
-    const driver = wrapper
-      ? childProcess.spawn("sh", ["-c", '"$1" & wait', "sh", binary], { detached: true })
-      : childProcess.spawn(binary, [], { detached: true });
-    t.after(() => {
-      try {
-        process.kill(-driver.pid, "SIGKILL");
-      } catch (error) {
-        if (error.code !== "ESRCH") throw error;
-      }
+  for (const wrapper of [true, false]) {
+    const parent = wrapper ? "起動用スクリプト" : "tauri-driver";
+    test(`${parent} の異常終了後も転送先のプロセスを示す`, async (t) => {
+      const binary = path.join(import.meta.dirname, "fixtures/mock-driver.mjs");
+      const driver = wrapper
+        ? childProcess.spawn("sh", ["-c", '"$1" & wait', "sh", binary], { detached: true })
+        : childProcess.spawn(binary, [], { detached: true });
+      t.after(() => {
+        try {
+          process.kill(-driver.pid, "SIGKILL");
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error;
+        }
+      });
+      const [data] = await once(driver.stdout, "data");
+      const { port, nativePort, pid, nativePid } = JSON.parse(data);
+      await waitForServer(driver, "tauri-driver", port, { nativePort });
+      const state = () => driverState(driver, "tauri-driver", port, nativePort).message;
+      const front = listening(pid);
+      const native = `WebKitWebDriver（ポート ${nativePort}）は${listening(nativePid)}`;
+      assert.ok(state().includes(`実行中、${front}。\n${native}`));
+      driver.kill("SIGKILL");
+      await once(driver, "exit");
+      assert.ok(state().includes(`停止中、${wrapper ? front : "待ち受けなし"}。\n${native}`));
     });
-    const [data] = await once(driver.stdout, "data");
-    const { port, nativePort } = JSON.parse(data);
-    await waitForServer(driver, "tauri-driver", port, { nativePort });
-    return { driver, port, nativePort };
   }
 
-  test("転送先を起動する子と孫を識別し、親が終了しても待ち受けを確認する", async (t) => {
-    const { driver, port, nativePort } = await startDriver(t, true);
-    const state = () => driverState(driver, "tauri-driver", port, nativePort).message;
-    assert.match(state(), /実行中、別のプロセスが使用中/);
-    assert.ok(state().includes(`WebKitWebDriver（ポート ${nativePort}）は待ち受け中`));
-    driver.kill("SIGKILL");
-    await once(driver, "exit");
-    assert.match(state(), /停止中、別のプロセスが使用中/);
-    assert.match(state(), /WebKitWebDriver（ポート \d+）は待ち受け中/);
-  });
-
-  test("tauri-driver が異常終了しても転送先の待ち受けを競合と誤認しない", async (t) => {
-    const { driver, port, nativePort } = await startDriver(t, false);
-    driver.kill("SIGKILL");
-    await once(driver, "exit");
-    assert.match(driverState(driver, "tauri-driver", port, nativePort).message, /WebKitWebDriver（ポート \d+）は待ち受け中/);
-  });
-
-  test("全アドレスでの待ち受けも検出する", (t) => {
-    const read = fs.readFileSync;
-    t.mock.method(fs, "readFileSync", (file, ...args) => file === "/proc/net/tcp"
-      ? "0: 00000000:7919 00000000:0000 0A 0 0 0 0 0 42"
-      : read(file, ...args));
-    assert.match(driverState(driverProcess(), "geckodriver", 31001).message, /別のプロセスが使用中/);
+  test("全アドレスでの待ち受けを検出し、読めないプロセスだけを除く", (t) => {
+    const fail = (code) => { throw Object.assign(new Error(), { code }); };
+    t.mock.method(fs, "readdirSync", (dir) => {
+      if (dir === "/proc") return ["10", "11", "12", "13"];
+      if (dir === "/proc/10/fd") fail("ESRCH");
+      if (dir === "/proc/11/fd") fail("EACCES");
+      return ["1", "2"];
+    });
+    t.mock.method(fs, "readlinkSync", (file) => {
+      if (file.endsWith("/1")) fail("ENOENT");
+      return file.startsWith("/proc/12/") ? "socket:[42]" : "socket:[43]";
+    });
+    t.mock.method(fs, "readFileSync", (file) => {
+      if (file === "/proc/net/tcp") return [
+        "0: 00000000:7919 00000000:0000 0A 0 0 0 0 0 42",
+        "1: 0100007F:791A 00000000:0000 0A 0 0 0 0 0 43",
+      ].join("\n");
+      if (file === "/proc/12/comm") fail("ESRCH");
+      return "sample\n";
+    });
+    const { message } = driverState(driverProcess(), "tauri-driver", 31001, 31002);
+    assert.match(message, /31001）は実行中、待ち受け中（プロセスは確認不可）/);
+    assert.match(message, /31002）は待ち受け中（PID 13、sample）/);
   });
 }
