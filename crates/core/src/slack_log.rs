@@ -1026,7 +1026,8 @@ impl SlackWatcher {
                         .iter()
                         .filter_map(|l| self.state_row(l))
                         .any(|r| r.ended_by(log, poll).is_some());
-                    if !pending {
+                    // 初回は過去の最後の終了を使い、前の確認で保留した終了だけを残す。
+                    if first || !pending {
                         let mut row = self.row(log, at_ms);
                         row.local = log.package().is_some() && !moved;
                         row.moved = moved;
@@ -8570,5 +8571,24 @@ mod tests {
         s.leave(STORE);
         s.to(220);
         assert_eq!(s.events, [(26, true), (180, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn initial_read_uses_the_last_state_after_the_other_slack_restarted() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        s.join(REGULAR, true);
+        s.to(40);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 41)]);
+        s.to(60);
+        s.running[1].1 = Some(61);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 79)]);
+        s.to(80);
+        s.restart_app();
+        s.to(100);
+        s.exit(STORE);
+        s.mic = false;
+        s.to(140);
+        assert_eq!(s.events, [(86, true)]);
     }
 }
