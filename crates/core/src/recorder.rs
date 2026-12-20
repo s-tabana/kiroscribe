@@ -581,6 +581,9 @@ mod tests {
 
     use super::*;
     use crate::error::Result;
+    use crate::recording_check::{
+        CheckAction, EndSign, RecordingCheck, RecordingTime, Signals, Silence,
+    };
     use crate::transcribe::{BoxFuture, SHORT_REPEAT_MS};
 
     #[derive(Default)]
@@ -589,6 +592,7 @@ mod tests {
         levels: Mutex<Vec<(Speaker, f32)>>,
         errors: Mutex<Vec<String>>,
         speech: Mutex<Vec<(Speaker, i64)>>,
+        last_speech: Mutex<Option<Moment>>,
         observations: Mutex<Vec<TranscriptObservation>>,
         attempt_started: Mutex<Vec<usize>>,
         attempt_succeeded: Mutex<Vec<TranscriptionAttemptSuccess>>,
@@ -622,6 +626,7 @@ mod tests {
         }
         fn on_speech(&self, speaker: Speaker, ended_at: Moment) {
             self.speech.lock().unwrap().push((speaker, ended_at.wall_ms));
+            *self.last_speech.lock().unwrap() = Some(ended_at);
         }
     }
 
@@ -1382,6 +1387,121 @@ mod tests {
         let jobs = h.drain_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(*h.sink.speech.lock().unwrap(), [(Speaker::Them, jobs[0].ended_at)]);
+    }
+
+    fn check_silence(
+        check: &mut RecordingCheck,
+        start: Moment,
+        silence: &Silence,
+        ms: i64,
+    ) -> Option<CheckAction> {
+        let now = start.offset(ms);
+        let signals = Signals {
+            elapsed_ms: RecordingTime::start(start).elapsed_ms(now),
+            paused: false,
+            meeting_detected: true,
+            quiet_ms: silence.quiet_ms(now),
+        };
+        check.tick(&signals, now)
+    }
+
+    // [REC-024][TRN-006]
+    #[test]
+    fn both_sources_measure_silence_from_the_monotonic_speech_end() {
+        for speaker in [Speaker::Me, Speaker::Them] {
+            let mut h = harness(speaker);
+            h.shift = 9 * 3_600_000;
+            let start = Moment::simulated(T0 + h.shift, T0);
+            h.idle(0);
+            h.idle(3_000_000);
+            h.play(&tone(1.5));
+            h.idle(4_000);
+            let end = h.drain_jobs()[0].ended_at - start.wall_ms;
+            let mut silence = Silence::new(start);
+            silence.speech(h.sink.last_speech.lock().unwrap().unwrap());
+            for quiet in [599_999, 600_000, 600_001] {
+                let ms = end + quiet;
+                assert_eq!(silence.quiet_ms(start.offset(ms)), quiet);
+                assert_eq!(
+                    check_silence(&mut RecordingCheck::default(), start, &silence, ms),
+                    (quiet >= 600_000).then_some(CheckAction::Ask(EndSign::Silence))
+                );
+            }
+        }
+    }
+
+    /// 受信待ちの確認に続けて、取得済みの音声を処理する。
+    fn capture_with_gap(gap: i64, late: i64, count: i64) -> (Silence, i64, i64) {
+        let mut h = harness_with_rate(Speaker::Them, 16_000);
+        let start = Moment::simulated(T0, T0);
+        let base = 2_997_700;
+        h.idle(0);
+        for i in 1..count {
+            let at = i * (base - 5_000) / count;
+            h.processor.observe_idle(start.offset(at + late));
+            h.processor.process(&AudioFrame {
+                captured_at: start.offset(at),
+                samples: vec![0.0; 160],
+            });
+        }
+        h.clock.store(T0 + base, Ordering::SeqCst);
+        h.play(&tone(1.0));
+        h.idle(gap);
+        h.processor
+            .observe_idle(start.offset(base + 1_000 + gap + 10 + late));
+        h.play(&tone(1.0));
+        let last_sample = h.clock.load(Ordering::SeqCst) - T0;
+        h.idle(6_000);
+        let jobs = h.drain_jobs();
+        let end = h.sink.last_speech.lock().unwrap().unwrap();
+        assert_eq!(end.wall_ms, jobs.last().unwrap().ended_at);
+        if late == 0 {
+            assert_eq!(jobs[0].started_at, T0 + base);
+        }
+        let mut silence = Silence::new(start);
+        silence.speech(end);
+        (silence, last_sample, end.since(start))
+    }
+
+    fn question_and_stop(silence: &Silence) -> (i64, i64) {
+        let start = Moment::simulated(T0, T0);
+        let mut check = RecordingCheck::default();
+        let mut asked = None;
+        for ms in (3_600_000..=4_020_000).step_by(5_000) {
+            match check_silence(&mut check, start, silence, ms) {
+                Some(CheckAction::Ask(EndSign::Silence)) => asked = Some(ms),
+                Some(CheckAction::Stop(EndSign::Silence)) => return (asked.unwrap(), ms),
+                None => {}
+                other => panic!("想定外の判定 {other:?}"),
+            }
+        }
+        panic!("録音が停止しませんでした");
+    }
+
+    // [REC-024][TRN-006]
+    #[test]
+    fn ordered_audio_keeps_question_and_stop_times_across_the_gap_threshold() {
+        for (gap, end, asked, stopped) in [
+            (499, 2_999_910, 3_600_000, 3_720_000),
+            (500, 2_999_910, 3_600_000, 3_720_000),
+            (501, 3_000_420, 3_900_000, 4_020_000),
+        ] {
+            let (silence, _, speech_end) = capture_with_gap(gap, 0, 1);
+            assert_eq!(speech_end, end);
+            assert_eq!(question_and_stop(&silence), (asked, stopped));
+        }
+    }
+
+    // [REC-024][TRN-006]
+    #[test]
+    fn reordered_audio_keeps_silence_within_half_a_second_and_waits_two_minutes() {
+        let now = Moment::simulated(T0, T0).offset(3_600_000);
+        for (gap, late, count) in [(499, 1, 1), (500, 5, 1), (500, 9, 500), (501, 9, 100)] {
+            let (silence, last_sample, _) = capture_with_gap(gap, late, count);
+            assert!(silence.quiet_ms(now).abs_diff(3_600_000 - last_sample) <= 500);
+            let (asked, stopped) = question_and_stop(&silence);
+            assert_eq!(stopped - asked, 120_000);
+        }
     }
 
     // [REC-009]

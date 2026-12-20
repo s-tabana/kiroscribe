@@ -367,6 +367,7 @@ struct Writer {
 #[derive(Clone)]
 pub struct DebugLog {
     inner: Arc<DebugLogInner>,
+    clock: fn() -> Moment,
 }
 
 struct DebugLogInner {
@@ -401,9 +402,14 @@ impl DebugLog {
     /// `dir`（ふつうはアプリのデータ保存先の `logs/`）にログを書く。フォルダを作る。
     /// 古いファイルは、最初の 1 行を書くとき（と、日付が変わったとき）に消す。
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_clock(dir, Moment::now)
+    }
+
+    pub fn open_with_clock(dir: impl Into<PathBuf>, clock: fn() -> Moment) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self {
+            clock,
             inner: Arc::new(DebugLogInner {
                 dir,
                 writer: Mutex::new(Writer {
@@ -435,7 +441,7 @@ impl DebugLog {
     /// 書き込み順と時計を確認する順をそろえる。今回の書き込みで期限を過ぎた場合は true を返す。
     pub fn record_and_check_expiry(&self, event: LogEvent) -> bool {
         let mut writer = self.writer();
-        let now = Moment::now();
+        let now = (self.clock)();
         self.write_event(&mut writer, at_ms(now.wall_ms), now, event)
     }
 
@@ -1014,6 +1020,13 @@ mod tests {
         let events = lines(&dir.path().join(file_name(end.date_naive())));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].fields["until"], format_ms(adjusted));
+
+        log.set_verbose_until(Some(adjusted));
+        assert_eq!(
+            log.expire_verbose_at(end - chrono::Duration::milliseconds(1)),
+            None
+        );
+        assert_eq!(log.expire_verbose_at(end), Some(adjusted));
     }
 
     // [LOG-010]

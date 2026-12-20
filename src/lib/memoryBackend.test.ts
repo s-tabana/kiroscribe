@@ -87,3 +87,44 @@ it("模擬の本体でも時計を進めたときに詳しい記録を24時間�
     vi.useRealTimers();
   }
 });
+
+it("時計の変更後も、録音状態の取得と操作の応答と通知に同じ起点を使う", async () => {
+  vi.useFakeTimers();
+  try {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const [{ id }] = await backend.listNotes();
+    const start = Date.now();
+    await backend.startRecording(id);
+    vi.advanceTimersByTime(5_000);
+    vi.setSystemTime(Date.now() + 600_000);
+    const notify = vi.fn();
+    backend.onRecordingStatus(notify);
+    const status = await backend.getRecordingStatus();
+    expect(status.runningSince).toBe(start + 600_000);
+    expect(await backend.startRecording(id)).toEqual(status);
+    expect(await backend.resumeRecording()).toEqual(status);
+    expect(notify).toHaveBeenLastCalledWith(status);
+    expect((await backend.pauseRecording()).elapsedMs).toBe(5_000);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("時計の変更後も、再表示と次の確認で単調時計の期限を使う", async () => {
+  vi.useFakeTimers();
+  try {
+    const backend = createMemoryBackend();
+    const deadline = Date.now() + 120_000;
+    const popup = { kind: "confirmEnd" as const, noteId: "a", deadline, app: "Zoom", title: "会議" };
+    backend.setPopup(popup);
+    vi.advanceTimersByTime(5_000);
+    vi.setSystemTime(Date.now() + 600_000);
+    backend.setPopup(popup);
+    expect(await backend.getRecordingCheckRemaining("a", deadline)).toBe(115_000);
+    backend.setPopup({ ...popup, deadline: deadline + 5_000 });
+    expect(await backend.getRecordingCheckRemaining("a", deadline + 5_000)).toBe(120_000);
+  } finally {
+    vi.useRealTimers();
+  }
+});

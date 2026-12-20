@@ -293,6 +293,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const now = options.now ?? (() => Date.now());
   const ticks = options.now ?? (() => Math.floor(performance.now()));
   let started = 0;
+  const clockOrigin = now() - ticks();
   let answerUntil = 0;
   const notes = new Map<string, Note>();
   const segments = new Map<string, Segment[]>();
@@ -518,11 +519,19 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     if (!note) throw `ノートが見つかりません: ${id}`;
     return note;
   };
+  const recordingStatus = () => {
+    const since = now() - (ticks() - started);
+    if (recording.runningSince !== null && Math.abs(since - recording.runningSince) > 16) {
+      return { ...recording, runningSince: since };
+    }
+    return { ...recording };
+  };
   const setRecording = (next: RecordingStatus) => {
     if (next.state === "recording" && recording.state !== "recording") started = ticks();
     recording = next;
-    statusEvents.emit({ ...next });
-    return { ...next };
+    recording = recordingStatus();
+    statusEvents.emit({ ...recording });
+    return { ...recording };
   };
 
   const addSegment = (noteId: string, speaker: Speaker, text: string): Segment => {
@@ -955,16 +964,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return [...(breaks.get(noteId) ?? [])];
     },
     async getRecordingStatus() {
-      if (recording.runningSince !== null) {
-        const since = now() - (ticks() - started);
-        if (Math.abs(since - recording.runningSince) > 16) return { ...recording, runningSince: since };
-      }
-      return { ...recording };
+      return recordingStatus();
     },
     async startRecording(noteId) {
       // 確かめる順と文は、本体（Rust 側の start_for_note）に合わせる
       if (recording.state === "recording" || recording.state === "paused") {
-        if (recording.noteId === noteId) return { ...recording };
+        if (recording.noteId === noteId) return recordingStatus();
         throw "別のノートで録音中です。先にそちらの録音を停止してください";
       }
       if (recording.state === "finishing") {
@@ -1148,7 +1153,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       openNoteEvents.emit(request);
     },
     setPopup(payload) {
-      if (payload?.kind === "confirmEnd") answerUntil = ticks() + (payload.deadline - now());
+      if (payload?.kind === "confirmEnd" &&
+          (popup?.kind !== "confirmEnd" || popup.noteId !== payload.noteId || popup.deadline !== payload.deadline)) {
+        answerUntil = payload.deadline - clockOrigin;
+      }
       popup = payload;
       if (payload) popupEvents.emit(payload);
     },

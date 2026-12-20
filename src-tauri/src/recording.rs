@@ -127,6 +127,16 @@ impl ActiveRecording {
         self.snapshot(now)
     }
 
+    // 時計の読み取りと丸めによる差だけなら、直近の通知と同じ起点を使う。
+    fn running_since(&self, now: Moment) -> Option<i64> {
+        let since = self.time.running_since(now)?;
+        Some(
+            self.notified_since
+                .filter(|old| old.abs_diff(since) <= 16)
+                .unwrap_or(since),
+        )
+    }
+
     fn snapshot(&self, now: Moment) -> RecordingStatus {
         RecordingStatus {
             note_id: Some(self.note_id.clone()),
@@ -136,7 +146,7 @@ impl ActiveRecording {
                 RecordingState::Recording
             },
             elapsed_ms: self.time.elapsed_before_ms,
-            running_since: self.time.running_since(now),
+            running_since: self.running_since(now),
             sources: self.session.sources().to_vec(),
         }
     }
@@ -201,7 +211,7 @@ pub struct CheckStep {
     pub note_id: String,
     pub auto: Option<MeetingApp>,
     pub action: CheckAction,
-    /// 確認を出していれば、回答の照合用の期限（UNIX ミリ秒）
+    /// 回答の照合にだけ使う期限。現在の PC の時刻から残り時間を求めない。
     pub deadline: Option<i64>,
 }
 
@@ -294,7 +304,7 @@ impl RecorderState {
             let action = recording.check.tick(&signals, now_ms);
             let status = (!signals.paused
                 && !matches!(action, Some(CheckAction::Stop(_)))
-                && recording.time.running_since(now_ms) != recording.notified_since)
+                && recording.running_since(now_ms) != recording.notified_since)
                 .then(|| recording.status_for_event(now_ms));
             let step = action.map(|action| CheckStep {
                 note_id: recording.note_id.clone(),

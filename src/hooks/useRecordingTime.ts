@@ -8,7 +8,31 @@ interface Timer {
   since: number | null;
   last: number;
   elapsed: number;
-  origin: number;
+}
+
+/** 応答を待つ間は次の要求を送らず、表示を切り替えた後の応答は破棄する。 */
+function poll(sync: (current: () => boolean) => Promise<void>, immediate = true) {
+  let active = true;
+  let pending = false;
+  const run = async () => {
+    if (pending) return;
+    pending = true;
+    try {
+      await sync(() => active);
+    } catch {
+      // 取得できない場合は次の同期で再試行する。
+    } finally {
+      pending = false;
+    }
+  };
+  const interval = setInterval(run, 5_000);
+  const first = immediate ? undefined : setTimeout(run, 500);
+  if (immediate) void run();
+  return () => {
+    active = false;
+    clearTimeout(first);
+    clearInterval(interval);
+  };
 }
 
 /** 本体の録音時間を基準に、画面では単調時計で次の同期までの時間を加える。 */
@@ -29,13 +53,10 @@ export function useRecordingElapsed(status: RecordingStatus, active = status.sta
       if (origin === null) return previous;
       const last = !tick && previous && !same ? Math.max(origin + base, previous.last) : now;
       let elapsed = Math.max(base, last - origin);
-      if (same && !snapshot) {
-        // 起点の再通知が計測済みの時間より古い場合は、同じ録音の表示を維持する。
-        if (since !== null || previous.elapsed > previous.last - previous.origin) {
-          elapsed = Math.max(elapsed, previous.elapsed);
-        }
+      if (same && !snapshot && since !== null) {
+        elapsed = Math.max(elapsed, previous.elapsed);
       }
-      return { id: state === "finishing" ? null : id, since, last, elapsed, origin };
+      return { id: state === "finishing" ? null : id, since, last, elapsed };
     });
   });
   useLayoutEffect(() => {
@@ -49,14 +70,18 @@ export function useRecordingElapsed(status: RecordingStatus, active = status.sta
   }, [active]);
   useLayoutEffect(() => {
     if (!backend || !active || since === null) return;
-    let request = 0;
-    const interval = setInterval(() => {
-      const current = ++request;
-      void backend.getRecordingStatus().then((value) => {
-        if (request === current && value.noteId === id && value.state === "recording") update(true, value);
-      }).catch(() => { /* 次の同期まで画面の計測を続ける。 */ });
-    }, 5_000);
-    return () => { request++; clearInterval(interval); };
+    // 開始直後は操作の応答を表示し、最初の表示更新で同期する。
+    const age = Date.now() - since;
+    return poll(async (current) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const offset = Date.now() - performance.now();
+        const value = await backend.getRecordingStatus();
+        if (!current() || value.noteId !== id || value.state !== "recording") return;
+        if (Math.abs(Date.now() - performance.now() - offset) > 1_000) continue;
+        update(true, value);
+        return;
+      }
+    }, age < 0 || age >= 500);
   }, [backend, active, id, since, base]);
   return timer?.id === id ? timer.elapsed : base;
 }
@@ -72,32 +97,30 @@ export function useRemaining(
   useLayoutEffect(() => {
     setRemaining(null);
     if (noteId === undefined || deadline === undefined) return;
-    let request = 0;
     let interval: ReturnType<typeof setInterval> | undefined;
-    let end = 0;
-    const sync = () => {
-      const current = ++request;
-      void backend.getRecordingCheckRemaining(noteId, deadline).then((left) => {
-        if (current !== request) return;
-        if (left === null) {
-          clearInterval(interval);
-          setRemaining(null);
-          return;
-        }
-        end = performance.now() + left;
-        setRemaining(left);
-        let ticks = 0;
-        interval ??= setInterval(() => {
-          setRemaining(Math.max(0, end - performance.now()));
-          if (++ticks % 10 === 0) sync();
-        }, 500);
-      }).catch(() => {
-        // 時間を取得できなくても、確認への回答は受け付ける。
-      });
-    };
-    sync();
+    let end = Infinity;
+    const display = (now = performance.now()) => setRemaining(Math.max(0, end - now));
+    const stop = poll(async (current) => {
+      const started = performance.now();
+      let left = await backend.getRecordingCheckRemaining(noteId, deadline);
+      if (!current()) return;
+      if (left !== null && end === Infinity && performance.now() - started >= 1_000) {
+        left = await backend.getRecordingCheckRemaining(noteId, deadline);
+        if (!current()) return;
+      }
+      if (left === null) {
+        stop();
+        clearInterval(interval);
+        setRemaining(null);
+        return;
+      }
+      const now = performance.now();
+      end = Math.min(end, now + left);
+      display(now);
+      interval ??= setInterval(display, 500);
+    });
     return () => {
-      request++;
+      stop();
       clearInterval(interval);
     };
   }, [backend, noteId, deadline]);

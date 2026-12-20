@@ -459,7 +459,7 @@ impl Harness {
     /// 起動し直したときと同じく、保存してある「詳しい記録」の期限を読み込む。
     fn restart_debug_log(&self) {
         let log = self.app.state::<DebugLog>();
-        crate::debug::restore_verbose(&log, &self.state().db(), kiroscribe_core::time::Moment::now());
+        crate::debug::restore_verbose(&log, &self.state().db(), super::super::log_time());
     }
 
     fn save_verbose_until(&self, until: i64) {
@@ -480,7 +480,7 @@ fn assert_ended_today(line: &Value, until: i64) {
 #[test]
 fn verbose_logging_that_expires_while_running_is_ended_once() {
     let h = Harness::new();
-    let until = now_ms() + 600;
+    let until = super::super::log_time().wall_ms + 600;
     h.save_verbose_until(until);
     h.restart_debug_log();
     assert_eq!(h.ok("get_debug_log_status", json!({}))["verboseUntil"], until, "期限内の再起動では続ける");
@@ -1358,4 +1358,26 @@ fn list_audio_devices_failure_records_audio_diagnostic_fields() {
     let text = h.debug_log_text();
     assert!(!text.contains("secret"), "{text}");
     assert!(!text.contains("sample"), "{text}");
+}
+
+// [LOG-010]
+#[test]
+fn normal_exit_refreshes_the_active_verbose_deadline() {
+    let h = Harness::new();
+    let on = h.ok("set_debug_verbose", json!({ "enabled": true }));
+    let until = on["verboseUntil"].as_i64().unwrap();
+    h.save_verbose_until(until - 9 * 3_600_000);
+    h.state()
+        .db()
+        .delete_value("debugVerboseRemaining")
+        .unwrap();
+    crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
+    assert_eq!(h.settings_value(VERBOSE_KEY), Some(until.to_string()));
+    let saved = h.settings_value("debugVerboseRemaining").unwrap();
+    assert!(saved.starts_with(&format!("{until}:")));
+    h.restart_debug_log();
+    assert_eq!(
+        h.ok("get_debug_log_status", json!({}))["verboseUntil"],
+        until
+    );
 }

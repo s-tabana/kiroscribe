@@ -41,7 +41,7 @@ fn save(db: &Database, times: Option<(i64, i64)>) -> Result<()> {
 impl DebugLog {
     /// データベース、ログの順にロックして、保存に成功したときだけ切り替える。
     pub fn set_verbose(&self, db: &Database, enabled: bool) -> Result<()> {
-        self.set_verbose_at(db, enabled, Moment::now)
+        self.set_verbose_at(db, enabled, self.clock)
     }
 
     fn set_verbose_at(
@@ -97,7 +97,7 @@ impl DebugLog {
 
     /// 定期確認の時点で残っている時間を保存する。
     pub fn checkpoint_verbose(&self, db: &Database) -> Result<()> {
-        self.checkpoint_verbose_with(db, Moment::now)
+        self.checkpoint_verbose_with(db, self.clock)
     }
 
     fn checkpoint_verbose_with(&self, db: &Database, clock: impl FnOnce() -> Moment) -> Result<()> {
@@ -144,7 +144,7 @@ impl DebugLog {
     /// ロックを取得してから時計を読み、表示用の期限を返す。
     pub fn current_verbose_until(&self) -> Option<i64> {
         let mut writer = self.writer();
-        self.deadline_at(&mut writer, Moment::now())
+        self.deadline_at(&mut writer, (self.clock)())
     }
 
     fn deadline_at(&self, writer: &mut Writer, now: Moment) -> Option<i64> {
@@ -291,5 +291,42 @@ mod tests {
                 assert_eq!(log.verbose_until(now), (elapsed < VERBOSE_MS).then_some(wall + VERBOSE_MS - elapsed));
             }
         }
+    }
+
+    // [LOG-010]
+    #[test]
+    fn a_small_clock_change_updates_the_display_and_saved_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let end = START + VERBOSE_MS;
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
+        let now = Moment::simulated(end + 6, end - 10);
+        assert_eq!(log.verbose_until(now), Some(end + 16));
+        log.checkpoint_verbose_with(&db, || now).unwrap();
+        assert_eq!(
+            db.get_value(REMAINING_KEY).unwrap(),
+            Some(format!("{}:10", end + 16))
+        );
+        log.restore_verbose(&db, now.offset(1)).unwrap();
+        assert_eq!(log.verbose_until(now.offset(9)), Some(end + 16));
+        assert_eq!(log.verbose_until(now.offset(10)), None);
+    }
+
+    // [LOG-010]
+    #[test]
+    fn public_checkpoint_restores_missing_remaining_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open_with_clock(dir.path(), || at(START)).unwrap();
+        log.set_verbose(&db, true).unwrap();
+        let until = START + VERBOSE_MS;
+        db.delete_value(REMAINING_KEY).unwrap();
+        log.checkpoint_verbose(&db).unwrap();
+        assert_eq!(db.get_value(UNTIL_KEY).unwrap(), Some(until.to_string()));
+        assert_eq!(
+            db.get_value(REMAINING_KEY).unwrap(),
+            Some(format!("{until}:{VERBOSE_MS}"))
+        );
     }
 }

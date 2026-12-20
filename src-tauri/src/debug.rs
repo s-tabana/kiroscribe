@@ -49,9 +49,9 @@ fn record_log(app: &AppHandle, log: &DebugLog, event: LogEvent) {
     let exiting = matches!(event, LogEvent::AppExit { .. });
     let expired = log.record_and_check_expiry(event);
     if exiting {
-        // 通常終了と更新による終了では、削除用のスレッドが動く前に終了することがある。
+        // 通常終了と更新による終了では、有効な期限の保存も同期的に行う。
         if let Some(state) = app.try_state::<AppState>() {
-            let _ = log.clear_expired(&state.db());
+            let _ = log.checkpoint_verbose(&state.db());
         }
     } else if expired {
         let app = app.clone();

@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 現在時刻（UNIX エポックからのミリ秒）。
 pub fn now_ms() -> i64 {
@@ -16,11 +16,31 @@ pub struct Moment {
     pub(crate) ticks: i64,
 }
 
+fn read_pair(
+    mut instant: impl FnMut() -> Instant,
+    mut wall: impl FnMut() -> i64,
+) -> (Instant, i64) {
+    let mut retries = 0;
+    loop {
+        let before = instant();
+        let ms = wall();
+        let after = instant();
+        if after.duration_since(before) <= Duration::from_millis(16) || retries == 3 {
+            return (after, ms);
+        }
+        retries += 1;
+    }
+}
+
 impl Moment {
     pub fn now() -> Self {
         static START: OnceLock<(Instant, i64)> = OnceLock::new();
-        let (origin, base) = START.get_or_init(|| (Instant::now(), now_ms()));
-        Self { wall_ms: now_ms(), ticks: base + origin.elapsed().as_millis() as i64 }
+        let (origin, base) = START.get_or_init(|| read_pair(Instant::now, now_ms));
+        let (instant, wall_ms) = read_pair(Instant::now, now_ms);
+        Self {
+            wall_ms,
+            ticks: base + instant.duration_since(*origin).as_millis() as i64,
+        }
     }
 
     /// 合成した時計での検証と、記録した時刻での再生に使う。
@@ -36,10 +56,9 @@ impl Moment {
         Self { wall_ms: self.wall_ms.saturating_add(ms), ticks: self.ticks.saturating_add(ms) }
     }
 
-    /// 時計の読み取りと丸めの差で、表示や通知の起点が毎回変わるのを防ぐ。
+    /// 現在の PC の時刻を基準に、単調時計の差を反映する。
     pub fn wall_at(self, now: Self) -> i64 {
-        let projected = now.wall_ms.saturating_sub(now.since(self));
-        if projected.abs_diff(self.wall_ms) <= 16 { self.wall_ms } else { projected }
+        now.wall_ms.saturating_add(self.since(now))
     }
 }
 
@@ -78,4 +97,28 @@ fn capture_clock_counts_subsecond_rollbacks() {
     assert_eq!(clock.observe(Moment::simulated(9_000, 0)), 10_000);
     assert_eq!(clock.observe(Moment::simulated(8_999, 0)), 10_000);
     assert_eq!(clock.observe(Moment::simulated(9_249, 250)), 10_250);
+}
+
+// [TRN-006]
+#[test]
+fn interrupted_clock_reads_retry_at_most_three_times() {
+    let start = Instant::now();
+    let instant = |ms| start + Duration::from_millis(ms);
+    for (delays, expected, reads) in [
+        (vec![0, 16], 16, 1),
+        (vec![0, 600_000, 600_001, 600_001], 600_001, 2),
+        (vec![0, 17, 20, 37, 40, 57, 60, 77], 77, 4),
+    ] {
+        let mut times = delays.into_iter();
+        let mut wall = 0;
+        let pair = read_pair(
+            || instant(times.next().unwrap()),
+            || {
+                wall += 1;
+                wall
+            },
+        );
+        assert_eq!(pair, (instant(expected), reads));
+        assert_eq!(times.next(), None);
+    }
 }
