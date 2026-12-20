@@ -7946,4 +7946,57 @@ mod tests {
         s.to(100);
         assert!(s.events.is_empty());
     }
+
+    // [MTG-050]
+    #[test]
+    fn an_end_at_the_shared_start_is_not_later_than_the_start() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(4);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 2)]);
+        s.to(40);
+        assert_eq!(s.events, [(8, true)]);
+        assert_eq!(regular_state(&s).huddle_state.as_deref(), Some("STARTED"));
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_new_join_requires_a_readable_start_outside_the_grace_period() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.running[0].1 = None;
+        s.join(REGULAR, false);
+        s.to(30);
+        assert!(s.events.is_empty());
+        s.running[0].1 = Some(-100);
+        s.to(50);
+        assert_eq!(s.events, [(36, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_leave_after_the_split_counts_when_neither_start_is_known() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.running[0].1 = None;
+        s.running[1].1 = None;
+        s.write(REGULAR, &[]);
+        s.to(2);
+        s.join(REGULAR, false);
+        s.to(10);
+        s.write(STORE, &[]);
+        s.to(12);
+        s.write(REGULAR, &[("sh_room_leave,", 13)]);
+        s.to(20);
+        assert_eq!(
+            regular_state(&s).room.as_ref().unwrap().kind,
+            SlackLineKind::Leave
+        );
+        s.running[0].1 = Some(-100);
+        s.running[1].1 = Some(-100);
+        s.to(60);
+        assert!(s.events.is_empty());
+    }
 }
