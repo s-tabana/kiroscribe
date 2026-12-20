@@ -268,7 +268,9 @@ impl SourceProcessor {
     /// 発話を先に確定し、次の区間の時刻は音声が届いてから決める。
     fn observe_idle(&mut self, now: i64) {
         let now = self.clock.observe(now);
-        let Some(end) = self.last_frame_end else { return };
+        let (Some(base), Some(last)) = (self.base_ms, self.last_frame_end) else { return };
+        // 同時に届いた音声の長さも、補完しない短い空きも、受信待ちに含めない。
+        let end = last.max(base + self.samples_to_ms(self.input_samples));
         if now - end > LONG_GAP_MS {
             self.finish_before_gap();
             self.last_frame_end = None;
@@ -775,6 +777,30 @@ mod tests {
         assert!(h.jobs.is_empty());
         h.idle(250);
         assert_eq!(h.jobs.len(), 1);
+    }
+
+    // [TRN-006][TRN-016]
+    #[test]
+    fn idle_counts_from_the_audio_end_when_frames_arrive_together() {
+        let mut h = harness_with_rate(Speaker::Them, TARGET_SAMPLE_RATE);
+        h.play(&tone(1.5));
+        // まとめて届いた音声では、取り込み時刻よりサンプルの末尾が先になる。
+        for samples in tone(3.0).chunks((RATE / 100) as usize) {
+            h.processor.process(&AudioFrame {
+                captured_at: T0 + 1_500,
+                samples: samples.iter().step_by(3).copied().collect(),
+            });
+        }
+        h.idle(3_250);
+        assert!(h.jobs.is_empty());
+        h.play(&tone(1.5));
+        h.idle(3_250);
+        assert_eq!(h.jobs.len(), 1);
+        h.processor.finish();
+        let jobs = h.drain_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].started_at, T0);
+        assert!(jobs[0].ended_at >= T0 + 6_000);
     }
 
     // [TRN-016][TRN-006][TRN-010]
