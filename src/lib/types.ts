@@ -357,7 +357,8 @@ export interface ReleaseNote {
 
 export interface ReleaseNotes {
   releases: ReleaseNote[];
-  source: ContentSource;
+  /** unavailable は取得できず、保存済みの内容もない状態 */
+  source: "network" | "cache" | "unavailable";
   fetchedAt: number | null;
 }
 

@@ -38,9 +38,10 @@ async fn send(server: &MockServer, body: Vec<u8>) -> kiroscribe_core::Result<Sub
 // [SET-017]
 #[tokio::test]
 async fn sends_the_zip_as_is_and_returns_the_submission() {
+    const ROUTE: &str = "/v1/logs/kiroscribe";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/logs/kiroscribe"))
+        .and(path(ROUTE))
         .and(header("content-type", "application/zip"))
         .and(header(VERSION_HEADER, "0.4.1"))
         .and(header(CLIENT_ID_HEADER, "3f6c0a5e-0000-4000-8000-000000000000"))
@@ -53,6 +54,10 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         .mount(&server)
         .await;
 
+    // パスやメソッドが異なる要求を先に送る。
+    let probe = reqwest::Client::new();
+    probe.post(format!("{}/probe", server.uri())).send().await.unwrap();
+    probe.get(format!("{}{ROUTE}", server.uri())).send().await.unwrap();
     let body = zip(200_000);
     let (progress, seen) = recorder();
     let submission = submit_logs(
@@ -71,9 +76,13 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     );
 
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests[0].body, body, "zip をそのまま送る");
-    assert_eq!(requests[0].headers.get("content-length").unwrap(), "200000");
-    let header_names: BTreeSet<String> = requests[0]
+    let request = requests
+        .iter()
+        .find(|request| request.method.as_str() == "POST" && request.url.path() == ROUTE)
+        .expect("ログの提出先への要求");
+    assert_eq!(request.body, body, "zip をそのまま送る");
+    assert_eq!(request.headers.get("content-length").unwrap(), "200000");
+    let header_names: BTreeSet<String> = request
         .headers
         .keys()
         .map(|name| name.as_str().to_ascii_lowercase())
