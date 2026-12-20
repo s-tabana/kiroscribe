@@ -88,13 +88,22 @@ describe("ヘルプ画面", () => {
     expect(note).toHaveTextContent(/オンラインの最新版を取得できないため、保存済みの内容を表示しています（.+ に取得）/);
     expect(screen.getByRole("heading", { name: "Kiroscribe の使い方" })).toBeInTheDocument();
 
-    // 保存済みもないときはアプリ同梱の内容（リリースノートのタブも同じ）
+    // 保存済みの内容がなければ、使い方は同梱版を表示する
     backend.setHelpSource("bundled");
     await user.click(within(note).getByRole("button", { name: "再読み込み" }));
     expect(await screen.findByText(/アプリに同梱の内容を表示しています/)).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "リリースノート" }));
-    await screen.findByRole("article", { name: "v0.2.0" });
-    expect(screen.getByRole("note")).toHaveTextContent("アプリに同梱の内容を表示しています");
+    expect(await screen.findByRole("note")).toHaveTextContent("リリースノートを取得できませんでした。");
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    const openExternal = vi.spyOn(backend, "openExternal");
+    await user.click(screen.getByRole("link", { name: "GitHub でリリース一覧を見る" }));
+    expect(openExternal).toHaveBeenCalledWith("https://github.com/s-tabana/kiroscribe/releases");
+
+    backend.setHelpSource("cache");
+    await user.click(screen.getByRole("button", { name: "再読み込み" }));
+    expect(await screen.findByRole("article", { name: "v0.2.0" })).toHaveTextContent("会議の自動検出");
+    expect(screen.getByRole("note")).toHaveTextContent("保存済みの内容を表示しています");
+    expect(screen.queryByRole("link", { name: "GitHub でリリース一覧を見る" })).not.toBeInTheDocument();
 
     // つながったら注記は消える
     backend.setHelpSource("network");
@@ -167,13 +176,10 @@ describe("ヘルプ画面", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("既定の内容はリポジトリの使い方と変更履歴（プレビュー用）", async () => {
+  it("プレビューの既定では使い方だけを同梱する", async () => {
     const backend = createMemoryBackend();
-    const version = await backend.getAppVersion();
     expect((await backend.getGuide()).markdown).toContain("# Kiroscribe の使い方");
-    const { releases } = await backend.getReleaseNotes();
-    expect(releases.map((r) => r.version)).toContain(version);
-    expect(releases.every((r) => r.body.length > 0)).toBe(true);
+    expect(await backend.getReleaseNotes()).toEqual({ releases: [], source: "unavailable", fetchedAt: null });
   });
 });
 

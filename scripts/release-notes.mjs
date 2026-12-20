@@ -1,99 +1,79 @@
 #!/usr/bin/env node
-// CHANGELOG.md から、指定したバージョンの節の本文を取り出す。
-// 取り出した本文は、GitHub のリリース本文と、アプリ内の「リリースノート」になる。
-//
-// 使い方:
-//   node scripts/release-notes.mjs --version 0.2.0 [--changelog CHANGELOG.md] [--output <ファイル>]
-//
-// 節は「## 0.2.0 (2026-11-21)」の形の見出しで始まり、次の「## 」の手前で終わる。
-// 見出し行そのものは出力しない。節がない・本文が空のときは、終了コード 1 で終わる。
+// 配布するコミットを main に取り込んだプルリクエストの本文を使う。
+// PR の検査では GitHub Actions のイベントファイルから同じ節を読む。
 
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 
-const USAGE =
-  "node scripts/release-notes.mjs --version <バージョン> [--changelog CHANGELOG.md] [--output <ファイル>]";
+const HEADING = "リリースノート";
 
-/** 「## 」の見出し行ならバージョンの部分を返す（「### 」などは対象外）。見出しでなければ null */
-function headingVersion(line) {
-  const match = /^##(?!#)\s*\[?v?([^\s\]()]*)/.exec(line);
-  return match ? match[1] : null;
-}
-
-/** CHANGELOG に書かれているバージョンを、上から順に返す */
-export function listVersions(changelog) {
-  return sections(changelog).map((section) => section.version);
-}
-
-/** version の節の本文（見出しを除く）を返す。なければ UsageError */
-export function extractReleaseNotes(changelog, version) {
-  const wanted = version.trim().replace(/^v/, "");
-  if (wanted === "") throw new UsageError("バージョンが空です");
-
-  const all = sections(changelog);
-  const section = all.find((candidate) => candidate.version === wanted);
-  if (!section) {
-    const found = all.map((candidate) => candidate.version).join("、") || "なし";
-    throw new UsageError(
-      `CHANGELOG に「## ${wanted} (日付)」の節がありません（見つかった節: ${found}）`,
-    );
-  }
-
-  const body = [...section.lines];
-  while (body.length > 0 && body[0].trim() === "") body.shift();
-  while (body.length > 0 && body.at(-1).trim() === "") body.pop();
-  if (body.length === 0) {
-    throw new UsageError(`CHANGELOG の「## ${wanted}」の節に本文がありません`);
-  }
-  return `${body.join("\n")}\n`;
-}
-
-/** CHANGELOG を「## 」の見出しごとに分ける */
-function sections(changelog) {
-  // Windows でチェックアウトすると改行が CRLF になるので、どちらでも読めるようにする
-  const lines = changelog.replace(/^﻿/, "").split(/\r?\n/);
-  const result = [];
-  let current = null;
-  let fence = null; // コードブロックの中では「## 」を見出しとみなさない
-  for (const line of lines) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      if (fence === null) fence = fenceMatch[1][0];
-      else if (fence === fenceMatch[1][0]) fence = null;
-    } else if (fence === null) {
-      const version = headingVersion(line);
-      if (version !== null) {
-        current = { version, lines: [] };
-        result.push(current);
-        continue;
-      }
+export function extractReleaseNotes(body) {
+  const lines = (body ?? "").split(/\r?\n/);
+  let start;
+  let end;
+  let fence;
+  for (const [index, line] of lines.entries()) {
+    // 閉じる記号は開始と同じ種類で、開始以上の長さが必要。
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = undefined;
+      continue;
     }
-    current?.lines.push(line);
+    if (marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = /^ {0,3}##[ \t]+(.*)$/.exec(line);
+    if (!heading) continue;
+    if (start !== undefined) {
+      end = index;
+      break;
+    }
+    if (heading[1].trim() === HEADING) start = index + 1;
   }
-  return result;
+  if (start === undefined) throw new UsageError("PR の本文に「## リリースノート」の節がありません");
+  const notes = lines.slice(start, end).join("\n").trim();
+  if (!notes) throw new UsageError("PR の「## リリースノート」の節に本文がありません");
+  return notes;
+}
+
+export function checkPullRequest(pr, baseVersion, version) {
+  if (pr.base.ref === "main" && version !== baseVersion) extractReleaseNotes(pr.body);
+}
+
+export function releaseNotesForCommit({ GITHUB_REPOSITORY: repo, GITHUB_SHA: sha }, execute = execFileSync) {
+  const pages = JSON.parse(execute(
+    "gh", ["api", `repos/${repo}/commits/${sha}/pulls`, "--paginate", "--slurp"],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  ));
+  const merged = pages.flat().filter((pr) =>
+    pr.base.repo.full_name === repo && pr.base.ref === "main" && pr.merged_at && pr.merge_commit_sha === sha
+  );
+  if (merged.length !== 1) {
+    throw new UsageError(`配布するコミットを main に取り込んだ PR が ${merged.length} 件です。1 件に特定できません`);
+  }
+  return extractReleaseNotes(merged[0].body);
+}
+
+export function writeReleaseNotes(output, env, execute) {
+  const notes = releaseNotesForCommit(env, execute);
+  mkdirSync(dirname(output), { recursive: true });
+  writeFileSync(output, notes);
 }
 
 function main(argv) {
-  const options = readOptions(
-    argv,
-    { version: { required: true }, changelog: {}, output: {} },
-    USAGE,
-  );
-  const changelogPath = options.changelog ?? "CHANGELOG.md";
-  let changelog;
-  try {
-    changelog = readFileSync(changelogPath, "utf8");
-  } catch (error) {
-    throw new UsageError(`${changelogPath} を読めません: ${error.message}`);
+  const usage = "node scripts/release-notes.mjs --check-pr | --output <ファイル>";
+  const options = readOptions(argv, { "check-pr": { flag: true }, output: {} }, usage);
+  if (options["check-pr"]) {
+    const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+    const base = execFileSync("git", ["show", `${pr.base.sha}:package.json`], { encoding: "utf8" });
+    checkPullRequest(pr, JSON.parse(base).version, JSON.parse(readFileSync("package.json", "utf8")).version);
+    return;
   }
-  const notes = extractReleaseNotes(changelog, options.version);
-  if (options.output) {
-    mkdirSync(dirname(options.output), { recursive: true });
-    writeFileSync(options.output, notes);
-  } else {
-    process.stdout.write(notes);
-  }
+  if (!options.output) throw new UsageError(`引数が足りません: --output\n使い方: ${usage}`);
+  writeReleaseNotes(options.output, process.env);
 }
 
 if (isMain(import.meta.url)) await run(main);
