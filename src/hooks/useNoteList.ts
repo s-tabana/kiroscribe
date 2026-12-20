@@ -5,6 +5,10 @@ import type { Note, NoteSummary } from "../lib/types";
 
 type Change = (notes: NoteSummary[]) => NoteSummary[];
 
+function neighbor(notes: NoteSummary[], index: number) {
+  return notes[Math.min(Math.max(0, index), notes.length - 1)]?.id ?? null;
+}
+
 interface ListState {
   notes: NoteSummary[];
   selectedId: string | null;
@@ -16,7 +20,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
   const [loading, setLoading] = useState(true);
   const pending = useRef(new Set<Change[]>());
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (afterRegistration = false) => {
     const changes: Change[] = [];
     const requests = pending.current;
     requests.add(changes);
@@ -29,7 +33,14 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
         if (request === changes) break;
       }
       const notes = changes.reduce((current, apply) => apply(current), list);
-      setState(({ selectedId }) => ({ notes, selectedId: selectedId ?? notes[0]?.id ?? null }));
+      setState(({ notes: previous, selectedId }) => {
+        // 登録前の削除には通知が届かないので、読み直した一覧で選び直す。
+        if (afterRegistration && selectedId && !notes.some((item) => item.id === selectedId)) {
+          const index = previous.findIndex((item) => item.id === selectedId);
+          if (index >= 0) selectedId = neighbor(notes, index);
+        }
+        return { notes, selectedId: selectedId ?? notes[0]?.id ?? null };
+      });
       setLoading(false);
     } catch (error) {
       if (!requests.delete(changes)) return;
@@ -38,13 +49,13 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
     }
   }, [backend, onError]);
 
-  const change = useCallback((apply: Change, deletedId?: string) => {
+  const change = useCallback((apply: Change, deleted?: { id: string; index: number }) => {
     for (const changes of pending.current) changes.push(apply);
     setState(({ notes, selectedId }) => {
       const next = apply(notes);
-      if (selectedId === deletedId) {
-        const index = notes.findIndex((note) => note.id === deletedId);
-        selectedId = next[Math.min(index, next.length - 1)]?.id ?? null;
+      if (deleted && selectedId === deleted.id) {
+        const index = notes.findIndex((note) => note.id === deleted.id);
+        selectedId = neighbor(next, index < 0 ? deleted.index : index);
       }
       return { notes: next, selectedId };
     });
@@ -52,16 +63,24 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
 
   const add = useCallback((note: Note) => {
     const summary = toSummary(note);
-    change((list) => list.some((item) => item.id === summary.id) ? list : [summary, ...list]);
+    change((list) => {
+      if (list.some((item) => item.id === summary.id)) return list;
+      const index = list.findIndex((item) => item.createdAt <= summary.createdAt);
+      if (index < 0) return [...list, summary];
+      return [...list.slice(0, index), summary, ...list.slice(index)];
+    });
+    setState((current) => current.selectedId ? current : { ...current, selectedId: note.id });
   }, [change]);
 
   const update = useCallback((note: Note) => {
     const summary = toSummary(note);
-    change((list) => list.map((item) => item.id === summary.id ? summary : item));
+    change((list) => list.map((item) =>
+      item.id === summary.id && item.updatedAt < summary.updatedAt ? summary : item,
+    ));
   }, [change]);
 
-  const remove = useCallback((id: string) => {
-    change((list) => list.filter((item) => item.id !== id), id);
+  const remove = useCallback((id: string, index = 0) => {
+    change((list) => list.filter((item) => item.id !== id), { id, index });
   }, [change]);
 
   const select = useCallback((selectedId: string) => {
@@ -70,13 +89,22 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
 
   useEffect(() => {
     const requests = pending.current;
-    const off = backend.onNoteCreated(add);
-    void reload();
+    let active = true;
+    let registered = 0;
+    const ready = () => {
+      if (active && ++registered === 2) void reload(true);
+    };
+    const offCreated = backend.onNoteCreated(add, ready);
+    const offDeleted = backend.onNoteDeleted(remove, ready);
+    // 両方とも同期的に登録できた場合は、登録後の取得だけでよい。
+    if (registered < 2) void reload();
     return () => {
-      off();
+      active = false;
+      offCreated();
+      offDeleted();
       requests.clear();
     };
-  }, [backend, add, reload]);
+  }, [backend, add, remove, reload]);
 
   return { ...state, loading, reload, add, update, remove, select };
 }

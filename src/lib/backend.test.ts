@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Tauri の API を差し替えて、画面が本体と OS のダイアログに何を渡すかを確かめる
-const tauri = vi.hoisted(() => ({ invoke: vi.fn(), save: vi.fn() }));
+const tauri = vi.hoisted(() => ({ listen: vi.fn(), invoke: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke, isTauri: () => true }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: tauri.listen }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn(), save: tauri.save }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
@@ -609,4 +609,24 @@ describe("本体の固定の文と分類の一覧", () => {
     const uncovered = [...new Set(heads.filter((head) => commandErrorKindByPrefix(head) === undefined))];
     expect(uncovered).toEqual([]);
   });
+});
+
+it.each([
+  ["onRecordingStatus", "recording-status"],
+  ["onNoteCreated", "note-created"],
+  ["onNoteDeleted", "note-deleted"],
+] as const)("[IPC-005] %s は %s の登録後に完了を知らせる", async (method, event) => {
+  let finish!: (off: () => void) => void;
+  const registered = new Promise<() => void>((resolve) => { finish = resolve; });
+  tauri.listen.mockReturnValueOnce(registered);
+  const ready = vi.fn();
+  const off = vi.fn();
+  const unsubscribe = createTauriBackend()[method](vi.fn(), ready);
+  expect(tauri.listen).toHaveBeenLastCalledWith(event, expect.any(Function));
+  expect(ready).not.toHaveBeenCalled();
+  finish(off);
+  await registered;
+  expect(ready).toHaveBeenCalledOnce();
+  unsubscribe();
+  expect(off).toHaveBeenCalledOnce();
 });

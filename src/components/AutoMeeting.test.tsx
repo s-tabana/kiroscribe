@@ -640,3 +640,17 @@ it.each(["recording", "confirmEnd"] as const)(
     }
   },
 );
+
+it("[POP-003][REC-016] ポップアップの点は対象の会議を録音している間だけ点滅する", async () => {
+  const backend = await meetingBackend();
+  const [note, other] = await backend.listNotes();
+  await backend.startRecording(note.id);
+  const popup = { kind: "recording" as const, app: "Zoom", noteId: note.id, title: note.title };
+  backend.setPopup(popup);
+  renderWith(backend, <MeetingPopup />);
+  await screen.findByRole("timer");
+  const dialog = screen.getByRole("alertdialog");
+  expect(dialog.querySelector(".rec-dot")).toHaveClass("is-live");
+  act(() => backend.setPopup({ ...popup, noteId: other.id, title: other.title }));
+  expect(dialog.querySelector(".rec-dot")).not.toHaveClass("is-live");
+});

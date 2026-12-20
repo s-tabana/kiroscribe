@@ -94,3 +94,32 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: "そのノートを開く" }));
   expect(await screen.findByDisplayValue(other.title)).toBeInTheDocument();
 });
+
+it.each([
+  ["録音を開始", "一時停止"],
+  ["一時停止", "再開"],
+  ["再開", "一時停止"],
+  ["停止", "録音を開始"],
+  ["新しいノートで録音", "一時停止"],
+])("[REC-016] %s の応答が通知より早ければ %s を有効にする", async (action, next) => {
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [note] = await backend.listNotes();
+  if (action !== "録音を開始") await backend.startRecording(note.id);
+  if (action === "再開") await backend.pauseRecording();
+  if (action === "新しいノートで録音") {
+    backend.emitSegment(note.id, "me", "前回の発言");
+    await backend.stopRecording();
+    await backend.updateNote(note.id, { enhancedNotes: "前回の議事録" });
+  }
+  vi.spyOn(backend, "onRecordingStatus").mockImplementation(() => () => {});
+  render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+  if (action === "新しいノートで録音") fireEvent.click(await screen.findByRole("button", { name: "録音を再開" }));
+  const button = await screen.findByRole("button", { name: action });
+  const stop = vi.spyOn(backend, "stopRecording");
+  await act(async () => {
+    button.click();
+    if (action === "停止") await stop.mock.results[0].value;
+  });
+  expect(screen.getByRole("button", { name: next })).toBeEnabled();
+});

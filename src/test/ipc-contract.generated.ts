@@ -459,6 +459,9 @@ export const emitted = {
   onNoteCreated: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Emitted<"onNoteCreated">[],
+  onNoteDeleted: [
+    "…",
+  ] satisfies Emitted<"onNoteDeleted">[],
   onOpenCompanionDetail: [
     {"noteId":"…","segmentId":0},
   ] satisfies Emitted<"onOpenCompanionDetail">[],

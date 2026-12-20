@@ -137,7 +137,9 @@ export interface Backend {
 
   // ---- 会議の自動検出 ----
   /** 自動検出でノートが作られた */
-  onNoteCreated(cb: (note: Note) => void): Unsubscribe;
+  onNoteCreated(cb: (note: Note) => void, onReady?: () => void): Unsubscribe;
+  /** 自動録音を開始できずに本体が空のノートを削除した */
+  onNoteDeleted(cb: (id: string) => void, onReady?: () => void): Unsubscribe;
   /** ポップアップから「ノートを開く」「議事録を作成」が押された */
   onOpenNote(cb: (request: OpenNoteRequest) => void): Unsubscribe;
   onOpenSettings(cb: () => void): Unsubscribe;
@@ -498,7 +500,8 @@ export function createTauriBackend(): Backend {
       await invoke("save_markdown", { noteId, options, path });
       return path;
     },
-    onNoteCreated: (cb) => subscribe("note-created", cb),
+    onNoteCreated: (cb, onReady) => subscribe("note-created", cb, onReady),
+    onNoteDeleted: (cb, onReady) => subscribe("note-deleted", cb, onReady),
     onOpenNote: (cb) => subscribe("open-note", cb),
     onOpenSettings: (cb) => subscribe("open-settings", () => cb()),
     getPopupState: () => invoke("get_popup_state"),

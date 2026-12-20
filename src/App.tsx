@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage, useBackend } from "./lib/backend";
 import { useNoteList } from "./hooks/useNoteList";
 import type { HelpTab, RecordingStatus } from "./lib/types";
-import { useRecordingStatus } from "./hooks/useRecordingStatus";
+import { useRecordingController } from "./hooks/useRecordingStatus";
 import { useUpdateNotice, useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
 import { NoteView, type RecordingControls } from "./components/NoteView";
@@ -35,7 +35,7 @@ export function App() {
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
   const updater = useUpdater(backend);
   const [updatedVersion, dismissUpdated] = useUpdateNotice(backend);
-  const recordingStatus = useRecordingStatus(backend);
+  const { status: recordingStatus, run: runRecording } = useRecordingController(backend);
   const [recordingBusy, setRecordingBusy] = useState(false);
 
   const reportError = useCallback((error: unknown) => setNotice(toNotice(error)), []);
@@ -129,8 +129,9 @@ export function App() {
     );
     if (!ok) return;
     try {
+      const index = notes.findIndex((note) => note.id === id);
       await backend.deleteNote(id);
-      remove(id);
+      remove(id, index);
     } catch (err) {
       setNotice(toNotice(err));
     }
@@ -140,7 +141,7 @@ export function App() {
     const run = async (action: () => Promise<RecordingStatus>) => {
       setRecordingBusy(true);
       try {
-        await action();
+        await runRecording(action);
       } catch (err) {
         setNotice(toNotice(err));
       } finally {
@@ -165,7 +166,7 @@ export function App() {
       resume: () => void run(() => backend.resumeRecording()),
       stop: () => void run(() => backend.stopRecording()),
     };
-  }, [backend, recordingStatus, recordingBusy, add, select]);
+  }, [backend, recordingStatus, recordingBusy, runRecording, add, select]);
 
   return (
     <div className="app">
