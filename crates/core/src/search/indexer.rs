@@ -1112,14 +1112,15 @@ impl Worker {
                 // 出どころを確かめられない行を消し直す（フォルダが見つからなくても消す）。
                 // 消せたフォルダは、一覧にあれば、すべて読み直す（消せなかったフォルダは、また消し直す）
                 self.last_retry = Instant::now();
-                let was_suspended = self.suspended;
+                let (was_suspended, was_rescanning) = (self.suspended, self.rescan);
                 let mut erased = BTreeSet::new();
                 for folder in std::mem::take(&mut self.unverified) {
                     if self.erase_folder(&folder) {
                         erased.insert(folder);
                     }
                 }
-                if !was_suspended && self.suspended {
+                let stopped = (!was_suspended && self.suspended) || (!was_rescanning && self.rescan);
+                if stopped {
                     self.emit(self.handled_generation, IndexState::Ready, (0, 0), true, None);
                 }
                 self.apply_changes(erased);
@@ -1665,10 +1666,13 @@ impl Worker {
             return;
         }
         let folders = self.folders();
-        let was_suspended = self.suspended;
+        let (was_suspended, was_rescanning) = (self.suspended, self.rescan);
         self.retire(&folders);
-        if !was_suspended && self.suspended {
-            self.emit(self.handled_generation, IndexState::Building, (0, 0), true, None);
+        let stopped = (!was_suspended && self.suspended) || (!was_rescanning && self.rescan);
+        if stopped {
+            // 一覧が空なら、後続の走査による完了通知はない。
+            let state = if folders.is_empty() { IndexState::Ready } else { IndexState::Building };
+            self.emit(self.handled_generation, state, (0, 0), true, None);
         }
         self.rescan = true;
     }
@@ -1832,7 +1836,10 @@ impl Worker {
         self.retain_folder_status();
         let listed = Self::registrations(folders);
         self.deferred_folders.retain(|root| listed.contains_key(root.to_string_lossy().as_ref()));
-        for folder in self.stale_folders(&listed) {
+        let Some(stale) = self.stale_folders(&listed) else { return };
+        // 元の登録を足し直した場合は、走査前にドライブが外れても検索できるようにする。
+        self.shared.lock().unwrap().hidden_folders.retain(|root| stale.contains(root) || self.unverified.contains(root));
+        for folder in stale {
             self.clear_scan_result(&folder);
             self.erase_folder(&folder);
         }
@@ -1843,19 +1850,20 @@ impl Worker {
     }
 
     /// 一覧と索引を照合し、現在の登録から読んだと確認できないフォルダを返す。
-    fn stale_folders(&mut self, listed: &HashMap<&str, Option<String>>) -> Vec<PathBuf> {
+    /// 索引を開けない場合や一覧を取得できない場合は None を返す。
+    fn stale_folders(&mut self, listed: &HashMap<&str, Option<String>>) -> Option<Vec<PathBuf>> {
         // 命令や変更の反映ごとに、一度だけ開き直す。
         let Some(index) = self.open_index() else {
             // 索引を開けず、どのフォルダの行があるかを確かめられない。ファイルは消さず、開き直してから外す
             // （検索は、いま登録しているフォルダと実体が記録と一致する行だけを探すので、外したフォルダの行は出ない）
-            return Vec::new();
+            return None;
         };
         let folders = match index.folders() {
             Ok(folders) => folders,
             Err(err) => {
                 eprintln!("資料の索引のフォルダを確かめられません（索引を作り直します）: {err}");
                 self.invalidate_all();
-                return Vec::new();
+                return None;
             }
         };
         let mut stale = Vec::new();
@@ -1873,7 +1881,7 @@ impl Worker {
                 stale.push(folder);
             }
         }
-        stale
+        Some(stale)
     }
 
     /// フォルダの行と記録を、索引から消す。消せなければ、検索から外して、あとで消し直す。
@@ -2006,9 +2014,10 @@ impl Worker {
             if self.missing.contains(&root) && !self.unplaced.contains(&root) && is_network_path(&root) {
                 continue;
             }
-            let was_suspended = self.suspended;
+            let (was_suspended, was_rescanning) = (self.suspended, self.rescan);
             let Some(cleared) = self.scan_folder_in_batch(&root, all, generation, &mut done, &mut total) else { return };
-            if (cleared || (!was_suspended && self.suspended)) && position + 1 < folders.len() {
+            let stopped = (!was_suspended && self.suspended) || (!was_rescanning && self.rescan);
+            if (cleared || stopped) && position + 1 < folders.len() {
                 self.emit(generation, IndexState::Building, (done, total), true, None);
             }
         }
@@ -2242,12 +2251,13 @@ impl Worker {
         if roots.is_empty() {
             return;
         }
-        let mut was_suspended = self.suspended;
+        let (mut was_suspended, mut was_rescanning) = (self.suspended, self.rescan);
         // ノートの処理が先に索引を開いた場合も、資料の変更を反映する前に登録を照合する。
         if self.reopen_pending {
             // 変更のないフォルダには書き込まず、定期的な開き直しか走査で古い行を消す。
-            let stale = self.stale_folders(&Self::registrations(&folders));
-            self.shared.lock().unwrap().hidden_folders.extend(stale);
+            if let Some(stale) = self.stale_folders(&Self::registrations(&folders)) {
+                self.shared.lock().unwrap().hidden_folders.extend(stale);
+            }
         }
         let (mut done, mut total) = (0, 0);
         let changes = self.changes;
@@ -2272,10 +2282,11 @@ impl Worker {
         loop {
             while let Some(root) = roots.pop_first() {
                 // 走査中に戻ったフォルダも含め、次の一覧を取得する前に新しい件数を知らせる。
-                if std::mem::take(&mut notify_count) || (!was_suspended && self.suspended) {
+                let stopped = (!was_suspended && self.suspended) || (!was_rescanning && self.rescan);
+                if std::mem::take(&mut notify_count) || stopped {
                     self.emit(generation, IndexState::Building, (done, total), true, None);
                 }
-                was_suspended = self.suspended;
+                (was_suspended, was_rescanning) = (self.suspended, self.rescan);
                 if self.stale(generation) {
                     return;
                 }
@@ -2315,8 +2326,9 @@ impl Worker {
                 }
                 drop(opened);
                 if handled {
+                    // 間引いた件数は、次のフォルダを調べる前に知らせる。
                     if !roots.is_empty() {
-                        self.emit_file_counts(generation);
+                        notify_count = !self.emit_file_counts(generation, false);
                     }
                 } else {
                     let Some(cleared) = self.scan_folder_in_batch(&root, false, generation, &mut done, &mut total) else { return };
@@ -2390,7 +2402,7 @@ impl Worker {
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
             if !files.is_empty() {
-                self.emit_file_counts(generation);
+                self.emit_file_counts(generation, true);
             }
         }
         for (i, file) in files.iter().enumerate() {
@@ -2414,7 +2426,7 @@ impl Worker {
             self.index_file_content(opened, file, &mut removals, generation);
             // 書き込みに失敗した資料も検索から外れ、件数が変わる。
             if i + 1 < files.len() {
-                self.emit_file_counts(generation);
+                self.emit_file_counts(generation, false);
             }
         }
         if self.stale(generation) {
@@ -2652,7 +2664,7 @@ impl Worker {
     }
 
     /// ファイルの変更を反映する途中は、索引の作成中の表示と進捗を保って件数を知らせる。
-    fn emit_file_counts(&mut self, generation: u64) {
+    fn emit_file_counts(&mut self, generation: u64, force: bool) -> bool {
         let (state, progress) = {
             let shared = self.shared.lock().unwrap();
             match shared.status.state {
@@ -2660,7 +2672,7 @@ impl Worker {
                 _ => (IndexState::Ready, (0, 0)),
             }
         };
-        self.emit(generation, state, progress, false, None);
+        self.emit(generation, state, progress, force, None)
     }
 
     /// 検索を止めている間は全行を 0 件とし、検索から外したフォルダも数えない。
@@ -2684,16 +2696,16 @@ impl Worker {
         index.count_folder_excluding(root, excluded).unwrap_or(0)
     }
 
-    /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
+    /// 状態を更新して知らせたら true を返す。`force` でなければ、0.3 秒に 1 回に間引く。
     /// `generation` のあとに新しい命令が出ていたら、古い状態なので知らせない。
     /// `updated_at` を渡したら、最後に更新し終えた時刻をそれにする。
-    fn emit(&mut self, generation: u64, state: IndexState, progress: (usize, usize), force: bool, updated_at: Option<i64>) {
+    fn emit(&mut self, generation: u64, state: IndexState, progress: (usize, usize), force: bool, updated_at: Option<i64>) -> bool {
         if !force && self.last_emit.elapsed() < Duration::from_millis(300) {
-            return;
+            return false;
         }
         // 「オフ」は、索引を消し終えたときだけ知らせる（消せていないあいだは「消している」のまま）
         if state == IndexState::Off && self.erasure != Erasure::Erased {
-            return;
+            return false;
         }
         let folders = self.folders();
         // 「作っている」「できている」はオンのあいだだけ、「消している」「オフ」はオフのあいだだけ知らせる（鍵の中で確かめる）
@@ -2701,7 +2713,7 @@ impl Worker {
         let current = |shared: &Shared| shared.generation == generation && shared.enabled == enabled;
         // 古い・合わない状態のために、索引を開かない（オフのあいだに索引のファイルを作らない）
         if !current(&self.shared.lock().unwrap()) {
-            return;
+            return false;
         }
         if enabled && !self.suspended {
             self.open_file_index();
@@ -2726,7 +2738,7 @@ impl Worker {
         let status = {
             let mut shared = self.shared.lock().unwrap();
             if !current(&shared) {
-                return;
+                return false;
             }
             // 調べているあいだに「中身を送らない」が変わっていたら、いまの値にする
             let rows: Vec<_> = rows
@@ -2751,6 +2763,7 @@ impl Worker {
         };
         self.last_emit = Instant::now();
         (self.on_status)(&status);
+        true
     }
 }
 
@@ -5629,6 +5642,241 @@ mod tests {
                 assert_eq!(statuses.last().unwrap().files, 3);
             }
         }
+    }
+
+    // [IDX-001][IDX-012][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_empty_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, rx) = queued_indexer(&path, &folders[..1]);
+        worker.shared.lock().unwrap().folders.clear();
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let _waits = worker.index.as_mut().unwrap().count_lock_waits();
+        #[cfg(unix)]
+        crate::search::store::test_hooks::DENY_REMOVAL.set(true);
+        worker.reopen();
+        #[cfg(unix)]
+        crate::search::store::test_hooks::DENY_REMOVAL.set(false);
+        assert!(worker.suspended && is_search_suspended(&path));
+        assert_eq!(indexer.status().state, IndexState::Ready);
+        assert!(indexer.status().folders.is_empty());
+        drop(lock);
+        worker.last_retry -= worker.intervals.purge_retry;
+        run_retry(&indexer, worker, rx);
+        assert!(!is_search_suspended(&path));
+        assert_eq!(indexer.status().state, IndexState::Ready);
+    }
+
+    // [IDX-001][IDX-010][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_readded_drive() {
+        use crate::search::store::test_hooks::OPEN_WAITS;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let [a, r, removed, pending, replaced] = ["A", "R", "D", "P", "B"].map(|name| dir.path().join(name));
+        let mut folders = Vec::new();
+        for root in [&a, &r, &removed, &pending, &replaced] {
+            std::fs::create_dir(root).unwrap();
+            for i in 0..5 {
+                std::fs::write(root.join(format!("{i}.txt")), "初回版").unwrap();
+            }
+            folders.push(SearchFolder::register(root).unwrap());
+        }
+        drop(queued_indexer(&path, &folders));
+        let lock = exclusive_lock(&path);
+        OPEN_WAITS.set(Some(0));
+        let (indexer, mut worker, rx) = queued_indexer(&path, &folders);
+        indexer.set_folders(folders[..1].to_vec());
+        process_command(&mut worker, &rx);
+        OPEN_WAITS.take();
+        drop(lock);
+        assert!(worker.reopen_pending);
+        let file = a.join("0.txt");
+        std::fs::write(&file, "改訂版の資料").unwrap();
+        worker.apply_changes(BTreeSet::from([file]));
+        let hits = |root: &Path| {
+            indexer.search(&["初回版".into()], None, 32).0.iter().filter(|h| h.path.starts_with(root)).count()
+        };
+        for root in [&r, &removed, &pending, &replaced] {
+            assert!(worker.shared.lock().unwrap().hidden_folders.contains(root));
+            assert_eq!(hits(root), 0);
+            assert!(indexer.file_to_open(&root.join("0.txt")).is_none());
+        }
+        // 消去待ちの行と、選び直して実体が替わった行は戻さない。
+        worker.unverified.insert(pending.clone());
+        replace_watched_folder(&replaced);
+        std::fs::write(replaced.join("0.txt"), "改訂版").unwrap();
+        folders.remove(2);
+        folders[3] = SearchFolder::register(&replaced).unwrap();
+        indexer.set_folders(folders);
+        let drive = r.clone();
+        let reader = indexer.clone();
+        let excluded = [removed.clone(), pending.clone(), replaced.clone()];
+        ON_WALK.set(Some((a, Box::new(move || {
+            let hits = reader.search(&["初回版".into()], None, 32).0;
+            for root in excluded {
+                assert!(!hits.iter().any(|hit| hit.path.starts_with(&root)));
+                assert!(reader.file_to_open(&root.join("0.txt")).is_none());
+            }
+            std::fs::rename(&drive, drive.with_extension("old")).unwrap();
+        }))));
+        process_command(&mut worker, &rx);
+        assert!(ON_WALK.take().is_none());
+        for root in [&removed, &pending, &replaced] {
+            assert_eq!(hits(root), 0);
+        }
+        for root in [&removed, &pending] {
+            assert!(indexer.file_to_open(&root.join("0.txt")).is_none());
+        }
+        let row = &indexer.status().folders[1];
+        assert!(row.missing);
+        assert_eq!((row.files, hits(&r)), (5, 5));
+    }
+
+    // [IDX-001][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_resume_build() {
+        check_resume_before_walk(true);
+    }
+
+    // [IDX-001][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_resume_changes() {
+        check_resume_before_walk(false);
+    }
+
+    fn check_resume_before_walk(build: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let mut folders = rebuild_folders(dir.path());
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let (indexer, mut worker, _rx) = queued_indexer(&path, &folders);
+        replace_watched_folder(Path::new(&folders[0].path));
+        let reader = indexer.clone();
+        ON_WALK.set(Some((PathBuf::from(&folders[1].path), Box::new(move || {
+            let status = reader.status();
+            assert_eq!((status.state, status.files), (IndexState::Building, 0));
+            assert!(status.folders.iter().all(|row| row.files == 0));
+            assert!(reader.search(&["初回版".into()], None, 8).0.is_empty());
+        }))));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let index = worker.index.as_mut().unwrap();
+        if build {
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let waits = index.unlock_during_clear(conn);
+            worker.build(1, false, worker.changes);
+            assert_eq!(waits.try_iter().count(), 3);
+        } else {
+            // 登録の変更と解除だけ容量不足にする。索引を空にするときは資料が先に消える。
+            conn.execute_batch("CREATE TABLE scratch (data BLOB);
+                CREATE TRIGGER fill_on_update BEFORE UPDATE ON bindings
+                BEGIN INSERT INTO scratch VALUES (zeroblob(1048576)); END;
+                CREATE TRIGGER fill_on_delete BEFORE DELETE ON bindings WHEN EXISTS (SELECT 1 FROM docs)
+                BEGIN INSERT INTO scratch VALUES (zeroblob(1048576)); END;").unwrap();
+            index.limit_free_pages();
+            worker.apply_changes(folders.iter().map(|f| PathBuf::from(&f.path)).collect());
+        }
+        assert!(!worker.suspended && worker.rescan && ON_WALK.take().is_none());
+    }
+
+    // [IDX-001][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_resume_erase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, rx) = queued_indexer(&path, &folders);
+        let root = PathBuf::from(&folders[1].path);
+        worker.unverified.insert(root.clone());
+        worker.shared.lock().unwrap().hidden_folders.insert(root);
+        worker.emit(1, IndexState::Ready, (0, 0), true, None);
+        assert_eq!(indexer.status().files, 2);
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waits = worker.index.as_mut().unwrap().unlock_during_clear(lock);
+        worker.last_retry -= worker.intervals.purge_retry;
+        let events = folder_notifications(&mut worker);
+        run_retry(&indexer, worker, rx);
+        assert_eq!(waits.try_iter().count(), 3);
+        assert!(!is_search_suspended(&path));
+        let status = events.try_recv().unwrap();
+        assert_eq!((status.state, status.files), (IndexState::Ready, 0));
+        assert!(status.folders.iter().all(|row| row.files == 0));
+        assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
+    }
+
+    // [IDX-001][IDX-012][IDX-027]
+    #[test]
+    fn folder_status_counts_retry_resume_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, _rx) = queued_indexer(&path, &folders);
+        worker.shared.lock().unwrap().folders.pop();
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waits = worker.index.as_mut().unwrap().unlock_during_clear(lock);
+        let events = folder_notifications(&mut worker);
+        worker.reopen();
+        assert_eq!(waits.try_iter().count(), 3);
+        assert!(!worker.suspended && worker.rescan);
+        let status = events.try_recv().unwrap();
+        assert_eq!((status.state, status.files), (IndexState::Building, 0));
+        assert!(status.folders.iter().all(|row| row.files == 0));
+        assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_status_counts_retry_before_read() {
+        check_individual_removals(false);
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_status_counts_retry_before_walk() {
+        check_individual_removals(true);
+    }
+
+    fn check_individual_removals(walk: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folders = rebuild_folders(dir.path());
+        folders.sort_by(|a, b| a.path.cmp(&b.path));
+        let [first, next, _] = folders.each_ref().map(|f| PathBuf::from(&f.path));
+        for root in [&first, &next] {
+            std::fs::write(root.join("b.txt"), "初回版").unwrap();
+        }
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        let mut changed = BTreeSet::new();
+        for root in [&first, &next] {
+            let file = root.join("b.txt");
+            std::fs::remove_file(&file).unwrap();
+            changed.insert(file);
+        }
+        let file = next.join("a.txt");
+        std::fs::write(&file, "改訂版の資料").unwrap();
+        let check = Box::new(move || {
+            let status = indexer.status();
+            let hits = indexer.search(&["初回版".into()], None, 8).0;
+            assert_eq!(hits.len(), if walk { 3 } else { 2 });
+            assert_eq!(status.files, hits.len());
+            for row in status.folders {
+                assert_eq!(row.files, hits.iter().filter(|h| h.path.starts_with(&row.path)).count());
+            }
+        });
+        if walk {
+            ON_WALK.set(Some((next.clone(), check)));
+            changed.insert(next);
+        } else {
+            ON_CONTENT_READ.set(Some(check));
+            changed.insert(file);
+        }
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        worker.apply_changes(changed);
+        assert!(ON_CONTENT_READ.take().is_none() && ON_WALK.take().is_none());
     }
 
     // [IDX-001][IDX-012][IDX-027]
