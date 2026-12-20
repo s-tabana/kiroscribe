@@ -251,6 +251,7 @@ it("[NOTE-020] 相棒の詳細で読み直した一覧を先の応答の後に�
   await act(async () => backend.requestOpenCompanionDetail({ noteId: old[1].id, segmentId: 1 }));
   await first(old);
   expect(list.getByText(old[1].title)).toBeInTheDocument();
+  expect(backend.listNotes).toHaveBeenCalledTimes(2);
   await second(await backend.listNotes());
   expect(list.getByText("詳細を開いた会議")).toBeInTheDocument();
   expect(screen.getByLabelText("タイトル")).toHaveValue("詳細を開いた会議");
