@@ -44,6 +44,37 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 
 `--config scripts/tauri.ci.conf.json` は、更新用の署名を付けずにビルドするための指定です。付けないと、署名鍵（`TAURI_SIGNING_PRIVATE_KEY`）がないというエラーで止まります。
 
+## Rust の変異テスト
+
+`mutants` ワークフローは、プルリクエストで変更した `crates/core` の Rust コードを一部書き換え、テストが失敗するかを調べます。
+検出されなかった箇所は、テストの抜けの候補です。
+0件でも、テストが十分とは限りません。
+呼び出しの省略や定数の変更などは作りません。
+
+### 手元での実行
+
+Linux で、作業ツリーと HEAD が一致している状態で実行します。
+`origin/next` はプルリクエストのマージ先に合わせます。
+
+```bash
+cargo install cargo-mutants --version 27.1.0 --locked
+mkdir -p target
+git diff --find-renames --diff-filter=AMR origin/next...HEAD -- 'crates/core/*.rs' > target/core.diff
+cargo mutants -p kiroscribe-core --in-diff target/core.diff --list
+cargo mutants -p kiroscribe-core --in-diff target/core.diff --jobs 2 --timeout 120 --cargo-arg=--locked
+```
+
+### 結果と除外
+
+CI の Summary に除外数と分割ごとの結果が出ます。
+未検出の一覧は警告の注釈と、手元の `mutants.out/missed.txt` でも確認できます。
+時間切れは変異ごとに120秒です。
+確認不可はビルドできない変異と、ジョブの打ち切りで結果が出なかった変異の合計です。
+
+動作が変わらないことを確認した変異は、`.cargo/mutants.toml` の `exclude_re` に理由のコメントと正規表現を1件ずつ追加します。
+ファイル名、変更内容、関数名を指定し、行番号には依存させません。
+`cargo mutants -p kiroscribe-core --list` に `--no-config` を付けた場合と比較し、対象の1件だけが除外されることを確認します。
+
 ## 拡張機能と Native Messaging のホスト
 
 会議のページのマイクの数を、この PC の Kiroscribe へ渡す部品です。
