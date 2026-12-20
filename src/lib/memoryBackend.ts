@@ -1336,7 +1336,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return version;
     },
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
-    onSettingsChanged: (cb) => settingsEvents.on(cb),
+    onSettingsChanged: async (cb) => settingsEvents.on(cb),
     async toggleAutoRecordFromTray() {
       settings = { ...settings, autoRecordMeetings: !settings.autoRecordMeetings };
       settingsEvents.emit({ ...settings });

@@ -90,34 +90,50 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   });
 
   useEffect(() => {
-    Promise.all([backend.getSettings(), backend.getApiKeyStatus()])
-      .then(([s, k]) => {
-        rememberSavedSettings(s);
-        modelDrafts.current = {
-          openai: TRANSCRIPTION_MODEL,
-          openrouter:
-            s.transcriptionProvider === "openrouter"
-              ? s.transcriptionModel
-              : DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
-          custom: s.transcriptionProvider === "custom" ? s.transcriptionModel : "",
-        };
-        setSettings(s);
-        setKeys((current) => current ?? k);
-      })
-      .catch((err) => setMessage({ kind: "error", text: errorMessage(err) }));
-  }, [backend, rememberSavedSettings]);
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    let trayAutoRecord: boolean | undefined;
 
-  // タスクトレイから変更した自動録音の設定だけを反映する。
-  useEffect(
-    () =>
-      backend.onSettingsChanged((next) => {
+    const load = async () => {
+      // 購読の登録前に切り替えた値も読み込めるように、登録の完了を待つ。
+      unsubscribe = await backend.onSettingsChanged(({ autoRecordMeetings }) => {
+        if (!active) return;
+        trayAutoRecord = autoRecordMeetings;
         const before = saved.current;
-        const { autoRecordMeetings } = next;
-        rememberSavedSettings(before ? { ...before, autoRecordMeetings } : next);
-        setSettings((shown) => (shown ? { ...shown, autoRecordMeetings } : next));
-      }),
-    [backend, rememberSavedSettings],
-  );
+        if (!before) return;
+        rememberSavedSettings({ ...before, autoRecordMeetings });
+        setSettings((shown) => shown && { ...shown, autoRecordMeetings });
+      });
+      if (!active) return unsubscribe();
+
+      const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
+      if (!active) return;
+      const initial = { ...stored, autoRecordMeetings: trayAutoRecord ?? stored.autoRecordMeetings };
+      rememberSavedSettings(initial);
+      modelDrafts.current = {
+        openai: TRANSCRIPTION_MODEL,
+        openrouter:
+          initial.transcriptionProvider === "openrouter"
+            ? initial.transcriptionModel
+            : DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+        custom: initial.transcriptionProvider === "custom" ? initial.transcriptionModel : "",
+      };
+      setSettings(initial);
+      setKeys((current) => current ?? status);
+    };
+
+    const dispose = () => {
+      active = false;
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
+    void load().catch((err) => {
+      if (!active) return;
+      dispose();
+      setMessage({ kind: "error", text: errorMessage(err) });
+    });
+    return dispose;
+  }, [backend, rememberSavedSettings]);
 
   useEffect(() => {
     panelRef.current?.focus();
