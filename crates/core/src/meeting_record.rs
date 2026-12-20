@@ -2242,6 +2242,19 @@ mod tests {
 
     // [MTG-058]
     #[test]
+    fn replay_does_not_repeat_the_previous_signals_at_the_next_row_time() {
+        let (mut record, live) = record_observations([
+            (0, observation(&[("zoom.exe", true)], &[])),
+            (4_000, Observation::default()),
+        ]);
+        assert!(live.is_empty());
+        // 直前の調査と同じ時刻の行では、行の様子だけを判定する。
+        record.entries[1].previous_at = Some(4_000);
+        assert_eq!(replay(&record).unwrap(), live);
+    }
+
+    // [MTG-058]
+    #[test]
     fn replay_finishes_with_repeated_times_and_out_of_range_previous_at() {
         let (mut record, live) = record_observations([
             (100_000, Observation::default()),
