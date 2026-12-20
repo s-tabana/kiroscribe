@@ -1,15 +1,219 @@
 id: recording-timer
 snapshots:
+  const delta = (Date.now()) - previous.last;:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 15
+      end: 25
+    - source: (Date.now()) - previous.last
+      style: secondary
+      start: 14
+      end: 42
+  "const delta = since === null ? 0 : Date.now() - previous.last;":
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 35
+      end: 45
+    - source: Date.now() - previous.last
+      style: secondary
+      start: 35
+      end: 61
+  const display = (now = (Date.now())) => end - now;:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 24
+      end: 34
+    - source: now = (Date.now())
+      style: secondary
+      start: 17
+      end: 35
+  const left = end - (Date.now());:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 20
+      end: 30
+    - source: end - (Date.now())
+      style: secondary
+      start: 13
+      end: 31
+  const now = (Date.now());:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 13
+      end: 23
+    - source: now
+      style: secondary
+      start: 6
+      end: 9
+    - source: const now = (Date.now());
+      style: secondary
+      start: 0
+      end: 25
+    - source: now = (Date.now())
+      style: secondary
+      start: 6
+      end: 24
   const now = Date.now();:
     labels:
     - source: Date.now()
       style: primary
       start: 12
       end: 22
+    - source: now
+      style: secondary
+      start: 6
+      end: 9
+    - source: const now = Date.now();
+      style: secondary
+      start: 0
+      end: 23
     - source: now = Date.now()
       style: secondary
       start: 6
       end: 22
+  const sample = ((Date.now())); setTimer(() => sample - previous.last);:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 17
+      end: 27
+    - source: sample
+      style: secondary
+      start: 6
+      end: 12
+    - source: sample - previous.last
+      style: secondary
+      start: 46
+      end: 68
+    - source: sample
+      style: secondary
+      start: 46
+      end: 52
+    - source: sample
+      style: secondary
+      start: 46
+      end: 52
+    - source: const sample = ((Date.now()));
+      style: secondary
+      start: 0
+      end: 30
+    - source: sample = ((Date.now()))
+      style: secondary
+      start: 6
+      end: 29
+  "const sample = Date.now(); end = Math.min(end, sample + left);":
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 15
+      end: 25
+    - source: sample
+      style: secondary
+      start: 6
+      end: 12
+    - source: sample + left
+      style: secondary
+      start: 47
+      end: 60
+    - source: sample
+      style: secondary
+      start: 47
+      end: 53
+    - source: sample
+      style: secondary
+      start: 47
+      end: 53
+    - source: const sample = Date.now();
+      style: secondary
+      start: 0
+      end: 26
+    - source: sample = Date.now()
+      style: secondary
+      start: 6
+      end: 25
+  const tick = Date.now(); display(tick);:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 13
+      end: 23
+    - source: tick
+      style: secondary
+      start: 6
+      end: 10
+    - source: display(tick)
+      style: secondary
+      start: 25
+      end: 38
+    - source: (tick)
+      style: secondary
+      start: 32
+      end: 38
+    - source: tick
+      style: secondary
+      start: 33
+      end: 37
+    - source: tick
+      style: secondary
+      start: 33
+      end: 37
+    - source: const tick = Date.now();
+      style: secondary
+      start: 0
+      end: 24
+    - source: tick = Date.now()
+      style: secondary
+      start: 6
+      end: 23
+  const wall = Date.now(); const offset = wall - performance.now(); display(end - wall);:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 13
+      end: 23
+    - source: wall
+      style: secondary
+      start: 6
+      end: 10
+    - source: end - wall
+      style: secondary
+      start: 74
+      end: 84
+    - source: wall
+      style: secondary
+      start: 80
+      end: 84
+    - source: wall
+      style: secondary
+      start: 80
+      end: 84
+    - source: const wall = Date.now();
+      style: secondary
+      start: 0
+      end: 24
+    - source: wall = Date.now()
+      style: secondary
+      start: 6
+      end: 23
+  display(Date.now());:
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 8
+      end: 18
+    - source: display(Date.now())
+      style: secondary
+      start: 0
+      end: 19
+    - source: (Date.now())
+      style: secondary
+      start: 7
+      end: 19
   "function elapsedMs(status: RecordingStatus, now: number = Date.now()) {}":
     labels:
     - source: Date.now()
@@ -26,6 +230,14 @@ snapshots:
       style: primary
       start: 11
       end: 21
+    - source: last
+      style: secondary
+      start: 4
+      end: 8
+    - source: let last = Date.now();
+      style: secondary
+      start: 0
+      end: 22
     - source: last = Date.now()
       style: secondary
       start: 4
@@ -40,3 +252,23 @@ snapshots:
       style: secondary
       start: 0
       end: 47
+  "setInterval(() => update(Date.now()), interval);":
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 25
+      end: 35
+    - source: setInterval(() => update(Date.now()), interval)
+      style: secondary
+      start: 0
+      end: 47
+  "setRemaining(Math.max(0, end - Date.now()));":
+    labels:
+    - source: Date.now()
+      style: primary
+      start: 31
+      end: 41
+    - source: end - Date.now()
+      style: secondary
+      start: 25
+      end: 41

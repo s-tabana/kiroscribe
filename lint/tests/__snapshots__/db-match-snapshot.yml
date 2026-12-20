@@ -1,5 +1,29 @@
 id: db-match
 snapshots:
+  "match (state.db().load_settings()) { Err(e) => (crate::background::show_main)(app), _ => return }":
+    labels:
+    - source: state.db()
+      style: primary
+      start: 7
+      end: 17
+    - source: (crate::background::show_main)
+      style: secondary
+      start: 47
+      end: 77
+    - source: (crate::background::show_main)(app)
+      style: secondary
+      start: 47
+      end: 82
+    - source: (crate::background::show_main)(app)
+      style: secondary
+      start: 47
+      end: 82
+    - source: >-
+        match (state.db().load_settings()) { Err(e) =>
+        (crate::background::show_main)(app), _ => return }
+      style: secondary
+      start: 0
+      end: 97
   "match app.state::<AppState>().db().get_note(id) { Ok(note) => { background::show_main(app); }, Err(_) => return }":
     labels:
     - source: app.state::<AppState>().db()
@@ -46,3 +70,73 @@ snapshots:
       style: secondary
       start: 0
       end: 72
+  "match { crate::debug::load_settings(app, &state.db()) } { Err(e) => show_popup(e), _ => return }":
+    labels:
+    - source: state.db()
+      style: primary
+      start: 42
+      end: 52
+    - source: show_popup
+      style: secondary
+      start: 68
+      end: 78
+    - source: show_popup(e)
+      style: secondary
+      start: 68
+      end: 81
+    - source: show_popup(e)
+      style: secondary
+      start: 68
+      end: 81
+    - source: >-
+        match { crate::debug::load_settings(app, &state.db()) } { Err(e) =>
+        show_popup(e), _ => return }
+      style: secondary
+      start: 0
+      end: 96
+  "match { let a = app; load(a, &state.db()) } { Err(e) => open_note_in_main(app, id, true), _ => return }":
+    labels:
+    - source: state.db()
+      style: primary
+      start: 30
+      end: 40
+    - source: open_note_in_main
+      style: secondary
+      start: 56
+      end: 73
+    - source: open_note_in_main(app, id, true)
+      style: secondary
+      start: 56
+      end: 88
+    - source: open_note_in_main(app, id, true)
+      style: secondary
+      start: 56
+      end: 88
+    - source: >-
+        match { let a = app; load(a, &state.db()) } { Err(e) => open_note_in_main(app,
+        id, true), _ => return }
+      style: secondary
+      start: 0
+      end: 103
+  "match { let guard = state.db(); guard } { _ => show_main(app) }":
+    labels:
+    - source: state.db()
+      style: primary
+      start: 20
+      end: 30
+    - source: show_main
+      style: secondary
+      start: 47
+      end: 56
+    - source: show_main(app)
+      style: secondary
+      start: 47
+      end: 61
+    - source: show_main(app)
+      style: secondary
+      start: 47
+      end: 61
+    - source: match { let guard = state.db(); guard } { _ => show_main(app) }
+      style: secondary
+      start: 0
+      end: 63

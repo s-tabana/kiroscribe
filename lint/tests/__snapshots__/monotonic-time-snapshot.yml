@@ -1,5 +1,243 @@
 id: monotonic-time
 snapshots:
+  ((now.wall_ms)).saturating_sub(self.quiet.wall_ms):
+    labels:
+    - source: now.wall_ms
+      style: primary
+      start: 2
+      end: 13
+    - source: saturating_sub
+      style: secondary
+      start: 16
+      end: 30
+    - source: ((now.wall_ms)).saturating_sub
+      style: secondary
+      start: 0
+      end: 30
+  (now.wall_ms) - self.quiet.wall_ms:
+    labels:
+    - source: now.wall_ms
+      style: primary
+      start: 1
+      end: 12
+    - source: (now.wall_ms) - self.quiet.wall_ms
+      style: secondary
+      start: 0
+      end: 34
+  (now_ms()).checked_sub(start):
+    labels:
+    - source: now_ms()
+      style: primary
+      start: 1
+      end: 9
+    - source: now_ms
+      style: secondary
+      start: 1
+      end: 7
+    - source: checked_sub
+      style: secondary
+      start: 11
+      end: 22
+    - source: (now_ms()).checked_sub
+      style: secondary
+      start: 0
+      end: 22
+  "let at = (now_ms()); state.db().add_break_if_resumed(&id, at); time.resume(at);":
+    labels:
+    - source: now_ms()
+      style: primary
+      start: 10
+      end: 18
+    - source: now_ms
+      style: secondary
+      start: 10
+      end: 16
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: time.resume
+      style: secondary
+      start: 63
+      end: 74
+    - source: time.resume(at)
+      style: secondary
+      start: 63
+      end: 78
+    - source: (at)
+      style: secondary
+      start: 74
+      end: 78
+    - source: at
+      style: secondary
+      start: 75
+      end: 77
+    - source: at
+      style: secondary
+      start: 75
+      end: 77
+    - source: let at = (now_ms());
+      style: secondary
+      start: 0
+      end: 20
+  let at = now.wall_ms; (at) - start.wall_ms:
+    labels:
+    - source: now.wall_ms
+      style: primary
+      start: 9
+      end: 20
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: (at) - start.wall_ms
+      style: secondary
+      start: 22
+      end: 42
+    - source: at
+      style: secondary
+      start: 23
+      end: 25
+    - source: at
+      style: secondary
+      start: 23
+      end: 25
+    - source: let at = now.wall_ms;
+      style: secondary
+      start: 0
+      end: 21
+  let at = now_ms(); let deadline = at + WAIT_MS;:
+    labels:
+    - source: now_ms()
+      style: primary
+      start: 9
+      end: 17
+    - source: now_ms
+      style: secondary
+      start: 9
+      end: 15
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: at + WAIT_MS
+      style: secondary
+      start: 34
+      end: 46
+    - source: at
+      style: secondary
+      start: 34
+      end: 36
+    - source: at
+      style: secondary
+      start: 34
+      end: 36
+    - source: let at = now_ms();
+      style: secondary
+      start: 0
+      end: 18
+  let at = now_ms(); let left = check.remaining_ms(at);:
+    labels:
+    - source: now_ms()
+      style: primary
+      start: 9
+      end: 17
+    - source: now_ms
+      style: secondary
+      start: 9
+      end: 15
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: check.remaining_ms
+      style: secondary
+      start: 30
+      end: 48
+    - source: check.remaining_ms(at)
+      style: secondary
+      start: 30
+      end: 52
+    - source: (at)
+      style: secondary
+      start: 48
+      end: 52
+    - source: at
+      style: secondary
+      start: 49
+      end: 51
+    - source: at
+      style: secondary
+      start: 49
+      end: 51
+    - source: let at = now_ms();
+      style: secondary
+      start: 0
+      end: 18
+  let at = now_ms(); let remaining = end - at;:
+    labels:
+    - source: now_ms()
+      style: primary
+      start: 9
+      end: 17
+    - source: now_ms
+      style: secondary
+      start: 9
+      end: 15
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: end - at
+      style: secondary
+      start: 35
+      end: 43
+    - source: at
+      style: secondary
+      start: 41
+      end: 43
+    - source: at
+      style: secondary
+      start: 41
+      end: 43
+    - source: let at = now_ms();
+      style: secondary
+      start: 0
+      end: 18
+  "let at = std::time::SystemTime::now(); at.elapsed();":
+    labels:
+    - source: std::time::SystemTime::now()
+      style: primary
+      start: 9
+      end: 37
+    - source: std::time::SystemTime::now
+      style: secondary
+      start: 9
+      end: 35
+    - source: at
+      style: secondary
+      start: 4
+      end: 6
+    - source: elapsed
+      style: secondary
+      start: 42
+      end: 49
+    - source: at.elapsed
+      style: secondary
+      start: 39
+      end: 49
+    - source: at
+      style: secondary
+      start: 39
+      end: 41
+    - source: at
+      style: secondary
+      start: 39
+      end: 41
+    - source: let at = std::time::SystemTime::now();
+      style: secondary
+      start: 0
+      end: 38
   let elapsed = now.wall_ms.saturating_sub(start.wall_ms);:
     labels:
     - source: now.wall_ms
@@ -122,3 +360,27 @@ snapshots:
       style: secondary
       start: 25
       end: 48
+  self.wall_ms.saturating_sub(start.wall_ms):
+    labels:
+    - source: self.wall_ms
+      style: primary
+      start: 0
+      end: 12
+    - source: saturating_sub
+      style: secondary
+      start: 13
+      end: 27
+    - source: self.wall_ms.saturating_sub
+      style: secondary
+      start: 0
+      end: 27
+  start.wall_ms.saturating_add(now.wall_ms - start.wall_ms):
+    labels:
+    - source: now.wall_ms
+      style: primary
+      start: 29
+      end: 40
+    - source: now.wall_ms - start.wall_ms
+      style: secondary
+      start: 29
+      end: 56

@@ -2,19 +2,29 @@ id: companion-lock
 language: Rust
 severity: error
 message: >-
-  録音のロック中に画面や索引を更新すると、録音の操作が待たされます。
-  更新に必要な値を返し、with_companion の終了後に反映してください。
+  録音のロック中に画面の表示・更新や索引の更新を行うと、録音操作が待たされます。
+  必要な値を返し、with_companion の終了後に画面や索引を更新してください。
 files:
   - src-tauri/src/**/*.rs
 rule:
   kind: call_expression
   has:
     field: function
-    regex: '(^|::|\.)(sync_snapshot|sync_window|settings_changed|show_popup)$'
+    any:
+      - matches: window-update
+      - regex: '(^\s*\(*\s*|::|\.)settings_changed\s*\)*$'
   inside:
     stopBy: end
     any:
-      - pattern: $RECORDER.with_companion($$$)
+      - kind: call_expression
+        has:
+          field: function
+          any:
+            - matches: with-companion
+            - kind: generic_function
+              has:
+                field: function
+                matches: with-companion
       # この関数も with_companion の中で実行する。
       - kind: function_item
         all:
@@ -24,3 +34,6 @@ rule:
           - has:
               field: parameters
               regex: '\bLiveCompanion\b'
+utils:
+  with-companion:
+    regex: '(^\s*\(*\s*|::|\.)with_companion\s*\)*$'

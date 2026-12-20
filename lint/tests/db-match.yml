@@ -3,6 +3,12 @@ valid:
   - 'let loaded = state.db().load_settings(); match loaded { _ => show_popup() }'
   - 'match result { Ok(id) => state.db().get_note(id), Err(e) => show_popup(e) }'
   - 'match state.db().save_companion_result(s, f) { Ok(r) => save(r), Err(e) => record(e) }'
+  - 'match { let db = state.db(); crate::debug::load_settings(app, &db) } { Err(e) => show_popup(e), _ => return }'
+  - 'match { let result = crate::debug::load_settings(app, &state.db()); result } { Err(e) => show_popup(e), _ => return }'
 invalid:
+  - 'match { let guard = state.db(); guard } { _ => show_main(app) }'
   - 'match state.db().load_settings() { Ok(s) => s, Err(e) => show_popup(e) }'
   - 'match app.state::<AppState>().db().get_note(id) { Ok(note) => { background::show_main(app); }, Err(_) => return }'
+  - 'match { crate::debug::load_settings(app, &state.db()) } { Err(e) => show_popup(e), _ => return }'
+  - 'match (state.db().load_settings()) { Err(e) => (crate::background::show_main)(app), _ => return }'
+  - 'match { let a = app; load(a, &state.db()) } { Err(e) => open_note_in_main(app, id, true), _ => return }'

@@ -2,14 +2,23 @@ id: db-match
 language: Rust
 severity: error
 message: >-
-  データベースのロック中にウィンドウを開くと、ほかの操作が待たされます。
+  データベースのロック中に画面を表示・更新すると、ほかの操作が待たされます。
   データベース操作の結果を let で変数に受けてから分岐してください。
 files:
   - src-tauri/src/**/*.rs
 rule:
   pattern: $STATE.db()
   inside:
-    stopBy: end
+    # ブロック末尾の一時値と、ブロックから返すロックは分岐中も残る。
+    stopBy:
+      kind: let_declaration
+      not:
+        all:
+          - pattern: let $GUARD = $OWNER.db();
+          - precedes:
+              stopBy: end
+              kind: identifier
+              pattern: $GUARD
     kind: match_expression
     field: value
     has:
@@ -19,4 +28,4 @@ rule:
         kind: call_expression
         has:
           field: function
-          regex: '(^|::|\.)(show_popup|show_main|open_note_in_main|open_companion_window|sync_snapshot|sync_window)$'
+          matches: window-update

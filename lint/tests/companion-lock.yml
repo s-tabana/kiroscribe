@@ -2,7 +2,15 @@ id: companion-lock
 valid:
   - 'let data = recorder.with_companion(|active| snapshot(active)).await; window::sync_snapshot(data);'
   - 'fn save_settings(state: State) { companion::settings_changed(state); }'
+  - 'let data = recorder.with_companion::<()>(|active| snapshot(active)).await; show_main(app);'
+  - 'RecorderState::with_companion(&recorder, |active| snapshot(active)).await; (open_note_in_main)(app, id, true);'
 invalid:
   - 'recorder.with_companion(|active| { window::sync_snapshot(active); }).await;'
   - 'fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }'
   - 'fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }'
+  - 'recorder.with_companion::<()>(|_| crate::companion::settings_changed(app, before, saved)).await;'
+  - 'RecorderState::with_companion(&recorder, |_| (crate::companion::settings_changed)(app, before, saved)).await;'
+  - 'RecorderState::with_companion::<()>(&recorder, |_| (crate::background::show_main)(app)).await;'
+  - 'recorder.with_companion(|_| open_note_in_main(app, id, true)).await;'
+  - 'recorder.with_companion(|_| open_companion_window(app)).await;'
+  - 'recorder.with_companion(|_| (show_main)(app)).await;'
