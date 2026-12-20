@@ -31,7 +31,8 @@ describe("録音", () => {
     await backend.setApiKey("openai", "sk-test");
     const recording = await backend.startRecording(await currentNoteId(backend));
     let finish!: (status: typeof recording) => void;
-    vi.spyOn(backend, "getRecordingStatus").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const pending = new Promise<typeof recording>((resolve) => { finish = resolve; });
+    vi.spyOn(backend, "getRecordingStatus").mockReturnValue(pending);
     render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
     await screen.findByDisplayValue("プロダクト定例");
     if (pause) await act(async () => { await backend.pauseRecording(); });
@@ -85,6 +86,7 @@ describe("録音", () => {
 
     // サイドバーに録音中の印
     expect(screen.getByLabelText("録音中")).toBeInTheDocument();
+    expect(screen.getByLabelText("録音中")).toHaveClass("is-live");
 
     await user.click(screen.getByRole("button", { name: "一時停止" }));
     expect(await screen.findByRole("timer")).toHaveTextContent("一時停止中");
@@ -136,7 +138,9 @@ describe("録音", () => {
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
     await user.click(within(list).getByText("採用面談（バックエンド）"));
     await screen.findByDisplayValue("採用面談（バックエンド）");
-    expect(screen.getByText(/別のノートで録音中/)).toBeInTheDocument();
+    const label = screen.getByText(/別のノートで録音中/);
+    expect(label).toBeInTheDocument();
+    expect(label.previousElementSibling).toHaveClass("rec-dot", "is-live");
     expect(screen.queryByRole("button", { name: "録音を開始" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "そのノートを開く" }));

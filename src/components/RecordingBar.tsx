@@ -84,8 +84,17 @@ export function RecordingBar(props: RecordingBarProps) {
   if (status.state !== "idle" && !isThisNote) {
     content = (
       <>
-        <span className="rec-dot is-live" aria-hidden="true" />
-        <span className="bar-text">別のノートで録音中 {elapsed}</span>
+        {status.state === "finishing" ? (
+          <>
+            <span className="spinner" aria-hidden="true" />
+            <span className="bar-text">別のノートの文字起こしを仕上げています…</span>
+          </>
+        ) : (
+          <>
+            <span className={running ? "rec-dot is-live" : "rec-dot"} aria-hidden="true" />
+            <span className="bar-text">別のノートで{running ? "録音中" : "一時停止中"} {elapsed}</span>
+          </>
+        )}
         <button type="button" className="bar-button" onClick={props.onOpenRecordingNote}>
           そのノートを開く
         </button>
