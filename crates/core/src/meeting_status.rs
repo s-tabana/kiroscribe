@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::browser_signals::BrowserView;
+use crate::browser_signals::{parse_extension_version, BrowserView};
 use crate::meetings::{desktop_app, MeetingApp, Observation};
 use crate::slack_log::{SlackFallbackReason, SlackMode, SlackView};
 
@@ -233,10 +233,10 @@ pub fn manifest_version(text: &str) -> Option<String> {
 
 /// `hello` の版が同梱より古いか。数字と点以外の版は、古いとはみなさない。
 fn version_older(hello: &str, bundled: &str) -> bool {
-    let Some(hello) = parse_version(hello) else {
+    let Some(hello) = parse_extension_version(hello) else {
         return false;
     };
-    let Some(bundled) = parse_version(bundled) else {
+    let Some(bundled) = parse_extension_version(bundled) else {
         return false;
     };
     let len = hello.len().max(bundled.len());
@@ -250,19 +250,9 @@ fn version_older(hello: &str, bundled: &str) -> bool {
     false
 }
 
-fn parse_version(text: &str) -> Option<Vec<u64>> {
-    if text.is_empty() || text.starts_with('.') || text.ends_with('.') || text.contains("..") {
-        return None;
-    }
-    if !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return None;
-    }
-    text.split('.').map(|part| part.parse().ok()).collect()
-}
-
 /// 解析できる版を先に、小さい順に並べる。
 fn version_key(text: &str) -> (u8, Vec<u64>, &str) {
-    match parse_version(text) {
+    match parse_extension_version(text) {
         Some(parts) => (0, parts, ""),
         None => (1, Vec::new(), text),
     }
@@ -468,6 +458,7 @@ mod tests {
                 last_line: None,
                 huddle_state: None,
                 slack_running_before_join: false,
+                removed_huddle: false,
             }),
             zoom_meeting_window: true,
             mic_users: vec![

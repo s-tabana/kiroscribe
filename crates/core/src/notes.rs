@@ -191,7 +191,8 @@ impl Database {
                 note.enhanced_notes = Some(enhanced.clone());
             }
         }
-        note.updated_at = now_ms().max(note.updated_at);
+        // 同じミリ秒の保存や時計の巻き戻りでも、画面が応答の新旧を判定できるようにする。
+        note.updated_at = now_ms().max(note.updated_at + 1);
         self.conn().execute(
             "UPDATE notes SET title = ?2, user_notes = ?3, enhanced_notes = ?4, enhanced_at = ?5, updated_at = ?6
              WHERE id = ?1",
@@ -218,7 +219,7 @@ impl Database {
         let now = now_ms();
         note.enhanced_notes = Some(enhanced.to_string());
         note.enhanced_at = Some(now);
-        note.updated_at = now.max(note.updated_at);
+        note.updated_at = now.max(note.updated_at + 1);
         if note.title.trim().is_empty() {
             if let Some(title) = suggested_title.map(str::trim).filter(|t| !t.is_empty()) {
                 note.title = title.to_string();
@@ -301,6 +302,22 @@ mod tests {
         assert_eq!(updated.user_notes, "- 予算の件");
         assert!(updated.updated_at >= note.updated_at);
         assert_eq!(db.get_note(&note.id).unwrap(), updated);
+    }
+
+    // [NOTE-018]
+    #[test]
+    fn edits_and_minutes_advance_the_timestamp_even_after_clock_rollback() {
+        let db = db();
+        let note = db.create_note().unwrap();
+        let future = note.updated_at + 60_000;
+        db.conn()
+            .execute("UPDATE notes SET updated_at = ?1 WHERE id = ?2", params![future, note.id])
+            .unwrap();
+        let saved = db.update_note(&note.id, &NotePatch::default()).unwrap();
+        let minutes = db.save_enhanced_notes(&note.id, "決定事項", None).unwrap();
+        assert!(saved.updated_at > future);
+        assert!(minutes.updated_at > saved.updated_at);
+        assert_eq!(db.list_notes().unwrap()[0].updated_at, minutes.updated_at);
     }
 
     // [NOTE-004][NOTE-007]

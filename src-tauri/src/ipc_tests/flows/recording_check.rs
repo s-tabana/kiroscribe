@@ -549,3 +549,23 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     h.check_at(now_ms() + 5_000);
     assert!(h.events("recording-status").is_empty());
 }
+
+// [REC-016]
+#[test]
+fn status_updates_hold_the_recording_lock_until_delivery() {
+    let h = Harness::new();
+    let note = h.note("定例", "");
+    let initial = h.ok("start_recording", json!({ "noteId": note }));
+    let start = initial["runningSince"].as_i64().unwrap();
+
+    // 通知の時点で一時停止や停止が同じロックを取得できないことを確かめる。
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(h.app.manage(crate::recording::StatusLockProbe(tx)));
+    h.check_at(start - MIN);
+    assert!(rx.try_recv().unwrap(), "時計の補正");
+    tauri::async_runtime::block_on(crate::recording::lose_system_audio_for_test(h.app.handle()));
+    assert!(rx.recv_timeout(super::super::fixture::WAIT).unwrap(), "相手の音声の喪失");
+    assert_eq!(h.ok("get_recording_status", json!({}))["sources"], json!(["me"]));
+    h.ok("pause_recording", json!({}));
+    assert_eq!(h.events("recording-status").last().unwrap()["state"], "paused");
+}

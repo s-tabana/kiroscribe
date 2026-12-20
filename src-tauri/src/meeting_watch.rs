@@ -43,6 +43,7 @@ use crate::runtime::AppHandle;
 use crate::state::AppState;
 
 pub const EVENT_NOTE_CREATED: &str = "note-created";
+pub const EVENT_NOTE_DELETED: &str = "note-deleted";
 pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// 録音前の確認（POP-016）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
@@ -1742,9 +1743,13 @@ async fn start_meeting_recording(app: &AppHandle, meeting: MeetingApp, confirm_i
                 Some(failure.diagnostic),
             );
             // 録音できなかった会議の、タイトルだけの空のノートは残さない
-            match state.db().delete_note(&note.id) {
+            let deleted = state.db().delete_note(&note.id);
+            match deleted {
                 // 作ってから消すまでに、過去のノートの索引に入っていても、検索から外して消す
-                Ok(()) => crate::companion::note_deleted(app, &note.id),
+                Ok(()) => {
+                    let _ = app.emit(EVENT_NOTE_DELETED, &note.id);
+                    crate::companion::note_deleted(app, &note.id);
+                }
                 Err(delete_err) => eprintln!("空のノートを消せませんでした: {delete_err}"),
             }
             if app.state::<RecorderState>().busy_note_id().await.is_some() {
