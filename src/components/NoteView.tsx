@@ -177,7 +177,7 @@ export function NoteView({
       setBreaks((prev) =>
         recordingHere ? [...loaded, ...prev.filter((b) => !loaded.some((l) => l.id === b.id))] : loaded,
       );
-    });
+    }).catch((err) => !cancelled && setError(errorMessage(err)));
     return () => {
       cancelled = true;
       unsubscribe();

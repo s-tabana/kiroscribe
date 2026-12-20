@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
-import { groupSegments, roundLabel, splitRounds } from "./TranscriptPanel";
+import { groupSegments, roundLabel, splitRounds, TranscriptList } from "./TranscriptPanel";
 import { levelToBars } from "./LevelMeter";
 import { elapsedMs, formatElapsed } from "../lib/elapsed";
 import type { Segment, TranscriptBreak } from "../lib/types";
@@ -416,6 +416,84 @@ describe("録音: 文字起こしの区切り", () => {
     noteId: "n",
     round,
     startedAt,
+  });
+
+  it("[TRN-024] 区切りの読み込みに失敗しても理由と発話を表示する", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    const id = await currentNoteId(backend);
+    backend.emitSegment(id, "me", "保存済みの発話");
+    vi.spyOn(backend, "listTranscriptBreaks").mockRejectedValue(new Error("区切りの取得に失敗"));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    expect(await screen.findByText("区切りの取得に失敗")).toHaveClass("error-text");
+    await userEvent.click(screen.getByRole("button", { name: /文字起こし\s*1/ }));
+    expect(screen.getByText("保存済みの発話")).toBeInTheDocument();
+  });
+
+  it("[TRN-024] ノートの切り替え後に届いた区切りの読み込み失敗は表示しない", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    const [note, other] = await backend.listNotes();
+    let reject!: (err: Error) => void;
+    vi.spyOn(backend, "listTranscriptBreaks").mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue(note.title);
+    await userEvent.click(screen.getAllByText(other.title)[0]);
+    await screen.findByDisplayValue(other.title);
+    await act(async () => reject(new Error("前のノートの失敗")));
+    expect(screen.queryByText("前のノートの失敗")).not.toBeInTheDocument();
+  });
+
+  it("[TRN-024] 再読み込み後に届いた古い区切りの取得失敗は表示しない", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const id = await currentNoteId(backend);
+    let reject!: (err: Error) => void;
+    const loads = vi.spyOn(backend, "listTranscriptBreaks")
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue("プロダクト定例");
+    await act(async () => { await backend.startRecording(id); });
+    expect(loads).toHaveBeenCalledTimes(2);
+    await act(async () => reject(new Error("古い読み込みの失敗")));
+    expect(screen.queryByText("古い読み込みの失敗")).not.toBeInTheDocument();
+  });
+
+  it("[TRN-016] 読み込みと通知が重なった発話は一度だけ表示する", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    const id = await currentNoteId(backend);
+    let finish!: (segments: Segment[]) => void;
+    vi.spyOn(backend, "listSegments").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue("プロダクト定例");
+    let added!: Segment;
+    act(() => { added = backend.emitSegment(id, "me", "新着の発話"); });
+    await act(async () => finish([added]));
+    await userEvent.click(screen.getByRole("button", { name: /文字起こし\s*1/ }));
+    expect(screen.getAllByText("新着の発話")).toHaveLength(1);
+  });
+
+  it("[TRN-016][TRN-024] 区切りに先行する発話を回ごとに分け、空の回の見出しを省く", () => {
+    const segments = [{ ...segment(1, 80), round: 1 }, { ...segment(2, 10), round: 3 }];
+    const list = (breaks: TranscriptBreak[]) => (
+      <TranscriptList segments={segments} breaks={breaks} live={false} sources={["me", "them"]}
+        badges={new Map()} selectedResult={null} onSelectResult={() => {}} />
+    );
+    const errors = vi.spyOn(console, "error");
+    try {
+      const { container, rerender } = render(list([]));
+      expect(container.querySelectorAll(".utterance-bubble")).toHaveLength(2);
+      expect(errors).not.toHaveBeenCalled();
+      rerender(list([{ ...brk(1, 2, 60), previousSegmentId: 1 }, { ...brk(2, 3, 20), previousSegmentId: 1 }]));
+      expect([...container.querySelectorAll(".utterance-bubble p, .transcript-break")].map((e) => e.textContent))
+        .toEqual(["発話1", roundLabel(3, 20), "発話2"]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("[DAT-002][TRN-024] 新版の回に入る旧版の発話も開始時刻順に並べる", () => {
+    const segments = [{ ...segment(1, 80), round: 1 }, { ...segment(2, 60), round: 2 }, segment(3, 10)];
+    const rounds = splitRounds(segments, [{ ...brk(1, 2, 50), previousSegmentId: 1 }, brk(2, 3, 90)]);
+    expect(rounds.map((r) => r.segments.map((s) => s.id))).toEqual([[1], [3, 2], []]);
   });
 
   it("[TRN-023] 時計が戻った後の無言の録音は回数に含めない", async () => {
