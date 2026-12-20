@@ -1881,6 +1881,26 @@ mod tests {
         assert!(!written.contains("os error"), "{written}");
     }
 
+    // [TRY-004][LOG-009]
+    #[test]
+    fn tray_save_failure_logs_one_line_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let err = CoreError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "test.db"));
+        log.record_at(
+            at("2026-12-06T12:00:00+09:00"),
+            LogEvent::TraySaveFailed { diagnostic: ErrorDiagnostic::from_core(&err) },
+        );
+        let text = fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let line: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line["event"], "settings.tray_save_failed");
+        assert_eq!(line["level"], "error");
+        assert_eq!(line["fields"]["kind"], "io");
+        assert_eq!(line["fields"]["ioKind"], "permissionDenied");
+        assert!(!text.contains("test.db"));
+    }
+
     /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
     // [LOG-006][LOG-009]
     #[test]
