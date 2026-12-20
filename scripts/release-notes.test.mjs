@@ -73,6 +73,7 @@ for (const [name, input, expected = input] of [
 
 for (const [name, input, line] of [
   ["自動リンクのパス", "https://example.com<!-- x -->/evil", 3],
+  ["自動リンク同士の結合", "https://example.com/<!-- 注 -->https://example.org", 3],
   ["自動リンクのドメイン", "https://example.com<!-- x -->.evil.example", 3],
   ["www", "www.example.com<!-- x -->/evil", 3],
   ["メール", "user@example.com<!-- x -->.evil.example", 3],
