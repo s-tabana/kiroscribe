@@ -334,10 +334,10 @@ export const returned = {
     [{"createdAt":0,"hasEnhanced":false,"id":"…","preview":"…","title":"…","updatedAt":0},{"createdAt":0,"hasEnhanced":true,"id":"…","preview":"…","title":"…","updatedAt":0}],
   ] satisfies Returned<"listNotes">[],
   listSegments: [
-    [{"endedAt":0,"id":0,"noteId":"…","speaker":"me","startedAt":0,"text":"…"},{"endedAt":0,"id":0,"noteId":"…","speaker":"them","startedAt":0,"text":"…"}],
+    [{"endedAt":0,"id":0,"noteId":"…","round":0,"speaker":"me","startedAt":0,"text":"…"},{"endedAt":0,"id":0,"noteId":"…","round":0,"speaker":"them","startedAt":0,"text":"…"}],
   ] satisfies Returned<"listSegments">[],
   listTranscriptBreaks: [
-    [{"id":0,"noteId":"…","round":0,"startedAt":0}],
+    [{"id":0,"noteId":"…","previousSegmentId":0,"round":0,"startedAt":0}],
   ] satisfies Returned<"listTranscriptBreaks">[],
   openCompanionDetail: [
     null,
@@ -502,15 +502,15 @@ export const emitted = {
     {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"ready","total":0,"updatedAt":0},
   ] satisfies Emitted<"onSearchIndexStatus">[],
   onSegment: [
-    {"endedAt":0,"id":0,"noteId":"…","speaker":"me","startedAt":0,"text":"…"},
-    {"endedAt":0,"id":0,"noteId":"…","speaker":"them","startedAt":0,"text":"…"},
+    {"endedAt":0,"id":0,"noteId":"…","round":0,"speaker":"me","startedAt":0,"text":"…"},
+    {"endedAt":0,"id":0,"noteId":"…","round":0,"speaker":"them","startedAt":0,"text":"…"},
   ] satisfies Emitted<"onSegment">[],
   onSettingsChanged: [
     {"autoRecordMeetings":false,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
     {"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Emitted<"onSettingsChanged">[],
   onTranscriptBreak: [
-    {"id":0,"noteId":"…","round":0,"startedAt":0},
+    {"id":0,"noteId":"…","previousSegmentId":0,"round":0,"startedAt":0},
   ] satisfies Emitted<"onTranscriptBreak">[],
   onUpdateStatus: [
     {"available":{"notes":"…","publishedAt":0,"version":"…"},"checkedAt":0,"downloadedBytes":0,"phase":"downloading","ready":false,"revision":0,"totalBytes":0},

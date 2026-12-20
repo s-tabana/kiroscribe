@@ -553,17 +553,19 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
 
   const addSegment = (noteId: string, speaker: Speaker, text: string): Segment => {
     const endedAt = now();
-    // 録音を始める前の音声はないので、録音中の回の発話は、その回の区切りより前には始まらない
     const roundStart = openBreak?.noteId === noteId ? openBreak.startedAt : -Infinity;
     const segment: Segment = {
       id: ++segmentId,
+      round: openBreak?.noteId === noteId ? openBreak.round : 1,
       noteId,
       speaker,
       startedAt: Math.min(endedAt, Math.max(endedAt - 2500, roundStart)),
       endedAt,
       text,
     };
-    segments.set(noteId, [...(segments.get(noteId) ?? []), segment]);
+    segments.set(noteId, [...(segments.get(noteId) ?? []), segment].sort((a, b) =>
+      (a.round ?? 1) - (b.round ?? 1) || a.startedAt - b.startedAt || a.id - b.id,
+    ));
     segmentEvents.emit(segment);
     return segment;
   };
@@ -1012,7 +1014,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       openBreak = null;
       if ((segments.get(noteId)?.length ?? 0) > 0) {
         const list = breaks.get(noteId) ?? [];
-        openBreak = { id: ++breakId, noteId, round: list.length + 2, startedAt: now() };
+        openBreak = {
+          id: ++breakId, noteId, round: list.length + 2, startedAt: now(),
+          previousSegmentId: segmentId,
+        };
         breaks.set(noteId, [...list, openBreak]);
         breakEvents.emit({ ...openBreak });
       }
@@ -1053,7 +1058,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       // 何も話さないまま止めた回の区切りは残さない
       const added = openBreak;
       openBreak = null;
-      if (added && !(segments.get(added.noteId) ?? []).some((s) => s.startedAt >= added.startedAt)) {
+      if (added && !(segments.get(added.noteId) ?? []).some((s) => s.round === added.round)) {
         breaks.set(added.noteId, (breaks.get(added.noteId) ?? []).filter((b) => b.id !== added.id));
       }
       const stopped = setRecording({ ...IDLE_STATUS });

@@ -127,6 +127,7 @@ mod tests {
         let t = Local.with_ymd_and_hms(2026, 11, 20, 15, 5, 0).unwrap().timestamp_millis();
         vec![
             Segment {
+                round: None,
                 id: 1,
                 note_id: "n".into(),
                 speaker: Speaker::Them,
@@ -135,6 +136,7 @@ mod tests {
                 text: "リリースはいつですか".into(),
             },
             Segment {
+                round: None,
                 id: 2,
                 note_id: "n".into(),
                 speaker: Speaker::Me,

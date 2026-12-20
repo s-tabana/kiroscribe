@@ -258,6 +258,7 @@ fn models(list_name: &str) -> Vec<String> {
 fn segments() -> Vec<Segment> {
     let start = 1_795_000_000_000;
     let line = |i: i64, speaker: Speaker, text: &str| Segment {
+        round: None,
         id: i,
         note_id: "live".into(),
         speaker,

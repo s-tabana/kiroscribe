@@ -481,3 +481,16 @@ pub fn rebuild_search_index(
     sync_notes(&app, &settings);
     Ok(status)
 }
+
+// [TRN-011][IDX-017]
+#[test]
+fn note_index_uses_recording_order_after_clock_rollback() {
+    use kiroscribe_core::transcript::Speaker;
+
+    let db = Database::open_in_memory().unwrap();
+    let id = db.create_note().unwrap().id;
+    db.add_segment(&id, Speaker::Me, 90, 100, "前の回").unwrap();
+    let resumed = db.add_break_if_resumed(&id, 10).unwrap().unwrap();
+    db.add_segment_in_round(&id, resumed.round, Speaker::Them, 20, 30, "後の回").unwrap();
+    assert_eq!(note_doc(&db, &id).unwrap().unwrap().transcript, "自分: 前の回\n相手: 後の回");
+}

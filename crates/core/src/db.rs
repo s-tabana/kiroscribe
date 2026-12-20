@@ -71,6 +71,21 @@ const MIGRATIONS: &[&str] = &[
         clues          TEXT NOT NULL
     );
     "#,
+    // v4: 録音の回と、再開時に保存済みだった最後の発話。旧版の書き込みではどちらも NULL になる。
+    r#"
+    ALTER TABLE transcript_segments ADD COLUMN round INTEGER;
+    ALTER TABLE transcript_breaks ADD COLUMN previous_segment_id INTEGER;
+    CREATE INDEX idx_breaks_previous ON transcript_breaks(note_id, previous_segment_id);
+
+    -- 旧版の発話は、次に回番号を記録する録音の直前までをまとめて時刻順にする。
+    CREATE VIEW ordered_segments AS
+    SELECT s.*, coalesce(s.round,
+        (SELECT min(b.round) - 1 FROM transcript_breaks b
+         WHERE b.note_id = s.note_id AND b.previous_segment_id >= s.id),
+        (SELECT max(b.round) FROM transcript_breaks b WHERE b.note_id = s.note_id),
+        1) AS sort_round
+    FROM transcript_segments s;
+    "#,
 ];
 
 /// アプリのデータベース。`rusqlite::Connection` は `Sync` ではないため、呼び出し側で `Mutex` に包む。
@@ -166,14 +181,75 @@ mod tests {
         conn.pragma_update(None, "user_version", 2).unwrap();
         let old = Database { conn };
         let note = old.create_note().unwrap();
-        let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
+        old.conn()
+            .execute(
+                "INSERT INTO transcript_segments (note_id, speaker, started_at, ended_at, text)
+             VALUES (?1, 'me', 1, 2, '旧版の発言')",
+                [&note.id],
+            )
+            .unwrap();
+        let segment = crate::transcript::Segment {
+            id: old.conn().last_insert_rowid(),
+            note_id: note.id.clone(),
+            round: None,
+            speaker: Speaker::Me,
+            started_at: 1,
+            ended_at: 2,
+            text: "旧版の発言".into(),
+        };
         drop(old);
 
         let db = Database::open(&path).unwrap();
         assert_eq!(db.get_note(&note.id).unwrap().id, note.id);
         assert_eq!(db.list_segments(&note.id).unwrap(), vec![segment]);
         assert!(db.list_companion_results(&note.id).unwrap().is_empty());
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
+    }
+
+    // [DAT-002][DAT-010][TRN-023]
+    #[test]
+    fn legacy_rounds_keep_time_order_when_a_new_recording_starts_earlier() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..3] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        let mut db = Database { conn };
+        let id = db.create_note().unwrap().id;
+        let old_break = "INSERT INTO transcript_breaks (note_id, round, started_at) VALUES (?1, ?2, ?3)";
+        db.conn().execute(old_break, rusqlite::params![id, 2, 900]).unwrap();
+        db.conn().execute(old_break, rusqlite::params![id, 3, 500]).unwrap();
+        let old_segment = "INSERT INTO transcript_segments (note_id, speaker, started_at, ended_at, text)
+                           VALUES (?1, 'me', ?2, ?2 + 1, '旧版')";
+        for at in [900, 300, 500] {
+            db.conn().execute(old_segment, rusqlite::params![id, at]).unwrap();
+        }
+        db.migrate().unwrap();
+        let shape = || {
+            let segments = db.list_segments(&id).unwrap();
+            let breaks = db.list_breaks(&id).unwrap();
+            crate::transcript::split_rounds(&segments, &breaks)
+                .iter()
+                .map(|r| (r.number, r.segments.iter().map(|s| s.started_at).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec![(1, vec![300]), (3, vec![500]), (2, vec![900])];
+        assert_eq!(shape(), expected);
+        let resumed = db.add_break_if_resumed(&id, 100).unwrap().unwrap();
+        assert_eq!(resumed.round, 4);
+        assert!(db.remove_break_if_empty(resumed.id).unwrap());
+        assert_eq!(shape(), expected);
+        let resumed = db.add_break_if_resumed(&id, 100).unwrap().unwrap();
+        db.add_segment_in_round(&id, resumed.round, crate::transcript::Speaker::Them, 150, 200, "再開")
+            .unwrap();
+        expected.push((4, vec![150]));
+        assert_eq!(shape(), expected);
+
+        // 旧版で開き直した場合も、列名を指定した書き込みと時刻による区切りを利用できる。
+        db.conn().execute(old_break, rusqlite::params![id, 5, 1000]).unwrap();
+        db.conn().execute(old_segment, rusqlite::params![id, 1100]).unwrap();
+        expected.push((5, vec![1100]));
+        assert_eq!(shape(), expected);
     }
 
     /// 読むためだけの接続では、書き込んだノートが読め、書き込めない。

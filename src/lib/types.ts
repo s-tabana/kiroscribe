@@ -131,6 +131,8 @@ export interface SearchIndexStatus {
 export type Speaker = "me" | "them";
 
 export interface Segment {
+  /** 音声を取り込んだ回。旧版の発話には番号がない */
+  round?: number | null;
   id: number;
   noteId: string;
   speaker: Speaker;
@@ -205,7 +207,9 @@ export interface TranscriptBreak {
   noteId: string;
   /** 何回目の録音か（最初の区切りが 2） */
   round: number;
-  /** 録音を始めた時刻。これ以降に始まった発話が、この回に入る */
+  /** 再開直前の最後の発話 ID。旧版の区切りにはない */
+  previousSegmentId?: number | null;
+  /** 録音を始めたときの PC の時刻 */
   startedAt: number;
 }
 

@@ -471,6 +471,8 @@ struct TranscriptionStats {
 
 /// パイプラインからの結果を DB に保存し、画面に通知する。
 struct TauriSink {
+    /// この録音の文字起こしが遅れて届いても、取り込んだ回に保存する。
+    round: i64,
     app: AppHandle,
     note_id: String,
     stats: Arc<TranscriptionStats>,
@@ -556,7 +558,9 @@ impl RecorderSink for TauriSink {
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String) {
         let state = self.app.state::<AppState>();
         let saved = self.companion.save_segment(|| {
-            let segment = state.db().add_segment(&self.note_id, speaker, started_at, ended_at, &text)?;
+            let segment = state.db().add_segment_in_round(
+                &self.note_id, self.round, speaker, started_at, ended_at, &text,
+            )?;
             let _ = self.app.emit(EVENT_SEGMENT, &segment);
             Ok(segment)
         });
@@ -898,7 +902,16 @@ async fn start_inner(
         app.clone(), note_id.clone(), &settings,
         require_api_key(state.secrets.as_ref(), Provider::Anthropic).ok(),
     ));
+    let resumed_break = state
+        .db()
+        .add_break_if_resumed(&note_id, now_ms())
+        .map_err(|err| StartFailure {
+            diagnostic: ErrorDiagnostic::from_core(&err),
+            command: err.into(),
+            op: RecordingStartOp::AddBreak,
+        })?;
     let sink = Arc::new(TauriSink {
+        round: resumed_break.as_ref().map_or(1, |added| added.round),
         app: app.clone(),
         note_id: note_id.clone(),
         stats: Arc::clone(&stats),
@@ -908,15 +921,6 @@ async fn start_inner(
     });
     #[cfg(all(test, feature = "e2e"))]
     let sink_for_test = Arc::clone(&sink);
-    // 文字起こしのあるノートで始めるときは、始める位置に区切りを付ける（新しい発話は、この時刻より後に始まる）
-    let resumed_break = state
-        .db()
-        .add_break_if_resumed(&note_id, now_ms())
-        .map_err(|err| StartFailure {
-            diagnostic: ErrorDiagnostic::from_core(&err),
-            command: err.into(),
-            op: RecordingStartOp::AddBreak,
-        })?;
     let session = match RecordingSession::start(
         SessionOptions {
             mic_device_id: settings.input_device_id.clone(),

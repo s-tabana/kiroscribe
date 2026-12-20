@@ -418,6 +418,54 @@ describe("録音: 文字起こしの区切り", () => {
     startedAt,
   });
 
+  it("[TRN-023] 時計が戻った後の無言の録音は回数に含めない", async () => {
+    let now = 1_800_000;
+    const backend = createMemoryBackend({ seed: true, now: () => now });
+    await backend.setApiKey("openai", "sk-test");
+    const id = await currentNoteId(backend);
+    await backend.startRecording(id);
+    backend.emitSegment(id, "me", "最初");
+    await backend.stopRecording();
+    now -= 600_000;
+    await backend.startRecording(id);
+    await backend.stopRecording();
+    expect(await backend.listTranscriptBreaks(id)).toEqual([]);
+    await backend.startRecording(id);
+    backend.emitSegment(id, "me", "再開");
+    await backend.stopRecording();
+    expect((await backend.listSegments(id)).map((s) => [s.round, s.text])).toEqual([[1, "最初"], [2, "再開"]]);
+  });
+
+  it("[TRN-011][TRN-023][TRN-024] 時計が戻っても録音の回を優先し、回の中は開始時刻順にする", () => {
+    const segments = [
+      { ...segment(1, 80), round: 1 },
+      { ...segment(2, 60), round: 2 },
+      { ...segment(3, 50), speaker: "them" as const, round: 2 },
+      { ...segment(4, 95), round: 1 },
+      { ...segment(5, 10), round: 3 },
+    ];
+    const second = { ...brk(1, 2, 40), previousSegmentId: 1 };
+    const third = { ...brk(2, 3, 20), previousSegmentId: 4 };
+    const discarded = { ...second, id: 0, startedAt: 200 };
+    const rounds = splitRounds(segments, [third, second, discarded]);
+    expect(rounds.map((r) => [r.start?.round ?? 1, r.segments.map((s) => s.id)])).toEqual([
+      [1, [1, 4]],
+      [2, [3, 2]],
+      [3, [5]],
+    ]);
+    expect(rounds[1].start?.startedAt).toBe(40);
+  });
+
+  it("[TRN-024][DAT-010] 再開の見出しを表示しても旧版の発話は移動しない", () => {
+    const segments = [segment(1, 300), segment(2, 900), segment(3, 500)];
+    const breaks = [brk(1, 2, 900), brk(2, 3, 500), { ...brk(3, 4, 100), previousSegmentId: 3 }];
+    const shape = (items: Segment[]) =>
+      splitRounds(items, breaks).map((r) => [r.start?.round ?? 1, r.segments.map((s) => s.id)]);
+    const old = [[1, [1]], [3, [3]], [2, [2]]];
+    expect(shape(segments)).toEqual([...old, [4, []]]);
+    expect(shape([...segments, { ...segment(4, 150), round: 4 }])).toEqual([...old, [4, [4]]]);
+  });
+
   it("[TRN-024] 発話を区切りで回ごとに分け、見出しは「2回目の録音（14:30〜）」の形にする", () => {
     const segments = [segment(1, 1_000), segment(2, 2_000), segment(3, 10_000)];
     expect(splitRounds(segments, []).map((r) => r.segments.length)).toEqual([3]);

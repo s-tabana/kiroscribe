@@ -192,6 +192,7 @@ mod tests {
 
     fn segment(id: i64, speaker: Speaker, text: &str) -> Segment {
         Segment {
+            round: None,
             id,
             note_id: "n".into(),
             speaker,
@@ -261,6 +262,7 @@ mod tests {
 
     fn break_at(round: i64, started_at: i64) -> TranscriptBreak {
         TranscriptBreak {
+            previous_segment_id: None,
             id: round,
             note_id: "n".into(),
             round,

@@ -303,6 +303,7 @@ fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
 
     // 2 回目: 始めた時刻に「2 回目」の区切りが付き、新しい発話はその後に入る
     let known = h.segments(&note).len();
+    assert!(h.segments(&note).iter().all(|s| s["round"] == 1));
     let before = now_ms();
     h.ok("start_recording", json!({ "noteId": note }));
     let added = h.events("transcript-break").pop().expect("区切りを画面に知らせる");
@@ -311,6 +312,7 @@ fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
     let started_at = added["startedAt"].as_i64().unwrap();
     assert!(started_at >= before && started_at <= now_ms());
     let fresh = wait_until("再開後の発話", || h.segments(&note).into_iter().nth(known));
+    assert_eq!(fresh["round"], 2);
     assert!(fresh["startedAt"].as_i64().unwrap() >= started_at, "{fresh}");
     assert_eq!(h.ok("stop_recording", json!({}))["state"], "idle");
     assert_eq!(breaks(&h), json!([added]));

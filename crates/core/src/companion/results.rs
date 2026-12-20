@@ -29,7 +29,7 @@ pub struct CompanionResult {
 const SELECT_RESULT: &str = "
     SELECT r.segment_id, r.title, r.source, r.location, r.part, r.excerpt, r.passage,
            r.clues, s.text, r.source_note_id
-    FROM companion_results r JOIN transcript_segments s ON r.segment_id = s.id
+    FROM companion_results r JOIN ordered_segments s ON r.segment_id = s.id
     WHERE s.note_id = ?1";
 
 fn row_to_result(row: &Row<'_>) -> rusqlite::Result<CompanionResult> {
@@ -106,7 +106,7 @@ impl Database {
     pub fn list_companion_results(&self, note_id: &str) -> Result<Vec<CompanionResult>> {
         let mut stmt = self
             .conn()
-            .prepare(&format!("{SELECT_RESULT} ORDER BY s.started_at, s.id"))?;
+            .prepare(&format!("{SELECT_RESULT} ORDER BY s.sort_round, s.started_at, s.id"))?;
         let rows = stmt.query_map([note_id], row_to_result)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -142,17 +142,13 @@ impl Database {
     /// 発言より前の、同じノートの文字起こしを、件数を絞って読む。
     pub fn companion_context(&self, segment: &Segment) -> Result<Vec<(Speaker, String)>> {
         let mut stmt = self.conn().prepare(
-            "SELECT speaker, text FROM transcript_segments
-             WHERE note_id = ?1 AND (started_at, id) < (?2, ?3)
-             ORDER BY started_at DESC, id DESC LIMIT ?4",
+            "SELECT speaker, text FROM ordered_segments
+             WHERE note_id = ?1 AND (sort_round, started_at, id) <
+                 (SELECT sort_round, started_at, id FROM ordered_segments WHERE id = ?2 AND note_id = ?1)
+             ORDER BY sort_round DESC, started_at DESC, id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![
-                segment.note_id,
-                segment.started_at,
-                segment.id,
-                super::ai::CONTEXT_UTTERANCES as i64
-            ],
+            params![segment.note_id, segment.id, super::ai::CONTEXT_UTTERANCES as i64],
             |row| Ok((Speaker::parse(&row.get::<_, String>(0)?), row.get(1)?)),
         )?;
         let mut previous = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -165,6 +161,32 @@ impl Database {
 mod tests {
     use super::*;
     use crate::companion::Candidate;
+
+    // [CMP-025][TRN-011]
+    #[test]
+    fn companion_results_follow_recording_order() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.create_note().unwrap().id;
+        let first = db.add_segment(&id, Speaker::Me, 90, 100, "前の回").unwrap();
+        let resumed = db.add_break_if_resumed(&id, 10).unwrap().unwrap();
+        let second = db
+            .add_segment_in_round(&id, resumed.round, Speaker::Them, 20, 30, "後の回")
+            .unwrap();
+        for segment in [&second, &first] {
+            db.conn()
+                .execute(
+                    "INSERT INTO companion_results (segment_id, title, source, location, clues)
+                 VALUES (?1, '手順', 'folder', '資料', '[]')",
+                    [segment.id],
+                )
+                .unwrap();
+        }
+        let results = db.list_companion_results(&id).unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+            [first.id, second.id]
+        );
+    }
 
     // [CMP-011][CMP-025][CMP-026][CMP-033][CMP-044][NOTE-015][DAT-001]
     #[test]

@@ -40,19 +40,59 @@ export interface TranscriptRound {
   segments: Segment[];
 }
 
-/** 開始時刻順の発話を、区切りで回ごとに分ける（区切りより前に始まった発話が 1 回目） */
+/** 旧版の区切りだけが連続する範囲は、従来の開始時刻順を保つ。 */
 export function splitRounds(segments: Segment[], breaks: TranscriptBreak[]): TranscriptRound[] {
-  const ordered = [...breaks].sort((a, b) => a.startedAt - b.startedAt || a.id - b.id);
-  const rounds: TranscriptRound[] = [{ start: null, segments: [] }];
-  let next = 0;
-  for (const segment of segments) {
-    while (next < ordered.length && ordered[next].startedAt <= segment.startedAt) {
-      rounds.push({ start: ordered[next], segments: [] });
-      next += 1;
-    }
-    rounds[rounds.length - 1].segments.push(segment);
+  // 空の回を消して再開すると番号を再利用する。再読み込みと通知の重複は新しい ID を優先する。
+  const latest = new Map<number, TranscriptBreak>();
+  for (const start of breaks) {
+    const previous = latest.get(start.round);
+    if (!previous || previous.id < start.id) latest.set(start.round, start);
   }
-  for (; next < ordered.length; next += 1) rounds.push({ start: ordered[next], segments: [] });
+  const ordered = [...latest.values()].sort((a, b) => a.round - b.round);
+  const rounds: TranscriptRound[] = [{ start: null, segments: [] }];
+  const legacy: TranscriptBreak[] = [];
+  const byTime = (a: Segment | TranscriptBreak, b: Segment | TranscriptBreak) => a.startedAt - b.startedAt || a.id - b.id;
+  const appendLegacy = () => {
+    for (const start of legacy.sort(byTime)) rounds.push({ start, segments: [] });
+    legacy.length = 0;
+  };
+  for (const start of ordered) {
+    if (start.previousSegmentId == null) {
+      legacy.push(start);
+    } else {
+      appendLegacy();
+      rounds.push({ start, segments: [] });
+    }
+  }
+  appendLegacy();
+
+  const numbered = new Map(rounds.map((r) => [r.start?.round ?? 1, r]));
+  for (const segment of segments) {
+    if (segment.round != null) {
+      // 発話が区切りの通知に先行した場合も、ほかの回とまとめない。
+      let target = numbered.get(segment.round);
+      if (!target) {
+        target = { start: null, segments: [] };
+        numbered.set(segment.round, target);
+        rounds.push(target);
+      }
+      target.segments.push(segment);
+      continue;
+    }
+    let target = rounds[0];
+    for (const round of rounds) {
+      const start = round.start;
+      if (!start) continue;
+      if (start.previousSegmentId != null) {
+        if (segment.id <= start.previousSegmentId) break;
+        target = round;
+      } else if (segment.startedAt >= start.startedAt) {
+        target = round;
+      }
+    }
+    target.segments.push(segment);
+  }
+  for (const round of rounds) round.segments.sort(byTime);
   return rounds;
 }
 
@@ -110,7 +150,7 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
           </p>
         ) : (
           rounds.map((round) => (
-            <section key={round.start?.id ?? "first"} className="transcript-round">
+            <section key={round.start?.id ?? `round-${round.segments[0]?.round ?? 1}`} className="transcript-round">
               {round.start && (
                 <h3 className="transcript-break">{roundLabel(round.start.round, round.start.startedAt)}</h3>
               )}

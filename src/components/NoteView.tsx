@@ -14,7 +14,6 @@ import { ResumeDialog, type ResumeChoice } from "./ResumeDialog";
 import { TrashIcon } from "./icons";
 
 const SAVE_DELAY_MS = 500;
-const byTranscriptTime = (a: Segment, b: Segment) => a.startedAt - b.startedAt || a.id - b.id;
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 type View = "minutes" | "notes";
@@ -147,14 +146,14 @@ export function NoteView({
       setSegments((prev) =>
         prev.some((s) => s.id === segment.id)
           ? prev
-          : [...prev, segment].sort(byTranscriptTime),
+          : [...prev, segment],
       );
     }, () => {
       void backend.listSegments(noteId).then((loaded) => {
         if (cancelled) return;
         setSegments((prev) => {
           const ids = new Set(loaded.map((s) => s.id));
-          return [...loaded, ...prev.filter((s) => !ids.has(s.id))].sort(byTranscriptTime);
+          return [...loaded, ...prev.filter((s) => !ids.has(s.id))];
         });
       }).catch((err) => !cancelled && setError(errorMessage(err)));
     });

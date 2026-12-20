@@ -250,7 +250,7 @@ fn minutes_of_a_resumed_note_are_split_by_round() {
         let db = state.db();
         db.add_segment(&note, Speaker::Them, 1_000, 2_000, "予算の話です").unwrap();
         db.add_break_if_resumed(&note, 600_000).unwrap().unwrap();
-        db.add_segment(&note, Speaker::Them, 601_000, 602_000, "別件の採用の話です").unwrap();
+        db.add_segment_in_round(&note, 2, Speaker::Them, 601_000, 602_000, "別件の採用の話です").unwrap();
         db.add_segment(&plain, Speaker::Them, 1_000, 2_000, "予算の話です").unwrap();
     }
     set_reply(&h, ClaudeReply::text(&["# 定例\n\n", "## 1回目の録音（0:00〜）\n- 予算\n"]));
