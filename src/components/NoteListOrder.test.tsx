@@ -531,3 +531,23 @@ it("[NOTE-020] 一覧にないノートを選んだ後に選択前の応答が�
   expect(result.current.selectedId).toBe(created.id);
   expect(result.current.notes[0].id).toBe(created.id);
 });
+
+it("[NOTE-014] 登録前に上から 3 件目が消えたら 4 件目を開く", async () => {
+  let now = 1_700_000_000_000;
+  const backend = createMemoryBackend({ now: () => now++ });
+  for (const title of ["次の会議", "削除対象", "上の会議", "先頭の会議"]) {
+    backend.simulateMeetingNote(title);
+  }
+  const old = await backend.listNotes();
+  let register!: () => void;
+  backend.onNoteDeleted = (_, ready) => {
+    register = ready!;
+    return () => {};
+  };
+  const list = openApp(backend);
+  await screen.findByDisplayValue("先頭の会議");
+  await act(async () => list.getByText("削除対象").click());
+  await backend.deleteNote(old[2].id);
+  await act(async () => register());
+  expect(screen.getByLabelText("タイトル")).toHaveValue("次の会議");
+});
