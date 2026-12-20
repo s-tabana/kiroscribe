@@ -1377,7 +1377,11 @@ mod tests {
     }
 
     fn hello(dir: &Path, version: &str) {
-        write_signal(dir, 0, &format!(r#"{{"kind":"hello","version":"{version}"}}"#));
+        write_signal(
+            dir,
+            0,
+            &format!(r#"{{"kind":"hello","version":"{version}"}}"#),
+        );
     }
 
     fn instant(elapsed_ms: i64) -> Instant {
