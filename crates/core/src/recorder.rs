@@ -229,6 +229,8 @@ pub struct SourceProcessor {
     clock: CaptureClock,
     /// 基準時刻以降に受け取った入力サンプル数
     input_samples: u64,
+    /// 最後の取り込み時刻。空きの前の発話を確定したら None に戻す。
+    last_frame_end: Option<i64>,
     paused: Arc<AtomicBool>,
     was_paused: bool,
     jobs: mpsc::UnboundedSender<TranscribeJob>,
@@ -253,6 +255,7 @@ impl SourceProcessor {
             base_ms: None,
             clock: CaptureClock::default(),
             input_samples: 0,
+            last_frame_end: None,
             was_paused: paused.load(Ordering::SeqCst),
             paused,
             jobs,
@@ -262,9 +265,14 @@ impl SourceProcessor {
         }
     }
 
-    /// 音声が届かない間も時計を確認する。無音の補完は次の取り込みまで待つ。
+    /// 発話を先に確定し、次の区間の時刻は音声が届いてから決める。
     fn observe_idle(&mut self, now: i64) {
-        self.clock.observe(now);
+        let now = self.clock.observe(now);
+        let Some(end) = self.last_frame_end else { return };
+        if now - end > LONG_GAP_MS {
+            self.finish_before_gap();
+            self.last_frame_end = None;
+        }
     }
 
     /// 取り込んだモノラル音声（入力のサンプルレートのまま）を処理する。
@@ -275,6 +283,7 @@ impl SourceProcessor {
                 // 一時停止した時点までの発話は確定させる。一時停止中の音声は捨てる
                 self.flush();
                 self.was_paused = true;
+                self.last_frame_end = None;
                 self.sink.on_level(self.speaker, 0.0);
             }
             return;
@@ -286,6 +295,8 @@ impl SourceProcessor {
             self.was_paused = false;
         }
 
+        let gap_finalized = self.base_ms.is_some() && self.last_frame_end.is_none();
+        self.last_frame_end = Some(captured_at);
         let samples = &frame.samples;
         let frame_ms = self.samples_to_ms(samples.len() as u64);
         let base = *self.base_ms.get_or_insert_with(|| {
@@ -296,8 +307,11 @@ impl SourceProcessor {
         // ループバックでは、無音の間は音声が届かない。
         let audio_end_ms = base + self.samples_to_ms(self.input_samples) + frame_ms;
         let gap = captured_at - audio_end_ms;
-        if gap > LONG_GAP_MS {
-            self.restart_after_gap(captured_at - frame_ms, base);
+        if gap > LONG_GAP_MS || gap_finalized {
+            if !gap_finalized {
+                self.finish_before_gap();
+            }
+            self.restart_after_gap(captured_at - frame_ms, base, gap);
         } else if gap > GAP_TOLERANCE_MS {
             let missing = (gap as u64 * self.input_rate as u64 / 1000) as usize;
             self.feed(&vec![0.0; missing]);
@@ -305,15 +319,24 @@ impl SourceProcessor {
         self.feed(samples);
     }
 
-    fn restart_after_gap(&mut self, frame_start: i64, base: i64) {
+    fn finish_before_gap(&mut self) {
         for chunk in self.chunker.push(&self.resampler.drain_tail()) {
             self.send(chunk);
         }
         if let Some(chunk) = self.chunker.finish_before_gap() {
             self.send(chunk);
         }
+    }
+
+    fn restart_after_gap(&mut self, frame_start: i64, base: i64, gap: i64) {
         self.resampler.reset();
-        let prefix_ms = self.chunker.reset_after_gap(frame_start - base);
+        let prefix_ms = if gap > LONG_GAP_MS {
+            self.chunker.reset_after_gap(frame_start - base)
+        } else {
+            // 確定後に遅れて届いた音声は、余白を補わず取り込み時刻から始める。
+            self.chunker.reset();
+            0
+        };
         self.base_ms = Some(frame_start - prefix_ms);
         self.input_samples = (prefix_ms as u64 * u64::from(self.input_rate)).div_ceil(1000);
         self.level_sum = 0.0;
@@ -703,6 +726,173 @@ mod tests {
                 jobs.push(job);
             }
             jobs
+        }
+    }
+
+    // [TRN-016][TRN-006]
+    #[test]
+    fn idle_finalizes_once_before_the_next_frame_for_both_sources() {
+        for speaker in [Speaker::Me, Speaker::Them] {
+            let mut h = harness(speaker);
+            let mut reference = harness(speaker);
+            for run in [&mut h, &mut reference] {
+                run.play(&tone(3.0));
+            }
+            h.idle(3_000);
+            assert!(h.jobs.is_empty());
+            h.idle(250);
+            let first = h.jobs.try_recv().expect("次の音声を待たずに確定する");
+            h.idle(596_750);
+            reference.clock.fetch_add(600_000, Ordering::SeqCst);
+            for run in [&mut h, &mut reference] {
+                run.play(&tone(1.2));
+                run.processor.finish();
+            }
+            let expected = reference.drain_jobs();
+            assert_eq!(expected.len(), 2);
+            assert_eq!(first.speaker, speaker);
+            assert_eq!(first.started_at, expected[0].started_at);
+            assert_eq!(first.ended_at, expected[0].ended_at);
+            assert!(first.wav == expected[0].wav);
+            assert!(!first.continues_utterance);
+            let rest = h.drain_jobs();
+            assert_eq!(rest.len(), 1);
+            assert_eq!(rest[0].started_at, expected[1].started_at);
+            assert_eq!(rest[0].ended_at, expected[1].ended_at);
+            assert!(rest[0].wav == expected[1].wav);
+            assert!(!rest[0].continues_utterance);
+        }
+    }
+
+    // [TRN-016][TRN-006]
+    #[test]
+    fn idle_waits_three_seconds_from_the_last_capture() {
+        let mut h = harness(Speaker::Me);
+        h.play(&tone(1.5));
+        h.idle(500);
+        h.play(&tone(0.3));
+        h.idle(3_000);
+        assert!(h.jobs.is_empty());
+        h.idle(250);
+        assert_eq!(h.jobs.len(), 1);
+    }
+
+    // [TRN-016][TRN-006][TRN-010]
+    #[test]
+    fn idle_then_delayed_batch_preserves_audio_and_capture_times() {
+        for gap in [0, 500, 2_000, 3_000] {
+            let mut h = harness_with_rate(Speaker::Them, TARGET_SAMPLE_RATE);
+            h.play(&tone(1.5));
+            h.idle(3_250);
+            assert_eq!(h.jobs.len(), 1);
+            let samples: Vec<_> = tone(4.2).into_iter().step_by(3).collect();
+            let start = T0 + 1_500 + gap;
+            h.processor.process(&AudioFrame {
+                captured_at: start + 4_200,
+                samples: samples.clone(),
+            });
+            h.processor.finish();
+            let jobs = h.drain_jobs();
+            assert_eq!(jobs.len(), 2);
+            let second = &jobs[1];
+            assert!(!second.continues_utterance);
+            assert_eq!(second.started_at, start);
+            assert_eq!(second.ended_at, start + 4_200);
+            assert!(second.wav == encode_wav_mono_i16(&samples, TARGET_SAMPLE_RATE));
+        }
+    }
+
+    // [TRN-016][REC-007][REC-009][TRN-006]
+    #[test]
+    fn idle_across_pause_rollback_and_stop_reports_each_source_once() {
+        for stop_after_timeout in [false, true] {
+            let mut them = harness(Speaker::Them);
+            let mut me = harness(Speaker::Me);
+            them.play(&tone(1.5));
+            me.play(&tone(1.5));
+            them.idle(2_000);
+            them.idle(-30_000);
+            them.idle(1_250);
+            me.play(&tone(3.25));
+            assert_eq!(them.jobs.len(), 1);
+            assert!(me.jobs.is_empty());
+            me.processor.finish();
+            assert_eq!(me.drain_jobs().len(), 1);
+
+            them.paused.store(true, Ordering::SeqCst);
+            them.idle(4_000);
+            them.play(&tone(1.5));
+            them.paused.store(false, Ordering::SeqCst);
+            them.idle(4_000);
+            them.play(&tone(1.5));
+            them.idle(if stop_after_timeout { 3_250 } else { 3_000 });
+            assert_eq!(them.jobs.len(), if stop_after_timeout { 2 } else { 1 });
+            them.processor.finish();
+            let jobs = them.drain_jobs();
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0].started_at, T0);
+            assert_eq!(jobs[1].started_at, T0 + 14_250);
+            assert!(jobs.iter().all(|job| !job.continues_utterance));
+            assert_eq!(*them.sink.speech.lock().unwrap(), [
+                (Speaker::Them, jobs[0].ended_at),
+                (Speaker::Them, jobs[1].ended_at),
+            ]);
+        }
+    }
+
+    // [TRN-004][TRN-006][TRN-010]
+    #[test]
+    fn repeated_long_gaps_match_received_silence() {
+        let noise = |seconds: f32, amp: f32| -> Vec<f32> {
+            let mut seed = 7u32;
+            silence(seconds)
+                .iter()
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
+                })
+                .collect()
+        };
+        let mix = |seconds: f32, amp: f32| -> Vec<f32> {
+            tone(seconds).iter().zip(noise(seconds, amp)).map(|(a, b)| a + b).collect()
+        };
+
+        let audio = [
+            tone(25.0),
+            mix(4.0, 0.03),
+            noise(4.0, 0.06),
+            tone(1.53).iter().zip(noise(1.53, 0.006)).map(|(a, b)| a * 0.1 + b).collect(),
+            tone(25.04),
+            tone(1.2),
+            tone(26.0),
+            tone(1.5),
+            tone(1.2),
+        ];
+        let gaps = [4_010, 5_000, 5_000, 4_010, 3_010, 3_500, 700, 3_020];
+        for rate in [TARGET_SAMPLE_RATE, RATE] {
+            let record = |fill: bool| {
+                let mut h = harness_with_rate(Speaker::Them, rate);
+                for (index, block) in audio.iter().enumerate() {
+                    h.play(block);
+                    let Some(gap) = gaps.get(index) else { break };
+                    if fill {
+                        h.play(&silence(*gap as f32 / 1000.0));
+                    } else {
+                        h.idle(*gap);
+                    }
+                }
+                h.processor.finish();
+                h.drain_jobs()
+            };
+            let (actual, expected) = (record(false), record(true));
+            assert_eq!(actual.len(), expected.len(), "{rate}");
+            assert!(actual.iter().any(|job| job.continues_utterance));
+            for (index, (job, reference)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(job.started_at, reference.started_at, "{rate} {index}");
+                assert_eq!(job.ended_at, reference.ended_at, "{rate} {index}");
+                assert_eq!(job.continues_utterance, reference.continues_utterance, "{rate} {index}");
+                assert!(job.wav == reference.wav, "{rate} {index}");
+            }
         }
     }
 
