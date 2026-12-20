@@ -101,6 +101,19 @@ fn version_of(tag_name: &str) -> String {
     tag.strip_prefix(['v', 'V']).unwrap_or(tag).to_string()
 }
 
+/// Markdown の字下げと行末の空白を残し、本文の前後の空行だけを除く。
+pub fn trim_release_body(body: &str) -> &str {
+    let Some(first) = body.find(|c: char| !c.is_whitespace()) else {
+        return "";
+    };
+    let start = body[..first].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+    let last = body.trim_end().len();
+    let end = body[last..]
+        .find(['\r', '\n'])
+        .map_or(body.len(), |i| last + i);
+    &body[start..end]
+}
+
 impl From<GithubRelease> for ReleaseNote {
     fn from(release: GithubRelease) -> Self {
         let name = release
@@ -113,7 +126,7 @@ impl From<GithubRelease> for ReleaseNote {
             tag_name: release.tag_name,
             name,
             published_at: release.published_at,
-            body: release.body.unwrap_or_default().trim().to_string(),
+            body: trim_release_body(release.body.as_deref().unwrap_or_default()).to_string(),
             html_url: release.html_url,
         }
     }
@@ -344,6 +357,22 @@ mod tests {
             .respond_with(response)
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn release_body_preserves_indentation_and_trims_blank_lines() {
+        for (body, expected) in [
+            (" \n  - 更新\n  - 修正\n\t", "  - 更新\n  - 修正"),
+            ("\r\n    code  \r\n\r\n", "    code  "),
+            ("", ""),
+            (" \t\n　", ""),
+        ] {
+            let release: GithubRelease = serde_json::from_value(json!({
+                "tag_name": "v1.0.0", "body": body
+            }))
+            .unwrap();
+            assert_eq!(ReleaseNote::from(release).body, expected);
+        }
     }
 
     fn sample_releases() -> serde_json::Value {

@@ -12,6 +12,7 @@ jobs:
     name: リリースノートの確認
     if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: release-notes-check-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -30,6 +31,10 @@ jobs:
         if: github.base_ref == 'main'
         with:
           node-version: 22
+
+      - name: リリースノートの解析に使う依存関係のインストール
+        if: github.base_ref == 'main'
+        run: npm ci --ignore-scripts
 
       - name: 配布用のプルリクエストのリリースノートの確認
         if: github.base_ref == 'main'
