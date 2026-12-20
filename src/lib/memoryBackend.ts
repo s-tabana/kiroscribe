@@ -360,7 +360,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const recordingCheckAnswers: { noteId: string; deadline: number; keep: boolean }[] = [];
   const meetingConfirmAnswers: { requestId: number; record: boolean }[] = [];
   let lastSaved: { fileName: string; markdown: string } | null = null;
-  let verboseUntil: number | null = null;
+  let verboseEnd: number | null = null;
   const debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[] = [];
 
   let appVersion = options.version ?? packageVersion;
@@ -1226,12 +1226,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async getDebugLogStatus() {
       // 本体と同じく、期限が過ぎたらオフに戻す
-      if (verboseUntil !== null && verboseUntil <= now()) verboseUntil = null;
-      return { verboseUntil };
+      const current = ticks();
+      if (verboseEnd !== null && verboseEnd <= current) verboseEnd = null;
+      return { verboseUntil: verboseEnd === null ? null : now() + (verboseEnd - current) };
     },
     async setDebugVerbose(enabled) {
-      verboseUntil = enabled ? now() + DEBUG_VERBOSE_MS : null;
-      return { verboseUntil };
+      verboseEnd = enabled ? ticks() + DEBUG_VERBOSE_MS : null;
+      return { verboseUntil: enabled ? now() + DEBUG_VERBOSE_MS : null };
     },
     async writeDebugLog(level, event, fields) {
       debugLog.push({ level, event, fields });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createMemoryBackend } from "./memoryBackend";
 
 // 画面のテストが相手にする模擬のバックエンドが、本体（Rust 側）と同じ答えを返すことを確かめる。
@@ -69,4 +69,21 @@ describe("模擬のバックエンド: 録音の状態と、本体と同じエ�
       "API キーが設定されていません（OpenAI）。設定画面から入力してください",
     );
   });
+});
+
+it("模擬の本体でも時計を進めたときに詳しい記録を24時間続ける", async () => {
+  vi.useFakeTimers();
+  try {
+    const backend = createMemoryBackend();
+    const day = 86_400_000;
+    const until = (await backend.setDebugVerbose(true)).verboseUntil!;
+    vi.setSystemTime(Date.now() + day);
+    expect((await backend.getDebugLogStatus()).verboseUntil).toBe(until + day);
+    vi.advanceTimersByTime(day - 1);
+    expect((await backend.getDebugLogStatus()).verboseUntil).toBe(until + day);
+    vi.advanceTimersByTime(1);
+    expect((await backend.getDebugLogStatus()).verboseUntil).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
