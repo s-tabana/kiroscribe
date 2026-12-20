@@ -1,0 +1,60 @@
+id: companion-lock
+snapshots:
+  "fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }":
+    labels:
+    - source: companion.sync_window(snapshot, cause)
+      style: primary
+      start: 49
+      end: 87
+    - source: save_settings
+      style: secondary
+      start: 3
+      end: 16
+    - source: "(live: Option<&LiveCompanion>)"
+      style: secondary
+      start: 16
+      end: 46
+    - source: "fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }"
+      style: secondary
+      start: 0
+      end: 90
+    - source: companion.sync_window
+      style: secondary
+      start: 49
+      end: 70
+  "fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }":
+    labels:
+    - source: super::settings_changed(app, before, saved)
+      style: primary
+      start: 49
+      end: 92
+    - source: save_settings
+      style: secondary
+      start: 3
+      end: 16
+    - source: "(live: Option<&LiveCompanion>)"
+      style: secondary
+      start: 16
+      end: 46
+    - source: "fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }"
+      style: secondary
+      start: 0
+      end: 95
+    - source: super::settings_changed
+      style: secondary
+      start: 49
+      end: 72
+  "recorder.with_companion(|active| { window::sync_snapshot(active); }).await;":
+    labels:
+    - source: window::sync_snapshot(active)
+      style: primary
+      start: 35
+      end: 64
+    - source: recorder.with_companion(|active| { window::sync_snapshot(active); })
+      style: secondary
+      start: 0
+      end: 68
+    - source: window::sync_snapshot
+      style: secondary
+      start: 35
+      end: 56

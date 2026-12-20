@@ -28,6 +28,7 @@ docs/release-checklist.md  実機チェックリスト
 
 ```bash
 npm ci                        # 依存関係のインストール
+npm run lint                  # ast-grep で経過時間とロックの規則をテストし、対象コードを検査
 npm run tauri dev             # アプリを開発モードで起動
 npm run dev                   # ブラウザで画面だけを確認（デモデータ。保存されない）
 npm test                      # 画面のテスト（vitest）と Rust のテスト（cargo test）

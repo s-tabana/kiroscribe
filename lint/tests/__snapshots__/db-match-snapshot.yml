@@ -1,0 +1,48 @@
+id: db-match
+snapshots:
+  "match app.state::<AppState>().db().get_note(id) { Ok(note) => { background::show_main(app); }, Err(_) => return }":
+    labels:
+    - source: app.state::<AppState>().db()
+      style: primary
+      start: 6
+      end: 34
+    - source: background::show_main
+      style: secondary
+      start: 64
+      end: 85
+    - source: background::show_main(app)
+      style: secondary
+      start: 64
+      end: 90
+    - source: background::show_main(app)
+      style: secondary
+      start: 64
+      end: 90
+    - source: >-
+        match app.state::<AppState>().db().get_note(id) { Ok(note) => {
+        background::show_main(app); }, Err(_) => return }
+      style: secondary
+      start: 0
+      end: 113
+  "match state.db().load_settings() { Ok(s) => s, Err(e) => show_popup(e) }":
+    labels:
+    - source: state.db()
+      style: primary
+      start: 6
+      end: 16
+    - source: show_popup
+      style: secondary
+      start: 57
+      end: 67
+    - source: show_popup(e)
+      style: secondary
+      start: 57
+      end: 70
+    - source: show_popup(e)
+      style: secondary
+      start: 57
+      end: 70
+    - source: match state.db().load_settings() { Ok(s) => s, Err(e) => show_popup(e) }
+      style: secondary
+      start: 0
+      end: 72

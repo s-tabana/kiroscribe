@@ -1,0 +1,15 @@
+id: monotonic-time
+valid:
+  - 'let now = Moment::now();'
+  - 'let saved = state.db().add_break_if_resumed(&id, now_ms());'
+  - 'let elapsed = now.since(start);'
+  - 'let until = enabled.then_some(now.wall_ms + VERBOSE_MS);'
+  - 'let end = job.ended_at - start.wall_ms;'
+invalid:
+  - 'let now = now_ms();'
+  - 'let start = std::time::SystemTime::now();'
+  - 'recording.time.elapsed_ms(crate::time::now_ms());'
+  - 'let packet = Packet { captured_at: now_ms() };'
+  - 'let elapsed = now_ms() - started;'
+  - 'let elapsed = now.wall_ms.saturating_sub(start.wall_ms);'
+  - 'let elapsed = now_ms().checked_sub(start);'

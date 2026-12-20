@@ -1,0 +1,10 @@
+id: recording-timer
+valid:
+  - 'const now = performance.now();'
+  - 'const origin = now - elapsedMs(status, Date.now());'
+  - 'const offset = Date.now() - performance.now();'
+invalid:
+  - 'const now = Date.now();'
+  - 'let last = Date.now();'
+  - 'function elapsedMs(status: RecordingStatus, now: number = Date.now()) {}'
+  - 'setInterval(() => setNow(Date.now()), interval);'

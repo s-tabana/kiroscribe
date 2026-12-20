@@ -1,0 +1,22 @@
+id: recording-timer
+language: TypeScript
+severity: error
+message: >-
+  PC の時計が補正されると、録音時間や回答の残り時間の表示が変わります。
+  本体の値を基準に performance.now() で経過時間を測ってください。
+files:
+  - src/hooks/useRecordingTime.ts
+  - src/hooks/useNow.ts
+  - src/lib/elapsed.ts
+rule:
+  pattern: Date.now()
+  any:
+    - inside:
+        kind: variable_declarator
+        field: value
+    - inside:
+        kind: required_parameter
+        field: value
+    - inside:
+        pattern: setInterval($$$)
+        stopBy: end

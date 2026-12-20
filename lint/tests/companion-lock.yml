@@ -1,0 +1,8 @@
+id: companion-lock
+valid:
+  - 'let data = recorder.with_companion(|active| snapshot(active)).await; window::sync_snapshot(data);'
+  - 'fn save_settings(state: State) { companion::settings_changed(state); }'
+invalid:
+  - 'recorder.with_companion(|active| { window::sync_snapshot(active); }).await;'
+  - 'fn save_settings(live: Option<&LiveCompanion>) { super::settings_changed(app, before, saved); }'
+  - 'fn save_settings(live: Option<&LiveCompanion>) { companion.sync_window(snapshot, cause); }'

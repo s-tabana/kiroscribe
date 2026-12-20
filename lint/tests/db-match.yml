@@ -1,0 +1,8 @@
+id: db-match
+valid:
+  - 'let loaded = state.db().load_settings(); match loaded { _ => show_popup() }'
+  - 'match result { Ok(id) => state.db().get_note(id), Err(e) => show_popup(e) }'
+  - 'match state.db().save_companion_result(s, f) { Ok(r) => save(r), Err(e) => record(e) }'
+invalid:
+  - 'match state.db().load_settings() { Ok(s) => s, Err(e) => show_popup(e) }'
+  - 'match app.state::<AppState>().db().get_note(id) { Ok(note) => { background::show_main(app); }, Err(_) => return }'

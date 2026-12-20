@@ -1,0 +1,47 @@
+id: monotonic-time
+language: Rust
+severity: error
+message: >-
+  PC の時計が補正されると、録音時間や期限の判定が変わります。
+  経過時間は Moment::now() と Moment::since で測ってください。
+files:
+  - src-tauri/src/{meeting_watch,recording,recording_check}.rs
+  - src-tauri/src/companion/window.rs
+  - crates/core/src/{meetings,recording_check,recorder,session}.rs
+  - crates/core/src/audio/capture.rs
+  - crates/core/src/debug_log/verbose.rs
+rule:
+  all:
+    - any:
+        - kind: call_expression
+          has:
+            field: function
+            regex: '(^|::)(now_ms|SystemTime::now)$'
+        - pattern: $MOMENT.wall_ms
+    - any:
+        - inside:
+            kind: field_expression
+            field: value
+            has:
+              field: field
+              regex: '^(saturating_sub|checked_sub|elapsed)$'
+        - inside:
+            kind: let_declaration
+            has:
+              field: pattern
+              regex: '^(now|start|started|last|deadline)(_ms)?$'
+        - inside:
+            kind: field_initializer
+            has:
+              field: field
+              regex: '^(captured_at|asked_at|started_at)(_ms)?$'
+        - inside:
+            kind: arguments
+            inside:
+              kind: call_expression
+              has:
+                field: function
+                regex: '(^|::|\.)(elapsed_ms|remaining_ms|status_for_event|snapshot|pause|resume|speech|tick|handle_at|on_started|checkpoint|deadline_at|RecordingTime::start|Silence::new)$'
+        - inside:
+            pattern: $NOW - $START
+            field: left
