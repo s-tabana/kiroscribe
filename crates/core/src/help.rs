@@ -315,6 +315,7 @@ pub fn allowed_external_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::requests;
     use serde_json::json;
     use wiremock::matchers::{header, header_exists, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -528,7 +529,8 @@ mod tests {
             ]
         );
 
-        let requests = server.received_requests().await.unwrap();
+        let requests = requests::app_requests(&server).await;
+        assert_eq!(requests.len(), 1);
         let request = requests
             .iter()
             .find(|request| request.url.path() == RELEASES_ROUTE)
