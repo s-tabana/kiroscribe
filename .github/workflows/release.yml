@@ -41,12 +41,16 @@ env:
   SUMS_FILE: release-assets/SHA256SUMS.txt
 
 jobs:
-  # タグ・バージョン・CHANGELOG の確認。版番号の誤りや CHANGELOG の書き忘れのように数秒で分かる間違いは、
+  # タグ・バージョン・リリースノートの確認。版番号の誤りやリリースノートの書き忘れのように数秒で分かる間違いは、
   # 時間のかかるテスト（installer-e2e。約 30 分）の前に止める。署名鍵は使わない
   preflight:
-    name: タグ・バージョン・CHANGELOG の確認
+    name: タグ・バージョン・リリースノートの確認
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      notes: release-notes-${{ github.run_attempt }}
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -107,14 +111,20 @@ jobs:
           version="$(node scripts/check-version.mjs --tag "$TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # CHANGELOG.md に「## バージョン (日付)」の節がなければ、ここで失敗する
-      - name: リリースノートを CHANGELOG.md から取り出す
+      - name: main に取り込んだプルリクエストからリリースノートを取得
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          node scripts/release-notes.mjs --version "$VERSION" --output "$NOTES_FILE"
+          node scripts/release-notes.mjs --output "$NOTES_FILE"
           cat "$NOTES_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 確認したリリースノートを保存
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes-${{ github.run_attempt }}
+          path: ${{ env.NOTES_FILE }}
+          if-no-files-found: error
 
   # 本物のインストーラでの、インストールとアプリ内更新の通しのテスト（installer-e2e.yml と同じ内容）。
   # 署名鍵は使わない（使い捨ての鍵で署名する）。これが通らなければ、下のビルドと公開は始まらない
@@ -146,12 +156,11 @@ jobs:
 
       # ---- 時間のかかるビルドの前に、すぐ分かる間違いを止める ----
 
-      # 本文に使う。CHANGELOG.md の節があることは、preflight のジョブで確かめてある
-      - name: リリースノートを CHANGELOG.md から取り出す
-        shell: bash
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: node scripts/release-notes.mjs --version "$VERSION" --output "$NOTES_FILE"
+      - name: 確認済みのリリースノートを取得
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.preflight.outputs.notes }}
+          path: release-assets
 
       - name: 署名鍵の Secret の確認
         shell: bash
