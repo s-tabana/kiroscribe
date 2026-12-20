@@ -281,6 +281,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             recording::resume_recording,
             recording::stop_recording,
             recording_check::answer_recording_check,
+            recording::get_recording_check_remaining,
             meeting_watch::answer_meeting_confirm,
             ai::enhance_note,
             ai::cancel_ai,

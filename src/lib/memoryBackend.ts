@@ -1,3 +1,4 @@
+import { elapsedMs } from "./elapsed";
 import type { Backend, Unsubscribe } from "./backend";
 import { toSummary } from "./notes";
 import {
@@ -1034,7 +1035,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return setRecording({
         ...recording,
         state: "paused",
-        elapsedMs: recording.elapsedMs + (now() - (recording.runningSince ?? now())),
+        elapsedMs: elapsedMs(recording, now()),
         runningSince: null,
       });
     },
@@ -1074,6 +1075,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     onOpenSettings: (cb) => openSettingsEvents.on(() => cb()),
     async getPopupState() {
       return popup;
+    },
+    async getRecordingCheckRemaining(noteId, deadline) {
+      if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
+      return Math.max(0, deadline - now());
     },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {

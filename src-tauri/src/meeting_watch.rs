@@ -26,7 +26,7 @@ use kiroscribe_core::notes::{Note, NotePatch};
 use kiroscribe_core::secrets::require_transcription_api_key;
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::slack_log::{self, SlackMode, SlackWatcher};
-use kiroscribe_core::time::now_ms;
+use kiroscribe_core::time::{now_ms, Elapsed};
 use serde_json::Value;
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -89,7 +89,7 @@ struct DeferredStart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveCapture {
     session_id: u64,
-    last_active_ms: i64,
+    since_active: Elapsed,
     /// 直前の観測で Active でなかったか（時刻が飛んだときに Active の継続と不在を区別する）。
     was_inactive: bool,
 }
@@ -129,7 +129,7 @@ impl CaptureSuppression {
         self.live.retain(|&app, entry| {
             let is_active = active_apps.contains(&app);
             if (!is_active || entry.was_inactive)
-                && now.saturating_sub(entry.last_active_ms) >= end_grace_ms
+                && entry.since_active.observe(now) >= end_grace_ms
             {
                 if suppressed
                     .get(&app)
@@ -140,7 +140,7 @@ impl CaptureSuppression {
                 return false;
             }
             if is_active {
-                entry.last_active_ms = now;
+                entry.since_active = Elapsed::new(now);
                 entry.was_inactive = false;
             } else {
                 entry.was_inactive = true;
@@ -154,7 +154,7 @@ impl CaptureSuppression {
                     app,
                     LiveCapture {
                         session_id: self.next_session_id,
-                        last_active_ms: now,
+                        since_active: Elapsed::new(now),
                         was_inactive: false,
                     },
                 );
@@ -1104,7 +1104,7 @@ fn e2e_slack_started_ms() -> Option<i64> {
 #[derive(Default)]
 pub(crate) struct CheckLog {
     last_key: Option<Value>,
-    last_written_ms: i64,
+    since_write: Option<Elapsed>,
     last_written_day: Option<NaiveDate>,
     /// いまオンになっている「詳しい記録」のあいだに、一覧を書いたか
     verbose_listed: bool,
@@ -1139,7 +1139,10 @@ impl CheckLog {
         let day = local_day(now);
         let day_changed = self.last_written_day.is_some_and(|written| written != day);
         let verbose_start = check.verbose && !self.verbose_listed;
-        let heartbeat_due = self.last_key.is_some() && now - self.last_written_ms >= heartbeat;
+        let heartbeat_due = self
+            .since_write
+            .as_mut()
+            .is_some_and(|timer| timer.observe(now) >= heartbeat);
         if !changed && !day_changed && !verbose_start && !heartbeat_due {
             return None;
         }
@@ -1155,7 +1158,7 @@ impl CheckLog {
         }
         payload.set_changed(changed);
         self.last_key = Some(key);
-        self.last_written_ms = now;
+        self.since_write = Some(Elapsed::new(now));
         self.last_written_day = Some(day);
         if check.verbose && include_list {
             self.verbose_listed = true;
@@ -2875,5 +2878,74 @@ mod tests {
             suppression_skip_reason(ConfirmWithdrawReason::ManualRecordingStarted),
             None
         );
+    }
+
+    // [MTG-019]
+    #[test]
+    fn rollback_allows_the_next_discord_call() {
+        let app = MeetingApp::Discord;
+        for (rollback, next) in [(30_000, 140_000), (600_000, 300_000)] {
+            let mut sup = CaptureSuppression::default();
+            sup.observe(&[app], 100_000, 20_000);
+            sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
+            assert!(sup.observe(&[], 101_000, 20_000).is_empty());
+            assert!(sup.observe(&[], 101_000 - rollback, 20_000).is_empty());
+            let expired = sup.observe(&[], 120_000 - rollback, 20_000);
+            assert_eq!(expired, vec![(app, 1)]);
+            sup.expire(app, 1);
+            sup.observe(&[app], next - rollback, 20_000);
+            assert!(sup.suppressed_reason(app).is_none());
+        }
+    }
+
+    // [MTG-019]
+    #[test]
+    fn capture_returning_at_the_grace_limit_expires_suppression() {
+        let app = MeetingApp::Discord;
+        let mut sup = CaptureSuppression::default();
+        sup.observe(&[app], 100_000, 20_000);
+        sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup.observe(&[], 118_000, 20_000).is_empty());
+        assert_eq!(sup.observe(&[app], 120_000, 20_000), vec![(app, 1)]);
+        sup.expire(app, 1);
+        assert!(sup.suppressed_reason(app).is_none());
+    }
+
+    // [MTG-019]
+    #[test]
+    fn rollback_keeps_a_declined_call_suppressed() {
+        let app = MeetingApp::Discord;
+        let mut sup = CaptureSuppression::default();
+        sup.observe(&[app], 100_000, 20_000);
+        sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
+        for now in [110_000, 80_000, 120_000] {
+            assert!(sup.observe(&[app], now, 20_000).is_empty());
+            assert!(sup.suppressed_reason(app).is_some());
+        }
+        assert!(sup.observe(&[], 135_000, 20_000).is_empty());
+        assert!(sup.observe(&[], 130_000, 20_000).is_empty());
+        assert!(sup.observe(&[app], 134_999, 20_000).is_empty());
+        assert!(sup.suppressed_reason(app).is_some());
+    }
+
+    // [LOG-005][LOG-010]
+    #[test]
+    fn rollback_preserves_the_log_interval() {
+        let observation = observation();
+        let tracker = MeetingTracker::default();
+        for (verbose, interval) in [(false, 60_000), (true, 15_000)] {
+            let check = Check {
+                observation: &observation, store: None, own_exe: None, tracker: &tracker,
+                verbose, consent: None, capture: None, changed: &[], changed_total: 0,
+            };
+            let mut log = CheckLog::default();
+            let start = local_millis(2026, 12, 4, 12, 0, 0);
+            assert!(log.next(&check, start).is_some());
+            assert!(log.next(&check, start + 10_000).is_none());
+            let shifted = start - 600_000;
+            assert!(log.next(&check, shifted + 10_000).is_none());
+            assert!(log.next(&check, shifted + interval - 1).is_none());
+            assert!(log.next(&check, shifted + interval).is_some());
+        }
     }
 }
