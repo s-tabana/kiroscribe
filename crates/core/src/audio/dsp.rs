@@ -193,6 +193,18 @@ mod tests {
         assert!((rms(&out[200..]) - 0.4 / 2f32.sqrt()).abs() < 0.02);
     }
 
+    // [TRN-007][TRN-016]
+    #[test]
+    fn draining_the_tail_keeps_the_resampling_position_without_replaying_audio() {
+        let mut actual = Resampler::new(44_100, 16_000);
+        let mut reference = Resampler::new(44_100, 16_000);
+        actual.process(&[0.5; 1_000]);
+        reference.process(&[0.0; 1_000]);
+        assert!(rms(&actual.drain_tail()) > 0.0);
+        let next = sine(300.0, 44_100, 0.02, 0.4);
+        assert_eq!(actual.process(&next), reference.process(&next));
+    }
+
     // [TRN-007]
     #[test]
     fn frequencies_above_new_nyquist_are_removed() {
