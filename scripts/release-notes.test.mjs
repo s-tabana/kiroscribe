@@ -267,6 +267,15 @@ test("[REL-004] 項目や引用の直後の区切り線とその後の文を残�
   }
 });
 
+test("[REL-004] 空の項目と段落直後の下線を区別する", () => {
+  assert.equal(extractReleaseNotes(pr.body + "\n\n確認\n- \n非公開"), "- 更新しました。");
+  for (const item of ["-", "*", "+", "1."]) {
+    const notes = [item, "---", "- 続き"].join("\n");
+    assert.equal(extractReleaseNotes("## リリースノート\n" + notes), notes);
+  }
+  assert.throws(() => extractReleaseNotes(pr.body + "\n続き\n  ## 例\n本文"), /4 行目/);
+});
+
 test("[REL-004] HTML の中で見出しと区別できない行は拒否する", () => {
   for (const tag of ["details", "pre", "div", "table", "textarea"]) {
     const body = [pr.body, "", "<" + tag + ">", "## 例", "</" + tag + ">", "続き"];

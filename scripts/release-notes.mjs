@@ -11,7 +11,7 @@ import { trimBlankLines } from "./lib/notes.mjs";
 const HEADING = "リリースノート";
 const QUOTE = /^ {0,3}>[ \t]?/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+/;
+const ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
 const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$/;
 const UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/;
 const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/;
@@ -93,8 +93,9 @@ function parseBody(body) {
     if (comment === undefined && raw.trim()) {
       const indent = raw.match(/^[ \t]*/)[0].replaceAll("\t", "    ").length;
       if (indent < listIndent) listIndent = undefined;
-      const item = RULE.test(raw) ? null : ITEM.exec(raw);
-      if (item) listIndent = item[0].length;
+      const underline = paragraph !== undefined && UNDERLINE.test(raw);
+      const item = RULE.test(raw) || underline ? null : ITEM.exec(raw);
+      if (item) listIndent = item[0] === raw ? raw.trimEnd().length + 1 : item[0].length;
       const prefix = QUOTE.test(raw) ? QUOTE : new RegExp(`^ {${listIndent ?? 0}}`);
       const content = item ? raw.slice(item[0].length) : raw.replace(prefix, "");
       const marker = FENCE.exec(content);
@@ -140,6 +141,9 @@ function parseBody(body) {
 
     const heading = ATX.exec(line);
     if (heading) {
+      if (afterBlock && line.startsWith("  ")) {
+        throw lineError(index, "リストの続きと区別するため、見出しを行頭に置いてください");
+      }
       const title = (heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
       if (heading[1].length <= 2) {
         headings.push({ index, notes: heading[1] === "##" && title === HEADING });
