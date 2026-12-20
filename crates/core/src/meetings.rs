@@ -1588,16 +1588,29 @@ impl MeetingTracker {
             .map_or(self.end_grace_ms, |active| self.grace_for(active))
     }
 
-    /// PC の時計が戻ったら、判定中の時間を今回の調査時刻から数え直す。
+    fn adjust_timer_starts(&mut self, adjust: impl Fn(i64) -> i64) {
+        if self.active.is_some() {
+            self.grace_since_ms = adjust(self.grace_since_ms);
+        }
+        if let Some((_, since)) = &mut self.candidate {
+            *since = adjust(*since);
+        }
+        if let Some((_, since)) = &mut self.last_capture {
+            *since = adjust(*since);
+        }
+    }
+
+    /// 時計が戻る直前の時刻がない記録では、従来どおり各起点を再生時刻にそろえる。
+    pub(crate) fn restart_legacy_replay_timers(&mut self, now_ms: i64) {
+        self.adjust_timer_starts(|_| now_ms);
+        self.last_tick_ms = now_ms;
+    }
+
+    /// PC の時計が戻ったら、各起点を同じだけ戻し、前回までの経過時間を保つ。
     fn update_clock(&mut self, now_ms: i64) {
         if now_ms < self.last_tick_ms {
-            self.grace_since_ms = now_ms;
-            if let Some((_, since)) = &mut self.candidate {
-                *since = now_ms;
-            }
-            if let Some((_, since)) = &mut self.last_capture {
-                *since = now_ms;
-            }
+            let rollback = self.last_tick_ms - now_ms;
+            self.adjust_timer_starts(|since| since - rollback);
         }
         self.last_tick_ms = now_ms;
         // 期限切れの一覧は、時計が戻っても再利用しない。
@@ -2634,7 +2647,7 @@ mod tests {
 
     // [MTG-008][MTG-064]
     #[test]
-    fn clock_rollback_restarts_each_grace_period_without_marking_the_meeting_active() {
+    fn clock_rollback_preserves_each_grace_period_without_marking_the_meeting_active() {
         let zoom = Observation {
             zoom_meeting_window: true,
             ..Observation::default()
@@ -2654,10 +2667,12 @@ mod tests {
                 assert_eq!(tracker.observe(&absent, None, now), None);
                 assert_eq!(tracker.phase(), Phase::Fading(app));
             }
-            assert_eq!(tracker.observe(&absent, None, 75_000 + grace - 1), None);
-            tracker.slack_capture_active(absent.capture.as_ref(), 75_000 + grace);
+            // 80 秒から 75 秒に戻る前に、すでに 10 秒経過している。
+            let end = 75_000 + grace - 10_000;
+            assert_eq!(tracker.observe(&absent, None, end - 1), None);
+            tracker.slack_capture_active(absent.capture.as_ref(), end);
             assert_eq!(
-                tracker.observe(&absent, None, 75_000 + grace),
+                tracker.observe(&absent, None, end),
                 Some(MeetingEvent::Ended(app))
             );
         }
@@ -2665,7 +2680,7 @@ mod tests {
 
     // [MTG-007][MTG-010]
     #[test]
-    fn clock_rollback_restarts_start_and_switch_confirmation() {
+    fn clock_rollback_preserves_start_and_switch_confirmation() {
         // 開始、終了猶予中の切り替え、録音していない会議からの切り替え。
         for (switching, continuing) in [(false, false), (true, false), (true, true)] {
             let mut tracker = MeetingTracker::default();
@@ -2675,17 +2690,17 @@ mod tests {
                 tracker.tick(discord, false, 58_000);
             }
             let zoom = found(MeetingApp::Zoom, false);
-            for now in [60_000, 30_000, 33_999] {
+            for now in [60_000, 63_000, 30_000, 30_999] {
                 assert_eq!(tracker.tick(zoom, continuing, now), None);
             }
             if switching {
                 assert_eq!(
-                    tracker.tick(zoom, continuing, 34_000),
+                    tracker.tick(zoom, continuing, 31_000),
                     Some(MeetingEvent::Ended(MeetingApp::Discord))
                 );
             }
-            assert_eq!(tracker.confirming_since(), Some(30_000));
-            let start = if switching { 36_000 } else { 34_000 };
+            assert_eq!(tracker.confirming_since(), Some(27_000));
+            let start = if switching { 33_000 } else { 31_000 };
             assert_eq!(
                 tracker.tick(zoom, false, start),
                 Some(MeetingEvent::started(MeetingApp::Zoom))
@@ -2695,7 +2710,7 @@ mod tests {
 
     // [MTG-064][MTG-040]
     #[test]
-    fn clock_rollback_restarts_only_an_unexpired_capture_hold() {
+    fn clock_rollback_preserves_only_an_unexpired_capture_hold() {
         let active = opened(vec![snap("slack.exe", "active")]);
         let failed = CaptureSignal::failed();
         let mut tracker = MeetingTracker::default();
@@ -2713,6 +2728,46 @@ mod tests {
         assert!(tracker.judged(&failed).capture.is_some());
         tracker.observe(&failed, None, 90_001);
         assert!(tracker.judged(&failed).capture.is_none());
+    }
+
+    // [MTG-008][MTG-010][MTG-040]
+    #[test]
+    fn clock_rollback_without_capture_keeps_grace_during_a_switch() {
+        let mut tracker = MeetingTracker::default();
+        let zoom = Observation {
+            zoom_meeting_window: true,
+            ..Observation::default()
+        };
+        tracker.observe(&zoom, None, 96_000);
+        tracker.observe(&zoom, None, 100_000);
+        let absent = Observation::default();
+        assert_eq!(tracker.observe(&absent, None, 118_000), None);
+        let teams = Observation {
+            mic_users: vec![mic("ms-teams.exe", true)],
+            ..Observation::default()
+        };
+        assert_eq!(tracker.observe(&teams, None, 117_000), None);
+        assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Zoom));
+        assert_eq!(tracker.confirming_since(), None);
+        assert_eq!(tracker.observe(&teams, None, 118_999), None);
+        assert_eq!(
+            tracker.observe(&teams, None, 119_000),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
+        assert_eq!(tracker.phase(), Phase::Confirming(MeetingApp::Teams));
+    }
+
+    // [MTG-040][MTG-064]
+    #[test]
+    fn clock_rollback_keeps_elapsed_time_when_capture_reads_fail() {
+        let mut tracker = MeetingTracker::default();
+        let active = opened(vec![snap("slack.exe", "active")]);
+        let failed = CaptureSignal::failed();
+        assert!(tracker.slack_capture_active(Some(&active), 20_000));
+        for now in [50_000, 30_000, 60_000] {
+            assert!(tracker.slack_capture_active(Some(&failed), now));
+        }
+        assert!(!tracker.slack_capture_active(Some(&failed), 60_001));
     }
 
     // [MTG-007][MTG-010][MTG-064]
