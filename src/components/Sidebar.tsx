@@ -8,6 +8,7 @@ import { GearIcon, HelpIcon, LogoMark, PlusIcon, SearchIcon } from "./icons";
 
 interface SidebarProps {
   notes: NoteSummary[];
+  loading: boolean;
   selectedId: string | null;
   recordingStatus: RecordingStatus;
   query: string;
@@ -77,7 +78,7 @@ export function Sidebar(props: SidebarProps) {
       </label>
 
       <nav className="note-list" aria-label="ノート一覧">
-        {groups.length === 0 && (
+        {groups.length === 0 && (notes.length > 0 || !props.loading) && (
           <p className="note-list-empty">
             {notes.length === 0 ? "まだノートがありません" : "一致するノートがありません"}
           </p>
