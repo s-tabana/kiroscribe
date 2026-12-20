@@ -311,6 +311,16 @@ pub(crate) fn is_safe_extension_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
 }
 
+pub(crate) fn parse_extension_version(text: &str) -> Option<Vec<u64>> {
+    if text.is_empty() || text.starts_with('.') || text.ends_with('.') || text.contains("..") {
+        return None;
+    }
+    if !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    text.split('.').map(|part| part.parse().ok()).collect()
+}
+
 /// 対象のサイトのホスト名か。`zoom.us` そのものは対象にしない。
 pub fn is_target_host(host: &str) -> bool {
     matches!(
@@ -365,6 +375,26 @@ struct FrameState {
     mic_count: u64,
     connection_count: u64,
     notified_at_ms: i64,
+    /// 定期通知を単調時計で送る版だけ、期限の計算用に受信時刻とは別の起点を持つ。
+    since_ms: Option<i64>,
+}
+
+impl FrameState {
+    fn advance(&mut self, previous: i64, now: i64) {
+        let Some(since) = &mut self.since_ms else {
+            return;
+        };
+        if now < previous {
+            let age = previous.saturating_sub(*since).max(0);
+            *since = now.saturating_sub(age);
+        } else if *since > now {
+            // 調査中の追記を考慮し、次の調査でも未来の通知だけ前回の調査時刻を起点にする。
+            *since = previous;
+        }
+        if *since != self.notified_at_ms && now.saturating_sub(*since) > STALE_MS {
+            self.mic_count = 0;
+        }
+    }
 }
 
 struct ParsedLine {
@@ -431,6 +461,7 @@ impl BrowserSignals {
                         mic_count: 0,
                         connection_count: 0,
                         notified_at_ms: parsed.received_at_ms,
+                        since_ms: None,
                     },
                 );
             }
@@ -441,6 +472,12 @@ impl BrowserSignals {
                 mic_count,
                 connection_count,
             } => {
+                // 再接続後の hello で、受信済みの通知の期限を変えない。
+                let monotonic = process
+                    .hello_version
+                    .as_deref()
+                    .and_then(parse_extension_version)
+                    .is_some_and(|version| version.as_slice() >= &[0, 5, 2]);
                 process.tabs.entry(tab_id).or_default().insert(
                     frame_id,
                     FrameState {
@@ -448,6 +485,7 @@ impl BrowserSignals {
                         mic_count,
                         connection_count,
                         notified_at_ms: parsed.received_at_ms,
+                        since_ms: monotonic.then_some(parsed.received_at_ms),
                     },
                 );
             }
@@ -645,6 +683,7 @@ pub struct BrowserSignalWatcher {
     identity: Option<FileId>,
     offset: u64,
     caught_up: bool,
+    last_poll_ms: Option<i64>,
     signals: BrowserSignals,
 }
 
@@ -663,12 +702,21 @@ impl BrowserSignalWatcher {
             identity: None,
             offset: 0,
             caught_up: false,
+            last_poll_ms: None,
             signals: BrowserSignals::default(),
         }
     }
 
     /// 1 回読む。読めなかったときはファイルを閉じ、位置を進めずに、前の状態のまま次の回にやり直す。
     pub fn poll(&mut self, now_ms: i64, running: &[RunningProcess]) -> BrowserView {
+        // 今回初めて読む通知には、前回からの時計の戻りを適用しない。
+        if let Some(previous) = self.last_poll_ms.replace(now_ms) {
+            for process in self.signals.processes.values_mut() {
+                for frame in process.tabs.values_mut().flat_map(|frames| frames.values_mut()) {
+                    frame.advance(previous, now_ms);
+                }
+            }
+        }
         if !self.caught_up {
             if self.catch_up(now_ms, running).is_ok() {
                 self.caught_up = true;
@@ -1237,5 +1285,119 @@ mod tests {
             "Zen の会議を検出するには、Kiroscribe の拡張機能を入れてください"
         );
         assert!(notices.next(&["notepad.exe"], &empty, || true).is_none());
+    }
+
+    const MIC: &str = r#"{"kind":"mics","tabId":3,"frameId":0,"host":"meet.google.com","micCount":1,"connectionCount":1}"#;
+
+    fn write_signal(dir: &Path, offset: i64, message: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join(SIGNALS_FILE))
+            .unwrap();
+        writeln!(file, "{}", line(&at_ms(offset), message)).unwrap();
+    }
+
+    fn hello(dir: &Path, version: &str) {
+        write_signal(dir, 0, &format!(r#"{{"kind":"hello","version":"{version}"}}"#));
+    }
+
+    fn poll_mic(watcher: &mut BrowserSignalWatcher, offset: i64) -> bool {
+        let now = parse_time(STARTED).unwrap() + offset;
+        !active_tabs(&watcher.poll(now, &[running(7)]), now).is_empty()
+    }
+
+    // [MTG-046][MTG-047]
+    #[test]
+    fn rollback_preserves_notification_age_for_monotonic_heartbeats() {
+        for version in ["0.5.2", "0.5.10", "1.0.0"] {
+            for rollback in [30_000, 600_000] {
+                let dir = tempfile::tempdir().unwrap();
+                hello(dir.path(), version);
+                write_signal(dir.path(), 0, MIC);
+                let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+                assert!(poll_mic(&mut watcher, 50_000));
+                assert!(poll_mic(&mut watcher, 50_000 - rollback));
+                assert!(poll_mic(&mut watcher, 75_000 - rollback));
+                assert!(!poll_mic(&mut watcher, 75_001 - rollback));
+                assert!(!poll_mic(&mut watcher, -2 * rollback));
+            }
+        }
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_keeps_legacy_and_unknown_senders_active_until_their_next_heartbeat() {
+        for version in [None, Some("0.5.1"), Some("0.5.2-beta"), Some("0.4.99")] {
+            for rollback in [30_000, 600_000] {
+                let dir = tempfile::tempdir().unwrap();
+                if let Some(version) = version {
+                    hello(dir.path(), version);
+                }
+                write_signal(dir.path(), 0, MIC);
+                let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+                assert!(poll_mic(&mut watcher, 2_000));
+                hello(dir.path(), "0.5.2");
+                for offset in (2_000 - rollback..5_000).step_by(2_000) {
+                    assert!(poll_mic(&mut watcher, offset));
+                }
+                assert!(poll_mic(&mut watcher, 75_000));
+                assert!(!poll_mic(&mut watcher, 75_001));
+            }
+        }
+    }
+
+    // [MTG-046][MTG-047]
+    #[test]
+    fn rollback_gives_a_new_notification_its_full_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        write_signal(dir.path(), 0, MIC);
+        assert!(poll_mic(&mut watcher, 60_000));
+        write_signal(dir.path(), -540_000, MIC);
+        assert!(poll_mic(&mut watcher, -540_000));
+        assert!(poll_mic(&mut watcher, -465_000));
+        for offset in (-465_000..=-385_000).step_by(5_000) {
+            write_signal(dir.path(), offset, MIC);
+            assert!(poll_mic(&mut watcher, offset));
+        }
+        assert!(poll_mic(&mut watcher, -310_000));
+        assert!(!poll_mic(&mut watcher, -309_999));
+    }
+
+    // [MTG-047]
+    #[test]
+    fn rollback_limits_future_timestamps_but_allows_concurrent_writes() {
+        for (received, deadline) in [(300, 75_300), (600_000, 75_000)] {
+            let dir = tempfile::tempdir().unwrap();
+            hello(dir.path(), "0.5.2");
+            write_signal(dir.path(), received, MIC);
+            let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+            assert!(poll_mic(&mut watcher, 0));
+            assert!(poll_mic(&mut watcher, 2_000));
+            assert!(poll_mic(&mut watcher, deadline));
+            let view = watcher.poll(parse_time(STARTED).unwrap() + deadline + 1, &[running(7)]);
+            let frame = &view.processes[0].tabs[0].frames[0];
+            assert_eq!(frame.notified_at_ms, parse_time(STARTED).unwrap() + received);
+            assert!(active_tabs(&view, parse_time(STARTED).unwrap() + deadline + 1).is_empty());
+        }
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_preserves_age_across_reconnects_and_multiple_clock_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        write_signal(dir.path(), 0, MIC);
+        assert!(poll_mic(&mut watcher, 20_000));
+        hello(dir.path(), "0.5.1");
+        assert!(poll_mic(&mut watcher, -10_000));
+        assert!(poll_mic(&mut watcher, 10_000));
+        assert!(poll_mic(&mut watcher, -590_000));
+        assert!(poll_mic(&mut watcher, -555_000));
+        assert!(!poll_mic(&mut watcher, -554_999));
     }
 }
