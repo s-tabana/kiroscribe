@@ -251,12 +251,17 @@ fn the_empty_note_is_removed_when_recording_cannot_start() {
     assert!(h.events("note-created").is_empty(), "消すノートを、画面の一覧に加えている");
     assert_eq!(h.recording_state(), "idle");
 
+    let deleted = h.events("note-deleted");
+    assert_eq!(deleted.len(), 1);
+    assert!(!deleted[0].as_str().unwrap().is_empty());
+
     // マイクが使えるようになれば、次の会議は録音できる
     std::fs::remove_file(h.fixture.file("mic-error.txt")).unwrap();
     h.meeting(MeetingEvent::started(MeetingApp::Zoom));
     assert_eq!(h.popup()["kind"], "recording");
     assert_eq!(note_ids(&h).len(), 1);
     assert_eq!(h.events("note-created").len(), 1);
+    assert_eq!(h.events("note-deleted"), deleted);
 }
 
 /// 自動検出をオンにした時点で会議中なら、その会議の録音を始める。利用者が録音を止めたあとは、勝手に始め直さない。
