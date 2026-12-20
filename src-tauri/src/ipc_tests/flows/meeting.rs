@@ -1798,7 +1798,7 @@ fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
             h.app.handle(),
             shown.as_ref(),
             None,
-            now,
+            kiroscribe_core::time::Moment::simulated(now, now),
             tracker.end_grace_ms,
         );
         if let Some(ev) = event {
@@ -1898,7 +1898,7 @@ fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
             h.app.handle(),
             shown.as_ref(),
             None,
-            now,
+            kiroscribe_core::time::Moment::simulated(now, now),
             tracker.end_grace_ms,
         );
         if let Some(ev) = event {
@@ -2812,7 +2812,8 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
     h.meeting_at(MeetingEvent::started_capture_only(MeetingApp::Discord), 200_000);
     let upgrade_id = h.popup()["requestId"].as_u64().unwrap();
     h.submit_meeting(MeetingEvent::CaptureOnlyCleared(MeetingApp::Discord));
-    expire_pending_confirm_queued(h.app.handle(), 200_000 + CONFIRM_TIMEOUT_MS);
+    let now = 200_000 + CONFIRM_TIMEOUT_MS;
+    expire_pending_confirm_queued(h.app.handle(), kiroscribe_core::time::Moment::simulated(now, now));
     flush_meeting_queue(&h);
     assert_eq!(h.recording_state(), "recording", "同じ回の CaptureOnlyCleared が先に効く");
     assert_eq!(h.popup()["kind"], "recording");
@@ -2829,7 +2830,8 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
     h.meeting_at(MeetingEvent::started_capture_only(MeetingApp::Discord), 300_000);
     let ended_id = h.popup()["requestId"].as_u64().unwrap();
     h.submit_meeting(MeetingEvent::Ended(MeetingApp::Discord));
-    expire_pending_confirm_queued(h.app.handle(), 300_000 + CONFIRM_TIMEOUT_MS);
+    let now = 300_000 + CONFIRM_TIMEOUT_MS;
+    expire_pending_confirm_queued(h.app.handle(), kiroscribe_core::time::Moment::simulated(now, now));
     flush_meeting_queue(&h);
     assert_eq!(h.popup(), Value::Null);
     let withdrawn = h.debug_log_events("meeting.auto_record.confirm_withdrawn");

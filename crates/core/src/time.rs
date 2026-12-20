@@ -13,7 +13,7 @@ pub fn now_ms() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Moment {
     pub wall_ms: i64,
-    ticks: i64,
+    pub(crate) ticks: i64,
 }
 
 impl Moment {

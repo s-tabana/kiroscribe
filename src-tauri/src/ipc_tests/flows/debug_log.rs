@@ -459,7 +459,7 @@ impl Harness {
     /// 起動し直したときと同じく、保存してある「詳しい記録」の期限を読み込む。
     fn restart_debug_log(&self) {
         let log = self.app.state::<DebugLog>();
-        crate::debug::restore_verbose(&log, &self.state().db(), now_ms());
+        crate::debug::restore_verbose(&log, &self.state().db(), kiroscribe_core::time::Moment::now());
     }
 
     fn save_verbose_until(&self, until: i64) {

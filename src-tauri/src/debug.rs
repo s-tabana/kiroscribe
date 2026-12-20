@@ -31,8 +31,8 @@ pub fn open(data_dir: &Path) -> Option<DebugLog> {
 }
 
 /// 起動時に「詳しい記録」の期限と残り時間を復元する。
-pub fn restore_verbose(log: &DebugLog, db: &Database, now_ms: i64) {
-    let _ = log.restore_verbose(db, now_ms);
+pub fn restore_verbose(log: &DebugLog, db: &Database, now: kiroscribe_core::time::Moment) {
+    let _ = log.restore_verbose(db, now);
 }
 
 /// 会議の検出と同じ間隔で残り時間を保存する。
