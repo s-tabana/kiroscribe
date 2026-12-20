@@ -2104,9 +2104,9 @@ impl Worker {
                     return true;
                 }
             }
+            // 実体の変更で古い資料を消した場合も、一覧を取得する前に反映する。
+            self.emit_changed_counts(generation, Some((*done, *total)));
         }
-        // 実体の変更で古い資料を消した場合も、一覧を取得する前に反映する。
-        self.emit_changed_counts(generation, Some((*done, *total)));
         // 「一部だけ」の表示は件数の通知まで保ち、一覧を調べた結果で更新する。
         if replaced {
             self.clear_scan_result(root);
@@ -2321,11 +2321,15 @@ impl Worker {
                 // 索引の行を、いまの実体から読んだと記録していなければ、フォルダごと調べ直す
                 self.open_file_index();
                 let whole = returned || changed.contains(&root) || !self.is_bound(&root, &place, opened.id());
+                // 個別の変更では最初に削除を反映する。開き直しで照合した件数は読み込み前に知らせる。
                 let handled = if whole {
+                    self.emit_changed_counts(generation, Some((done, total)));
                     false
                 } else {
+                    if self.reopen_pending {
+                        self.emit_changed_counts(generation, None);
+                    }
                     let single: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&root) && *p != &root).collect();
-                    self.emit_changed_counts(generation, None);
                     self.apply_files(&opened, &single, generation)
                 };
                 if self.stale(generation) {
@@ -6085,6 +6089,33 @@ mod tests {
         })));
         worker.apply_changes(BTreeSet::from([file]));
         assert!(ON_CONTENT_READ.take().is_none());
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn count_update_after_partial_progress_and_deletion() {
+        for rescan in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = rebuild_folders(dir.path());
+            let root = PathBuf::from(&folders[0].path);
+            let group = root.join("group");
+            std::fs::create_dir(&group).unwrap();
+            let removed = group.join("old.txt");
+            let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+            // 先頭の 1 件だけを通知した後、残りの進捗を間引く。
+            worker.emit(1, IndexState::Building, (1, 2), true, None);
+            std::fs::write(&removed, "初回版").unwrap();
+            worker.last_emit = Instant::now() + Duration::from_secs(60);
+            assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+            assert_eq!(indexer.status().files, 1);
+            std::fs::remove_dir_all(&group).unwrap();
+            let added = root.join("new.txt");
+            std::fs::write(&added, "初回版").unwrap();
+            let events = folder_notifications(&mut worker);
+            worker.apply_changes(BTreeSet::from([if rescan { group } else { removed }, added]));
+            assert_eq!(events.try_recv().unwrap().files, 1);
+            assert_eq!(indexer.status().files, 2);
+        }
     }
 
     // [IDX-001]
