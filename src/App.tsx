@@ -39,7 +39,7 @@ export function App() {
   const [recordingBusy, setRecordingBusy] = useState(false);
 
   const reportError = useCallback((error: unknown) => setNotice(toNotice(error)), []);
-  const { notes, selectedId, loading, reload, add, update, remove, select } = useNoteList(backend, reportError);
+  const { notes, selectedId, loading, reload, create, update, deleteNote, select } = useNoteList(backend, reportError);
 
   // 検索: タイトルとプレビューは画面でその場で絞り込み（Sidebar）、メモの本文・議事録・文字起こしは本体に問い合わせる。
   // ノートの内容が変わったときも問い合わせ直す
@@ -80,7 +80,6 @@ export function App() {
       setQuery("");
       select(noteId);
       setEnhanceRequestId(enhance ? noteId : null);
-      // 一覧にまだなければ読み直す
       void reload();
     });
     const offCompanionDetail = backend.onOpenCompanionDetail(({ noteId, segmentId }) => {
@@ -101,15 +100,16 @@ export function App() {
 
   const createNote = useCallback(async () => {
     try {
-      const note = await backend.createNote();
-      add(note);
-      setQuery("");
-      select(note.id);
-      setJustCreatedId(note.id);
+      const id = await create();
+      if (id) {
+        setQuery("");
+        setJustCreatedId(id);
+      }
+      return id;
     } catch (err) {
       setNotice(toNotice(err));
     }
-  }, [backend, add, select]);
+  }, [create]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -122,23 +122,21 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [createNote]);
 
-  const deleteNote = async (id: string) => {
+  const confirmDelete = async (id: string) => {
     const ok = await backend.confirm(
       "このノートを削除しますか？\nメモ・文字起こし・議事録もすべて削除され、元に戻せません。",
       "ノートの削除",
     );
     if (!ok) return;
     try {
-      const index = notes.findIndex((note) => note.id === id);
-      await backend.deleteNote(id);
-      remove(id, index);
+      await deleteNote(id);
     } catch (err) {
       setNotice(toNotice(err));
     }
   };
 
   const recording: RecordingControls = useMemo(() => {
-    const run = async (action: () => Promise<RecordingStatus>) => {
+    const run = async (action: () => Promise<RecordingStatus | undefined>) => {
       setRecordingBusy(true);
       try {
         await runRecording(action);
@@ -155,18 +153,14 @@ export function App() {
       // 新しいノートを作って開き、そこで録音を始める（作れなかったら録音しない）
       startInNewNote: () =>
         void run(async () => {
-          const note = await backend.createNote();
-          add(note);
-          setQuery("");
-          select(note.id);
-          setJustCreatedId(note.id);
-          return backend.startRecording(note.id);
+          const id = await createNote();
+          if (id) return backend.startRecording(id);
         }),
       pause: () => void run(() => backend.pauseRecording()),
       resume: () => void run(() => backend.resumeRecording()),
       stop: () => void run(() => backend.stopRecording()),
     };
-  }, [backend, recordingStatus, recordingBusy, runRecording, add, select]);
+  }, [backend, recordingStatus, recordingBusy, runRecording, createNote]);
 
   return (
     <div className="app">
@@ -224,7 +218,7 @@ export function App() {
             autoFocusTitle={selectedId === justCreatedId}
             recording={recording}
             onChanged={update}
-            onDelete={(id) => void deleteNote(id)}
+            onDelete={(id) => void confirmDelete(id)}
             onOpenNote={select}
             onOpenSettings={() => setSettingsOpen(true)}
             dialogOpen={settingsOpen || helpTab !== null}

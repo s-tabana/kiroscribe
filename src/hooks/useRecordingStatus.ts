@@ -37,10 +37,10 @@ export function useRecordingController(backend: Backend) {
     };
   }, [backend]);
   // 操作中に通知が届いたら、遅れた操作の応答で上書きしない。
-  const run = useCallback(async (action: () => Promise<RecordingStatus>) => {
+  const run = useCallback(async (action: () => Promise<RecordingStatus | undefined>) => {
     const before = notifications.current;
     const next = await action();
-    if (before === notifications.current) {
+    if (next && before === notifications.current) {
       latest.current++;
       setStatus(next);
     }
