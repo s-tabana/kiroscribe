@@ -473,6 +473,8 @@ pub struct Root {
 impl Root {
     /// 探すフォルダを開く。フォルダがない・フォルダそのものがリンク・フォルダでないときはエラー。
     pub fn open(path: &Path) -> io::Result<Root> {
+        #[cfg(test)]
+        super::fault::open_folder()?;
         let (dir, id, real) = sys::open_root(path)?;
         let born = dir
             .metadata()
