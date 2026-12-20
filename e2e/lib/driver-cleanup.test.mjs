@@ -12,8 +12,17 @@ function alive(pid) {
   try {
     return !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
     return false;
+  }
+}
+
+function killRemaining(pid) {
+  if (!alive(pid)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
   }
 }
 
@@ -36,9 +45,9 @@ async function launch(t, options = {}, args = []) {
   const pids = () => fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split(/\s+/).map(Number) : [];
   const testPid = () => Number(fs.readFileSync(marker, "utf8"));
   t.after(() => {
-    if (args.length && fs.existsSync(marker) && alive(testPid())) process.kill(testPid(), "SIGKILL");
+    if (args.length && fs.existsSync(marker)) killRemaining(testPid());
     runner.kill("SIGKILL");
-    for (const pid of pids()) if (alive(pid)) process.kill(pid, "SIGKILL");
+    for (const pid of pids()) killRemaining(pid);
     fs.rmSync(dir, { recursive: true, force: true });
   });
   for (let i = 0; i < 500 && !fs.existsSync(marker) && runner.exitCode === null && !runner.signalCode; i++) await delay(20);
