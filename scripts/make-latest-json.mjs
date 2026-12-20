@@ -19,6 +19,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
+import { trimBlankLines } from "./lib/notes.mjs";
 import { parseSignature } from "./lib/minisign.mjs";
 
 const USAGE =
@@ -79,7 +80,7 @@ export function buildLatestJson({ version, installer, signature, notes, repo, pu
 
   return {
     version: cleanVersion,
-    notes: String(notes ?? "").replace(/\r\n/g, "\n").trim(),
+    notes: trimBlankLines(String(notes ?? "").split(/\r\n?|\n/)),
     pub_date: date,
     platforms: {
       [WINDOWS_TARGET]: {

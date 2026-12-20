@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::audio::capture::{AudioDevice, OpenedSource};
 use crate::error::{CoreError, Result};
 use crate::recorder::AudioFrame;
-use crate::time::now_ms;
+use crate::time::Moment;
 use crate::transcript::Speaker;
 
 /// 合成音のサンプルレート（実際のデバイスと同じく、16kHz への変換を通す）
@@ -210,7 +210,7 @@ impl Drop for MockCapture {
 fn run(mut signal: Signal, tx: Sender<AudioFrame>, stop: Arc<AtomicBool>) {
     let frame_len = (signal.sample_rate as u64 * FRAME_MS / 1000) as usize;
     let started = Instant::now();
-    let started_ms = now_ms();
+    let started_ms = Moment::now();
     let mut sent: u64 = 0;
     while !stop.load(Ordering::SeqCst) {
         // 遅れたぶんはまとめて送る（時刻は、その音声が本来届いたはずの時刻にする）
@@ -218,7 +218,7 @@ fn run(mut signal: Signal, tx: Sender<AudioFrame>, stop: Arc<AtomicBool>) {
         while sent < due {
             sent += 1;
             let frame = AudioFrame {
-                captured_at: started_ms + (sent * FRAME_MS) as i64,
+                captured_at: started_ms.offset((sent * FRAME_MS) as i64),
                 samples: signal.next(frame_len),
             };
             if tx.send(frame).is_err() {
@@ -390,7 +390,7 @@ mod tests {
             looped: true,
             position: 0,
         };
-        let before = now_ms();
+        let before = Moment::now();
         let thread = std::thread::spawn({
             let stop = stop.clone();
             move || run(signal, tx, stop)
@@ -406,8 +406,8 @@ mod tests {
         assert!((15..=30).contains(&frames.len()), "約 0.25 秒ぶん: {}", frames.len());
         assert!(frames.iter().all(|f| f.samples.len() == 160));
         for pair in frames.windows(2) {
-            assert_eq!(pair[1].captured_at - pair[0].captured_at, FRAME_MS as i64);
+            assert_eq!(pair[1].captured_at.since(pair[0].captured_at), FRAME_MS as i64);
         }
-        assert!((frames[0].captured_at - before - FRAME_MS as i64).abs() < 100);
+        assert!((frames[0].captured_at.since(before) - FRAME_MS as i64).abs() < 100);
     }
 }

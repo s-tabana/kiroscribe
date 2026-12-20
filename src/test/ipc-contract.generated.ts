@@ -96,6 +96,9 @@ export const called = {
   getPopupState: [
     [],
   ] satisfies Called<"getPopupState">[],
+  getRecordingCheckRemaining: [
+    ["…",0],
+  ] satisfies Called<"getRecordingCheckRemaining">[],
   getRecordingStatus: [
     [],
   ] satisfies Called<"getRecordingStatus">[],
@@ -169,8 +172,8 @@ export const called = {
     [],
   ] satisfies Called<"resumeRecording">[],
   saveSettings: [
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"}],
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"}],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
   ] satisfies Called<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -298,6 +301,10 @@ export const returned = {
     {"app":"…","kind":"stopped","noteId":"…","title":"…"},
     {"app":"…","kind":"stoppedUnanswered","noteId":"…","title":"…"},
   ] satisfies Returned<"getPopupState">[],
+  getRecordingCheckRemaining: [
+    0,
+    null,
+  ] satisfies Returned<"getRecordingCheckRemaining">[],
   getRecordingStatus: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
     {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},
@@ -452,6 +459,9 @@ export const emitted = {
   onNoteCreated: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Emitted<"onNoteCreated">[],
+  onNoteDeleted: [
+    "…",
+  ] satisfies Emitted<"onNoteDeleted">[],
   onOpenCompanionDetail: [
     {"noteId":"…","segmentId":0},
   ] satisfies Emitted<"onOpenCompanionDetail">[],

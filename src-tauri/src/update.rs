@@ -15,6 +15,7 @@ use kiroscribe_core::debug_log::{
     UpdatePostponeReason,
 };
 use kiroscribe_core::error::{extract_os_error, IoErrorKind};
+use kiroscribe_core::help::trim_release_body;
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::Database;
@@ -424,14 +425,16 @@ fn emit_status(app: &AppHandle, status: &UpdateStatus) {
     let _ = app.emit(EVENT_UPDATE_STATUS, status.clone());
 }
 
+fn update_notes(body: Option<&str>) -> Option<String> {
+    body.map(trim_release_body)
+        .filter(|body| !body.is_empty())
+        .map(str::to_owned)
+}
+
 fn describe(update: &Update) -> AvailableUpdate {
     AvailableUpdate {
         version: update.version.clone(),
-        notes: update
-            .body
-            .as_ref()
-            .map(|body| body.trim().to_string())
-            .filter(|body| !body.is_empty()),
+        notes: update_notes(update.body.as_deref()),
         published_at: update.date.map(|date| date.unix_timestamp() * 1000),
     }
 }
@@ -677,6 +680,9 @@ pub(crate) async fn auto_update_step(app: &AppHandle) {
         emit_status(app, &status);
     }
 
+    if state.lock().downloaded() {
+        background::wait_for_settings(app).await;
+    }
     // インストーラを起動する直前の状態で判定する（ダウンロード中に録音が始まった・ウィンドウを開いた等）
     let (input, version) = auto_install_input(app).await;
     log_auto_decision(app, &input, version.as_deref());
@@ -911,6 +917,7 @@ async fn download_and_install(app: &AppHandle, update: &Update, package: Option<
         })?,
     };
 
+    background::wait_for_settings(app).await;
     // ダウンロード中に会議を検出して録音が始まっていたら、その録音を止めない
     if let Err((reason, err)) = ensure_can_update(app).await {
         crate::debug::record(
@@ -1168,6 +1175,17 @@ mod tests {
             let outcome = self.record_check(id, found, now_ms);
             assert!(outcome.recorded);
             outcome.status
+        }
+    }
+
+    #[test]
+    fn update_notes_preserve_indentation_and_trim_blank_lines() {
+        for notes in ["  - 更新\n  - 修正", "    code  "] {
+            let body = format!(" \r\n{notes}\r\n\t");
+            assert_eq!(update_notes(Some(&body)).as_deref(), Some(notes));
+        }
+        for body in [None, Some(""), Some(" \t\n　")] {
+            assert_eq!(update_notes(body), None);
         }
     }
 

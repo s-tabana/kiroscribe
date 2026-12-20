@@ -68,6 +68,7 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "resume_recording",
     "stop_recording",
     "answer_recording_check",
+    "get_recording_check_remaining",
     "answer_meeting_confirm",
     "enhance_note",
     "cancel_ai",
@@ -1115,6 +1116,9 @@ pub enum LogEvent {
         had_panic: bool,
         had_session_ending: bool,
     },
+    TraySaveFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     SettingsMigrationFailed {
         diagnostic: ErrorDiagnostic,
     },
@@ -1590,6 +1594,7 @@ impl LogEvent {
             | Self::AppPanic { .. }
             | Self::AppPreviousExitMissing { .. }
             | Self::SettingsMigrationFailed { .. }
+            | Self::TraySaveFailed { .. }
             | Self::LogSubmitFailed { .. }
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
@@ -1640,6 +1645,7 @@ impl LogEvent {
             Self::AppPanic { .. } => "app.panic",
             Self::AppPreviousExitMissing { .. } => "app.previous_exit_missing",
             Self::SettingsMigrationFailed { .. } => "settings.migration_failed",
+            Self::TraySaveFailed { .. } => "settings.tray_save_failed",
             Self::LogFileFull => "log.file.full",
             Self::LogVerboseStarted { .. } => "log.verbose.started",
             Self::LogVerboseStopped => "log.verbose.stopped",
@@ -1845,7 +1851,7 @@ impl LogEvent {
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
             }
-            Self::SettingsMigrationFailed { diagnostic } => {
+            Self::SettingsMigrationFailed { diagnostic } | Self::TraySaveFailed { diagnostic } => {
                 insert_diagnostic(&mut fields, "kind", diagnostic);
             }
             Self::LogFileFull | Self::LogBundleSaving => {}
@@ -2510,6 +2516,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "app.panic"
             | "app.previous_exit_missing"
             | "settings.migration_failed"
+            | "settings.tray_save_failed"
             | "log.file.full"
             | "log.verbose.started"
             | "log.verbose.stopped"
@@ -2697,7 +2704,7 @@ fn validate_event_fields(
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
         }
-        "settings.migration_failed" => {
+        "settings.migration_failed" | "settings.tray_save_failed" => {
             copy_diagnostic(raw, &mut out, "kind");
         }
         "log.file.full" | "log.bundle.saving" | "ui.invalid-event-name" => {}
@@ -4393,6 +4400,7 @@ mod tests {
                 had_session_ending: false,
             },
             LogEvent::SettingsMigrationFailed { diagnostic: diag },
+            LogEvent::TraySaveFailed { diagnostic: diag },
             LogEvent::LogFileFull,
             LogEvent::LogVerboseStarted {
                 until_ms: Some(1_700_000_000_000),
@@ -4718,6 +4726,7 @@ mod tests {
                 LogEvent::AppPanic { .. } => "AppPanic",
                 LogEvent::AppPreviousExitMissing { .. } => "AppPreviousExitMissing",
                 LogEvent::SettingsMigrationFailed { .. } => "SettingsMigrationFailed",
+                LogEvent::TraySaveFailed { .. } => "TraySaveFailed",
                 LogEvent::LogFileFull => "LogFileFull",
                 LogEvent::LogVerboseStarted { .. } => "LogVerboseStarted",
                 LogEvent::LogVerboseStopped => "LogVerboseStopped",

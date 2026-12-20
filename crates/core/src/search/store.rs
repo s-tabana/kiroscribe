@@ -229,7 +229,7 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
         None => epochs.push((key, 1)),
     }
     #[cfg(all(test, unix))]
-    if test_hooks::DENY_REMOVAL_ONCE.take() {
+    if test_hooks::DENY_REMOVAL_ONCE.take() || test_hooks::DENY_REMOVAL.get() {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     let mut result = Ok(());
@@ -250,6 +250,8 @@ pub fn remove_index_files(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod test_hooks {
     thread_local! {
+        #[cfg(unix)]
+        pub(crate) static DENY_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(unix)]
         pub(crate) static DENY_REMOVAL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static OPEN_WAITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -622,6 +624,15 @@ impl SearchIndex {
     }
 
     pub(super) fn count_folder_excluding<'a>(&self, folder: &Path, excluded: impl IntoIterator<Item = &'a Path>) -> Result<usize> {
+        // 除外がなければ path を参照せず、docs_folder の索引だけで行を数える。
+        let mut excluded = excluded.into_iter().peekable();
+        if excluded.peek().is_none() {
+            return Ok(self.conn.query_row(
+                "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)",
+                [folder.to_string_lossy()],
+                |row| row.get::<_, i64>(0),
+            )? as usize);
+        }
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)
              AND path NOT IN (SELECT value FROM json_each(?2))",
@@ -1391,6 +1402,23 @@ mod tests {
         index.unbind(folder).unwrap();
         assert!(index.search(&terms(&["経費"]), 8).unwrap().is_empty(), "記録を外すと、検索に出さない");
         assert_eq!(index.stored_rows(folder).unwrap(), 1, "行は残る（あとで消す）");
+    }
+
+    // [IDX-001][IDX-035]
+    #[test]
+    fn folder_update_counts_only_bound_and_included_files() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let folder = Path::new("/r");
+        bound(&index, "/r");
+        for path in ["/r/a.txt", "/r/b.txt"] {
+            index.upsert(folder, &entry(path, 1), &content(None, "資料")).unwrap();
+        }
+        let excluded = [Path::new("/r/a.txt"), Path::new("/r/other.txt")];
+        assert_eq!(index.count_folder(folder).unwrap(), 2);
+        assert_eq!(index.count_folder_excluding(folder, excluded).unwrap(), 1);
+        index.unbind(folder).unwrap();
+        assert_eq!(index.count_folder(folder).unwrap(), 0);
+        assert_eq!(index.count_folder_excluding(folder, excluded).unwrap(), 0);
     }
 
     /// 消去待ちの索引からは検索しない。記録のファイルが残っていれば、別のプロセス（起動し直したあと）でも検索しない。

@@ -380,7 +380,11 @@ fn mock_app_with_index_dir(
             "dangerousInsecureTransportProtocol": true,
         }),
     );
-    let builder = mock_builder().plugin(tauri_plugin_updater::Builder::new().build());
+    // 模擬サーバーで、更新の確認とダウンロードもアプリの要求として数える。
+    let updater = tauri_plugin_updater::Builder::new()
+        .header("user-agent", concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")))
+        .expect("更新テスト用の User-Agent が不正です");
+    let builder = mock_builder().plugin(updater.build());
     let app = crate::register_commands(builder)
         .build(context)
         .expect("模擬のアプリを作れません");
@@ -390,7 +394,10 @@ fn mock_app_with_index_dir(
     app.manage(crate::lifecycle::LifecycleState::default());
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
-    app.manage(kiroscribe_core::debug_log::DebugLog::open(debug_log_dir()).expect("デバッグ用のログを用意できません"));
+    app.manage(
+        kiroscribe_core::debug_log::DebugLog::open_with_clock(debug_log_dir(), log_time)
+            .expect("デバッグ用のログを用意できません"),
+    );
     // 資料の索引は、テストごとのフォルダに作る（相棒がオフのまま始める）
     crate::companion::setup(app.handle(), index_dir, &kiroscribe_core::settings::Settings { companion: false, ..Default::default() }, Vec::new());
     let window = WebviewWindowBuilder::new(&app, MAIN_LABEL, Default::default())
@@ -428,6 +435,13 @@ fn uuid_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!("{}-{}-{}", std::process::id(), kiroscribe_core::time::now_ms(), NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
+// 期限をミリ秒単位で照合するため、両方の時計を同じ量だけ進める。
+fn log_time() -> kiroscribe_core::time::Moment {
+    use kiroscribe_core::time::Moment;
+    let ms = Moment::now().since(Moment::simulated(0, 0));
+    Moment::simulated(ms, ms)
 }
 
 /// 模擬のアプリごとの、デバッグ用のログのフォルダ（テストの実行ファイルの隣、target の中）。

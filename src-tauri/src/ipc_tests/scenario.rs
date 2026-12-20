@@ -64,7 +64,11 @@ impl Session {
         })
     }
 
-    fn ok(&mut self, command: &str, args: Value) -> Value {
+    fn ok(&mut self, command: &str, mut args: Value) -> Value {
+        // 型の見本には、画面が自動録音を変えずに保存するときの省略可能な引数も含める。
+        if command == "save_settings" {
+            args.as_object_mut().unwrap().entry("autoRecordChanged").or_insert(json!(false));
+        }
         self.call(command, args)
             .unwrap_or_else(|err| panic!("{command} が失敗しました: {err}"))
     }
@@ -491,11 +495,27 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(events_named(&events, "open-settings").len(), 1);
     assert_eq!(s.ok("close_popup", json!({})), Value::Null);
 
-    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
     let meeting_handle = s.window.app_handle().clone();
     let meeting_event = |event: kiroscribe_core::meetings::MeetingEvent| {
         crate::meeting_watch::submit(&meeting_handle, event);
     };
+    // ---- 自動録音を開始できずに消したノートの通知 [MTG-015][IPC-005] ----
+    std::fs::write(fixture.file("mic-error.txt"), "マイクが見つかりません").unwrap();
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::started(
+        kiroscribe_core::meetings::MeetingApp::Teams,
+    ));
+    assert_eq!(s.wait_for_popup("error")["app"], "Teams");
+    let deleted = events_named(&events, "note-deleted");
+    assert_eq!(deleted.len(), 1);
+    assert!(!deleted[0].as_str().unwrap().is_empty());
+    assert_ne!(deleted[0], meeting_note);
+    std::fs::remove_file(fixture.file("mic-error.txt")).unwrap();
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::Ended(
+        kiroscribe_core::meetings::MeetingApp::Teams,
+    ));
+    assert_eq!(s.ok("close_popup", json!({})), Value::Null);
+
+    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
     meeting_event(kiroscribe_core::meetings::MeetingEvent::started_capture_only(
         kiroscribe_core::meetings::MeetingApp::Discord,
     ));
@@ -540,8 +560,11 @@ fn ipc_contract_matches_the_frontend() {
     check_at(61);
     let asked = s.wait_for_popup("confirmEnd");
     assert_eq!(asked["noteId"], long.as_str());
+    let question = json!({ "noteId": long, "deadline": asked["deadline"] });
+    assert_eq!(s.ok("get_recording_check_remaining", question.clone()), json!(120_000));
     let answer = json!({ "noteId": long, "deadline": asked["deadline"], "keep": true });
     assert_eq!(s.ok("answer_recording_check", answer), Value::Null);
+    assert_eq!(s.ok("get_recording_check_remaining", question), Value::Null);
     check_at(31);
     let asked = s.wait_for_popup("confirmEnd");
     check_at(34);

@@ -1,3 +1,4 @@
+import { elapsedMs } from "./elapsed";
 import type { Backend, Unsubscribe } from "./backend";
 import { toSummary } from "./notes";
 import {
@@ -46,7 +47,6 @@ import {
 import { emptyMeetingSignals } from "./meetingSignals";
 import { version as packageVersion } from "../../package.json";
 import bundledGuide from "../../docs/guide.md?raw";
-import bundledChangelog from "../../CHANGELOG.md?raw";
 
 /** テスト用に AI の応答の進み具合を差し替えるときの引数 */
 export interface StreamContext {
@@ -131,6 +131,7 @@ export interface MemoryBackend extends Backend {
   emitError(noteId: string, message: string): void;
   /** 会議の自動検出を再現する（テスト・プレビュー用） */
   simulateMeetingNote(title: string): Note;
+  simulateMeetingNoteDeletion(id: string): Promise<void>;
   /** タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする */
   toggleAutoRecordFromTray(): Promise<void>;
   requestOpenNote(request: OpenNoteRequest): void;
@@ -150,7 +151,7 @@ export interface MemoryBackend extends Backend {
   /** writeDebugLog で書いた出来事（テスト用） */
   readonly debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[];
 
-  /** ヘルプの内容を差し替える（既定はリポジトリの docs/guide.md と CHANGELOG.md） */
+  /** ヘルプの内容を差し替える（既定はリポジトリの docs/guide.md のみ） */
   setHelpContent(content: { guide?: string; releases?: ReleaseNote[] }): void;
   /** ヘルプの出どころを切り替える。cache / bundled は「取得できなかった」状態の再現 */
   setHelpSource(source: ContentSource): void;
@@ -239,37 +240,6 @@ function demoAnswer(question: string): string {
   return "この会議では、その点について具体的な話は出ていませんでした。";
 }
 
-/** CHANGELOG.md を「## バージョン (日付)」の節ごとに分ける（Rust 側 parse_changelog の簡易版） */
-function parseChangelog(markdown: string): ReleaseNote[] {
-  const releases: ReleaseNote[] = [];
-  let current: { note: ReleaseNote; lines: string[] } | null = null;
-  const finish = () => {
-    if (current) releases.push({ ...current.note, body: current.lines.join("\n").trim() });
-    current = null;
-  };
-  for (const line of markdown.split("\n")) {
-    if (!line.startsWith("## ")) {
-      current?.lines.push(line);
-      continue;
-    }
-    finish();
-    const heading = /^## v?(\d[\w.+-]*)\s*[(（]?([^)）]*)[)）]?\s*$/.exec(line);
-    if (!heading) continue;
-    const [, version, date] = heading;
-    const note: ReleaseNote = {
-      tagName: `v${version}`,
-      version,
-      name: `v${version}`,
-      publishedAt: date.trim() || null,
-      body: "",
-      htmlUrl: null,
-    };
-    current = { note, lines: [] };
-  }
-  finish();
-  return releases;
-}
-
 /** 0.2.0 → 0.3.0（プレビューで「新しい版がある」状態を作るため） */
 function nextMinorVersion(version: string): string {
   const [major, minor] = version.split(".").map((part) => Number.parseInt(part, 10) || 0);
@@ -321,6 +291,10 @@ function demoMeetingSignals(): MeetingSignalStatus {
 
 export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend {
   const now = options.now ?? (() => Date.now());
+  const ticks = options.now ?? (() => Math.floor(performance.now()));
+  let started = 0;
+  const clockOrigin = now() - ticks();
+  let answerUntil = 0;
   const notes = new Map<string, Note>();
   const segments = new Map<string, Segment[]>();
   const breaks = new Map<string, TranscriptBreak[]>();
@@ -373,6 +347,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let chatId = 0;
   let lastCopied: string | null = null;
   const noteCreatedEvents = new Emitter<Note>();
+  const noteDeletedEvents = new Emitter<string>();
   const openNoteEvents = new Emitter<OpenNoteRequest>();
   const openCompanionDetailEvents = new Emitter<OpenCompanionDetailRequest>();
   const openSettingsEvents = new Emitter<void>();
@@ -386,12 +361,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const recordingCheckAnswers: { noteId: string; deadline: number; keep: boolean }[] = [];
   const meetingConfirmAnswers: { requestId: number; record: boolean }[] = [];
   let lastSaved: { fileName: string; markdown: string } | null = null;
-  let verboseUntil: number | null = null;
+  let verboseEnd: number | null = null;
   const debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[] = [];
 
   let appVersion = options.version ?? packageVersion;
   let helpGuide: string = bundledGuide;
-  let helpReleases: ReleaseNote[] = parseChangelog(bundledChangelog);
+  let helpReleases: ReleaseNote[] | null = null;
   let helpSource: ContentSource = "network";
   let helpFetchedAt: number | null = null;
   const openedUrls: string[] = [];
@@ -544,10 +519,19 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     if (!note) throw `ノートが見つかりません: ${id}`;
     return note;
   };
+  const recordingStatus = () => {
+    const since = now() - (ticks() - started);
+    if (recording.runningSince !== null && Math.abs(since - recording.runningSince) > 16) {
+      return { ...recording, runningSince: since };
+    }
+    return { ...recording };
+  };
   const setRecording = (next: RecordingStatus) => {
+    if (next.state === "recording" && recording.state !== "recording") started = ticks();
     recording = next;
-    statusEvents.emit({ ...next });
-    return { ...next };
+    recording = recordingStatus();
+    statusEvents.emit({ ...recording });
+    return { ...recording };
   };
 
   const addSegment = (noteId: string, speaker: Speaker, text: string): Segment => {
@@ -710,13 +694,14 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   return {
     isPreview: true,
     async listNotes() {
-      return [...notes.values()].sort((a, b) => b.createdAt - a.createdAt).map(toSummary);
+      return [...notes.values()].reverse().sort((a, b) => b.createdAt - a.createdAt).map(toSummary);
     },
     async searchNotes(query) {
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
       const contains = (text: string | null) => !!text && text.toLowerCase().includes(needle);
       return [...notes.values()]
+        .reverse()
         .sort((a, b) => b.createdAt - a.createdAt)
         .filter(
           (note) =>
@@ -754,7 +739,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         userNotes: patch.userNotes ?? note.userNotes,
         enhancedNotes: clearsMinutes ? null : (patch.enhancedNotes ?? note.enhancedNotes),
         enhancedAt: clearsMinutes ? null : note.enhancedAt,
-        updatedAt: Math.max(now(), note.updatedAt),
+        updatedAt: Math.max(now(), note.updatedAt + 1),
       };
       notes.set(id, updated);
       return { ...updated };
@@ -769,7 +754,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     async getSettings() {
       return { ...settings };
     },
-    async saveSettings(next) {
+    async saveSettings(next, autoRecordChanged = true) {
       const companionBefore = settings.companion;
       let normalizedUrl = "";
       let model = next.transcriptionModel.trim();
@@ -787,6 +772,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       }
       settings = {
         ...next,
+        autoRecordMeetings: autoRecordChanged ? next.autoRecordMeetings : settings.autoRecordMeetings,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
         transcriptionBaseUrl: normalizedUrl,
         transcriptionModel: model,
@@ -978,12 +964,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return [...(breaks.get(noteId) ?? [])];
     },
     async getRecordingStatus() {
-      return { ...recording };
+      return recordingStatus();
     },
     async startRecording(noteId) {
       // 確かめる順と文は、本体（Rust 側の start_for_note）に合わせる
       if (recording.state === "recording" || recording.state === "paused") {
-        if (recording.noteId === noteId) return { ...recording };
+        if (recording.noteId === noteId) return recordingStatus();
         throw "別のノートで録音中です。先にそちらの録音を停止してください";
       }
       if (recording.state === "finishing") {
@@ -1033,7 +1019,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return setRecording({
         ...recording,
         state: "paused",
-        elapsedMs: recording.elapsedMs + (now() - (recording.runningSince ?? now())),
+        elapsedMs: elapsedMs({ ...recording, runningSince: started }, ticks()),
         runningSince: null,
       });
     },
@@ -1059,7 +1045,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       autoInstall();
       return stopped;
     },
-    onRecordingStatus: (cb) => statusEvents.on(cb),
+    onRecordingStatus(cb, onReady) {
+      const off = statusEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onSegment(cb, onReady) {
       const off = segmentEvents.on(cb);
       if (onReady) queueMicrotask(onReady);
@@ -1068,11 +1058,24 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     onTranscriptBreak: (cb) => breakEvents.on(cb),
     onLevel: (cb) => levelEvents.on(cb),
     onRecordingError: (cb) => errorEvents.on(cb),
-    onNoteCreated: (cb) => noteCreatedEvents.on(cb),
+    onNoteCreated(cb, onReady) {
+      const off = noteCreatedEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
+    onNoteDeleted(cb, onReady) {
+      const off = noteDeletedEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onOpenNote: (cb) => openNoteEvents.on(cb),
     onOpenSettings: (cb) => openSettingsEvents.on(() => cb()),
     async getPopupState() {
       return popup;
+    },
+    async getRecordingCheckRemaining(noteId, deadline) {
+      if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
+      return Math.max(0, answerUntil - ticks());
     },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {
@@ -1142,10 +1145,18 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       noteCreatedEvents.emit({ ...note });
       return { ...note };
     },
+    async simulateMeetingNoteDeletion(id) {
+      await this.deleteNote(id);
+      noteDeletedEvents.emit(id);
+    },
     requestOpenNote(request) {
       openNoteEvents.emit(request);
     },
     setPopup(payload) {
+      if (payload?.kind === "confirmEnd" &&
+          (popup?.kind !== "confirmEnd" || popup.noteId !== payload.noteId || popup.deadline !== payload.deadline)) {
+        answerUntil = payload.deadline - clockOrigin;
+      }
       popup = payload;
       if (payload) popupEvents.emit(payload);
     },
@@ -1164,12 +1175,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         await streamText("enhance", noteId, text, (delta) => enhanceEvents.emit({ noteId, delta }), signal);
         const [first, ...rest] = text.split("\n");
         const t = now();
+        const current = find(noteId);
         const updated: Note = {
-          ...find(noteId),
-          title: note.title.trim() ? note.title : first.replace(/^#\s*/, ""),
+          ...current,
+          title: current.title.trim() ? current.title : first.replace(/^#\s*/, ""),
           enhancedNotes: rest.join("\n").trim(),
           enhancedAt: t,
-          updatedAt: Math.max(t, note.updatedAt),
+          updatedAt: Math.max(t, current.updatedAt + 1),
         };
         notes.set(noteId, updated);
         return { ...updated };
@@ -1222,12 +1234,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async getDebugLogStatus() {
       // 本体と同じく、期限が過ぎたらオフに戻す
-      if (verboseUntil !== null && verboseUntil <= now()) verboseUntil = null;
-      return { verboseUntil };
+      const current = ticks();
+      if (verboseEnd !== null && verboseEnd <= current) verboseEnd = null;
+      return { verboseUntil: verboseEnd === null ? null : now() + (verboseEnd - current) };
     },
     async setDebugVerbose(enabled) {
-      verboseUntil = enabled ? now() + DEBUG_VERBOSE_MS : null;
-      return { verboseUntil };
+      verboseEnd = enabled ? ticks() + DEBUG_VERBOSE_MS : null;
+      return { verboseUntil: enabled ? now() + DEBUG_VERBOSE_MS : null };
     },
     async writeDebugLog(level, event, fields) {
       debugLog.push({ level, event, fields });
@@ -1270,7 +1283,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return { markdown: helpGuide, ...helpMeta() };
     },
     async getReleaseNotes() {
-      return { releases: helpReleases.map((r) => ({ ...r })), ...helpMeta() };
+      const { source, fetchedAt } = helpMeta();
+      if (source === "bundled" || helpReleases === null) {
+        return { releases: [], source: "unavailable", fetchedAt: null };
+      }
+      return { releases: helpReleases.map((r) => ({ ...r })), source, fetchedAt };
     },
     async openExternal(url) {
       if (!/^https:\/\//i.test(url)) throw "このリンクは開けません（https:// で始まるリンクだけを開けます）";
@@ -1336,7 +1353,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return version;
     },
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
-    onSettingsChanged: (cb) => settingsEvents.on(cb),
+    onSettingsChanged: async (cb) => settingsEvents.on(cb),
     async toggleAutoRecordFromTray() {
       settings = { ...settings, autoRecordMeetings: !settings.autoRecordMeetings };
       settingsEvents.emit({ ...settings });

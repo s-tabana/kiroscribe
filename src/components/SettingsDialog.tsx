@@ -57,12 +57,46 @@ const LANGUAGES = [
   { value: "auto", label: "自動判定" },
 ];
 
+// 保存失敗の理由は、いずれかの画面で表示するまで保持する。
+type SaveError = { kind: "error"; text: string };
+const unseenErrors = new WeakMap<Backend, SaveError>();
+const pendingWrites = new WeakMap<Backend, Promise<unknown>>();
+
+async function trackWrite<T>(backend: Backend, write: Promise<T>): Promise<T> {
+  pendingWrites.set(backend, write);
+  try {
+    return await write;
+  } catch (err) {
+    unseenErrors.set(backend, { kind: "error", text: errorMessage(err) });
+    throw err;
+  } finally {
+    if (pendingWrites.get(backend) === write) pendingWrites.delete(backend);
+  }
+}
+
+function mergeSavedSettings(sent: Settings, stored: Settings, shown: Settings, trayChanged: boolean): Settings {
+  const result = { ...stored };
+  const keepEdit = <K extends keyof Settings>(key: K) => {
+    if (shown[key] !== sent[key]) result[key] = shown[key];
+  };
+  (Object.keys(sent) as (keyof Settings)[]).forEach(keepEdit);
+  if (shown.transcriptionProvider !== sent.transcriptionProvider) result.transcriptionModel = shown.transcriptionModel;
+  if (trayChanged) result.autoRecordMeetings = shown.autoRecordMeetings;
+  return result;
+}
+
 export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const backend = useBackend();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [keys, setKeys] = useState<ApiKeyStatus | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [saving, setSaving] = useState<"settings" | "apiKey" | null>(null);
+  const [previousWrite] = useState(() => pendingWrites.get(backend));
+  const [saving, setSaving] = useState<"settings" | "apiKey" | null>(previousWrite ? "settings" : null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    if (message && unseenErrors.get(backend) === message) unseenErrors.delete(backend);
+  }, [backend, message]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
@@ -77,47 +111,109 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
 
   /** 読み直し中のタスクトレイからの変更を検出する。 */
   const saved = useRef<Settings | null>(null);
+  const editedAuto = useRef(false);
+  const reloading = useRef(false);
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
   const rememberSavedSettings = useCallback((stored: Settings) => {
     saved.current = stored;
     setSavedSettings(stored);
   }, []);
   /** 接続先を切り替えても、編集中のモデル名を接続先ごとに保つ */
-  const modelDrafts = useRef<Record<TranscriptionProvider, string>>({
-    openai: TRANSCRIPTION_MODEL,
-    openrouter: DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
-    custom: "",
-  });
+  const modelDrafts = useRef<Partial<Record<TranscriptionProvider, string>>>({});
 
   useEffect(() => {
-    Promise.all([backend.getSettings(), backend.getApiKeyStatus()])
-      .then(([s, k]) => {
-        rememberSavedSettings(s);
-        modelDrafts.current = {
-          openai: TRANSCRIPTION_MODEL,
-          openrouter:
-            s.transcriptionProvider === "openrouter"
-              ? s.transcriptionModel
-              : DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
-          custom: s.transcriptionProvider === "custom" ? s.transcriptionModel : "",
-        };
-        setSettings(s);
-        setKeys((current) => current ?? k);
-      })
-      .catch((err) => setMessage({ kind: "error", text: errorMessage(err) }));
-  }, [backend, rememberSavedSettings]);
+    mounted.current = true;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    let trayAutoRecord: boolean | undefined;
 
-  // タスクトレイから変更した自動録音の設定だけを反映する。
-  useEffect(
-    () =>
-      backend.onSettingsChanged((next) => {
+    const load = async () => {
+      // 購読の登録前に切り替えた値も読み込めるように、登録の完了を待つ。
+      unsubscribe = await backend.onSettingsChanged(({ autoRecordMeetings }) => {
+        if (!active) return;
+        // 古い表示のまま保存してトレイの変更を元に戻さないよう、変更項目だけ反映する。
+        // トレイから変更できる設定を増やすときは、ここにも追加する。
+        trayAutoRecord = autoRecordMeetings;
+        editedAuto.current = false;
         const before = saved.current;
-        const { autoRecordMeetings } = next;
-        rememberSavedSettings(before ? { ...before, autoRecordMeetings } : next);
-        setSettings((shown) => (shown ? { ...shown, autoRecordMeetings } : next));
-      }),
-    [backend, rememberSavedSettings],
-  );
+        if (!before) return;
+        const notified = { ...before, autoRecordMeetings };
+        rememberSavedSettings(notified);
+        setSettings((shown) => shown && { ...shown, autoRecordMeetings });
+        // 保存完了より遅れて届いた通知は、現在の保存値で確かめる。
+        if (pendingWrites.has(backend) || reloading.current) return;
+        void backend.getSettings().then((stored) => {
+          if (!active || saved.current !== notified || stored.autoRecordMeetings === autoRecordMeetings) return;
+          const confirmed = { ...notified, autoRecordMeetings: stored.autoRecordMeetings };
+          rememberSavedSettings(confirmed);
+          if (!editedAuto.current) {
+            setSettings((shown) => shown && { ...shown, autoRecordMeetings: confirmed.autoRecordMeetings });
+          }
+        }).catch(() => undefined);
+      });
+      if (!active) return unsubscribe();
+
+      let refreshing = false;
+      const read = async (refresh: boolean) => {
+        trayAutoRecord = undefined;
+        const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
+        if (!active || (!refresh && refreshing)) return;
+        const next = { ...stored, autoRecordMeetings: trayAutoRecord ?? stored.autoRecordMeetings };
+        const before = saved.current;
+        rememberSavedSettings(next);
+        const provider = next.transcriptionProvider;
+        const draft = modelDrafts.current[provider];
+        const keepDraft = draft !== undefined &&
+          (before?.transcriptionProvider !== provider || draft !== before.transcriptionModel);
+        if (!keepDraft) modelDrafts.current[provider] = next.transcriptionModel;
+        const keepAuto = editedAuto.current;
+        setSettings((shown) => {
+          if (!shown || !before) return next;
+          const merged = mergeSavedSettings(before, next, shown, keepAuto);
+          if (!keepAuto) merged.autoRecordMeetings = next.autoRecordMeetings;
+          if (keepDraft && merged.transcriptionProvider === provider) merged.transcriptionModel = draft;
+          return merged;
+        });
+        setKeys((current) => refresh ? status : current ?? status);
+      };
+
+      const initial = read(false);
+      if (!previousWrite) return initial;
+      // 初回の応答が遅れて届いても、保存後に読み直した値を戻さない。
+      void initial.catch(() => undefined);
+      await previousWrite.catch(() => undefined);
+      if (!active) return;
+      refreshing = true;
+      try {
+        await read(true);
+      } finally {
+        if (active) setSaving(null);
+      }
+    };
+
+    const dispose = () => {
+      active = false;
+      mounted.current = false;
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
+    const showFailure = () => {
+      const error = unseenErrors.get(backend);
+      if (active && error) setMessage(error);
+    };
+    if (previousWrite) void previousWrite.catch(showFailure);
+    else showFailure();
+    void load().catch((err) => {
+      if (!active) return;
+      if (!saved.current) {
+        unsubscribe?.();
+        unsubscribe = undefined;
+      }
+      setSaving(null);
+      setMessage((current) => current ?? { kind: "error", text: errorMessage(err) });
+    });
+    return dispose;
+  }, [backend, previousWrite, rememberSavedSettings]);
 
   useEffect(() => {
     panelRef.current?.focus();
@@ -141,7 +237,9 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       return {
         ...prev,
         transcriptionProvider: next,
-        transcriptionModel: modelDrafts.current[next],
+        transcriptionModel: modelDrafts.current[next] ?? (
+          next === "openai" ? TRANSCRIPTION_MODEL : next === "openrouter" ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL : ""
+        ),
       };
     });
   };
@@ -154,13 +252,17 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     });
   };
 
-  const reloadSavedState = async () => {
+  const reloadSavedState = async (applyAuto = false) => {
+    reloading.current = true;
     while (true) {
       const before = saved.current;
       const [stored, status] = await Promise.all([backend.getSettings(), backend.getApiKeyStatus()]);
       // トレイで設定が変わった場合は、その変更後の設定を読み直す。
       if (saved.current !== before) continue;
       rememberSavedSettings(stored);
+      if (applyAuto && !editedAuto.current) {
+        setSettings((shown) => shown && { ...shown, autoRecordMeetings: stored.autoRecordMeetings });
+      }
       setKeys(status);
       return;
     }
@@ -171,17 +273,21 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const save = async () => {
     if (!settings || saving) return;
     setSaving("settings");
+    editedAuto.current = false;
     const before = saved.current;
     try {
-      const { deletedCustomKey, ...stored } = await backend.saveSettings(settings);
+      const changed = settings.autoRecordMeetings !== savedSettings?.autoRecordMeetings;
+      const { deletedCustomKey, ...stored } = await trackWrite(backend, backend.saveSettings(settings, changed));
+      if (!mounted.current) return;
       const trayChanged = saved.current !== before;
       rememberSavedSettings(stored);
-      modelDrafts.current[stored.transcriptionProvider] = stored.transcriptionModel;
-      setSettings((shown) =>
-        trayChanged && shown ? { ...stored, autoRecordMeetings: shown.autoRecordMeetings } : stored,
-      );
+      const provider = settings.transcriptionProvider;
+      if ((modelDrafts.current[provider] ?? settings.transcriptionModel) === settings.transcriptionModel) {
+        modelDrafts.current[provider] = stored.transcriptionModel;
+      }
+      setSettings((shown) => shown && mergeSavedSettings(settings, stored, shown, trayChanged));
       if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
-      if (trayChanged) await reloadSavedState().catch(() => undefined);
+      if (trayChanged) await reloadSavedState(true).catch(() => undefined);
       else await refreshApiKeyStatus();
       const text =
         deletedCustomKey
@@ -189,9 +295,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
           : "設定を保存しました";
       setMessage({ kind: "ok", text });
     } catch (err) {
+      if (!mounted.current) return;
+      setMessage(unseenErrors.get(backend) ?? { kind: "error", text: errorMessage(err) });
       await reloadSavedState().catch(() => undefined);
-      setMessage({ kind: "error", text: errorMessage(err) });
     } finally {
+      reloading.current = false;
       setSaving(null);
     }
   };
@@ -200,12 +308,13 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     if (saving) return false;
     setSaving("apiKey");
     try {
-      setKeys(await backend.setApiKey(provider, value));
+      setKeys(await trackWrite(backend, backend.setApiKey(provider, value)));
       setMessage({ kind: "ok", text: message });
       return true;
     } catch (err) {
+      if (!mounted.current) return false;
+      setMessage(unseenErrors.get(backend) ?? { kind: "error", text: errorMessage(err) });
       await refreshApiKeyStatus();
-      setMessage({ kind: "error", text: errorMessage(err) });
       return false;
     } finally {
       setSaving(null);
@@ -410,7 +519,10 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
 
                 <MeetingDetectionSection
                   settings={settings}
-                  onAutoRecordChange={(value) => update("autoRecordMeetings", value)}
+                  onAutoRecordChange={(value) => {
+                    editedAuto.current = true;
+                    update("autoRecordMeetings", value);
+                  }}
                   onLaunchChange={(value) => update("launchAtLogin", value)}
                   onError={(text) => setMessage({ kind: "error", text })}
                 />
@@ -624,11 +736,25 @@ function DebugLogSave() {
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    backend
-      .getDebugLogStatus()
-      .then((status) => setVerboseUntil(status.verboseUntil))
-      .catch(() => setVerboseUntil(null));
-  }, [backend]);
+    if (switching || verboseUntil === null) return;
+    let active = true;
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const status = await backend.getDebugLogStatus();
+        if (active) setVerboseUntil(status.verboseUntil);
+      } catch {
+        if (active && verboseUntil === undefined) setVerboseUntil(null);
+      }
+      if (active && verboseUntil !== undefined) timer = window.setTimeout(refresh, 2000);
+    };
+    if (verboseUntil === undefined) void refresh();
+    else timer = window.setTimeout(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [backend, switching, verboseUntil]);
 
   const toggleVerbose = async (enabled: boolean) => {
     setMessage(null);

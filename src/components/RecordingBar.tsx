@@ -1,6 +1,6 @@
 import type { CompanionLive, RecordingStatus } from "../lib/types";
-import { elapsedMs, formatElapsed } from "../lib/elapsed";
-import { useNow } from "../hooks/useNow";
+import { formatElapsed } from "../lib/elapsed";
+import { useRecordingElapsed } from "../hooks/useRecordingTime";
 import { LevelMeter } from "./LevelMeter";
 import type { PanelTab } from "./SidePanel";
 import {
@@ -36,8 +36,7 @@ export function RecordingBar(props: RecordingBarProps) {
   const { status, noteId } = props;
   const isThisNote = status.noteId === noteId;
   const running = status.state === "recording";
-  const now = useNow(running && status.noteId !== null);
-  const elapsed = formatElapsed(elapsedMs(status, now));
+  const elapsed = formatElapsed(useRecordingElapsed(status));
   const companion = running && props.companion?.noteId === status.noteId ? props.companion : null;
   const companionIndicator = companion?.status === "listening" ? (
     <span className="companion-status" role="status">
@@ -85,8 +84,17 @@ export function RecordingBar(props: RecordingBarProps) {
   if (status.state !== "idle" && !isThisNote) {
     content = (
       <>
-        <span className="rec-dot is-live" aria-hidden="true" />
-        <span className="bar-text">別のノートで録音中 {elapsed}</span>
+        {status.state === "finishing" ? (
+          <>
+            <span className="spinner" aria-hidden="true" />
+            <span className="bar-text">別のノートの文字起こしを仕上げています…</span>
+          </>
+        ) : (
+          <>
+            <span className={running ? "rec-dot is-live" : "rec-dot"} aria-hidden="true" />
+            <span className="bar-text">別のノートで{running ? "録音中" : "一時停止中"} {elapsed}</span>
+          </>
+        )}
         <button type="button" className="bar-button" onClick={props.onOpenRecordingNote}>
           そのノートを開く
         </button>

@@ -60,7 +60,7 @@ export interface Backend {
   deleteNote(id: string): Promise<void>;
   getSettings(): Promise<Settings>;
   /** 前のホスト用のキーを削除したときは deletedCustomKey を返す。 */
-  saveSettings(settings: Settings): Promise<Settings & { deletedCustomKey?: true }>;
+  saveSettings(settings: Settings, autoRecordChanged?: boolean): Promise<Settings & { deletedCustomKey?: true }>;
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
@@ -112,7 +112,7 @@ export interface Backend {
   resumeRecording(): Promise<RecordingStatus>;
   /** 停止し、残りの文字起こしが終わってから解決する */
   stopRecording(): Promise<RecordingStatus>;
-  onRecordingStatus(cb: (status: RecordingStatus) => void): Unsubscribe;
+  onRecordingStatus(cb: (status: RecordingStatus) => void, onReady?: () => void): Unsubscribe;
   onSegment(cb: (segment: Segment) => void, onReady?: () => void): Unsubscribe;
   /** 文字起こしのあるノートで録音が始まり、区切りが付いた */
   onTranscriptBreak(cb: (added: TranscriptBreak) => void): Unsubscribe;
@@ -137,19 +137,23 @@ export interface Backend {
 
   // ---- 会議の自動検出 ----
   /** 自動検出でノートが作られた */
-  onNoteCreated(cb: (note: Note) => void): Unsubscribe;
+  onNoteCreated(cb: (note: Note) => void, onReady?: () => void): Unsubscribe;
+  /** 自動録音を開始できずに本体が空のノートを削除した */
+  onNoteDeleted(cb: (id: string) => void, onReady?: () => void): Unsubscribe;
   /** ポップアップから「ノートを開く」「議事録を作成」が押された */
   onOpenNote(cb: (request: OpenNoteRequest) => void): Unsubscribe;
   onOpenSettings(cb: () => void): Unsubscribe;
   /** ポップアップ用 */
   getPopupState(): Promise<PopupPayload | null>;
+  /** 回答を待つ残りミリ秒。確認が終了していれば null */
+  getRecordingCheckRemaining(noteId: string, deadline: number): Promise<number | null>;
   onPopupUpdate(cb: (payload: PopupPayload) => void): Unsubscribe;
   closePopup(): Promise<void>;
   openNoteFromPopup(noteId: string, enhance: boolean): Promise<void>;
   openSettingsFromPopup(): Promise<void>;
   /**
    * 会議が終わったかの確認に答える。keep なら録音を続け、そうでなければ止めて保存する。
-   * deadline は、答える確認の止める時刻（どの確認への答えかを表す。もう出していない確認への答えは、録音に触れない）
+   * deadline は回答の照合用の期限。すでに終了した確認への答えは録音に反映しない。
    */
   answerRecordingCheck(noteId: string, deadline: number, keep: boolean): Promise<void>;
   /**
@@ -214,7 +218,7 @@ export interface Backend {
   /** 閉じていたメインウィンドウが表示された */
   onMainShown(cb: () => void): Unsubscribe;
   /** 設定が、設定画面の外（タスクトレイのメニュー）で変わった。保存後の設定が渡る */
-  onSettingsChanged(cb: (settings: Settings) => void): Unsubscribe;
+  onSettingsChanged(cb: (settings: Settings) => void): Promise<Unsubscribe>;
 }
 
 function subscribeAsync<T>(event: string, cb: (payload: T) => void): Promise<Unsubscribe> {
@@ -433,7 +437,7 @@ export function createTauriBackend(): Backend {
     updateNote: (id, patch) => invoke("update_note", { id, patch }),
     deleteNote: (id) => invoke("delete_note", { id }),
     getSettings: () => invoke("get_settings"),
-    saveSettings: (settings) => invoke("save_settings", { settings }),
+    saveSettings: (settings, autoRecordChanged) => invoke("save_settings", { settings, autoRecordChanged }),
     getApiKeyStatus: () => invoke("get_api_key_status"),
     setApiKey: (provider, value) => invoke("set_api_key", { provider, value }),
     confirm: (message, title = "Kiroscribe", kind = "warning") => ask(message, { title, kind }),
@@ -469,7 +473,7 @@ export function createTauriBackend(): Backend {
     pauseRecording: () => invoke("pause_recording"),
     resumeRecording: () => invoke("resume_recording"),
     stopRecording: () => invoke("stop_recording"),
-    onRecordingStatus: (cb) => subscribe("recording-status", cb),
+    onRecordingStatus: (cb, onReady) => subscribe("recording-status", cb, onReady),
     onSegment: (cb, onReady) => subscribe("transcript-segment", cb, onReady),
     onTranscriptBreak: (cb) => subscribe("transcript-break", cb),
     onLevel: (cb) => subscribe("audio-level", cb),
@@ -496,10 +500,12 @@ export function createTauriBackend(): Backend {
       await invoke("save_markdown", { noteId, options, path });
       return path;
     },
-    onNoteCreated: (cb) => subscribe("note-created", cb),
+    onNoteCreated: (cb, onReady) => subscribe("note-created", cb, onReady),
+    onNoteDeleted: (cb, onReady) => subscribe("note-deleted", cb, onReady),
     onOpenNote: (cb) => subscribe("open-note", cb),
     onOpenSettings: (cb) => subscribe("open-settings", () => cb()),
     getPopupState: () => invoke("get_popup_state"),
+    getRecordingCheckRemaining: (noteId, deadline) => invoke("get_recording_check_remaining", { noteId, deadline }),
     onPopupUpdate: (cb) => subscribe("meeting-popup", cb),
     closePopup: () => invoke("close_popup"),
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),
@@ -533,7 +539,7 @@ export function createTauriBackend(): Backend {
     onUpdateStatus: (cb) => subscribe("update-status", cb),
     takeUpdateNotice: () => invoke("take_update_notice"),
     onMainShown: (cb) => subscribe("main-shown", () => cb()),
-    onSettingsChanged: (cb) => subscribe("settings-changed", cb),
+    onSettingsChanged: (cb) => subscribeAsync("settings-changed", cb),
   };
 }
 

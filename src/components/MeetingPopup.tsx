@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import type { PopupPayload } from "../lib/types";
-import { elapsedMs, formatElapsed } from "../lib/elapsed";
+import { formatElapsed } from "../lib/elapsed";
 import { displayTitle } from "../lib/notes";
-import { useNow } from "../hooks/useNow";
+import { useRecordingElapsed, useRemaining } from "../hooks/useRecordingTime";
 import { useRecordingStatus } from "../hooks/useRecordingStatus";
 import { CloseIcon, LogoMark, SparklesIcon, StopIcon } from "./icons";
 
@@ -28,15 +28,18 @@ export function MeetingPopup() {
   /** このポップアップの「停止」で止めた（会議が終わって自動で止まったのではない） */
   const [stoppedHere, setStoppedHere] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [status] = useRecordingStatus(backend);
-  const now = useNow(payload?.kind === "recording" || payload?.kind === "confirmEnd");
+  const status = useRecordingStatus(backend);
+  const elapsed = useRecordingElapsed(status, payload?.kind === "recording" || payload?.kind === "confirmEnd");
+  const remaining = useRemaining(backend, payload?.kind === "confirmEnd" ? payload : null);
   /** このポップアップが自分で出した仕上げ中の表示（本体からの知らせで入れ替わったら、あとから上書きしない） */
   const localFinishing = useRef<PopupPayload | null>(null);
 
   useEffect(() => {
     let active = true;
-    void backend.getPopupState().then((p) => active && p && setPayload(p));
+    let updated = false;
+    void backend.getPopupState().then((p) => active && !updated && p && setPayload(p));
     const off = backend.onPopupUpdate((p) => {
+      updated = true;
       localFinishing.current = null;
       setPayload(p);
       setStoppedHere(false);
@@ -200,9 +203,12 @@ export function MeetingPopup() {
       {payload.kind === "recording" && (
         <>
           <p className="popup-message">
-            <span className="rec-dot is-live" aria-hidden="true" />
+            <span
+              className={recordingThis(payload.noteId) && status.state === "recording" ? "rec-dot is-live" : "rec-dot"}
+              aria-hidden="true"
+            />
             自動で録音・文字起こしを始めました
-            {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsedMs(status, now))}</strong>}
+            {recordingThis(payload.noteId) && <strong role="timer">{formatElapsed(elapsed)}</strong>}
             {payload.captureOnly && <span>通話を抜けたら停止を押してください</span>}
           </p>
           <div className="popup-actions">
@@ -251,9 +257,11 @@ export function MeetingPopup() {
         <>
           <p className="popup-message">
             <strong>会議は終わりましたか？</strong>
-            <span>
-              <span role="timer">{formatElapsed(Math.max(0, payload.deadline - now))}</span> 後に止めて保存します
-            </span>
+            {remaining !== null && (
+              <span>
+                <span role="timer">{formatElapsed(remaining)}</span> 後に止めて保存します
+              </span>
+            )}
           </p>
           <div className="popup-actions">
             <button type="button" className="button" onClick={() => void answer(true)} disabled={busy}>

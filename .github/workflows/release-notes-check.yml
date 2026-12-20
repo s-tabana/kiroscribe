@@ -1,0 +1,41 @@
+name: release-notes-check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: リリースノートの確認
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-notes-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: main 以外への変更は記入不要
+        if: github.base_ref != 'main'
+        run: echo "配布用のプルリクエストではありません。"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.base_ref == 'main'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.base_ref == 'main'
+        with:
+          node-version: 22
+
+      - name: リリースノートの解析に使う依存関係のインストール
+        if: github.base_ref == 'main'
+        run: npm ci --ignore-scripts
+
+      - name: 配布用のプルリクエストのリリースノートの確認
+        if: github.base_ref == 'main'
+        run: node scripts/release-notes.mjs --check-pr

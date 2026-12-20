@@ -6,7 +6,7 @@ use std::time::Duration;
 use kiroscribe_core::debug_log::{LogEvent, RecordingCheckAction, SafeNoteId};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recording_check::CheckAction;
-use kiroscribe_core::time::now_ms;
+use kiroscribe_core::time::Moment;
 use tauri::Manager;
 
 use crate::background::{
@@ -28,7 +28,7 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(TICK).await;
-            tick(&app, now_ms()).await;
+            tick_with_clock(&app, Moment::now).await;
         }
     });
 }
@@ -43,7 +43,12 @@ fn note_title(app: &AppHandle, note_id: &str) -> String {
 
 /// 1 回ぶん進める。`now_ms` は、いまの時刻（テストでは先の時刻を渡す）。
 /// 確認を出す・取り下げる・止め始めるのは、録音のロックの中で行う（その間に止めた・答えた録音を取り違えないように）。
+#[cfg(all(test, feature = "e2e"))]
 pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
+    tick_with_clock(app, || Moment::simulated(now_ms, now_ms)).await;
+}
+
+pub(crate) async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> Moment) {
     let meeting_detected = app.state::<MeetingState>().current_meeting().is_some();
     let on_step = |step: &CheckStep| match step.action {
         CheckAction::Ask(_) => ask(app, step),
@@ -57,7 +62,7 @@ pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
         ),
         CheckAction::Withdraw => withdraw_confirm_end(app, &step.note_id, step.auto.map(MeetingApp::label)),
     };
-    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, now_ms, on_step).await else {
+    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, clock, on_step, app).await else {
         return;
     };
     crate::debug::record(
@@ -111,7 +116,7 @@ pub fn unanswered_message(title: &str) -> String {
     format!("答えがなかったため、録音を停止しました。「{title}」に保存しています。")
 }
 
-/// 会議が終わったかの確認に答える。`deadline` は、答えた確認の止める時刻（どの確認への答えかを表す）。
+/// 会議が終わったかの確認に答える。`deadline` は、回答の照合用の期限。
 /// `keep` なら録音を続け（次に確かめるのは 30 分後）、そうでなければ止めて保存する。
 /// その確認がもう有効でなければ（答えがなく止めた・ほかで止めた・取り下げた・同じノートで録音し直した）、録音には触れない。
 #[tauri::command]
@@ -126,7 +131,7 @@ pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i
                 keep: true,
             },
         );
-        match recorder.keep(&note_id, deadline, now_ms(), withdraw).await {
+        match recorder.keep(&note_id, deadline, withdraw).await {
             Answer::Applied(()) => return Ok(()),
             Answer::Stale { note_busy } => note_busy,
         }

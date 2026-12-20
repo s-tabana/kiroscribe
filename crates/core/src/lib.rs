@@ -42,3 +42,10 @@ pub mod windows_session;
 
 pub use db::Database;
 pub use error::{CoreError, Result};
+
+#[cfg(test)]
+#[path = "../tests/support/requests.rs"]
+mod requests;
+#[cfg(test)]
+#[path = "../tests/support/socket.rs"]
+mod socket;

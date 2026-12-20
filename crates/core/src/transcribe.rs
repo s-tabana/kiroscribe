@@ -453,10 +453,29 @@ pub(crate) fn continuation_prompt(
 
 #[cfg(test)]
 mod tests {
+    use crate::requests;
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    const ROUTE: &str = "/audio/transcriptions";
+    const V1_ROUTE: &str = "/v1/audio/transcriptions";
+
+    // パスやメソッドが異なる要求を先に送る。
+    async fn server_with_probe(route: &str) -> MockServer {
+        let server = MockServer::start().await;
+        let client = reqwest::Client::new();
+        client.post(format!("{}/probe", server.uri())).send().await.unwrap();
+        client.get(format!("{}{route}", server.uri())).send().await.unwrap();
+        server
+    }
+
+    async fn transcription_request(server: &MockServer) -> wiremock::Request {
+        let requests = requests::expect_posts(server, ROUTE).await;
+        assert_eq!(requests.len(), 1);
+        requests.into_iter().next().expect("文字起こしの要求")
+    }
 
     /// 項目名の閉じ引用符までを数える。`name="language"` は `name="languages[]"` に含まれない。
     fn form_field_count(body: &str, name: &str) -> usize {
@@ -466,9 +485,10 @@ mod tests {
     // [TRN-008][TRN-009][SEC-004]
     #[tokio::test]
     async fn sends_multipart_and_returns_text() {
-        let server = MockServer::start().await;
+        let server = server_with_probe(ROUTE).await;
         Mock::given(method("POST"))
-            .and(path("/audio/transcriptions"))
+            .and(requests::is_app)
+            .and(path(ROUTE))
             .and(header("authorization", "Bearer sk-test"))
             .and(body_string_contains("gpt-transcribe"))
             .and(body_string_contains("name=\"languages[]\""))
@@ -488,8 +508,8 @@ mod tests {
             .unwrap();
         assert_eq!(text, "こんにちは");
 
-        let requests = server.received_requests().await.unwrap();
-        let body = String::from_utf8_lossy(&requests[0].body);
+        let request = transcription_request(&server).await;
+        let body = String::from_utf8_lossy(&request.body);
         assert!(body.contains("filename=\"audio.wav\""));
         assert!(body.contains("audio/wav"));
         assert_eq!(form_field_count(&body, "languages[]"), 1);
@@ -499,8 +519,10 @@ mod tests {
     // [TRN-009][TRN-010]
     #[tokio::test]
     async fn auto_language_is_not_sent() {
-        let server = MockServer::start().await;
+        let server = server_with_probe(ROUTE).await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
+            .and(path(ROUTE))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hi"})),
             )
@@ -509,8 +531,8 @@ mod tests {
         let t = OpenAiTranscriber::new("k", "gpt-transcribe", "auto").with_base_url(&server.uri());
         assert_eq!(Transcribe::language(&t), "");
         t.transcribe(vec![0; 4], None).await.unwrap();
-        let requests = server.received_requests().await.unwrap();
-        let body = String::from_utf8_lossy(&requests[0].body);
+        let request = transcription_request(&server).await;
+        let body = String::from_utf8_lossy(&request.body);
         assert!(body.contains("gpt-transcribe"));
         assert_eq!(form_field_count(&body, "language"), 0);
         assert_eq!(form_field_count(&body, "languages[]"), 0);
@@ -521,9 +543,10 @@ mod tests {
     // [TRN-008][TRN-009][TRN-010]
     #[tokio::test]
     async fn gpt_transcribe_sends_languages_and_reads_text() {
-        let server = MockServer::start().await;
+        let server = server_with_probe(ROUTE).await;
         Mock::given(method("POST"))
-            .and(path("/audio/transcriptions"))
+            .and(requests::is_app)
+            .and(path(ROUTE))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "text": "こんにちは",
                 "languages": [{ "code": "ja" }],
@@ -541,8 +564,8 @@ mod tests {
             .unwrap();
         assert_eq!(text, "こんにちは");
 
-        let requests = server.received_requests().await.unwrap();
-        let body = String::from_utf8_lossy(&requests[0].body);
+        let request = transcription_request(&server).await;
+        let body = String::from_utf8_lossy(&request.body);
         assert!(body.contains("name=\"model\""));
         assert!(body.contains("gpt-transcribe"));
         assert_eq!(form_field_count(&body, "languages[]"), 1);
@@ -560,6 +583,7 @@ mod tests {
     async fn api_errors_carry_status_and_message() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
                 "error": {"message": "Incorrect API key provided", "type": "invalid_request_error"}
             })))
@@ -733,9 +757,10 @@ mod tests {
     // [TRN-008][TRN-009][ERR-003][SEC-004]
     #[tokio::test]
     async fn openrouter_and_custom_send_singular_language_and_provider_label() {
-        let server = MockServer::start().await;
+        let server = server_with_probe(V1_ROUTE).await;
         Mock::given(method("POST"))
-            .and(path("/v1/audio/transcriptions"))
+            .and(requests::is_app)
+            .and(path(V1_ROUTE))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "こんにちは"})),
             )
@@ -782,7 +807,7 @@ mod tests {
         .with_base_url(&base);
         assert_eq!(custom_auto.transcribe(b"RIFFfake".to_vec(), None).await.unwrap(), "こんにちは");
 
-        let requests = server.received_requests().await.unwrap();
+        let requests = requests::expect_posts(&server, V1_ROUTE).await;
         assert_eq!(requests.len(), 4);
 
         let body0 = String::from_utf8_lossy(&requests[0].body);
@@ -810,6 +835,7 @@ mod tests {
         // エラー文に選んだ接続先名が入る
         let err_server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
                 "error": { "code": 401, "message": "Invalid key" }
             })))
@@ -839,6 +865,7 @@ mod tests {
     async fn redirects_with_api_key_are_not_followed() {
         let target = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "漏えい"})))
             .mount(&target)
             .await;
@@ -846,6 +873,7 @@ mod tests {
         for status in [301, 302, 307, 308] {
             let source = MockServer::start().await;
             Mock::given(method("POST"))
+                .and(requests::is_app)
                 .and(path("/audio/transcriptions"))
                 .respond_with(
                     ResponseTemplate::new(status)
@@ -858,13 +886,14 @@ mod tests {
             let t = OpenAiTranscriber::openrouter("sk-or-secret", "openai/gpt-transcribe", "ja")
                 .with_base_url(&source.uri());
             let err = t.transcribe(b"RIFFfake".to_vec(), None).await.unwrap_err();
+            assert_eq!(requests::expect_posts(&source, ROUTE).await.len(), 1);
             assert!(
                 matches!(err, CoreError::Api { service: "OpenRouter", status: s, .. } if s == status),
                 "status {status}: {err:?}"
             );
         }
         assert!(
-            target.received_requests().await.unwrap().is_empty(),
+            requests::app_requests(&target).await.is_empty(),
             "別ホストのリダイレクト先へキー付き要求を送っている"
         );
     }
@@ -906,6 +935,7 @@ mod tests {
             for (provider, expected_service, expected_service_str, expected_message) in cases {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
+                    .and(requests::is_app)
                     .and(path("/audio/transcriptions"))
                     .respond_with(ResponseTemplate::new(200).set_body_string(body))
                     .expect(1)
@@ -943,7 +973,7 @@ mod tests {
                 .unwrap_err();
 
                 assert!(!is_retryable(&err), "{provider:?}");
-                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 1);
 
                 let message = err.to_string();
                 assert_eq!(message, expected_message, "{provider:?}");

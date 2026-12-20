@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
-use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason};
+use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent};
 use kiroscribe_core::settings::Settings;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -86,7 +86,7 @@ pub enum PopupPayload {
     /// 録音セッションだけを根拠に会議を検出したとき、録音を始めるかを聞いている
     #[serde(rename_all = "camelCase")]
     ConfirmStart { app: String, request_id: u64 },
-    /// 長い録音で、会議が終わったかを聞いている（`deadline` は、答えがなければ止める時刻。UNIX ミリ秒）
+    /// 会議終了の確認。期限 `deadline` は回答の照合にだけ使う。
     #[serde(rename_all = "camelCase")]
     ConfirmEnd { app: String, note_id: String, title: String, deadline: i64 },
     /// 会議が終わったかの確認に答えがなかったので、録音を止めた
@@ -95,6 +95,12 @@ pub enum PopupPayload {
 }
 
 impl BackgroundState {
+    pub(crate) fn register_auto_item(&self, item: CheckMenuItem<Runtime>, checked: bool) {
+        self.tray_auto_checked.store(checked, Ordering::SeqCst);
+        self.tray_auto_saved.store(checked, Ordering::SeqCst);
+        *self.tray_auto_item.lock().unwrap() = Some(item);
+    }
+
     /// 会議が終わったかの確認（POP-014）または録音前の確認（POP-016）を出している。
     pub fn confirming_meeting(&self) -> bool {
         matches!(
@@ -130,6 +136,12 @@ pub struct BackgroundState {
     popup: Mutex<Option<PopupPayload>>,
     pub(crate) companion_window: Mutex<crate::companion::window::CompanionWindowState>,
     tray_auto_item: Mutex<Option<CheckMenuItem<Runtime>>>,
+    /// メインスレッドで最後に読み取ったか、反映したチェック。
+    pub(crate) tray_auto_checked: AtomicBool,
+    /// クリックの処理で読み込みに失敗したときの復元先。
+    tray_auto_saved: AtomicBool,
+    tray_completed: tokio::sync::watch::Sender<u64>,
+    exit_started: tokio::sync::Notify,
     tray_stop_item: Mutex<Option<MenuItem<Runtime>>>,
     /// 出した Windows の通知の文（テストで確かめる）
     notices: Mutex<Vec<String>>,
@@ -524,11 +536,52 @@ pub fn open_settings_from_popup(app: AppHandle) {
     close_popup_window(&app);
 }
 
-/// 設定の変更を、トレイのチェックと自動起動の登録に反映する。
-pub fn apply_settings(app: &AppHandle, settings: &Settings) {
-    if let Some(item) = app.state::<BackgroundState>().tray_auto_item.lock().unwrap().as_ref() {
-        let _ = item.set_checked(settings.auto_record_meetings);
+fn tray_auto_item(app: &AppHandle) -> Option<CheckMenuItem<Runtime>> {
+    // メニューの操作はメインスレッドを待つので、先にロックを外す。
+    app.state::<BackgroundState>().tray_auto_item.lock().unwrap().clone()
+}
+
+async fn set_tray_checked(app: &AppHandle, checked: bool) {
+    let background = app.state::<BackgroundState>();
+    background.tray_auto_saved.store(checked, Ordering::SeqCst);
+    let Some(item) = tray_auto_item(app) else {
+        background.tray_auto_checked.store(checked, Ordering::SeqCst);
+        return;
+    };
+    // 直接終了ではメインスレッドが録音停止を待つので、反映待ちを解除する。
+    let exiting = background.exit_started.notified();
+    if background.is_exit_waiting() {
+        return;
     }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<BackgroundState>();
+        // 反転済みでまだ通知を処理していないクリックを上書きしない。
+        if item.is_checked().ok() == Some(state.tray_auto_checked.load(Ordering::SeqCst))
+            && item.set_checked(checked).is_ok()
+        {
+            state.tray_auto_checked.store(checked, Ordering::SeqCst);
+        }
+        let _ = tx.send(());
+    });
+    tokio::select! {
+        _ = rx => {}
+        _ = exiting => {}
+    }
+}
+
+/// トレイのチェックを反映するまで、次の保存を待たせる。
+pub(crate) async fn apply_settings(
+    app: &AppHandle,
+    settings: &Settings,
+    _save: &tokio::sync::MutexGuard<'_, ()>,
+) {
+    set_tray_checked(app, settings.auto_record_meetings).await;
+    apply_autostart(app, settings);
+}
+
+pub(crate) fn apply_autostart(app: &AppHandle, settings: &Settings) {
     if registers_autostart() {
         if let Err(err) = set_launch_at_login(app, settings.launch_at_login) {
             eprintln!("自動起動の設定を変更できませんでした: {err}");
@@ -573,20 +626,50 @@ fn registers_autostart() -> bool {
     }
 }
 
-/// トレイのメニューの「会議を検出したら自動で録音」: 設定のオン・オフを入れ替えて保存する。
+/// 保存中に届いたクリックは、メインスレッドを止めずにチェックの反映を待つ。
+pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u64) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let save = state.settings_save.lock().await;
+    if revision != state.tray_revision() {
+        return Ok(());
+    }
+    let result = {
+        let db = state.db();
+        crate::debug::load_settings(app, &db).map(|before| {
+            let saved = db.save_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            (before, saved)
+        })
+    };
+    let (before, saved) = match result {
+        Ok((before, Ok(saved))) => (before, saved),
+        Ok((before, Err(err))) => {
+            set_tray_checked(app, before.auto_record_meetings).await;
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &before);
+            return Err(tray_save_failed(app, err));
+        }
+        Err(err) => {
+            let saved = app.state::<BackgroundState>().tray_auto_saved.load(Ordering::SeqCst);
+            set_tray_checked(app, saved).await;
+            return Err(tray_save_failed(app, err));
+        }
+    };
+    apply_settings(app, &saved, &save).await;
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    crate::meeting_watch::settings_changed(app, before.auto_record_meetings, &saved);
+    Ok(())
+}
+
+fn tray_save_failed(app: &AppHandle, err: kiroscribe_core::CoreError) -> crate::error::CommandError {
+    let diagnostic = kiroscribe_core::error::ErrorDiagnostic::from_core(&err);
+    crate::debug::record(app, LogEvent::TraySaveFailed { diagnostic });
+    err.into()
+}
+
+#[cfg(all(test, feature = "e2e"))]
 pub(crate) fn toggle_auto_record(app: &AppHandle) -> CmdResult<()> {
     let state = app.state::<AppState>();
-    let settings = {
-        let db = state.db();
-        let mut settings = crate::debug::load_settings(app, &db)?;
-        settings.auto_record_meetings = !settings.auto_record_meetings;
-        db.save_settings(settings)?
-    };
-    apply_settings(app, &settings);
-    // 開いている設定画面の表示を合わせる（古い表示のまま保存されて、切り替えが元に戻らないように）
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &settings);
-    crate::meeting_watch::settings_changed(app, !settings.auto_record_meetings, &settings);
-    Ok(())
+    let checked = !state.db().load_settings()?.auto_record_meetings;
+    tauri::async_runtime::block_on(save_tray_choice(app, checked, state.next_tray_revision()))
 }
 
 /// アプリの終了処理に入ったことを記録する。
@@ -609,7 +692,22 @@ impl Drop for ExitWaitGuard<'_> {
 pub(crate) fn begin_exit_wait(app: &AppHandle) -> Option<ExitWaitGuard<'_>> {
     let background = app.try_state::<BackgroundState>()?.inner();
     background.exit_waiting.store(true, Ordering::SeqCst);
+    background.exit_started.notify_waiters();
     Some(ExitWaitGuard(&background.exit_waiting))
+}
+
+/// 通知を処理済みで、保存のロックをまだ待ち始めていないクリックも含める。
+pub(crate) async fn wait_for_settings(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let revision = state.tray_revision();
+    let wait = async {
+        let mut completed = app.state::<BackgroundState>().tray_completed.subscribe();
+        let _ = completed.wait_for(|last| *last >= revision).await;
+        drop(state.settings_save.lock().await);
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wait).await;
 }
 
 /// 終了の前の片づけ: 録音中なら止めて、最後の発話の文字起こしが終わるまで待つ。
@@ -620,7 +718,7 @@ pub(crate) async fn prepare_quit(app: &AppHandle) {
     crate::lifecycle::set_exit_reason(app, ExitReason::TrayQuit);
     crate::meeting_watch::shutdown(app);
     crate::companion::window::close_on_quit(app);
-    stop_now(app, StopReason::AppQuit).await;
+    tokio::join!(stop_now(app, StopReason::AppQuit), wait_for_settings(app));
 }
 
 /// `RunEvent::Exit`（メインスレッド）から呼び、録音中・仕上げ中なら上限時間まで停止と保存を待つ。
@@ -628,6 +726,7 @@ pub(crate) async fn prepare_quit(app: &AppHandle) {
 pub(crate) fn stop_recording_on_exit(
     app: &AppHandle,
     timeout: std::time::Duration,
+    prepared: bool,
 ) -> StopOutcome {
     if app.try_state::<RecorderState>().is_none() {
         return StopOutcome::Idle;
@@ -635,7 +734,14 @@ pub(crate) fn stop_recording_on_exit(
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = stop_now_with_timeout(&handle, StopReason::AppQuit, timeout).await;
+        let (outcome, ()) = tokio::join!(
+            stop_now_with_timeout(&handle, StopReason::AppQuit, timeout),
+            async {
+                if !prepared {
+                    wait_for_settings(&handle).await;
+                }
+            },
+        );
         let _ = tx.send(outcome);
     });
     rx.recv_timeout(timeout.saturating_add(EXIT_WAIT_GRACE))
@@ -663,9 +769,21 @@ pub(crate) fn on_tray_menu(app: &AppHandle, id: &str) {
             });
         }
         "auto-record" => {
-            if let Err(err) = toggle_auto_record(app) {
-                eprintln!("設定を保存できませんでした: {}", err.0);
-            }
+            // クリックで反転済みのチェックを、保存を待つ前に読み取る。
+            let Some(checked) = tray_auto_item(app).and_then(|item| item.is_checked().ok()) else {
+                return;
+            };
+            app.state::<BackgroundState>().tray_auto_checked.store(checked, Ordering::SeqCst);
+            let revision = app.state::<AppState>().next_tray_revision();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = save_tray_choice(&app, checked, revision).await {
+                    eprintln!("設定を保存できませんでした: {}", err.0);
+                }
+                app.state::<BackgroundState>().tray_completed.send_modify(|last| {
+                    *last = (*last).max(revision);
+                });
+            });
         }
         "quit" => quit(app),
         _ => {}
@@ -707,7 +825,7 @@ pub fn setup_tray(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Kiroscribe を終了", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &stop, &auto, &separator, &quit_item])?;
-    *app.state::<BackgroundState>().tray_auto_item.lock().unwrap() = Some(auto);
+    app.state::<BackgroundState>().register_auto_item(auto, settings.auto_record_meetings);
     *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop);
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)

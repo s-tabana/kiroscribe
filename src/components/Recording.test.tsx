@@ -26,6 +26,43 @@ function currentNoteId(backend: MemoryBackend) {
 }
 
 describe("録音", () => {
+  it.each([true, false])("[REC-016] 初回取得より先に一時停止の通知が届いた場合だけ通知を優先する（%s）", async (pause) => {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const recording = await backend.startRecording(await currentNoteId(backend));
+    let finish!: (status: typeof recording) => void;
+    const pending = new Promise<typeof recording>((resolve) => { finish = resolve; });
+    vi.spyOn(backend, "getRecordingStatus").mockReturnValue(pending);
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue("プロダクト定例");
+    if (pause) await act(async () => { await backend.pauseRecording(); });
+    await act(async () => finish(recording));
+    expect(screen.getByRole("timer")).toHaveTextContent(pause ? "一時停止中" : "録音中");
+  });
+
+  it("[REC-013] 録音の起点を補正した通知の後に別のノートを開いても録音時間を保つ", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    const [note, other] = await backend.listNotes();
+    let notify!: Parameters<typeof backend.onRecordingStatus>[0];
+    vi.spyOn(backend, "onRecordingStatus").mockImplementation((cb) => {
+      notify = cb;
+      return () => {};
+    });
+    render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
+    await screen.findByDisplayValue(note.title);
+    vi.useFakeTimers();
+    try {
+      const status = { noteId: note.id, state: "recording" as const, elapsedMs: 0, runningSince: Date.now() - 1_800_000, sources: [] };
+      await act(async () => notify(status));
+      vi.setSystemTime(Date.now() - 600_000);
+      await act(async () => notify({ ...status, runningSince: Date.now() - 1_800_000 }));
+      await act(async () => { screen.getAllByText(other.title)[0].click(); });
+      expect(screen.getByText("別のノートで録音中 30:00")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("[REC-001][REC-009][REC-014][TRN-016][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
     const user = userEvent.setup();
     const backend = await setup();
@@ -49,6 +86,7 @@ describe("録音", () => {
 
     // サイドバーに録音中の印
     expect(screen.getByLabelText("録音中")).toBeInTheDocument();
+    expect(screen.getByLabelText("録音中")).toHaveClass("is-live");
 
     await user.click(screen.getByRole("button", { name: "一時停止" }));
     expect(await screen.findByRole("timer")).toHaveTextContent("一時停止中");
@@ -100,7 +138,9 @@ describe("録音", () => {
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
     await user.click(within(list).getByText("採用面談（バックエンド）"));
     await screen.findByDisplayValue("採用面談（バックエンド）");
-    expect(screen.getByText(/別のノートで録音中/)).toBeInTheDocument();
+    const label = screen.getByText(/別のノートで録音中/);
+    expect(label).toBeInTheDocument();
+    expect(label.previousElementSibling).toHaveClass("rec-dot", "is-live");
     expect(screen.queryByRole("button", { name: "録音を開始" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "そのノートを開く" }));

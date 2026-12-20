@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
-import type { CompanionResult, CompanionWindowPayload } from "../lib/types";
+import type { CompanionResult, CompanionWindowPayload, RecordingStatus } from "../lib/types";
 import { CompanionWindow } from "./CompanionWindow";
 
 const R1: CompanionResult = {
@@ -68,6 +68,58 @@ function renderWindow(backend: Backend) {
 describe("CompanionWindow", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("[CMP-049] 登録後の取得だけで窓を表示し、遅れて届いた初回の空の応答を無視する", async () => {
+    const backend = createMemoryBackend();
+    let finish!: (state: CompanionWindowPayload | null) => void;
+    let ready!: () => void;
+    vi.spyOn(backend, "getCompanionWindowState")
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(payload({ mode: "expanded" }));
+    vi.spyOn(backend, "onCompanionWindowUpdate").mockImplementation((_, onReady) => {
+      ready = onReady!;
+      return () => {};
+    });
+    renderWindow(backend);
+    await act(async () => ready());
+    expect(screen.getByText("会議の相棒")).toBeInTheDocument();
+    await act(async () => finish(null));
+    expect(screen.getByText("会議の相棒")).toBeInTheDocument();
+  });
+
+  it("[REC-011][REC-016] 折りたたみ中の起点の補正を反映し、広げると録音時間が進む", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    const start = Date.now();
+    let notify!: Parameters<Backend["onRecordingStatus"]>[0];
+    vi.spyOn(backend, "onRecordingStatus").mockImplementation((cb) => {
+      notify = cb;
+      return () => {};
+    });
+    const status: RecordingStatus = {
+      noteId: "note-1", state: "recording", elapsedMs: 0, runningSince: start - 1_800_000, sources: ["me"],
+    };
+    vi.spyOn(backend, "getRecordingStatus").mockResolvedValue(status);
+    backend.setCompanionWindow(payload());
+    await act(async () => { renderWindow(backend); });
+    vi.setSystemTime(start - 600_000);
+    act(() => notify({ ...status, runningSince: Date.now() - 1_800_000 }));
+    act(() => { vi.advanceTimersByTime(120_000); });
+    act(() => backend.setCompanionWindow(payload({ revision: 2, mode: "expanded" })));
+    expect(screen.getByRole("timer")).toHaveTextContent("32:00");
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(screen.getByRole("timer")).toHaveTextContent("32:01");
+  });
+
+  it.each([null, payload({ noteId: "old" })])("[CMP-049] 通知の後に届く古い窓の状態を使わない（%#）", async (old) => {
+    const backend = createMemoryBackend();
+    let finish!: (state: CompanionWindowPayload | null) => void;
+    vi.spyOn(backend, "getCompanionWindowState").mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { renderWindow(backend); });
+    act(() => backend.setCompanionWindow(payload({ mode: "expanded" })));
+    await act(async () => finish(old));
+    expect(screen.getByText("会議の相棒")).toBeInTheDocument();
   });
 
   it("[CMP-048] 場面1・2: 録音中は帯で聞き取り中と件数を出し、検索中は帯の文を切り替える", async () => {

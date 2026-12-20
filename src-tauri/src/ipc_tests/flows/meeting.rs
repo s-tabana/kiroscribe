@@ -251,12 +251,17 @@ fn the_empty_note_is_removed_when_recording_cannot_start() {
     assert!(h.events("note-created").is_empty(), "消すノートを、画面の一覧に加えている");
     assert_eq!(h.recording_state(), "idle");
 
+    let deleted = h.events("note-deleted");
+    assert_eq!(deleted.len(), 1);
+    assert!(!deleted[0].as_str().unwrap().is_empty());
+
     // マイクが使えるようになれば、次の会議は録音できる
     std::fs::remove_file(h.fixture.file("mic-error.txt")).unwrap();
     h.meeting(MeetingEvent::started(MeetingApp::Zoom));
     assert_eq!(h.popup()["kind"], "recording");
     assert_eq!(note_ids(&h).len(), 1);
     assert_eq!(h.events("note-created").len(), 1);
+    assert_eq!(h.events("note-deleted"), deleted);
 }
 
 /// 自動検出をオンにした時点で会議中なら、その会議の録音を始める。利用者が録音を止めたあとは、勝手に始め直さない。
@@ -1793,7 +1798,7 @@ fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
             h.app.handle(),
             shown.as_ref(),
             None,
-            now,
+            kiroscribe_core::time::Moment::simulated(now, now),
             tracker.end_grace_ms,
         );
         if let Some(ev) = event {
@@ -1893,7 +1898,7 @@ fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
             h.app.handle(),
             shown.as_ref(),
             None,
-            now,
+            kiroscribe_core::time::Moment::simulated(now, now),
             tracker.end_grace_ms,
         );
         if let Some(ev) = event {
@@ -2588,7 +2593,7 @@ fn auth_error_during_finishing_keeps_manual_recording_without_error_popup() {
 // [POP-016][MTG-010][MTG-011][MTG-019][MTG-064][LOG-005]
 #[test]
 fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfirm_same_meeting() {
-    use crate::meeting_watch::{expire_pending_confirm, CONFIRM_TIMEOUT_MS};
+    use crate::meeting_watch::{expire_pending_confirm, expire_pending_confirm_at, CONFIRM_TIMEOUT_MS};
     use kiroscribe_core::slack_log::SlackLineKind;
 
     let h = Harness::new();
@@ -2748,8 +2753,8 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
         .state::<crate::meeting_watch::MeetingState>()
         .pending_confirm_asked_at()
         .expect("確認の開始時刻");
-    assert!(!expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS - 1));
-    assert!(expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS));
+    assert!(!expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS - 1)));
+    assert!(expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS)));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")
@@ -2775,7 +2780,7 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
 #[test]
 fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_before_timeout() {
     use crate::meeting_watch::{
-        expire_pending_confirm, expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS,
+        expire_pending_confirm, expire_pending_confirm_at, expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS,
     };
 
     let h = Harness::new();
@@ -2807,7 +2812,8 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
     h.meeting_at(MeetingEvent::started_capture_only(MeetingApp::Discord), 200_000);
     let upgrade_id = h.popup()["requestId"].as_u64().unwrap();
     h.submit_meeting(MeetingEvent::CaptureOnlyCleared(MeetingApp::Discord));
-    expire_pending_confirm_queued(h.app.handle(), 200_000 + CONFIRM_TIMEOUT_MS);
+    let now = 200_000 + CONFIRM_TIMEOUT_MS;
+    expire_pending_confirm_queued(h.app.handle(), kiroscribe_core::time::Moment::simulated(now, now));
     flush_meeting_queue(&h);
     assert_eq!(h.recording_state(), "recording", "同じ回の CaptureOnlyCleared が先に効く");
     assert_eq!(h.popup()["kind"], "recording");
@@ -2824,7 +2830,8 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
     h.meeting_at(MeetingEvent::started_capture_only(MeetingApp::Discord), 300_000);
     let ended_id = h.popup()["requestId"].as_u64().unwrap();
     h.submit_meeting(MeetingEvent::Ended(MeetingApp::Discord));
-    expire_pending_confirm_queued(h.app.handle(), 300_000 + CONFIRM_TIMEOUT_MS);
+    let now = 300_000 + CONFIRM_TIMEOUT_MS;
+    expire_pending_confirm_queued(h.app.handle(), kiroscribe_core::time::Moment::simulated(now, now));
     flush_meeting_queue(&h);
     assert_eq!(h.popup(), Value::Null);
     let withdrawn = h.debug_log_events("meeting.auto_record.confirm_withdrawn");
@@ -2865,9 +2872,9 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
         .state::<crate::meeting_watch::MeetingState>()
         .pending_confirm_asked_at()
         .expect("確認を出した時刻");
-    assert!(!expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS - 1));
+    assert!(!expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS - 1)));
     assert_eq!(h.popup()["kind"], "confirmStart");
-    assert!(expire_pending_confirm(h.app.handle(), asked_at + CONFIRM_TIMEOUT_MS));
+    assert!(expire_pending_confirm_at(h.app.handle(), asked_at.offset(CONFIRM_TIMEOUT_MS)));
     assert_eq!(h.popup(), Value::Null);
     assert!(h
         .debug_log_events("meeting.auto_record.confirm_withdrawn")

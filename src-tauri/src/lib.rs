@@ -103,7 +103,7 @@ pub fn run() {
                 debug::record(app.handle(), LogEvent::SettingsMigrationFailed { diagnostic });
             }
             if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
-                debug::restore_verbose(&log, &db, now_ms());
+                debug::restore_verbose(&log, &db, kiroscribe_core::time::Moment::now());
             }
             // アプリ内更新で再起動した直後か（下で、ウィンドウを出すかどうかを決める）
             let restart = update::take_restart(&db, &version, now_ms());
@@ -136,7 +136,7 @@ pub fn run() {
             if let Err(err) = background::setup_tray(&handle, &settings) {
                 eprintln!("タスクトレイを作成できませんでした: {err}");
             }
-            background::apply_settings(&handle, &settings);
+            background::apply_autostart(&handle, &settings);
             native_host::register_on_startup(&handle);
             meeting_watch::spawn(handle.clone());
             recording_check::spawn(handle.clone());
@@ -222,19 +222,26 @@ fn on_run_event_with_exit_wait(
         // `mark_quitting` より先に終了理由を確定する（未設定の終了が `TrayQuit` に上書きされないようにする）
         let reason = lifecycle::resolve_exit_reason(app);
         let exit_started = std::time::Instant::now();
+        let prepared = app.try_state::<BackgroundState>().is_some_and(|state| state.is_quitting());
         background::mark_quitting(app);
         companion::window::close_on_quit(app);
         let _exit_wait = background::begin_exit_wait(app);
         meeting_watch::shutdown(app);
         // 録音停止の待機と並行して、索引スレッドへ先に停止要求を送る
         companion::request_shutdown(app);
-        let outcome = background::stop_recording_on_exit(app, recording_wait);
+        let outcome = background::stop_recording_on_exit(app, recording_wait, prepared);
         let companion_wait = companion::shutdown_wait_for_exit(
             outcome != recording::StopOutcome::Idle,
             recording_wait,
             exit_started.elapsed(),
         );
-        companion::shutdown_within(app, companion_wait);
+        // 録音がない場合も、設定と索引の待ち時間を合わせて従来の上限内に収める。
+        let remaining = if outcome == recording::StopOutcome::Idle {
+            companion_wait.saturating_sub(exit_started.elapsed())
+        } else {
+            companion_wait
+        };
+        companion::shutdown_within(app, remaining);
         debug::record(app, LogEvent::AppExit { reason: Some(reason) });
         lifecycle::mark_clean_exit_for_app(app, reason);
     }
@@ -251,7 +258,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             commands::update_note,
             commands::delete_note,
             commands::get_settings,
-            commands::save_settings,
+            commands::dialog::save_settings,
             commands::get_api_key_status,
             commands::set_api_key,
             commands::export_markdown,
@@ -281,6 +288,7 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
             recording::resume_recording,
             recording::stop_recording,
             recording_check::answer_recording_check,
+            recording::get_recording_check_remaining,
             meeting_watch::answer_meeting_confirm,
             ai::enhance_note,
             ai::cancel_ai,

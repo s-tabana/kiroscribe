@@ -7,7 +7,7 @@ use kiroscribe_core::debug_log::{
     CompanionWindowFailureKind, CompanionWindowStateKind, CompanionWindowTrigger,
     ContentProtectionStatus, LogEvent,
 };
-use kiroscribe_core::time::now_ms;
+use kiroscribe_core::time::Moment;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
@@ -198,7 +198,7 @@ impl InternalMode {
 struct TrackedNotFound {
     segment_id: i64,
     target: String,
-    shown_at_ms: i64,
+    shown_at: Moment,
 }
 
 #[derive(Debug, Clone)]
@@ -284,7 +284,7 @@ impl CompanionWindowState {
         self.current_height = COMPANION_PILL_HEIGHT;
     }
 
-    fn payload(&self, now: i64) -> Option<CompanionWindowPayload> {
+    fn payload(&self, now: Moment) -> Option<CompanionWindowPayload> {
         let mode = self.mode.display_mode()?;
         let note_id = self.session_note_id.clone()?;
         let not_found = self
@@ -292,7 +292,7 @@ impl CompanionWindowState {
             .iter()
             .rev()
             .filter_map(|item| {
-                let elapsed = now.saturating_sub(item.shown_at_ms);
+                let elapsed = now.since(item.shown_at);
                 let remaining = NOT_FOUND_DISPLAY_MS.saturating_sub(elapsed);
                 (remaining > 0).then(|| CompanionNotFoundItem {
                     segment_id: item.segment_id,
@@ -347,7 +347,7 @@ impl CompanionWindowState {
         &mut self,
         snapshot: LiveSnapshot,
         cause: SyncCause,
-        now: i64,
+        now: Moment,
         window_exists: bool,
     ) -> (WindowAction, Option<StateTransitionLog>) {
         if snapshot.revision < self.last_revision {
@@ -388,7 +388,7 @@ impl CompanionWindowState {
                         new_not_found.push(TrackedNotFound {
                             segment_id: entry.segment_id,
                             target,
-                            shown_at_ms: now,
+                            shown_at: now,
                         });
                     }
                 }
@@ -412,7 +412,7 @@ impl CompanionWindowState {
         new_not_found.sort_by_key(|item| item.segment_id);
         self.not_found_banners.extend(new_not_found);
         self.not_found_banners
-            .retain(|item| now.saturating_sub(item.shown_at_ms) < NOT_FOUND_DISPLAY_MS);
+            .retain(|item| now.since(item.shown_at) < NOT_FOUND_DISPLAY_MS);
         self.searching = searching.map(|(_, target)| target);
         self.found = found;
         self.limit_reached = is_limit;
@@ -477,7 +477,7 @@ impl CompanionWindowState {
         (action, log)
     }
 
-    fn resolve_open_or_emit(&mut self, now: i64, window_exists: bool) -> WindowAction {
+    fn resolve_open_or_emit(&mut self, now: Moment, window_exists: bool) -> WindowAction {
         if !self.mode.has_window() {
             return WindowAction::None;
         }
@@ -509,7 +509,7 @@ impl CompanionWindowState {
         }
     }
 
-    fn user_expand(&mut self, now: i64) -> (Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
+    fn user_expand(&mut self, now: Moment) -> (Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
         if !self.mode.has_window() {
             return (None, None);
         }
@@ -526,7 +526,7 @@ impl CompanionWindowState {
 
     fn user_collapse(
         &mut self,
-        now: i64,
+        now: Moment,
     ) -> (WindowAction, Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
         if !self.mode.has_window() {
             return (WindowAction::None, None, None);
@@ -699,7 +699,7 @@ pub(crate) fn sync_snapshot(app: &AppHandle, snapshot: LiveSnapshot, cause: Sync
     let window_exists = app.get_webview_window(COMPANION_LABEL).is_some();
     let (action, log) = {
         let mut state = background.companion_window.lock().unwrap();
-        state.apply_snapshot(snapshot, cause, now_ms(), window_exists)
+        state.apply_snapshot(snapshot, cause, Moment::now(), window_exists)
     };
     record_transition(app, log);
     execute_action(app, action);
@@ -762,7 +762,7 @@ fn reopen_if_needed(app: &AppHandle) {
     let window_exists = app.get_webview_window(COMPANION_LABEL).is_some();
     let action = {
         let mut state = background.companion_window.lock().unwrap();
-        state.resolve_open_or_emit(now_ms(), window_exists)
+        state.resolve_open_or_emit(Moment::now(), window_exists)
     };
     execute_action(app, action);
 }
@@ -858,7 +858,7 @@ fn open_companion_window(
                 if !keep {
                     state.closing = true;
                 }
-                let latest = keep.then(|| state.payload(now_ms())).flatten();
+                let latest = keep.then(|| state.payload(Moment::now())).flatten();
                 (keep, latest)
             };
             if !keep_open {
@@ -928,7 +928,7 @@ pub fn get_companion_window_state(
     background: tauri::State<'_, BackgroundState>,
 ) -> CmdResult<Option<CompanionWindowPayload>> {
     let state = background.companion_window.lock().unwrap();
-    Ok(state.payload(now_ms()))
+    Ok(state.payload(Moment::now()))
 }
 
 #[tauri::command]
@@ -938,7 +938,7 @@ pub fn expand_companion_window(
 ) -> CmdResult<Option<CompanionWindowPayload>> {
     let (payload, log) = {
         let mut state = background.companion_window.lock().unwrap();
-        state.user_expand(now_ms())
+        state.user_expand(Moment::now())
     };
     record_transition(&app, log);
     if let Some(ref payload) = payload {
@@ -954,7 +954,7 @@ pub fn collapse_companion_window(
 ) -> CmdResult<Option<CompanionWindowPayload>> {
     let (action, payload, log) = {
         let mut state = background.companion_window.lock().unwrap();
-        state.user_collapse(now_ms())
+        state.user_collapse(Moment::now())
     };
     record_transition(&app, log);
     execute_action(&app, action);
@@ -1136,7 +1136,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         assert!(matches!(action, WindowAction::Open { height, .. } if height == 40.0));
@@ -1155,7 +1155,7 @@ mod tests {
                 vec![(1, Badge::Searching { target: "経費精算の手順".into() })],
             ),
             SyncCause::Update,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             true,
         );
         assert!(log.is_none());
@@ -1177,7 +1177,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1.clone() })],
             ),
             SyncCause::Update,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             true,
         );
         let log = log.unwrap();
@@ -1206,7 +1206,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            4_000,
+            Moment::simulated(4_000, 4_000),
             true,
         );
         match action {
@@ -1218,10 +1218,10 @@ mod tests {
             _ => panic!("見つからなかった通知が含まれるはず"),
         }
         // 10 秒後には消える
-        assert!(state.payload(14_000).unwrap().not_found.is_empty());
+        assert!(state.payload(Moment::simulated(14_000, 14_000)).unwrap().not_found.is_empty());
 
         // 5. 利用者が畳む: 帯へ戻る
-        let (action, payload, log) = state.user_collapse(15_000);
+        let (action, payload, log) = state.user_collapse(Moment::simulated(15_000, 15_000));
         assert!(matches!(action, WindowAction::EmitAndResize { height, .. } if height == 40.0));
         assert_eq!(payload.unwrap().mode, CompanionWindowDisplayMode::Pill);
         assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::UserCollapse);
@@ -1239,7 +1239,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            16_000,
+            Moment::simulated(16_000, 16_000),
             true,
         );
         let log = log.unwrap();
@@ -1276,7 +1276,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            17_000,
+            Moment::simulated(17_000, 17_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1294,7 +1294,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            17_500,
+            Moment::simulated(17_500, 17_500),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1314,7 +1314,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            18_000,
+            Moment::simulated(18_000, 18_000),
             false,
         );
         assert_eq!(log.unwrap().state, CompanionWindowStateKind::Pill);
@@ -1333,7 +1333,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of("note-1", 9, None, vec![]),
             SyncCause::Stop,
-            19_000,
+            Moment::simulated(19_000, 19_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1345,7 +1345,7 @@ mod tests {
         let (action, _) = state.apply_snapshot(
             snapshot_of("note-2", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            20_000,
+            Moment::simulated(20_000, 20_000),
             false,
         );
         assert!(matches!(action, WindowAction::Open { .. }));
@@ -1360,7 +1360,7 @@ mod tests {
                 vec![(10, Badge::Found { result: r_next })],
             ),
             SyncCause::Update,
-            21_000,
+            Moment::simulated(21_000, 21_000),
             true,
         );
         assert_eq!(log.unwrap().state, CompanionWindowStateKind::Expanded);
@@ -1380,14 +1380,14 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-1", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         state.opening = false;
         let (action, _) = state.apply_snapshot(
             snapshot_of("note-1", 11, None, vec![]),
             SyncCause::Stop,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1397,7 +1397,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of("note-1", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1412,7 +1412,7 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         state.opening = false;
@@ -1431,7 +1431,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             true,
         );
         match action {
@@ -1454,7 +1454,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             true,
         );
         match action {
@@ -1480,7 +1480,7 @@ mod tests {
                 ],
             ),
             SyncCause::Pause,
-            4_000,
+            Moment::simulated(4_000, 4_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1497,7 +1497,7 @@ mod tests {
                 ],
             ),
             SyncCause::Resume,
-            5_000,
+            Moment::simulated(5_000, 5_000),
             false,
         );
         match action {
@@ -1520,7 +1520,7 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         state.opening = false;
@@ -1533,7 +1533,7 @@ mod tests {
                 vec![(1, Badge::Searching { target: "最後の検索".into() })],
             ),
             SyncCause::Limit,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             true,
         );
         assert!(log.is_none());
@@ -1553,7 +1553,7 @@ mod tests {
                 vec![(1, Badge::NotFound { target: "最後の検索".into() })],
             ),
             SyncCause::Update,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1572,7 +1572,7 @@ mod tests {
                 vec![(2, Badge::Searching { target: "100 回目の判定".into() })],
             ),
             SyncCause::Update,
-            4_000,
+            Moment::simulated(4_000, 4_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1583,7 +1583,7 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-2", 10, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            10_000,
+            Moment::simulated(10_000, 10_000),
             false,
         );
         state.opening = false;
@@ -1596,7 +1596,7 @@ mod tests {
                 vec![(1, Badge::Searching { target: "40 回目の検索".into() })],
             ),
             SyncCause::Limit,
-            11_000,
+            Moment::simulated(11_000, 11_000),
             true,
         );
 
@@ -1609,7 +1609,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1.clone() })],
             ),
             SyncCause::Update,
-            12_000,
+            Moment::simulated(12_000, 12_000),
             true,
         );
         let log = log.unwrap();
@@ -1626,7 +1626,7 @@ mod tests {
         }
 
         // 帯へ畳んでも limit_reached が true のまま残る
-        let (_, collapsed, _) = state.user_collapse(13_000);
+        let (_, collapsed, _) = state.user_collapse(Moment::simulated(13_000, 13_000));
         let collapsed = collapsed.unwrap();
         assert_eq!(collapsed.mode, CompanionWindowDisplayMode::Pill);
         assert!(collapsed.limit_reached);
@@ -1635,7 +1635,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of("note-2", 13, None, vec![(1, Badge::Found { result: r1.clone() })]),
             SyncCause::Pause,
-            14_000,
+            Moment::simulated(14_000, 14_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1645,7 +1645,7 @@ mod tests {
         let (action, log) = state.apply_snapshot(
             snapshot_of("note-2", 14, Some(Listening::Limit), vec![(1, Badge::Found { result: r1 })]),
             SyncCause::Resume,
-            15_000,
+            Moment::simulated(15_000, 15_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1662,7 +1662,7 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         state.opening = false;
@@ -1676,7 +1676,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1.clone() })],
             ),
             SyncCause::Update,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             true,
         );
 
@@ -1693,7 +1693,7 @@ mod tests {
                 ],
             ),
             SyncCause::Limit,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             true,
         );
         let (action, log) = state.user_close(true);
@@ -1715,7 +1715,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            4_000,
+            Moment::simulated(4_000, 4_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1735,7 +1735,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            5_000,
+            Moment::simulated(5_000, 5_000),
             false,
         );
         let log = log.unwrap();
@@ -1768,7 +1768,7 @@ mod tests {
                 ],
             ),
             SyncCause::Disabled,
-            6_000,
+            Moment::simulated(6_000, 6_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1786,7 +1786,7 @@ mod tests {
                 ],
             ),
             SyncCause::Resume,
-            7_000,
+            Moment::simulated(7_000, 7_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1797,7 +1797,7 @@ mod tests {
         let _ = key_state.apply_snapshot(
             snapshot_of("note-2", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            10_000,
+            Moment::simulated(10_000, 10_000),
             false,
         );
         key_state.opening = false;
@@ -1809,7 +1809,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1.clone() })],
             ),
             SyncCause::Limit,
-            11_000,
+            Moment::simulated(11_000, 11_000),
             true,
         );
         let (action, log) = key_state.apply_snapshot(
@@ -1820,7 +1820,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1.clone() })],
             ),
             SyncCause::MissingApiKey,
-            12_000,
+            Moment::simulated(12_000, 12_000),
             true,
         );
         assert!(matches!(action, WindowAction::Close));
@@ -1835,7 +1835,7 @@ mod tests {
                 vec![(1, Badge::Found { result: r1 })],
             ),
             SyncCause::Resume,
-            13_000,
+            Moment::simulated(13_000, 13_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1852,7 +1852,7 @@ mod tests {
         let _ = state.apply_snapshot(
             snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
             SyncCause::Start,
-            1_000,
+            Moment::simulated(1_000, 1_000),
             false,
         );
         state.opening = false;
@@ -1871,7 +1871,7 @@ mod tests {
                 vec![(1, Badge::NotFound { target: "経費精算の手順".into() })],
             ),
             SyncCause::Update,
-            2_000,
+            Moment::simulated(2_000, 2_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1889,7 +1889,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            3_000,
+            Moment::simulated(3_000, 3_000),
             false,
         );
         let log = log.unwrap();
@@ -1922,7 +1922,7 @@ mod tests {
                 ],
             ),
             SyncCause::Limit,
-            4_000,
+            Moment::simulated(4_000, 4_000),
             true,
         );
         let (reopen, log) = state.on_external_closed(false);
@@ -1943,7 +1943,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            5_000,
+            Moment::simulated(5_000, 5_000),
             false,
         );
         assert!(matches!(action, WindowAction::None));
@@ -1962,7 +1962,7 @@ mod tests {
                 ],
             ),
             SyncCause::Update,
-            6_000,
+            Moment::simulated(6_000, 6_000),
             false,
         );
         let log = log.unwrap();

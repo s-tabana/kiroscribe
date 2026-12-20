@@ -1,7 +1,7 @@
 //! アプリ内ヘルプ（使い方・リリースノート）。
 //!
 //! 内容は GitHub の公開リポジトリから取得する。取得できたら settings テーブルに保存しておき、
-//! 取得できないとき（オフラインなど）は 保存済みの内容 → アプリ同梱の内容 の順に使う。
+//! 取得できないとき（オフラインなど）は保存済みの内容を使う。保存がないときは使い方だけ同梱版を使う。
 
 use std::time::Duration;
 
@@ -24,7 +24,6 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// アプリに同梱する版（ビルドした時点の内容）
 const BUNDLED_GUIDE: &str = include_str!("../../../docs/guide.md");
-const BUNDLED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 
 const GUIDE_CACHE_KEY: &str = "help.guide";
 const RELEASES_CACHE_KEY: &str = "help.releases";
@@ -42,6 +41,8 @@ pub enum ContentSource {
     Cache,
     /// 取得できず保存もないので、アプリに同梱の内容
     Bundled,
+    /// リリース一覧を取得できず、保存済みの内容もない
+    Unavailable,
 }
 
 /// 使い方。
@@ -64,7 +65,7 @@ pub struct ReleaseNote {
     pub version: String,
     /// リリースの名前（なければタグ名）
     pub name: String,
-    /// 公開日時。GitHub からは ISO 8601、同梱版では CHANGELOG の日付（`2026-11-21`）
+    /// 公開日時（ISO 8601）
     pub published_at: Option<String>,
     /// 本文（Markdown）
     pub body: String,
@@ -100,6 +101,19 @@ fn version_of(tag_name: &str) -> String {
     tag.strip_prefix(['v', 'V']).unwrap_or(tag).to_string()
 }
 
+/// Markdown の字下げと行末の空白を残し、本文の前後の空行だけを除く。
+pub fn trim_release_body(body: &str) -> &str {
+    let Some(first) = body.find(|c: char| !c.is_whitespace()) else {
+        return "";
+    };
+    let start = body[..first].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+    let last = body.trim_end().len();
+    let end = body[last..]
+        .find(['\r', '\n'])
+        .map_or(body.len(), |i| last + i);
+    &body[start..end]
+}
+
 impl From<GithubRelease> for ReleaseNote {
     fn from(release: GithubRelease) -> Self {
         let name = release
@@ -112,7 +126,7 @@ impl From<GithubRelease> for ReleaseNote {
             tag_name: release.tag_name,
             name,
             published_at: release.published_at,
-            body: release.body.unwrap_or_default().trim().to_string(),
+            body: trim_release_body(release.body.as_deref().unwrap_or_default()).to_string(),
             html_url: release.html_url,
         }
     }
@@ -266,7 +280,7 @@ pub fn resolve_guide(db: &Database, app_version: &str, fetched: Result<String>, 
     }
 }
 
-/// リリースノートの取得結果を確定する（`resolve_guide` と同じ順）。
+/// リリースノートを取得できず、同じ版の保存もなければ空の一覧を返す。
 pub fn resolve_releases(
     db: &Database,
     app_version: &str,
@@ -288,73 +302,11 @@ pub fn resolve_releases(
             fetched_at: Some(cached.fetched_at),
         },
         None => ReleaseNotes {
-            releases: parse_changelog(BUNDLED_CHANGELOG),
-            source: ContentSource::Bundled,
+            releases: Vec::new(),
+            source: ContentSource::Unavailable,
             fetched_at: None,
         },
     }
-}
-
-/// `## 0.2.0 (2026-11-21)` の形の見出し行なら、バージョンと日付を返す。
-/// `## v0.2.0（2026-11-21）` や `## [0.2.0] - 2026-11-21` の書き方も受け付ける。
-fn changelog_heading(line: &str) -> Option<(String, Option<String>)> {
-    let rest = line.strip_prefix("## ")?.trim().trim_start_matches('[');
-    let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
-    let version_len = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || ".-+".contains(c)))
-        .unwrap_or(rest.len());
-    let (version, remainder) = rest.split_at(version_len);
-    if !version.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    let date = remainder
-        .trim_matches(|c: char| c.is_whitespace() || "()（）[]-–—".contains(c))
-        .to_string();
-    Some((version.to_string(), Some(date).filter(|d| !d.is_empty())))
-}
-
-/// CHANGELOG.md を `## バージョン (日付)` の節ごとに分け、リリース一覧と同じ形にする。
-/// 最初の節より前の説明文と、バージョンでない見出しの節は含めない。
-pub fn parse_changelog(markdown: &str) -> Vec<ReleaseNote> {
-    let mut releases: Vec<ReleaseNote> = Vec::new();
-    // いま読んでいる節（バージョンでない見出しの節なら None）
-    let mut current: Option<(ReleaseNote, Vec<&str>)> = None;
-    let mut in_code_block = false;
-
-    let mut finish = |section: Option<(ReleaseNote, Vec<&str>)>| {
-        if let Some((mut note, lines)) = section {
-            note.body = lines.join("\n").trim().to_string();
-            releases.push(note);
-        }
-    };
-
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code_block = !in_code_block;
-        }
-        if !in_code_block && line.starts_with("## ") {
-            finish(current.take());
-            current = changelog_heading(line).map(|(version, date)| {
-                let tag_name = format!("v{version}");
-                let note = ReleaseNote {
-                    name: tag_name.clone(),
-                    tag_name,
-                    version,
-                    published_at: date,
-                    body: String::new(),
-                    html_url: None,
-                };
-                (note, Vec::new())
-            });
-            continue;
-        }
-        if let Some((_, lines)) = current.as_mut() {
-            lines.push(line);
-        }
-    }
-    finish(current.take());
-    releases
 }
 
 /// 外部ブラウザで開いてよい URL なら、正規化した URL を返す。
@@ -376,6 +328,7 @@ pub fn allowed_external_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::requests;
     use serde_json::json;
     use wiremock::matchers::{header, header_exists, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -404,6 +357,22 @@ mod tests {
             .respond_with(response)
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn release_body_preserves_indentation_and_trims_blank_lines() {
+        for (body, expected) in [
+            (" \n  - 更新\n  - 修正\n\t", "  - 更新\n  - 修正"),
+            ("\r\n    code  \r\n\r\n", "    code  "),
+            ("", ""),
+            (" \t\n　", ""),
+        ] {
+            let release: GithubRelease = serde_json::from_value(json!({
+                "tag_name": "v1.0.0", "body": body
+            }))
+            .unwrap();
+            assert_eq!(ReleaseNote::from(release).body, expected);
+        }
     }
 
     fn sample_releases() -> serde_json::Value {
@@ -511,10 +480,10 @@ mod tests {
     // [HLP-006]
     #[test]
     fn cache_from_another_app_version_is_not_used() {
-        // 更新した直後は、同梱版のほうが古いキャッシュより新しい
         let db = Database::open_in_memory().unwrap();
         resolve_guide(&db, "0.2.0", Ok("0.2.0 のころの使い方".into()), 1_000);
-        resolve_releases(&db, "0.2.0", Ok(parse_changelog("## 0.2.0\n\n- 旧")), 1_000);
+        let release: GithubRelease = serde_json::from_value(json!({"tag_name": "v0.2.0"})).unwrap();
+        resolve_releases(&db, "0.2.0", Ok(vec![release.into()]), 1_000);
         fn offline<T>() -> Result<T> {
             Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None))
         }
@@ -522,7 +491,7 @@ mod tests {
         assert_eq!(resolve_guide(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
         assert_eq!(resolve_guide(&db, "0.3.0", offline(), 2_000).source, ContentSource::Bundled);
         assert_eq!(resolve_releases(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
-        assert_eq!(resolve_releases(&db, "0.3.0", offline(), 2_000).source, ContentSource::Bundled);
+        assert_eq!(resolve_releases(&db, "0.3.0", offline(), 2_000).source, ContentSource::Unavailable);
     }
 
     // [HLP-006]
@@ -556,6 +525,13 @@ mod tests {
             .await;
         let db = Database::open_in_memory().unwrap();
 
+        // 取得元とは別のパスへの要求が先に届いても、アプリの要求を検査する。
+        reqwest::Client::new()
+            .get(format!("{}/probe", server.uri()))
+            .header("user-agent", "probe/1")
+            .send()
+            .await
+            .unwrap();
         let fetched = client(&server).fetch_releases().await;
         let notes = resolve_releases(&db, VERSION, fetched, 5_000);
         assert_eq!(notes.source, ContentSource::Network);
@@ -582,25 +558,29 @@ mod tests {
             ]
         );
 
-        let request = &server.received_requests().await.unwrap()[0];
+        let requests = requests::app_requests(&server).await;
+        assert_eq!(requests.len(), 1);
+        let request = requests
+            .iter()
+            .find(|request| request.url.path() == RELEASES_ROUTE)
+            .expect("リリース一覧への要求");
         let user_agent = request.headers.get("user-agent").unwrap().to_str().unwrap();
-        assert!(user_agent.starts_with("Kiroscribe/"), "{user_agent}");
+        assert_eq!(user_agent, concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")));
     }
 
     // [HLP-005]
     #[tokio::test]
-    async fn invalid_release_json_falls_back_to_cache_then_bundled() {
+    async fn invalid_release_json_uses_cache_only_if_available() {
         let server = MockServer::start().await;
         let db = Database::open_in_memory().unwrap();
 
-        // 保存済みがなければ同梱の CHANGELOG
         mount_releases(&server, ResponseTemplate::new(200).set_body_string("<html>メンテナンス中</html>")).await;
         let fetched = client(&server).fetch_releases().await;
         assert!(matches!(fetched, Err(CoreError::Serde(_))), "JSON として読めない");
         let notes = resolve_releases(&db, VERSION, fetched, 1_000);
-        assert_eq!(notes.source, ContentSource::Bundled);
+        assert_eq!(notes.source, ContentSource::Unavailable);
         assert_eq!(notes.fetched_at, None);
-        assert_eq!(notes.releases, parse_changelog(BUNDLED_CHANGELOG));
+        assert!(notes.releases.is_empty());
 
         // 一度取得できたあとは、保存済みを使う
         server.reset().await;
@@ -617,7 +597,7 @@ mod tests {
 
     // [HLP-005]
     #[tokio::test]
-    async fn missing_repository_or_rate_limit_falls_back_to_bundled_changelog() {
+    async fn missing_repository_or_rate_limit_without_cache_is_unavailable() {
         let db = Database::open_in_memory().unwrap();
         for status in [404, 403] {
             let server = MockServer::start().await;
@@ -629,94 +609,20 @@ mod tests {
             let fetched = client(&server).fetch_releases().await;
             assert!(fetched.as_ref().unwrap_err().to_string().contains(&format!("HTTP {status}")));
             let notes = resolve_releases(&db, VERSION, fetched, 1_000);
-            assert_eq!(notes.source, ContentSource::Bundled);
-            assert!(!notes.releases.is_empty());
+            assert_eq!(notes.source, ContentSource::Unavailable);
+            assert!(notes.releases.is_empty());
         }
     }
 
     // [HLP-005]
     #[tokio::test]
     async fn empty_release_list_falls_back() {
-        // リリースがまだ 1 つもない（または下書きだけ）なら、同梱の CHANGELOG を見せる
         let server = MockServer::start().await;
         mount_releases(&server, ResponseTemplate::new(200).set_body_json(json!([]))).await;
         let db = Database::open_in_memory().unwrap();
         let fetched = client(&server).fetch_releases().await;
         assert!(fetched.is_err());
-        assert_eq!(resolve_releases(&db, VERSION, fetched, 1_000).source, ContentSource::Bundled);
-    }
-
-    // ---- CHANGELOG の分割 ----
-
-    // [HLP-009]
-    #[test]
-    fn changelog_is_split_by_version_sections() {
-        let changelog = "\
-# 変更履歴
-
-見出しは `## バージョン (日付)` の形で書いてください。
-
-## 0.3.0 (2026-12-01)
-
-### 新しい機能
-
-- 話者の名前を付けられます
-
-```md
-## これは見出しではない
-```
-
-## v0.2.1（2026-11-25）
-- 不具合の修正
-
-## 予定
-
-- まだ決まっていないこと
-
-## [0.2.0] - 2026-11-21
-
-- 会議の自動検出
-## 0.1.0
-- 最初のリリース
-";
-        let releases = parse_changelog(changelog);
-        let summary: Vec<(&str, Option<&str>)> = releases
-            .iter()
-            .map(|r| (r.version.as_str(), r.published_at.as_deref()))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("0.3.0", Some("2026-12-01")),
-                ("0.2.1", Some("2026-11-25")),
-                ("0.2.0", Some("2026-11-21")),
-                ("0.1.0", None),
-            ]
-        );
-        assert_eq!(
-            releases[0].body,
-            "### 新しい機能\n\n- 話者の名前を付けられます\n\n```md\n## これは見出しではない\n```"
-        );
-        assert_eq!(releases[1].body, "- 不具合の修正", "バージョンでない節（予定）は含めない");
-        assert_eq!(releases[2].body, "- 会議の自動検出");
-        assert_eq!(releases[3].body, "- 最初のリリース");
-        assert_eq!(releases[0].tag_name, "v0.3.0");
-        assert_eq!(releases[0].name, "v0.3.0");
-        assert_eq!(releases[0].html_url, None);
-        assert!(parse_changelog("# 変更履歴\n\nまだありません\n").is_empty());
-    }
-
-    // [HLP-010]
-    #[test]
-    fn bundled_changelog_has_a_section_for_this_version() {
-        // リリースノートで「現在のバージョン」を示せるよう、リリース前に CHANGELOG へ節を足しておく
-        let releases = parse_changelog(BUNDLED_CHANGELOG);
-        let current = releases
-            .iter()
-            .find(|r| r.version == env!("CARGO_PKG_VERSION"))
-            .unwrap_or_else(|| panic!("CHANGELOG.md に {} の節がありません", env!("CARGO_PKG_VERSION")));
-        assert!(!current.body.is_empty());
-        assert_eq!(releases[0].version, current.version, "いちばん上が現在のバージョン");
+        assert_eq!(resolve_releases(&db, VERSION, fetched, 1_000).source, ContentSource::Unavailable);
     }
 
     // ---- 外部リンク ----

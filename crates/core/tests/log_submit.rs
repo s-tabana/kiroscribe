@@ -1,5 +1,8 @@
 //! デバッグ用のログの提出（`log_submit`）を、契約どおりに振る舞う偽の入口を相手に確かめるテスト。
 
+#[path = "support/requests.rs"]
+mod requests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -38,9 +41,11 @@ async fn send(server: &MockServer, body: Vec<u8>) -> kiroscribe_core::Result<Sub
 // [SET-017]
 #[tokio::test]
 async fn sends_the_zip_as_is_and_returns_the_submission() {
+    const ROUTE: &str = "/v1/logs/kiroscribe";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/logs/kiroscribe"))
+        .and(requests::is_app)
+        .and(path(ROUTE))
         .and(header("content-type", "application/zip"))
         .and(header(VERSION_HEADER, "0.4.1"))
         .and(header(CLIENT_ID_HEADER, "3f6c0a5e-0000-4000-8000-000000000000"))
@@ -53,6 +58,10 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         .mount(&server)
         .await;
 
+    // パスやメソッドが異なる要求を先に送る。
+    let probe = reqwest::Client::new();
+    probe.post(format!("{}/probe", server.uri())).send().await.unwrap();
+    probe.get(format!("{}{ROUTE}", server.uri())).send().await.unwrap();
     let body = zip(200_000);
     let (progress, seen) = recorder();
     let submission = submit_logs(
@@ -70,10 +79,12 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         Submission { id: "KS-20261127-7F3A".into(), received_at: "2026-11-27T12:50:30.217Z".into() }
     );
 
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests[0].body, body, "zip をそのまま送る");
-    assert_eq!(requests[0].headers.get("content-length").unwrap(), "200000");
-    let header_names: BTreeSet<String> = requests[0]
+    let requests = requests::expect_posts(&server, ROUTE).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.body, body, "zip をそのまま送る");
+    assert_eq!(request.headers.get("content-length").unwrap(), "200000");
+    let header_names: BTreeSet<String> = request
         .headers
         .keys()
         .map(|name| name.as_str().to_ascii_lowercase())
@@ -121,6 +132,7 @@ async fn rejections_show_the_intake_explanation() {
     for (status, body, expected) in cases {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
             .mount(&server)
             .await;
@@ -134,6 +146,7 @@ async fn rejections_show_the_intake_explanation() {
 async fn unreadable_success_is_an_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(ResponseTemplate::new(201).set_body_string("<html>"))
         .mount(&server)
         .await;
@@ -170,12 +183,14 @@ async fn unreachable_intake_says_to_check_the_connection() {
 async fn redirects_are_not_followed() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/v1/logs/kiroscribe"))
         .respond_with(ResponseTemplate::new(308).insert_header("location", format!("{}/elsewhere", server.uri())))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/elsewhere"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "KS-ELSEWHERE", "receivedAt": "" })))
         .expect(0)
