@@ -11,6 +11,10 @@ export function changedLines(range, cwd) {
     range, "--", "crates/core/*.rs",
   ], { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
 
+  return addedLines(diff);
+}
+
+export function addedLines(diff) {
   const result = [];
   for (const file of diff.split(/^(?=diff --git )/m)) {
     const [header, ...hunks] = file.split(/^(?=@@ )/m);

@@ -66,6 +66,17 @@ export function summarize(data, expected) {
   return { lines, warnings };
 }
 
+function baselinePhase(file) {
+  if (!existsSync(file)) return;
+  try {
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    const baseline = data.outcomes?.find((o) => o.scenario === "Baseline");
+    if (baseline?.summary === "Failure") return baseline.phase_results?.at(-1)?.phase;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+}
+
 export async function checkShard(attempt) {
   const lines = [];
   for (let n = 1; n <= 2; n++) {
@@ -80,7 +91,13 @@ export async function checkShard(attempt) {
       lines.push("ジョブの制限時間に備えて計測を打ち切りました。");
     } else if (status === 4) {
       const names = [...log.matchAll(/^test (.+?) \.\.\. FAILED\s*$/gm)].map((m) => code(m[1]));
-      lines.push(`変異前のテスト失敗（${n}回目） ${names.join("、") || "テスト名は確認不可"}`);
+      if (result.phase === "Build") {
+        lines.push(`変異前のビルド失敗（${n}回目）`);
+      } else if (result.phase === "Test" || names.length) {
+        lines.push(`変異前のテスト失敗（${n}回目） ${names.join("、") || "テスト名は確認不可"}`);
+      } else {
+        lines.push(`変異前の確認の失敗（${n}回目）`);
+      }
       if (n === 1) continue;
     }
     return { lines, status, attempts: n, interrupted, failed: !interrupted && ![0, 2, 3].includes(status) };
@@ -113,7 +130,7 @@ function signalGroup(group, signal) {
   }
 }
 
-export async function execute(args, deadline, capture, command = "cargo") {
+export async function execute(args, deadline, capture, command = "cargo", graceMs = 15_000) {
   const child = spawn(command, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let bytes = 0;
@@ -126,7 +143,7 @@ export async function execute(args, deadline, capture, command = "cargo") {
   } else {
     child.stdout.pipe(process.stdout, { end: false });
   }
-  child.stderr.pipe(process.stdout, { end: false });
+  child.stderr.pipe(process.stderr, { end: false });
 
   const closed = once(child, "close");
   const controller = new AbortController();
@@ -134,7 +151,7 @@ export async function execute(args, deadline, capture, command = "cargo") {
   const finished = await Promise.race([closed, timer]).finally(() => controller.abort());
   const interrupted = !finished && signalGroup(child.pid, "SIGINT");
   if (interrupted) {
-    const forceAt = Date.now() + 15_000;
+    const forceAt = Date.now() + graceMs;
     for (;;) {
       const groups = activeGroups(child.pid);
       if (!groups.size) break;
@@ -192,8 +209,11 @@ async function run(env, executor, args, lines) {
       ...args, "--output", output, "--annotations", "none", "--jobs", "2", "--jobserver-tasks", "4",
       "--timeout", "120", "--test-package", "kiroscribe-core", "--cargo-arg=--locked",
     ], deadline, false);
-    const log = join(output, "mutants.out/log/baseline.log");
-    if (attempt.status === 4 && existsSync(log)) attempt.log = readFileSync(log, "utf8");
+    if (attempt.status === 4 && !attempt.interrupted) {
+      attempt.phase = baselinePhase(join(output, "mutants.out/outcomes.json"));
+      const log = join(output, "mutants.out/log/baseline.log");
+      if (existsSync(log)) attempt.log = readFileSync(log, "utf8");
+    }
     return attempt;
   });
   lines.push(...result.lines);

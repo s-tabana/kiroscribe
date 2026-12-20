@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { changedLines } from "./mutants-diff.mjs";
+import { addedLines, changedLines } from "./mutants-diff.mjs";
 import { checkShard, execute, main, plan, readReport, summarize } from "./mutants.mjs";
 
 function workspace(t) {
@@ -117,6 +117,14 @@ test("ファイル名と変異の内容から別の注釈を挿入できない",
   assert.equal(lines.at(-1), "- `test  ::error::ˋ危険ˋ`");
 });
 
+test("注釈の行番号は正の整数に限る", () => {
+  const data = structuredClone(sample);
+  for (const line of [0, 1.5]) {
+    data.outcomes.at(-1).scenario.Mutant.span.start.line = line;
+    assert.throws(() => summarize(data, 4), /行番号/);
+  }
+});
+
 test("負数、対象超過、余分な明細と内訳の矛盾を拒否する", () => {
   assert.throws(() => summarize({ ...sample, caught: -1, timeout: 3 }, 4), /件数/);
   assert.throws(() => summarize(sample, 3), /件数/);
@@ -171,6 +179,24 @@ function job(t, shard = "") {
 
 const candidates = (count) => ({ status: 0, stdout: JSON.stringify(Array(count).fill({})) });
 
+test("一覧取得の期限は開始から180秒後に設定する", async (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const result = await job(t).run((args, deadline) => {
+    assert.equal(deadline, now + 180_000);
+    return candidates(0);
+  });
+  assert.equal(result.status, 0);
+});
+
+test("計測期限が数値でなければ計測を始めない", async (t) => {
+  const { env, run, calls } = job(t, "0/1");
+  env.DEADLINE = "invalid";
+  const result = await run(candidates(4));
+  assert.equal(calls.length, 1);
+  assert.match(result.summary, /計測期限が不正/);
+});
+
 test("空出力で候補なしと全件除外を区別し、除外後の件数で分割する", async (t) => {
   for (const [total, selected, shards] of [[0, 0, []], [2, 0, []], [31, 30, ["0/1"]]]) {
     const { env, run, calls, list } = job(t);
@@ -194,15 +220,30 @@ test("一覧の異常終了、不正な JSON、配列以外、起動失敗では
   }
 });
 
-function attempt(status, report, interrupted = false) {
+function attempt(status, report, interrupted = false, log = "test api::check ... FAILED\n") {
   return (args) => {
     const dir = join(args[args.indexOf("--output") + 1], "mutants.out");
     mkdirSync(join(dir, "log"), { recursive: true });
-    if (status === 4) writeFileSync(join(dir, "log/baseline.log"), "test api::check ... FAILED\n");
+    if (status === 4) writeFileSync(join(dir, "log/baseline.log"), log);
     if (report) writeFileSync(join(dir, "outcomes.json"), JSON.stringify(report));
     return { status, interrupted };
   };
 }
+
+test("変異前のビルド失敗、テスト失敗、段階が不明な失敗を区別する", async (t) => {
+  for (const [phases, label] of [
+    [["Build"], "ビルド失敗"],
+    [["Build", "Test"], "テスト失敗"],
+    [[], "確認の失敗"],
+  ]) {
+    const baseline = { scenario: "Baseline", summary: "Failure", phase_results: phases.map((phase) => ({ phase })) };
+    const fail = attempt(4, { outcomes: [baseline] }, false, "");
+    const { status, summary } = await job(t, "0/1").run(candidates(4), fail, fail);
+    assert.equal(status, 1);
+    for (const n of [1, 2]) assert.ok(summary.includes(`変異前の${label}（${n}回目）`));
+    assert.equal(summary.includes("テスト名は確認不可"), label === "テスト失敗");
+  }
+});
 
 test("同じ分割を再実行し、2回目の結果だけを集計して警告する", async (t) => {
   const { env, list, args, calls, run } = job(t, "1/2");
@@ -264,6 +305,10 @@ function repository(t) {
   return { cwd, git, src, snapshot };
 }
 
+test("差分の見出しと追加行の数が一致しなければ拒否する", () => {
+  assert.throws(() => addedLines("--- /dev/null\n+++ b/test.rs\n@@ -0,0 +1,2 @@\n+fn test() {}\n"), /差分の行数/);
+});
+
 test("日本語のパスと変更後の行番号を保ち、削除行と隣接行を含めない", (t) => {
   const { cwd, src, snapshot } = repository(t);
   const file = join(src, "日本語.rs");
@@ -316,6 +361,56 @@ test("外部の差分ツール、変換、色、接頭辞、名前変更の設�
 
 // 専用セッションとプロセスグループへのシグナル送信は Linux の計測ジョブでのみ使う。
 if (process.platform === "linux") {
+  test("別グループで SIGINT を無視する孫を猶予後に SIGKILL で停止する", async (t) => {
+    const signals = [];
+    const kill = process.kill;
+    t.mock.method(process, "kill", (pid, signal) => {
+      signals.push({ pid, signal, time: Date.now() });
+      return kill(pid, signal);
+    });
+    const deadline = Date.now() + 500;
+    // ジョブ制御で孫を別グループに分け、強制終了が働かなくても4秒で終了させる。
+    const result = await execute(["-c", `
+      set -m
+      trap 'exit 0' INT
+      (trap '' INT; exec sleep 4) &
+      echo "$$ $!"
+      wait
+    `], deadline, true, "bash", 300);
+    const [child, grandchild] = result.stdout.trim().split(" ").map(Number);
+    assert.equal(result.interrupted, true);
+    const interrupt = signals.find(({ pid, signal }) => pid === -child && signal === "SIGINT");
+    const force = signals.find(({ pid, signal }) => pid === -grandchild && signal === "SIGKILL");
+    assert.ok(interrupt && force);
+    assert.ok(force.time - interrupt.time >= 300);
+    assert.equal(spawnSync("ps", ["-s", String(child)]).status, 1);
+  });
+
+  test("既定の猶予内に SIGINT 後の処理を終えた子は正常終了する", async () => {
+    const result = await execute(["-e", `
+      const timer = setTimeout(() => process.exit(1), 5000);
+      process.on("SIGINT", () => {
+        clearTimeout(timer);
+        setTimeout(() => console.log("完了"), 1000);
+      });
+    `], Date.now() + 500, true, process.execPath);
+    assert.equal(result.interrupted, true);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout.trim(), "完了");
+  });
+
+  test("子の標準エラーを親の標準エラーに転送する", async (t) => {
+    let stderr = "";
+    t.mock.method(process.stderr, "write", (chunk) => {
+      stderr += chunk;
+      return true;
+    });
+    const result = await execute(["-e", 'console.error("diagnostic")'], Date.now() + 2000, true, process.execPath);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.equal(stderr, "diagnostic\n");
+  });
+
   test("期限でグループを停止し、子の終了と出力の読み取りを待つ", async () => {
     const result = await execute(["-e", `
       const child = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
