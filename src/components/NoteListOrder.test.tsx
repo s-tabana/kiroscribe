@@ -14,6 +14,12 @@ function delayList(backend: MemoryBackend, startup = false) {
   return (list: NoteSummary[]) => act(async () => respond(list));
 }
 
+function delayListFailure(backend: MemoryBackend) {
+  let fail!: (reason: string) => void;
+  vi.spyOn(backend, "listNotes").mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+  return (reason: string) => act(async () => fail(reason));
+}
+
 function openApp(backend: MemoryBackend) {
   render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>);
   return within(screen.getByRole("navigation", { name: "ノート一覧" }));
@@ -68,6 +74,7 @@ it.each(["変更", "削除"])("[NOTE-009][NOTE-014] 再取得中にノートを%
   } else {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "ノートを削除" })); });
     expect(list.queryByText(old[0].title)).toBeNull();
+    expect(screen.getByLabelText("タイトル")).toHaveValue(old[1].title);
   }
   await reload(old);
   expect(list.queryByText(old[0].title)).toBeNull();
@@ -451,6 +458,7 @@ it("[NOTE-020] 登録後の取得が一度失敗しても、登録前の作成�
   await act(async () => register());
   expect(list.getByText("登録中の会議")).toBeInTheDocument();
   expect(screen.getByLabelText("タイトル")).toHaveValue("登録中の会議");
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("[NOTE-004] 取得中の作成と応答のノートが同時刻なら本体の順を確認する", async () => {
@@ -550,4 +558,134 @@ it("[NOTE-014] 登録前に上から 3 件目が消えたら 4 件目を開く",
   await backend.deleteNote(old[2].id);
   await act(async () => register());
   expect(screen.getByLabelText("タイトル")).toHaveValue("次の会議");
+});
+
+it("[NOTE-020] 起動時の取得が先に失敗しても登録後の取得だけで回復する", async () => {
+  const backend = createMemoryBackend({ seed: true });
+  const notes = await backend.listNotes();
+  const fail = delayListFailure(backend);
+  const respond = delayList(backend);
+  const list = openApp(backend);
+  await act(async () => {});
+  await fail("起動時の取得失敗");
+  expect(backend.listNotes).toHaveBeenCalledTimes(2);
+  await respond(notes);
+  expect(list.getByText(notes[0].title)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("[NOTE-020] 起動時の再試行中は空の案内もエラーも表示しない", async () => {
+  const backend = createMemoryBackend({ seed: true });
+  const notes = await backend.listNotes();
+  backend.onNoteDeleted = () => () => {};
+  const fail = delayListFailure(backend);
+  const respond = delayList(backend);
+  const list = openApp(backend);
+  await fail("起動時の取得失敗");
+  expect(backend.listNotes).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("最初の会議ノートを作りましょう")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await respond(notes);
+  expect(list.getByText(notes[0].title)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("[NOTE-020] 起動時と登録後の取得が失敗したら再試行の失敗だけを知らせる", async () => {
+  const backend = createMemoryBackend();
+  const first = delayListFailure(backend);
+  const second = delayListFailure(backend);
+  const retry = delayListFailure(backend);
+  openApp(backend);
+  await act(async () => {});
+  await first("起動時の取得失敗");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("最初の会議ノートを作りましょう")).toBeNull();
+  await second("登録後の取得失敗");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("最初の会議ノートを作りましょう")).toBeNull();
+  await retry("再試行の失敗");
+  expect(backend.listNotes).toHaveBeenCalledTimes(3);
+  expect(screen.getByRole("alert")).toHaveTextContent("再試行の失敗");
+  expect(screen.getByText("最初の会議ノートを作りましょう")).toBeInTheDocument();
+});
+
+it("[NOTE-020] 再試行の失敗後も先に始めた取得を待ち、成功したら知らせを出さない", async () => {
+  const backend = createMemoryBackend({ seed: true });
+  const notes = await backend.listNotes();
+  const first = delayList(backend);
+  const second = delayListFailure(backend);
+  const retry = delayListFailure(backend);
+  const list = openApp(backend);
+  await act(async () => {});
+  await second("登録後の取得失敗");
+  await retry("再試行の失敗");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("最初の会議ノートを作りましょう")).toBeNull();
+  await first(notes);
+  expect(list.getByText(notes[0].title)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+function reloadTwice(backend: MemoryBackend, noteId: string) {
+  const first = delayList(backend);
+  const second = delayList(backend);
+  act(() => {
+    backend.requestOpenNote({ noteId, enhance: false });
+    backend.requestOpenNote({ noteId, enhance: false });
+  });
+  return [first, second];
+}
+
+it.each([
+  ["中央", 1, 2],
+  ["末尾", 2, 1],
+] as const)("[NOTE-014] 再取得中に一覧から消えた%sのノートを削除するとすぐに隣を開く", async (_, index, next) => {
+  let now = 1_700_000_000_000;
+  const backend = createMemoryBackend({ now: () => now++, confirm: () => true });
+  for (const title of ["末尾の会議", "中央の会議", "先頭の会議"]) backend.simulateMeetingNote(title);
+  const notes = await backend.listNotes();
+  const target = notes[index];
+  const list = openApp(backend);
+  await screen.findByDisplayValue(notes[0].title);
+  await act(async () => list.getByText(target.title).click());
+  await backend.deleteNote(target.id);
+  const remaining = await backend.listNotes();
+  const [first, second] = reloadTwice(backend, target.id);
+  await first(remaining);
+  expect(list.queryByText(target.title)).toBeNull();
+  expect(screen.getByLabelText("タイトル")).toHaveValue(target.title);
+  await act(async () => screen.getByRole("button", { name: "ノートを削除" }).click());
+  expect(screen.getByLabelText("タイトル")).toHaveValue(notes[next].title);
+  await second(remaining);
+  expect(screen.getByLabelText("タイトル")).toHaveValue(notes[next].title);
+});
+
+it("[NOTE-014] 削除に失敗したノートが後で一覧から消えたら次を開く", async () => {
+  const backend = createMemoryBackend({ seed: true, confirm: () => true });
+  const [first, second] = await backend.listNotes();
+  vi.spyOn(backend, "deleteNote").mockRejectedValueOnce("削除できません");
+  openApp(backend);
+  await screen.findByDisplayValue(first.title);
+  await act(async () => screen.getByRole("button", { name: "ノートを削除" }).click());
+  expect(screen.getByRole("alert")).toHaveTextContent("削除できません");
+  expect(screen.getByLabelText("タイトル")).toHaveValue(first.title);
+  await backend.deleteNote(first.id);
+  await act(async () => backend.requestOpenNote({ noteId: first.id, enhance: false }));
+  expect(screen.getByLabelText("タイトル")).toHaveValue(second.title);
+});
+
+it("[NOTE-014] 再取得中に前後のノートが消えて新しい会議が加わっても、元の並びで 2 件下を開く", async () => {
+  let now = 1_700_000_000_000;
+  const backend = createMemoryBackend({ now: () => now++ });
+  for (const title of ["残る会議", "直下", "削除対象", "直上", "先頭の会議"]) backend.simulateMeetingNote(title);
+  const [first, above, target, below, last] = await backend.listNotes();
+  openApp(backend);
+  await screen.findByDisplayValue(first.title);
+  const [respond, finish] = reloadTwice(backend, target.id);
+  for (const note of [above, target, below]) await backend.deleteNote(note.id);
+  await respond([first, last]);
+  expect(screen.getByLabelText("タイトル")).toHaveValue(target.title);
+  act(() => { backend.simulateMeetingNote("新しい会議"); });
+  await finish([first, last]);
+  expect(screen.getByLabelText("タイトル")).toHaveValue(last.title);
 });

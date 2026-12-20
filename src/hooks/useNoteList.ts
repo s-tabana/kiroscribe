@@ -4,11 +4,7 @@ import { toSummary } from "../lib/notes";
 import type { Note, NoteSummary } from "../lib/types";
 
 type Change = (notes: NoteSummary[], onTie: () => void) => NoteSummary[];
-
-interface Deletion {
-  id: string;
-  original?: NoteSummary[];
-}
+type Deletion = { id: string; original?: NoteSummary[] };
 
 interface ListState {
   notes: NoteSummary[];
@@ -52,7 +48,10 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
       return;
     }
     const deleted = deletion?.id === selectedId;
-    const order = (deleted ? deletion.original : undefined) ?? beforeRemoval ?? previous;
+    // 削除の確認時に一覧から消えていた場合は、選択中のノートを含む並びを使う。
+    const order = [deleted ? deletion.original : undefined, beforeRemoval].find(
+      (list) => list?.some((item) => item.id === selectedId),
+    ) ?? previous;
     // 選択後に始めた取得や削除の結果を待つ間は、消える前の並びを残す。
     if (!deleted && (pending.current.size || deleting.current.has(selectedId))) {
       publish({ notes, selectedId, beforeRemoval: order });
@@ -84,6 +83,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
       // 登録前の変更や同時刻の作成順を取り逃さないよう、最新の取得だけ一度再試行する。
       if (retry && latest) void reload(false);
       reconcile(latestState.current.notes);
+      if (requests.size) return;
       onError(error);
     }
     setLoading(false);
