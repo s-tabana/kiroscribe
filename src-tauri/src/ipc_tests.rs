@@ -380,7 +380,11 @@ fn mock_app_with_index_dir(
             "dangerousInsecureTransportProtocol": true,
         }),
     );
-    let builder = mock_builder().plugin(tauri_plugin_updater::Builder::new().build());
+    // 模擬サーバーで、更新の確認とダウンロードもアプリの要求として数える。
+    let updater = tauri_plugin_updater::Builder::new()
+        .header("user-agent", concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")))
+        .expect("更新テスト用の User-Agent が不正です");
+    let builder = mock_builder().plugin(updater.build());
     let app = crate::register_commands(builder)
         .build(context)
         .expect("模擬のアプリを作れません");
