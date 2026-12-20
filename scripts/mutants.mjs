@@ -143,7 +143,8 @@ export async function execute(args, deadline, capture, command = "cargo", graceM
   } else {
     child.stdout.pipe(process.stdout, { end: false });
   }
-  child.stderr.pipe(process.stderr, { end: false });
+  // 標準エラーもコマンドの停止と再開の間に収めるため、標準出力に流す。
+  child.stderr.pipe(process.stdout, { end: false });
 
   const closed = once(child, "close");
   const controller = new AbortController();

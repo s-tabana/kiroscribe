@@ -399,16 +399,45 @@ if (process.platform === "linux") {
     assert.equal(result.stdout.trim(), "完了");
   });
 
-  test("子の標準エラーを親の標準エラーに転送する", async (t) => {
-    let stderr = "";
-    t.mock.method(process.stderr, "write", (chunk) => {
-      stderr += chunk;
-      return true;
+  test("子の標準出力と標準エラーをコマンドの停止と再開の間に出し、再開後に警告する", (t) => {
+    const dir = workspace(t);
+    // 計測の子が終了した後も、孫が標準エラーに書き込む。
+    writeFileSync(join(dir, "cargo"), `#!/bin/bash
+set -eu
+if [[ $2 == --list ]]; then
+  echo '[{},{},{},{}]'
+  echo 'list diagnostic' >&2
+  exit 0
+fi
+while [[ $1 != --output ]]; do shift; done
+mkdir "$2/mutants.out"
+echo '${JSON.stringify(sample)}' > "$2/mutants.out/outcomes.json"
+echo 'measurement'
+echo 'diagnostic' >&2
+printf '%1048576s\\n' '' >&2
+(sleep 0.1; echo 'last diagnostic') >&2 &
+exit 2
+`, { mode: 0o755 });
+    const script = fileURLToPath(new URL("./mutants.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [script], {
+      env: {
+        PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, SHARD: "0/1",
+        DEADLINE: Math.floor(Date.now() / 1000) + 30, GITHUB_STEP_SUMMARY: join(dir, "summary"),
+      },
+      encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 10_000,
     });
-    const result = await execute(["-e", 'console.error("diagnostic")'], Date.now() + 2000, true, process.execPath);
-    assert.equal(result.status, 0);
-    assert.equal(result.stdout, "");
-    assert.equal(stderr, "diagnostic\n");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr.length, 0);
+    const [start, list, listing, run, measurement] = result.stdout.split(/^::stop-commands::(.+)\n/m);
+    assert.equal(start, "");
+    assert.equal(listing, `list diagnostic\n\n::${list}::\n`);
+    const tail = `\n::${run}::\n${summarize(sample, 4).warnings[0]}\n`;
+    assert.ok(measurement.endsWith(tail));
+    // 子の標準出力と標準エラーの間では読み取り順を指定しない。
+    const output = measurement.slice(0, -tail.length);
+    assert.ok(output.includes("measurement\n"));
+    const diagnostic = output.replace("measurement\n", "");
+    assert.ok(diagnostic === `diagnostic\n${" ".repeat(1024 * 1024)}\nlast diagnostic\n`);
   });
 
   test("期限でグループを停止し、子の終了と出力の読み取りを待つ", async () => {
