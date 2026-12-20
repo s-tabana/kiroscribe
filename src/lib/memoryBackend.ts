@@ -291,6 +291,10 @@ function demoMeetingSignals(): MeetingSignalStatus {
 
 export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend {
   const now = options.now ?? (() => Date.now());
+  const ticks = options.now ?? (() => Math.floor(performance.now()));
+  let started = 0;
+  const clockOrigin = now() - ticks();
+  let answerUntil = 0;
   const notes = new Map<string, Note>();
   const segments = new Map<string, Segment[]>();
   const breaks = new Map<string, TranscriptBreak[]>();
@@ -357,7 +361,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const recordingCheckAnswers: { noteId: string; deadline: number; keep: boolean }[] = [];
   const meetingConfirmAnswers: { requestId: number; record: boolean }[] = [];
   let lastSaved: { fileName: string; markdown: string } | null = null;
-  let verboseUntil: number | null = null;
+  let verboseEnd: number | null = null;
   const debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[] = [];
 
   let appVersion = options.version ?? packageVersion;
@@ -515,10 +519,19 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     if (!note) throw `ノートが見つかりません: ${id}`;
     return note;
   };
+  const recordingStatus = () => {
+    const since = now() - (ticks() - started);
+    if (recording.runningSince !== null && Math.abs(since - recording.runningSince) > 16) {
+      return { ...recording, runningSince: since };
+    }
+    return { ...recording };
+  };
   const setRecording = (next: RecordingStatus) => {
+    if (next.state === "recording" && recording.state !== "recording") started = ticks();
     recording = next;
-    statusEvents.emit({ ...next });
-    return { ...next };
+    recording = recordingStatus();
+    statusEvents.emit({ ...recording });
+    return { ...recording };
   };
 
   const addSegment = (noteId: string, speaker: Speaker, text: string): Segment => {
@@ -951,12 +964,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return [...(breaks.get(noteId) ?? [])];
     },
     async getRecordingStatus() {
-      return { ...recording };
+      return recordingStatus();
     },
     async startRecording(noteId) {
       // 確かめる順と文は、本体（Rust 側の start_for_note）に合わせる
       if (recording.state === "recording" || recording.state === "paused") {
-        if (recording.noteId === noteId) return { ...recording };
+        if (recording.noteId === noteId) return recordingStatus();
         throw "別のノートで録音中です。先にそちらの録音を停止してください";
       }
       if (recording.state === "finishing") {
@@ -1006,7 +1019,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return setRecording({
         ...recording,
         state: "paused",
-        elapsedMs: elapsedMs(recording, now()),
+        elapsedMs: elapsedMs({ ...recording, runningSince: started }, ticks()),
         runningSince: null,
       });
     },
@@ -1062,7 +1075,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async getRecordingCheckRemaining(noteId, deadline) {
       if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
-      return Math.max(0, deadline - now());
+      return Math.max(0, answerUntil - ticks());
     },
     onPopupUpdate: (cb) => popupEvents.on(cb),
     async closePopup() {
@@ -1140,6 +1153,10 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       openNoteEvents.emit(request);
     },
     setPopup(payload) {
+      if (payload?.kind === "confirmEnd" &&
+          (popup?.kind !== "confirmEnd" || popup.noteId !== payload.noteId || popup.deadline !== payload.deadline)) {
+        answerUntil = payload.deadline - clockOrigin;
+      }
       popup = payload;
       if (payload) popupEvents.emit(payload);
     },
@@ -1217,12 +1234,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async getDebugLogStatus() {
       // 本体と同じく、期限が過ぎたらオフに戻す
-      if (verboseUntil !== null && verboseUntil <= now()) verboseUntil = null;
-      return { verboseUntil };
+      const current = ticks();
+      if (verboseEnd !== null && verboseEnd <= current) verboseEnd = null;
+      return { verboseUntil: verboseEnd === null ? null : now() + (verboseEnd - current) };
     },
     async setDebugVerbose(enabled) {
-      verboseUntil = enabled ? now() + DEBUG_VERBOSE_MS : null;
-      return { verboseUntil };
+      verboseEnd = enabled ? ticks() + DEBUG_VERBOSE_MS : null;
+      return { verboseUntil: enabled ? now() + DEBUG_VERBOSE_MS : null };
     },
     async writeDebugLog(level, event, fields) {
       debugLog.push({ level, event, fields });

@@ -1,7 +1,11 @@
 //! 通信まわりの仕様のテスト（打ち切り・エラーの文・再試行・送り先・API キーを表示しないこと）と、
 //! 録音のパイプラインの細かい振る舞い（文脈の長さ・入力の大きさ）。
 
-use std::io::Read;
+#[path = "support/socket.rs"]
+mod socket;
+#[path = "support/requests.rs"]
+mod requests;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -81,6 +85,7 @@ fn request_timeouts_are_the_documented_values() {
 async fn slow_transcription_times_out_and_is_retried_as_a_network_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -142,19 +147,19 @@ async fn connection_failure_explains_what_to_check() {
 #[tokio::test]
 async fn broken_response_is_reported_as_a_communication_failure() {
     // 接続は受け付けるが、応答を返さずに切るサーバー
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buffer = [0u8; 1024];
-        let _ = stream.read(&mut buffer);
-        // 何も返さずに閉じる
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            socket::accept_app(listener, "/audio/transcriptions"),
+        ).await.unwrap();
     });
 
     let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
         .with_base_url(&format!("http://127.0.0.1:{port}"));
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
-    server.join().unwrap();
+    server.await.unwrap();
 
     assert!(matches!(err, CoreError::Http(_)), "{err:?}");
     assert!(err.to_string().starts_with("通信に失敗しました（"), "{err}");
@@ -195,6 +200,7 @@ async fn stream_error_events_map_to_http_statuses() {
     for (kind, status, retried) in cases {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .and(path("/messages"))
             .respond_with(ErrorEventOnce {
                 kind,
@@ -204,7 +210,7 @@ async fn stream_error_events_map_to_http_statuses() {
             .await;
         let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
         let result = stream(&client).await;
-        let calls = server.received_requests().await.unwrap().len();
+        let calls = requests::app_requests(&server).await.len();
 
         if retried {
             // 文章が届く前なので、試し直して成功する
@@ -225,6 +231,7 @@ async fn stream_error_events_map_to_http_statuses() {
     for (kind, status) in [("overloaded_error", 529), ("rate_limit_error", 429), ("api_error", 500)] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(sse(&[json!({"type": "error", "error": {"type": kind, "message": "詳細"}})]))
             .mount(&server)
             .await;
@@ -234,7 +241,7 @@ async fn stream_error_events_map_to_http_statuses() {
             matches!(err, CoreError::Api { status: s, .. } if s == status),
             "{kind}: {err:?}"
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 3, "{kind}");
+        assert_eq!(requests::app_requests(&server).await.len(), 3, "{kind}");
     }
 }
 
@@ -257,11 +264,13 @@ fn api_endpoints_are_fixed_https_hosts() {
 async fn each_key_goes_only_to_its_own_service_and_github_gets_none() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "こんにちは"})))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/messages"))
         .respond_with(sse(&text_events("OK")))
         .mount(&server)
@@ -291,7 +300,7 @@ async fn each_key_goes_only_to_its_own_service_and_github_gets_none() {
     help.fetch_guide().await.unwrap();
     help.fetch_releases().await.unwrap();
 
-    let requests = server.received_requests().await.unwrap();
+    let requests = requests::app_requests(&server).await;
     assert_eq!(requests.len(), 4);
     for request in &requests {
         let everything = format!(
@@ -363,6 +372,7 @@ async fn key_fragments_in_api_errors_do_not_reach_messages_or_logs() {
     let server = MockServer::start().await;
     let openai_message = format!("Incorrect API key provided: {LEAKED_KEY}. You can find your API key at https://platform.openai.com/account/api-keys.");
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
             "error": {"message": openai_message, "type": "invalid_request_error", "code": "invalid_api_key"}
@@ -397,11 +407,13 @@ You can find your API key at https://platform.openai.com/account/api-keys.）。
     // Claude: HTTP のエラーの本文と、応答の途中で届くエラー
     let claude_http = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(ResponseTemplate::new(401).set_body_string(format!("invalid key {LEAKED_KEY}")))
         .mount(&claude_http)
         .await;
     let claude_stream = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(sse(&[json!({
             "type": "error",
             "error": {"type": "invalid_request_error", "message": format!("bad credential {LEAKED_KEY}")}
@@ -509,7 +521,7 @@ fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop
         for block in audio.chunks(RATE as usize / 100) {
             clock += 10;
             processor.process(&AudioFrame {
-                captured_at: clock,
+                captured_at: kiroscribe_core::time::Moment::simulated(clock, clock),
                 samples: block.to_vec(),
             });
         }
@@ -707,6 +719,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     // 1. 503 を 1 回返した後に 200 で回復し、次の区間も順番どおり処理される
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([503])),
@@ -724,7 +737,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 3);
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。", "発話2。"]);
     assert!(sink.errors.lock().unwrap().is_empty());
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
@@ -741,6 +754,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     // 2. 上限（4 回）まで 503 が続くと失敗を知らせ、次の区間は続けて文字起こしする
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([503, 503, 503, 503])),
@@ -758,7 +772,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 5);
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。"]);
     assert_eq!(sink.errors.lock().unwrap().len(), 1);
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
@@ -783,6 +797,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     // 3. 401 は再試行せず、認証エラーとして 1 回だけ知らせて後続を送らない
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(ScriptedStatus {
             statuses: Mutex::new(VecDeque::from([401, 401])),
@@ -800,7 +815,7 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy).await;
 
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 1);
     assert!(sink.transcripts.lock().unwrap().is_empty());
     assert!(sink.errors.lock().unwrap().is_empty());
     assert_eq!(sink.auth_errors.lock().unwrap().len(), 1);
@@ -848,6 +863,7 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(FailOnceThenOk {
             statuses: Mutex::new(VecDeque::from([503])),
@@ -875,7 +891,7 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     run_transcription_worker(rx, transcriber, sink.clone(), fast()).await;
 
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["回復した発話。"]);
-    let requests = server.received_requests().await.unwrap();
+    let requests = requests::expect_posts(&server, "/audio/transcriptions").await;
     assert_eq!(requests.len(), 2);
     for req in &requests {
         assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-or-v1-OPENROUTER");
@@ -909,6 +925,7 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     // OpenRouter キー断片（sk-or-v1-...）もエラー文から伏せられる
     let err_server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
             "error": { "code": 401, "message": "Invalid key sk-or-v1-secret123456" }
         })))
@@ -926,11 +943,13 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     // Claude（Anthropic）でもキー付き要求のリダイレクトに従わない
     let target = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(sse(&text_events("漏えい")))
         .mount(&target)
         .await;
     let source = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/messages"))
         .respond_with(
             ResponseTemplate::new(307)
@@ -943,5 +962,6 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Api { service: "Anthropic", status: 307, .. }), "{err:?}");
-    assert!(target.received_requests().await.unwrap().is_empty());
+    assert_eq!(requests::expect_posts(&source, "/messages").await.len(), 1);
+    assert!(requests::app_requests(&target).await.is_empty());
 }

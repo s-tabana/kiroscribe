@@ -103,7 +103,7 @@ pub fn run() {
                 debug::record(app.handle(), LogEvent::SettingsMigrationFailed { diagnostic });
             }
             if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
-                debug::restore_verbose(&log, &db, now_ms());
+                debug::restore_verbose(&log, &db, kiroscribe_core::time::Moment::now());
             }
             // アプリ内更新で再起動した直後か（下で、ウィンドウを出すかどうかを決める）
             let restart = update::take_restart(&db, &version, now_ms());

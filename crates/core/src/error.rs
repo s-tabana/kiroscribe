@@ -780,27 +780,34 @@ mod tests {
     // [LOG-007]
     #[tokio::test]
     async fn tls_handshake_failure_is_classified_as_tls() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut buf = [0u8; 128];
-            let _ = std::io::Read::read(&mut stream, &mut buf);
-            let _ = std::io::Write::write_all(&mut stream, b"not-tls");
-        });
-        let err = reqwest::Client::builder()
+        // TLS の接続開始時には HTTP ヘッダーがない。クライアントが終了するまで接続を受ける。
+        let mut connections = tokio::task::JoinSet::new();
+        let server = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                connections.spawn(async move {
+                    let mut buf = [0u8; 128];
+                    if stream.read(&mut buf).await.is_ok() && buf[0] == 0x16 {
+                        let _ = stream.write_all(b"not-tls").await;
+                    }
+                });
+            }
+        };
+        let request = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(2))
             .timeout(std::time::Duration::from_secs(2))
             .no_proxy()
             .build()
             .unwrap()
             .get(format!("https://127.0.0.1:{port}/"))
-            .send()
-            .await
-            .unwrap_err();
-        server.join().unwrap();
+            .send();
+        let err = tokio::select! {
+            result = request => result.unwrap_err(),
+            _ = server => unreachable!(),
+        };
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(

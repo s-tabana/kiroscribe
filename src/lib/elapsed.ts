@@ -1,7 +1,7 @@
 import type { RecordingStatus } from "./types";
 
 /** 一時停止を除いた録音時間（ミリ秒） */
-export function elapsedMs(status: RecordingStatus, now: number = Date.now()): number {
+export function elapsedMs(status: RecordingStatus, now: number): number {
   return status.elapsedMs + (status.runningSince !== null ? Math.max(0, now - status.runningSince) : 0);
 }
 
