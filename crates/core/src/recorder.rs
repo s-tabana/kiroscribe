@@ -322,10 +322,8 @@ impl SourceProcessor {
     }
 
     fn finish_before_gap(&mut self) {
-        for chunk in self.chunker.push(&self.resampler.drain_tail()) {
-            self.send(chunk);
-        }
-        if let Some(chunk) = self.chunker.finish_before_gap() {
+        let tail = self.resampler.drain_tail();
+        for chunk in self.chunker.finish_before_gap(&tail) {
             self.send(chunk);
         }
     }
@@ -801,6 +799,38 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].started_at, T0);
         assert!(jobs[0].ended_at >= T0 + 6_000);
+    }
+
+    // [REC-007][TRN-016]
+    #[test]
+    fn idle_before_pause_preserves_the_noise_estimate_on_resume() {
+        let record = |timeout| {
+            let mut h = harness_with_rate(Speaker::Me, TARGET_SAMPLE_RATE);
+            h.play(&vec![0.05; RATE as usize * 4]);
+            let noisy = |gain: f32| -> Vec<f32> {
+                tone(1.5).into_iter().map(|v| v * gain + 0.05).collect()
+            };
+            h.play(&noisy(1.0));
+            if timeout {
+                h.idle(3_250);
+            } else {
+                h.clock.fetch_add(3_250, Ordering::SeqCst);
+            }
+            h.paused.store(true, Ordering::SeqCst);
+            h.play(&silence(0.1));
+            h.paused.store(false, Ordering::SeqCst);
+            h.play(&noisy(0.1));
+            h.play(&noisy(1.0));
+            h.processor.finish();
+            let jobs = h.drain_jobs();
+            assert_eq!(jobs.len(), 2);
+            jobs.into_iter().last().unwrap()
+        };
+        let expected = record(false);
+        let actual = record(true);
+        assert_eq!(actual.started_at, expected.started_at);
+        assert_eq!(actual.ended_at, expected.ended_at);
+        assert!(actual.wav == expected.wav);
     }
 
     // [TRN-016][TRN-006][TRN-010]

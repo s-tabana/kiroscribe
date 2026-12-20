@@ -232,7 +232,20 @@ impl Chunker {
     }
 
     /// 長い無音のうち、直前の発話を区切る分だけを処理する。
-    pub(crate) fn finish_before_gap(&mut self) -> Option<Chunk> {
+    pub(crate) fn finish_before_gap(&mut self, tail: &[f32]) -> Vec<Chunk> {
+        // 一時停止を挟んで再開する場合、補った無音は背景雑音の推定に含めない。
+        let levels = self.recent_levels.clone();
+        let index = self.recent_index;
+        let mut chunks = self.push(tail);
+        if let Some(chunk) = self.finish_with_silence() {
+            chunks.push(chunk);
+        }
+        self.recent_levels = levels;
+        self.recent_index = index;
+        chunks
+    }
+
+    fn finish_with_silence(&mut self) -> Option<Chunk> {
         let mut frame = std::mem::take(&mut self.partial);
         while !frame.is_empty() || self.in_speech {
             frame.resize(self.frame_len, 0.0);
