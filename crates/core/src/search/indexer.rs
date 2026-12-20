@@ -179,7 +179,7 @@ enum Message {
     RemoveNote(String),
     SetDebugLog(DebugLog),
     #[cfg(test)]
-    RetryTick,
+    TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -1025,10 +1025,8 @@ impl Worker {
                     return;
                 }
                 #[cfg(test)]
-                Ok(Message::RetryTick) => {
-                    if !self.missing.is_empty() {
-                        self.check_roots();
-                    }
+                Ok(Message::TestStep(step)) => {
+                    step(&mut self);
                     false
                 }
                 Ok(Message::Rescan) => {
