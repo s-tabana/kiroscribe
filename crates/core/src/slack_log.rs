@@ -332,7 +332,7 @@ struct SlackLog {
     /// ファイルが最初に見つからなくなった時刻（UNIX ミリ秒）。
     missing_since_ms: Option<i64>,
     last_seen_ms: i64,
-    /// 起動時に通常版の場所で読んだ終了の時刻。専用ログでは録音セッションの終了まで保留する。
+    /// 通常版の場所では起動時の最後の終了、専用ログでは反映を待つ終了の時刻。
     startup_end: Option<i64>,
     room: Option<SlackKept>,
     /// 参加中に読んだ、自分の退出かほかの人の退出かが分からない行。参加中でなくなったら `room` にする。
@@ -559,6 +559,8 @@ pub struct SlackWatcher {
     last_in_huddle_ms: Option<i64>,
     /// 起動後に通常版を一度でも確認した場合は、終了の行の書き手を限定しない。
     regular_seen: bool,
+    /// 起動時にマイクが未使用なら、専用ログを初めて読むまで終了を調べる。
+    checking_startup: bool,
     lingering_capture: bool,
     /// 参加中になった時刻（UNIX ミリ秒）。マイクでの判定では、Slack がマイクを使っている間を参加中とする。
     /// 会議の開始の確定まで続いたら [`START_CONFIRMED`] にし、参加中でなくなったら消す。
@@ -601,6 +603,7 @@ impl SlackWatcher {
             switched_while_stopped: false,
             last_in_huddle_ms: None,
             regular_seen: false,
+            checking_startup: false,
             lingering_capture: false,
             in_huddle_since_ms: None,
             mic_since_ms: None,
@@ -661,11 +664,8 @@ impl SlackWatcher {
                 }
             }
         }
-        let startup = self.last_search_ms.is_none() && !slack_mic;
-        if slack_mic && self.lingering_capture {
-            for log in &mut self.logs {
-                log.startup_end = None;
-            }
+        if self.last_search_ms.is_none() {
+            self.checking_startup = !slack_mic;
         }
         self.find_logs(&poll);
         let read: Vec<_> = (0..self.logs.len())
@@ -683,6 +683,7 @@ impl SlackWatcher {
             self.end_shared_huddles(&poll);
         }
         self.lingering_capture = !slack_mic && slack_capture_active;
+        let read_package = read.iter().any(|(i, _)| self.logs[*i].package().is_some());
         for (index, rows) in read {
             // 初めて読んだログの過去の行は、マイクでの判定からログでの判定に戻す根拠にしない。
             let first = self.logs[index].identity.replace(rows.identity).is_none();
@@ -706,23 +707,8 @@ impl SlackWatcher {
                     }
                 }
             }
-            let log = &mut self.logs[index];
-            if startup && log.install == Some(SlackInstall::Regular) {
-                // アンケートや招待の時刻を、以前の退出の時刻として使わない。
-                log.startup_end = match log.huddle_state.as_deref() {
-                    Some("NOT_STARTED" | "ENDING") => log.state_at_ms,
-                    Some("STARTED") | None => None,
-                    _ => log
-                        .room
-                        .as_ref()
-                        .filter(|r| r.kind == SlackLineKind::Leave)
-                        .and_then(|r| match stamp_at_start(r.at_text.as_deref()?) {
-                            Stamp::Present { at_ms, .. } => Some(at_ms),
-                            _ => None,
-                        }),
-                };
-            }
         }
+        self.checking_startup &= !read_package;
         // すべての場所の終了を反映してから、表示を決める。
         if !slack_mic {
             self.end_shared_huddles(&poll);
@@ -1080,11 +1066,6 @@ impl SlackWatcher {
                         })
                     });
                 let ended = name != "STARTED";
-                // 初回に読んだ再参加より後の終了だけを照合する。
-                let exit = (first && local && !ended)
-                    .then(|| self.logs.iter().find(|r| r.install == regular)?.startup_end)
-                    .flatten()
-                    .filter(|exit| at_ms.is_some_and(|at| *exit > at));
                 if let Some(at_ms) = at_ms.filter(|_| ended) {
                     let pending = self
                         .logs
@@ -1104,15 +1085,49 @@ impl SlackWatcher {
                         });
                     }
                 }
+                let log = &self.logs[index];
+                let leave = previous.filter(|l| ended && l.kind == SlackLineKind::Leave);
+                let startup_end = if self.checking_startup && log.install == regular {
+                    // アンケートや招待の時刻で、直前の終了を上書きしない。
+                    let end = match name.as_str() {
+                        "NOT_STARTED" | "ENDING" => at_ms,
+                        _ => leave.as_ref().and_then(|l| {
+                            match stamp_at_start(l.at_text.as_deref()?) {
+                                Stamp::Present { at_ms, .. } => Some(at_ms),
+                                _ => None,
+                            }
+                        }),
+                    };
+                    // 後の状態の時刻が戻っていれば、時計が戻る前の終了を使わない。
+                    end.or(log.startup_end)
+                        .filter(|end| at_ms.is_none_or(|at| *end <= at))
+                } else if local && !ended {
+                    // Slack の再起動前の状態は未取得のままにする。
+                    let exit = if first && self.checking_startup {
+                        self.logs
+                            .iter()
+                            .find(|r| r.install == regular)
+                            .and_then(|r| r.startup_end)
+                    } else {
+                        log.startup_end
+                    };
+                    at_ms.and_then(|at| {
+                        let mut row = self.row(log, at);
+                        row.local = true;
+                        exit.filter(|exit| *exit > at && row.running(poll) != Some(false))
+                    })
+                } else {
+                    None
+                };
                 let log = &mut self.logs[index];
-                log.startup_end = exit.filter(|_| poll.slack_capture_active);
+                log.startup_end = startup_end;
                 log.store_end = false;
                 log.huddle_state = Some(name);
                 log.state_at_ms = at_ms;
-                log.local_state = local && (exit.is_none() || poll.slack_capture_active);
+                log.local_state = local;
                 log.moved_state = moved;
                 // 判定に使わなかった退出の行も、直後に `STARTED` 以外の行があれば、この Slack の退出として使う。
-                if let Some(leave) = previous.filter(|l| ended && l.kind == SlackLineKind::Leave) {
+                if let Some(leave) = leave {
                     log.room = Some(leave);
                 }
             }
@@ -1142,11 +1157,6 @@ impl SlackWatcher {
                 || first && log.package().is_none()
             {
                 return;
-            }
-        }
-        if !first && kind == SlackLineKind::Join {
-            for log in &mut self.logs {
-                log.startup_end = None;
             }
         }
         let log = &mut self.logs[index];
@@ -9227,7 +9237,7 @@ mod tests {
 
     // [MTG-050]
     #[test]
-    fn a_new_join_or_mic_use_cancels_the_deferred_startup_exit() {
+    fn a_join_or_mic_use_does_not_cancel_the_deferred_startup_exit() {
         for mic in [false, true] {
             let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
             s.mic = mic;
@@ -9235,11 +9245,179 @@ mod tests {
                 s.write(STORE, &[("sh_room_join,", 125)]);
             }
             s.to(130);
-            s.mic = false;
+            s.capture_only = false;
+            if mic {
+                s.to(160);
+                s.mic = false;
+            }
+            s.to(200);
+            let stop = if mic { 180 } else { 150 };
+            assert_eq!(s.events, [(116, true), (stop, false)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_later_store_started_supersedes_the_deferred_startup_exit() {
+        for started in [102, 103, 125] {
+            let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
+            s.write(STORE, &[("huddleState STARTED,", started)]);
+            s.to(130);
             s.capture_only = false;
             s.to(200);
-            assert_eq!(s.events, [(116, true)]);
+            if started < 103 {
+                assert_eq!(s.events, [(116, true), (150, false)]);
+            } else {
+                assert_eq!(s.events, [(116, true)]);
+            }
         }
+    }
+
+    fn restart_with_delayed_state(both: bool, end: &str, state: &str, restart: i64) -> Installs {
+        let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+        s.write(
+            REGULAR,
+            &[
+                ("huddleState STARTED,", 10),
+                ("sh_room_join,", 11),
+                ("huddleState NOT_STARTED,", 14),
+                ("sh_room_leave,", 15),
+                (end, 103),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        s.now = restart - 2;
+        if restart < 108 {
+            s.to(106);
+        }
+        s.write(REGULAR, &[(state, 108)]);
+        modify_at(&s, REGULAR, 108);
+        s.to(110);
+        s.write(
+            STORE,
+            &[
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 61),
+                ("sh_room_join,", 62),
+            ],
+        );
+        modify_at(&s, STORE, 112);
+        s.to(200);
+        s
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_keeps_the_end_before_a_survey_or_invitation() {
+        for both in [false, true] {
+            for restart in [110, 114] {
+                for end in ["huddleState NOT_STARTED,", "huddleState ENDING,"] {
+                    for state in ["huddleState SURVEY,", "huddleState PENDING,"] {
+                        let s = restart_with_delayed_state(both, end, state, restart);
+                        assert!(s.events.is_empty(), "{both} {restart} {end} {state}");
+                    }
+                }
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_updates_the_end_until_the_store_log_returns() {
+        for both in [false, true] {
+            for state in ["STARTED", "SURVEY", "PENDING", "NOT_STARTED", "ENDING"] {
+                let row = format!("huddleState {state},");
+                let s = restart_with_delayed_state(both, "huddleState NOT_STARTED,", &row, 104);
+                let time = match state {
+                    "NOT_STARTED" | "ENDING" => 108,
+                    _ => 103,
+                };
+                assert_eq!(
+                    regular_state(&s).startup_end,
+                    Some(s.base_ms + time * 1_000)
+                );
+                assert!(s.events.is_empty(), "{both} {state}");
+            }
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn startup_uses_the_first_end_written_while_the_store_log_is_missing() {
+        for both in [false, true] {
+            let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+            s.write(REGULAR, &[("sh_room_join,", 11)]);
+            modify_at(&s, REGULAR, 11);
+            s.now = 102;
+            s.to(104);
+            assert!(regular_state(&s).startup_end.is_none());
+            s.write(REGULAR, &[("huddleState ENDING,", 108)]);
+            s.to(110);
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 61),
+                    ("sh_room_join,", 62),
+                ],
+            );
+            modify_at(&s, STORE, 112);
+            s.to(200);
+            assert!(s.events.is_empty());
+            assert_eq!(regular_state(&s).startup_end, Some(s.base_ms + 108_000));
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_ignores_an_exit_before_a_clock_rollback_detected_by_a_survey() {
+        for (state, at, expected_end) in [
+            ("huddleState SURVEY,", 89, None),
+            ("huddleState ENDING,", 79, Some(79)),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 11), ("huddleState NOT_STARTED,", 103)],
+            );
+            s.write(
+                STORE,
+                &[
+                    ("huddleState NOT_STARTED,", 60),
+                    ("huddleState STARTED,", 80),
+                    ("sh_room_join,", 81),
+                ],
+            );
+            s.write(REGULAR, &[(state, at)]);
+            modify_at(&s, REGULAR, at);
+            modify_at(&s, STORE, 90);
+            s.now = 92;
+            s.to(150);
+            assert_eq!(s.events, [(98, true)]);
+            assert_eq!(
+                regular_state(&s).startup_end,
+                expected_end.map(|t: i64| s.base_ms + t * 1_000)
+            );
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_join_at_the_exact_time_of_the_exit_is_discarded_in_the_same_poll() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(94);
+        s.lose(STORE, 4);
+        s.mic = false;
+        s.capture_only = true;
+        regular_rows(&s, 98_100, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+        let join = row_at(&s, 98_100, "sh_room_join,");
+        append(&s, STORE, LOG_FILE_NAME, &(join + "\n"));
+        s.to(100);
+        let store = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+        assert_eq!(store.huddle_state.as_deref(), Some("NOT_STARTED"));
+        assert!(store.room.is_none() && store.join_at_ms.is_none());
     }
 
     // [MTG-050]
@@ -9693,7 +9871,7 @@ mod tests {
     // [MTG-050]
     #[test]
     fn only_the_regular_log_can_supply_a_previous_exit_at_startup() {
-        for (last, ended) in [("SURVEY", true), ("STARTED", false)] {
+        for last in ["SURVEY", "STARTED"] {
             let mut s = Installs::running(&[REGULAR, STORE]);
             let state = format!("huddleState {last},");
             for store in [REGULAR, STORE] {
@@ -9712,7 +9890,10 @@ mod tests {
             s.to(42);
             assert_eq!(s.slack.logs.len(), 2);
             for log in &s.slack.logs {
-                assert_eq!(log.startup_end.is_some(), ended && log.package().is_none());
+                assert_eq!(
+                    log.startup_end,
+                    log.package().is_none().then_some(s.base_ms + 31_000)
+                );
             }
             s.write(REGULAR, &[("huddleState NOT_STARTED,", 44)]);
             s.to(46);
@@ -9883,7 +10064,7 @@ mod tests {
 
     // [MTG-050]
     #[test]
-    fn a_room_line_mentioning_started_is_not_a_previous_state() {
+    fn a_later_regular_end_prevents_restart_even_if_a_join_mentions_started() {
         let mut s = Installs::running(&[REGULAR, STORE]);
         s.write(
             REGULAR,
