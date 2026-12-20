@@ -47,7 +47,6 @@ import {
 import { emptyMeetingSignals } from "./meetingSignals";
 import { version as packageVersion } from "../../package.json";
 import bundledGuide from "../../docs/guide.md?raw";
-import bundledChangelog from "../../CHANGELOG.md?raw";
 
 /** テスト用に AI の応答の進み具合を差し替えるときの引数 */
 export interface StreamContext {
@@ -151,7 +150,7 @@ export interface MemoryBackend extends Backend {
   /** writeDebugLog で書いた出来事（テスト用） */
   readonly debugLog: { level: "info" | "error"; event: string; fields?: Record<string, unknown> }[];
 
-  /** ヘルプの内容を差し替える（既定はリポジトリの docs/guide.md と CHANGELOG.md） */
+  /** ヘルプの内容を差し替える（既定はリポジトリの docs/guide.md のみ） */
   setHelpContent(content: { guide?: string; releases?: ReleaseNote[] }): void;
   /** ヘルプの出どころを切り替える。cache / bundled は「取得できなかった」状態の再現 */
   setHelpSource(source: ContentSource): void;
@@ -238,37 +237,6 @@ function demoAnswer(question: string): string {
     return "件名: 12/5 リリースの件\n\nお疲れさまです。本日の定例で、リリース日を 12月5日 に確定しました。外部 API の回答次第では一部機能を次回に回します。引き続きよろしくお願いします。";
   }
   return "この会議では、その点について具体的な話は出ていませんでした。";
-}
-
-/** CHANGELOG.md を「## バージョン (日付)」の節ごとに分ける（Rust 側 parse_changelog の簡易版） */
-function parseChangelog(markdown: string): ReleaseNote[] {
-  const releases: ReleaseNote[] = [];
-  let current: { note: ReleaseNote; lines: string[] } | null = null;
-  const finish = () => {
-    if (current) releases.push({ ...current.note, body: current.lines.join("\n").trim() });
-    current = null;
-  };
-  for (const line of markdown.split("\n")) {
-    if (!line.startsWith("## ")) {
-      current?.lines.push(line);
-      continue;
-    }
-    finish();
-    const heading = /^## v?(\d[\w.+-]*)\s*[(（]?([^)）]*)[)）]?\s*$/.exec(line);
-    if (!heading) continue;
-    const [, version, date] = heading;
-    const note: ReleaseNote = {
-      tagName: `v${version}`,
-      version,
-      name: `v${version}`,
-      publishedAt: date.trim() || null,
-      body: "",
-      htmlUrl: null,
-    };
-    current = { note, lines: [] };
-  }
-  finish();
-  return releases;
 }
 
 /** 0.2.0 → 0.3.0（プレビューで「新しい版がある」状態を作るため） */
@@ -392,7 +360,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
 
   let appVersion = options.version ?? packageVersion;
   let helpGuide: string = bundledGuide;
-  let helpReleases: ReleaseNote[] = parseChangelog(bundledChangelog);
+  let helpReleases: ReleaseNote[] | null = null;
   let helpSource: ContentSource = "network";
   let helpFetchedAt: number | null = null;
   const openedUrls: string[] = [];
@@ -1280,7 +1248,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return { markdown: helpGuide, ...helpMeta() };
     },
     async getReleaseNotes() {
-      return { releases: helpReleases.map((r) => ({ ...r })), ...helpMeta() };
+      const { source, fetchedAt } = helpMeta();
+      if (source === "bundled" || helpReleases === null) {
+        return { releases: [], source: "unavailable", fetchedAt: null };
+      }
+      return { releases: helpReleases.map((r) => ({ ...r })), source, fetchedAt };
     },
     async openExternal(url) {
       if (!/^https:\/\//i.test(url)) throw "このリンクは開けません（https:// で始まるリンクだけを開けます）";

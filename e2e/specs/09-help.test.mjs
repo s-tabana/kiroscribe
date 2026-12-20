@@ -1,5 +1,5 @@
 // ヘルプ: 使い方とリリースノートをオンライン（模擬サーバー）から取得して表示する。
-// 取得できないときは、前回取得した内容か、アプリに同梱の内容を表示する。
+// 保存済みの内容がないときの表示と、再読み込みも確かめる。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -66,7 +66,7 @@ test("[HLP-003][HLP-004][HLP-005][HLP-011][HLP-014] ヘルプに、オンライ�
   await session.waitForText(notice, "保存済みの内容を表示しています");
 });
 
-test("[HLP-005][HLP-007] オンラインの内容を一度も取得できていないときは、アプリに同梱の使い方とリリースノートが表示される", async (ctx) => {
+test("[HLP-005][HLP-007] 初回の取得に失敗したときは、同梱の使い方とリリース一覧へのリンクが表示される", async (ctx) => {
   ctx.server.github.guide = null;
   ctx.server.github.releases = null;
   const session = await ctx.launch();
@@ -76,17 +76,20 @@ test("[HLP-005][HLP-007] オンラインの内容を一度も取得できてい�
   await session.waitForText(notice, "オンラインの最新版を取得できないため、アプリに同梱の内容を表示しています");
 
   await session.click(tab("リリースノート"));
-  // 同梱のリリースノート（CHANGELOG.md）には、いまのバージョンの節がある
-  const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
-  const releases = await session.waitForText(panel, version, { timeout: 30_000 });
-  assert.ok(releases.includes("現在のバージョン"), releases);
-  await session.waitForText(notice, "アプリに同梱の内容を表示しています");
+  await session.waitForText(notice, "リリースノートを取得できませんでした。");
+  await session.waitForText(panel, "GitHub でリリース一覧を見る");
+  await session.click(`${panel} a`);
+  await session.waitUntil(() => ctx.work.openedUrls().length === 1, { message: "リリース一覧を外部ブラウザで開く" });
+  assert.deepEqual(ctx.work.openedUrls(), ["https://github.com/s-tabana/kiroscribe/releases"]);
 
   // オンラインに戻ったら、［再読み込み］で最新の内容になる
+  const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   ctx.server.github.releases = [
     { tag_name: "v99.0.0", name: "Kiroscribe 99.0.0", published_at: "2026-12-01T00:00:00Z", body: "- 戻ったあとの内容", draft: false, prerelease: false },
+    { tag_name: `v${version}`, name: `Kiroscribe ${version}`, body: "- 現在の版", draft: false, prerelease: false },
   ];
   await session.click(`${notice} button`);
   await session.waitForText(panel, "戻ったあとの内容");
+  await session.waitForText(`${panel} article[aria-label="Kiroscribe ${version}"]`, "現在のバージョン");
   await session.waitGone(notice);
 });
