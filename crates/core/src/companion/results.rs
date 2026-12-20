@@ -161,7 +161,7 @@ mod tests {
         let second = db
             .add_segment_in_round(&id, resumed.round, Speaker::Them, 20, 30, "後の回")
             .unwrap();
-        for segment in [&second, &first] {
+        let save_result = |segment: &Segment| {
             db.conn()
                 .execute(
                     "INSERT INTO companion_results (segment_id, title, source, location, clues)
@@ -169,11 +169,21 @@ mod tests {
                     [segment.id],
                 )
                 .unwrap();
-        }
+        };
+        save_result(&second);
+        save_result(&first);
         let results = db.list_companion_results(&id).unwrap();
         assert_eq!(
             results.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
             [first.id, second.id]
+        );
+
+        let late = db.add_segment_in_round(&id, 1, Speaker::Me, 110, 120, "前の回の末尾").unwrap();
+        save_result(&late);
+        let results = db.list_companion_results(&id).unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+            [first.id, late.id, second.id]
         );
     }
 
