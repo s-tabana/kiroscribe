@@ -111,31 +111,67 @@ test("作業フォルダは、停止が失敗しても消える", async () => {
   assert.equal(fs.existsSync(dir), false);
 });
 
-test("Chromium の信号処理を無効にし、一時フォルダの削除中に中断しても再度停止しない", async (t) => {
+async function mockChromium(t, processInfo) {
   const mkdtemp = fs.mkdtempSync;
   t.mock.method(fs, "mkdtempSync", (prefix) => mkdtemp(path.join(os.tmpdir(), path.basename(prefix))));
   const kill = t.mock.method(process, "kill", () => true);
-  const launchPersistentContext = t.mock.fn(async () => ({
-    browser: () => ({ process: () => ({ pid: 8301 }) }),
-    on() {},
-    async close() {},
-  }));
+  let connected = true;
+  const browser = { isConnected: t.mock.fn(() => connected) };
+  if (processInfo) browser.process = processInfo;
+  const close = t.mock.fn(async () => {
+    if (processInfo) throw new Error("終了失敗");
+    connected = false;
+  });
+  const launchPersistentContext = t.mock.fn(async () => ({ browser: () => browser, on() {}, close }));
   const session = await startChromium({ launchPersistentContext });
+  t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
+  t.after(cleanupAll);
+  await session.open();
+  const [, options] = launchPersistentContext.mock.calls[0].arguments;
+  return { session, options, kill, close, browser };
+}
+
+test("Chromium の信号処理を無効にし、通常終了で閉じた後は中断処理を解除する", async (t) => {
+  const { session, options, kill, close, browser } = await mockChromium(t);
   const remove = fs.rmSync;
   const deletion = t.mock.method(fs, "rmSync", (...args) => {
     cleanupAll();
     remove(...args);
   });
+  await session.dispose();
+  assert.equal(options.handleSIGINT, false);
+  assert.equal(options.handleSIGTERM, false);
+  assert.equal(options.handleSIGHUP, false);
+  assert.ok(deletion.mock.callCount() > 0);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(browser.isConnected.mock.callCount(), 1);
+  assert.equal(browser.isConnected.mock.calls[0].result, false);
+  assert.equal(kill.mock.callCount(), 0);
+});
+
+test("Chromium の中断処理は接続中のコンテキストを1回だけ閉じる", async (t) => {
+  const { session, kill, close, browser } = await mockChromium(t);
   try {
-    await session.open();
-    const [, options] = launchPersistentContext.mock.calls[0].arguments;
-    assert.equal(options.handleSIGINT, false);
-    assert.equal(options.handleSIGTERM, false);
-    assert.equal(options.handleSIGHUP, false);
+    cleanupAll();
+    cleanupAll();
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(browser.isConnected.mock.calls[0].result, true);
+    assert.equal(browser.isConnected(), false);
   } finally {
-    t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
     await session.dispose();
   }
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(kill.mock.callCount(), 0);
+});
+
+test("模擬 PID がある Chromium の終了失敗後、一時フォルダの削除中に中断しても再度停止しない", async (t) => {
+  const { session, kill } = await mockChromium(t, () => ({ pid: 8301 }));
+  const remove = fs.rmSync;
+  const deletion = t.mock.method(fs, "rmSync", (...args) => {
+    cleanupAll();
+    remove(...args);
+  });
+  await session.dispose();
   assert.ok(deletion.mock.callCount() > 0);
   assert.deepEqual(kill.mock.calls.map((call) => call.arguments), [[8301, "SIGKILL"]]);
 });

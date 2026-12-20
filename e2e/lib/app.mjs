@@ -36,7 +36,8 @@ function isAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
     return false;
   }
 }
@@ -402,7 +403,11 @@ export class App {
         errors.push(new Error(`${name}の停止に失敗しました（${error.message}）`, { cause: error }));
       }
       if (pid != null) {
-        for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
+        try {
+          for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
+        } catch (error) {
+          errors.push(new Error(`アプリの生存確認に失敗しました（${error.message}）`, { cause: error }));
+        }
       }
     }
     return errors;
@@ -414,7 +419,11 @@ export class App {
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
     const errors = await this.stopProcesses(pid);
-    fs.rmSync(this.workspace.file("app.pid"), { force: true });
+    try {
+      fs.rmSync(this.workspace.file("app.pid"), { force: true });
+    } catch (error) {
+      errors.push(error);
+    }
     // Windows では、ウェブビューのプロセスが少し遅れて終わる。同じデータのまますぐ起動し直すと、
     // 前のプロセスがデータフォルダをつかんでいて起動に失敗することがあるので、少し待つ
     if (IS_WINDOWS) await sleep(1_500);
@@ -541,8 +550,8 @@ export class Context {
   }
 
   /** 失敗したときに、調べるための材料を e2e/artifacts/<テスト名>/ に残す */
-  async saveArtifacts(error) {
-    const dir = path.join(ARTIFACTS_DIR, safeName(this.name));
+  async saveArtifacts(error, root = ARTIFACTS_DIR) {
+    const dir = path.join(root, safeName(this.name));
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "error.txt"), `${error?.stack ?? error}\n`);
@@ -599,23 +608,33 @@ export class Context {
     return dir;
   }
 
-  async dispose(testError) {
-    let stopError;
-    try {
-      if (this.app) await this.stop();
-    } catch (error) {
-      stopError = error;
+  async dispose(testError, artifactsDir) {
+    const errors = [];
+    for (const stop of [() => this.app && this.stop(), () => this.server.stop()]) {
+      try {
+        await stop();
+      } catch (error) {
+        errors.push(error);
+      }
     }
-    await this.server.stop();
     try {
       fs.rmSync(this.work.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch (err) {
       // ウェブビューのプロセスが少し遅れて終わり、ファイルをつかんでいることがある（一時フォルダなので残っても害はない）
       console.warn(`作業フォルダを消せませんでした（${this.work.dir}）: ${err.message}`);
     }
-    if (!stopError) return;
-    if (!testError) throw stopError;
-    testError.message += `\n${stopError.message}`;
+    if (!errors.length) return;
+    const message = errors.map((error) => error.message).join("\n");
+    if (!testError) throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
+    testError.message += `\n${message}`;
+    console.error(message);
+    if (artifactsDir) {
+      try {
+        fs.appendFileSync(path.join(artifactsDir, "error.txt"), `${message}\n`);
+      } catch (error) {
+        console.error(`停止エラーを保存できませんでした（${error.message}）`);
+      }
+    }
   }
 }
 
@@ -632,18 +651,22 @@ export function test(name, options, fn) {
   const { timeout = 180_000, skip = false, ...contextOptions } = options;
   nodeTest(name, { timeout, skip }, async () => {
     const context = await Context.create(name, contextOptions);
-    let testError;
+    let testError, artifactsDir;
     try {
       await fn(context);
     } catch (error) {
       testError = error;
-      const dir = await context.saveArtifacts(error).catch((err) => `（保存できませんでした: ${err.message}）`);
-      error.message += `\n調べるための材料: ${dir}`;
+      try {
+        artifactsDir = await context.saveArtifacts(error);
+        error.message += `\n調べるための材料: ${artifactsDir}`;
+      } catch (err) {
+        error.message += `\n診断を保存できませんでした（${err.message}）`;
+      }
       // ジョブのログだけでも様子が分かるよう、画面に出ていた文字とログの末尾を出す
       console.error(`\n===== 失敗: ${name} =====\n${error.message}\n${context.failureSummary ?? ""}\n=====`);
       throw error;
     } finally {
-      await context.dispose(testError);
+      await context.dispose(testError, artifactsDir);
     }
   });
 }
