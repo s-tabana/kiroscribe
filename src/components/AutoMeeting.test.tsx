@@ -121,7 +121,7 @@ describe("会議検出のポップアップ", () => {
     const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
     expect(within(popup).getByText("会議は終わりましたか？")).toBeInTheDocument();
     expect(within(popup).getByText("Kiroscribe")).toBeInTheDocument();
-    expect(within(popup).getByRole("timer")).toHaveTextContent(/^1:5[78]$/);
+    expect(await within(popup).findByRole("timer")).toHaveTextContent(/^1:5[78]$/);
     expect(within(popup).getByText(/後に止めて保存します/)).toBeInTheDocument();
 
     await user.click(within(popup).getByRole("button", { name: "止める" }));

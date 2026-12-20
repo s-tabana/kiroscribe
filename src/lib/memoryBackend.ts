@@ -1060,7 +1060,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       autoInstall();
       return stopped;
     },
-    onRecordingStatus: (cb) => statusEvents.on(cb),
+    onRecordingStatus(cb, onReady) {
+      const off = statusEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onSegment(cb, onReady) {
       const off = segmentEvents.on(cb);
       if (onReady) queueMicrotask(onReady);

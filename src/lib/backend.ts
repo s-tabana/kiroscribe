@@ -112,7 +112,7 @@ export interface Backend {
   resumeRecording(): Promise<RecordingStatus>;
   /** 停止し、残りの文字起こしが終わってから解決する */
   stopRecording(): Promise<RecordingStatus>;
-  onRecordingStatus(cb: (status: RecordingStatus) => void): Unsubscribe;
+  onRecordingStatus(cb: (status: RecordingStatus) => void, onReady?: () => void): Unsubscribe;
   onSegment(cb: (segment: Segment) => void, onReady?: () => void): Unsubscribe;
   /** 文字起こしのあるノートで録音が始まり、区切りが付いた */
   onTranscriptBreak(cb: (added: TranscriptBreak) => void): Unsubscribe;
@@ -471,7 +471,7 @@ export function createTauriBackend(): Backend {
     pauseRecording: () => invoke("pause_recording"),
     resumeRecording: () => invoke("resume_recording"),
     stopRecording: () => invoke("stop_recording"),
-    onRecordingStatus: (cb) => subscribe("recording-status", cb),
+    onRecordingStatus: (cb, onReady) => subscribe("recording-status", cb, onReady),
     onSegment: (cb, onReady) => subscribe("transcript-segment", cb, onReady),
     onTranscriptBreak: (cb) => subscribe("transcript-break", cb),
     onLevel: (cb) => subscribe("audio-level", cb),

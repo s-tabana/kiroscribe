@@ -274,7 +274,7 @@ impl RecorderState {
         on_step: impl FnOnce(&CheckStep),
         app: &AppHandle,
     ) -> Option<(CheckStep, Option<TakenRecording>)> {
-        let (step, mut taken, status) = {
+        let (step, mut taken) = {
             let mut active = self.active.lock().await;
             let recording = active.as_mut()?;
             // 発話や一時停止の処理より前に読んだ時刻を、時計の戻りと誤認しない。
@@ -306,11 +306,11 @@ impl RecorderState {
             if let Some(step) = &step {
                 on_step(step);
             }
-            (step, taken, status)
+            if let Some(status) = status {
+                emit_status_event(app, &status);
+            }
+            (step, taken)
         };
-        if let Some(status) = status {
-            emit_status(app, &status);
-        }
         let step = step?;
         if let Some(taken) = taken.as_mut() {
             taken.sync_companion_window();
@@ -415,6 +415,11 @@ impl RecorderState {
                 .current
                 .as_ref()
                 .is_some_and(|finishing| finishing.note_id == note_id)
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    fn active_locked_for_test(&self) -> bool {
+        self.active.try_lock().is_err()
     }
 
     /// 録音を `ms` だけ前に始めたことにする（長い録音を確かめるテスト用。話した時刻は動かさない）。
@@ -629,18 +634,16 @@ impl RecorderSink for TauriSink {
         let note_id = self.note_id.clone();
         tauri::async_runtime::spawn(async move {
             let recorder = app.state::<RecorderState>();
-            let status = {
-                let mut active = recorder.active.lock().await;
-                let Some(recording) = active.as_mut() else {
-                    return;
-                };
-                if recording.note_id != note_id {
-                    return;
-                }
-                recording.session.drop_source(Speaker::Them);
-                recording.status_for_event(now_ms())
+            let mut active = recorder.active.lock().await;
+            let Some(recording) = active.as_mut() else {
+                return;
             };
-            emit_status(&app, &status);
+            if recording.note_id != note_id {
+                return;
+            }
+            recording.session.drop_source(Speaker::Them);
+            let status = recording.status_for_event(now_ms());
+            emit_status_event(&app, &status);
         });
     }
 
@@ -727,7 +730,20 @@ pub fn emit_status_for_test(app: &AppHandle) {
 
 fn emit_status(app: &AppHandle, status: &RecordingStatus) {
     recording_changed(app, status.state);
+    emit_status_event(app, status);
+}
+
+#[cfg(all(test, feature = "e2e"))]
+pub(crate) struct StatusLockProbe(pub std::sync::mpsc::Sender<bool>);
+
+/// 録音状態が変わらない起点や音源の更新では、トレイを操作せず録音のロック内で通知する。
+fn emit_status_event(app: &AppHandle, status: &RecordingStatus) {
     let _ = app.emit(EVENT_STATUS, status.clone());
+    // イベントの受信処理が遅れても、送信時点でのロックの保持を検査する。
+    #[cfg(all(test, feature = "e2e"))]
+    if let Some(probe) = app.try_state::<StatusLockProbe>() {
+        let _ = probe.inner().0.send(app.state::<RecorderState>().active_locked_for_test());
+    }
 }
 
 pub(crate) fn list_audio_devices_with(
@@ -1487,6 +1503,13 @@ pub async fn transcript_for_test(app: &AppHandle, speaker: Speaker, text: &str) 
     let sink = recorder.active.lock().await.as_ref().unwrap().sink.clone();
     let at = now_ms();
     sink.on_transcript(speaker, at, at, text.to_string());
+}
+
+#[cfg(all(test, feature = "e2e"))]
+pub async fn lose_system_audio_for_test(app: &AppHandle) {
+    let recorder = app.state::<RecorderState>();
+    let sink = recorder.active.lock().await.as_ref().unwrap().sink.clone();
+    sink.on_source_lost(Speaker::Them);
 }
 
 /// マイクを開き直せなかったときと同じ受け口で、録音を止める。

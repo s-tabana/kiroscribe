@@ -38,7 +38,7 @@ export function App() {
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
   const updater = useUpdater(backend);
   const [updatedVersion, dismissUpdated] = useUpdateNotice(backend);
-  const [recordingStatus, setRecordingStatus] = useRecordingStatus(backend);
+  const recordingStatus = useRecordingStatus(backend);
   const [recordingBusy, setRecordingBusy] = useState(false);
 
   useEffect(() => {
@@ -167,7 +167,7 @@ export function App() {
     const run = async (action: () => Promise<RecordingStatus>) => {
       setRecordingBusy(true);
       try {
-        setRecordingStatus(await action());
+        await action();
       } catch (err) {
         setNotice(toNotice(err));
       } finally {
@@ -192,16 +192,14 @@ export function App() {
       resume: () => void run(() => backend.resumeRecording()),
       stop: () => void run(() => backend.stopRecording()),
     };
-  }, [backend, recordingStatus, recordingBusy, setRecordingStatus]);
-
-  const recordingNoteId = recordingStatus.state === "idle" ? null : recordingStatus.noteId;
+  }, [backend, recordingStatus, recordingBusy]);
 
   return (
     <div className="app">
       <Sidebar
         notes={notes}
         selectedId={selectedId}
-        recordingNoteId={recordingNoteId}
+        recordingStatus={recordingStatus}
         query={query}
         foundIds={found && found.query === query.trim() ? found.ids : null}
         isPreview={backend.isPreview}
