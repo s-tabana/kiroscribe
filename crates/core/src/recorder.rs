@@ -21,7 +21,7 @@ use crate::error::{
     AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName,
 };
 use crate::retry::{retry_async_with_attempt, RetryPolicy};
-use crate::time::CaptureClock;
+use crate::time::{CaptureClock, Moment};
 use crate::transcribe::{continuation_prompt, decide_transcript, Transcribe, TranscriptDrop};
 use crate::transcript::Speaker;
 
@@ -140,16 +140,16 @@ pub trait RecorderSink: Send + Sync {
     }
     /// 相手の声を開き直せず、マイクだけで続けるとき。画面の音源から外すのは、受け取る側の役目。
     fn on_source_lost(&self, _speaker: Speaker) {}
-    /// 発話を 1 つ区切った（文字起こしに回す前に呼ばれる）。`ended_at` は発話の終わりの時刻（UNIX ミリ秒）。
+    /// 発話を 1 つ区切った（文字起こしに回す前に呼ばれる）。`ended_at` は発話の終わりの時刻。
     /// 長い録音で、会議が続いているかを確かめる手がかりにする。既定では何もしない。
-    fn on_speech(&self, _speaker: Speaker, _ended_at: i64) {}
+    fn on_speech(&self, _speaker: Speaker, _ended_at: Moment) {}
 }
 
-/// 取り込んだ音声のひとかたまり。`captured_at` は取り込み時点の時刻（UNIX ミリ秒、かたまりの末尾）。
+/// 取り込んだ音声のひとかたまり。`captured_at` は取り込み時点の時刻（かたまりの末尾）。
 /// 処理が遅れても時刻がずれないよう、時刻は処理側ではなく取り込み側で付ける。
 #[derive(Debug, Clone)]
 pub struct AudioFrame {
-    pub captured_at: i64,
+    pub captured_at: Moment,
     pub samples: Vec<f32>,
 }
 
@@ -266,7 +266,7 @@ impl SourceProcessor {
     }
 
     /// 発話を先に確定し、次の区間の時刻は音声が届いてから決める。
-    fn observe_idle(&mut self, now: i64) {
+    fn observe_idle(&mut self, now: Moment) {
         let now = self.clock.observe(now);
         let (Some(base), Some(last)) = (self.base_ms, self.last_frame_end) else { return };
         // 同時に届いた音声の長さも、補完しない短い空きも、受信待ちに含めない。
@@ -385,7 +385,7 @@ impl SourceProcessor {
             wav: encode_wav_mono_i16(&chunk.samples, TARGET_SAMPLE_RATE),
             continues_utterance: chunk.continues_utterance,
         };
-        self.sink.on_speech(job.speaker, job.ended_at);
+        self.sink.on_speech(job.speaker, self.clock.speech_end(job.ended_at));
         // 受け手が先に終わっている（停止処理中）なら捨ててよい
         let _ = self.jobs.send(job);
     }
@@ -403,9 +403,9 @@ impl SourceProcessor {
 pub fn spawn_source_thread(
     mut processor: SourceProcessor,
     frames: std::sync::mpsc::Receiver<AudioFrame>,
-    capture_start: i64,
+    capture_start: Moment,
     interval: std::time::Duration,
-    now: impl Fn() -> i64 + Send + 'static,
+    now: impl Fn() -> Moment + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let name = format!("kiroscribe-audio-{}", processor.speaker.as_str());
     std::thread::Builder::new()
@@ -620,8 +620,8 @@ mod tests {
         fn on_error(&self, message: String) {
             self.errors.lock().unwrap().push(message);
         }
-        fn on_speech(&self, speaker: Speaker, ended_at: i64) {
-            self.speech.lock().unwrap().push((speaker, ended_at));
+        fn on_speech(&self, speaker: Speaker, ended_at: Moment) {
+            self.speech.lock().unwrap().push((speaker, ended_at.wall_ms));
         }
     }
 
@@ -673,6 +673,7 @@ mod tests {
 
     struct Harness {
         clock: Arc<AtomicI64>,
+        shift: i64,
         paused: Arc<AtomicBool>,
         sink: Arc<TestSink>,
         processor: SourceProcessor,
@@ -691,6 +692,7 @@ mod tests {
         let processor = SourceProcessor::new(speaker, input_rate, paused.clone(), tx, sink.clone());
         Harness {
             clock,
+            shift: 0,
             paused,
             sink,
             processor,
@@ -708,7 +710,7 @@ mod tests {
             for block in audio.chunks((i64::from(RATE) * block_ms / 1000) as usize) {
                 let captured_at = self.clock.fetch_add(block_ms, Ordering::SeqCst) + block_ms;
                 self.processor.process(&AudioFrame {
-                    captured_at,
+                    captured_at: Moment::simulated(captured_at + self.shift, captured_at),
                     samples: block
                         .iter()
                         .step_by((RATE / self.processor.input_rate) as usize)
@@ -719,8 +721,10 @@ mod tests {
         }
 
         fn idle(&mut self, delta_ms: i64) {
-            let now = self.clock.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms;
-            self.processor.observe_idle(now);
+            self.shift += delta_ms.min(0);
+            let elapsed = delta_ms.max(0);
+            let now = self.clock.fetch_add(elapsed, Ordering::SeqCst) + elapsed;
+            self.processor.observe_idle(Moment::simulated(now + self.shift, now));
         }
 
         fn drain_jobs(&mut self) -> Vec<TranscribeJob> {
@@ -788,7 +792,7 @@ mod tests {
         // まとめて届いた音声では、取り込み時刻よりサンプルの末尾が先になる。
         for samples in tone(3.0).chunks((RATE / 100) as usize) {
             h.processor.process(&AudioFrame {
-                captured_at: T0 + 1_500,
+                captured_at: Moment::simulated(T0 + 1_500, T0 + 1_500),
                 samples: samples.iter().step_by(3).copied().collect(),
             });
         }
@@ -856,7 +860,7 @@ mod tests {
                 h.play_in_blocks(&before, 20);
                 let end = h.clock.load(Ordering::SeqCst);
                 if timeout {
-                    h.processor.observe_idle(end + wait);
+                    h.processor.observe_idle(Moment::simulated(end + wait, end + wait));
                     assert_eq!(h.jobs.len(), 1);
                 }
                 h.clock.store(end + gap, Ordering::SeqCst);
@@ -914,7 +918,7 @@ mod tests {
             let samples: Vec<_> = tone(4.2).into_iter().step_by(3).collect();
             let start = T0 + 1_500 + gap;
             h.processor.process(&AudioFrame {
-                captured_at: start + 4_200,
+                captured_at: Moment::simulated(start + 4_200, start + 4_200),
                 samples: samples.clone(),
             });
             h.processor.finish();
@@ -1057,16 +1061,16 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (tick, observed) = std::sync::mpsc::channel();
         tx.send(AudioFrame {
-            captured_at: T0 + 1_500,
+            captured_at: Moment::simulated(T0 + 1_500, T0 + 1_500),
             samples: tone(1.5),
         })
         .unwrap();
         let clock = Arc::new(AtomicI64::new(T0 + 21_500));
         let idle = clock.clone();
-        let thread = spawn_source_thread(processor, rx, T0, Duration::from_millis(1), move || {
+        let thread = spawn_source_thread(processor, rx, Moment::simulated(T0, T0), Duration::from_millis(1), move || {
             let now = idle.load(Ordering::SeqCst);
             tick.send(now).unwrap();
-            now
+            Moment::simulated(now, T0 + 21_500)
         });
 
         // 次の読み取りまで待ち、前の時刻が処理されたことを確認する。
@@ -1081,7 +1085,7 @@ mod tests {
             Some(&(Speaker::Them, 0.0))
         );
         tx.send(AudioFrame {
-            captured_at: T0 - 7_300,
+            captured_at: Moment::simulated(T0 - 7_300, T0 + 22_700),
             samples: tone(1.2),
         })
         .unwrap();
@@ -1106,17 +1110,17 @@ mod tests {
             } = harness(speaker);
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(AudioFrame {
-                captured_at: time,
+                captured_at: Moment::simulated(time, T0),
                 samples: tone(0.01),
             })
             .unwrap();
             tx.send(AudioFrame {
-                captured_at: time + 1_200,
+                captured_at: Moment::simulated(time + 1_200, T0 + 1_200),
                 samples: tone(1.2),
             })
             .unwrap();
             drop(tx);
-            spawn_source_thread(processor, rx, T0, crate::session::IDLE_INTERVAL, || T0)
+            spawn_source_thread(processor, rx, Moment::simulated(T0, T0), crate::session::IDLE_INTERVAL, || Moment::simulated(T0, T0))
                 .join()
                 .unwrap();
             jobs.try_recv().unwrap().started_at
@@ -1177,6 +1181,32 @@ mod tests {
         assert!(h.sink.levels.lock().unwrap().iter().any(|(_, l)| *l > 0.1));
     }
 
+    // [TRN-006]
+    #[test]
+    fn restored_clock_preserves_both_sources() {
+        for speaker in [Speaker::Me, Speaker::Them] {
+            let capture = |back| {
+                let mut h = harness_with_rate(speaker, TARGET_SAMPLE_RATE);
+                h.play(&tone(1.0));
+                h.play(&silence(1.0));
+                for elapsed in (250..=60_000).step_by(250) {
+                    let real = T0 + 2_000 + elapsed;
+                    let wall = if (10_000..40_000).contains(&elapsed) { real - back } else { real };
+                    h.processor.observe_idle(Moment::simulated(wall, real));
+                }
+                h.clock.store(T0 + 62_000, Ordering::SeqCst);
+                h.play(&tone(1.0));
+                h.processor.finish();
+                let jobs = h.drain_jobs();
+                assert_eq!(jobs.len(), 2);
+                (jobs[1].started_at, jobs[1].ended_at)
+            };
+            for back in [30_000, 600_000] {
+                assert_eq!(capture(back), capture(0), "{speaker:?} {back}");
+            }
+        }
+    }
+
     fn check_rollback(gap_ms: i64, rollback_ms: i64) {
         for speaker in [Speaker::Them, Speaker::Me] {
             let times = |rollback| {
@@ -1184,7 +1214,8 @@ mod tests {
                 h.play(&tone(1.0));
                 h.play(&silence(1.0));
                 for tick in 0..gap_ms / 250 {
-                    h.idle(250 - if tick == 30 { rollback } else { 0 });
+                    if tick == 30 { h.shift -= rollback; }
+                    h.idle(250);
                 }
                 h.play(&tone(1.0));
                 h.processor.finish();
@@ -1270,7 +1301,7 @@ mod tests {
         h.idle(-30_000);
         h.idle(1_000);
         h.play(&tone(1.0));
-        h.clock.fetch_sub(600_000, Ordering::SeqCst);
+        h.shift -= 600_000;
         h.play(&silence(1.0));
         h.idle(5_000);
         h.play(&tone(1.0));
@@ -1328,7 +1359,7 @@ mod tests {
         audio.extend(silence(1.5));
         for block in audio.chunks((RATE / 100) as usize) {
             let captured_at = h.clock.fetch_add(10, Ordering::SeqCst) + 10;
-            frames.push(AudioFrame { captured_at, samples: block.to_vec() });
+            frames.push(AudioFrame { captured_at: Moment::simulated(captured_at, captured_at), samples: block.to_vec() });
         }
         for frame in &frames {
             h.processor.process(frame);

@@ -43,44 +43,21 @@ impl Moment {
     }
 }
 
-/// PC の時計で測る経過時間。時計が戻った区間だけを 0 ミリ秒として数える。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Elapsed {
-    since_ms: i64,
-    last_ms: i64,
-}
-
-impl Elapsed {
-    pub fn new(now: i64) -> Self {
-        Self { since_ms: now, last_ms: now }
-    }
-
-    /// 現在の時計に合わせた起点。記録用の時刻には使わない。
-    pub fn since_ms(&self) -> i64 {
-        self.since_ms
-    }
-
-    pub fn observe(&mut self, now: i64) -> i64 {
-        if now < self.last_ms {
-            let elapsed = self.last_ms.saturating_sub(self.since_ms);
-            self.since_ms = now.saturating_sub(elapsed);
-        }
-        self.last_ms = now;
-        now.saturating_sub(self.since_ms)
-    }
-}
-
-/// 録音開始時の時計を基準に、時計が戻った分だけ取り込み時刻を補正する。
-/// 一時停止や音源の切り替えをまたいで同じ基準を保つ。
+/// 取り込み開始時の PC の時刻に、音源ごとの経過時間を加える。
 #[derive(Default)]
 pub(crate) struct CaptureClock {
-    origin: Option<(i64, Elapsed)>,
+    origin: Option<Moment>,
 }
 
 impl CaptureClock {
-    pub(crate) fn observe(&mut self, now: i64) -> i64 {
-        let (start, elapsed) = self.origin.get_or_insert_with(|| (now, Elapsed::new(now)));
-        start.saturating_add(elapsed.observe(now))
+    pub(crate) fn observe(&mut self, now: Moment) -> i64 {
+        let start = *self.origin.get_or_insert(now);
+        start.wall_ms.saturating_add(now.since(start))
+    }
+
+    pub(crate) fn speech_end(&self, end: i64) -> Moment {
+        let start = self.origin.expect("音声の取り込み開始後に発話を確定する");
+        start.offset(end - start.wall_ms)
     }
 }
 
@@ -97,8 +74,8 @@ fn a_five_second_rollback_keeps_three_recorded_seconds() {
 #[test]
 fn capture_clock_counts_subsecond_rollbacks() {
     let mut clock = CaptureClock::default();
-    assert_eq!(clock.observe(10_000), 10_000);
-    assert_eq!(clock.observe(9_000), 10_000);
-    assert_eq!(clock.observe(8_999), 10_000);
-    assert_eq!(clock.observe(9_249), 10_250);
+    assert_eq!(clock.observe(Moment::simulated(10_000, 0)), 10_000);
+    assert_eq!(clock.observe(Moment::simulated(9_000, 0)), 10_000);
+    assert_eq!(clock.observe(Moment::simulated(8_999, 0)), 10_000);
+    assert_eq!(clock.observe(Moment::simulated(9_249, 250)), 10_250);
 }

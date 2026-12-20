@@ -87,9 +87,12 @@ async fn audio_flows_through_to_transcripts() {
     let thread = spawn_source_thread(
         processor,
         frame_rx,
-        T0,
+        kiroscribe_core::time::Moment::simulated(T0, T0),
         std::time::Duration::from_millis(250),
-        move || idle_clock.load(Ordering::SeqCst),
+        move || {
+            let now = idle_clock.load(Ordering::SeqCst);
+            kiroscribe_core::time::Moment::simulated(now, now)
+        },
     );
 
     let transcriber = Arc::new(
@@ -112,7 +115,7 @@ async fn audio_flows_through_to_transcripts() {
         let captured_at = clock_ms.fetch_add(10, Ordering::SeqCst) + 10;
         frame_tx
             .send(AudioFrame {
-                captured_at,
+                captured_at: kiroscribe_core::time::Moment::simulated(captured_at, captured_at),
                 samples: block.to_vec(),
             })
             .unwrap();

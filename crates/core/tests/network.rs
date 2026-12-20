@@ -521,7 +521,7 @@ fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop
         for block in audio.chunks(RATE as usize / 100) {
             clock += 10;
             processor.process(&AudioFrame {
-                captured_at: clock,
+                captured_at: kiroscribe_core::time::Moment::simulated(clock, clock),
                 samples: block.to_vec(),
             });
         }

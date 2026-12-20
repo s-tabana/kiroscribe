@@ -21,7 +21,7 @@ use super::supervisor::{
 };
 use crate::error::{AudioErrorKind, AudioOp, CoreError, Result};
 use crate::recorder::{AudioFrame, RecorderSink};
-use crate::time::now_ms;
+use crate::time::Moment;
 use crate::transcript::Speaker;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -513,7 +513,7 @@ where
                 return;
             }
             let _ = frames.send(AudioFrame {
-                captured_at: now_ms(),
+                captured_at: Moment::now(),
                 samples,
             });
         },

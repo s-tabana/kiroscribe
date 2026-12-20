@@ -1,6 +1,6 @@
 use super::{DebugLog, LogEvent, Writer, VERBOSE_MS};
 use crate::error::Result;
-use crate::time::{now_ms, Elapsed};
+use crate::time::Moment;
 use crate::Database;
 use chrono::{DateTime, Local};
 
@@ -8,28 +8,18 @@ const UNTIL_KEY: &str = "debugVerboseUntil";
 const REMAINING_KEY: &str = "debugVerboseRemaining";
 
 pub(super) struct Verbose {
-    elapsed: Elapsed,
-    budget_ms: i64,
+    pub(super) end: Moment,
 }
 
 impl Verbose {
-    fn new(until: i64, remaining: i64) -> Self {
-        // 期限から残り時間を引くと、最後に保存した時刻になる。
-        // その時刻を起点にすれば、停止中に時計が戻っても残り時間は増えない。
-        let budget_ms = remaining.clamp(0, VERBOSE_MS);
-        Self {
-            elapsed: Elapsed::new(until.saturating_sub(budget_ms)),
-            budget_ms,
-        }
+    fn new(until: i64, remaining: i64, now: Moment) -> Self {
+        // 停止中の経過は保存した期限と起動時の時刻で求める。
+        let budget = remaining.clamp(0, VERBOSE_MS);
+        Self { end: now.offset(until.saturating_sub(now.wall_ms).min(budget)) }
     }
 
-    pub(super) fn observe(&mut self, now: i64) -> i64 {
-        self.elapsed.observe(now);
-        self.deadline()
-    }
-
-    fn deadline(&self) -> i64 {
-        self.elapsed.since_ms().saturating_add(self.budget_ms)
+    pub(super) fn deadline(&self, now: Moment) -> i64 {
+        self.end.wall_at(now)
     }
 }
 
@@ -51,32 +41,32 @@ fn save(db: &Database, times: Option<(i64, i64)>) -> Result<()> {
 impl DebugLog {
     /// データベース、ログの順にロックして、保存に成功したときだけ切り替える。
     pub fn set_verbose(&self, db: &Database, enabled: bool) -> Result<()> {
-        self.set_verbose_at(db, enabled, now_ms)
+        self.set_verbose_at(db, enabled, Moment::now)
     }
 
     fn set_verbose_at(
         &self,
         db: &Database,
         enabled: bool,
-        clock: impl FnOnce() -> i64,
+        clock: impl FnOnce() -> Moment,
     ) -> Result<()> {
         let mut writer = self.writer();
         let now = clock();
-        let until = enabled.then_some(now + VERBOSE_MS);
+        let until = enabled.then_some(now.wall_ms + VERBOSE_MS);
         save(db, until.map(|end| (end, VERBOSE_MS)))?;
-        writer.verbose = until.map(|end| Verbose::new(end, VERBOSE_MS));
+        writer.verbose = until.map(|end| Verbose::new(end, VERBOSE_MS, now));
         writer.expired = None;
         let event = if enabled {
             LogEvent::LogVerboseStarted { until_ms: until }
         } else {
             LogEvent::LogVerboseStopped
         };
-        self.write_event(&mut writer, at_ms(now), event);
+        self.write_event(&mut writer, at_ms(now.wall_ms), now, event);
         Ok(())
     }
 
     /// 起動時に期限を復元し、停止中の経過時間を反映する。
-    pub fn restore_verbose(&self, db: &Database, now: i64) -> Result<()> {
+    pub fn restore_verbose(&self, db: &Database, now: Moment) -> Result<()> {
         let mut writer = self.writer();
         let saved = db.get_value(UNTIL_KEY)?;
         let extra = db.get_value(REMAINING_KEY)?;
@@ -90,7 +80,7 @@ impl DebugLog {
                     .filter(|(end, _)| end.parse::<i64>() == Ok(until))
                     .and_then(|(_, ms)| ms.parse::<i64>().ok())
                     .unwrap_or(VERBOSE_MS);
-                Verbose::new(until, remaining)
+                Verbose::new(until, remaining, now)
             });
         writer.expired = None;
         if saved.is_some() || extra.is_some() {
@@ -107,18 +97,22 @@ impl DebugLog {
 
     /// 定期確認の時点で残っている時間を保存する。
     pub fn checkpoint_verbose(&self, db: &Database) -> Result<()> {
+        self.checkpoint_verbose_with(db, Moment::now)
+    }
+
+    fn checkpoint_verbose_with(&self, db: &Database, clock: impl FnOnce() -> Moment) -> Result<()> {
         let mut writer = self.writer();
         if writer.verbose.is_some() || writer.expired.is_some() {
-            self.checkpoint(&mut writer, db, now_ms())?;
+            self.checkpoint(&mut writer, db, clock())?;
         }
         Ok(())
     }
 
-    fn checkpoint(&self, writer: &mut Writer, db: &Database, now: i64) -> Result<()> {
-        self.expire_verbose(writer, at_ms(now));
+    fn checkpoint(&self, writer: &mut Writer, db: &Database, now: Moment) -> Result<()> {
+        self.expire_verbose(writer, at_ms(now.wall_ms), now);
         let times = writer.verbose.as_ref().map(|timer| {
-            let until = timer.deadline();
-            (until, until - now)
+            let until = timer.deadline(now);
+            (until, timer.end.since(now))
         });
         save(db, times)?;
         writer.expired = None;
@@ -135,27 +129,27 @@ impl DebugLog {
         Ok(())
     }
 
-    /// 保存せずに期限を設定する。期限しか分からないときも最長 24 時間とする。
+    /// 指定時刻でログを検証するときの期限を設定する。
     pub fn set_verbose_until(&self, until_ms: Option<i64>) {
         let mut writer = self.writer();
-        writer.verbose = until_ms.map(|until| Verbose::new(until, VERBOSE_MS));
+        writer.verbose = until_ms.map(|until| Verbose { end: Moment::simulated(until, until) });
         writer.expired = None;
     }
 
     /// 指定時刻に期限切れかどうかを確認し、有効な期限だけを返す。
-    pub fn verbose_until(&self, now: i64) -> Option<i64> {
+    pub fn verbose_until(&self, now: Moment) -> Option<i64> {
         self.deadline_at(&mut self.writer(), now)
     }
 
     /// ロックを取得してから時計を読み、表示用の期限を返す。
     pub fn current_verbose_until(&self) -> Option<i64> {
         let mut writer = self.writer();
-        self.deadline_at(&mut writer, now_ms())
+        self.deadline_at(&mut writer, Moment::now())
     }
 
-    fn deadline_at(&self, writer: &mut Writer, now: i64) -> Option<i64> {
-        self.expire_verbose(writer, at_ms(now));
-        writer.verbose.as_ref().map(Verbose::deadline)
+    fn deadline_at(&self, writer: &mut Writer, now: Moment) -> Option<i64> {
+        self.expire_verbose(writer, at_ms(now.wall_ms), now);
+        writer.verbose.as_ref().map(|timer| timer.deadline(now))
     }
 }
 
@@ -169,6 +163,10 @@ pub(super) fn at_ms(now: i64) -> DateTime<Local> {
 mod tests {
     use super::*;
 
+    fn at(ms: i64) -> Moment {
+        Moment::simulated(ms, ms)
+    }
+
     const START: i64 = 1_800_000_000_000;
 
     // [LOG-010]
@@ -177,12 +175,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
-        let start = now_ms();
-        log.set_verbose_at(&db, true, || start).unwrap();
+        let start = START;
+        log.set_verbose_at(&db, true, || at(start)).unwrap();
         // 先に半日後を観測し、定期保存時に時計が戻るようにする。
-        log.verbose_until(start + VERBOSE_MS / 2);
+        log.verbose_until(at(start + VERBOSE_MS / 2));
         assert!(log.needs_verbose_checkpoint());
-        log.checkpoint_verbose(&db).unwrap();
+        log.checkpoint_verbose_with(&db, || Moment::simulated(start, start + VERBOSE_MS / 2)).unwrap();
         let until = db.get_value(UNTIL_KEY).unwrap().unwrap();
         assert_eq!(
             db.get_value(REMAINING_KEY).unwrap().unwrap(),
@@ -197,10 +195,10 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
         let until = START + VERBOSE_MS;
-        log.set_verbose_at(&db, true, || START).unwrap();
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
         let mid = START + VERBOSE_MS / 2;
-        log.verbose_until(mid);
-        log.checkpoint(&mut log.writer(), &db, mid - 30_000)
+        log.verbose_until(at(mid));
+        log.checkpoint(&mut log.writer(), &db, Moment::simulated(mid - 30_000, mid))
             .unwrap();
         let adjusted = until - 30_000;
         assert_eq!(
@@ -214,15 +212,15 @@ mod tests {
 
         let restarted = DebugLog::open(dir.path()).unwrap();
         let earlier = mid - 630_000;
-        restarted.restore_verbose(&db, earlier).unwrap();
+        restarted.restore_verbose(&db, at(earlier)).unwrap();
         let end = earlier + VERBOSE_MS / 2;
-        assert_eq!(restarted.verbose_until(earlier), Some(end));
+        assert_eq!(restarted.verbose_until(at(earlier)), Some(end));
 
         let later = DebugLog::open(dir.path()).unwrap();
-        later.restore_verbose(&db, earlier + 3_600_000).unwrap();
-        assert_eq!(later.verbose_until(end - 1), Some(end));
-        later.checkpoint(&mut later.writer(), &db, end).unwrap();
-        assert_eq!(later.verbose_until(end), None);
+        later.restore_verbose(&db, at(earlier + 3_600_000)).unwrap();
+        assert_eq!(later.verbose_until(at(end - 1)), Some(end));
+        later.checkpoint(&mut later.writer(), &db, at(end)).unwrap();
+        assert_eq!(later.verbose_until(at(end)), None);
         assert_eq!(db.get_value(UNTIL_KEY).unwrap(), None);
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
@@ -236,17 +234,17 @@ mod tests {
         let end = START + VERBOSE_MS;
         db.set_value(UNTIL_KEY, &(end + 600_000).to_string())
             .unwrap();
-        log.restore_verbose(&db, START).unwrap();
-        assert_eq!(log.verbose_until(START), Some(end));
-        assert_eq!(log.verbose_until(end), None);
+        log.restore_verbose(&db, at(START)).unwrap();
+        assert_eq!(log.verbose_until(at(START)), Some(end));
+        assert_eq!(log.verbose_until(at(end)), None);
 
         db.set_value(UNTIL_KEY, &(end + 1000).to_string()).unwrap();
         db.set_value(REMAINING_KEY, &format!("{end}:1")).unwrap();
-        log.restore_verbose(&db, end).unwrap();
-        assert_eq!(log.verbose_until(end), Some(end + 1000));
+        log.restore_verbose(&db, at(end)).unwrap();
+        assert_eq!(log.verbose_until(at(end)), Some(end + 1000));
         db.delete_value(UNTIL_KEY).unwrap();
-        log.restore_verbose(&db, end).unwrap();
-        assert_eq!(log.verbose_until(end), None);
+        log.restore_verbose(&db, at(end)).unwrap();
+        assert_eq!(log.verbose_until(at(end)), None);
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
 
@@ -257,8 +255,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
         log.set_verbose_until(Some(START));
-        assert_eq!(log.verbose_until(START), None);
-        log.set_verbose_at(&db, true, || START).unwrap();
+        assert_eq!(log.verbose_until(at(START)), None);
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
         let deadline = db.get_value(UNTIL_KEY).unwrap().unwrap();
         log.clear_expired(&db).unwrap();
         assert_eq!(db.get_value(UNTIL_KEY).unwrap().as_ref(), Some(&deadline));
@@ -268,14 +266,30 @@ mod tests {
              WHEN OLD.key = 'debugVerboseRemaining' BEGIN SELECT RAISE(FAIL, 'test'); END;",
             )
             .unwrap();
-        assert!(log.set_verbose_at(&db, false, || START).is_err());
+        assert!(log.set_verbose_at(&db, false, || at(START)).is_err());
         assert_eq!(db.get_value(UNTIL_KEY).unwrap().as_ref(), Some(&deadline));
-        assert_eq!(log.verbose_until(START), Some(deadline.parse().unwrap()));
+        assert_eq!(log.verbose_until(at(START)), Some(deadline.parse().unwrap()));
         db.conn()
             .execute_batch("DROP TRIGGER reject_remaining")
             .unwrap();
-        log.set_verbose_at(&db, false, || START).unwrap();
-        assert_eq!(log.verbose_until(START), None);
+        log.set_verbose_at(&db, false, || at(START)).unwrap();
+        assert_eq!(log.verbose_until(at(START)), None);
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
+    }
+
+    // [LOG-010]
+    #[test]
+    fn restored_clock_keeps_verbose_for_one_day() {
+        for back in [9 * 3_600_000, 600_000, VERBOSE_MS] {
+            let db = Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let log = DebugLog::open(dir.path()).unwrap();
+            log.set_verbose_at(&db, true, || at(START)).unwrap();
+            for elapsed in [3_600_000, 3_660_000, VERBOSE_MS - 1, VERBOSE_MS] {
+                let wall = START + elapsed - if elapsed == 3_600_000 { back } else { 0 };
+                let now = Moment::simulated(wall, START + elapsed);
+                assert_eq!(log.verbose_until(now), (elapsed < VERBOSE_MS).then_some(wall + VERBOSE_MS - elapsed));
+            }
+        }
     }
 }
