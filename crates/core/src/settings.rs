@@ -428,6 +428,23 @@ mod tests {
         assert_eq!(db.load_settings().unwrap(), updated);
     }
 
+    // [TRY-004][SET-002]
+    #[test]
+    fn dialog_returns_the_settings_from_before_the_write() {
+        let db = Database::open_in_memory().unwrap();
+        for apply in [true, false] {
+            let before = db.load_settings().unwrap();
+            let draft = Settings {
+                auto_record_meetings: !before.auto_record_meetings,
+                my_name: format!("{}試験", before.my_name),
+                ..before.clone()
+            };
+            let (previous, saved) = db.save_dialog_settings(draft, db.load_settings(), apply).unwrap();
+            assert_ne!(saved, before);
+            assert_eq!(previous, Some(before));
+        }
+    }
+
     // [SET-001]
     #[test]
     fn defaults_when_nothing_saved() {

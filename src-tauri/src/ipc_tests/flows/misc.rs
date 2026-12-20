@@ -530,7 +530,7 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
             _ = &mut click => panic!("チェックを反映する前にトレイの処理が終わりました"),
             _ = std::future::ready(()) => {}
         }
-        apply_settings(app, &stored);
+        apply_settings(app, &stored, &save).await;
         assert!(tray_checked(&h));
         drop(save);
         click.await.unwrap();
@@ -587,4 +587,59 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
     assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+}
+
+pub(super) fn register_auto_item(h: &Harness) -> tauri::menu::CheckMenuItem<crate::runtime::Runtime> {
+    use tauri::Manager;
+    let app = h.app.handle();
+    let item = tauri::menu::CheckMenuItem::with_id(app, "auto-record", "自動録音", true, true, None::<&str>).unwrap();
+    let background = app.state::<crate::background::BackgroundState>();
+    background.register_auto_item(item.clone(), true);
+    item
+}
+
+// [TRY-004]
+#[test]
+fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
+    use crate::background::on_tray_menu;
+    let h = Harness::new();
+    let item = register_auto_item(&h);
+    item.set_checked(false).unwrap();
+    h.save_settings(|settings| settings.my_name = "試験用".into());
+    assert!(!item.is_checked().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-only.db");
+    let writable = kiroscribe_core::Database::open(&path).unwrap();
+    writable.save_settings(h.settings()).unwrap();
+    drop(writable);
+    *h.state().db() = kiroscribe_core::Database::open_read_only(&path).unwrap();
+    on_tray_menu(h.app.handle(), "auto-record");
+    assert_eq!(h.state().tray_revision(), 1);
+    tauri::async_runtime::block_on(crate::background::wait_for_settings(h.app.handle()));
+    assert_eq!(h.debug_log_events("settings.tray_save_failed").len(), 1);
+    assert!(item.is_checked().unwrap());
+    assert!(h.settings().auto_record_meetings);
+    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+}
+
+// [TRY-004]
+#[test]
+fn two_clicks_then_a_read_error_restore_the_last_saved_check() {
+    use crate::background::on_tray_menu;
+    let h = Harness::new();
+    let item = register_auto_item(&h);
+    let state = h.state();
+    tauri::async_runtime::block_on(async {
+        let save = state.settings_save.lock().await;
+        state.db().set_value("app", "{").unwrap();
+        for checked in [false, true] {
+            item.set_checked(checked).unwrap();
+            on_tray_menu(h.app.handle(), "auto-record");
+        }
+        assert_eq!(state.tray_revision(), 2);
+        drop(save);
+    });
+    tauri::async_runtime::block_on(crate::background::wait_for_settings(h.app.handle()));
+    assert_eq!(h.debug_log_events("settings.tray_save_failed").len(), 1);
+    assert!(item.is_checked().unwrap());
 }

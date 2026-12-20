@@ -108,7 +108,7 @@ async fn save_settings_inner(
     settings: Settings,
     tray_revision: Option<u64>,
 ) -> CmdResult<SaveSettingsResult> {
-    let _save = state.settings_save.lock().await;
+    let save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
     let (before, saved, companion_sync) = recorder
         .with_companion(|active| {
@@ -122,7 +122,7 @@ async fn save_settings_inner(
     let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
-    crate::background::apply_settings(&app, &saved);
+    crate::background::apply_settings(&app, &saved, &save).await;
     crate::update::apply_settings(&app, &saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
     let deleted = secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())

@@ -136,7 +136,7 @@ pub fn run() {
             if let Err(err) = background::setup_tray(&handle, &settings) {
                 eprintln!("タスクトレイを作成できませんでした: {err}");
             }
-            background::apply_settings(&handle, &settings);
+            background::apply_autostart(&handle, &settings);
             native_host::register_on_startup(&handle);
             meeting_watch::spawn(handle.clone());
             recording_check::spawn(handle.clone());
@@ -222,19 +222,26 @@ fn on_run_event_with_exit_wait(
         // `mark_quitting` より先に終了理由を確定する（未設定の終了が `TrayQuit` に上書きされないようにする）
         let reason = lifecycle::resolve_exit_reason(app);
         let exit_started = std::time::Instant::now();
+        let prepared = app.try_state::<BackgroundState>().is_some_and(|state| state.is_quitting());
         background::mark_quitting(app);
         companion::window::close_on_quit(app);
         let _exit_wait = background::begin_exit_wait(app);
         meeting_watch::shutdown(app);
         // 録音停止の待機と並行して、索引スレッドへ先に停止要求を送る
         companion::request_shutdown(app);
-        let outcome = background::stop_recording_on_exit(app, recording_wait);
+        let outcome = background::stop_recording_on_exit(app, recording_wait, prepared);
         let companion_wait = companion::shutdown_wait_for_exit(
             outcome != recording::StopOutcome::Idle,
             recording_wait,
             exit_started.elapsed(),
         );
-        companion::shutdown_within(app, companion_wait);
+        // 録音がない場合も、設定と索引の待ち時間を合わせて従来の上限内に収める。
+        let remaining = if outcome == recording::StopOutcome::Idle {
+            companion_wait.saturating_sub(exit_started.elapsed())
+        } else {
+            companion_wait
+        };
+        companion::shutdown_within(app, remaining);
         debug::record(app, LogEvent::AppExit { reason: Some(reason) });
         lifecycle::mark_clean_exit_for_app(app, reason);
     }
