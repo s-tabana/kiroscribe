@@ -68,8 +68,9 @@ pub struct SlackKept {
 }
 
 /// ログで判定しているか、マイクの使用で判定しているか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SlackMode {
+    #[default]
     Log,
     Microphone,
 }
@@ -126,7 +127,7 @@ impl SlackFallbackReason {
 }
 
 /// 1 回の読み取りで分かった、Slack の様子。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SlackView {
     pub mode: SlackMode,
     pub reason: Option<SlackFallbackReason>,
@@ -138,6 +139,8 @@ pub struct SlackView {
     pub huddle_state: Option<String>,
     /// 参加の行の時刻より前から、`slack.exe` が動いている。
     pub slack_running_before_join: bool,
+    /// 参加中の専用ログを外した後もハドルが続いている。
+    pub removed_huddle: bool,
 }
 
 impl SlackView {
@@ -148,12 +151,10 @@ impl SlackView {
             at_text: Some(at_text.to_string()),
         };
         Self {
-            mode: SlackMode::Log,
-            reason: None,
             room: Some(kept.clone()),
             last_line: Some(kept),
-            huddle_state: None,
             slack_running_before_join: running_before_join,
+            ..Self::default()
         }
     }
 
@@ -168,10 +169,7 @@ impl SlackView {
         Self {
             mode: SlackMode::Microphone,
             reason: Some(reason),
-            room: None,
-            last_line: None,
-            huddle_state: None,
-            slack_running_before_join: false,
+            ..Self::default()
         }
     }
 
@@ -367,10 +365,8 @@ impl SlackLog {
             .filter(|i| **i != SlackInstall::Regular)
     }
 
-    fn view(&self, mode: SlackMode, reason: Option<SlackFallbackReason>) -> SlackView {
+    fn view(&self) -> SlackView {
         SlackView {
-            mode,
-            reason,
             room: self.room.clone(),
             last_line: self.last_line.clone(),
             huddle_state: self
@@ -378,6 +374,7 @@ impl SlackLog {
                 .clone()
                 .filter(|_| self.slack_running_before_huddle_state),
             slack_running_before_join: self.slack_running_before_join,
+            ..SlackView::default()
         }
     }
 
@@ -388,7 +385,7 @@ impl SlackLog {
 
     /// `huddleState` が未取得で、録音セッションから参加中とみなしているか。
     fn in_huddle_by_capture(&self, slack_capture_active: bool) -> bool {
-        let view = self.view(SlackMode::Log, None);
+        let view = self.view();
         view.huddle_state.is_none() && view.in_huddle_with_capture(slack_capture_active)
     }
 }
@@ -548,6 +545,7 @@ pub struct SlackWatcher {
     /// 会議の開始の確定まで続いたら [`START_CONFIRMED`] にし、参加中でなくなったら消す。
     in_huddle_since_ms: Option<i64>,
     mic_since_ms: Option<i64>,
+    removed_huddle: bool,
 }
 
 impl SlackWatcher {
@@ -585,6 +583,7 @@ impl SlackWatcher {
             last_in_huddle_ms: None,
             in_huddle_since_ms: None,
             mic_since_ms: None,
+            removed_huddle: false,
         }
     }
 
@@ -681,10 +680,10 @@ impl SlackWatcher {
                 log.room = log.pending_leave.take().or(log.room.take());
             }
         }
-        let joined = self.logs.iter().position(|log| {
-            log.view(SlackMode::Log, None)
-                .in_huddle_with_capture(slack_capture_active)
-        });
+        let joined = self
+            .logs
+            .iter()
+            .position(|log| log.view().in_huddle_with_capture(slack_capture_active));
         let in_huddle = joined.is_some() && self.mode == SlackMode::Log;
         if in_huddle {
             self.last_in_huddle_ms = Some(now_ms);
@@ -696,9 +695,11 @@ impl SlackWatcher {
             self.last_in_huddle_ms = None;
         }
         self.show(joined);
-        self.consider_mic(in_huddle, &mut poll);
-        let audio = slack_mic || slack_capture_active && self.mic_since_ms == Some(START_CONFIRMED);
+        let held = self.removed_huddle && self.mic_since_ms == Some(START_CONFIRMED);
+        let audio = slack_mic || held && slack_capture_active;
+        self.consider_mic(in_huddle, audio, &mut poll);
         let present = in_huddle || (self.mode == SlackMode::Microphone && audio);
+        self.removed_huddle &= present;
         let since = self.in_huddle_since_ms.unwrap_or(now_ms);
         let confirmed = now_ms.saturating_sub(since) >= DEFAULT_START_CONFIRM_MS;
         self.in_huddle_since_ms =
@@ -736,10 +737,11 @@ impl SlackWatcher {
                 if !periods.iter().any(|p| p.is_open(package)) {
                     periods.push(SharedPeriod::open(package, log.last_seen_ms));
                 }
-                let view = log.view(SlackMode::Log, None);
+                let view = log.view();
                 if (poll.slack_mic || poll.slack_capture_active)
                     && view.in_huddle_with_capture(poll.slack_capture_active)
                 {
+                    self.removed_huddle |= self.mode == SlackMode::Log;
                     self.mic_since_ms = Some(START_CONFIRMED);
                 }
             }
@@ -1006,16 +1008,20 @@ impl SlackWatcher {
             if let Some(name) = state_name(line) {
                 let log = &self.logs[index];
                 let previous_end = log.package().zip(log.ended.as_ref());
+                let regular = Some(SlackInstall::Regular);
+                let running = poll.processes.iter().any(|q| q.install == regular);
+                let shared = |p: &SharedPeriod| !p.uncertain || running;
                 let local = !moved
                     && previous_end.is_some_and(|(package, end)| {
                         self.logs.iter().any(|r| {
                             let joined = r.join_at_ms.filter(|at| *at < end.at_ms);
                             let prior = end.launched_ms.filter(|t| *t <= end.at_ms);
-                            r.install == Some(SlackInstall::Regular)
+                            r.install == regular
                                 && (r.local_state && r.state_at_ms == Some(end.at_ms)
                                     || joined.is_some_and(|at| {
+                                        let row = self.row(r, at);
                                         prior.is_none_or(|t| t < at)
-                                            && self.row(r, at).period(Some(package)).is_some()
+                                            && row.period(Some(package)).is_some_and(shared)
                                     }))
                         })
                     });
@@ -1219,13 +1225,11 @@ impl SlackWatcher {
     }
 
     fn view(&self) -> SlackView {
-        match self.shown_log() {
-            Some(log) => log.view(self.mode, self.reason),
-            None => SlackView {
-                mode: self.mode,
-                reason: self.reason,
-                ..SlackView::microphone(SlackFallbackReason::NotFound)
-            },
+        SlackView {
+            mode: self.mode,
+            reason: self.reason,
+            removed_huddle: self.removed_huddle,
+            ..self.shown_log().map(SlackLog::view).unwrap_or_default()
         }
     }
 
@@ -1274,9 +1278,8 @@ impl SlackWatcher {
 
     /// 参加中でないのに Slack がマイクを 60 秒使ったら、マイクでの判定に切り替える。
     /// 切り替えた後に参加の行を読んでいれば、マイクの使用が終わったときにログでの判定に戻す。
-    fn consider_mic(&mut self, in_huddle: bool, poll: &mut Poll) {
-        let held = self.mic_since_ms == Some(START_CONFIRMED) && poll.slack_capture_active;
-        if in_huddle || !(poll.slack_mic || held) {
+    fn consider_mic(&mut self, in_huddle: bool, audio: bool, poll: &mut Poll) {
+        if in_huddle || !audio {
             let since = self.mic_since_ms.take();
             if self.reason == Some(SlackFallbackReason::MicWhileIdle)
                 && since.is_some_and(|since| self.returns_after_mic(since, poll.processes))
@@ -3718,6 +3721,7 @@ mod tests {
         mic: bool,
         /// マイクを使っている間、会議の検出に録音セッションの Active も渡す。
         capture: bool,
+        capture_only: bool,
         /// 録音セッションの一覧を読み切れない間の、一覧を開けたか。読み切れるときは `None`。
         unread_capture: Option<bool>,
         running: Vec<(Option<&'static str>, Option<i64>)>,
@@ -3738,6 +3742,7 @@ mod tests {
                 now: -2,
                 mic: false,
                 capture: false,
+                capture_only: false,
                 unread_capture: None,
                 running: stores
                     .iter()
@@ -3859,7 +3864,7 @@ mod tests {
                         SlackProcess::from_image_path(*exe, started_ms)
                     })
                     .collect();
-                let active = self.mic && self.unread_capture.is_none();
+                let active = (self.mic || self.capture_only) && self.unread_capture.is_none();
                 let capture = self.capture.then(|| CaptureSignal {
                     opened: self.unread_capture.unwrap_or(true),
                     complete: self.unread_capture.is_none(),
@@ -8610,5 +8615,301 @@ mod tests {
         s.leave(REGULAR);
         s.to(140);
         assert_eq!(s.events, [(52, true), (100, false)]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn capture_after_mic_without_any_log_ends_after_grace() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.mic = true;
+        s.to(100);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(160);
+        assert_eq!(s.events, [(4, true), (120, false)]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn capture_after_regular_log_removal_ends_after_grace() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, true);
+        s.to(50);
+        fs::remove_file(s.path(REGULAR)).unwrap();
+        s.to(100);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(160);
+        assert_eq!(s.events, [(16, true), (120, false)]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn capture_after_idle_mic_fallback_ends_after_grace() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(STORE, &[]);
+        s.capture = true;
+        s.mic = true;
+        s.to(100);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+        s.mic = false;
+        s.capture_only = true;
+        s.to(160);
+        assert_eq!(s.events, [(64, true), (120, false)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn restart_after_store_log_returns_does_not_revive_a_departed_huddle() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(REGULAR, &[]);
+        s.to(10);
+        s.join(REGULAR, true);
+        s.to(20);
+        s.write(STORE, &[]);
+        s.to(60);
+        s.leave(STORE);
+        s.join(STORE, true);
+        s.to(100);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(102);
+        s.mic = false;
+        s.write(
+            REGULAR,
+            &[("sh_room_leave,", 103), ("huddleState NOT_STARTED,", 103)],
+        );
+        s.to(106);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        set_mtime_secs(&s.path(REGULAR), 103);
+        set_mtime_secs(&s.path(STORE), 106);
+        s.to(406);
+        assert_eq!(s.events, [(16, true), (122, false)]);
+        s.restart_app();
+        s.to(526);
+        assert!(s.events.is_empty(), "{:?}", s.events);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn capture_does_not_bridge_a_mic_gap_after_the_regular_log_returns() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.mic = true;
+        s.capture = true;
+        s.to(50);
+        s.write(REGULAR, &[]);
+        s.to(106);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(110);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        s.mic = true;
+        s.to(118);
+        s.mic = false;
+        s.to(130);
+        assert_eq!(s.events, [(4, true), (126, false)]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn capture_keeps_the_huddle_only_until_audio_stops_after_dedicated_log_loss() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[]);
+        s.to(10);
+        s.join(STORE, true);
+        s.to(60);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.mic = false;
+        s.capture_only = true;
+        s.to(110);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        assert_eq!(s.events, [(16, true)]);
+        assert_eq!(s.replayed(), [true]);
+
+        s.write(STORE, &[]);
+        s.to(150);
+        assert!(s.slack.view().removed_huddle);
+        assert_eq!(s.events, [(16, true)]);
+        s.capture_only = false;
+        s.to(172);
+        assert_eq!(s.events, [(16, true), (170, false)]);
+        assert!(!s.slack.view().removed_huddle);
+        assert_eq!(s.replayed(), [true, false]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn a_departed_huddle_does_not_survive_removal_of_the_dedicated_log() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[]);
+        s.to(10);
+        s.join(STORE, true);
+        s.to(60);
+        s.leave(STORE);
+        s.to(62);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(82);
+        s.capture_only = true;
+        s.to(110);
+        assert_eq!(s.events, [(16, true), (80, false)]);
+        assert!(!s.slack.view().removed_huddle);
+        assert!(s.slack.in_huddle_since_ms.is_none());
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_pending_end_for_the_dedicated_log_survives_a_regular_restart() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        s.join(STORE, true);
+        s.to(60);
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(62);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 63)]);
+        s.to(64);
+        fs::rename(path.with_extension("kept"), path).unwrap();
+        s.running[0].1 = Some(65);
+        s.to(68);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 69)]);
+        s.to(70);
+        assert_eq!(
+            regular_state(&s).ended.as_ref().unwrap().at_ms,
+            s.base_ms + 63_000
+        );
+        s.mic = false;
+        s.to(120);
+        assert_eq!(s.events, [(26, true), (90, false)]);
+    }
+
+    // [MTG-050][MTG-051]
+    #[test]
+    fn a_moved_leave_does_not_end_a_different_regular_join() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(REGULAR, &[]);
+        s.to(20);
+        s.join(REGULAR, false);
+        s.to(60);
+        s.write(REGULAR, &[("sh_room_join,", 61), ("sh_room_leave,", 62)]);
+        s.rotate(REGULAR, STORE);
+        s.write(REGULAR, &[]);
+        s.to(64);
+        s.write(STORE, &[]);
+        s.to(100);
+        assert_eq!(
+            regular_state(&s).room.as_ref().unwrap().kind,
+            SlackLineKind::Join
+        );
+        s.leave(REGULAR);
+        s.to(130);
+        assert_eq!(s.events, [(26, true), (120, false)]);
+    }
+
+    // [MTG-050][MTG-051]
+    #[test]
+    fn a_join_moved_during_a_gap_can_belong_to_the_regular_process() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(46);
+        s.join(REGULAR, false);
+        s.rotate(REGULAR, STORE);
+        s.write(STORE, &[]);
+        s.to(54);
+        let log = s.slack.logs.iter().find(|l| l.package().is_some()).unwrap();
+        let join = s.slack.row(log, log.join_at_ms.unwrap());
+        assert!(join.can_write(&SlackProcess::from_image_path(
+            Some(REGULAR_EXE),
+            Some(s.base_ms)
+        )));
+        s.write(REGULAR, &[]);
+        s.to(56);
+        s.exit(STORE);
+        s.to(100);
+        assert_eq!(s.events, [(52, true)]);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn a_regular_end_does_not_override_the_store_rejoin_when_both_run_at_startup() {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.write(
+            REGULAR,
+            &[("sh_room_join,", 10), ("huddleState NOT_STARTED,", 103)],
+        );
+        s.write(
+            STORE,
+            &[
+                ("huddleState NOT_STARTED,", 60),
+                ("huddleState STARTED,", 61),
+                ("sh_room_join,", 62),
+            ],
+        );
+        modify_at(&s, REGULAR, 103);
+        modify_at(&s, STORE, 106);
+        s.now = 406;
+        s.to(440);
+        assert_eq!(s.events, [(412, true)]);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn an_idle_capture_does_not_confirm_participation_without_a_mic() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.capture_only = true;
+        s.to(60);
+        assert!(s.events.is_empty());
+        assert!(s.slack.in_huddle_since_ms.is_none());
+        s.write(REGULAR, &[]);
+        s.to(120);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn removal_during_mic_fallback_does_not_restore_an_old_logged_huddle() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        s.join(STORE, true);
+        s.to(40);
+        s.write_without_time(STORE, "sh_room_join");
+        s.to(50);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(80);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(120);
+        assert!(!s.slack.view().removed_huddle);
+        assert_eq!(s.events, [(26, true), (100, false)]);
+    }
+
+    // [MTG-050][MTG-052][MTG-064]
+    #[test]
+    fn a_confirmed_return_to_the_dedicated_log_stops_the_mic_timer() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[]);
+        s.to(10);
+        s.join(STORE, true);
+        s.to(60);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(100);
+        assert!(s.slack.view().removed_huddle);
+        s.join(STORE, true);
+        s.to(150);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        assert!(s.slack.view().removed_huddle);
+        s.leave(STORE);
+        s.capture_only = true;
+        s.to(152);
+        assert!(s.slack.mic_since_ms.is_none());
+        s.to(180);
+        assert_eq!(s.events, [(16, true), (170, false)]);
     }
 }

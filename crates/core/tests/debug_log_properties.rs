@@ -531,6 +531,7 @@ proptest! {
                         room: Some("join".to_string()),
                         room_at: Some(format!("raw line with {api_key}")),
                         slack_running_before_join: true,
+                        removed_huddle: false,
                         line_kind: Some("huddleState".to_string()),
                         line_at: Some("[06/15/26, 12:00:00:000]".to_string()),
                         huddle_state: Some(format!("bad state {window_title}")),
