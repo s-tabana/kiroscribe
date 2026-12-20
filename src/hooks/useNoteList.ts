@@ -4,11 +4,7 @@ import { toSummary } from "../lib/notes";
 import type { Note, NoteSummary } from "../lib/types";
 
 type Change = (notes: NoteSummary[], onTie: () => void) => NoteSummary[];
-
-interface Deletion {
-  id: string;
-  original?: NoteSummary[];
-}
+type Deletion = { id: string; original?: NoteSummary[] };
 
 interface ListState {
   notes: NoteSummary[];
@@ -35,6 +31,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
   const [state, setState] = useState<ListState>({ notes: [], selectedId: null });
   const [loading, setLoading] = useState(true);
   const pending = useRef(new Set<Change[]>());
+  const latestRequest = useRef(0);
   const pendingCreates = useRef(new Set<Set<string>>());
   const deleting = useRef(new Set<string>());
 
@@ -52,7 +49,10 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
       return;
     }
     const deleted = deletion?.id === selectedId;
-    const order = (deleted ? deletion.original : undefined) ?? beforeRemoval ?? previous;
+    // 削除の確認時に一覧から消えていた場合は、選択中のノートを含む並びを使う。
+    const order = [deleted ? deletion.original : undefined, beforeRemoval].find(
+      (list) => list?.some((item) => item.id === selectedId),
+    ) ?? previous;
     // 選択後に始めた取得や削除の結果を待つ間は、消える前の並びを残す。
     if (!deleted && (pending.current.size || deleting.current.has(selectedId))) {
       publish({ notes, selectedId, beforeRemoval: order });
@@ -64,6 +64,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
   const reload = useCallback(async function reload(retry = true) {
     const changes: Change[] = [];
     const requests = pending.current;
+    const requestId = ++latestRequest.current;
     requests.add(changes);
     try {
       const list = await backend.listNotes();
@@ -79,14 +80,13 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
       // 取得中の作成と、届いた一覧の行が同時刻の場合も本体の順を使う。
       if (tied && !requests.size) void reload();
     } catch (error) {
-      const latest = Array.from(requests).at(-1) === changes;
       if (!requests.delete(changes)) return;
       // 登録前の変更や同時刻の作成順を取り逃さないよう、最新の取得だけ一度再試行する。
-      if (retry && latest) void reload(false);
+      if (retry && requestId === latestRequest.current) void reload(false);
       reconcile(latestState.current.notes);
-      onError(error);
+      if (!requests.size) onError(error);
     }
-    setLoading(false);
+    if (!requests.size) setLoading(false);
   }, [backend, onError, reconcile]);
 
   const change = useCallback((apply: Change, deletion?: Deletion) => {
@@ -100,7 +100,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
 
   const select = useCallback((selectedId: string, refresh = false) => {
     const { notes } = latestState.current;
-    publish({ notes, selectedId });
+    if (selectedId !== latestState.current.selectedId) publish({ notes, selectedId });
     // 作成通知より先に開いたノートは、選択前に取得した一覧に含まれないことがある。
     if (refresh || !notes.some((item) => item.id === selectedId)) void reload();
   }, [publish, reload]);
@@ -136,7 +136,7 @@ export function useNoteList(backend: Backend, onError: (error: unknown) => void)
       await backend.deleteNote(id);
     } catch (error) {
       deleting.current.delete(id);
-      reconcile(latestState.current.notes, { id, original });
+      void reload();
       throw error;
     }
     deleting.current.delete(id);
