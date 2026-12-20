@@ -9,7 +9,7 @@ files:
   - src/hooks/useNow.ts
   - src/lib/elapsed.ts
 rule:
-  pattern: Date.now()
+  matches: wall-time
   any:
     - inside:
         pattern: setInterval($$$)
@@ -41,6 +41,11 @@ rule:
         kind: required_parameter
         field: value
 utils:
+  wall-time:
+    any:
+      - pattern: Date.now()
+      - pattern: window.Date.now()
+      - pattern: globalThis.Date.now()
   timer-use:
     any:
       - inside:

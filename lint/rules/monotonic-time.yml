@@ -50,7 +50,25 @@ utils:
           field: value
           has:
             field: field
-            regex: '^(saturating_sub|checked_sub|elapsed)$'
+            any:
+              - regex: &subtraction '^(saturating_sub|checked_sub|wrapping_sub|overflowing_sub)$'
+              - regex: '^elapsed$'
+      # 関連関数では第1引数がメソッドの呼び出し元に当たる。
+      - nthChild: 1
+        inside:
+          stopBy:
+            any:
+              - not: { kind: parenthesized_expression }
+              - not: { nthChild: 1 }
+          kind: arguments
+          inside:
+            kind: call_expression
+            has:
+              field: function
+              kind: scoped_identifier
+              has:
+                field: name
+                regex: *subtraction
       - inside:
           stopBy: *parentheses
           kind: field_initializer

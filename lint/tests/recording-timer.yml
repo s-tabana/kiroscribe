@@ -13,6 +13,8 @@ valid:
   - 'const now = Date.now(); const offset = now - (performance.now());'
   - 'setInterval(() => { const offset = Date.now() - performance.now(); check(offset); }, interval);'
   - 'const wall = Date.now(); const age = (wall - since); return poll(sync, age < 0 || age >= 500);'
+  - 'const wall = window.Date.now(); const offset = wall - performance.now();'
+  - 'const offset = globalThis.Date.now() - performance.now();'
 invalid:
   - 'setInterval(() => update(Date.now()), interval);'
   - 'display(Date.now());'
@@ -30,3 +32,5 @@ invalid:
   - 'const sample = Date.now(); end = Math.min(end, sample + left);'
   - 'const delta = (Date.now()) - previous.last;'
   - 'const left = end - (Date.now());'
+  - 'const now = window.Date.now(); const delta = now - previous.last;'
+  - 'const now = globalThis.Date.now(); const remaining = end - now;'
