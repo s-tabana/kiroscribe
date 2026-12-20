@@ -607,7 +607,8 @@ impl SlackWatcher {
             let same = |p: &SlackProcess| {
                 p.install == q.install || q.install.is_none() || p.install.is_none() && unknown
             };
-            if let Some(p) = processes.iter().find(|p| same(p) && p.started_ms.is_none()) {
+            let missing = |p: &&SlackProcess| same(p) && p.started_ms.is_none();
+            for p in processes.iter().filter(missing) {
                 let mut prior = q.clone();
                 prior.install = prior.install.or_else(|| p.install.clone());
                 if !starts.contains(&prior) {
@@ -7998,5 +7999,32 @@ mod tests {
         s.running[1].1 = Some(-100);
         s.to(60);
         assert!(s.events.is_empty());
+    }
+
+    // [MTG-050]
+    #[test]
+    fn two_unreadable_starts_do_not_depend_on_the_order_of_the_processes() {
+        for store_first in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            s.to(10);
+            s.join(STORE, false);
+            s.running[1].0 = None;
+            s.to(16);
+            s.running = vec![(Some(REGULAR_EXE), None), (Some(STORE_EXE), None)];
+            if store_first {
+                s.running.reverse();
+            }
+            s.to(50);
+            s.running = vec![
+                (Some(REGULAR_EXE), Some(-100)),
+                (Some(STORE_EXE), Some(-100)),
+            ];
+            s.to(60);
+            s.leave(STORE);
+            s.to(100);
+            assert_eq!(s.events, [(16, true), (80, false)]);
+        }
     }
 }
