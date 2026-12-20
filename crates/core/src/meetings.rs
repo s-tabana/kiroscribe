@@ -1609,8 +1609,8 @@ impl MeetingTracker {
     /// PC の時計が戻ったら、各起点を同じだけ戻し、前回までの経過時間を保つ。
     fn update_clock(&mut self, now_ms: i64) {
         if now_ms < self.last_tick_ms {
-            let rollback = self.last_tick_ms - now_ms;
-            self.adjust_timer_starts(|since| since - rollback);
+            let rollback = self.last_tick_ms.abs_diff(now_ms);
+            self.adjust_timer_starts(|since| since.saturating_sub_unsigned(rollback));
         }
         self.last_tick_ms = now_ms;
         // 期限切れの一覧は、時計が戻っても再利用しない。
@@ -1671,7 +1671,7 @@ impl MeetingTracker {
                     if let Some(detection) = detected {
                         match self.candidate {
                             Some((candidate, since)) if candidate.app == detection.app => {
-                                if now_ms - since >= self.start_confirm_ms {
+                                if now_ms.saturating_sub(since) >= self.start_confirm_ms {
                                     self.active = None;
                                     return Some(MeetingEvent::Ended(active.app));
                                 }
@@ -1688,7 +1688,7 @@ impl MeetingTracker {
             // （新しい会議の開始は、候補を持ったまま、次の回に知らせる）
             match (detected, self.candidate) {
                 (Some(detection), Some((candidate, since))) if candidate.app == detection.app => {
-                    if now_ms - since >= self.start_confirm_ms {
+                    if now_ms.saturating_sub(since) >= self.start_confirm_ms {
                         self.active = None;
                         if self.recording_app == Some(active.app) {
                             self.recording_app = None;
@@ -1699,7 +1699,7 @@ impl MeetingTracker {
                 (Some(detection), _) => self.candidate = Some((detection, now_ms)),
                 (None, _) => self.candidate = None,
             }
-            if now_ms - self.grace_since_ms >= self.grace_for(active) {
+            if now_ms.saturating_sub(self.grace_since_ms) >= self.grace_for(active) {
                 self.active = None;
                 if self.recording_app == Some(active.app) {
                     self.recording_app = None;
@@ -1713,7 +1713,7 @@ impl MeetingTracker {
         match detected {
             Some(detection) => match self.candidate {
                 Some((candidate, since)) if candidate.app == detection.app => {
-                    if now_ms - since >= self.start_confirm_ms {
+                    if now_ms.saturating_sub(since) >= self.start_confirm_ms {
                         self.active = Some(detection);
                         self.grace_since_ms = now_ms;
                         self.candidate = None;
@@ -2588,6 +2588,45 @@ mod tests {
         );
         assert_eq!(app(t.active()), Some(MeetingApp::GoogleMeet));
         assert_eq!(t.tick(meet, true, 6_000), None, "開始は一度だけ");
+    }
+
+    // [MTG-007][MTG-008]
+    #[test]
+    fn tracker_handles_timestamp_limits_during_confirmation_and_grace() {
+        let zoom = found(MeetingApp::Zoom, false);
+        let mut tracker = MeetingTracker::default();
+        assert_eq!(tracker.tick(zoom, false, i64::MIN), None);
+        assert_eq!(
+            tracker.tick(zoom, false, i64::MAX),
+            Some(MeetingEvent::started(MeetingApp::Zoom))
+        );
+        assert_eq!(tracker.tick(None, false, i64::MIN), None);
+        assert_eq!(
+            tracker.tick(None, false, i64::MAX),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
+    }
+
+    // [MTG-010][MTG-058]
+    #[test]
+    fn tracker_handles_timestamp_limits_during_a_switch() {
+        let discord = Some(Detection::capture_only(MeetingApp::Discord));
+        let zoom = found(MeetingApp::Zoom, false);
+        for continuing in [false, true] {
+            let mut tracker = MeetingTracker::default();
+            assert_eq!(tracker.tick(discord, false, 0), None);
+            assert_eq!(
+                tracker.tick(discord, false, 4_000),
+                Some(MeetingEvent::started_capture_only(MeetingApp::Discord))
+            );
+            assert_eq!(tracker.tick(zoom, continuing, 6_000), None);
+            assert_eq!(tracker.tick(zoom, continuing, 8_000), None);
+            assert_eq!(tracker.tick(zoom, continuing, i64::MIN), None);
+            assert_eq!(
+                tracker.tick(zoom, continuing, i64::MAX),
+                Some(MeetingEvent::Ended(MeetingApp::Discord))
+            );
+        }
     }
 
     // [MTG-007]

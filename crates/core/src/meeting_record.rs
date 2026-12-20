@@ -717,6 +717,21 @@ impl MeetingRecorder {
     }
 }
 
+fn replay_interval(start: i64, until: i64, mut observe: impl FnMut(i64)) {
+    // 10 分で判定の待ち時間がすべて過ぎるため、残りは最後の 1 回にまとめる。
+    let limit = start.saturating_add(10 * 60_000);
+    let mut now = start;
+    while now < until {
+        // 次の実測時刻まで 2 秒未満になる調査は補わない。
+        now = if now >= limit || until.saturating_sub(now) < POLL_MS * 2 {
+            until
+        } else {
+            now.saturating_add(POLL_MS)
+        };
+        observe(now);
+    }
+}
+
 /// 記録を製品と同じ判定（[`MeetingTracker`] の既定の待ち時間）で再生し、
 /// 確定した出来事を順に返す。記録のあいだの時刻は、直前の記録の様子と録音中の会議アプリが続いていたものとして扱う。
 /// 最後の記録のあとも、会議の終わりの猶予がたつまで同じ様子のまま進める。
@@ -739,11 +754,14 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
         };
         observe(&mut tracker, entry.at);
 
-        let mut now = entry.at;
         let Some(next) = record.entries.get(index + 1) else {
             // 最後の行に到達してから、会議の終了猶予まで進める。
-            while now - entry.at < tracker.active_end_grace_ms() + POLL_MS * 2 {
-                now += POLL_MS;
+            let mut elapsed = 0;
+            while elapsed < tracker.active_end_grace_ms() + POLL_MS * 2 {
+                elapsed += POLL_MS;
+                let Some(now) = entry.at.checked_add(elapsed) else {
+                    break;
+                };
                 observe(&mut tracker, now);
             }
             break;
@@ -752,10 +770,8 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
             .previous_at
             .filter(|&at| at > next.at && at >= entry.at)
         {
-            // 時計が戻る直前の調査を補う。開始や切り替えの確定中も経過時間を保つ。
-            if previous > entry.at {
-                observe(&mut tracker, previous);
-            }
+            // 時計が戻る直前の調査まで、前の行の様子が続く。
+            replay_interval(entry.at, previous, |now| observe(&mut tracker, now));
             continue;
         }
         if next.at < entry.at {
@@ -774,21 +790,15 @@ pub fn replay(record: &MeetingRecord) -> Result<Vec<String>, ReplayError> {
             continue;
         }
 
-        // 次の実測時刻まで 2 秒未満になる調査は補わない。
         let until = next
             .previous_at
             .filter(|&at| next.at.checked_sub(at).is_some())
             .unwrap_or(next.at);
-        while now < until {
-            now = if until.saturating_sub(now) < POLL_MS * 2 {
-                until
-            } else {
-                now + POLL_MS
-            };
+        replay_interval(entry.at, until, |now| {
             if now < next.at {
                 observe(&mut tracker, now);
             }
-        }
+        });
     }
     Ok(events)
 }
@@ -2104,6 +2114,130 @@ mod tests {
         let row = record.entries.iter_mut().find(|row| row.at == 70_000).unwrap();
         row.previous_at = None;
         assert_eq!(replay(&record).unwrap(), ["started:zoom"]);
+    }
+
+    // [MTG-058]
+    #[test]
+    fn replay_handles_rollback_immediately_after_zoom_ends() {
+        let zoom = observation(&[("zoom.exe", true)], &[]);
+        let teams = observation(&[("ms-teams.exe", true)], &[]);
+        let (record, live) = record_observations([
+            (96_000, zoom.clone()),
+            (100_000, zoom),
+            (102_000, teams.clone()),
+            (106_000, teams.clone()),
+            (70_000, teams),
+            (72_000, Observation::default()),
+            (92_000, Observation::default()),
+        ]);
+        assert_eq!(
+            live,
+            ["started:zoom", "ended:zoom", "started:teams", "ended:teams"]
+        );
+        assert_eq!(replay(&record).unwrap(), live);
+    }
+
+    // [MTG-007][MTG-058]
+    #[test]
+    fn replay_restarts_confirmation_on_legacy_rollback() {
+        let zoom = |other| observation(&[("zoom.exe", true), ("chrome.exe", other)], &[]);
+        for (duration, expected) in [(2_000, vec![]), (4_000, vec!["started:zoom", "ended:zoom"])] {
+            // Chrome の状態を変えて、確定前の調査も記録する。
+            let samples = [(100_000, zoom(false)), (102_000, zoom(true))]
+                .into_iter()
+                .chain(poll_times(70_000..72_000 + duration).map(|at| (at, zoom(at == 72_000))))
+                .chain([(72_000 + duration, Observation::default())]);
+            let (mut record, _) = record_observations(samples);
+            for row in &mut record.entries {
+                row.previous_at = None;
+                row.event = None;
+            }
+            assert_eq!(replay(&record).unwrap(), expected);
+        }
+    }
+
+    // [MTG-046][MTG-058]
+    #[test]
+    fn replay_preserves_grace_when_notifications_expire_before_rollback() {
+        let tab = with_tab(Observation::default(), "meet.google.com", 1, 0);
+        let renewed = with_tab(Observation::default(), "meet.google.com", 1, 87_000);
+        let (record, live) = record_observations(
+            poll_times(0..88_000)
+                .chain([83_000, 85_000])
+                .map(|at| (at, tab.clone()))
+                .chain([87_000, 89_000].map(|at| (at, renewed.clone()))),
+        );
+        assert_eq!(live, ["started:googleMeet"]);
+        assert_eq!(replay(&record).unwrap(), live);
+    }
+
+    // [MTG-058][MTG-064]
+    #[test]
+    fn replay_preserves_grace_when_capture_expires_before_rollback() {
+        let discord = Observation {
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: true,
+                sessions: vec![CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "active".into(),
+                }],
+            }),
+            ..Observation::default()
+        };
+        let failed = Observation {
+            capture: Some(CaptureSignal::failed()),
+            ..Observation::default()
+        };
+        let (record, live) = record_observations(
+            poll_times(0..12_000)
+                .map(|at| (at, discord.clone()))
+                .chain(
+                    poll_times(12_000..84_000)
+                        .chain([54_000, 56_000, 58_000])
+                        .map(|at| (at, failed.clone())),
+                )
+                .chain(poll_times(60_000..94_000).map(|at| (at, discord.clone()))),
+        );
+        assert_eq!(live, ["started:discord"]);
+        assert_eq!(replay(&record).unwrap(), live);
+    }
+
+    // [MTG-058]
+    #[test]
+    fn replay_interval_limits_regular_polls_to_ten_minutes() {
+        for until in [603_000, 901_000] {
+            let mut times = Vec::new();
+            replay_interval(1_000, until, |at| times.push(at));
+            let expected = (1..=300).map(|i| 1_000 + i * 2_000).chain([until]);
+            assert!(times.into_iter().eq(expected));
+        }
+    }
+
+    // [MTG-058]
+    #[test]
+    fn replay_finishes_with_a_gap_near_the_timestamp_limit() {
+        let mut recorder = MeetingRecorder::default();
+        recorder.record(0, &observation(&[("zoom.exe", true)], &[]), None);
+        recorder.record(i64::MAX - 30_000, &Observation::default(), None);
+        let mut record = recorder.export("0.5.12", None);
+        record.entries[1].previous_at = None;
+        assert_eq!(replay(&record).unwrap(), ["started:zoom", "ended:zoom"]);
+        record.entries[0].at = i64::MIN;
+        assert_eq!(replay(&record).unwrap(), ["started:zoom", "ended:zoom"]);
+    }
+
+    // [MTG-058]
+    #[test]
+    fn replay_handles_rollback_and_final_poll_at_timestamp_limits() {
+        let mut recorder = MeetingRecorder::default();
+        let zoom = observation(&[("zoom.exe", true)], &[]);
+        recorder.record(i64::MAX, &zoom, None);
+        recorder.record(i64::MIN, &zoom, None);
+        let mut record = recorder.export("0.5.12", None);
+        assert_eq!(replay(&record).unwrap(), ["started:zoom"]);
+        record.entries.pop();
+        assert!(replay(&record).unwrap().is_empty());
     }
 
     // [MTG-058]
