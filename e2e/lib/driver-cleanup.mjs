@@ -7,21 +7,30 @@ export function onTestExit(cleanup) {
 }
 
 export function cleanupAll() {
+  const pending = [];
   for (const cleanup of cleanups) {
     cleanups.delete(cleanup);
     try {
-      cleanup();
+      pending.push(cleanup());
     } catch {
       // 1件の失敗で残りの停止を中断しない。
     }
   }
+  return Promise.allSettled(pending);
 }
 
 process.on("exit", cleanupAll);
 if (process.platform === "linux") {
+  let interrupted = false;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    function interrupt() {
-      cleanupAll();
+    async function interrupt() {
+      if (interrupted) return;
+      interrupted = true;
+      // Chromium への終了要求が応答を待っていても、中断の待機は最長1.5秒とする。
+      let timer;
+      const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 1_500); });
+      await Promise.race([cleanupAll(), timeout]);
+      clearTimeout(timer);
       process.off(signal, interrupt);
       process.kill(process.pid, signal);
     }

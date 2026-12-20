@@ -83,10 +83,11 @@ export class Workspace {
     return path.join(this.dir, name);
   }
 
-  #read(name) {
+  #read(name, strict = false) {
     try {
       return fs.readFileSync(this.file(name), "utf8");
-    } catch {
+    } catch (error) {
+      if (strict && error.code !== "ENOENT") throw error;
       return null;
     }
   }
@@ -212,8 +213,11 @@ export class Workspace {
   }
 
   /** 起動しているアプリのプロセス ID（まだ起動していなければ null） */
-  pid() {
-    const text = this.#read("app.pid");
+  pid({ strict = false } = {}) {
+    const text = this.#read("app.pid", strict);
+    if (strict && text !== null && !/^[1-9]\d*$/.test(text.trim())) {
+      throw new Error("app.pid のプロセス ID が不正です");
+    }
     return text ? Number(text.trim()) : null;
   }
 
@@ -381,7 +385,7 @@ export class App {
   // トレイに常駐するアプリは、ドライバーが止まっても残ることがある。
   stopApp(pid) {
     try {
-      if (pid === undefined) pid = this.workspace.pid();
+      if (pid === undefined) pid = this.workspace.pid({ strict: true });
       if (pid !== null && isAlive(pid)) process.kill(pid, "SIGKILL");
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
@@ -393,9 +397,9 @@ export class App {
   // 起動失敗時はその場で両方を止める。通常終了時は終了前に取得した PID で停止を待つ。
   async stopProcesses(pid) {
     const errors = [];
-    for (const [name, stop] of [
-      ["ドライバー", () => this.stopDriver()],
-      ["アプリ", () => this.stopApp(pid)],
+    for (const [name, stop, final] of [
+      ["ドライバー", () => this.stopDriver(), false],
+      ["アプリ", () => this.stopApp(pid), true],
     ]) {
       try {
         stop();
@@ -404,7 +408,11 @@ export class App {
       }
       if (pid != null) {
         try {
-          for (let i = 0; i < 50 && isAlive(pid); i++) await sleep(100);
+          let waits = 0;
+          for (; waits < 50 && isAlive(pid); waits++) await sleep(100);
+          if (final && waits === 50 && isAlive(pid)) {
+            errors.push(new Error(`強制終了後もアプリの終了を確認できませんでした（PID ${pid}）`));
+          }
         } catch (error) {
           errors.push(new Error(`アプリの生存確認に失敗しました（${error.message}）`, { cause: error }));
         }
@@ -415,10 +423,16 @@ export class App {
 
   /** アプリを終了する */
   async stop() {
-    const pid = this.workspace.pid();
+    const errors = [];
+    let pid = null;
+    try {
+      pid = this.workspace.pid({ strict: true });
+    } catch (error) {
+      errors.push(new Error(`app.pid の読み取りに失敗しました（${error.message}）`, { cause: error }));
+    }
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
-    const errors = await this.stopProcesses(pid);
+    errors.push(...(await this.stopProcesses(pid)));
     try {
       fs.rmSync(this.workspace.file("app.pid"), { force: true });
     } catch (error) {
@@ -554,7 +568,9 @@ export class Context {
     const dir = path.join(root, safeName(this.name));
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "error.txt"), `${error?.stack ?? error}\n`);
+    const errorFile = path.join(dir, "error.txt");
+    fs.writeFileSync(errorFile, `${error?.stack ?? error}\n`);
+    this.errorFile = errorFile;
 
     // ジョブのログだけでも様子が分かるよう、画面に出ている文字とログの末尾を、エラーの文にも付ける
     const summary = [];
@@ -605,10 +621,9 @@ export class Context {
       bodyBytes: request.body.length,
     }));
     fs.writeFileSync(path.join(dir, "mock-server-requests.json"), JSON.stringify(requests, null, 2));
-    return dir;
   }
 
-  async dispose(testError, artifactsDir) {
+  async dispose(testError) {
     const errors = [];
     for (const stop of [() => this.app && this.stop(), () => this.server.stop()]) {
       try {
@@ -628,9 +643,9 @@ export class Context {
     if (!testError) throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
     testError.message += `\n${message}`;
     console.error(message);
-    if (artifactsDir) {
+    if (this.errorFile) {
       try {
-        fs.appendFileSync(path.join(artifactsDir, "error.txt"), `${message}\n`);
+        fs.appendFileSync(this.errorFile, `${message}\n`);
       } catch (error) {
         console.error(`停止エラーを保存できませんでした（${error.message}）`);
       }
@@ -651,22 +666,22 @@ export function test(name, options, fn) {
   const { timeout = 180_000, skip = false, ...contextOptions } = options;
   nodeTest(name, { timeout, skip }, async () => {
     const context = await Context.create(name, contextOptions);
-    let testError, artifactsDir;
+    let testError;
     try {
       await fn(context);
     } catch (error) {
       testError = error;
       try {
-        artifactsDir = await context.saveArtifacts(error);
-        error.message += `\n調べるための材料: ${artifactsDir}`;
+        await context.saveArtifacts(error);
       } catch (err) {
         error.message += `\n診断を保存できませんでした（${err.message}）`;
       }
+      if (context.errorFile) error.message += `\n調べるための材料: ${path.dirname(context.errorFile)}`;
       // ジョブのログだけでも様子が分かるよう、画面に出ていた文字とログの末尾を出す
       console.error(`\n===== 失敗: ${name} =====\n${error.message}\n${context.failureSummary ?? ""}\n=====`);
       throw error;
     } finally {
-      await context.dispose(testError, artifactsDir);
+      await context.dispose(testError);
     }
   });
 }

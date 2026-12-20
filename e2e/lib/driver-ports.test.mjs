@@ -282,20 +282,46 @@ test("Windows では IPv4 の接続を受ける IPv6 の待ち受けを示し、
     '"other, service.EXE","8004","Console"',
   ].join("\r\n"));
   const state = (port) => driverState(driverProcess(), "tauri-driver", port).message;
-  assert.match(state(32001), /PID 8002、shared.*IPv4 の接続を受けるかは確認不可/);
+  assert.match(state(32001), /PID 8002、shared）.*IPv4 の接続を受けるかは確認不可/);
   assert.deepEqual(command.mock.calls[0].arguments.slice(0, 2), ["netstat.exe", ["-ano"]]);
   assert.deepEqual(command.mock.calls[1].arguments.slice(0, 2), ["tasklist.exe", ["/fo", "csv", "/nh"]]);
-  assert.match(state(32002), /PID 8003、mapped/);
+  assert.match(state(32002), /PID 8003、mapped）/);
   assert.match(state(32003), /待ち受けなし/);
   rows.push("TCP 0.0.0.0:32001 0.0.0.0:0 LISTENING 8004");
-  assert.match(state(32001), /PID 8004、other, service/);
+  assert.match(state(32001), /PID 8004、other, service）/);
   rows.reverse();
-  assert.match(state(32001), /PID 8004、other, service/);
+  assert.match(state(32001), /PID 8004、other, service）/);
   assert.doesNotMatch(state(32001), /確認不可/);
   rows.unshift("TCP 127.0.0.1:32001 0.0.0.0:0 LISTENING 8001");
-  assert.match(state(32001), /PID 8001、local/);
+  assert.match(state(32001), /PID 8001、local）/);
   rows.reverse();
-  assert.match(state(32001), /PID 8001、local/);
+  assert.match(state(32001), /PID 8001、local）/);
+});
+
+test("Windows の日本語名をコードページに合わせて復号し、確認できない場合も PID を残す", (t) => {
+  const command = mockWindowsCommands(t);
+  // 「会議録音」の CP932 のバイト列。
+  const cp932 = Buffer.from("89ef8b63985e89b9", "hex");
+  let name = cp932;
+  let page = "932";
+  command.mock.mockImplementation((program) => {
+    if (program === "netstat.exe") return [
+      "TCP [::]:32000 [::]:0 LISTENING 8400",
+      "TCP [::]:32001 [::]:0 LISTENING 8600",
+    ].join("\r\n");
+    if (program === "chcp.com") return Buffer.from(`Active code page: ${page}\r\n`);
+    return Buffer.concat([Buffer.from('"'), name, Buffer.from('.EXE","8400","1"\r\n"node.exe","8600","1"')]);
+  });
+  const state = () => driverState(driverProcess(), "tauri-driver", 32000, 32001).message;
+  assert.match(state(), /PID 8400、会議録音）[^]*PID 8600、node）/);
+  assert.equal(command.mock.calls[1].arguments[2].encoding, undefined);
+  assert.deepEqual(command.mock.calls[2].arguments.slice(0, 2), ["chcp.com", []]);
+  page = "65001";
+  assert.match(state(), /PID 8400、名前は確認不可）/);
+  name = Buffer.from("会議録音");
+  assert.match(state(), /PID 8400、会議録音）/);
+  page = "";
+  assert.match(state(), /PID 8400、名前は確認不可）[^]*PID 8600、node）/);
 });
 
 test("Windows では起動失敗時にだけ待ち受けを調べ、取得失敗の理由を示す", async (t) => {
@@ -338,9 +364,20 @@ test("Windows の一覧取得には合計2秒の上限を設ける", (t) => {
   const state = () => driverState(driverProcess(), "tauri-driver", 31002).message;
   assert.match(state(), /PID 7002、node/);
   assert.equal(command.mock.calls[1].arguments[2].timeout, 1250);
+  command.mock.mockImplementation((program) => {
+    now += elapsed;
+    if (program === "netstat.exe") return "TCP [::]:31002 [::]:0 LISTENING 7002";
+    if (program === "tasklist.exe") return Buffer.from('"録音.exe","7002","1"');
+    return Buffer.from("65001");
+  });
+  assert.match(state(), /PID 7002、録音）/);
+  assert.equal(command.mock.calls[4].arguments[2].timeout, 500);
+  elapsed = 1000;
+  assert.match(state(), /PID 7002、名前は確認不可）/);
+  assert.equal(command.mock.callCount(), 7);
   elapsed = 2000;
-  assert.match(state(), /確認不可（ETIMEDOUT）/);
-  assert.equal(command.mock.callCount(), 3);
+  assert.match(state(), /PID 7002、名前は確認不可（ETIMEDOUT）/);
+  assert.equal(command.mock.callCount(), 8);
 });
 
 if (process.platform === "linux") {

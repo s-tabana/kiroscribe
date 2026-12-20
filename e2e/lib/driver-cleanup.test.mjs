@@ -19,7 +19,13 @@ test("中断後に終了処理を再度呼んでも、登録した処理は1回�
   assert.equal(cleanup.mock.callCount(), 1);
 });
 
-function mockApp(t, failure, probe = () => true) {
+function mockApp(t, failure, probe) {
+  // 通常は強制終了後の最後の待機で終了する。
+  let checks = 0;
+  probe ??= () => {
+    if (++checks > 101) throw Object.assign(new Error("終了済み"), { code: "ESRCH" });
+    return true;
+  };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stop-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const workspace = new Workspace(dir);
@@ -92,6 +98,68 @@ for (const failure of ["", "driver", "app", "driver app"]) {
     assert.equal(fs.existsSync(workspace.file("app.pid")), false);
     assert.equal(wait.mock.calls.filter(({ arguments: [, ms] }) => ms === 100).length, 100);
     if (process.platform === "win32") assert.equal(wait.mock.calls.at(-1).arguments[1], 1500);
+  });
+}
+
+function denyPidRead(t, workspace) {
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === workspace.file("app.pid")) throw Object.assign(new Error("EACCES reading app.pid"), { code: "EACCES" });
+    return read(name, ...args);
+  });
+}
+
+test("起動失敗後も app.pid の読み取り失敗をドライバーの停止エラーと合わせて返す", async (t) => {
+  const { workspace, driver, checkStopped } = mockApp(t, "driver");
+  const app = new App(workspace, driver);
+  denyPidRead(t, workspace);
+  const errors = await app.stopProcesses();
+  assert.equal(errors.length, 2);
+  assert.match(errors[0].message, /EPERM driver/);
+  assert.match(errors[1].message, /EACCES reading app\.pid/);
+  checkStopped([[8201, "SIGTERM"]]);
+});
+
+for (const state of ["不在", "読み取り失敗", "空ファイル"]) {
+  test(`通常終了時の app.pid の${state}を区別し、残りの終了処理を実行する`, async (t) => {
+    const { workspace, driver, checkStopped } = mockApp(t, "");
+    const app = new App(workspace, driver);
+    app.session = { quit: t.mock.fn(async () => {}) };
+    const wait = t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
+    const file = workspace.file("app.pid");
+    if (state === "不在") {
+      fs.rmSync(file);
+      await app.stop();
+    } else {
+      if (state === "空ファイル") fs.writeFileSync(file, "");
+      else denyPidRead(t, workspace);
+      await assert.rejects(app.stop(), state === "空ファイル" ? /app\.pid のプロセス ID が不正/ : /EACCES reading app\.pid/);
+    }
+    checkStopped([[8201, "SIGTERM"]]);
+    assert.equal(app.session.quit.mock.callCount(), 1);
+    assert.equal(fs.existsSync(file), false);
+    if (process.platform === "win32") assert.equal(wait.mock.calls.at(-1).arguments[1], 1500);
+  });
+}
+
+for (const exited of [true, false]) {
+  test(`強制終了後の待機上限でアプリが${exited ? "終了していれば成功" : "残っていれば失敗"}する`, async (t) => {
+    let waits = 0;
+    const { workspace, driver, checkStopped } = mockApp(t, "", () => {
+      if (exited && waits === 100) throw Object.assign(new Error("終了済み"), { code: "ESRCH" });
+      return true;
+    });
+    const app = new App(workspace, driver);
+    app.session = { quit: async () => {} };
+    t.mock.method(globalThis, "setTimeout", (resolve, ms) => {
+      if (ms === 100) waits++;
+      queueMicrotask(resolve);
+    });
+    if (exited) await app.stop();
+    else await assert.rejects(app.stop(), /強制終了後もアプリの終了を確認できませんでした（PID 8202）/);
+    assert.equal(waits, 100);
+    checkStopped();
+    assert.equal(fs.existsSync(workspace.file("app.pid")), false);
   });
 }
 
@@ -177,14 +245,23 @@ test("テスト自体の失敗を残し、終了時の停止失敗を追記す�
   assert.equal(error.message, "テスト失敗\n停止失敗");
 });
 
-test("テスト本体と停止の失敗を標準エラーと error.txt の両方に残す", (t) => {
+function checkDiagnostics(t, failCopy) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "diagnostics-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env = { ...process.env, DIAGNOSTICS_DIR: dir };
+  const env = { ...process.env, DIAGNOSTICS_DIR: dir, FAIL_COPY: String(failCopy) };
   delete env.NODE_TEST_CONTEXT;
   const result = spawnSync(process.execPath, ["--input-type=module", "--test-reporter=spec", "-e", `
+    import fs from "node:fs";
     import { test } from "./app.mjs";
     test("診断の保存", async (context) => {
+      if (process.env.FAIL_COPY === "true") {
+        fs.writeFileSync(context.work.file("app-1.log"), "診断用ログ");
+        const copy = fs.copyFileSync;
+        fs.copyFileSync = (file, ...args) => {
+          if (file === context.work.file("app-1.log")) throw new Error("EPERM copying log");
+          return copy(file, ...args);
+        };
+      }
       const save = context.saveArtifacts.bind(context);
       context.saveArtifacts = (error) => save(error, process.env.DIAGNOSTICS_DIR);
       context.app = { stop: async () => { throw new Error("STOP_ERROR"); } };
@@ -193,9 +270,15 @@ test("テスト本体と停止の失敗を標準エラーと error.txt の両方
   `], { cwd: import.meta.dirname, env, encoding: "utf8", timeout: 10_000 });
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /SCENARIO_ERROR[^]*STOP_ERROR/);
+  if (failCopy) assert.match(result.stderr, /EPERM copying log/);
+  else assert.doesNotMatch(result.stderr, /診断を保存できませんでした/);
   assert.match(result.stdout, /SCENARIO_ERROR/);
   assert.match(fs.readFileSync(path.join(dir, "診断の保存", "error.txt"), "utf8"), /SCENARIO_ERROR\n +at [^]*STOP_ERROR\n$/);
-});
+}
+
+test("テスト本体と停止の失敗を標準エラーと error.txt の両方に残す", (t) => checkDiagnostics(t, false));
+
+test("ログのコピーだけが失敗しても error.txt に停止エラーを追記する", (t) => checkDiagnostics(t, true));
 
 function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -282,6 +365,24 @@ if (process.platform === "linux") {
       assert.equal(result.stdout, "1\n2\n");
     });
   }
+
+  test("非同期の終了処理が応答しない場合も1.5秒の期限で最初の信号を送り直す", () => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { onTestExit } from "./driver-cleanup.mjs";
+      globalThis.setTimeout = (resolve, ms) => {
+        console.log(ms);
+        return setImmediate(resolve);
+      };
+      onTestExit(() => {
+        process.kill(process.pid, "SIGTERM");
+        return new Promise(() => {});
+      });
+      setInterval(() => {}, 1000);
+      process.kill(process.pid, "SIGINT");
+    `], { cwd: import.meta.dirname, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+    assert.equal(result.signal, "SIGINT");
+    assert.equal(result.stdout, "1500\n");
+  });
 
   test("通常の停止でドライバーと子を止める", async (t) => {
     const { exit, pids, order } = await launch(t, { STOP_DRIVERS: "1" });

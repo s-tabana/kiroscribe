@@ -83,6 +83,46 @@ function linuxListeners(ports) {
   return states;
 }
 
+// CSV の区切りと PID は ASCII。名前のバイト列はコードページが分かるまで保持する。
+function windowsProcessNames(listeners, deadline) {
+  function run(program, args) {
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) throw Object.assign(new Error(), { code: "ETIMEDOUT" });
+    return execFileSync(program, args, { stdio: ["ignore", "pipe", "ignore"], timeout });
+  }
+  const names = new Map();
+  const pids = new Set(Array.from(listeners.values(), (entry) => entry.id));
+  try {
+    const tasks = run("tasklist.exe", ["/fo", "csv", "/nh"]);
+    for (const line of tasks.toString("latin1").split(/\r?\n/)) {
+      const row = /^"([^"]+)","(\d+)",/.exec(line);
+      if (row && pids.has(row[2])) names.set(row[2], row[1].replace(/\.exe$/i, ""));
+    }
+  } catch (error) {
+    const reason = error.code ?? error.status ?? error.signal ?? error.name;
+    for (const pid of pids) names.set(pid, `名前は確認不可（${reason}）`);
+    return names;
+  }
+  const encoded = [...names].filter(([, raw]) => /[^\x00-\x7f]/.test(raw));
+  if (!encoded.length) return names;
+  let decoder;
+  try {
+    const page = /(\d+)\s*$/.exec(run("chcp.com", []).toString("latin1"))?.[1];
+    const encoding = { 932: "shift_jis", 65001: "utf-8" }[page] ?? "windows-" + page;
+    decoder = new TextDecoder(encoding, { fatal: true });
+  } catch {
+    // コードページが不明または未対応でも、ASCII の名前と PID は残す。
+  }
+  for (const [pid, raw] of encoded) {
+    try {
+      names.set(pid, decoder?.decode(Buffer.from(raw, "latin1")) ?? "名前は確認不可");
+    } catch {
+      names.set(pid, "名前は確認不可");
+    }
+  }
+  return names;
+}
+
 function windowsListeners(ports) {
   const options = { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
   const limit = 2_000;
@@ -100,14 +140,7 @@ function windowsListeners(ports) {
   }
   const states = new Map();
   if (!listeners.size) return states;
-  const timeout = Math.floor(deadline - performance.now());
-  if (timeout <= 0) throw Object.assign(new Error(), { code: "ETIMEDOUT" });
-  const tasks = execFileSync("tasklist.exe", ["/fo", "csv", "/nh"], { ...options, timeout });
-  const names = new Map();
-  for (const line of tasks.split(/\r?\n/)) {
-    const row = /^"([^"]+)","(\d+)",/.exec(line);
-    if (row) names.set(row[2], row[1].replace(/\.exe$/i, ""));
-  }
+  const names = windowsProcessNames(listeners, deadline);
   for (const [port, entry] of listeners) {
     states.set(port, listener(entry, Number(entry.id), names.get(entry.id)));
   }

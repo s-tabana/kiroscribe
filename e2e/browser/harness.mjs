@@ -618,7 +618,7 @@ export async function startChromium(chromium) {
     // Playwright の Browser は PID を公開しない。中断時は終了を要求する。
     const proc = typeof browser.process === "function" ? browser.process() : browser.process;
     if (proc?.pid) process.kill(proc.pid, "SIGKILL");
-    else void closeContext();
+    else return closeContext();
   }
   const unregister = onTestExit(stopChromium);
 
