@@ -26,6 +26,11 @@ const base = {
   pubDate: "2026-11-21T09:00:00Z",
 };
 
+test("[REL-005] リリースノートの字下げと行末の空白を残す", () => {
+  const notes = "  - 改善\n  - 修正  ";
+  assert.equal(buildLatestJson({ ...base, notes }).notes, notes);
+});
+
 test("[REL-005] Tauri updater の静的な JSON の形で組み立てる", () => {
   assert.deepEqual(buildLatestJson(base), {
     version: "0.2.0",
