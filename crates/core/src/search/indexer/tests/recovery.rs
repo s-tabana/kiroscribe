@@ -90,7 +90,7 @@ fn run(op: Operation, plan: Plan) -> (ResultSet, Plan) {
     let source = MemoryNotes::with(vec![note_doc("keep", "固定 記録"), note_doc("remove", "記録 旧ノート")]);
     indexer.set_note_source(source.clone());
     if op != Operation::Initial {
-        worker.handle(1, Command::Enable(before.to_vec()));
+        Plan::normal().run(|| worker.handle(1, Command::Enable(before.to_vec())));
         worker.reset_notes(indexer.set_notes(true));
         assert!(matches!(rx.try_recv(), Ok(Message::ResetNotes(_))));
         worker.load_next_note();
@@ -198,36 +198,47 @@ impl KnownFailures {
     }
 }
 
+fn sweep(fault: Fault, baselines: &[(Operation, ResultSet)], old: &Hit) -> (usize, KnownFailures) {
+    let mut runs = 0;
+    let mut known = KnownFailures::default();
+    for length in [1, 2] {
+        let mut full_sequence = false;
+        for (op, expected) in baselines {
+            for first in 1.. {
+                let (actual, plan) = run(*op, Plan::new(fault, first, length));
+                runs += 1;
+                known.compare(*op, &plan, actual, expected, old);
+                full_sequence |= plan.failed.len() == length;
+                if plan.failed.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert!(full_sequence, "{fault:?} の {length} 回の失敗を確認できません");
+    }
+    (runs, known)
+}
+
 // [IDX-008][IDX-009][IDX-010][IDX-011][IDX-017][IDX-027][IDX-035]
 #[test]
 fn recovery_after_each_failure() {
     use Operation::*;
     let started = Instant::now();
     change_during_scan();
-    let mut runs = 0;
-    let mut known = KnownFailures::default();
-    let normal = |op| run(op, Plan::new(Fault::Read, 1, 0)).0;
     let operations = [Initial, Add, Remove, Rebuild, Change, Rescan, DeleteNote];
-    let baselines = operations.map(|op| (op, normal(op)));
+    let baselines = operations.map(|op| (op, run(op, Plan::normal()).0));
     let initial = &baselines.iter().find(|(op, _)| *op == Initial).unwrap().1;
     let old = initial.files.iter().find(|hit| hit.file_name == "old.txt").unwrap();
-    for fault in [Fault::Locked, Fault::Full, Fault::ReadOnly, Fault::Read, Fault::OpenFolder, Fault::Count] {
-        for length in [1, 2] {
-            let mut full_sequence = false;
-            for (op, expected) in &baselines {
-                for first in 1.. {
-                    let (actual, plan) = run(*op, Plan::new(fault, first, length));
-                    runs += 1;
-                    known.compare(*op, &plan, actual, expected, old);
-                    full_sequence |= plan.failed.len() == length;
-                    if plan.failed.is_empty() {
-                        break;
-                    }
-                }
-            }
-            assert!(full_sequence, "{fault:?} の {length} 回の失敗を確認できません");
-        }
-    }
-    assert!(known.count > 0 && known.stale > 0, "修正済みの例外を削除してください");
+
+    // 同じ種類の障害は呼び出し順に実行し、種類ごとに独立したスレッドで検証する。
+    let faults = [Fault::Locked, Fault::Full, Fault::ReadOnly, Fault::Read, Fault::OpenFolder, Fault::Count];
+    let results = std::thread::scope(|scope| {
+        let baselines = &baselines;
+        let tests = faults.map(|fault| scope.spawn(move || sweep(fault, baselines, old)));
+        tests.map(|test| test.join().unwrap())
+    });
+    assert!(results.iter().any(|(_, known)| known.count > 0), "最終集計の例外を削除してください");
+    assert!(results.iter().any(|(_, known)| known.stale > 0), "再走査の例外を削除してください");
+    let runs = results.iter().map(|(runs, _)| runs).sum::<usize>();
     writeln!(std::io::stderr(), "索引の障害注入テスト {runs} 回の合計 {:?}", started.elapsed()).unwrap();
 }

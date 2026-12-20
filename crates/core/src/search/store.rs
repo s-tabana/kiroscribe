@@ -415,6 +415,11 @@ impl SearchIndex {
         if ok != "ok" {
             return Err(crate::CoreError::Other(CORRUPT.into()));
         }
+        // 障害注入テストの一時索引だけ、コミットごとのディスクへの同期を省く。
+        #[cfg(test)]
+        if super::fault::active() {
+            conn.pragma_update(None, "synchronous", "OFF")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn, Some(path.to_path_buf()), epoch)
     }

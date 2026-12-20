@@ -30,7 +30,15 @@ thread_local! {
     static ACTIVE: RefCell<Option<Plan>> = const { RefCell::new(None) };
 }
 
+pub(super) fn active() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 impl Plan {
+    pub fn normal() -> Self {
+        Self::new(Fault::Read, 1, 0)
+    }
+
     pub fn new(fault: Fault, first: usize, length: usize) -> Self {
         Self { fault, first, length, calls: 0, failed: Vec::new(), failed_counts: BTreeSet::new() }
     }
