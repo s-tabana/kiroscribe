@@ -47,7 +47,11 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ## Rust の変異テスト
 
 `mutants` ワークフローは、プルリクエストで変更した `crates/core` の Rust コードを一部書き換え、テストが失敗するかを調べます。
+追加・変更した行と変異の行範囲が重なる場合だけ計測します。
+削除だけの変更は対象外です。
+
 検出されなかった箇所は、テストの抜けの候補です。
+Linux でコンパイルされない Windows 専用コードも未検出に含まれます。
 0件でも、テストが十分とは限りません。
 呼び出しの省略や定数の変更などは作りません。
 
@@ -59,16 +63,20 @@ Linux で、作業ツリーと HEAD が一致している状態で実行しま�
 ```bash
 cargo install cargo-mutants --version 27.1.0 --locked
 mkdir -p target
-git diff --find-renames --diff-filter=AMR origin/next...HEAD -- 'crates/core/*.rs' > target/core.diff
+BASE_SHA=$(git rev-parse origin/next) node scripts/mutants-diff.mjs > target/core.diff
 cargo mutants -p kiroscribe-core --in-diff target/core.diff --list
 cargo mutants -p kiroscribe-core --in-diff target/core.diff --jobs 2 --timeout 120 --cargo-arg=--locked
 ```
 
 ### 結果と除外
 
-CI の Summary に除外数と分割ごとの結果が出ます。
+CI の Summary に比較先のブランチ名とコミット、除外数、分割ごとの結果が出ます。
+マージ先だけを変更した場合は再集計されません。
+現在のマージ先と表示を照合してください。
 未検出の一覧は警告の注釈と、手元の `mutants.out/missed.txt` でも確認できます。
-時間切れは変異ごとに120秒です。
+変異ごとのテスト実行は120秒が上限です。
+ビルドごとの時間制限はありません。
+計測ジョブでは準備と再実行を含めて55分で計測を打ち切ります。
 確認不可はビルドできない変異と、ジョブの打ち切りで結果が出なかった変異の合計です。
 
 動作が変わらないことを確認した変異は、`.cargo/mutants.toml` の `exclude_re` に理由のコメントと正規表現を1件ずつ追加します。

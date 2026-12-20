@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkShard, plan, readReport, summarize } from "./mutants.mjs";
+import { changedLines } from "./mutants-diff.mjs";
+import { checkShard, execute, main, plan, readReport, summarize } from "./mutants.mjs";
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), "kiroscribe-mutants-"));
@@ -59,17 +60,17 @@ test("Rust の変更がなければ cargo を呼ばず、確認結果を表示�
   assert.match(readFileSync(summary, "utf8"), /対象の変更なし/);
 });
 
-test("未検出と時間切れでは失敗せず、ツールや差分のエラーでは失敗する", () => {
-  for (const status of [0, 2, 3, 1, 5, 6, 70, 137, null]) {
-    const result = checkShard(() => ({ status }));
+test("未検出と時間切れでは失敗せず、ツールや差分のエラーでは失敗する", async () => {
+  for (const status of [0, 2, 3, 1, 5, 6, 70, 124, 137, null]) {
+    const result = await checkShard(() => ({ status }));
     assert.equal(result.failed, ![0, 2, 3].includes(status));
     assert.equal(result.attempts, 1);
   }
 });
 
-test("変異前に失敗したテスト名を残し、再実行は同じ分割で1回に限る", () => {
+test("変異前に失敗したテスト名を残し、再実行は同じ分割で1回に限る", async () => {
   for (const second of [0, 2, 3, 4, 5]) {
-    const result = checkShard((n) => ({
+    const result = await checkShard((n) => ({
       status: n === 1 ? 4 : second,
       log: `test module::case_${n} ... FAILED\ntest other ... ok\n`,
     }));
@@ -80,26 +81,26 @@ test("変異前に失敗したテスト名を残し、再実行は同じ分割�
   }
 });
 
-test("分割の時間上限では、残りとビルド不可を合計し、変異ごとの時間切れを別に示す", (t) => {
+test("分割の時間上限では、残りとビルド不可を合計し、変異ごとの時間切れを別に示す", async (t) => {
   const file = join(workspace(t), "outcomes.json");
   writeFileSync(file, JSON.stringify(sample));
-  const result = checkShard(() => ({ status: 124 }));
+  const result = await checkShard(() => ({ status: 124, interrupted: true }));
   assert.equal(result.failed, false);
   assert.match(result.lines.join(""), /打ち切り/);
-  const { lines, warnings } = readReport(file, 7, result.status);
+  const { lines, warnings } = readReport(file, 7, result.interrupted);
   assert.match(lines[0], /試行 4 件 \/ 対象 7 件、検出 1 件、未検出 1 件/);
   assert.match(lines[1], /時間切れ 1 件、確認不可 4 件（ビルド不可 1 件、未完了 3 件）/);
   assert.match(lines[2], /test.rs:23:4: replace > with >=/);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /^::warning file=crates\/core\/src\/test.rs,line=23::/);
-  assert.throws(() => readReport(file, 7, 2), /不足/);
+  assert.throws(() => readReport(file, 7, false), /不足/);
 });
 
 test("欠落、破損、件数不一致の結果を受け付けない", (t) => {
   const file = join(workspace(t), "outcomes.json");
-  for (const status of [0, 2, 3, 124]) assert.throws(() => readReport(file, 4, status), /ありません/);
+  for (const interrupted of [false, true]) assert.throws(() => readReport(file, 4, interrupted), /ありません/);
   writeFileSync(file, "{");
-  assert.throws(() => readReport(file, 4, 0), SyntaxError);
+  assert.throws(() => readReport(file, 4, false), SyntaxError);
   assert.throws(() => summarize({ ...sample, caught: 2 }, 4));
   assert.throws(() => summarize({ ...sample, outcomes: [] }, 4));
   assert.throws(() => summarize({ ...sample, caught: 2, missed: 0 }, 4));
@@ -113,4 +114,216 @@ test("ファイル名と変異の内容から別の注釈を挿入できない",
   const { lines, warnings } = summarize(data, 4);
   assert.match(warnings[0], /test%2Cfoo%3Abar%250A.rs,line=23::test%0D%0A/);
   assert.doesNotMatch(lines.at(-1), /[\r\n]/);
+  assert.equal(lines.at(-1), "- `test  ::error::ˋ危険ˋ`");
 });
+
+test("負数、対象超過、余分な明細と内訳の矛盾を拒否する", () => {
+  assert.throws(() => summarize({ ...sample, caught: -1, timeout: 3 }, 4), /件数/);
+  assert.throws(() => summarize(sample, 3), /件数/);
+  assert.throws(() => summarize({ ...sample, total_mutants: 5, outcomes: [...sample.outcomes, {}] }, 5));
+  assert.throws(() => summarize({ ...sample, outcomes: [...sample.outcomes, {}] }, 4), /試行件数/);
+  for (const kind of ["CaughtMutant", "Timeout", "Unviable", "MissedMutant"]) {
+    const data = structuredClone(sample);
+    data.outcomes.find((o) => o.summary === kind).summary = "unknown";
+    assert.throws(() => summarize(data, 4), /内訳/);
+  }
+  assert.throws(() => summarize({ ...sample, caught: 2, timeout: 0 }, 4), /内訳/);
+});
+
+function job(t, shard = "") {
+  const dir = workspace(t);
+  const diff = join(dir, "core.diff");
+  writeFileSync(diff, "@@ -0,0 +1,1 @@\n+fn example() {}\n");
+  const env = {
+    RUNNER_TEMP: dir, BASE_SHA: "abcdef1234", GITHUB_BASE_REF: "next",
+    GITHUB_OUTPUT: join(dir, "output"), GITHUB_STEP_SUMMARY: join(dir, "summary"),
+    SHARD: shard, DEADLINE: Math.floor(Date.now() / 1000) + 300,
+  };
+  const log = [];
+  t.mock.method(console, "log", (line) => log.push(line));
+  t.mock.method(console, "error", (line) => log.push(line));
+  const args = ["-p", "kiroscribe-core", "--in-diff", diff, "--no-shuffle"];
+  if (shard) args.push("--shard", shard);
+  const list = ["mutants", "--list", "--json", "--jobs", "2", ...args];
+  const calls = [];
+  async function run(...responses) {
+    const status = await main(env, (argv, deadline, capture) => {
+      calls.push(argv);
+      const reply = responses.shift();
+      return typeof reply === "function" ? reply(argv, deadline, capture) : reply;
+    });
+    assert.equal(responses.length, 0);
+    const summary = readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+    assert.match(summary, /^### .*\n\n比較先 `next`（`abcdef1`）/);
+    assert.match(summary, /Linux でコンパイル対象外/);
+    const tokens = new Set();
+    for (let i = 0; i < calls.length; i++) {
+      const token = log[2 * i].split("::stop-commands::")[1];
+      assert.ok(token);
+      tokens.add(token);
+      assert.equal(log[2 * i + 1], `\n::${token}::`);
+    }
+    assert.equal(tokens.size, calls.length);
+    return { status, summary, log: log.slice(calls.length * 2) };
+  }
+  return { env, run, args, list, calls };
+}
+
+const candidates = (count) => ({ status: 0, stdout: JSON.stringify(Array(count).fill({})) });
+
+test("空出力で候補なしと全件除外を区別し、除外後の件数で分割する", async (t) => {
+  for (const [total, selected, shards] of [[0, 0, []], [2, 0, []], [31, 30, ["0/1"]]]) {
+    const { env, run, calls, list } = job(t);
+    const replies = total ? [candidates(total), selected ? candidates(selected) : { status: 0, stdout: "" }]
+      : [{ status: 0, stdout: " \n" }];
+    const { status, summary } = await run(...replies);
+    assert.equal(status, 0);
+    assert.deepEqual(calls, [[...list, "--no-config"], ...(total ? [list] : [])]);
+    assert.ok(summary.includes(`候補 ${total} 件、除外 ${total - selected} 件、対象 ${selected} 件`));
+    assert.equal(summary.includes("変異の候補はありません"), !total);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, "utf8"), `shards=${JSON.stringify(shards)}\n`);
+  }
+});
+
+test("一覧の異常終了、不正な JSON、配列以外、起動失敗では集計に失敗する", async (t) => {
+  for (const reply of [
+    { status: 1, stdout: "" }, { status: 0, stdout: "{" }, { status: 0, stdout: "{}" },
+    { status: 0, interrupted: true, stdout: "" }, () => { throw new Error("起動失敗"); },
+  ]) {
+    assert.equal((await job(t).run(reply)).status, 1);
+  }
+});
+
+function attempt(status, report, interrupted = false) {
+  return (args) => {
+    const dir = join(args[args.indexOf("--output") + 1], "mutants.out");
+    mkdirSync(join(dir, "log"), { recursive: true });
+    if (status === 4) writeFileSync(join(dir, "log/baseline.log"), "test api::check ... FAILED\n");
+    if (report) writeFileSync(join(dir, "outcomes.json"), JSON.stringify(report));
+    return { status, interrupted };
+  };
+}
+
+test("同じ分割を再実行し、2回目の結果だけを集計して警告する", async (t) => {
+  const { env, list, args, calls, run } = job(t, "1/2");
+  const { status, summary, log } = await run(candidates(4), attempt(4), attempt(3, sample));
+  assert.equal(status, 0);
+  assert.deepEqual(calls, [list, ...[1, 2].map((n) => [
+    "mutants", ...args, "--output", join(env.RUNNER_TEMP, `attempt-${n}`),
+    "--annotations", "none", "--jobs", "2", "--jobserver-tasks", "4", "--timeout", "120",
+    "--test-package", "kiroscribe-core", "--cargo-arg=--locked",
+  ])]);
+  assert.match(summary, /api::check[\s\S]*再実行しました[\s\S]*試行 4 件 \/ 対象 4 件/);
+  assert.deepEqual(log, summarize(sample, 4).warnings);
+});
+
+test("再実行前に期限を過ぎた場合は初回の結果を使わず、起動しなかったと表示する", async (t) => {
+  const { run, calls, env } = job(t, "0/1");
+  const { status, summary } = await run(candidates(4), (args) => {
+    t.mock.method(Date, "now", () => env.DEADLINE * 1000);
+    return attempt(4, sample)(args);
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(status, 1);
+  assert.match(summary, /api::check[\s\S]*期限.*再実行できません/);
+  assert.doesNotMatch(summary, /再実行しました|試行 4 件/);
+});
+
+test("打ち切りは終了コードに依存せず、完了分を警告し、結果の欠落では失敗する", async (t) => {
+  for (const exit of [124, 137, null, 4]) {
+    const { status, summary, log } = await job(t, "0/1").run(candidates(7), attempt(exit, sample, true));
+    assert.equal(status, 0);
+    assert.match(summary, /打ち切[\s\S]*未完了 3 件[\s\S]*test.rs:23/);
+    assert.deepEqual(log, summarize(sample, 7).warnings);
+  }
+  const missing = await job(t, "0/1").run(candidates(7), attempt(null, null, true));
+  assert.equal(missing.status, 1);
+  assert.match(missing.summary, /打ち切[\s\S]*対象 7 件[\s\S]*outcomes.json/);
+});
+
+test("計測の異常終了と再実行の失敗をジョブに反映する", async (t) => {
+  for (const exit of [0, 2, 3, 1, 4, 5, 6, 70, 124, 137, null]) {
+    const attempts = exit === 4 ? [attempt(4), attempt(4)] : [attempt(exit, sample)];
+    const { status, summary } = await job(t, "0/1").run(candidates(4), ...attempts);
+    assert.equal(status, [0, 2, 3].includes(exit) ? 0 : 1);
+    if (exit === 4) assert.match(summary, /2回目.*api::check/);
+  }
+});
+
+function repository(t) {
+  const cwd = workspace(t);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  const src = join(cwd, "crates/core/src");
+  mkdirSync(src, { recursive: true });
+  function snapshot() {
+    git("add", "-A");
+    return git("write-tree");
+  }
+  return { cwd, git, src, snapshot };
+}
+
+test("日本語のパスと変更後の行番号を保ち、削除行と隣接行を含めない", (t) => {
+  const { cwd, src, snapshot } = repository(t);
+  const file = join(src, "日本語.rs");
+  writeFileSync(file, "fn other() {}\n// old\nfn unchanged() {}\nfn before() {}\n");
+  const base = snapshot();
+  writeFileSync(file, "fn other() {}\n// new\nfn unchanged() {}\nfn after() {}\n");
+  const diff = changedLines(`${base}..${snapshot()}`, cwd);
+  assert.match(diff, /^\+\+\+ b\/crates\/core\/src\/日本語.rs$/m);
+  assert.match(diff, /@@ -1,0 \+2,1 @@\n\+\/\/ new\n@@ -2,0 \+4,1 @@\n\+fn after/);
+  assert.doesNotMatch(diff, /other|old|unchanged|before/);
+});
+
+test("削除だけと名前変更だけなら空の差分にし、テストの追加は残す", (t) => {
+  const { cwd, src, snapshot } = repository(t);
+  const file = join(src, "old.rs");
+  writeFileSync(file, "fn other() {}\n// note\n");
+  const base = snapshot();
+  writeFileSync(file, "fn other() {}\n");
+  const deleted = snapshot();
+  assert.equal(changedLines(`${base}..${deleted}`, cwd), "");
+  const dest = join(src, "new.rs");
+  renameSync(file, dest);
+  const renamed = snapshot();
+  assert.equal(changedLines(`${deleted}..${renamed}`, cwd), "");
+  writeFileSync(dest, "fn other() {}\n#[test] fn check() {}\n");
+  assert.match(changedLines(`${renamed}..${snapshot()}`, cwd), /\+#\[test\] fn check/);
+});
+
+test("外部の差分ツール、変換、色、接頭辞、名前変更の設定に左右されない", (t) => {
+  const { cwd, src, git, snapshot } = repository(t);
+  const file = join(src, "first.rs");
+  writeFileSync(join(cwd, ".gitattributes"), "*.rs diff=rust\n");
+  writeFileSync(file, "fn retained_function() {}\n");
+  const base = snapshot();
+  renameSync(file, join(src, "second.rs"));
+  writeFileSync(join(src, "second.rs"), "fn retained_function() {}\n// new\n");
+  const range = `${base}..${snapshot()}`;
+  const expected = changedLines(range, cwd);
+  assert.match(expected, /\+\/\/ new/);
+  assert.doesNotMatch(expected, /retained_function/);
+  for (const [key, value] of [
+    ["diff.external", "unused-diff"], ["diff.rust.textconv", "unused-convert"],
+    ["color.ui", "always"], ["diff.renames", "false"], ["diff.mnemonicPrefix", "true"],
+    ["diff.noprefix", "true"],
+  ]) {
+    git("config", key, value);
+    assert.equal(changedLines(range, cwd), expected, key);
+  }
+});
+
+// 専用セッションとプロセスグループへのシグナル送信は Linux の計測ジョブでのみ使う。
+if (process.platform === "linux") {
+  test("期限でグループを停止し、子の終了と出力の読み取りを待つ", async () => {
+    const result = await execute(["-e", `
+      const child = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+      process.on("SIGINT", () => {});
+      child.on("exit", (_, signal) => { console.log(signal); process.exitCode = 137; });
+    `], Date.now() + 1000, true, process.execPath);
+    assert.equal(result.interrupted, true);
+    assert.equal(result.status, 137);
+    assert.equal(result.stdout.trim(), "SIGINT");
+  });
+}

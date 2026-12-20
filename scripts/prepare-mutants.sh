@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 差分の新しい側とテストするソースを、同じコミットにそろえる。
 diff_file="$RUNNER_TEMP/core.diff"
-git diff --no-color --find-renames --diff-filter=AMR "$BASE_SHA...HEAD" -- 'crates/core/*.rs' > "$diff_file"
+node scripts/mutants-diff.mjs > "$diff_file"
 if ! grep -q '^@@ ' "$diff_file"; then
   exit 0
 fi
