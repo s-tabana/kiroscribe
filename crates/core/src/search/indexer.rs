@@ -2326,9 +2326,9 @@ impl Worker {
                 }
                 drop(opened);
                 if handled {
-                    // 間引いた件数は、次のフォルダを調べる前に知らせる。
+                    // 次のフォルダを調べる前に、現在の状態を保って件数を知らせる。
                     if !roots.is_empty() {
-                        notify_count = !self.emit_file_counts(generation, false);
+                        self.emit_file_counts(generation, true);
                     }
                 } else {
                     let Some(cleared) = self.scan_folder_in_batch(&root, false, generation, &mut done, &mut total) else { return };
@@ -2664,7 +2664,7 @@ impl Worker {
     }
 
     /// ファイルの変更を反映する途中は、索引の作成中の表示と進捗を保って件数を知らせる。
-    fn emit_file_counts(&mut self, generation: u64, force: bool) -> bool {
+    fn emit_file_counts(&mut self, generation: u64, force: bool) {
         let (state, progress) = {
             let shared = self.shared.lock().unwrap();
             match shared.status.state {
@@ -2672,7 +2672,7 @@ impl Worker {
                 _ => (IndexState::Ready, (0, 0)),
             }
         };
-        self.emit(generation, state, progress, force, None)
+        self.emit(generation, state, progress, force, None);
     }
 
     /// 検索を止めている間は全行を 0 件とし、検索から外したフォルダも数えない。
@@ -2696,16 +2696,16 @@ impl Worker {
         index.count_folder_excluding(root, excluded).unwrap_or(0)
     }
 
-    /// 状態を更新して知らせたら true を返す。`force` でなければ、0.3 秒に 1 回に間引く。
+    /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
     /// `generation` のあとに新しい命令が出ていたら、古い状態なので知らせない。
     /// `updated_at` を渡したら、最後に更新し終えた時刻をそれにする。
-    fn emit(&mut self, generation: u64, state: IndexState, progress: (usize, usize), force: bool, updated_at: Option<i64>) -> bool {
+    fn emit(&mut self, generation: u64, state: IndexState, progress: (usize, usize), force: bool, updated_at: Option<i64>) {
         if !force && self.last_emit.elapsed() < Duration::from_millis(300) {
-            return false;
+            return;
         }
         // 「オフ」は、索引を消し終えたときだけ知らせる（消せていないあいだは「消している」のまま）
         if state == IndexState::Off && self.erasure != Erasure::Erased {
-            return false;
+            return;
         }
         let folders = self.folders();
         // 「作っている」「できている」はオンのあいだだけ、「消している」「オフ」はオフのあいだだけ知らせる（鍵の中で確かめる）
@@ -2713,7 +2713,7 @@ impl Worker {
         let current = |shared: &Shared| shared.generation == generation && shared.enabled == enabled;
         // 古い・合わない状態のために、索引を開かない（オフのあいだに索引のファイルを作らない）
         if !current(&self.shared.lock().unwrap()) {
-            return false;
+            return;
         }
         if enabled && !self.suspended {
             self.open_file_index();
@@ -2738,7 +2738,7 @@ impl Worker {
         let status = {
             let mut shared = self.shared.lock().unwrap();
             if !current(&shared) {
-                return false;
+                return;
             }
             // 調べているあいだに「中身を送らない」が変わっていたら、いまの値にする
             let rows: Vec<_> = rows
@@ -2763,7 +2763,6 @@ impl Worker {
         };
         self.last_emit = Instant::now();
         (self.on_status)(&status);
-        true
     }
 }
 
@@ -5827,6 +5826,37 @@ mod tests {
         assert_eq!((status.state, status.files), (IndexState::Building, 0));
         assert!(status.folders.iter().all(|row| row.files == 0));
         assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
+    }
+
+    // [IDX-001][IDX-009]
+    #[test]
+    fn folder_status_stays_ready_between_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        let mut changed = BTreeSet::new();
+        for folder in &folders[..2] {
+            let file = Path::new(&folder.path).join("b.txt");
+            std::fs::write(&file, "初回版").unwrap();
+            changed.insert(file);
+        }
+        assert_eq!(indexer.status().state, IndexState::Ready);
+        // 2 件目を読む直前に、1 件目だけが反映された状態を確かめる。
+        ON_CONTENT_READ.set(Some(Box::new(move || {
+            ON_CONTENT_READ.set(Some(Box::new(move || {
+                let status = indexer.status();
+                let hits = indexer.search(&["初回版".into()], None, 8).0;
+                assert_eq!(status.state, IndexState::Ready);
+                assert_eq!(hits.len(), 3);
+                assert_eq!(status.files, hits.len());
+                for row in status.folders {
+                    assert_eq!(row.files, hits.iter().filter(|h| h.path.starts_with(&row.path)).count());
+                }
+            })));
+        })));
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        worker.apply_changes(changed);
+        assert!(ON_CONTENT_READ.take().is_none());
     }
 
     // [IDX-001][IDX-009]
