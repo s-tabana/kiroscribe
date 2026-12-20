@@ -1,14 +1,16 @@
 //! 拡張機能が Native Messaging のホスト経由で書く、信号のファイル。
 //!
 //! Kiroscribe は 2 秒ごとに、前回の続きから最後の改行までを読んで閉じる。
-//! 起動したときは、直近 75 秒の行でタブの状態を戻し、`hello` は時刻によらずプロセスごとに最後の 1 行を戻す。
-//! どちらの読み方も、行の適用は [`BrowserSignals::apply_line`] だけを使う。
+//! 起動時は直近 75 秒の行でタブの状態を戻す。
+//! `hello` は時刻によらず読み、接続状態にはプロセスごとの最後の版を使う。
+//! どちらの読み方も、行の適用は `BrowserSignals::apply_line_at` だけを使う。
 //! いま動いているプロセス（プロセス ID と起動時刻が合うもの）の行だけを使う。形の合わない行は捨てる。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -366,6 +368,8 @@ struct ProcessState {
     exe: String,
     started_at: String,
     hello_version: Option<String>,
+    // 入れ直す前から開いているページや別のプロファイルに古い版が残る。
+    legacy_seen: bool,
     tabs: BTreeMap<u64, BTreeMap<u64, FrameState>>,
 }
 
@@ -375,24 +379,39 @@ struct FrameState {
     mic_count: u64,
     connection_count: u64,
     notified_at_ms: i64,
-    /// 定期通知を単調時計で送る版だけ、期限の計算用に受信時刻とは別の起点を持つ。
-    since_ms: Option<i64>,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct PollTime {
+    wall_ms: i64,
+    instant: Instant,
+}
+
+impl PollTime {
+    fn deadline(self, received_at_ms: i64, startup: bool) -> Instant {
+        // 続きから読む間に時計が戻ると、新しい通知でも受信時刻が古く見える。
+        let age = if startup {
+            self.wall_ms.saturating_sub(received_at_ms).max(0)
+        } else {
+            0
+        };
+        self.instant + Duration::from_millis((STALE_MS - age) as u64)
+    }
 }
 
 impl FrameState {
-    fn advance(&mut self, previous: i64, now: i64) {
-        let Some(since) = &mut self.since_ms else {
-            return;
-        };
-        if now < previous {
-            let age = previous.saturating_sub(*since).max(0);
-            *since = now.saturating_sub(age);
-        } else if *since > now {
-            // 調査中の追記を考慮し、次の調査でも未来の通知だけ前回の調査時刻を起点にする。
-            *since = previous;
-        }
-        if *since != self.notified_at_ms && now.saturating_sub(*since) > STALE_MS {
-            self.mic_count = 0;
+    fn snapshot_mic(&self, now: PollTime) -> u64 {
+        // PC の時計で失効する分は effective_mic が判定する。
+        // 単調時計だけで期限を超えた場合は、今回の記録でマイク数を 0 にする。
+        if now.wall_ms.saturating_sub(self.notified_at_ms) <= STALE_MS
+            && self
+                .expires_at
+                .is_some_and(|deadline| now.instant > deadline)
+        {
+            0
+        } else {
+            self.mic_count
         }
     }
 }
@@ -423,7 +442,31 @@ enum ParsedMessage {
 impl BrowserSignals {
     /// 1 行を適用する。形が合わない行、動いていないプロセスの行は捨てる。
     /// `startup` のときは、`hello` 以外で受け取った時刻が直近 75 秒より前の行も捨てる。
-    pub fn apply_line(&mut self, line: &str, now_ms: i64, running: &[RunningProcess], startup: bool) {
+    pub fn apply_line(
+        &mut self,
+        line: &str,
+        now_ms: i64,
+        running: &[RunningProcess],
+        startup: bool,
+    ) {
+        self.apply_line_at(
+            line,
+            PollTime {
+                wall_ms: now_ms,
+                instant: Instant::now(),
+            },
+            running,
+            startup,
+        );
+    }
+
+    fn apply_line_at(
+        &mut self,
+        line: &str,
+        now: PollTime,
+        running: &[RunningProcess],
+        startup: bool,
+    ) {
         let Some(parsed) = parse_line(line) else {
             return;
         };
@@ -431,25 +474,34 @@ impl BrowserSignals {
             return;
         }
         let hello = matches!(parsed.message, ParsedMessage::Hello { .. });
-        if startup && !hello && now_ms.saturating_sub(parsed.received_at_ms) > STALE_MS {
+        if startup && !hello && now.wall_ms.saturating_sub(parsed.received_at_ms) > STALE_MS {
             return;
         }
-        self.apply_parsed(parsed);
+        self.apply_parsed(parsed, now, startup);
     }
 
-    fn apply_parsed(&mut self, parsed: ParsedLine) {
+    fn apply_parsed(&mut self, parsed: ParsedLine, now: PollTime, startup: bool) {
         let key = (parsed.pid, parsed.started_ms);
         let process = self.processes.entry(key).or_insert_with(|| ProcessState {
             exe: parsed.exe.clone(),
             started_at: parsed.started_at.clone(),
             hello_version: None,
+            legacy_seen: false,
             tabs: BTreeMap::new(),
         });
         process.exe = parsed.exe;
         process.started_at = parsed.started_at;
         match parsed.message {
-            ParsedMessage::Hello { version } => process.hello_version = Some(version),
-            ParsedMessage::PageStart { tab_id, frame_id, host } => {
+            ParsedMessage::Hello { version } => {
+                process.legacy_seen |= parse_extension_version(&version)
+                    .is_none_or(|parts| parts.as_slice() < &[0, 5, 2]);
+                process.hello_version = Some(version);
+            }
+            ParsedMessage::PageStart {
+                tab_id,
+                frame_id,
+                host,
+            } => {
                 let frames = process.tabs.entry(tab_id).or_default();
                 if frame_id == 0 {
                     frames.clear();
@@ -461,7 +513,7 @@ impl BrowserSignals {
                         mic_count: 0,
                         connection_count: 0,
                         notified_at_ms: parsed.received_at_ms,
-                        since_ms: None,
+                        expires_at: None,
                     },
                 );
             }
@@ -473,11 +525,7 @@ impl BrowserSignals {
                 connection_count,
             } => {
                 // 再接続後の hello で、受信済みの通知の期限を変えない。
-                let monotonic = process
-                    .hello_version
-                    .as_deref()
-                    .and_then(parse_extension_version)
-                    .is_some_and(|version| version.as_slice() >= &[0, 5, 2]);
+                let monotonic = process.hello_version.is_some() && !process.legacy_seen;
                 process.tabs.entry(tab_id).or_default().insert(
                     frame_id,
                     FrameState {
@@ -485,7 +533,7 @@ impl BrowserSignals {
                         mic_count,
                         connection_count,
                         notified_at_ms: parsed.received_at_ms,
-                        since_ms: monotonic.then_some(parsed.received_at_ms),
+                        expires_at: monotonic.then(|| now.deadline(parsed.received_at_ms, startup)),
                     },
                 );
             }
@@ -516,10 +564,20 @@ impl BrowserSignals {
     }
 
     pub fn view(&self, ended: &[BrowserProcessSnap]) -> BrowserView {
+        self.view_at(
+            ended,
+            PollTime {
+                wall_ms: chrono::Utc::now().timestamp_millis(),
+                instant: Instant::now(),
+            },
+        )
+    }
+
+    fn view_at(&self, ended: &[BrowserProcessSnap], now: PollTime) -> BrowserView {
         let mut processes: Vec<BrowserProcessSnap> = self
             .processes
             .iter()
-            .map(|(&(pid, _), process)| process.snap(pid, false))
+            .map(|(&(pid, _), process)| process.snap(pid, now))
             .collect();
         processes.extend(ended.iter().cloned());
         processes.sort_by(|left, right| {
@@ -530,7 +588,7 @@ impl BrowserSignals {
 }
 
 impl ProcessState {
-    fn snap(&self, pid: u32, ended: bool) -> BrowserProcessSnap {
+    fn snap(&self, pid: u32, now: PollTime) -> BrowserProcessSnap {
         let mut tabs: Vec<BrowserTabSnap> = self
             .tabs
             .iter()
@@ -540,7 +598,7 @@ impl ProcessState {
                     .map(|(&frame_id, frame)| BrowserFrameSnap {
                         frame_id,
                         host: frame.host.clone(),
-                        mic_count: frame.mic_count,
+                        mic_count: frame.snapshot_mic(now),
                         connection_count: frame.connection_count,
                         notified_at_ms: frame.notified_at_ms,
                     })
@@ -554,7 +612,7 @@ impl ProcessState {
             exe: self.exe.clone(),
             pid,
             started_at: self.started_at.clone(),
-            ended,
+            ended: false,
             hello_version: self.hello_version.clone(),
             tabs,
         }
@@ -683,7 +741,6 @@ pub struct BrowserSignalWatcher {
     identity: Option<FileId>,
     offset: u64,
     caught_up: bool,
-    last_poll_ms: Option<i64>,
     signals: BrowserSignals,
 }
 
@@ -702,39 +759,49 @@ impl BrowserSignalWatcher {
             identity: None,
             offset: 0,
             caught_up: false,
-            last_poll_ms: None,
             signals: BrowserSignals::default(),
         }
     }
 
     /// 1 回読む。読めなかったときはファイルを閉じ、位置を進めずに、前の状態のまま次の回にやり直す。
     pub fn poll(&mut self, now_ms: i64, running: &[RunningProcess]) -> BrowserView {
-        // 今回初めて読む通知には、前回からの時計の戻りを適用しない。
-        if let Some(previous) = self.last_poll_ms.replace(now_ms) {
-            for process in self.signals.processes.values_mut() {
-                for frame in process.tabs.values_mut().flat_map(|frames| frames.values_mut()) {
-                    frame.advance(previous, now_ms);
-                }
-            }
-        }
+        self.poll_at(now_ms, running, Instant::now)
+    }
+
+    fn poll_at(
+        &mut self,
+        now_ms: i64,
+        running: &[RunningProcess],
+        clock: impl Fn() -> Instant,
+    ) -> BrowserView {
+        let time = || PollTime {
+            wall_ms: now_ms,
+            instant: clock(),
+        };
+        // 期限の判定は調査開始時、追記された通知の起点は読み取り時とする。
+        let now = time();
         if !self.caught_up {
-            if self.catch_up(now_ms, running).is_ok() {
+            if self.catch_up(&time, running).is_ok() {
                 self.caught_up = true;
             }
         } else {
-            let _ = self.read_incremental(now_ms, running);
+            let _ = self.read_incremental(&time, running);
         }
         let ended = self.signals.sweep(running);
-        self.signals.view(&ended)
+        self.signals.view_at(&ended, now)
     }
 
-    fn catch_up(&mut self, now_ms: i64, running: &[RunningProcess]) -> io::Result<()> {
+    fn catch_up(
+        &mut self,
+        time: &dyn Fn() -> PollTime,
+        running: &[RunningProcess],
+    ) -> io::Result<()> {
         let rotated = self.dir.join(ROTATED_FILE);
         if rotated.is_file() {
             if let Ok(file) = open_shared(&rotated) {
                 let chunk = read_until_last_newline(&file, 0)?;
                 drop(file);
-                self.apply_chunk(&chunk.text, now_ms, running, true);
+                self.apply_chunk(&chunk.text, time(), running, true);
             }
         }
         let path = self.dir.join(SIGNALS_FILE);
@@ -749,11 +816,15 @@ impl BrowserSignalWatcher {
         drop(file);
         self.identity = Some(id);
         self.offset = chunk.next_offset;
-        self.apply_chunk(&chunk.text, now_ms, running, true);
+        self.apply_chunk(&chunk.text, time(), running, true);
         Ok(())
     }
 
-    fn read_incremental(&mut self, now_ms: i64, running: &[RunningProcess]) -> io::Result<()> {
+    fn read_incremental(
+        &mut self,
+        time: &dyn Fn() -> PollTime,
+        running: &[RunningProcess],
+    ) -> io::Result<()> {
         let path = self.dir.join(SIGNALS_FILE);
         if !path.is_file() {
             return Ok(());
@@ -766,7 +837,7 @@ impl BrowserSignalWatcher {
             drop(file);
             self.identity = Some(id);
             self.offset = chunk.next_offset;
-            self.apply_chunk(&chunk.text, now_ms, running, false);
+            self.apply_chunk(&chunk.text, time(), running, false);
             return Ok(());
         }
         let rotated = self.identity.is_some_and(|old| old != id || len < self.offset);
@@ -778,7 +849,7 @@ impl BrowserSignalWatcher {
                         let (rest, next_offset) = read_to_end(&previous_file, self.offset)?;
                         drop(previous_file);
                         self.offset = next_offset;
-                        self.apply_chunk(&rest, now_ms, running, false);
+                        self.apply_chunk(&rest, time(), running, false);
                     }
                 }
             }
@@ -786,22 +857,28 @@ impl BrowserSignalWatcher {
             drop(file);
             self.identity = Some(id);
             self.offset = chunk.next_offset;
-            self.apply_chunk(&chunk.text, now_ms, running, false);
+            self.apply_chunk(&chunk.text, time(), running, false);
             return Ok(());
         }
         let chunk = read_until_last_newline(&file, self.offset)?;
         drop(file);
         self.identity = Some(id);
         self.offset = chunk.next_offset;
-        self.apply_chunk(&chunk.text, now_ms, running, false);
+        self.apply_chunk(&chunk.text, time(), running, false);
         Ok(())
     }
 
-    fn apply_chunk(&mut self, text: &str, now_ms: i64, running: &[RunningProcess], startup: bool) {
+    fn apply_chunk(
+        &mut self,
+        text: &str,
+        now: PollTime,
+        running: &[RunningProcess],
+        startup: bool,
+    ) {
         for line in text.split('\n') {
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
-                self.signals.apply_line(line, now_ms, running, startup);
+                self.signals.apply_line_at(line, now, running, startup);
             }
         }
     }
@@ -1303,25 +1380,34 @@ mod tests {
         write_signal(dir, 0, &format!(r#"{{"kind":"hello","version":"{version}"}}"#));
     }
 
-    fn poll_mic(watcher: &mut BrowserSignalWatcher, offset: i64) -> bool {
+    fn instant(elapsed_ms: i64) -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now) + Duration::from_millis(elapsed_ms.try_into().unwrap())
+    }
+
+    fn poll_mic(watcher: &mut BrowserSignalWatcher, offset: i64, elapsed_ms: i64) -> bool {
         let now = parse_time(STARTED).unwrap() + offset;
-        !active_tabs(&watcher.poll(now, &[running(7)]), now).is_empty()
+        !active_tabs(
+            &watcher.poll_at(now, &[running(7)], || instant(elapsed_ms)),
+            now,
+        )
+        .is_empty()
     }
 
     // [MTG-046][MTG-047]
     #[test]
     fn rollback_preserves_notification_age_for_monotonic_heartbeats() {
         for version in ["0.5.2", "0.5.10", "1.0.0"] {
-            for rollback in [30_000, 600_000] {
+            for rollback in [1_000, 30_000, 600_000, 3_600_000] {
                 let dir = tempfile::tempdir().unwrap();
                 hello(dir.path(), version);
                 write_signal(dir.path(), 0, MIC);
                 let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
-                assert!(poll_mic(&mut watcher, 50_000));
-                assert!(poll_mic(&mut watcher, 50_000 - rollback));
-                assert!(poll_mic(&mut watcher, 75_000 - rollback));
-                assert!(!poll_mic(&mut watcher, 75_001 - rollback));
-                assert!(!poll_mic(&mut watcher, -2 * rollback));
+                assert!(poll_mic(&mut watcher, 50_000, 50_000));
+                assert!(poll_mic(&mut watcher, 50_000 - rollback, 50_000));
+                assert!(poll_mic(&mut watcher, 75_000 - rollback, 75_000));
+                assert!(!poll_mic(&mut watcher, 75_001 - rollback, 75_001));
+                assert!(!poll_mic(&mut watcher, -2 * rollback, 75_002));
             }
         }
     }
@@ -1337,13 +1423,13 @@ mod tests {
                 }
                 write_signal(dir.path(), 0, MIC);
                 let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
-                assert!(poll_mic(&mut watcher, 2_000));
+                assert!(poll_mic(&mut watcher, 2_000, 2_000));
                 hello(dir.path(), "0.5.2");
                 for offset in (2_000 - rollback..5_000).step_by(2_000) {
-                    assert!(poll_mic(&mut watcher, offset));
+                    assert!(poll_mic(&mut watcher, offset, offset + rollback));
                 }
-                assert!(poll_mic(&mut watcher, 75_000));
-                assert!(!poll_mic(&mut watcher, 75_001));
+                assert!(poll_mic(&mut watcher, 75_000, 75_000 + rollback));
+                assert!(!poll_mic(&mut watcher, 75_001, 75_001 + rollback));
             }
         }
     }
@@ -1355,32 +1441,43 @@ mod tests {
         let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
         hello(dir.path(), "0.5.2");
         write_signal(dir.path(), 0, MIC);
-        assert!(poll_mic(&mut watcher, 60_000));
+        assert!(poll_mic(&mut watcher, 60_000, 60_000));
         write_signal(dir.path(), -540_000, MIC);
-        assert!(poll_mic(&mut watcher, -540_000));
-        assert!(poll_mic(&mut watcher, -465_000));
+        assert!(poll_mic(&mut watcher, -540_000, 60_000));
+        assert!(poll_mic(&mut watcher, -465_000, 135_000));
         for offset in (-465_000..=-385_000).step_by(5_000) {
             write_signal(dir.path(), offset, MIC);
-            assert!(poll_mic(&mut watcher, offset));
+            assert!(poll_mic(&mut watcher, offset, offset + 600_000));
         }
-        assert!(poll_mic(&mut watcher, -310_000));
-        assert!(!poll_mic(&mut watcher, -309_999));
+        assert!(poll_mic(&mut watcher, -310_000, 290_000));
+        assert!(!poll_mic(&mut watcher, -309_999, 290_001));
     }
 
     // [MTG-047]
     #[test]
     fn rollback_limits_future_timestamps_but_allows_concurrent_writes() {
-        for (received, deadline) in [(300, 75_300), (600_000, 75_000)] {
+        // 調査中の追記は受信時刻以降に読み、時計が戻る前の通知は調査開始時に読む。
+        for (received, read_at, deadline) in [(300, 300, 75_300), (600_000, 0, 75_000)] {
             let dir = tempfile::tempdir().unwrap();
             hello(dir.path(), "0.5.2");
             write_signal(dir.path(), received, MIC);
             let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
-            assert!(poll_mic(&mut watcher, 0));
-            assert!(poll_mic(&mut watcher, 2_000));
-            assert!(poll_mic(&mut watcher, deadline));
-            let view = watcher.poll(parse_time(STARTED).unwrap() + deadline + 1, &[running(7)]);
+            let start = parse_time(STARTED).unwrap();
+            let elapsed = std::cell::Cell::new(0);
+            let view = watcher.poll_at(start, &[running(7)], || instant(elapsed.replace(read_at)));
+            assert!(!active_tabs(&view, start).is_empty());
+            assert!(poll_mic(&mut watcher, 2_000, 2_000));
+            assert!(poll_mic(&mut watcher, deadline, deadline));
+            let view = watcher.poll_at(
+                parse_time(STARTED).unwrap() + deadline + 1,
+                &[running(7)],
+                || instant(deadline + 1),
+            );
             let frame = &view.processes[0].tabs[0].frames[0];
-            assert_eq!(frame.notified_at_ms, parse_time(STARTED).unwrap() + received);
+            assert_eq!(
+                frame.notified_at_ms,
+                parse_time(STARTED).unwrap() + received
+            );
             assert!(active_tabs(&view, parse_time(STARTED).unwrap() + deadline + 1).is_empty());
         }
     }
@@ -1392,12 +1489,244 @@ mod tests {
         let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
         hello(dir.path(), "0.5.2");
         write_signal(dir.path(), 0, MIC);
-        assert!(poll_mic(&mut watcher, 20_000));
+        assert!(poll_mic(&mut watcher, 20_000, 20_000));
         hello(dir.path(), "0.5.1");
-        assert!(poll_mic(&mut watcher, -10_000));
-        assert!(poll_mic(&mut watcher, 10_000));
-        assert!(poll_mic(&mut watcher, -590_000));
-        assert!(poll_mic(&mut watcher, -555_000));
-        assert!(!poll_mic(&mut watcher, -554_999));
+        assert!(poll_mic(&mut watcher, -10_000, 20_000));
+        assert!(poll_mic(&mut watcher, 10_000, 40_000));
+        assert!(poll_mic(&mut watcher, -590_000, 40_000));
+        assert!(poll_mic(&mut watcher, -555_000, 75_000));
+        assert!(!poll_mic(&mut watcher, -554_999, 75_001));
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_keeps_legacy_pages_after_reinstall() {
+        for (first, second) in [
+            ("0.5.1", "0.5.2"),
+            ("0.5.2", "0.5.1"),
+            ("0.5.2-beta", "0.5.2"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+            hello(dir.path(), first);
+            assert!(!poll_mic(&mut watcher, 0, 0));
+            hello(dir.path(), second);
+            write_signal(dir.path(), 0, MIC);
+            assert!(poll_mic(&mut watcher, 0, 0));
+            assert!(poll_mic(&mut watcher, -600_000, 0));
+            assert!(
+                poll_mic(&mut watcher, -500_000, 100_000),
+                "{first} → {second}"
+            );
+        }
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_then_restore_keeps_a_recent_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        write_signal(dir.path(), 0, MIC);
+        assert!(poll_mic(&mut watcher, 10_000, 10_000));
+        assert!(poll_mic(&mut watcher, -588_000, 12_000));
+        assert!(poll_mic(&mut watcher, 14_000, 14_000));
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_after_a_forward_jump_restores_a_recent_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        write_signal(dir.path(), 0, MIC);
+        assert!(poll_mic(&mut watcher, 0, 0));
+        assert!(!poll_mic(&mut watcher, 602_000, 2_000));
+        assert!(poll_mic(&mut watcher, 4_000, 4_000));
+    }
+
+    // [MTG-046][MTG-047]
+    #[test]
+    fn rollback_during_a_poll_keeps_the_concurrent_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        assert!(!poll_mic(&mut watcher, 0, 0));
+        // 調査開始の 100 ミリ秒後に、時計が戻った直後の通知が届く。
+        write_signal(dir.path(), -597_900, MIC);
+        let start = parse_time(STARTED).unwrap() + 2_000;
+        let elapsed = std::cell::Cell::new(2_000);
+        let view = watcher.poll_at(start, &[running(7)], || instant(elapsed.replace(2_100)));
+        assert!(active_tabs(&view, start).is_empty());
+        assert!(poll_mic(&mut watcher, -596_000, 4_000));
+        assert!(poll_mic(&mut watcher, -522_900, 77_100));
+        assert!(!poll_mic(&mut watcher, -522_899, 77_101));
+    }
+
+    // [MTG-043][MTG-046][MTG-047]
+    #[test]
+    fn legacy_extension_signals_preserve_meeting_start_and_end() {
+        use crate::meetings::{MeetingEvent, MeetingTracker, Observation};
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            rollback_ms: i64,
+            // マイクの使用開始からのミリ秒、マイク数、接続数。
+            signals: Vec<(i64, u64, u64)>,
+        }
+
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../scripts/fixtures/meeting-extension-0.5.1/signals.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            cases
+                .iter()
+                .map(|case| case.rollback_ms)
+                .collect::<Vec<_>>(),
+            [0, 30_000, 600_000]
+        );
+        for case in cases {
+            for stopped in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+                let mut tracker = MeetingTracker::default();
+                let mut events = Vec::new();
+                let mut pending = case.signals.iter().copied().peekable();
+                let wall = |t| t - if t >= 30_000 { case.rollback_ms } else { 0 };
+                hello(dir.path(), "0.5.1");
+                for elapsed in (0..=780_000).step_by(2_000) {
+                    while pending.peek().is_some_and(|&(at, _, _)| at <= elapsed) {
+                        let (at, mic, connections) = pending.next().unwrap();
+                        if stopped && at > 20_000 {
+                            continue;
+                        }
+                        let message = serde_json::json!({
+                            "kind": "mics", "tabId": 3, "frameId": 0, "host": "meet.google.com",
+                            "micCount": mic, "connectionCount": connections
+                        });
+                        write_signal(dir.path(), wall(at), &message.to_string());
+                    }
+                    let now = parse_time(STARTED).unwrap() + wall(elapsed);
+                    let observation = Observation {
+                        at_ms: now,
+                        browser: Some(watcher.poll_at(now, &[running(7)], || instant(elapsed))),
+                        ..Default::default()
+                    };
+                    match tracker.observe(&observation, None, now) {
+                        Some(MeetingEvent::Started { .. }) => events.push(("開始", elapsed)),
+                        Some(MeetingEvent::Ended(_)) => events.push(("終了", elapsed)),
+                        _ => {}
+                    }
+                }
+                let end = if stopped {
+                    114_000 + case.rollback_ms
+                } else {
+                    758_000
+                };
+                assert_eq!(
+                    events,
+                    [("開始", 4_000), ("終了", end)],
+                    "戻り {} ms、送信停止 {stopped}",
+                    case.rollback_ms
+                );
+            }
+        }
+    }
+
+    fn tabs_after_rollback(versions: &[(u32, &str)], frames: &[(u32, u64, u64)]) -> Vec<u64> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = File::create(dir.path().join(SIGNALS_FILE)).unwrap();
+        let mut send = |pid, message| {
+            let exe = if pid == 7 { "zen.exe" } else { "brave.exe" };
+            let row = serde_json::json!({
+                "receivedAt": STARTED, "browser": {"exe": exe, "pid": pid, "startedAt": STARTED},
+                "message": message
+            });
+            writeln!(file, "{row}").unwrap();
+        };
+        for &(pid, version) in versions {
+            send(
+                pid,
+                serde_json::json!({"kind": "hello", "version": version}),
+            );
+        }
+        for &(pid, tab, frame) in frames {
+            send(
+                pid,
+                serde_json::json!({
+                    "kind": "mics", "tabId": tab, "frameId": frame, "host": "meet.google.com",
+                    "micCount": 1, "connectionCount": 1
+                }),
+            );
+        }
+        drop(file);
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        let browsers = [
+            running(7),
+            RunningProcess {
+                exe: "brave.exe".into(),
+                ..running(8)
+            },
+        ];
+        let start = parse_time(STARTED).unwrap();
+        let view = watcher.poll_at(start, &browsers, || instant(0));
+        let mics: u64 = active_tabs(&view, start)
+            .iter()
+            .map(|tab| tab.mic_count)
+            .sum();
+        assert_eq!(mics, frames.len() as u64);
+        watcher.poll_at(start - 600_000, &browsers, || instant(0));
+        let now = start - 500_000;
+        active_tabs(&watcher.poll_at(now, &browsers, || instant(100_000)), now)
+            .iter()
+            .map(|tab| tab.tab_id)
+            .collect()
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_expires_every_frame_in_every_tab() {
+        assert!(
+            tabs_after_rollback(&[(7, "0.5.2")], &[(7, 3, 0), (7, 3, 1), (7, 4, 0)]).is_empty()
+        );
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_keeps_only_the_legacy_browser_active() {
+        assert_eq!(
+            tabs_after_rollback(&[(7, "0.5.2"), (8, "0.5.1")], &[(7, 3, 0), (8, 4, 0)]),
+            [4]
+        );
+    }
+
+    // [MTG-046]
+    #[test]
+    fn rollback_expires_both_updated_browsers() {
+        assert!(
+            tabs_after_rollback(&[(7, "0.5.2"), (8, "0.5.2")], &[(7, 3, 0), (8, 4, 0)]).is_empty()
+        );
+    }
+
+    // [MTG-046][MTG-047]
+    #[test]
+    fn rollback_during_rotation_keeps_each_notification_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = BrowserSignalWatcher::with_dir(dir.path());
+        hello(dir.path(), "0.5.2");
+        write_signal(dir.path(), 0, MIC);
+        assert!(poll_mic(&mut watcher, 10_000, 10_000));
+        std::fs::rename(dir.path().join(SIGNALS_FILE), dir.path().join(ROTATED_FILE)).unwrap();
+        hello(dir.path(), "0.5.2");
+        assert!(poll_mic(&mut watcher, -590_000, 10_000));
+        assert!(!poll_mic(&mut watcher, -524_999, 75_001));
+        write_signal(dir.path(), -524_000, MIC);
+        assert!(poll_mic(&mut watcher, -524_000, 76_000));
+        assert!(poll_mic(&mut watcher, -1_049_000, 151_000));
+        assert!(!poll_mic(&mut watcher, -1_048_999, 151_001));
     }
 }

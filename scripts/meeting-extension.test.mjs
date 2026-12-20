@@ -161,6 +161,31 @@ test("[MTG-043] 時計が30秒または10分戻っても5秒ごとにマイク�
   }
 });
 
+test("[MTG-043][MTG-046] 拡張機能 0.5.1 の送信時刻とマイク数が会議検出のテストデータと一致する", async () => {
+  const dir = join(root, "scripts/fixtures/meeting-extension-0.5.1");
+  const source = readFileSync(join(dir, "content-main.js"), "utf8");
+  const cases = [];
+  for (const rollbackMs of [0, 30_000, 600_000]) {
+    const win = page();
+    const track = audioTrack();
+    const signals = [];
+    let elapsed = 0;
+    win.postMessage = ({ micCount, connectionCount }) => signals.push([elapsed, micCount, connectionCount]);
+    win.navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track] });
+    vm.runInNewContext(source, win);
+    await win.navigator.mediaDevices.getUserMedia({});
+    const timer = win.timers[0];
+    assert.equal(timer.ms, 500);
+    for (elapsed = timer.ms; elapsed <= 740_000; elapsed += timer.ms) {
+      win.advance(timer.ms, elapsed === 30_000 ? timer.ms - rollbackMs : timer.ms);
+      if (elapsed === 740_000) track.readyState = "ended";
+      timer.fn();
+    }
+    cases.push({ rollbackMs, signals });
+  }
+  assert.deepEqual(cases, JSON.parse(readFileSync(join(dir, "signals.json"), "utf8")));
+});
+
 test("[MTG-043] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   const posts = [];
