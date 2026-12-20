@@ -23,7 +23,6 @@ pub fn rms(samples: &[f32]) -> f32 {
 ///
 /// 間引くとき（48kHz → 16kHz など）は、窓関数付き sinc の FIR ローパスで新しいナイキスト周波数より
 /// 上の成分を落としてから線形補間する（折り返し雑音の防止）。音声認識の入力としては十分な品質。
-#[derive(Clone)]
 pub struct Resampler {
     step: f64,
     pos: f64,
@@ -124,11 +123,18 @@ impl Resampler {
         if self.is_passthrough() {
             return Vec::new();
         }
+        let pos = self.pos;
+        let pending_len = self.pending.len();
         for _ in 0..self.taps.len() {
             let filtered = self.low_pass(0.0);
             self.pending.push(filtered);
         }
-        self.process(&[])
+        let tail = self.process(&[]);
+        // 語尾を取り出すための無音で変換位置を進めず、確定した音声も残さない。
+        self.pos = pos;
+        self.pending.clear();
+        self.pending.resize(pending_len, 0.0);
+        tail
     }
 
     pub fn reset(&mut self) {

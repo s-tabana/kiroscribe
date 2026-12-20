@@ -328,8 +328,7 @@ impl SourceProcessor {
     }
 
     fn finish_before_gap(&mut self) {
-        // 確定用の無音で、次の音声の変換位置を進めない。
-        let tail = self.resampler.clone().drain_tail();
+        let tail = self.resampler.drain_tail();
         for chunk in self.chunker.finish_before_gap(&tail) {
             self.send(chunk);
         }
@@ -837,11 +836,18 @@ mod tests {
         assert!(actual.wav == expected.wav);
     }
 
-    fn check_short_gap_after_idle(noise: f32, gap: i64, wait: i64, block_ms: i64, expected_start: i64) {
+    fn check_short_gap_after_idle(
+        noise: f32,
+        before_seconds: f32,
+        gap: i64,
+        wait: i64,
+        block_ms: i64,
+        expected_start: i64,
+    ) {
         let mut before = if noise > 0.0 { vec![noise; RATE as usize * 4] } else { Vec::new() };
-        before.extend(tone(1.5).into_iter().map(|v| v + noise));
+        before.extend(tone(before_seconds).into_iter().map(|v| v + noise));
         let gain = if noise > 0.0 { 0.08 / 0.3 } else { 1.0 };
-        let duration = if block_ms == 20 { 1.0 } else { 1.2 };
+        let duration = if block_ms == 20 { 1.0 } else { block_ms as f32 / 1000.0 };
         let after: Vec<_> = tone(duration).into_iter().map(|v| v * gain).collect();
 
         for rate in [TARGET_SAMPLE_RATE, RATE] {
@@ -875,19 +881,25 @@ mod tests {
     // [TRN-005][TRN-016]
     #[test]
     fn short_gap_after_idle_keeps_quiet_speech() {
-        check_short_gap_after_idle(0.05, 2_990, 3_005, 20, 8_190);
+        check_short_gap_after_idle(0.05, 1.5, 2_990, 3_005, 20, 8_190);
     }
 
     // [TRN-005][TRN-016]
     #[test]
     fn short_gap_after_idle_keeps_preroll() {
-        check_short_gap_after_idle(0.0, 2_990, 3_005, 20, 4_170);
+        check_short_gap_after_idle(0.0, 1.5, 2_990, 3_005, 20, 4_170);
     }
 
     // [TRN-005][TRN-016]
     #[test]
     fn short_gap_after_idle_keeps_quiet_batch() {
-        check_short_gap_after_idle(0.05, 2_050, 3_240, 1_200, 7_230);
+        check_short_gap_after_idle(0.05, 1.5, 2_050, 3_240, 1_200, 7_230);
+    }
+
+    // [TRN-005][TRN-007][TRN-016]
+    #[test]
+    fn short_gap_after_idle_does_not_reuse_the_filter_tail() {
+        check_short_gap_after_idle(0.0, 1.52, 1_000, 3_250, 3_500, 2_220);
     }
 
     // [TRN-005][TRN-016][TRN-006][TRN-010]
