@@ -5,9 +5,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Local};
 use kiroscribe_core::debug_bundle::{self, BundleInput, Environment, SafeSettings};
-use kiroscribe_core::debug_log::{self, format_ms, DebugLog, LogEvent, VERBOSE_MS};
+use kiroscribe_core::debug_log::{self, format_ms, DebugLog, LogEvent};
 use kiroscribe_core::secrets::api_key_status_for_origin;
 use kiroscribe_core::settings::custom_base_url_origin;
 use kiroscribe_core::time::now_ms;
@@ -20,9 +19,6 @@ use crate::error::{CmdResult, CommandError};
 use crate::runtime::AppHandle;
 use crate::state::AppState;
 
-/// 「詳しい記録」の期限（UNIX ミリ秒）を保存するキー（settings テーブル）。
-const VERBOSE_KEY: &str = "debugVerboseUntil";
-
 /// アプリのデータの場所の `logs/` を開く。開けなくても、アプリは動かす（ログを書かないだけ）。
 pub fn open(data_dir: &Path) -> Option<DebugLog> {
     match DebugLog::open(data_dir.join(debug_log::DIR_NAME)) {
@@ -34,46 +30,38 @@ pub fn open(data_dir: &Path) -> Option<DebugLog> {
     }
 }
 
-/// 保存してある「詳しい記録」の期限を読み込む（起動したときに呼ぶ）。
-/// アプリを止めている間に期限が過ぎていたら、オフに戻したことをいまの日のログに書き、保存した期限を消す
-/// （次に起動したときに、もう一度書かないように）。
+/// 起動時に「詳しい記録」の期限と残り時間を復元する。
 pub fn restore_verbose(log: &DebugLog, db: &Database, now_ms: i64) {
-    let saved = db.get_value(VERBOSE_KEY).ok().flatten();
-    let until = saved.as_deref().and_then(|value| value.parse::<i64>().ok());
-    log.set_verbose_until(until);
-    let at = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(|| Local::now().into());
-    log.expire_verbose_at(at);
-    let expired = log.take_expired();
-    // 読めない値は、期限が過ぎたものと同じく消す
-    if saved.is_some() && (expired.is_some() || until.is_none()) {
-        let _ = db.delete_value(VERBOSE_KEY);
+    let _ = log.restore_verbose(db, now_ms);
+}
+
+/// 会議の検出と同じ間隔で残り時間を保存する。
+pub fn checkpoint_verbose(app: &AppHandle) {
+    if let Some(log) = app.try_state::<DebugLog>() {
+        if log.needs_verbose_checkpoint() {
+            let _ = log.checkpoint_verbose(&app.state::<AppState>().db());
+        }
     }
 }
 
-/// アプリを動かしている間に「詳しい記録」の期限が過ぎてオフに戻ったら、保存した期限を消す
-/// （次に起動したときに、オフに戻したことをもう一度書かないように）。
-/// 書く側がデータベースの鍵を持ったまま書くこともあるので、別のスレッドで消す。
-/// その間に利用者がオンにし直していたら（保存した期限が違えば）、消さない。
-fn forget_expired(app: &AppHandle, log: &DebugLog) {
-    let Some(until) = log.take_expired() else {
-        return;
-    };
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let db = state.db();
-        if db.get_value(VERBOSE_KEY).ok().flatten() == Some(until.to_string()) {
-            let _ = db.delete_value(VERBOSE_KEY);
-        }
-    });
-}
-
-/// 型付きの出来事をログに書き、「詳しい記録」の期限が過ぎていたら、保存した期限も消す。
+/// 呼び出し側がデータベースをロックしている場合があるので、期限の削除は別スレッドで行う。
 fn record_log(app: &AppHandle, log: &DebugLog, event: LogEvent) {
-    log.record(event);
-    forget_expired(app, log);
+    let exiting = matches!(event, LogEvent::AppExit { .. });
+    let expired = log.record_and_check_expiry(event);
+    if exiting {
+        // 通常終了と更新による終了では、削除用のスレッドが動く前に終了することがある。
+        if let Some(state) = app.try_state::<AppState>() {
+            let _ = log.clear_expired(&state.db());
+        }
+    } else if expired {
+        let app = app.clone();
+        let log = log.clone();
+        std::thread::spawn(move || {
+            if let Some(state) = app.try_state::<AppState>() {
+                let _ = log.clear_expired(&state.db());
+            }
+        });
+    }
 }
 
 /// 型付きの出来事を書く（ログを用意していなければ、何もしない）。
@@ -108,7 +96,7 @@ pub fn load_settings(
 /// 「詳しい記録」がオンか。
 pub fn verbose(app: &AppHandle) -> bool {
     app.try_state::<DebugLog>()
-        .is_some_and(|log| log.verbose_until(now_ms()).is_some())
+        .is_some_and(|log| log.current_verbose_until().is_some())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,7 +108,9 @@ pub struct DebugLogStatus {
 
 fn status(app: &AppHandle) -> DebugLogStatus {
     DebugLogStatus {
-        verbose_until: app.try_state::<DebugLog>().and_then(|log| log.verbose_until(now_ms())),
+        verbose_until: app
+            .try_state::<DebugLog>()
+            .and_then(|log| log.current_verbose_until()),
     }
 }
 
@@ -135,22 +125,7 @@ pub fn set_debug_verbose(app: AppHandle, state: State<'_, AppState>, enabled: bo
     let log = app
         .try_state::<DebugLog>()
         .ok_or_else(|| CommandError("デバッグ用のログを書けない状態です".into()))?;
-    let now = now_ms();
-    let until = enabled.then_some(now + VERBOSE_MS);
-    {
-        let db = state.db();
-        match until {
-            Some(until) => db.set_value(VERBOSE_KEY, &until.to_string())?,
-            None => db.delete_value(VERBOSE_KEY)?,
-        }
-    }
-    log.set_verbose_until(until);
-    let event = if enabled {
-        LogEvent::LogVerboseStarted { until_ms: until }
-    } else {
-        LogEvent::LogVerboseStopped
-    };
-    record_log(&app, &log, event);
+    log.set_verbose(&state.db(), enabled)?;
     Ok(status(&app))
 }
 
@@ -180,7 +155,7 @@ fn environment(app: &AppHandle) -> Environment {
         created_at: format_ms(now),
         verbose_until: app
             .try_state::<DebugLog>()
-            .and_then(|log| log.verbose_until(now))
+            .and_then(|log| log.current_verbose_until())
             .map(format_ms),
         settings: settings.map(|settings| SafeSettings::new(&settings, keys.as_ref())),
     }

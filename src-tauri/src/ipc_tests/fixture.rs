@@ -26,6 +26,9 @@ use super::{frontend, invoke, mock_app};
 use crate::background::POPUP_LABEL;
 use crate::state::AppState;
 
+#[path = "../../../crates/core/tests/support/app_requests.rs"]
+mod app_requests;
+
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 pub(super) const OPENAI_KEY: &str = "sk-test-openai";
 pub(super) const ANTHROPIC_KEY: &str = "sk-ant-test";
@@ -373,15 +376,13 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    /// 模擬サーバーがこれまでに受け取ったリクエストの数。
+    /// 模擬サーバーがこれまでに受け取ったアプリのリクエストの数。
     pub fn request_count(&self) -> usize {
         self.all_requests().len()
     }
 
     fn all_requests(&self) -> Vec<Request> {
-        self.runtime
-            .block_on(self.server.received_requests())
-            .expect("模擬サーバーがリクエストを記録していません")
+        self.runtime.block_on(app_requests::app_requests(&self.server))
     }
 
     /// `skip` 件目より後に受け取ったリクエストのうち、パスが `suffix` で終わるもの。
@@ -397,6 +398,28 @@ impl Fixture {
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+}
+
+#[test]
+fn request_count_ignores_other_clients_and_counts_all_app_routes() {
+    let (fixture, _guard) = exclusive();
+    let before = fixture.request_count();
+    let client = kiroscribe_core::http::client().unwrap();
+    let uri = &fixture.server_uri;
+    fixture.runtime.block_on(async {
+        client.get(format!("{uri}/")).header("user-agent", "probe/1").send().await.unwrap();
+    });
+    assert_eq!(fixture.request_count(), before);
+    fixture.runtime.block_on(async {
+        client.get(format!("{uri}/")).send().await.unwrap();
+        client.post(format!("{uri}/extra")).send().await.unwrap();
+    });
+    assert_eq!(fixture.request_count(), before + 2);
+    let requests = fixture.requests_after(before, "");
+    assert_eq!(requests[0].method.as_str(), "GET");
+    assert_eq!(requests[0].url.path(), "/");
+    assert_eq!(requests[1].method.as_str(), "POST");
+    assert_eq!(requests[1].url.path(), "/extra");
 }
 
 pub(super) fn fixture() -> &'static Fixture {
