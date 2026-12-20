@@ -1,6 +1,9 @@
 //! 録音パイプライン全体の結合テスト:
 //! 音声 → 処理スレッド（16kHz 化・区切り・WAV 化）→ 文字起こしワーカー → OpenAI 互換の HTTP サーバー → 結果
 
+#[path = "support/requests.rs"]
+mod requests;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,6 +66,7 @@ fn speechlike(seconds: f32) -> Vec<f32> {
 async fn audio_flows_through_to_transcripts() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(Flaky(AtomicUsize::new(0)))
         .mount(&server)
@@ -79,7 +83,14 @@ async fn audio_flows_through_to_transcripts() {
         sink.clone(),
     );
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-    let thread = spawn_source_thread(processor, frame_rx);
+    let idle_clock = clock_ms.clone();
+    let thread = spawn_source_thread(
+        processor,
+        frame_rx,
+        T0,
+        std::time::Duration::from_millis(250),
+        move || idle_clock.load(Ordering::SeqCst),
+    );
 
     let transcriber = Arc::new(
         OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri()),
@@ -124,6 +135,6 @@ async fn audio_flows_through_to_transcripts() {
     assert!((transcripts[1].1 - (T0 + 4_200)).abs() < 150, "{}", transcripts[1].1 - T0);
     assert!(transcripts[0].2 < transcripts[1].1);
 
-    let requests = server.received_requests().await.unwrap();
+    let requests = requests::expect_posts(&server, "/audio/transcriptions").await;
     assert_eq!(requests.len(), 3, "再試行 1 回を含む");
 }
