@@ -61,7 +61,13 @@ function driverProcess() {
 }
 
 async function listen(t, handler) {
-  const server = http.createServer(handler);
+  const server = http.createServer((req, res) => {
+    if (req.method !== "GET" || req.url !== "/status") {
+      res.writeHead(404).end();
+      return;
+    }
+    handler(req, res);
+  });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -158,6 +164,7 @@ test("接続拒否の後に100ミリ秒待ち、待ち受けが始まれば成�
 
 for (const problem of ["本文の途中で切断", "HTTP 201", "HTTP 503", "準備中"]) {
   test(`${problem} の後に HTTP 200 で準備完了になれば成功する`, async (t) => {
+    const request = t.mock.method(globalThis, "fetch");
     let count = 0;
     const port = await listen(t, (_, res) => {
       if (++count === 1) {
@@ -172,6 +179,7 @@ for (const problem of ["本文の途中で切断", "HTTP 201", "HTTP 503", "準�
       res.end('{"value":{"ready":true}}');
     });
     await waitForServer(driverProcess(), "geckodriver", port);
+    assert.equal(request.mock.callCount(), 2);
     assert.equal(count, 2);
   });
 }
