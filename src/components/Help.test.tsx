@@ -93,7 +93,7 @@ describe("ヘルプ画面", () => {
     await user.click(within(note).getByRole("button", { name: "再読み込み" }));
     expect(await screen.findByText(/アプリに同梱の内容を表示しています/)).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "リリースノート" }));
-    expect(await screen.findByRole("note")).toHaveTextContent("リリースノートを取得できませんでした。");
+    expect(await screen.findByRole("note")).toHaveTextContent(/^リリースノートを取得できませんでした。再読み込み$/);
     expect(screen.queryByRole("article")).not.toBeInTheDocument();
     const openExternal = vi.spyOn(backend, "openExternal");
     await user.click(screen.getByRole("link", { name: "GitHub でリリース一覧を見る" }));

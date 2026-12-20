@@ -83,10 +83,13 @@ test("[HLP-005][HLP-007] 初回の取得に失敗したときは、同梱の使�
   assert.deepEqual(ctx.work.openedUrls(), ["https://github.com/s-tabana/kiroscribe/releases"]);
 
   // オンラインに戻ったら、［再読み込み］で最新の内容になる
+  const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   ctx.server.github.releases = [
     { tag_name: "v99.0.0", name: "Kiroscribe 99.0.0", published_at: "2026-12-01T00:00:00Z", body: "- 戻ったあとの内容", draft: false, prerelease: false },
+    { tag_name: `v${version}`, name: `Kiroscribe ${version}`, body: "- 現在の版", draft: false, prerelease: false },
   ];
   await session.click(`${notice} button`);
   await session.waitForText(panel, "戻ったあとの内容");
+  await session.waitForText(`${panel} article[aria-label="Kiroscribe ${version}"]`, "現在のバージョン");
   await session.waitGone(notice);
 });

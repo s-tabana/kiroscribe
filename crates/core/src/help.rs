@@ -495,6 +495,13 @@ mod tests {
             .await;
         let db = Database::open_in_memory().unwrap();
 
+        // 取得元とは別のパスへの要求が先に届いても、アプリの要求を検査する。
+        reqwest::Client::new()
+            .get(format!("{}/probe", server.uri()))
+            .header("user-agent", "probe/1")
+            .send()
+            .await
+            .unwrap();
         let fetched = client(&server).fetch_releases().await;
         let notes = resolve_releases(&db, VERSION, fetched, 5_000);
         assert_eq!(notes.source, ContentSource::Network);
@@ -521,9 +528,13 @@ mod tests {
             ]
         );
 
-        let request = &server.received_requests().await.unwrap()[0];
+        let requests = server.received_requests().await.unwrap();
+        let request = requests
+            .iter()
+            .find(|request| request.url.path() == RELEASES_ROUTE)
+            .expect("リリース一覧への要求");
         let user_agent = request.headers.get("user-agent").unwrap().to_str().unwrap();
-        assert!(user_agent.starts_with("Kiroscribe/"), "{user_agent}");
+        assert_eq!(user_agent, concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")));
     }
 
     // [HLP-005]
