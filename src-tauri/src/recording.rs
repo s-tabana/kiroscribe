@@ -14,7 +14,7 @@ use kiroscribe_core::recorder::{
     RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
     TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
-use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, Signals};
+use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, RecordingTime, Signals, Silence};
 use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
 use kiroscribe_core::time::now_ms;
@@ -89,12 +89,13 @@ struct ErrorEvent {
 struct ActiveRecording {
     note_id: String,
     session: RecordingSession,
-    elapsed_before_ms: i64,
-    running_since: Option<i64>,
+    time: RecordingTime,
+    /// 全ウィンドウに最後に通知した録音の起点。個別の状態取得では変更しない。
+    notified_since: Option<i64>,
     /// 会議の自動検出で始めた録音なら、その会議アプリ
     auto: Option<MeetingApp>,
-    /// 自分と相手のどちらかが最後に話した時刻（UNIX ミリ秒。録音の開始・再開の時刻も、話したものとして数える）
-    last_speech: Arc<AtomicI64>,
+    /// 最後の発話からの経過時間（録音の開始・再開も発話として数える）
+    silence: Arc<Mutex<Silence>>,
     /// 長い録音で、会議が続いているかを確かめる状態
     check: RecordingCheck,
     /// 文字起こしの回数と時間（デバッグ用のログに書く）
@@ -112,17 +113,23 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
-    /// `note_id` の録音で、止める時刻が `deadline` の確認を、いま出しているか。
+    /// `note_id` の録音で、照合用の期限が `deadline` の確認を、いま出しているか。
     fn asks(&self, note_id: &str, deadline: i64) -> bool {
         self.note_id == note_id && self.check.deadline() == Some(deadline)
     }
 
-    /// 一時停止していた時間を除いた録音の時間。
-    fn elapsed_ms(&self, now_ms: i64) -> i64 {
-        self.elapsed_before_ms + self.running_since.map_or(0, |since| (now_ms - since).max(0))
+    fn status(&mut self) -> RecordingStatus {
+        self.time.elapsed_ms(now_ms());
+        self.snapshot()
     }
 
-    fn status(&self) -> RecordingStatus {
+    fn status_for_event(&mut self, now: i64) -> RecordingStatus {
+        self.time.elapsed_ms(now);
+        self.notified_since = self.time.running_since();
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> RecordingStatus {
         RecordingStatus {
             note_id: Some(self.note_id.clone()),
             state: if self.session.is_paused() {
@@ -130,8 +137,8 @@ impl ActiveRecording {
             } else {
                 RecordingState::Recording
             },
-            elapsed_ms: self.elapsed_before_ms,
-            running_since: self.running_since,
+            elapsed_ms: self.time.elapsed_before_ms,
+            running_since: self.time.running_since(),
             sources: self.session.sources().to_vec(),
         }
     }
@@ -192,7 +199,7 @@ pub struct CheckStep {
     pub note_id: String,
     pub auto: Option<MeetingApp>,
     pub action: CheckAction,
-    /// 確認を出していれば、答えがないときに止める時刻（UNIX ミリ秒）
+    /// 確認を出していれば、回答の照合用の期限（UNIX ミリ秒）
     pub deadline: Option<i64>,
 }
 
@@ -263,50 +270,66 @@ impl RecorderState {
     pub(crate) async fn check(
         &self,
         meeting_detected: bool,
-        now_ms: i64,
+        clock: impl FnOnce() -> i64,
         on_step: impl FnOnce(&CheckStep),
+        app: &AppHandle,
     ) -> Option<(CheckStep, Option<TakenRecording>)> {
-        let (step, mut taken) = {
+        let (step, mut taken, status) = {
             let mut active = self.active.lock().await;
             let recording = active.as_mut()?;
+            // 発話や一時停止の処理より前に読んだ時刻を、時計の戻りと誤認しない。
+            let (now_ms, quiet_ms) = {
+                let mut silence = recording.silence.lock().unwrap();
+                let now = clock();
+                (now, silence.quiet_ms(now))
+            };
             let signals = Signals {
-                elapsed_ms: recording.elapsed_ms(now_ms),
+                elapsed_ms: recording.time.elapsed_ms(now_ms),
                 paused: recording.session.is_paused(),
                 meeting_detected,
-                quiet_ms: now_ms - recording.last_speech.load(Ordering::SeqCst),
+                quiet_ms,
             };
-            let action = recording.check.tick(&signals, now_ms)?;
-            let step = CheckStep {
+            let action = recording.check.tick(&signals, now_ms);
+            let status = (!signals.paused
+                && !matches!(action, Some(CheckAction::Stop(_)))
+                && recording.time.running_since() != recording.notified_since)
+                .then(|| recording.status_for_event(now_ms));
+            let step = action.map(|action| CheckStep {
                 note_id: recording.note_id.clone(),
                 auto: recording.auto,
                 action,
                 deadline: recording.check.deadline(),
-            };
-            let taken = matches!(action, CheckAction::Stop(_))
+            });
+            let taken = matches!(action, Some(CheckAction::Stop(_)))
                 .then(|| self.take(&mut active, StopReason::CheckUnanswered))
                 .flatten();
-            on_step(&step);
-            (step, taken)
+            if let Some(step) = &step {
+                on_step(step);
+            }
+            (step, taken, status)
         };
+        if let Some(status) = status {
+            emit_status(app, &status);
+        }
+        let step = step?;
         if let Some(taken) = taken.as_mut() {
             taken.sync_companion_window();
         }
         Some((step, taken))
     }
 
-    /// 確認に「続ける」と答えた。`deadline` は、答えた確認の、止める時刻（どの確認への答えかを表す）。
+    /// 確認に「続ける」と答えた。`deadline` は、回答の照合用の期限。
     /// その確認をいま出している録音なら、30 分後まで確かめないようにし、録音のロックを持ったまま `on_kept` を呼ぶ。
     pub(crate) async fn keep(
         &self,
         note_id: &str,
         deadline: i64,
-        now_ms: i64,
         on_kept: impl FnOnce(Option<MeetingApp>),
     ) -> Answer<()> {
         let mut active = self.active.lock().await;
         match active.as_mut().filter(|recording| recording.asks(note_id, deadline)) {
             Some(recording) => {
-                let elapsed = recording.elapsed_ms(now_ms);
+                let elapsed = recording.time.elapsed_ms(now_ms());
                 recording.check.keep(elapsed);
                 on_kept(recording.auto);
                 Answer::Applied(())
@@ -398,7 +421,7 @@ impl RecorderState {
     #[cfg(all(test, feature = "e2e"))]
     pub async fn backdate(&self, ms: i64) {
         if let Some(recording) = self.active.lock().await.as_mut() {
-            recording.elapsed_before_ms += ms;
+            recording.time.elapsed_before_ms += ms;
         }
     }
 
@@ -406,7 +429,7 @@ impl RecorderState {
     #[cfg(all(test, feature = "e2e"))]
     pub async fn set_last_speech(&self, at_ms: i64) {
         if let Some(recording) = self.active.lock().await.as_ref() {
-            recording.last_speech.store(at_ms, Ordering::SeqCst);
+            *recording.silence.lock().unwrap() = Silence::new(at_ms);
         }
     }
 
@@ -418,8 +441,8 @@ impl RecorderState {
     }
 
     pub async fn status(&self) -> RecordingStatus {
-        let active = self.active.lock().await;
-        if let Some(active) = active.as_ref() {
+        let mut active = self.active.lock().await;
+        if let Some(active) = active.as_mut() {
             return active.status();
         }
         match self.finishing.lock().unwrap().current.as_ref() {
@@ -451,7 +474,7 @@ struct TauriSink {
     app: AppHandle,
     note_id: String,
     stats: Arc<TranscriptionStats>,
-    last_speech: Arc<AtomicI64>,
+    silence: Arc<Mutex<Silence>>,
     auth_error: Arc<Mutex<Option<String>>>,
     companion: Arc<LiveCompanion>,
 }
@@ -548,7 +571,7 @@ impl RecorderSink for TauriSink {
     }
 
     fn on_speech(&self, _speaker: Speaker, ended_at: i64) {
-        self.last_speech.fetch_max(ended_at, Ordering::SeqCst);
+        self.silence.lock().unwrap().speech(ended_at, now_ms());
     }
 
     fn on_level(&self, speaker: Speaker, level: f32) {
@@ -615,7 +638,7 @@ impl RecorderSink for TauriSink {
                     return;
                 }
                 recording.session.drop_source(Speaker::Them);
-                recording.status()
+                recording.status_for_event(now_ms())
             };
             emit_status(&app, &status);
         });
@@ -742,6 +765,20 @@ pub async fn get_recording_status(recorder: State<'_, RecorderState>) -> CmdResu
     Ok(recorder.status().await)
 }
 
+/// 確認の通知から窓が開くまでの時間も、回答を待つ時間に含める。
+#[tauri::command]
+pub async fn get_recording_check_remaining(
+    recorder: State<'_, RecorderState>,
+    note_id: String,
+    deadline: i64,
+) -> CmdResult<Option<i64>> {
+    let mut active = recorder.active.lock().await;
+    Ok(active
+        .as_mut()
+        .filter(|recording| recording.asks(&note_id, deadline))
+        .and_then(|recording| recording.check.remaining_ms(now_ms())))
+}
+
 /// 録音開始に失敗したときの、利用者向けエラーと構造化された診断情報。
 pub(crate) struct StartFailure {
     pub command: CommandError,
@@ -798,7 +835,7 @@ async fn start_inner(
             diagnostic: ErrorDiagnostic::only(ErrorKind::Other),
         });
     }
-    if let Some(current) = active.as_ref() {
+    if let Some(current) = active.as_mut() {
         if current.note_id == note_id {
             return Ok(current.status());
         }
@@ -855,7 +892,7 @@ async fn start_inner(
         })?,
     );
     let stats = Arc::new(TranscriptionStats::default());
-    let last_speech = Arc::new(AtomicI64::new(now_ms()));
+    let silence = Arc::new(Mutex::new(Silence::new(now_ms())));
     let auth_error = Arc::new(Mutex::new(None));
     let companion = Arc::new(LiveCompanion::new(
         app.clone(), note_id.clone(), &settings,
@@ -865,7 +902,7 @@ async fn start_inner(
         app: app.clone(),
         note_id: note_id.clone(),
         stats: Arc::clone(&stats),
-        last_speech: last_speech.clone(),
+        silence: silence.clone(),
         auth_error: Arc::clone(&auth_error),
         companion: companion.clone(),
     });
@@ -922,13 +959,13 @@ async fn start_inner(
             language: safe_language(&settings.language),
         },
     );
-    let recording = ActiveRecording {
+    let mut recording = ActiveRecording {
         note_id,
         session,
-        elapsed_before_ms: 0,
-        running_since: Some(now_ms()),
+        time: RecordingTime::start(now_ms()),
+        notified_since: None,
         auto,
-        last_speech,
+        silence,
         check: RecordingCheck::default(),
         stats,
         resumed_break: resumed_break.map(|added| added.id),
@@ -938,7 +975,7 @@ async fn start_inner(
         #[cfg(all(test, feature = "e2e"))]
         sink: sink_for_test,
     };
-    let status = recording.status();
+    let status = recording.status_for_event(now_ms());
     // 録音のロックの中で、録音を始めたノートを検索から外す（前の録音を止める処理の知らせと前後しないように）
     crate::companion::recording_started(app, &recording.note_id);
     let companion_handle = Arc::clone(&recording.companion);
@@ -981,9 +1018,7 @@ pub async fn pause_recording(
     let recording = active
         .as_mut()
         .ok_or_else(|| CommandError("録音していません".into()))?;
-    if let Some(since) = recording.running_since.take() {
-        recording.elapsed_before_ms += now_ms() - since;
-    }
+    recording.time.pause(now_ms());
     let companion_handle = Arc::clone(&recording.companion);
     let companion_snapshot = recording.companion.pause_locked();
     recording.session.pause();
@@ -993,7 +1028,7 @@ pub async fn pause_recording(
             note_id: SafeNoteId::from_raw(&recording.note_id),
         },
     );
-    let status = recording.status();
+    let status = recording.status_for_event(now_ms());
     emit_status(&app, &status);
     drop(active);
     companion_handle.sync_window(companion_snapshot, crate::companion::window::SyncCause::Pause);
@@ -1009,11 +1044,11 @@ pub async fn resume_recording(
     let recording = active
         .as_mut()
         .ok_or_else(|| CommandError("録音していません".into()))?;
-    if recording.running_since.is_none() {
+    if recording.time.running_since().is_none() {
         let now = now_ms();
-        recording.running_since = Some(now);
+        recording.time.resume(now);
         // 一時停止していた間は話せないので、再開した時点を、話したものとして数える
-        recording.last_speech.fetch_max(now, Ordering::SeqCst);
+        *recording.silence.lock().unwrap() = Silence::new(now);
     }
     recording.session.resume();
     let companion_handle = Arc::clone(&recording.companion);
@@ -1024,7 +1059,7 @@ pub async fn resume_recording(
             note_id: SafeNoteId::from_raw(&recording.note_id),
         },
     );
-    let status = recording.status();
+    let status = recording.status_for_event(now_ms());
     emit_status(&app, &status);
     drop(active);
     if let Some(snapshot) = companion_snapshot {
@@ -1294,7 +1329,7 @@ async fn finish_stop_with_deadline(
         note_id: recording.note_id.clone(),
         auto: recording.auto,
     };
-    let elapsed_ms = recording.elapsed_ms(now_ms());
+    let elapsed_ms = recording.time.elapsed_ms(now_ms());
     crate::debug::record(
         app,
         LogEvent::RecordingStopping {
