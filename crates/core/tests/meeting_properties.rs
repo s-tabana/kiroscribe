@@ -246,6 +246,7 @@ fn arb_slack_view() -> impl Strategy<Value = Option<SlackView>> {
                 room: room_kept,
                 huddle_state: hs,
                 slack_running_before_join: running,
+                removed_huddle: false,
             })
         }),
         2 => prop_oneof![
@@ -836,6 +837,7 @@ fn confirmed_obs(app: MeetingApp, at_ms: i64) -> Observation {
                 }),
                 huddle_state: Some("STARTED".to_string()),
                 slack_running_before_join: true,
+                removed_huddle: false,
             }),
             at_ms,
             ..Observation::default()

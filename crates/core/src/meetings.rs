@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
-use crate::slack_log::SlackView;
+use crate::slack_log::{SlackFallbackReason, SlackView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1778,7 +1778,19 @@ impl MeetingTracker {
         let found = meeting_candidates(observation, own_exe);
         let detected = detect_from_candidates(&found);
         let continuing = self.active.is_some_and(|active| {
-            still_active_in_candidates(&found, &active) || same_service_continues(&active, &found)
+            // 参加中の専用ログを外した後だけ、録音セッションでハドルを継続する。
+            let slack_audio = active.app == MeetingApp::SlackHuddle
+                && observation.slack.as_ref().is_some_and(|view| {
+                    view.removed_huddle
+                        && matches!(
+                            view.reason,
+                            Some(SlackFallbackReason::MicWhileIdle | SlackFallbackReason::NotFound)
+                        )
+                })
+                && slack_exe_capture_active(observation.capture.as_ref());
+            slack_audio
+                || still_active_in_candidates(&found, &active)
+                || same_service_continues(&active, &found)
         });
         let non_capture_confirmed = self
             .active
@@ -4722,5 +4734,56 @@ mod tests {
                 "vendor.newmeet_8wekyb3d8bbwe".to_string(),
             ]
         );
+    }
+
+    // [MTG-064]
+    #[test]
+    fn slack_capture_after_log_loss_does_not_extend_zoom() {
+        let mut tracker = MeetingTracker::default();
+        let zoom = Observation {
+            zoom_meeting_window: true,
+            ..Observation::default()
+        };
+        tracker.observe(&zoom, None, 0);
+        assert_eq!(
+            tracker.observe(&zoom, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::Zoom))
+        );
+        let mut slack = SlackView::microphone(SlackFallbackReason::NotFound);
+        slack.removed_huddle = true;
+        let obs = Observation {
+            slack: Some(slack),
+            ..with_capture(opened(vec![snap("slack.exe", "active")]))
+        };
+        assert_eq!(
+            tracker.observe(&obs, None, 24_000),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
+    }
+
+    // [MTG-052][MTG-064]
+    #[test]
+    fn slack_capture_does_not_extend_a_huddle_with_an_unreadable_start_or_timestamp() {
+        for reason in [
+            SlackFallbackReason::BadTimestamp,
+            SlackFallbackReason::StartUnavailable,
+        ] {
+            let start = Observation {
+                slack: Some(SlackView::microphone(SlackFallbackReason::NotFound)),
+                mic_users: vec![mic("slack.exe", true)],
+                ..Observation::default()
+            };
+            let mut tracker = start_slack_huddle(&start);
+            let mut slack = SlackView::microphone(reason);
+            slack.removed_huddle = true;
+            let obs = Observation {
+                slack: Some(slack),
+                ..with_capture(opened(vec![snap("slack.exe", "active")]))
+            };
+            assert_eq!(
+                tracker.observe(&obs, None, 24_000),
+                Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
+            );
+        }
     }
 }

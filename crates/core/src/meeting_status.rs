@@ -468,6 +468,7 @@ mod tests {
                 last_line: None,
                 huddle_state: None,
                 slack_running_before_join: false,
+                removed_huddle: false,
             }),
             zoom_meeting_window: true,
             mic_users: vec![
