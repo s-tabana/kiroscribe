@@ -1,6 +1,9 @@
 //! 録音パイプライン全体の結合テスト:
 //! 音声 → 処理スレッド（16kHz 化・区切り・WAV 化）→ 文字起こしワーカー → OpenAI 互換の HTTP サーバー → 結果
 
+#[path = "support/requests.rs"]
+mod requests;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -62,10 +65,11 @@ fn speechlike(seconds: f32) -> Vec<f32> {
 #[tokio::test(flavor = "multi_thread")]
 async fn audio_flows_through_to_transcripts() {
     let server = MockServer::start().await;
-    let transcription = Mock::given(method("POST"))
+    Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/audio/transcriptions"))
         .respond_with(Flaky(AtomicUsize::new(0)))
-        .mount_as_scoped(&server)
+        .mount(&server)
         .await;
 
     let clock_ms = Arc::new(AtomicI64::new(T0));
@@ -131,6 +135,6 @@ async fn audio_flows_through_to_transcripts() {
     assert!((transcripts[1].1 - (T0 + 4_200)).abs() < 150, "{}", transcripts[1].1 - T0);
     assert!(transcripts[0].2 < transcripts[1].1);
 
-    let requests = transcription.received_requests().await;
+    let requests = requests::expect_posts(&server, "/audio/transcriptions").await;
     assert_eq!(requests.len(), 3, "再試行 1 回を含む");
 }

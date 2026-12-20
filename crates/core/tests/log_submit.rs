@@ -1,5 +1,8 @@
 //! デバッグ用のログの提出（`log_submit`）を、契約どおりに振る舞う偽の入口を相手に確かめるテスト。
 
+#[path = "support/requests.rs"]
+mod requests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +44,7 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     const ROUTE: &str = "/v1/logs/kiroscribe";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path(ROUTE))
         .and(header("content-type", "application/zip"))
         .and(header(VERSION_HEADER, "0.4.1"))
@@ -75,11 +79,9 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         Submission { id: "KS-20261127-7F3A".into(), received_at: "2026-11-27T12:50:30.217Z".into() }
     );
 
-    let requests = server.received_requests().await.unwrap();
-    let request = requests
-        .iter()
-        .find(|request| request.method.as_str() == "POST" && request.url.path() == ROUTE)
-        .expect("ログの提出先への要求");
+    let requests = requests::expect_posts(&server, ROUTE).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
     assert_eq!(request.body, body, "zip をそのまま送る");
     assert_eq!(request.headers.get("content-length").unwrap(), "200000");
     let header_names: BTreeSet<String> = request
@@ -130,6 +132,7 @@ async fn rejections_show_the_intake_explanation() {
     for (status, body, expected) in cases {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
             .mount(&server)
             .await;
@@ -143,6 +146,7 @@ async fn rejections_show_the_intake_explanation() {
 async fn unreadable_success_is_an_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .respond_with(ResponseTemplate::new(201).set_body_string("<html>"))
         .mount(&server)
         .await;
@@ -179,12 +183,14 @@ async fn unreachable_intake_says_to_check_the_connection() {
 async fn redirects_are_not_followed() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/v1/logs/kiroscribe"))
         .respond_with(ResponseTemplate::new(308).insert_header("location", format!("{}/elsewhere", server.uri())))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(requests::is_app)
         .and(path("/elsewhere"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "KS-ELSEWHERE", "receivedAt": "" })))
         .expect(0)
