@@ -319,7 +319,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                 issueUrl={API_KEY_PAGES[transcriptionProvider]}
                 configured={transcriptionKeyConfigured}
                 saveDisabledReason={customKeySaveDisabledReason}
-                busy={saving !== null}
+                busy={saving !== null || pendingWrites.has(backend)}
                 onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />
@@ -329,7 +329,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                 purpose="議事録の作成、AI チャット、会議の相棒に使います"
                 issueUrl={API_KEY_PAGES.anthropic}
                 configured={keys?.anthropic ?? false}
-                busy={saving !== null}
+                busy={saving !== null || pendingWrites.has(backend)}
                 onSave={saveApiKey}
                 onError={(text) => setMessage({ kind: "error", text })}
               />

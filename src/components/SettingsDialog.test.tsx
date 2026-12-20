@@ -351,7 +351,12 @@ describe("SettingsDialog: 保存中の操作", () => {
     if (toggle) await act(async () => { await backend.toggleAutoRecordFromTray(); });
     expect.soft(read).not.toHaveBeenCalled();
     expect.soft(status).not.toHaveBeenCalled();
+    const key = screen.getByLabelText("Anthropic（Claude） の API キー");
+    fireEvent.change(key, { target: { value: "test-key" } });
+    const saveKey = within(key.closest(".api-key") as HTMLElement).getByRole("button", { name: "保存" });
+    expect.soft(saveKey).toBeDisabled();
     await act(async () => finish());
+    expect(saveKey).toBeEnabled();
     expect.soft(name()).toHaveValue("試験用");
     expect(auto()).toHaveProperty("checked", !toggle);
     expect((await backend.getSettings()).autoRecordMeetings).toBe(!toggle);
