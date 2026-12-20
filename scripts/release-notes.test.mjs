@@ -29,6 +29,24 @@ for (const [name, input, expected = input] of [
   ["項目中の短いコメント", "- 項目\n  <!---> 項目の続き\n- 次", "- 項目\n\n   項目の続き\n\n- 次"],
   ["末尾の短いコメント", "<!--> 本文", " 本文"],
   ["行内 HTML とコメント", '- <a title="`">a</a> <!-- x --> <a title="`">b</a>', '- <a title="`">a</a>  <a title="`">b</a>'],
+  ["分類のコメント", "- 項目1\n\n<!-- 分類 -->\n\n- 項目2", "- 項目1\n\n\n\n- 項目2"],
+  ["番号が続く項目", "1. 項目1\n\n<!-- 分類 -->\n\n2. 項目2", "1. 項目1\n\n\n\n2. 項目2"],
+  ["入れ子を含む連番", "3. 親\n   1. 子\n\n<!-- 注 -->\n\n4. 次", "3. 親\n   1. 子\n\n\n\n4. 次"],
+  ["字下げしたコードの間", "    code1\n\n<!-- メモ -->\n\n    code2", "    code1\n\n\n\n    code2"],
+  ["項目間の見出しを含むコメント", "- 変更\n<!--\n## メモ\n-->\n- 変更2", "- 変更\n\n\n\n- 変更2"],
+  ["項目間の短いコメント", "- 改善\n\n<!-->\n\n- 修正", "- 改善\n\n\n\n- 修正"],
+  ["項目の末尾と項目間のコメント", "- 項目1 <!-- 注 -->\n<!-- メモ -->\n- 項目2", "- 項目1 \n\n- 項目2"],
+  ["項目内のコメント行", "- 項目1\n  <!-- メモ -->\n- 項目2", "- 項目1\n  \n- 項目2"],
+  ["項目末尾の複数行のコメント", "- 項目1<!--\nメモ\n-->\n- 項目2", "- 項目1\n\n\n- 項目2"],
+  ["項目の説明の前", "- 項目1\n- <!-- メモ --> 説明\n- 項目3", "- 項目1\n\n-  説明\n\n- 項目3"],
+  ["引用内の HTML ブロック", "> <pre><!-- x --></pre>\n> 続き", "> <pre></pre>\n> 続き"],
+  ["引用内で終わるコメント", "> <!-- unclosed\n\n行1<br>行2", "> \n\n行1<br>行2"],
+  ["項目内で終わるコメント", "- <!-- unclosed\n\n<kbd>Ctrl</kbd>", "- \n\n<kbd>Ctrl</kbd>"],
+  ["画像の代替テキスト", '<img src="a.png" alt="<!-- 例 -->">'],
+  ["リンク先の属性値", '<a href="https://example.com/<!--x-->">リンク</a>'],
+  ["行内の属性値", '文 <a href="https://example.com" title="<!-- x -->">リンク</a> 続き'],
+  ["コードの言語名", '<pre lang="<!-- x -->js">code</pre>'],
+  ["属性値とコメント", "<pre title='><!-- x -->'><!-- y -->文</pre>", "<pre title='><!-- x -->'>文</pre>"],
   ["最初の見出しで終了", "- 変更\n## 確認結果\n内部\n# 完了条件\n内部", "- 変更"],
   ["入れ子の後の段落と区切り線", "- 改善\n  - 詳細\n\n  続きの説明です。\n---\n- 変更"],
   ["入れ子の後の項目内の見出し", "- 改善\n  - 詳細\n\n  ## 小見出し\n- 変更"],
@@ -54,6 +72,16 @@ for (const [name, input, expected = input] of [
 }
 
 for (const [name, input, line] of [
+  ["自動リンクのパス", "https://example.com<!-- x -->/evil", 3],
+  ["自動リンクのドメイン", "https://example.com<!-- x -->.evil.example", 3],
+  ["www", "www.example.com<!-- x -->/evil", 3],
+  ["メール", "user@example.com<!-- x -->.evil.example", 3],
+  ["画像の代替テキスト", "![図<!-- x -->](https://example.com/a.png)", 3],
+  ["表の自動リンク", "| URL | 内容 |\n| --- | --- |\n| https://example.com<!-- x -->/evil | 例 |", 5],
+  ["複数のコメント", "文<!-- 注 -->字\n\nhttps://example.com<!-- 注 -->/path\n\n文<!-- 注 -->字", 5],
+  ["段落の分割", "文の前<!--\nメモ\n-->文の後", 3],
+  ["同じ行の閉じ記号", "### 見出し ###<!-- x -->", 3],
+  ["表の区切り", "| a | b |\n| ---<!-- x --> | --- |", 4],
   ["見出し", "<!-- メモ --> ## 完了条件", 3],
   ["リンク", "- <!-- x --> [#12](https://example.com/12) の修正", 3],
   ["引用", '<img src="a.png">\n<!-- 例 -->\n> 引用\n## 引用の見出し', 4],
@@ -66,7 +94,30 @@ for (const [name, input, line] of [
   });
 }
 
-test("[REL-004] タグに続く字下げしたコメントを除く場合だけタグの前に空行を求める", () => {
+test("[REL-004] コメントの削除で参照先が変わるリンクと画像を拒否する", () => {
+  const definitions = "\n\n[foo<!-- x -->]: https://right.example/a.png\n[foo]: https://wrong.example/b.png";
+  for (const ref of ["[foo<!-- x -->]", "[foo<!-- x -->][]", "![foo<!-- x -->]"]) {
+    assert.throws(() => extractReleaseNotes("## リリースノート\n" + ref + definitions), /2 行目.*コメント/);
+  }
+});
+
+test("[REL-004] 番号が飛ぶ場合は番号を変えるコメントの行を示す", () => {
+  const body = "## リリースノート\n1. a <!-- 注 -->\n\n<!-- 分類 -->\n\n5. b";
+  assert.throws(() => extractReleaseNotes(body), /4 行目.*コメントを消すか、別の場所に書いてください/);
+});
+
+test("[REL-004] タグの後の空行を挟んで同じ項目や脚注が続く場合はタグの前に空行を求める", () => {
+  for (const [before, tag, after] of [
+    ["- 項目", '<img src="a.png">', "  ## 確認\n非公開"],
+    ["- 親\n  - 子", "<br>", "  確認\n  ---\n非公開"],
+    ["- 項目", "<br>", "  補足\n\n  ## 確認\n非公開"],
+    ["- 項目", "</pre>", "   ~~~\n## 確認\n非公開"],
+    ["[^1]: 注", '<img src="a.png">', "    <!-- 例 -->\n- 次"],
+  ]) {
+    const body = ["## リリースノート", before, tag, "", after].join("\n");
+    assert.throws(() => extractReleaseNotes(body),
+      new RegExp((before.split("\n").length + 2) + " 行目.*HTML のタグの前に空行を入れてください"));
+  }
   const title = "## リリースノート\n";
   const tag = '- 項目\n<img src="a.png">\n\n';
   for (const indent of ["    ", "\t"]) {
@@ -76,7 +127,12 @@ test("[REL-004] タグに続く字下げしたコメントを除く場合だけ�
     const separated = tag.replace("\n<img", "\n\n<img") + code;
     assert.equal(extractReleaseNotes(title + separated), separated);
   }
-  for (const text of ["- 次", "普通の文", "    補足", "  <br>", "      <!-- コード -->"]) {
+  for (const text of ["    補足", "  <br>", "      <!-- コード -->"]) {
+    assert.throws(() => extractReleaseNotes(title + tag + text), /3 行目.*HTML のタグの前に空行を入れてください/);
+    const separated = tag.replace("\n<img", "\n\n<img") + text;
+    assert.equal(extractReleaseNotes(title + separated), separated);
+  }
+  for (const text of ["- 次", "普通の文", " 直接の段落"]) {
     assert.equal(extractReleaseNotes(title + tag + text), tag + text);
   }
 });
@@ -97,6 +153,16 @@ test("[REL-004] 列数の合わない表の直後に表が続く場合は区切�
     assert.throws(() => extractReleaseNotes(body),
       /4 行目.*表の前に空行を入れ、見出しの行と区切りの行の列の数を合わせてください/);
   }
+  const pair = invalid + "\n" + table;
+  const intro = "## 概要\n\n" + pair + "\n\n";
+  assert.equal(extractReleaseNotes(intro + pr.body), "- 更新しました。");
+  const body = "## リリースノート\n" + pair + "\n## 確認\n" + pair;
+  assert.throws(() => extractReleaseNotes(body), /3 行目.*表の前/);
+  assert.throws(() => extractReleaseNotes(intro + body), /12 行目.*表の前/);
+  const ambiguous = pr.body + "\n\n前文\n| --- | --- |\n| :--- | ---: |\n内部\n---\n後続";
+  assert.throws(() => extractReleaseNotes(ambiguous), /5 行目.*表の前/);
+  const plain = ":--:\n" + table;
+  assert.equal(extractReleaseNotes("## リリースノート\n" + plain), plain);
   const notes = invalid + "\n\n" + table;
   assert.equal(extractReleaseNotes("## リリースノート\n" + notes), notes);
   assert.equal(extractReleaseNotes(pr.body + "\n## 確認\n" + invalid + "\n" + table), "- 更新しました。");
@@ -170,7 +236,7 @@ function workflow(name) {
     .replaceAll("\r\n", "\n").replace(/^ *#.*$| +#.*$/gm, "").replace(/^ *\n/gm, "");
 }
 
-const tokenReference = /GH_TOKEN|github\.token|secrets\./i;
+const tokenReference = /GH_TOKEN|GITHUB_TOKEN|github\s*(?:\.\s*token|\[\s*["']token["']\s*\])|\bsecrets\b|\btoken\s*:/i;
 
 function block(source, key) {
   const lines = source.split("\n");
@@ -212,6 +278,7 @@ test("[REL-004] 開いている PR の編集でも main 向けなら版と本文
   assert.equal(block(check, "on"), "pull_request:\n  types: [opened, synchronize, reopened, edited]");
   assert.equal(block(check, "permissions"), "contents: read");
   const job = block(block(check, "jobs"), "check");
+  assert.doesNotMatch(job, /^permissions:/m);
   assert.equal(value(job, "if"), "github.event.pull_request.state == 'open'");
   assert.equal(value(job, "runs-on"), "ubuntu-latest");
   assert.equal(value(job, "timeout-minutes"), "10");
@@ -239,10 +306,15 @@ test("[REL-004] 開いている PR の編集でも main 向けなら版と本文
 
 test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には確認したファイルを使う", () => {
   const release = workflow("release").replaceAll("${NOTES_FILE}", "$NOTES_FILE");
+  assert.equal(block(release, "permissions"), "contents: read");
   const jobs = block(release, "jobs");
   const preflight = block(jobs, "preflight");
   assert.equal(value(preflight, "timeout-minutes"), "10");
   const installer = block(jobs, "installer-e2e");
+  assert.doesNotMatch(installer, /^permissions:/m);
+  assert.equal(steps(preflight).length, 7);
+  const checkout = requiredStep(preflight, /^uses: actions\/checkout@[\da-f]{40}$/m);
+  assert.equal(block(checkout, "with"), "persist-credentials: false");
   const publish = block(jobs, "release");
   for (const job of [preflight, installer, publish]) {
     assert.equal(value(job, "if"), undefined);
@@ -253,10 +325,9 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.deepEqual(value(publish, "needs").slice(1, -1).split(/, */).sort(), ["installer-e2e", "preflight"]);
   assert.equal(release.match(/release-notes\.mjs/g)?.length, 1);
   const extract = requiredStep(preflight, /release-notes\.mjs/);
-  for (const scope of [release, preflight]) {
-    const env = scope.match(/^env:.*(?:\n  .*)*/m);
-    if (env) assert.doesNotMatch(env[0], tokenReference);
-  }
+  assert.doesNotMatch(release.replace(/^jobs:\n(?:  .*\n?)*/m, ""), tokenReference);
+  const tokenLine = "GH_TOKEN: ${{ github.token }}";
+  assert.doesNotMatch(preflight.replace(tokenLine, "").replace(tokenLine, ""), tokenReference);
   const setup = requiredStep(preflight, /^uses: actions\/setup-node@[\da-f]{40}$/m);
   assert.equal(block(setup, "with"), "node-version: 22");
   const tag = requiredStep(preflight, /^id: tag$/m);
@@ -295,7 +366,7 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.equal(release.match(/release-assets\/release-notes\.md/g)?.length, 1);
 });
 
-test("[REL-004] 依存関係がない場合は全コマンドでインストール方法だけを示す", (t) => {
+function copyScript(t) {
   const cwd = tempDir(t);
   const script = join(cwd, "release-notes.mjs");
   copyFileSync(SCRIPT, script);
@@ -303,6 +374,25 @@ test("[REL-004] 依存関係がない場合は全コマンドでインストー�
   for (const file of ["cli.mjs", "notes.mjs"]) {
     copyFileSync(new URL("./lib/" + file, import.meta.url), join(cwd, "lib", file));
   }
+  return { cwd, script };
+}
+
+test("[REL-004] 依存関係の破損では元の例外を示す", (t) => {
+  const { cwd, script } = copyScript(t);
+  for (const name of ["micromark", "micromark-extension-gfm"]) {
+    const dir = join(cwd, "node_modules", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", main: "index.js" }));
+    writeFileSync(join(dir, "index.js"), name === "micromark" ? "export const broken = ;" : "");
+  }
+  const result = spawnSync(process.execPath, [script, "--preview"], { cwd, encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /SyntaxError/);
+  assert.doesNotMatch(result.stderr, /npm install/);
+});
+
+test("[REL-004] 依存関係がない場合は全コマンドでインストール方法だけを示す", (t) => {
+  const { cwd, script } = copyScript(t);
   for (const args of [["--preview"], ["--check-pr"], ["--output", "notes.md"]]) {
     const result = spawnSync(process.execPath, [script, ...args], {
       cwd, encoding: "utf8", env: { ...process.env, PATH: cwd, GITHUB_ACTIONS: "" },
