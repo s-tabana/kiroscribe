@@ -1,11 +1,12 @@
 // ブラウザを起動しない、通知の読み方と後始末のテスト。
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { cleanupAll } from "../lib/driver-cleanup.mjs";
 import {
   HOST_NAME,
   HOST_SOURCE,
@@ -18,6 +19,7 @@ import {
   parseLog,
   removeWorkDir,
   signalProblems,
+  startChromium,
 } from "./harness.mjs";
 
 const version = "0.5.1";
@@ -108,3 +110,115 @@ test("作業フォルダは、停止が失敗しても消える", async () => {
   assert.equal(called, true);
   assert.equal(fs.existsSync(dir), false);
 });
+
+async function mockChromium(t, { pid, failClose = false } = {}) {
+  const mkdtemp = fs.mkdtempSync;
+  t.mock.method(fs, "mkdtempSync", (prefix) => mkdtemp(path.join(os.tmpdir(), path.basename(prefix))));
+  const kill = t.mock.method(process, "kill", () => true);
+  let connected = true;
+  const browser = { isConnected: t.mock.fn(() => connected) };
+  if (pid) browser.process = () => ({ pid });
+  const close = t.mock.fn(async () => {
+    if (failClose) throw new Error("終了失敗");
+    connected = false;
+  });
+  const launchPersistentContext = t.mock.fn(async () => ({ browser: () => browser, on() {}, close }));
+  const session = await startChromium({ launchPersistentContext });
+  t.mock.method(globalThis, "setTimeout", (resolve) => queueMicrotask(resolve));
+  t.after(cleanupAll);
+  await session.open();
+  const [, options] = launchPersistentContext.mock.calls[0].arguments;
+  return { session, options, kill, close, browser };
+}
+
+async function interruptDuringDeletion(t, { session, kill, browser }) {
+  const counts = () => [browser.isConnected.mock.callCount(), kill.mock.callCount()];
+  let before;
+  const remove = fs.rmSync;
+  const deletion = t.mock.method(fs, "rmSync", (...args) => {
+    before ??= counts();
+    cleanupAll();
+    remove(...args);
+  });
+  await session.dispose();
+  assert.ok(deletion.mock.callCount() > 0);
+  assert.deepEqual(counts(), before, "削除中の中断で停止処理を繰り返しました");
+  return before;
+}
+
+test("Chromium の信号処理を無効にし、通常終了で閉じた後は中断処理を解除する", async (t) => {
+  const chromium = await mockChromium(t);
+  const { options, kill, close, browser } = chromium;
+  assert.deepEqual(await interruptDuringDeletion(t, chromium), [1, 0]);
+  assert.equal(options.handleSIGINT, false);
+  assert.equal(options.handleSIGTERM, false);
+  assert.equal(options.handleSIGHUP, false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(browser.isConnected.mock.callCount(), 1);
+  assert.equal(browser.isConnected.mock.calls[0].result, false);
+  assert.equal(kill.mock.callCount(), 0);
+});
+
+test("Chromium の中断処理は接続中のコンテキストを1回だけ閉じる", async (t) => {
+  const { session, kill, close, browser } = await mockChromium(t);
+  try {
+    cleanupAll();
+    cleanupAll();
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(browser.isConnected.mock.calls[0].result, true);
+    assert.equal(browser.isConnected(), false);
+  } finally {
+    await session.dispose();
+  }
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(kill.mock.callCount(), 0);
+});
+
+test("模擬 PID がある Chromium の終了失敗後、一時フォルダの削除中に中断しても再度停止しない", async (t) => {
+  const chromium = await mockChromium(t, { pid: 8301, failClose: true });
+  assert.deepEqual(await interruptDuringDeletion(t, chromium), [1, 1]);
+  assert.deepEqual(chromium.kill.mock.calls.map((call) => call.arguments), [[8301, "SIGKILL"]]);
+});
+
+test("Chromium の終了後も模擬 PID が取得できる場合に信号を送らない", async (t) => {
+  const chromium = await mockChromium(t, { pid: 8301 });
+  assert.deepEqual(await interruptDuringDeletion(t, chromium), [1, 0]);
+  assert.equal(chromium.browser.isConnected.mock.calls[0].result, false);
+});
+
+if (process.platform === "linux") {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    test(`${signal} で Chromium の非同期の終了要求を待ち、同じ信号で終了する`, (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "interrupt-"));
+      t.after(() => removeWorkDir(dir));
+      const env = { ...process.env, TEST_DIR: dir, SIGNAL: signal };
+      delete env.NODE_TEST_CONTEXT;
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        import fs from "node:fs";
+        import path from "node:path";
+        import { setImmediate } from "node:timers/promises";
+        import { startChromium } from "./harness.mjs";
+        const mkdtemp = fs.mkdtempSync;
+        fs.mkdtempSync = (prefix) => mkdtemp(path.join(process.env.TEST_DIR, path.basename(prefix)));
+        const session = await startChromium({
+          launchPersistentContext: async () => ({
+            browser: () => ({ isConnected: () => true }),
+            on() {},
+            async close() {
+              fs.writeSync(1, "開始");
+              await setImmediate();
+              fs.writeSync(1, "終了要求");
+              await setImmediate();
+              fs.writeSync(1, "応答");
+            },
+          }),
+        });
+        await session.open();
+        setInterval(() => {}, 1000);
+        process.kill(process.pid, process.env.SIGNAL);
+      `], { cwd: import.meta.dirname, env, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
+      assert.equal(result.signal, signal, result.stderr);
+      assert.equal(result.stdout, "開始終了要求応答");
+    });
+  }
+}

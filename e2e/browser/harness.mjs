@@ -606,16 +606,21 @@ export async function startChromium(chromium) {
   writeJson(path.join(userData, "NativeMessagingHosts", `${HOST_NAME}.json`), manifest);
 
   let context = null;
-  let browserPid = null;
+  let closing;
   const notes = [];
-  const unregister = onTestExit(() => {
-    if (browserPid === null) return;
-    try {
-      process.kill(browserPid, "SIGKILL");
-    } catch {
-      // 終了済み
-    }
-  });
+  function closeContext() {
+    closing ??= context.close().catch(() => {});
+    return closing;
+  }
+  function stopChromium() {
+    const browser = context?.browser();
+    if (!browser?.isConnected()) return;
+    // Playwright の Browser は PID を公開しない。中断時は終了を要求する。
+    const proc = typeof browser.process === "function" ? browser.process() : browser.process;
+    if (proc?.pid) process.kill(proc.pid, "SIGKILL");
+    else return closeContext();
+  }
+  const unregister = onTestExit(stopChromium);
 
   const session = {
     logPath,
@@ -641,9 +646,6 @@ export async function startChromium(chromium) {
           "--ignore-certificate-errors",
         ],
       });
-      const browser = context.browser();
-      const proc = typeof browser?.process === "function" ? browser.process() : browser?.process;
-      browserPid = proc?.pid ?? null;
       const remember = (text) => {
         notes.push(redact(text));
         if (notes.length > 20) notes.shift();
@@ -685,25 +687,16 @@ export async function startChromium(chromium) {
       await this.page.close();
     },
     async dispose() {
-      try {
-        await disposeAll(dir, [
-          async () => {
-            if (!context) return;
-            await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
-          },
-          async () => {
-            if (browserPid === null) return;
-            try {
-              process.kill(browserPid, "SIGKILL");
-            } catch {
-              // 終了済み
-            }
-          },
-          async () => removeWorkDir(tmp),
-        ]);
-      } finally {
-        unregister();
-      }
+      await disposeAll(dir, [
+        async () => {
+          if (!context) return;
+          await Promise.race([closeContext(), sleep(5_000)]);
+        },
+        () => {
+          if (unregister()) stopChromium();
+        },
+        async () => removeWorkDir(tmp),
+      ]);
     },
     browserNote() {
       return notes.join("\n");
