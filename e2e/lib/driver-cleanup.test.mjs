@@ -27,8 +27,17 @@ function killRemaining(pid) {
 }
 
 async function stopped(pids) {
-  for (let i = 0; i < 50 && pids.some(alive); i++) await delay(20);
-  assert.deepEqual(pids.filter(alive), []);
+  // 終了中に /proc の状態が変わるので、連続する2回の読み取りで停止を確かめる。
+  let remaining = pids.filter(alive);
+  let previous;
+  for (let i = 0; i < 50; i++) {
+    await delay(20);
+    previous = remaining;
+    remaining = pids.filter(alive);
+    if (!previous.length && !remaining.length) break;
+  }
+  assert.deepEqual(previous, []);
+  assert.deepEqual(remaining, []);
 }
 
 async function launch(t, options = {}, args = []) {

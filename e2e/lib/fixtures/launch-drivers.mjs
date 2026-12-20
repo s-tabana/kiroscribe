@@ -1,7 +1,7 @@
 // 中断時の終了状態を親プロセスから調べる。
 import fs from "node:fs";
 import path from "node:path";
-import { App, Workspace } from "../app.mjs";
+import { App, Workspace, writeFileAtomic } from "../app.mjs";
 import { startFirefox } from "../../browser/harness.mjs";
 
 const dir = process.env.DRIVER_DIR;
@@ -22,14 +22,14 @@ globalThis.fetch = async (url, init) => {
 
 const app = await App.launch(new Workspace(dir), { waitForMain: process.env.FAIL_AT === "window" }).catch((error) => {
   if (!process.env.FAIL_AT || !error.message.includes("起動失敗")) throw error;
-  fs.writeFileSync(path.join(dir, "failed"), String(process.pid));
+  writeFileAtomic(path.join(dir, "failed"), String(process.pid));
   setInterval(() => {}, 1000);
   return new Promise(() => {});
 });
 active = "firefox";
 const firefox = await startFirefox({ binary: "firefox", driver });
 await firefox.open();
-fs.writeFileSync(path.join(dir, "ready"), String(process.pid));
+writeFileAtomic(path.join(dir, "ready"), String(process.pid));
 if (process.env.STOP_DRIVERS) {
   active = "app";
   await app.stop();
