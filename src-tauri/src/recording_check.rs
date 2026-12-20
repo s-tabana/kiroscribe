@@ -6,7 +6,7 @@ use std::time::Duration;
 use kiroscribe_core::debug_log::{LogEvent, RecordingCheckAction, SafeNoteId};
 use kiroscribe_core::meetings::MeetingApp;
 use kiroscribe_core::recording_check::CheckAction;
-use kiroscribe_core::time::now_ms;
+use kiroscribe_core::time::Moment;
 use tauri::Manager;
 
 use crate::background::{
@@ -28,7 +28,7 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(TICK).await;
-            tick_with_clock(&app, now_ms).await;
+            tick_with_clock(&app, Moment::now).await;
         }
     });
 }
@@ -45,10 +45,10 @@ fn note_title(app: &AppHandle, note_id: &str) -> String {
 /// 確認を出す・取り下げる・止め始めるのは、録音のロックの中で行う（その間に止めた・答えた録音を取り違えないように）。
 #[cfg(all(test, feature = "e2e"))]
 pub(crate) async fn tick(app: &AppHandle, now_ms: i64) {
-    tick_with_clock(app, || now_ms).await;
+    tick_with_clock(app, || Moment::simulated(now_ms, now_ms)).await;
 }
 
-async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> i64) {
+pub(crate) async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> Moment) {
     let meeting_detected = app.state::<MeetingState>().current_meeting().is_some();
     let on_step = |step: &CheckStep| match step.action {
         CheckAction::Ask(_) => ask(app, step),

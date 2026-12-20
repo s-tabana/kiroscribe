@@ -31,8 +31,8 @@ pub fn open(data_dir: &Path) -> Option<DebugLog> {
 }
 
 /// 起動時に「詳しい記録」の期限と残り時間を復元する。
-pub fn restore_verbose(log: &DebugLog, db: &Database, now_ms: i64) {
-    let _ = log.restore_verbose(db, now_ms);
+pub fn restore_verbose(log: &DebugLog, db: &Database, now: kiroscribe_core::time::Moment) {
+    let _ = log.restore_verbose(db, now);
 }
 
 /// 会議の検出と同じ間隔で残り時間を保存する。
@@ -49,9 +49,9 @@ fn record_log(app: &AppHandle, log: &DebugLog, event: LogEvent) {
     let exiting = matches!(event, LogEvent::AppExit { .. });
     let expired = log.record_and_check_expiry(event);
     if exiting {
-        // 通常終了と更新による終了では、削除用のスレッドが動く前に終了することがある。
+        // 通常終了と更新による終了では、有効な期限の保存も同期的に行う。
         if let Some(state) = app.try_state::<AppState>() {
-            let _ = log.clear_expired(&state.db());
+            let _ = log.checkpoint_verbose(&state.db());
         }
     } else if expired {
         let app = app.clone();

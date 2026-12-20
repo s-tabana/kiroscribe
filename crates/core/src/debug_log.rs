@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::redact_api_keys;
-use crate::time::now_ms;
+use crate::time::{now_ms, Moment};
 
 mod verbose;
 use verbose::{at_ms, Verbose};
@@ -367,6 +367,7 @@ struct Writer {
 #[derive(Clone)]
 pub struct DebugLog {
     inner: Arc<DebugLogInner>,
+    clock: fn() -> Moment,
 }
 
 struct DebugLogInner {
@@ -401,9 +402,14 @@ impl DebugLog {
     /// `dir`（ふつうはアプリのデータ保存先の `logs/`）にログを書く。フォルダを作る。
     /// 古いファイルは、最初の 1 行を書くとき（と、日付が変わったとき）に消す。
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_clock(dir, Moment::now)
+    }
+
+    pub fn open_with_clock(dir: impl Into<PathBuf>, clock: fn() -> Moment) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self {
+            clock,
             inner: Arc::new(DebugLogInner {
                 dir,
                 writer: Mutex::new(Writer {
@@ -435,7 +441,8 @@ impl DebugLog {
     /// 書き込み順と時計を確認する順をそろえる。今回の書き込みで期限を過ぎた場合は true を返す。
     pub fn record_and_check_expiry(&self, event: LogEvent) -> bool {
         let mut writer = self.writer();
-        self.write_event(&mut writer, at_ms(now_ms()), event)
+        let now = (self.clock)();
+        self.write_event(&mut writer, at_ms(now.wall_ms), now, event)
     }
 
     /// パニックフックから呼ぶ書き込み。
@@ -477,13 +484,14 @@ impl DebugLog {
     /// `at` の日のファイルに 1 行書く。戻したなら、過ぎた期限を返す（同じ期限について 1 回だけ）。
     /// アプリを止めている間に期限が過ぎたときは、起動して期限を読み込んだあとに呼ぶ。
     pub fn expire_verbose_at<Tz: TimeZone>(&self, at: DateTime<Tz>) -> Option<i64> {
-        self.expire_verbose(&mut self.writer(), at.with_timezone(&Local))
+        let ms = at.timestamp_millis();
+        self.expire_verbose(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms))
     }
 
-    fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>) -> Option<i64> {
-        let now = at.timestamp_millis();
-        let until = writer.verbose.as_mut()?.observe(now);
-        if until > now {
+    fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment) -> Option<i64> {
+        let timer = writer.verbose.as_ref()?;
+        let until = timer.deadline(now);
+        if now.since(timer.end) < 0 {
             return None;
         }
         writer.verbose = None;
@@ -500,11 +508,12 @@ impl DebugLog {
 
     /// 指定時刻の出来事を書く。
     pub fn record_at<Tz: TimeZone>(&self, at: DateTime<Tz>, event: LogEvent) {
-        self.write_event(&mut self.writer(), at.with_timezone(&Local), event);
+        let ms = at.timestamp_millis();
+        self.write_event(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms), event);
     }
 
-    fn write_event(&self, writer: &mut Writer, at: DateTime<Local>, event: LogEvent) -> bool {
-        let expired = self.expire_verbose(writer, at).is_some();
+    fn write_event(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment, event: LogEvent) -> bool {
+        let expired = self.expire_verbose(writer, at, now).is_some();
         if event.level() != Level::Detail || writer.verbose.is_some() {
             let line = event.into_line(format_time(&at));
             self.append(writer, at, line);
@@ -1000,17 +1009,24 @@ mod tests {
         let until = start + VERBOSE_MS;
         log.set_verbose_until(Some(until));
         let mid = start + VERBOSE_MS / 2;
-        assert_eq!(log.verbose_until(mid), Some(until));
+        assert_eq!(log.verbose_until(Moment::simulated(mid, mid)), Some(until));
         let adjusted = until - rollback_ms;
-        let displayed = log.verbose_until(mid - rollback_ms);
-        assert!(log.verbose_until(adjusted - 1).is_some());
+        let displayed = log.verbose_until(Moment::simulated(mid - rollback_ms, mid));
+        assert!(log.verbose_until(Moment::simulated(adjusted - 1, until - 1)).is_some());
         let end = Local.timestamp_millis_opt(adjusted).unwrap();
-        assert_eq!(log.expire_verbose_at(end), Some(adjusted));
+        assert_eq!(log.expire_verbose(&mut log.writer(), end, Moment::simulated(adjusted, until)), Some(adjusted));
         assert_eq!(displayed, Some(adjusted));
-        assert_eq!(log.verbose_until(adjusted), None);
+        assert_eq!(log.verbose_until(Moment::simulated(adjusted, until)), None);
         let events = lines(&dir.path().join(file_name(end.date_naive())));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].fields["until"], format_ms(adjusted));
+
+        log.set_verbose_until(Some(adjusted));
+        assert_eq!(
+            log.expire_verbose_at(end - chrono::Duration::milliseconds(1)),
+            None
+        );
+        assert_eq!(log.expire_verbose_at(end), Some(adjusted));
     }
 
     // [LOG-010]
@@ -1061,7 +1077,7 @@ mod tests {
             },
         );
 
-        assert_eq!(log.verbose_until(after_deadline.timestamp_millis()), None);
+        assert_eq!(log.verbose_until(Moment::simulated(after_deadline.timestamp_millis(), after_deadline.timestamp_millis())), None);
         assert_eq!(log.take_expired(), Some(until));
         assert_eq!(log.take_expired(), None);
         assert_eq!(
@@ -1086,7 +1102,7 @@ mod tests {
         log.set_verbose_until(Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), None);
-        assert_eq!(log.verbose_until(today.timestamp_millis()), None);
+        assert_eq!(log.verbose_until(Moment::simulated(today.timestamp_millis(), today.timestamp_millis())), None);
 
         log.record_at(
             today,
