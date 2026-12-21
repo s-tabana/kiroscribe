@@ -31,7 +31,7 @@ pub const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 /// 変更の知らせが途切れずに届き続けても、最初の知らせからこの時間がたったら反映する。
 pub const MAX_CHANGE_DELAY: Duration = Duration::from_secs(10);
-/// 索引の書き込みや消去を再試行する間隔。
+/// 索引の読み書きや消去を再試行する間隔。
 pub const PURGE_RETRY: Duration = Duration::from_secs(60);
 
 /// 見直しの間隔。
@@ -41,7 +41,7 @@ pub struct Intervals {
     pub poll: Duration,
     /// 見張っているフォルダそのものがあるかを確かめる間隔
     pub root_check: Duration,
-    /// 索引の書き込みや消去を再試行する間隔
+    /// 索引の読み書きや消去を再試行する間隔
     pub purge_retry: Duration,
 }
 
@@ -432,6 +432,8 @@ impl Worker {
             last_purge: Instant::now(),
             changes: 0,
             incomplete: HashMap::new(),
+            scan_retry: BTreeSet::new(),
+            count_retry: false,
             unverified: HashSet::new(),
             last_retry: Instant::now(),
             last_note_retry: Instant::now(),
@@ -852,6 +854,10 @@ struct Worker {
     changes: u64,
     /// 中を読めなかったフォルダがあり、調べ切れていないフォルダ（見直しの間隔で調べ直す）
     incomplete: HashMap<PathBuf, FileId>,
+    /// 索引の既存行を読めなかったフォルダだけを再走査する。
+    scan_retry: BTreeSet<PathBuf>,
+    /// 件数の集計に失敗した場合は、変更の通知がなくても数え直す。
+    count_retry: bool,
     /// 出どころを確かめられない行を消せなかったフォルダ（検索には出さず、消し直す間隔で消し直す。
     /// 起動し直したあとは、索引の記録から同じことが分かる）
     unverified: HashSet<PathBuf>,
@@ -998,6 +1004,7 @@ impl Worker {
         let mut watch_failed = false;
         let mut file_retries = VecDeque::new();
         let mut retried_files_changed = false;
+        let mut last_read_retry = Instant::now();
         // 最後に変更の知らせを受けた時刻（知らせが途切れて CHANGE_DEBOUNCE たったら反映する）
         let mut last_change = Instant::now();
         loop {
@@ -1005,6 +1012,7 @@ impl Worker {
                 None if self.erasure == Erasure::Pending
                     || !self.unverified.is_empty()
                     || self.suspended
+                    || self.count_retry || !self.scan_retry.is_empty()
                     || self.notes_need_retry()
                     || !self.deferred_folders.is_empty()
                     || !self.shared.lock().unwrap().file_retry.is_empty()
@@ -1124,6 +1132,7 @@ impl Worker {
                 // 消せたフォルダは、一覧にあれば、すべて読み直す（消せなかったフォルダは、また消し直す）
                 self.last_retry = Instant::now();
                 let (was_suspended, was_rescanning) = (self.suspended, self.rescan);
+                let changes = self.changes;
                 let mut erased = BTreeSet::new();
                 for folder in std::mem::take(&mut self.unverified) {
                     if self.erase_folder(&folder) {
@@ -1134,7 +1143,7 @@ impl Worker {
                 if stopped {
                     self.emit(self.handled_generation, IndexState::Ready, (0, 0), true, None);
                 }
-                self.apply_changes(erased);
+                self.apply_changes_since(erased, changes);
             }
             if self.enabled() && self.last_root_check.elapsed() >= self.intervals.root_check {
                 self.last_root_check = Instant::now();
@@ -1147,6 +1156,19 @@ impl Worker {
                 self.apply_changes(folders);
             }
             let handled_generation = self.handled_generation;
+            if (self.count_retry || !self.scan_retry.is_empty())
+                && last_read_retry.elapsed() >= self.intervals.purge_retry
+                && self.enabled_generation() == Some(handled_generation)
+            {
+                // 再走査の完了通知でも全件を数え直す。
+                if self.scan_retry.is_empty() {
+                    self.emit_changed_counts(handled_generation, None);
+                } else {
+                    let folders = std::mem::take(&mut self.scan_retry);
+                    self.apply_changes(folders);
+                }
+                last_read_retry = Instant::now();
+            }
             if file_retries.is_empty() && self.last_file_retry.elapsed() >= self.intervals.purge_retry {
                 file_retries = self.files_to_retry(handled_generation);
                 if !self.deferred_folders.is_empty() && !self.suspended && self.enabled_generation() == Some(handled_generation) {
@@ -1291,6 +1313,9 @@ impl Worker {
     }
 
     fn handle_queued(&mut self, generation: u64, command: Command) {
+        // 新しい命令で全件を走査するか、索引を消す。
+        self.scan_retry.clear();
+        self.count_retry = false;
         self.handled_generation = generation;
         let release = matches!(command, Command::Disable | Command::Rebuild);
         let build = self.prepare(generation, command);
@@ -2143,9 +2168,14 @@ impl Worker {
         } else {
             self.truncated.remove(root);
         }
-        *total += walked.files.len();
         let Some(index) = self.index.as_ref() else { return true };
-        let known = index.known_files(root).unwrap_or_default();
+        let Ok(known) = index.known_files(root) else {
+            // 削除を判定できないので、次の走査でディスクと索引の両方を読み直す。
+            self.scan_retry.insert(root.to_path_buf());
+            return true;
+        };
+        self.scan_retry.remove(root);
+        *total += walked.files.len();
         let failed = self.shared.lock().unwrap().file_retry.get(root).cloned().unwrap_or_default();
         let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
         // 中を読めなかったフォルダのファイルは、消えたとみなさない（読めるようになったら調べ直す）
@@ -2256,6 +2286,11 @@ impl Worker {
 
     /// 見張りの知らせ・見直しで届いたパスを、それを含むフォルダごとに反映する。
     fn apply_changes(&mut self, changed: BTreeSet<PathBuf>) {
+        self.apply_changes_since(changed, self.changes);
+    }
+
+    /// 再試行で削除した行も、今回の更新に含める。
+    fn apply_changes_since(&mut self, changed: BTreeSet<PathBuf>, changes: u64) {
         if changed.is_empty() {
             return;
         }
@@ -2272,6 +2307,10 @@ impl Worker {
             }
         }
         if roots.is_empty() {
+            // 取り外したフォルダだけを削除した場合は、再走査なしで完了を知らせる。
+            if self.changes != changes {
+                self.emit(generation, IndexState::Ready, (0, 0), true, Some(now_ms()));
+            }
             return;
         }
         // ノートの処理が先に索引を開いた場合も、資料の変更を反映する前に登録を照合する。
@@ -2282,7 +2321,6 @@ impl Worker {
             }
         }
         let (mut done, mut total) = (0, 0);
-        let changes = self.changes;
         // 戻ったフォルダは、調べ始める前に見張る（調べているあいだの変更も、知らせで反映する）。
         // 見張れるようになったフォルダは、見張っていないあいだの変更を拾うため、すべて調べ直す
         let rewatched = self.rewatch();
@@ -2724,22 +2762,22 @@ impl Worker {
     /// 検索を止めている間は全行を 0 件とし、検索から外したフォルダも数えない。
     /// 復帰や選び直しの後は、走査が完了するまで以前の件数を表示しない。
     /// 不在の間は索引の件数を保つ。上限を超えた行も、実体が変わっていなければそのまま数える。
-    fn folder_count(&self, root: &Path, index: Option<&SearchIndex>) -> usize {
+    fn folder_count(&self, root: &Path, index: Option<&SearchIndex>) -> Option<usize> {
         if self.suspended {
-            return 0;
+            return Some(0);
         }
-        let Some(index) = index else { return 0 };
+        let Some(index) = index else { return Some(0) };
         let shared = self.shared.lock().unwrap();
         if shared.hidden_folders.contains(root) || self.deferred_folders.contains(root) {
-            return 0;
+            return Some(0);
         }
         if self.awaiting_scan.contains(root) && !self.missing.contains(root) {
-            return 0;
+            return Some(0);
         }
         let retry = shared.file_retry.get(root).cloned();
         drop(shared);
         let excluded = retry.iter().flatten().map(PathBuf::as_path);
-        index.count_folder_excluding(root, excluded).unwrap_or(0)
+        index.count_folder_excluding(root, excluded).ok()
     }
 
     /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
@@ -2769,27 +2807,37 @@ impl Worker {
             self.open_file_index();
         }
         let index = if enabled { self.index.as_ref() } else { None };
-        let rows: Vec<FolderStatus> = folders
-            .iter()
-            .map(|folder| {
-                let root = Path::new(&folder.path);
-                FolderStatus {
-                    path: folder.path.clone(),
-                    no_content: folder.no_content,
-                    files: self.folder_count(root, index),
-                    missing: enabled && self.missing.contains(root),
-                    // 復帰後の上限超過は、新しい件数と一緒に知らせる。
-                    truncated: enabled && self.truncated.contains_key(root) && !self.awaiting_scan.contains(root),
-                    unconfirmed: folder.place.is_none() || (enabled && self.unplaced.contains(root)),
+        let mut count_retry = false;
+        let mut rows = Vec::with_capacity(folders.len());
+        for folder in &folders {
+            let root = Path::new(&folder.path);
+            let files = match self.folder_count(root, index) {
+                Some(files) => files,
+                None => {
+                    // 集計できるまで前の件数を保つ。登録が外れた行は通知しない。
+                    count_retry = true;
+                    let shared = self.shared.lock().unwrap();
+                    let Some(previous) = shared.status.folders.iter().find(|row| row.path == folder.path) else { return };
+                    previous.files
                 }
-            })
-            .collect();
+            };
+            rows.push(FolderStatus {
+                path: folder.path.clone(),
+                no_content: folder.no_content,
+                files,
+                missing: enabled && self.missing.contains(root),
+                // 復帰後の上限超過は、新しい件数と一緒に知らせる。
+                truncated: enabled && self.truncated.contains_key(root) && !self.awaiting_scan.contains(root),
+                unconfirmed: folder.place.is_none() || (enabled && self.unplaced.contains(root)),
+            });
+        }
         let _order = self.order.lock().unwrap();
         let status = {
             let mut shared = self.shared.lock().unwrap();
             if !current(&shared) {
                 return;
             }
+            self.count_retry = count_retry;
             // 同じ世代の行は登録順に並ぶ。まだ表示していない行は初回の通知に任せる。
             if counts_only && !rows.iter().zip(&shared.status.folders).any(|(row, prior)| {
                 row.files != prior.files || row.missing != prior.missing
