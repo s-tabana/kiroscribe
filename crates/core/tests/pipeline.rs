@@ -1,6 +1,8 @@
 //! 録音パイプライン全体の結合テスト:
 //! 音声 → 処理スレッド（16kHz 化・区切り・WAV 化）→ 文字起こしワーカー → OpenAI 互換の HTTP サーバー → 結果
 
+#[path = "support/probe.rs"]
+mod probe;
 #[path = "support/requests.rs"]
 mod requests;
 
@@ -71,6 +73,7 @@ async fn audio_flows_through_to_transcripts() {
         .respond_with(Flaky(AtomicUsize::new(0)))
         .mount(&server)
         .await;
+    probe::send(&server).await;
 
     let clock_ms = Arc::new(AtomicI64::new(T0));
     let sink = Arc::new(Collect::default());

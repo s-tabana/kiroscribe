@@ -44,6 +44,9 @@ pub use db::Database;
 pub use error::{CoreError, Result};
 
 #[cfg(test)]
+#[path = "../tests/support/probe.rs"]
+mod probe;
+#[cfg(test)]
 #[path = "../tests/support/requests.rs"]
 mod requests;
 #[cfg(test)]
