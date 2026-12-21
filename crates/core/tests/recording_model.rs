@@ -44,7 +44,7 @@ fn prop_config() -> ProptestConfig {
     config
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Join,
     JoinAndRotate,
@@ -156,6 +156,45 @@ fn row_time(wall: i64, index: usize) -> i64 {
 }
 
 impl Model {
+    // 同じ操作を複数含めて参加・退出と待機の確率を上げる。
+    fn choices(s: &Self) -> Vec<Action> {
+        let mut choices = vec![
+            Join,
+            Join,
+            JoinAndRotate,
+            Leave,
+            Leave,
+            LeaveWithCapture,
+            PeerJoin,
+            PeerJoinWithoutState,
+            PeerLeave,
+            ToggleMic,
+            TestMic,
+            CaptureReadFailed,
+            RestartSlack,
+            SilentRestart,
+            RestartKiroscribe,
+            Rotate,
+            Hide,
+            Restore,
+            Back(3_000),
+            Forward,
+            Wait,
+            Wait,
+        ];
+        // MTG-050。共有ログで参加し、専用ログで退出する順序も重点的に試す。
+        if s.joined && s.joined_in_gap {
+            if s.hidden() {
+                choices.extend([Restore, Restore]);
+            } else {
+                choices.extend([LeaveWithCapture, LeaveWithCapture]);
+            }
+        }
+        choices.extend([Back(30_000), Back(600_000)]);
+        choices.retain(|op| Self::preconditions(s, op));
+        choices
+    }
+
     fn hidden(&self) -> bool {
         self.hidden_since.is_some()
     }
@@ -239,43 +278,11 @@ impl ReferenceStateMachine for Model {
         Just(Self::default()).boxed()
     }
 
-    // 同じ操作を複数含めて参加・退出と待機の確率を上げる。
     fn transitions(s: &Self) -> BoxedStrategy<Action> {
-        let mut choices = vec![
-            Join,
-            Join,
-            JoinAndRotate,
-            Leave,
-            Leave,
-            LeaveWithCapture,
-            PeerJoin,
-            PeerJoinWithoutState,
-            PeerLeave,
-            ToggleMic,
-            TestMic,
-            CaptureReadFailed,
-            RestartSlack,
-            SilentRestart,
-            RestartKiroscribe,
-            Rotate,
-            Hide,
-            Restore,
-            Back(3_000),
-            Forward,
-            Wait,
-            Wait,
-        ];
-        // MTG-050。共有ログで参加し、専用ログで退出する順序も重点的に試す。
-        if s.joined && s.joined_in_gap {
-            if s.hidden() {
-                choices.extend([Restore, Restore]);
-            } else {
-                choices.extend([LeaveWithCapture, LeaveWithCapture]);
-            }
-        }
-        choices.retain(|op| Self::preconditions(s, op));
         // 操作の種類には大小がない。逐次テストの縮小では操作を列から取り除く。
-        proptest::sample::select(choices).no_shrink().boxed()
+        proptest::sample::select(Self::choices(s))
+            .no_shrink()
+            .boxed()
     }
 
     fn preconditions(s: &Self, op: &Action) -> bool {
@@ -456,8 +463,16 @@ impl ReferenceStateMachine for Model {
             RestartKiroscribe => {
                 s.restarted_in_gap = hidden.then_some(s.elapsed);
                 if s.joined {
+                    // MTG-050。起動時刻と同じ状態は、ディスクから再取得できない。
+                    for log in [&mut s.store, &mut s.shared] {
+                        if log.disk_started_wall <= s.restarted_at {
+                            log.started = None;
+                        }
+                        if log.disk_join_wall <= s.restarted_at {
+                            log.join = None;
+                        }
+                    }
                     // MTG-050・051。初回に共有期間が分からないときは専用ログを使う。
-                    // 参加を読めない間も、退出後の誤開始と参加中の停止は調べる。
                     let log = if hidden { &s.shared } else { &s.store };
                     s.unknown_state = !log.has_state();
                     s.readable_since = log.readable().then_some(s.elapsed);
@@ -490,6 +505,7 @@ struct Desktop {
     tracker: MeetingTracker,
     wall: i64,
     recording: bool,
+    read_delay: Option<i64>,
 }
 
 fn stamp(file: &fs::File, ms: i64) {
@@ -530,6 +546,7 @@ impl Desktop {
             tracker: MeetingTracker::default(),
             wall,
             recording: false,
+            read_delay: None,
         };
         pc.poll(&Model::default(), Wait);
         pc
@@ -611,11 +628,15 @@ impl Desktop {
         let active = self
             .tracker
             .slack_capture_active_live(obs.capture.as_ref(), now);
-        obs.slack = Some(
+        let mic = slack_mic_in_use(&obs, None);
+        let update = if let Some(delay) = self.read_delay {
             self.watcher
-                .poll_with_processes_live(now, slack_mic_in_use(&obs, None), &[process], active)
-                .view,
-        );
+                .poll_snapshot(now, mic, Some(&[process]), active, || now.offset(delay))
+        } else {
+            self.watcher
+                .poll_with_processes_live(now, mic, &[process], active)
+        };
+        obs.slack = Some(update.view);
         match self.tracker.observe_live(&obs, None, now) {
             Some(MeetingEvent::Started {
                 app: MeetingApp::SlackHuddle,
@@ -683,6 +704,17 @@ prop_state_machine! {
 proptest! {
     #![proptest_config(prop_config())]
     #[test]
+    fn clock_rollback_near_restore(waits in 0..=10usize, offset in 0..1_000i64,
+        end in prop::sample::select(vec![RestartSlack, Leave])) {
+        // 復帰直前の確認間隔に、補正前の参加時刻が重なるようにする。
+        let rollback = 10_000 + POLL * waits as i64 + offset;
+        let mut actions = vec![Join, Hide, end, RestartKiroscribe, Back(rollback)];
+        actions.extend(std::iter::repeat_n(Wait, waits));
+        actions.push(Restore);
+        replay(&actions);
+    }
+
+    #[test]
     fn clock_change_during_grace(waits in 0..9usize, change in prop_oneof![
         (3_000..=60_000i64).prop_map(Back), Just(Forward),
     ]) {
@@ -717,7 +749,10 @@ fn leave_in_other_log_with_lingering_capture() {
 fn replay_generated(actions: &[Action]) {
     let mut model = Model::default();
     for op in actions {
-        assert!(Model::preconditions(&model, op), "生成できない操作 {op:?}");
+        assert!(
+            Model::choices(&model).contains(op),
+            "生成できない操作 {op:?}"
+        );
         model = Model::apply(model, op);
     }
     replay(actions);
@@ -1206,4 +1241,265 @@ fn only_reversed_records_still_on_disk_block_restart() {
         model = Model::apply(model, &op);
     }
     assert!(Model::preconditions(&model, &RestartKiroscribe));
+}
+
+#[test]
+fn rollback_just_before_restore() {
+    for end in [RestartSlack, Leave] {
+        for (ms, waits) in [(10_500, 0), (30_000, 10)] {
+            let mut actions = vec![Join, Hide, end, RestartKiroscribe, Back(ms)];
+            actions.extend(std::iter::repeat_n(Wait, waits));
+            actions.push(Restore);
+            if ms == 30_000 {
+                replay_generated(&actions);
+            } else {
+                replay(&actions);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_join_before_restart_does_not_resume_after_restore() {
+    replay_generated(&[
+        Wait,
+        JoinAndRotate,
+        Hide,
+        RestartSlack,
+        RestartSlack,
+        RestartKiroscribe,
+        RestartKiroscribe,
+        Wait,
+        Wait,
+        RestartSlack,
+        Wait,
+        PeerLeave,
+        PeerJoinWithoutState,
+        Wait,
+        Back(30_000),
+        PeerLeave,
+        Restore,
+    ]);
+}
+
+#[test]
+fn startup_rows_straddle_future_threshold() {
+    replay(&[Join, SilentRestart, Back(7_300), RestartKiroscribe, Forward]);
+}
+
+#[test]
+fn shared_exit_before_rollback_and_restart() {
+    replay_generated(&[Join, Hide, Leave, Back(30_000), RestartKiroscribe, Restore]);
+    replay_generated(&[Join, Hide, Leave, Back(30_000), Restore, RestartKiroscribe]);
+}
+
+#[test]
+fn listen_after_long_gap() {
+    let mut actions = vec![Hide];
+    actions.extend([Wait; 10]);
+    actions.extend([Restore, Join, Wait, Wait, Hide, ToggleMic, Wait]);
+    replay_generated(&actions);
+}
+
+#[test]
+fn restart_with_delayed_first_read() {
+    for delay in [0, 1] {
+        let mut pc = Desktop::new();
+        pc.read_delay = Some(delay);
+        let mut s = Model::default();
+        for op in [
+            Join,
+            Leave,
+            PeerJoin,
+            Hide,
+            Join,
+            Restore,
+            PeerJoinWithoutState,
+            RestartKiroscribe,
+            Wait,
+            Wait,
+        ] {
+            s = Model::apply(s, &op);
+            pc.step(&s, op);
+        }
+        assert!(pc.recording);
+    }
+}
+
+#[test]
+fn peer_leave_after_state_at_launch() {
+    replay_generated(&[
+        RestartSlack,
+        Back(3_000),
+        Back(3_000),
+        Join,
+        RestartKiroscribe,
+        PeerLeave,
+    ]);
+}
+
+#[test]
+fn listening_after_restart_with_a_future_launch() {
+    replay(&[
+        Rotate,
+        PeerLeave,
+        Join,
+        PeerLeave,
+        Leave,
+        Hide,
+        Back(7_400),
+        RestartSlack,
+        PeerJoin,
+        Join,
+        Leave,
+        Back(30_000),
+        Back(7_400),
+        RestartKiroscribe,
+        Back(4_100),
+        Wait,
+        PeerLeave,
+        Join,
+        Rotate,
+        Wait,
+        PeerLeave,
+        ToggleMic,
+        PeerJoinWithoutState,
+    ]);
+}
+
+#[test]
+fn exit_during_search_after_rollback() {
+    replay_generated(&[
+        RestartSlack,
+        Join,
+        LeaveWithCapture,
+        Join,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Back(30_000),
+        PeerLeave,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn exit_after_rejoining_in_a_restored_log() {
+    replay_generated(&[
+        RestartSlack,
+        Hide,
+        RestartKiroscribe,
+        Back(600_000),
+        Restore,
+        Join,
+        PeerLeave,
+        Wait,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn relaunch_before_rotated_file_returns() {
+    replay_generated(&[
+        Join,
+        SilentRestart,
+        CaptureReadFailed,
+        CaptureReadFailed,
+        SilentRestart,
+        Rotate,
+        Hide,
+        CaptureReadFailed,
+        PeerLeave,
+        Back(30_000),
+        RestartKiroscribe,
+        SilentRestart,
+        CaptureReadFailed,
+        Wait,
+        PeerLeave,
+    ]);
+}
+
+#[test]
+fn shared_join_after_store_exit_in_initial_files() {
+    replay_generated(&[
+        JoinAndRotate,
+        Leave,
+        JoinAndRotate,
+        Leave,
+        Wait,
+        Wait,
+        CaptureReadFailed,
+        Forward,
+        RestartKiroscribe,
+        Hide,
+        Join,
+        PeerLeave,
+        Back(30_000),
+        CaptureReadFailed,
+        ToggleMic,
+        Wait,
+        Back(30_000),
+        RestartKiroscribe,
+    ]);
+}
+
+#[test]
+fn mic_confirmation_continues_across_shared_rotation() {
+    let mut pc = Desktop::new();
+    let mut s = Model::default();
+    for op in [
+        PeerJoin,
+        PeerJoin,
+        Hide,
+        SilentRestart,
+        SilentRestart,
+        Back(3_000),
+        Back(5_800),
+        PeerJoinWithoutState,
+        Rotate,
+        Join,
+        Back(5_800),
+        Back(600_000),
+        PeerJoinWithoutState,
+        Back(600_000),
+        PeerLeave,
+        Back(7_400),
+        Wait,
+        RestartKiroscribe,
+        Forward,
+        Rotate,
+        Back(5_800),
+        SilentRestart,
+        Wait,
+        Back(4_100),
+    ] {
+        s = Model::apply(s, &op);
+        pc.step(&s, op);
+        if s.elapsed == 40_000 {
+            assert!(pc.recording);
+        }
+    }
+    Desktop::teardown(pc, s);
+}
+
+#[test]
+fn peer_leave_after_restart_does_not_revive_an_absent_join() {
+    replay(&[
+        RestartKiroscribe,
+        JoinAndRotate,
+        Back(3_000),
+        Wait,
+        Leave,
+        Join,
+        ToggleMic,
+        Hide,
+        SilentRestart,
+        Back(7_400),
+        Back(7_400),
+        RestartKiroscribe,
+        PeerLeave,
+        Wait,
+    ]);
 }

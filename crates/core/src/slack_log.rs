@@ -339,6 +339,8 @@ struct SlackLog {
     offset: u64,
     /// 最後に新しい行が書かれた時刻（単調時計）。初めて読んだ回は、ファイルの更新の時刻を使う。
     updated_ms: Option<i64>,
+    /// 更新時刻を取得した回。内容に変更がない間は更新しない。
+    updated_read_ticks: i64,
     /// 動いている Slack が書いていたことがあるか。`None` は、Slack が動いている間に確かめていない。
     used: Option<bool>,
     /// ログでの判定に戻った後の参加か退出の行に、先頭が時刻の形に合わないものがある。
@@ -361,6 +363,8 @@ struct SlackLog {
     state_ticks: Option<i64>,
     /// 直近の状態の行を読んだ回の単調時刻。
     state_read_ticks: Option<i64>,
+    /// 監視を開始した回に読んだ状態か。
+    initial_state: bool,
     /// 終了を反映した状態は、時計が戻っても共有の行に戻さない。
     local_state: bool,
     store_end: bool,
@@ -449,6 +453,9 @@ fn is_later_row(
     later_read: i64,
     startup_ticks: i64,
 ) -> bool {
+    if earlier_read == Some(startup_ticks) && later_read == startup_ticks {
+        return later_ticks > earlier_ticks;
+    }
     let earlier_future = earlier_read.is_some_and(|r| is_future_tick(earlier_ticks, r));
     let later_future = is_future_tick(later_ticks, later_read);
     match (earlier_future, later_future) {
@@ -467,6 +474,14 @@ struct ClockEpoch {
     first: Moment,
     /// この区間での最新の確認時刻。
     end: Moment,
+}
+
+impl ClockEpoch {
+    fn map(&self, wall_ms: i64) -> i64 {
+        self.first
+            .ticks
+            .saturating_add(wall_ms.saturating_sub(self.first.wall_ms))
+    }
 }
 
 /// 専用のログが無いパッケージ版が、通常版の場所のログに書けた期間。
@@ -526,10 +541,18 @@ impl LogRow<'_> {
         let owner = self.log.install.as_ref()?;
         self.watcher.shared_periods.iter().rfind(|period| {
             let pair = [&SlackInstall::Regular, &period.package];
-            let at = self
-                .read_ticks
-                .filter(|&r| period.gap && is_future_tick(self.at_ticks, r))
-                .unwrap_or(self.at_ticks);
+            // 起動前の行が未来に見えても、専用ログの初回発見より前の行として扱う。
+            let at = match self.read_ticks {
+                Some(r)
+                    if is_future_tick(self.at_ticks, r)
+                        && period.from_ms == i64::MIN
+                        && (period.gap || period.uncertain) =>
+                {
+                    self.watcher.startup_ticks().saturating_sub(1)
+                }
+                Some(r) if period.gap && is_future_tick(self.at_ticks, r) => r,
+                _ => self.at_ticks,
+            };
             !self.local
                 && (self.moved || *owner == SlackInstall::Regular || period.from_ms == i64::MIN)
                 && pair.contains(&owner)
@@ -663,6 +686,7 @@ impl LogRow<'_> {
 
 /// 1 回の読み取りの入力と、その回に起きたこと。
 struct Poll<'a> {
+    startup: bool,
     wall_ms: i64,
     read_ticks: i64,
     now_ms: i64,
@@ -807,6 +831,39 @@ impl SlackWatcher {
             .map_or(i64::MIN, |epoch| epoch.first.ticks)
     }
 
+    // 換算の基準は変えず、完了時の壁時計を同じ区間の単調時刻に写して上限とする。
+    fn read_limit(&self, end: Moment) -> i64 {
+        self.clock_epochs
+            .last()
+            .filter(|e| !clock_changed(e.first, end))
+            .map_or(end.ticks, |e| e.map(end.wall_ms))
+    }
+
+    // 復帰したファイルの既存行には、起動時の時計を使う。
+    // 消失中に新しい会議が確定した場合と既読位置より後の追記は除く。
+    fn restored_bound(&self, period: &SharedPeriod, rows: &Rows, at_ms: i64) -> Option<i64> {
+        let start = self.clock_epochs.first()?.first;
+        (period.gap
+            && period.from_ms == i64::MIN
+            && !self.removed_huddle
+            && rows.modified_ms? <= start.wall_ms
+            && at_ms <= start.wall_ms)
+            .then_some(start.ticks)
+    }
+
+    fn first_package_ticks(&self, period: &SharedPeriod, rows: &Rows) -> Option<i64> {
+        let (byte, at) = first_stamp(&rows.text[rows.previous_len..])?;
+        let bound = match rows.curr_bound {
+            Some(limit) => prior_read(Some(limit), byte),
+            None => self.restored_bound(period, rows, at),
+        };
+        let absent = period.absent_window(self.startup_ticks());
+        let ticks = self.to_ticks_with_cap(at, bound, None, absent, None).0;
+        (period.last_absent_ms.max(period.from_ms)..period.until_ms)
+            .contains(&ticks)
+            .then_some(ticks)
+    }
+
     fn to_ticks(&self, at_ms: i64) -> i64 {
         self.to_ticks_upto(at_ms, None)
     }
@@ -828,12 +885,7 @@ impl SlackWatcher {
         let Some(current) = self.clock_epochs.last() else {
             return (at_ms, at_ms);
         };
-        let map = |epoch: &ClockEpoch| {
-            epoch
-                .first
-                .ticks
-                .saturating_add(at_ms.saturating_sub(epoch.first.wall_ms))
-        };
+        let map = |epoch: &ClockEpoch| epoch.map(at_ms);
         // ファイルの識別は再利用される。時計の区間が一つなら既読位置で換算を制限しない。
         if self.clock_epochs.len() == 1 {
             return (map(current), read_until.unwrap_or(current.end.ticks));
@@ -964,6 +1016,18 @@ impl SlackWatcher {
         })
     }
 
+    fn has_missing_package(&self) -> bool {
+        !self.gap_packages.is_empty()
+            || self.shared_periods.iter().any(|period| {
+                period.gap
+                    && period.until_ms == i64::MAX
+                    && !self
+                        .logs
+                        .iter()
+                        .any(|log| log.package() == Some(&period.package))
+            })
+    }
+
     fn record_startup_gaps(&mut self, processes: &[SlackProcess], now_ticks: i64) {
         let LogRoots::System { local_app_data, .. } = &self.roots else {
             return;
@@ -1055,6 +1119,7 @@ impl SlackWatcher {
         read_clock: impl Fn() -> Moment,
     ) -> SlackUpdate {
         let processes = snapshot.unwrap_or_default();
+        let startup = self.clock_epochs.is_empty();
         self.record_clock(now);
         let now_ms = now.ticks;
         let (prev_mode, prev_reason) = (self.mode, self.reason);
@@ -1085,9 +1150,10 @@ impl SlackWatcher {
         if clock_changed(now, process_time) {
             self.record_clock(process_time);
         }
-        let read_ticks = process_time.ticks;
+        let read_ticks = self.read_limit(process_time);
         self.sync_process_ticks(snapshot.map(|_| starts.as_slice()), now, read_ticks);
         let mut poll = Poll {
+            startup,
             wall_ms: now.wall_ms,
             read_ticks,
             now_ms,
@@ -1109,7 +1175,7 @@ impl SlackWatcher {
         if clock_changed(process_time, read_end) {
             self.record_clock(read_end);
         }
-        poll.read_ticks = read_end.ticks;
+        poll.read_ticks = self.read_limit(read_end);
         self.update_gaps(&read, now_ms, poll.read_ticks);
         self.last_poll_ms = now_ms;
         self.refresh_used(&poll);
@@ -1122,22 +1188,28 @@ impl SlackWatcher {
             self.end_shared_huddles(&poll);
         }
         self.lingering_capture = !slack_mic && slack_capture_active;
-        let startup = self.startup_ticks() == now_ms;
         let read_package = read.iter().any(|(i, _)| self.logs[*i].package().is_some());
         for (index, rows) in read {
             // 初めて読んだログの過去の行は、マイクでの判定からログでの判定に戻す根拠にしない。
             let first = self.logs[index].identity.replace(rows.identity).is_none();
             let entries = rows.entries();
             // 消失していた専用ログの初回読み取りでは、ファイルが無かった区間へ古い行が写らないようにする。
-            let absent_window = first
+            let gap = first
                 .then(|| self.logs[index].package())
                 .flatten()
                 .and_then(|package| {
-                    let period = self
-                        .shared_periods
+                    self.shared_periods
                         .iter()
-                        .rfind(|p| p.package == *package && p.gap)?;
-                    period.absent_window(self.startup_ticks())
+                        .rfind(|p| p.package == *package && p.gap)
+                });
+            let absent_window = gap.and_then(|p| p.absent_window(self.startup_ticks()));
+            // 初回の直後に戻ったログと、更新時刻が未来に見えるログは、
+            // 起動前から残る記録の順序を保つ。
+            let initial_file = !self.removed_huddle
+                && gap.is_some_and(|p| {
+                    p.from_ms == i64::MIN
+                        && (p.last_absent_ms == self.startup_ticks()
+                            || rows.modified_ms.is_some_and(|at| at > read_end.wall_ms))
                 });
             // 同一ログの前の行は後の行より後に書かれないため、後ろから単調時刻の上限を引き継ぐ。
             let mut line_ticks = vec![None; entries.len()];
@@ -1145,10 +1217,28 @@ impl SlackWatcher {
             for i in (0..entries.len()).rev() {
                 let (trimmed, _, bound, appended) = entries[i];
                 if let Stamp::Present { at_ms, .. } = stamp_at_start(trimmed) {
-                    let live = (!first || appended || startup).then_some(poll.read_ticks);
+                    let live =
+                        (!first || appended || startup || self.logs[index].package().is_none())
+                            .then_some(poll.read_ticks);
+                    let bound = bound.or_else(|| {
+                        gap.filter(|_| !appended)
+                            .and_then(|p| self.restored_bound(p, &rows, at_ms))
+                    });
                     let (ticks, read_at) =
                         self.to_ticks_with_cap(at_ms, bound, next_ticks, absent_window, live);
-                    line_ticks[i] = Some((ticks, read_at));
+                    // 初回の読み取り前からある行と Slack の起動には同じ観測時刻を使う。
+                    let during_gap =
+                        absent_window.is_some_and(|(lo, hi)| lo < ticks && ticks <= hi);
+                    let observed = if (startup && ticks > read_at)
+                        || ((initial_file || during_gap)
+                            && !appended
+                            && gap.is_some_and(|p| p.from_ms == i64::MIN))
+                    {
+                        self.startup_ticks()
+                    } else {
+                        read_at
+                    };
+                    line_ticks[i] = Some((ticks, observed));
                     if !is_future_tick(ticks, read_at) {
                         next_ticks = Some(next_ticks.map_or(ticks, |n| n.min(ticks)));
                     }
@@ -1231,7 +1321,12 @@ impl SlackWatcher {
         self.in_huddle_since_ms =
             present.then_some(if confirmed { START_CONFIRMED } else { since });
         // 専用ログが消失中にマイクで確定した会議も、録音セッションが続く間は維持する。
-        if self.is_not_found_fallback() && !self.gap_packages.is_empty() && present && confirmed {
+        if self.is_not_found_fallback()
+            && self.has_missing_package()
+            && present
+            && confirmed
+            && self.mic_since_ms != Some(START_CONFIRMED)
+        {
             self.removed_huddle = true;
             self.mic_since_ms = Some(START_CONFIRMED);
         }
@@ -1299,7 +1394,7 @@ impl SlackWatcher {
             || self.last_search_ms.is_none()
             || poll.now_ms.saturating_sub(searched_ms) >= SEARCH_INTERVAL_MS;
         // マイクでの参加中は、聞くだけに切り替わる前に専用ログの復帰を調べる。
-        let check_gap = not_found && !self.gap_packages.is_empty() && self.removed_huddle;
+        let check_gap = not_found && self.has_missing_package() && self.removed_huddle;
         let checked_running = !due && (check_gap || self.has_log(poll));
         let found = if due {
             self.last_search_ms = Some(poll.now_ms);
@@ -1343,8 +1438,8 @@ impl SlackWatcher {
             if !known {
                 if let Some(package) = log.package().cloned() {
                     let open = self.shared_periods.iter().position(|p| p.is_open(&package));
-                    let (pos, close_from) = match open {
-                        Some(pos) => (pos, self.shared_periods[pos].last_absent_ms),
+                    let pos = match open {
+                        Some(pos) => pos,
                         None => {
                             let gap_pos = self.gap_packages.iter().position(|(p, _)| *p == package);
                             let (gap, absent_ms) = match gap_pos {
@@ -1357,23 +1452,21 @@ impl SlackWatcher {
                                 absent_ms,
                                 gap,
                             ));
-                            (self.shared_periods.len() - 1, absent_ms)
+                            self.shared_periods.len() - 1
                         }
                     };
-                    let absent = self.shared_periods[pos].absent_window(self.startup_ticks());
-                    let first_ticks = first_row_with_id(&log.path).map(|(id, pos, at)| {
-                        let bound = prior_read(self.file_bound(id), pos);
-                        self.to_ticks_with_cap(at, bound, None, absent, None).0
-                    });
                     let period = &mut self.shared_periods[pos];
                     period.uncertain = initial;
-                    period.until_ms = first_ticks
-                        .filter(|at| (close_from.max(period.from_ms)..poll.now_ms).contains(at))
-                        .unwrap_or(poll.now_ms);
+                    period.until_ms = poll.now_ms;
                 } else if !due
                     && !poll.processes.iter().any(|p| p.install == log.install)
                     && !read_first(&log.path, |_, _| {}).is_ok_and(|(_, c)| {
-                        self.has_row(&c.text, self.last_poll_ms, false, read_clock().ticks)
+                        self.has_row(
+                            &c.text,
+                            self.last_poll_ms,
+                            false,
+                            self.read_limit(read_clock()),
+                        )
                     })
                 {
                     continue;
@@ -1404,12 +1497,8 @@ impl SlackWatcher {
         } else {
             self.read_next(index)
         };
-        let mtime_ticks = first.then(|| {
-            modified(&self.logs[index].path)
-                .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .and_then(|at| i64::try_from(at.as_millis()).ok())
-                .map(|at| self.to_ticks(at))
-        });
+        let modified_ms = chunk.as_ref().ok().and_then(|(_, c)| c.modified_ms);
+        let mtime_ticks = first.then(|| modified_ms.map(|at| self.to_ticks(at)));
         let prev_bound = previous_id.and_then(|id| self.file_bound(id));
         let curr_bound = first
             .then(|| chunk.as_ref().ok().and_then(|(id, _)| self.file_bound(*id)))
@@ -1431,12 +1520,16 @@ impl SlackWatcher {
                 }
                 let prev_offset = log.offset;
                 log.offset = chunk.next_offset;
+                if first || !chunk.text.trim().is_empty() {
+                    log.updated_read_ticks = now_ms;
+                }
                 if let Some(ticks) = mtime_ticks {
                     log.updated_ms = ticks;
                 } else if !chunk.text.trim().is_empty() {
                     log.updated_ms = Some(now_ms);
                 }
                 Some(Rows {
+                    modified_ms,
                     moved,
                     previous_len,
                     prev_offset,
@@ -1498,6 +1591,18 @@ impl SlackWatcher {
         for (i, rows) in read {
             let package = self.logs[*i].package().cloned();
             let path = self.logs[*i].path.clone();
+            // 共有期間の終わりと参加の判定には同じ読み取り結果を使う。
+            if self.logs[*i].identity.is_none() {
+                let period = self
+                    .shared_periods
+                    .iter()
+                    .rposition(|p| Some(&p.package) == package.as_ref() && p.until_ms == now);
+                if let Some(pos) = period {
+                    if let Some(ticks) = self.first_package_ticks(&self.shared_periods[pos], rows) {
+                        self.shared_periods[pos].until_ms = ticks;
+                    }
+                }
+            }
             if self.logs[*i].missing_since_ms.take().is_some() {
                 if let Some(pos) = self
                     .shared_periods
@@ -1636,11 +1741,15 @@ impl SlackWatcher {
             return;
         }
         // 退出だけの追記や、切り替えで状態が消えたログでは参加の継続を判断できない。
-        let awaiting_state = !self.gap_packages.is_empty() || self.removed_huddle;
+        let awaiting_state = self.has_missing_package() || self.removed_huddle;
         if awaiting_state
             && poll.slack_capture_active
             && poll.store_only().is_some()
-            && found.iter().all(|log| log.huddle_state.is_none())
+            && found.iter().all(|log| {
+                log.huddle_state.is_none()
+                    || (log.huddle_state.as_deref() == Some("STARTED")
+                        && !log.slack_running_before_join)
+            })
             && !read.iter().any(|(_, rows)| {
                 rows.text
                     .lines()
@@ -1787,6 +1896,7 @@ impl SlackWatcher {
                 log.state_at_ms = at_ms;
                 log.state_ticks = at_ticks;
                 log.state_read_ticks = at_ticks.map(|_| read_ticks);
+                log.initial_state = poll.startup;
                 log.local_state = local;
                 log.moved_state = moved;
                 // 判定に使わなかった退出の行も、直後に `STARTED` 以外の行があれば、この Slack の退出として使う。
@@ -1888,7 +1998,17 @@ impl SlackWatcher {
                 after(join) && self.state_row(log).is_some_and(after)
             });
         log.updated_ms.is_none_or(|at| {
-            self.process_launch_ticks(process).is_none_or(|t| t <= at)
+            self.process_launch_info(process)
+                .is_none_or(|(launch, seen)| {
+                    launch == at
+                        || is_later_row(
+                            launch,
+                            seen,
+                            at,
+                            log.updated_read_ticks,
+                            self.startup_ticks(),
+                        )
+                })
                 && (active_shared || last.is_none_or(|p| p.from_ms < at))
                 && (log.used != Some(false) || at <= self.last_poll_ms)
         })
@@ -1991,7 +2111,7 @@ impl SlackWatcher {
             // 共有ログの前世代にも状態が残っていない場合は、古い専用ログだけでは再開しない。
             self.logs[index].room = None;
         } else if poll.slack_capture_active
-            && regular.state_read_ticks == Some(self.startup_ticks())
+            && regular.initial_state
             && regular.huddle_state.as_deref() == Some("STARTED")
             && regular
                 .state_ticks
@@ -2054,6 +2174,7 @@ impl SlackWatcher {
                 log.state_at_ms = Some(at_ms);
                 log.state_ticks = Some(at_ticks);
                 log.state_read_ticks = Some(read_ticks);
+                log.initial_state = false;
                 log.local_state = true;
                 if log.join_ticks.is_none_or(|join| {
                     !is_later_row(
@@ -2192,6 +2313,8 @@ impl SlackWatcher {
 
 /// 1 つの場所のログから、1 回に読んだ行。
 struct Rows {
+    /// 初回に開いたファイルの更新時刻。
+    modified_ms: Option<i64>,
     /// 通常版の場所から移った行が占める先頭のバイト数。
     moved: usize,
     /// 初回読み取り時に前の世代のファイルから読んだ先頭のバイト数。
@@ -2245,15 +2368,19 @@ fn first_row_with_id(path: &Path) -> Option<(FileId, u64, i64)> {
     let file = open_shared(path).ok()?;
     let id = file_identity(&file).ok()?;
     let chunk = read_until_last_newline(&file, 0).ok()?;
+    first_stamp(&chunk.text).map(|(pos, at)| (id, pos, at))
+}
+
+fn first_stamp(text: &str) -> Option<(u64, i64)> {
     let mut pos = 0u64;
-    for line in chunk.text.split_inclusive('\n') {
+    for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(at_ms) = trimmed
             .strip_prefix('[')
             .and_then(|s| s.split_once(']'))
             .and_then(|(inside, _)| parse_stamp(inside))
         {
-            return Some((id, pos, at_ms));
+            return Some((pos, at_ms));
         }
         pos += line.len() as u64;
     }
@@ -2268,7 +2395,13 @@ fn read_first(
 ) -> io::Result<(FileId, Chunk)> {
     let file = open_shared(path)?;
     let id = file_identity(&file)?;
-    let current = read_until_last_newline(&file, 0)?;
+    let mut current = read_until_last_newline(&file, 0)?;
+    current.modified_ms = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|at| i64::try_from(at.as_millis()).ok());
     let joined = |line: &str| classify(line) == Some(SlackLineKind::Join);
     if current.text.lines().any(joined) && current.text.lines().any(is_state) {
         return Ok((id, current));
@@ -2422,6 +2555,7 @@ fn state_name(line: &str) -> Option<String> {
 }
 
 struct Chunk {
+    modified_ms: Option<i64>,
     text: String,
     next_offset: u64,
 }
@@ -2430,10 +2564,12 @@ fn read_until_last_newline(file: &File, offset: u64) -> io::Result<Chunk> {
     let bytes = read_bytes(file, offset)?;
     match bytes.iter().rposition(|byte| *byte == b'\n') {
         Some(pos) => Ok(Chunk {
+            modified_ms: None,
             text: String::from_utf8_lossy(&bytes[..=pos]).into_owned(),
             next_offset: offset + pos as u64 + 1,
         }),
         None => Ok(Chunk {
+            modified_ms: None,
             text: String::new(),
             next_offset: offset,
         }),
@@ -4656,6 +4792,7 @@ mod tests {
         now: i64,
         clock_shift: i64,
         clock_shifted: bool,
+        read_delay: Option<(i64, i64)>,
         mic: bool,
         /// マイクを使っている間、会議の検出に録音セッションの Active も渡す。
         capture: bool,
@@ -4680,6 +4817,7 @@ mod tests {
                 now: -2,
                 clock_shift: 0,
                 clock_shifted: false,
+                read_delay: None,
                 mic: false,
                 capture: false,
                 capture_only: false,
@@ -4830,7 +4968,12 @@ mod tests {
                     Some(capture) => self.tracker.slack_capture_active(Some(capture), now_ms),
                     None => self.mic,
                 };
-                let update = if self.clock_shifted {
+                let update = if let Some((wall, ticks)) = self.read_delay {
+                    self.slack
+                        .poll_snapshot(moment, self.mic, Some(&processes), active, || {
+                            Moment::simulated(now_ms + wall, ticks_ms + ticks)
+                        })
+                } else if self.clock_shifted {
                     self.slack
                         .poll_with_processes_live(moment, self.mic, &processes, active)
                 } else {
@@ -10714,6 +10857,7 @@ mod tests {
                 SlackProcess::from_image_path(Some(second), Some(2)),
             ];
             let poll = Poll {
+                startup: false,
                 wall_ms: 10_000,
                 read_ticks: 10_000,
                 now_ms: 10_000,
@@ -11958,6 +12102,139 @@ mod tests {
 
     // [MTG-040][MTG-050]
     #[test]
+    fn wall_clock_caps_the_read_without_moving_the_launch() {
+        let mut w = SlackWatcher::system();
+        w.record_clock(Moment::simulated(30_000, 0));
+        w.record_clock(Moment::simulated(4_000, 4_000));
+        for ticks in [4_079, 4_080, 4_081] {
+            let limit = w.read_limit(Moment::simulated(4_080, ticks));
+            assert_eq!(limit, 4_080);
+            assert_eq!(
+                w.to_ticks_with_cap(4_080, None, None, None, Some(limit)).0,
+                4_080
+            );
+            assert_eq!(
+                w.to_ticks_with_cap(4_081, None, None, None, Some(limit)).0,
+                -25_919
+            );
+        }
+    }
+
+    // [MTG-040][MTG-050]
+    #[test]
+    fn new_shared_file_at_read_completion() {
+        check_read_completion(true, 0);
+        check_read_completion(true, 1);
+    }
+
+    #[test]
+    fn shared_row_at_read_completion_after_rollback() {
+        check_read_completion(false, 0);
+        check_read_completion(false, 1);
+    }
+
+    fn check_read_completion(create: bool, skew: i64) {
+        for join in [true, false] {
+            let mut s = Installs::running(&[STORE]);
+            s.write(STORE, &[]);
+            if !create {
+                s.write(REGULAR, &[]);
+            }
+            s.to(20);
+            s.capture = true;
+            s.running = vec![(Some(STORE_EXE), Some(21))];
+            s.to(24);
+            if !join {
+                s.join(STORE, false);
+            }
+            s.to(54);
+            s.clock_shift -= 30;
+            s.to(60);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(62);
+            let rows = if join {
+                ["huddleState STARTED,", "sh_room_join,"]
+            } else {
+                ["huddleState NOT_STARTED,", "sh_room_leave,"]
+            };
+            for row in rows {
+                regular_rows(&s, 34_080, &[row]);
+            }
+            s.read_delay = Some((80, 80 - skew));
+            s.to(74);
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+            s.to(120);
+            let expected: &[(i64, bool)] = if join {
+                &[(68, true)]
+            } else {
+                &[(30, true), (82, false)]
+            };
+            assert_eq!(
+                s.events, expected,
+                "create={create} skew={skew} join={join}"
+            );
+        }
+    }
+
+    // [MTG-049][MTG-052]
+    #[test]
+    fn confirmed_mic_searches_for_removed_log() {
+        for shared in [true, false] {
+            let mut s = Installs::running(&[STORE]);
+            s.write(STORE, &[]);
+            if shared {
+                s.write(REGULAR, &[]);
+            }
+            s.to(20);
+            s.capture = true;
+            s.lose(STORE, 22);
+            s.join(STORE, true);
+            s.to(48);
+            assert_eq!(s.events, [(48, true)]);
+            s.to(50);
+            assert!(s.slack.logs.iter().any(|l| l.package().is_some()));
+            s.mic = false;
+            s.capture_only = true;
+            s.to(120);
+            assert_eq!(s.events, [(48, true)]);
+        }
+    }
+
+    // [MTG-050]
+    #[test]
+    fn historical_exit_orders_future_rows_at_startup() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(STORE, &[("huddleState STARTED,", 1), ("sh_room_join,", 2)]);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 5)]);
+        s.clock_shift = -30;
+        s.now = 8;
+        s.to(40);
+        assert!(s.events.is_empty(), "{:?}", s.events);
+    }
+
+    // [MTG-050]
+    #[test]
+    fn initial_shared_state_survives_read_delay() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(
+            STORE,
+            &[("huddleState NOT_STARTED,", 5), ("sh_room_join,", 13)],
+        );
+        s.write(
+            REGULAR,
+            &[("huddleState STARTED,", 9), ("sh_room_join,", 10)],
+        );
+        s.now = 14;
+        s.capture = true;
+        s.mic = true;
+        s.read_delay = Some((1, 1));
+        s.to(20);
+        assert_eq!(s.events, [(20, true)]);
+    }
+
+    // [MTG-040][MTG-050]
+    #[test]
     fn relaunch_during_poll_after_rollback() {
         for offset in [-1, 0, 1, 80, 501] {
             let mut s = both_logs(&[STORE]);
@@ -12075,6 +12352,7 @@ mod tests {
         assert_eq!(at, s.base_ms + 2_000);
         let previous = "前\r\n次\n";
         let mut rows = Rows {
+            modified_ms: None,
             moved: previous.len(),
             previous_len: previous.len(),
             prev_offset: 0,
@@ -12127,6 +12405,8 @@ mod tests {
         assert!(!is_future_tick(1_500, 1_000));
         assert!(is_future_tick(1_501, 1_000));
         for (before, read, after, next_read, expected) in [
+            (1_501, 1_000, 1_500, 1_000, false),
+            (1_501, 1_000, 1_500, 1_600, true),
             (999, 1_000, 3_000, 1_000, true),
             (1_000, 1_200, 3_000, 1_500, true),
             (1_001, 1_200, 3_000, 1_500, false),
@@ -12211,6 +12491,7 @@ mod tests {
                 package_process(launch),
             ];
             let poll = Poll {
+                startup: false,
                 wall_ms: 40,
                 now_ms: 40,
                 read_ticks: 40,
@@ -12278,6 +12559,7 @@ mod tests {
 
         fn poll(processes: &[SlackProcess]) -> Poll<'_> {
             Poll {
+                startup: false,
                 wall_ms: 100,
                 now_ms: 100,
                 read_ticks: 100,
@@ -12415,6 +12697,7 @@ mod tests {
             ] {
                 let (mut w, p) = pair();
                 w.logs[0].state_read_ticks = Some(10);
+                w.logs[0].initial_state = true;
                 w.logs[0].state_ticks = Some(at);
                 w.logs[0].huddle_state = Some("STARTED".into());
                 w.logs[1].state_ticks = Some(50);
