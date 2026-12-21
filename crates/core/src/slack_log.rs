@@ -12272,4 +12272,445 @@ mod tests {
             [(8, true), (80, false), (136, true), (180, false)]
         );
     }
+    // [MTG-040][MTG-050]
+    mod observation_boundaries {
+        use super::*;
+
+        fn poll(processes: &[SlackProcess]) -> Poll<'_> {
+            Poll {
+                wall_ms: 100,
+                now_ms: 100,
+                read_ticks: 100,
+                processes,
+                starts: processes,
+                switched: None,
+                slack_mic: false,
+                slack_capture_active: true,
+            }
+        }
+
+        fn pair() -> (SlackWatcher, SlackProcess) {
+            let mut w = SlackWatcher::system();
+            let process = SlackProcess::from_image_path(Some(STORE_EXE), Some(0));
+            let package = process.install.as_ref().unwrap();
+            w.record_clock(Moment::simulated(10, 10));
+            let mut period = SharedPeriod::open(package, i64::MIN, 80, true);
+            period.until_ms = 100;
+            w.shared_periods.push(period);
+            w.logs.push(SlackLog {
+                install: Some(SlackInstall::Regular),
+                room: Some(SlackKept {
+                    kind: SlackLineKind::Join,
+                    at_text: None,
+                }),
+                join_at_ms: Some(40),
+                join_ticks: Some(40),
+                join_read_ticks: Some(50),
+                ..Default::default()
+            });
+            w.logs.push(SlackLog {
+                install: Some(package.clone()),
+                room: Some(SlackKept {
+                    kind: SlackLineKind::Join,
+                    at_text: None,
+                }),
+                join_at_ms: Some(70),
+                join_ticks: Some(70),
+                ended: Some(EndedState {
+                    at_ms: 60,
+                    at_ticks: 60,
+                    read_ticks: 80,
+                    launched_ticks: Some(0),
+                    store: Some(package.clone()),
+                    live: true,
+                }),
+                ..Default::default()
+            });
+            (w, process)
+        }
+
+        #[test]
+        fn only_an_older_state_allows_a_stateless_join_to_end() {
+            let (mut w, p) = pair();
+            let ps = [p];
+            for (at, ended) in [(39, true), (40, false), (41, false)] {
+                w.logs[0].state_ticks = Some(at);
+                let row = w.row(&w.logs[0], 40);
+                assert_eq!(row.ended_by(&w.logs[1], &poll(&ps)).is_some(), ended);
+            }
+        }
+
+        #[test]
+        fn a_pre_startup_join_can_end_only_from_the_original_process() {
+            let (mut w, p) = pair();
+            let ps = [p];
+            w.logs[0].join_ticks = Some(900);
+            w.logs[0].huddle_state = Some("STARTED".into());
+            for (at, ended) in [(10, true), (11, false)] {
+                w.logs[1].ended.as_mut().unwrap().launched_ticks = Some(at);
+                assert_eq!(
+                    w.row(&w.logs[0], 40)
+                        .ended_by(&w.logs[1], &poll(&ps))
+                        .is_some(),
+                    ended
+                );
+            }
+        }
+
+        #[test]
+        fn only_a_closed_initial_period_for_the_same_package_invalidates_a_join() {
+            for (same, from, until, drop_join) in [
+                (true, i64::MIN, 100, true),
+                (false, i64::MIN, 100, false),
+                (true, 20, 100, false),
+                (true, i64::MIN, 99, false),
+            ] {
+                let (mut w, p) = pair();
+                if !same {
+                    w.shared_periods[0].package = SlackInstall::from_image_path(MSIX_EXE);
+                }
+                w.shared_periods[0].from_ms = from;
+                w.shared_periods[0].until_ms = until;
+                w.logs[0].previous = Some(FileId {
+                    volume: 1,
+                    index: 1,
+                });
+                w.logs[0].updated_ms = Some(71);
+                let ps = [p];
+                let mut input = poll(&ps);
+                input.slack_capture_active = false;
+                w.reconcile_store_startup(&input);
+                assert_eq!(w.logs[1].room.is_none(), drop_join);
+            }
+        }
+
+        #[test]
+        fn the_shared_log_must_have_rotated_and_changed_after_the_join() {
+            for (previous, updated, drop_join) in
+                [(false, 71, false), (true, 70, false), (true, 71, true)]
+            {
+                let (mut w, p) = pair();
+                w.logs[0].previous = previous.then_some(FileId {
+                    volume: 1,
+                    index: 1,
+                });
+                w.logs[0].updated_ms = Some(updated);
+                let ps = [p];
+                let mut input = poll(&ps);
+                input.slack_capture_active = false;
+                w.reconcile_store_startup(&input);
+                assert_eq!(w.logs[1].room.is_none(), drop_join);
+            }
+        }
+
+        #[test]
+        fn the_shared_start_must_fall_between_the_store_exit_and_join() {
+            for (at, clear) in [
+                (49, false),
+                (50, false),
+                (51, true),
+                (69, true),
+                (70, false),
+                (71, false),
+            ] {
+                let (mut w, p) = pair();
+                w.logs[0].state_read_ticks = Some(10);
+                w.logs[0].state_ticks = Some(at);
+                w.logs[0].huddle_state = Some("STARTED".into());
+                w.logs[1].state_ticks = Some(50);
+                w.logs[1].huddle_state = Some("NOT_STARTED".into());
+                w.reconcile_store_startup(&poll(&[p]));
+                assert_eq!(w.logs[1].huddle_state.is_none(), clear);
+            }
+        }
+
+        #[test]
+        fn a_new_local_state_requires_the_same_end_or_an_earlier_launch() {
+            for (local, state, start, expected) in [
+                (true, 59, 41, false),
+                (false, 60, 41, false),
+                (false, 59, 40, false),
+                (false, 59, 39, true),
+                (true, 60, 41, true),
+            ] {
+                let (mut w, p) = pair();
+                w.logs[0].local_state = local;
+                w.logs[0].state_ticks = Some(state);
+                w.logs[1].ended.as_mut().unwrap().launched_ticks = Some(start);
+                w.ingest_line(
+                    1,
+                    "[11/28/26, 13:00:00:000] info: [HUDDLES] huddleState STARTED,",
+                    false,
+                    false,
+                    Some((90, 100)),
+                    &mut poll(&[p]),
+                );
+                assert_eq!(w.logs[1].local_state, expected);
+            }
+        }
+
+        #[test]
+        fn a_repeated_sample_does_not_erase_the_last_positive_interval() {
+            let mut s = Installs::running(&[]);
+            for ms in [100, 180, 180, 10] {
+                s.slack.poll_with_processes(ms, false, &[], false);
+            }
+            assert_eq!(s.slack.clock_epochs.last().unwrap().end.ticks, 260);
+        }
+
+        #[test]
+        fn only_historical_rows_use_the_startup_mapping_after_a_second_jump() {
+            let (mut w, _) = pair();
+            w.record_clock(Moment::simulated(-990, 20));
+            assert_eq!(w.to_ticks_with_cap(800, None, None, None, None).0, 800);
+            assert_eq!(w.to_ticks_with_cap(800, None, None, None, Some(21)).0, 1810);
+        }
+
+        #[test]
+        fn the_first_poll_accepts_rows_appended_while_reading() {
+            let mut s = Installs::running(&[STORE]);
+            let now = Moment::simulated(s.base_ms, 0);
+            s.write(STORE, &[("sh_room_join,", 1)]);
+            let ps = [SlackProcess::from_image_path(
+                Some(STORE_EXE),
+                Some(s.base_ms),
+            )];
+            s.slack
+                .poll_snapshot(now, false, Some(&ps), true, || now.offset(1000));
+            assert_eq!(s.slack.logs[0].join_read_ticks, Some(1000));
+        }
+
+        #[test]
+        fn a_rotation_records_only_the_file_that_was_replaced() {
+            let mut s = both_logs(&[STORE]);
+            let id = s
+                .slack
+                .logs
+                .iter()
+                .find(|l| l.package().is_some())
+                .unwrap()
+                .identity
+                .unwrap();
+            assert!(s.slack.file_bound(id).is_none());
+            s.rotate(STORE, STORE);
+            s.write(STORE, &[]);
+            s.to(22);
+            assert_eq!(s.slack.file_bound(id), Some((u64::MAX, s.base_ms + 20_000)));
+        }
+
+        #[test]
+        fn a_shared_join_with_capture_replaces_microphone_detection() {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.running = vec![(Some(STORE_EXE), Some(21))];
+            s.to(22);
+            fs::rename(s.path(STORE), s.path(STORE).with_extension("kept")).unwrap();
+            modify_at(&s, REGULAR, 10);
+            s.restart_app();
+            s.to(24);
+            assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+            s.capture_only = true;
+            s.write(REGULAR, &[("sh_room_join,", 25)]);
+            s.to(26);
+            assert_eq!(s.slack.mode, SlackMode::Log);
+        }
+
+        #[test]
+        fn a_returning_package_uses_the_last_absent_time() {
+            let mut s = both_logs(&[STORE]);
+            s.to(22);
+            fs::rename(s.path(STORE), s.path(STORE).with_extension("kept")).unwrap();
+            s.restart_app();
+            s.to(26);
+            s.write(STORE, &[("huddleState STARTED,", 27)]);
+            s.to(28);
+            let period = s.slack.shared_periods.last().unwrap();
+            assert_eq!(period.last_absent_ms, s.base_ms + 26_000);
+            assert_eq!(period.until_ms, s.base_ms + 27_000);
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn non_windows_hosts_report_no_slack_process() {
+            assert!(running_slack_processes().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_store_exit_can_release_only_the_confirmed_huddle() {
+            for (regular_seen, mic, name, at, keep) in [
+                (false, false, "NOT_STARTED", 27, false),
+                (true, false, "NOT_STARTED", 27, true),
+                (false, true, "NOT_STARTED", 27, true),
+                (false, false, "NOT_STARTED", -1, false),
+                (false, false, "ENDING", 27, true),
+            ] {
+                let mut s = both_logs(&[STORE]);
+                s.capture = true;
+                s.join(STORE, true);
+                s.to(26);
+                s.slack.regular_seen = regular_seen;
+                s.slack.removed_huddle = true;
+                s.capture_only = true;
+                s.mic = mic;
+                s.write(REGULAR, &[(&format!("huddleState {name},"), at)]);
+                s.to(28);
+                assert_eq!(
+                    s.slack.removed_huddle, keep,
+                    "{regular_seen} {mic} {name} {at}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_old_exit_or_an_unrelated_new_state_does_not_release_the_huddle() {
+            for state in [None, Some("huddleState STARTED,")] {
+                let mut s = both_logs(&[STORE]);
+                s.capture = true;
+                s.join(STORE, true);
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", 21)]);
+                s.to(26);
+                s.slack.removed_huddle = true;
+                s.capture_only = true;
+                s.mic = false;
+                if let Some(row) = state {
+                    s.write(REGULAR, &[(row, 27)]);
+                }
+                s.to(28);
+                assert!(s.slack.removed_huddle);
+            }
+        }
+
+        #[test]
+        fn an_early_search_requires_both_a_missing_package_and_a_confirmed_huddle() {
+            for (gap, confirmed, found) in [
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let mut s = Installs::running(&[STORE]);
+                s.write(STORE, &[]);
+                let ps = [SlackProcess::from_image_path(Some(STORE_EXE), Some(1))];
+                let w = &mut s.slack;
+                w.mode = SlackMode::Microphone;
+                w.reason = Some(SlackFallbackReason::NotFound);
+                w.last_search_ms = Some(0);
+                w.removed_huddle = confirmed;
+                if gap {
+                    w.gap_packages.push((ps[0].install.clone().unwrap(), 0));
+                }
+                w.find_logs(&poll(&ps), &|| Moment::simulated(100, 100));
+                assert_eq!(!w.logs.is_empty(), found);
+            }
+        }
+
+        #[test]
+        fn startup_rules_do_not_apply_if_the_regular_install_has_run() {
+            let mut s = both_logs(&[STORE]);
+            s.join(STORE, false);
+            s.to(26);
+            s.slack.shared_periods[0].gap = true;
+            s.slack.shared_periods[0].until_ms = s.base_ms + 28_000;
+            s.slack.regular_seen = true;
+            let regular = s
+                .slack
+                .logs
+                .iter_mut()
+                .find(|l| l.package().is_none())
+                .unwrap();
+            regular.previous = Some(FileId {
+                volume: 1,
+                index: 1,
+            });
+            regular.updated_ms = Some(s.base_ms + 25_000);
+            s.to(28);
+            assert!(s
+                .slack
+                .logs
+                .iter()
+                .find(|l| l.package().is_some())
+                .unwrap()
+                .room
+                .is_some());
+        }
+
+        fn clock_rollback(s: &mut Installs) {
+            s.slack
+                .record_clock(Moment::simulated(s.base_ms + 30_000, 0));
+            s.slack
+                .record_clock(Moment::simulated(s.base_ms + 2_000, 2_000));
+            s.slack.last_poll_ms = 18_000;
+            s.slack.last_search_ms = Some(0);
+        }
+
+        #[test]
+        fn another_packages_gap_cannot_move_the_first_store_state() {
+            let mut s = Installs::running(&[STORE]);
+            clock_rollback(&mut s);
+            s.write(STORE, &[("huddleState STARTED,", 5)]);
+            let package = SlackInstall::from_image_path(STORE_EXE);
+            let log = SlackLog::at(s.path(STORE), Some(package.clone())).unwrap();
+            s.slack.logs.push(log);
+            let mut period = SharedPeriod::open(&package, 0, 2_000, true);
+            period.until_ms = 20_000;
+            s.slack.shared_periods.push(period);
+            s.slack.shared_periods.push(SharedPeriod::open(
+                &SlackInstall::from_image_path(MSIX_EXE),
+                2_000,
+                10_000,
+                true,
+            ));
+            let ps = [SlackProcess::from_image_path(
+                Some(STORE_EXE),
+                Some(s.base_ms - 60_000),
+            )];
+            s.slack.poll_with_processes_live(
+                Moment::simulated(s.base_ms + 20_000, 20_000),
+                false,
+                &ps,
+                false,
+            );
+            assert_eq!(s.slack.logs[0].state_ticks, Some(5_000));
+        }
+
+        #[test]
+        fn a_returning_file_cannot_close_the_gap_with_a_previously_read_row() {
+            let mut s = Installs::running(&[STORE]);
+            clock_rollback(&mut s);
+            s.write(STORE, &[("huddleState STARTED,", 19)]);
+            let package = SlackInstall::from_image_path(STORE_EXE);
+            let path = s.path(STORE);
+            let mut log = SlackLog::at(path.clone(), Some(package.clone())).unwrap();
+            log.identity = Some(first_row_with_id(&path).unwrap().0);
+            log.offset = fs::metadata(path).unwrap().len();
+            log.last_seen_ms = 10_000;
+            log.missing_since_ms = Some(12_000);
+            s.slack.logs.push(log);
+            s.slack
+                .shared_periods
+                .push(SharedPeriod::open(&package, 10_000, 18_000, true));
+            s.slack
+                .record_clock(Moment::simulated(s.base_ms + 20_000, 20_000));
+            let rows = s.slack.read(0, 20_000).unwrap();
+            s.slack.update_gaps(&[(0, rows)], 20_000, 20_000);
+            assert_eq!(s.slack.shared_periods[0].until_ms, 20_000);
+        }
+
+        #[test]
+        fn the_initial_exit_must_be_no_older_than_startup() {
+            for (at, keep) in [(-1, true), (0, false), (26, false)] {
+                let mut s = both_logs(&[STORE]);
+                s.capture = true;
+                s.join(STORE, true);
+                s.to(26);
+                s.mic = false;
+                s.capture_only = true;
+                s.slack.removed_huddle = true;
+                s.slack.logs.retain(|l| l.package().is_some());
+                s.slack.last_search_ms = None;
+                s.write(REGULAR, &[("huddleState NOT_STARTED,", at)]);
+                s.to(28);
+                assert_eq!(s.slack.removed_huddle, keep, "{at}");
+            }
+        }
+    }
 }
