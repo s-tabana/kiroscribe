@@ -1,6 +1,8 @@
 //! 通信まわりの仕様のテスト（打ち切り・エラーの文・再試行・送り先・API キーを表示しないこと）と、
 //! 録音のパイプラインの細かい振る舞い（文脈の長さ・入力の大きさ）。
 
+#[path = "support/probe.rs"]
+mod probe;
 #[path = "support/socket.rs"]
 mod socket;
 #[path = "support/requests.rs"]
@@ -235,6 +237,7 @@ async fn stream_error_events_map_to_http_statuses() {
             .respond_with(sse(&[json!({"type": "error", "error": {"type": kind, "message": "詳細"}})]))
             .mount(&server)
             .await;
+        probe::send(&server).await;
         let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
         let err = stream(&client).await.unwrap_err();
         assert!(

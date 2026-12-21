@@ -676,6 +676,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {"type": "api_error", "message": "x"}})))
             .mount(&server)
             .await;
+        crate::probe::send(&server).await;
         let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&server.uri());
         let slow_retry = RetryPolicy {
             max_attempts: 4,
