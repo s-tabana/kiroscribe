@@ -180,6 +180,8 @@ enum Message {
     SetDebugLog(DebugLog),
     #[cfg(test)]
     TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
+    #[cfg(test)]
+    TestInspect(Box<dyn FnOnce(&Worker) + Send>),
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -206,6 +208,8 @@ struct Shared {
     file_retry: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// 登録を照合できないか、照合に合わないフォルダ（消去か再確認まで検索に出さない）
     hidden_folders: HashSet<PathBuf>,
+    /// 一覧を読めなかったフォルダでは、再走査まで個別に確認した資料だけを探す。
+    verified_files: HashMap<PathBuf, HashSet<PathBuf>>,
     folders: Vec<SearchFolder>,
     /// 命令を出すたびに増やす。作っている途中の処理は、これが変わったら途中でやめ、古い状態を知らせない
     generation: u64,
@@ -363,6 +367,7 @@ impl Indexer {
             unsynced_notes: HashSet::new(),
             file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
+            verified_files: HashMap::new(),
             folders: Vec::new(),
             generation: 0,
             rebuild_generation: None,
@@ -657,7 +662,7 @@ impl Indexer {
     ) -> (Vec<Hit>, Vec<NoteHit>) {
         // 接続の鍵を持ってからオンかを読む（オフにする処理が接続を閉じたあとに、開き直さないように）
         let mut reader = self.inner.reader.lock().unwrap();
-        let (enabled, notes, exclude, scope, exclude_files) = {
+        let (enabled, notes, exclude, scope, exclude_files, verified) = {
             let shared = self.inner.shared.lock().unwrap();
             let mut exclude: Vec<String> = shared.removed_notes.iter().cloned().collect();
             exclude.extend(shared.unsynced_notes.iter().cloned());
@@ -673,12 +678,12 @@ impl Indexer {
                 .filter_map(|f| Some((f.path.clone(), f.place.as_ref()?.binding_key())))
                 .collect();
             let exclude_files: Vec<PathBuf> = shared.file_retry.values().flatten().cloned().collect();
-            (shared.enabled, notes, exclude, scope, exclude_files)
+            (shared.enabled, notes, exclude, scope, exclude_files, shared.verified_files.clone())
         };
         let Some(index) = self.read_index(&mut reader, enabled) else {
             return (Vec::new(), Vec::new());
         };
-        let hits = index.search_in_excluding(terms, &scope, &exclude_files, limit).unwrap_or_default();
+        let hits = index.search_in_excluding(terms, &scope, &exclude_files, &verified, limit).unwrap_or_default();
         let note_hits = if notes { index.search_notes_by(terms, &exclude, limit, note_key).unwrap_or_default() } else { Vec::new() };
         (hits, note_hits)
     }
@@ -720,6 +725,7 @@ impl Indexer {
         let current = shared.folders.iter().find(|current| current.path == folder.path)?.place.as_ref()?;
         if shared.hidden_folders.contains(root.path())
             || shared.file_retry.get(root.path()).is_some_and(|files| files.contains(path))
+            || shared.verified_files.get(root.path()).is_some_and(|files| !files.contains(path))
             || !current.same_registration(place)
             || !current.admits_place(&opened)
         {
@@ -998,6 +1004,42 @@ impl Worker {
         if note_ready || retrying_files { Duration::ZERO } else { timeout }
     }
 
+    /// 変更通知がないときは、保留中の処理に合わせて待ち時間を短くする。
+    fn idle_timeout(&self) -> Duration {
+        let normal = self.intervals.root_check.min(self.intervals.poll);
+        if self.erasure == Erasure::Pending
+            || !self.unverified.is_empty()
+            || self.suspended
+            || self.count_retry
+            || !self.scan_retry.is_empty()
+            || self.notes_need_retry()
+            || !self.deferred_folders.is_empty()
+            || !self.shared.lock().unwrap().file_retry.is_empty()
+            || self.reopen_pending
+        {
+            normal.min(self.intervals.purge_retry)
+        } else {
+            normal
+        }
+    }
+
+    fn retry_reads(&mut self, last_read_retry: &mut Instant) {
+        let handled_generation = self.handled_generation;
+        if (self.count_retry || !self.scan_retry.is_empty())
+            && last_read_retry.elapsed() >= self.intervals.purge_retry
+            && self.enabled_generation() == Some(handled_generation)
+        {
+            // 再走査の完了通知でも全件を数え直す。
+            if self.scan_retry.is_empty() {
+                self.emit_changed_counts(handled_generation, None);
+            } else {
+                let folders = std::mem::take(&mut self.scan_retry);
+                self.apply_changes(folders);
+            }
+            *last_read_retry = Instant::now();
+        }
+    }
+
     fn run(mut self, rx: Receiver<Message>) {
         let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
         let mut pending_since: Option<Instant> = None;
@@ -1009,18 +1051,7 @@ impl Worker {
         let mut last_change = Instant::now();
         loop {
             let timeout = match pending_since {
-                None if self.erasure == Erasure::Pending
-                    || !self.unverified.is_empty()
-                    || self.suspended
-                    || self.count_retry || !self.scan_retry.is_empty()
-                    || self.notes_need_retry()
-                    || !self.deferred_folders.is_empty()
-                    || !self.shared.lock().unwrap().file_retry.is_empty()
-                    || self.reopen_pending =>
-                {
-                    self.intervals.root_check.min(self.intervals.poll).min(self.intervals.purge_retry)
-                }
-                None => self.intervals.root_check.min(self.intervals.poll),
+                None => self.idle_timeout(),
                 Some(since) => CHANGE_DEBOUNCE.saturating_sub(last_change.elapsed()).min(MAX_CHANGE_DELAY.saturating_sub(since.elapsed())),
             };
             let received = rx.recv_timeout(self.receive_timeout(timeout, !file_retries.is_empty()));
@@ -1031,6 +1062,11 @@ impl Worker {
                 Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     self.set_rebuild_pending(false);
                     return;
+                }
+                #[cfg(test)]
+                Ok(Message::TestInspect(check)) => {
+                    check(&self);
+                    continue;
                 }
                 #[cfg(test)]
                 Ok(Message::TestStep(step)) => {
@@ -1156,19 +1192,7 @@ impl Worker {
                 self.apply_changes(folders);
             }
             let handled_generation = self.handled_generation;
-            if (self.count_retry || !self.scan_retry.is_empty())
-                && last_read_retry.elapsed() >= self.intervals.purge_retry
-                && self.enabled_generation() == Some(handled_generation)
-            {
-                // 再走査の完了通知でも全件を数え直す。
-                if self.scan_retry.is_empty() {
-                    self.emit_changed_counts(handled_generation, None);
-                } else {
-                    let folders = std::mem::take(&mut self.scan_retry);
-                    self.apply_changes(folders);
-                }
-                last_read_retry = Instant::now();
-            }
+            self.retry_reads(&mut last_read_retry);
             if file_retries.is_empty() && self.last_file_retry.elapsed() >= self.intervals.purge_retry {
                 file_retries = self.files_to_retry(handled_generation);
                 if !self.deferred_folders.is_empty() && !self.suspended && self.enabled_generation() == Some(handled_generation) {
@@ -1718,7 +1742,11 @@ impl Worker {
     /// 索引の中身を消し、ファイルも消す。消せなかったら、あとで消し直す。
     fn purge(&mut self) {
         self.block_reader();
-        self.shared.lock().unwrap().file_retry.clear();
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.file_retry.clear();
+            shared.verified_files.clear();
+        }
         self.file_writes_paused_at = None;
         self.deferred_folders.clear();
         self.purge_files();
@@ -1793,6 +1821,7 @@ impl Worker {
                 let mut shared = self.shared.lock().unwrap();
                 shared.hidden_folders.clear();
                 shared.file_retry.clear();
+                shared.verified_files.clear();
                 self.file_writes_paused_at = None;
                 self.deferred_folders.clear();
             }
@@ -1943,9 +1972,9 @@ impl Worker {
             return false;
         }
         match index.remove_folder(folder) {
-            Ok(()) => {
+            Ok(removed) => {
                 self.folder_erased(folder);
-                self.changes += 1;
+                self.changes += u64::from(removed > 0);
                 true
             }
             Err(err) => {
@@ -1967,6 +1996,7 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         shared.hidden_folders.remove(folder);
         shared.file_retry.remove(folder);
+        shared.verified_files.remove(folder);
         if shared.file_retry.is_empty() {
             self.file_writes_paused_at = None;
         }
@@ -2169,23 +2199,25 @@ impl Worker {
             self.truncated.remove(root);
         }
         let Some(index) = self.index.as_ref() else { return true };
-        let Ok(known) = index.known_files(root) else {
-            // 削除を判定できないので、次の走査でディスクと索引の両方を読み直す。
-            self.scan_retry.insert(root.to_path_buf());
-            return true;
-        };
-        self.scan_retry.remove(root);
+        let known = index.known_files(root).or_else(|_| index.known_files(root));
         *total += walked.files.len();
         let failed = self.shared.lock().unwrap().file_retry.get(root).cloned().unwrap_or_default();
-        let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
-        // 中を読めなかったフォルダのファイルは、消えたとみなさない（読めるようになったら調べ直す）
-        let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
-        let mut removals: Vec<_> = known
-            .keys()
-            .chain(failed.iter().filter(|p| !known.contains_key(*p)))
-            .filter(|p| !found.contains(p) && !kept(p))
-            .cloned()
-            .collect();
+        let mut removals: Vec<PathBuf> = if let Ok(known) = &known {
+            self.scan_retry.remove(root);
+            let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
+            // 中を読めなかったフォルダの資料は、消えたとみなさない。
+            let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
+            known.keys()
+                .chain(failed.iter().filter(|p| !known.contains_key(*p)))
+                .filter(|p| !found.contains(p) && !kept(p))
+                .cloned()
+                .collect()
+        } else {
+            // 一覧を照合できるまで削除を保留し、個別に確認した行だけを検索と集計に戻す。
+            self.scan_retry.insert(root.to_path_buf());
+            self.shared.lock().unwrap().verified_files.insert(root.to_path_buf(), HashSet::new());
+            Vec::new()
+        };
         if self.stale(generation) {
             return false;
         }
@@ -2207,9 +2239,15 @@ impl Worker {
                 // 作り直し中は、資料と並行して過去のノートも 1 件ずつ入れ直す。
                 self.load_scan_note(notes_generation);
             }
-            let unchanged = known.get(&file.path) == Some(&stamp_of_file(file));
+            let stamp = match &known {
+                Ok(files) => files.get(&file.path).copied(),
+                Err(_) => self.index.as_ref().and_then(|index| index.stamp(&file.path).ok().flatten()),
+            };
+            let unchanged = stamp == Some(stamp_of_file(file));
             if all || !unchanged || failed.contains(&file.path) {
                 self.index_file_content(&opened, file, &mut removals, generation);
+            } else if let Some(verified) = self.shared.lock().unwrap().verified_files.get_mut(root) {
+                verified.insert(file.path.clone());
             }
             *done += 1;
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
@@ -2220,6 +2258,9 @@ impl Worker {
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
+        }
+        if known.is_ok() {
+            self.shared.lock().unwrap().verified_files.remove(root);
         }
         // 消去前に元の登録を選び直した場合も、照合と走査が済めば検索に戻す。
         if !self.unverified.contains(root) {
@@ -2534,6 +2575,9 @@ impl Worker {
             Ok(()) => {
                 self.changes += 1;
                 self.finish_file_writes(root, paths);
+                if let Some(verified) = self.shared.lock().unwrap().verified_files.get_mut(root) {
+                    verified.insert(file.path.clone());
+                }
             }
             Err(err) => self.queue_file_retry(root, paths, IndexFileOp::Upsert, &err),
         }
@@ -2775,9 +2819,10 @@ impl Worker {
             return Some(0);
         }
         let retry = shared.file_retry.get(root).cloned();
+        let verified = shared.verified_files.get(root).cloned();
         drop(shared);
         let excluded = retry.iter().flatten().map(PathBuf::as_path);
-        index.count_folder_excluding(root, excluded).ok()
+        index.count_folder_excluding(root, excluded, verified.as_ref()).ok()
     }
 
     /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
@@ -3599,6 +3644,7 @@ mod tests {
             unsynced_notes: HashSet::new(),
             file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
+            verified_files: HashMap::new(),
             folders: Vec::new(),
             generation,
             rebuild_generation: None,

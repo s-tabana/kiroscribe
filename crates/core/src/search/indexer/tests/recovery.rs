@@ -30,6 +30,7 @@ fn observe(dir: &Path, indexer: &Indexer) -> ResultSet {
     {
         let shared = indexer.inner.shared.lock().unwrap();
         assert!(shared.hidden_folders.is_empty() && shared.file_retry.is_empty());
+        assert!(shared.verified_files.is_empty());
         assert!(!shared.notes_stale && shared.unsynced_notes.is_empty());
     }
     let index = SearchIndex::open_existing(path).unwrap();
@@ -110,7 +111,7 @@ fn retry(
     indexer
         .inner
         .tx
-        .send(Message::TestStep(Box::new(|worker| {
+        .send(Message::TestInspect(Box::new(|worker| {
             assert!(worker.scan_retry.is_empty() && !worker.count_retry);
         })))
         .unwrap();
@@ -303,7 +304,7 @@ fn sites(op: Operation, fault: Fault) -> Vec<(&'static str, Option<&'static str>
         Fault::Read => {
             let binding = pair("binding", "stored_rows");
             let rows = pair("stored_rows", "known_files");
-            let files = pair("known_files", "binding");
+            let files = pair("known_files", "known_files");
             let folders = pair("folders", "binding");
 
             match op {
@@ -499,14 +500,22 @@ fn rescan_retry_reads_current_files() {
     let folders = rebuild_folders(dir.path());
     let (reader, mut worker, rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders);
     let root = PathBuf::from(&folders[0].path);
-    let plan = Plan::new(Fault::Read, 2, 1).run(|| {
+    let plan = Plan::new(Fault::Read, 2, 2).run(|| {
         worker.apply_changes(BTreeSet::from([root.clone()]));
         assert!(worker.scan_retry.contains(&root));
+        assert_eq!(reader.search(&["初回版".into()], None, 10).0.len(), 3);
         std::fs::remove_file(root.join("a.txt")).unwrap();
         std::fs::write(root.join("b.txt"), "差し替え").unwrap();
         retry(&reader, worker, rx, false, None);
     });
-    assert_eq!(plan.failed, ["known_files"]);
+    assert_eq!(plan.failed, ["known_files", "known_files"]);
+    assert!(reader
+        .inner
+        .shared
+        .lock()
+        .unwrap()
+        .verified_files
+        .is_empty());
     let hits = reader.search(&["差し替え".into()], None, 10).0;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file_name, "b.txt");
@@ -523,6 +532,7 @@ fn final_count_recovers_before_next_notification() {
             expected.status.folders[1].files,
         );
         let total = expected.status.files;
+        assert_eq!(total, 3);
         let (after, plan) = run(
             Operation::Initial,
             Plan::new(Fault::Count, first, 1),
@@ -623,4 +633,186 @@ fn retried_removal_updates_time_before_next_change() {
         assert_eq!(after.files[0].modified, 1_900_000_000_000);
     }
     elapsed("取り外し", started);
+}
+
+// [IDX-035] 一覧を読めなくても、改訂版を反映して未照合の旧資料は検索から外す。
+#[test]
+fn search_before_rescan_retry() {
+    for failures in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let old = root.join("old.txt");
+        std::fs::write(&old, "旧資料").unwrap();
+        std::fs::write(Path::new(&folders[1].path).join("a.txt"), "固定資料").unwrap();
+        let (reader, mut worker, rx) =
+            queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+        let file = root.join("a.txt");
+        write_file(&file, "改訂第二版", 1_900_000_000);
+        std::fs::remove_file(&old).unwrap();
+        let plan = Plan::new(Fault::Read, 2, failures).run(|| {
+            worker.apply_changes(BTreeSet::from([root.clone()]));
+            let search = |word: &str| reader.search(&[word.into()], None, 10).0;
+            assert!(search("初回版").is_empty());
+            assert_eq!(search("固定資料").len(), 1);
+            assert_eq!(search("改訂第二版")[0].path, file);
+            assert!(search("旧資料").is_empty());
+            assert_eq!(reader.status().folders[0].files, 1);
+            assert_eq!(reader.status().files, 2);
+            assert_eq!(worker.scan_retry.contains(&root), failures == 2);
+            let index = worker.index.as_ref().unwrap();
+            assert!(index.contains(&file).unwrap());
+            assert_eq!(index.contains(&old).unwrap(), failures == 2);
+            assert!(reader.file_to_open(&file).is_some());
+            std::fs::write(&old, "別の資料").unwrap();
+            assert!(reader.file_to_open(&old).is_none());
+            std::fs::remove_file(&old).unwrap();
+            retry(&reader, worker, rx, false, None);
+        });
+        assert_eq!(plan.failed, vec!["known_files"; failures]);
+        assert_eq!(
+            SearchIndex::open_existing(&reader.inner.index_path)
+                .unwrap()
+                .count()
+                .unwrap(),
+            2
+        );
+    }
+}
+
+// [IDX-008] 取り外しで実際に行を削除したときだけ更新時刻が進む。
+#[test]
+fn removal_time_tracks_deleted_rows() {
+    for fault in [Fault::Locked, Fault::Full, Fault::ReadOnly] {
+        for (empty, read_failures) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = rebuild_folders(dir.path());
+            let root = Path::new(&folders[1].path);
+            if empty {
+                std::fs::remove_file(root.join("a.txt")).unwrap();
+            }
+            let (reader, mut worker, rx) =
+                queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+            reader.inner.shared.lock().unwrap().status.updated_at = Some(PREVIOUS);
+            let plan = Plan::new(fault, 1, 1).run(|| {
+                reader.set_folders(folders[..1].to_vec());
+                process_command(&mut worker, &rx);
+            });
+            assert_eq!(plan.failed, ["remove_folder"]);
+            assert_eq!(reader.status().updated_at, Some(PREVIOUS));
+            let index = worker.index.as_ref().unwrap();
+            assert_eq!(index.stored_rows(root).unwrap(), usize::from(!empty));
+            assert!(index.binding(root).unwrap().is_none());
+            let plan = Plan::new(Fault::Read, 1, read_failures)
+                .run(|| retry(&reader, worker, rx, false, None));
+            assert_eq!(plan.failed, vec!["stored_rows"; read_failures]);
+            assert_eq!(
+                SearchIndex::open_existing(&reader.inner.index_path)
+                    .unwrap()
+                    .stored_rows(root)
+                    .unwrap(),
+                0
+            );
+            if empty {
+                assert_eq!(reader.status().updated_at, Some(PREVIOUS));
+            } else {
+                assert!(reader.status().updated_at > Some(PREVIOUS));
+            }
+        }
+    }
+}
+
+#[test]
+fn retry_stops_after_twelve_attempts() {
+    let (after, plan) = run(Operation::DeleteNote, Plan::new(Fault::Full, 1, 12), None);
+    assert_eq!(plan.failed, vec!["remove_note"; 12]);
+    assert_eq!(plan.calls, 13);
+    assert_eq!(after.stored_notes, ["keep"]);
+    let (after, plan) = run(Operation::DeleteNote, Plan::new(Fault::Full, 1, 13), None);
+    assert_eq!(plan.failed, vec!["remove_note"; 13]);
+    assert_eq!(plan.calls, 13);
+    assert_eq!(after.stored_notes, ["keep", "remove"]);
+}
+
+#[test]
+fn idle_timeout_follows_pending_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let (_reader, mut worker, _rx) = pending_indexer(&root.join(INDEX_FILE_FOR_TEST), &[]);
+    worker.intervals = file_retry_intervals();
+    let retry = Duration::from_millis(100);
+    assert_eq!(worker.idle_timeout(), Duration::from_secs(3600));
+    worker.scan_retry.insert(root.clone());
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.count_retry = true;
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.scan_retry.clear();
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.count_retry = false;
+
+    worker.erasure = Erasure::Pending;
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.erasure = Erasure::Unknown;
+    worker.unverified.insert(root.clone());
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.unverified.clear();
+    worker.suspended = true;
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.suspended = false;
+    worker.notes_clear_pending = true;
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.notes_clear_pending = false;
+    worker.deferred_folders.insert(root.clone());
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.deferred_folders.clear();
+    worker.defer_file_writes(&root, &[root.join("a.txt")]);
+    assert_eq!(worker.idle_timeout(), retry);
+    worker.finish_file_writes(&root, &[root.join("a.txt")]);
+    worker.reopen_pending = true;
+    assert_eq!(worker.idle_timeout(), retry);
+}
+
+#[test]
+fn repeated_count_failures_wait_for_the_next_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = rebuild_folders(dir.path());
+    let (_reader, mut worker, _rx) =
+        queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+    let interval = worker.intervals.purge_retry;
+    let mut last = Instant::now() - interval;
+    let plan = Plan::new(Fault::Count, 1, 2).run(|| {
+        worker.emit_file_counts(worker.handled_generation, true);
+        assert!(worker.count_retry);
+        worker.retry_reads(&mut last);
+        assert!(worker.count_retry);
+        worker.check_roots();
+        worker.retry_reads(&mut last);
+        assert!(worker.count_retry);
+        last -= interval;
+        worker.retry_reads(&mut last);
+        assert!(!worker.count_retry);
+    });
+    assert_eq!(plan.failed, ["count_folder_excluding"; 2]);
+    assert_eq!(plan.calls, 3);
+    assert!(plan.failed_counts.is_empty());
+}
+
+#[test]
+fn rescan_cancels_retry_for_a_deleted_addition() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = rebuild_folders(dir.path());
+    let root = PathBuf::from(&folders[0].path);
+    let (reader, mut worker, _rx) =
+        queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+    let new = root.join("new.txt");
+    std::fs::write(&new, "追加資料").unwrap();
+    let plan =
+        Plan::new(Fault::Full, 1, 1).run(|| worker.apply_changes(BTreeSet::from([new.clone()])));
+    assert_eq!(plan.failed, ["upsert"]);
+    assert!(reader.inner.shared.lock().unwrap().file_retry[&root].contains(&new));
+    std::fs::remove_file(&new).unwrap();
+    assert_eq!(worker.files_to_retry(worker.handled_generation).len(), 1);
+    worker.apply_changes(BTreeSet::from([root]));
+    assert!(reader.inner.shared.lock().unwrap().file_retry.is_empty());
+    assert_eq!(reader.status().files, 1);
 }
