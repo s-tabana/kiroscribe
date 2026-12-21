@@ -1,6 +1,6 @@
 //! 資料の索引の保存先（アプリのデータフォルダの `search-index.db`。ノートのデータベースとは別のファイル）と検索。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
@@ -521,15 +521,16 @@ impl SearchIndex {
     }
 
     /// フォルダのファイルを、すべて索引から消し、どの実体から読んだかの記録も消す（1 つの書き込みで行う）。
-    pub fn remove_folder(&self, folder: &Path) -> Result<()> {
+    /// 削除した資料と登録の合計行数を返す。
+    pub fn remove_folder(&self, folder: &Path) -> Result<usize> {
         #[cfg(test)]
         super::fault::write("remove_folder")?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = folder.to_string_lossy();
-        tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
-        Self::delete_docs(&tx, "folder = ?1", &folder)?;
+        let bindings = tx.execute("DELETE FROM bindings WHERE folder = ?1", [folder.as_ref()])?;
+        let docs = Self::delete_docs(&tx, "folder = ?1", &folder)?;
         tx.commit()?;
-        Ok(())
+        Ok(bindings + docs)
     }
 
     /// フォルダの行を、どの実体から読んだかの記録（なければ None）。
@@ -647,12 +648,26 @@ impl SearchIndex {
 
     /// フォルダの、検索に出す行の数（出どころを確かめられない行は数えない）。
     pub fn count_folder(&self, folder: &Path) -> Result<usize> {
-        self.count_folder_excluding(folder, std::iter::empty())
+        self.count_folder_excluding(folder, std::iter::empty(), None)
     }
 
-    pub(super) fn count_folder_excluding<'a>(&self, folder: &Path, excluded: impl IntoIterator<Item = &'a Path>) -> Result<usize> {
+    pub(super) fn count_folder_excluding<'a>(
+        &self,
+        folder: &Path,
+        excluded: impl IntoIterator<Item = &'a Path>,
+        verified: Option<&HashSet<PathBuf>>,
+    ) -> Result<usize> {
         #[cfg(test)]
         super::fault::count(folder)?;
+        if let Some(verified) = verified {
+            return Ok(self.conn.query_row(
+                "SELECT COUNT(*) FROM docs WHERE folder = ?1 AND folder IN (SELECT folder FROM bindings)
+                 AND path IN (SELECT value FROM json_each(?2))
+                 AND path NOT IN (SELECT value FROM json_each(?3))",
+                params![folder.to_string_lossy(), paths_json(verified.iter().map(PathBuf::as_path))?, paths_json(excluded)?],
+                |row| row.get::<_, i64>(0),
+            )? as usize);
+        }
         // 除外がなければ path を参照せず、docs_folder の索引だけで行を数える。
         let mut excluded = excluded.into_iter().peekable();
         if excluded.peek().is_none() {
@@ -708,21 +723,35 @@ impl SearchIndex {
     /// 消去待ちの索引（[`suspend_search`]）と、索引のファイルを消す前に開いた接続からは、何も返さない
     /// （開き直した接続で検索する）。
     pub fn search(&self, terms: &[String], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, None, &[], limit)
+        self.search_scoped(terms, None, &[], &HashMap::new(), limit)
     }
 
     /// [`SearchIndex::search`] と同じく探し、`scope` のフォルダの行だけを返す。`scope` は、いま登録しているフォルダと、
     /// その足したときの実体（索引の記録 `bindings.place` と同じ形）の組。記録の実体が一致するフォルダの行だけを、
     /// 件数を絞る前に選ぶ（外したフォルダ・別の実体を同じパスに登録し直したフォルダの古い行で、上限を埋めないように）。
     pub fn search_in(&self, terms: &[String], scope: &[(String, String)], limit: usize) -> Result<Vec<Hit>> {
-        self.search_in_excluding(terms, scope, &[], limit)
+        self.search_in_excluding(terms, scope, &[], &HashMap::new(), limit)
     }
 
-    pub(super) fn search_in_excluding(&self, terms: &[String], scope: &[(String, String)], excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
-        self.search_scoped(terms, Some(scope), excluded, limit)
+    pub(super) fn search_in_excluding(
+        &self,
+        terms: &[String],
+        scope: &[(String, String)],
+        excluded: &[PathBuf],
+        verified: &HashMap<PathBuf, HashSet<PathBuf>>,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        self.search_scoped(terms, Some(scope), excluded, verified, limit)
     }
 
-    fn search_scoped(&self, terms: &[String], scope: Option<&[(String, String)]>, excluded: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
+    fn search_scoped(
+        &self,
+        terms: &[String],
+        scope: Option<&[(String, String)]>,
+        excluded: &[PathBuf],
+        verified: &HashMap<PathBuf, HashSet<PathBuf>>,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
         // 検索を終えるまで、索引のファイルを消させない
         let epochs = EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = self.path.as_deref() {
@@ -761,16 +790,19 @@ impl SearchIndex {
                FROM docs_fts CROSS JOIN docs ON docs.id = docs_fts.rowid
                WHERE docs_fts MATCH ?{query_parameter} AND folder IN ({bound})
                  AND docs.path NOT IN (SELECT value FROM json_each(?{excluded_parameter}))
+                 AND (docs.folder NOT IN (SELECT value FROM json_each(?)) OR docs.path IN (SELECT value FROM json_each(?)))
              ) WHERE matched > 0 ORDER BY matched DESC, named DESC, modified DESC, folder, id LIMIT {limit}"
         );
         let query = substring::query(&terms);
         let excluded = paths_json(excluded.iter().map(PathBuf::as_path))?;
+        let pending = paths_json(verified.keys().map(PathBuf::as_path))?;
+        let confirmed = paths_json(verified.values().flatten().map(PathBuf::as_path))?;
         let values: Vec<&str> = terms
             .iter()
             .map(String::as_str)
             .chain(scope.iter().flat_map(|(folder, place)| [folder.as_str(), place.as_str()]))
             .chain(std::iter::once(query.as_str()))
-            .chain(std::iter::once(excluded.as_str()))
+            .chain([excluded.as_str(), pending.as_str(), confirmed.as_str()])
             .collect();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
@@ -1410,7 +1442,10 @@ mod tests {
         assert_eq!(index.count_folder(Path::new("/a")).unwrap(), 2);
         index.remove_path(Path::new("/a/1.txt")).unwrap();
         assert_eq!(index.count_folder(Path::new("/a")).unwrap(), 1);
-        index.remove_folder(Path::new("/a")).unwrap();
+        assert_eq!(index.remove_folder(Path::new("/a")).unwrap(), 2);
+        assert_eq!(index.remove_folder(Path::new("/a")).unwrap(), 0);
+        bound(&index, "/a");
+        assert_eq!(index.remove_folder(Path::new("/a")).unwrap(), 1);
         assert_eq!(index.count().unwrap(), 1);
         assert_eq!(index.binding(Path::new("/a")).unwrap(), None, "記録も消す");
         assert_eq!(index.folders().unwrap(), [PathBuf::from("/b")]);
@@ -1454,10 +1489,10 @@ mod tests {
         }
         let excluded = [Path::new("/r/a.txt"), Path::new("/r/other.txt")];
         assert_eq!(index.count_folder(folder).unwrap(), 2);
-        assert_eq!(index.count_folder_excluding(folder, excluded).unwrap(), 1);
+        assert_eq!(index.count_folder_excluding(folder, excluded, None).unwrap(), 1);
         index.unbind(folder).unwrap();
         assert_eq!(index.count_folder(folder).unwrap(), 0);
-        assert_eq!(index.count_folder_excluding(folder, excluded).unwrap(), 0);
+        assert_eq!(index.count_folder_excluding(folder, excluded, None).unwrap(), 0);
     }
 
     /// 消去待ちの索引からは検索しない。記録のファイルが残っていれば、別のプロセス（起動し直したあと）でも検索しない。
