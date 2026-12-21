@@ -49,6 +49,7 @@ enum Action {
     Join,
     JoinAndRotate,
     RestoreAndJoin,
+    RestoreAndTestMic,
     TestMic,
     CaptureReadFailed,
     Leave,
@@ -144,7 +145,9 @@ struct Model {
     readable_since: Option<i64>,
     restarted_in_gap: Option<i64>,
     removed: bool,
+    store_removed: bool,
     search_started: Option<i64>,
+    mic_confirmed_since: Option<i64>,
     shared_updated: Option<i64>,
     shared_wall: Option<i64>,
     shared_used: bool,
@@ -182,6 +185,7 @@ impl Model {
             Hide,
             Restore,
             RestoreAndJoin,
+            RestoreAndTestMic,
             Back(3_000),
             Forward,
             Wait,
@@ -250,6 +254,14 @@ impl Model {
             .is_some_and(|start| self.elapsed - start >= 60_000)
         {
             self.search_started = hidden.then_some(self.elapsed);
+        } else if !hidden
+            && self.search_started.is_some()
+            && self
+                .mic_confirmed_since
+                .is_some_and(|at| self.elapsed - at > CONFIRM)
+        {
+            // MTG-049。マイクで開始が確定した会議は 2 秒ごとに専用ログの復帰を調べる。
+            self.search_started = None;
         }
         // MTG-051・052。起動時か20秒以上の消失で、書き込み先を再検索する。
         if matches!(op, RestartKiroscribe) {
@@ -325,7 +337,7 @@ impl ReferenceStateMachine for Model {
                 .is_some_and(|at| s.elapsed + POLL - at >= CONFIRM)
             && matches!(
                 op,
-                Wait | Forward | Back(_) | Rotate | TestMic | CaptureReadFailed
+                Wait | Forward | Back(_) | Rotate | TestMic | RestoreAndTestMic | CaptureReadFailed
             )
         {
             return false;
@@ -340,6 +352,11 @@ impl ReferenceStateMachine for Model {
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
             // MTG-049・052。再検索中にも単発のマイク確認を行う。
             TestMic => !s.joined && (s.search_started.is_none() || s.candidate_since.is_none()),
+            RestoreAndTestMic => {
+                !s.joined
+                    && s.hidden()
+                    && (s.search_started.is_none() || s.candidate_since.is_none())
+            }
             Leave | LeaveWithCapture => s.can_leave(matches!(op, LeaveWithCapture)),
             Join | RestoreAndJoin | JoinAndRotate => {
                 // 既知の不具合。古い参加を読み直した直後の再参加は4秒未満で録音が始まる。
@@ -368,7 +385,30 @@ impl ReferenceStateMachine for Model {
         if matches!(op, RestoreAndJoin) {
             s.hidden_since = None;
         }
+        let was_removed = s.store_removed;
+        let restored_in_return_window = s.restarted_in_gap.is_some()
+            && s.store.has_disk_active()
+            && s.store
+                .disk_started_wall
+                .is_some_and(|at| at > s.wall_offset - POLL && at <= s.wall_offset + POLL);
+        let restored_from_gap = matches!(op, RestoreAndTestMic)
+            && !s.joined
+            && was_removed
+            && ((s.store.join.is_some_and(|age| age < 2)
+                && s.store.has_state()
+                && !s.store.peer_left)
+                || restored_in_return_window);
         let hidden = s.hidden();
+        if matches!(op, RestartKiroscribe) {
+            s.store_removed = hidden;
+        } else if matches!(op, Restore | RestoreAndJoin | RestoreAndTestMic) {
+            s.store_removed = false;
+        } else if s
+            .hidden_since
+            .is_some_and(|since| s.elapsed - since >= GRACE)
+        {
+            s.store_removed = true;
+        }
         s.update_search(*op);
         let at = row_time(s.wall_offset, 0);
         let join_wall = row_time(s.wall_offset, 1);
@@ -480,7 +520,7 @@ impl ReferenceStateMachine for Model {
                 }
                 s.hidden_since = Some(s.elapsed);
             }
-            Restore => {
+            Restore | RestoreAndTestMic => {
                 s.hidden_since = None;
                 if s.joined && s.store.readable() {
                     s.unknown_state &= !s.store.has_state();
@@ -522,9 +562,20 @@ impl ReferenceStateMachine for Model {
         // MTG-007・008・040。ログとマイクの候補は同じ会議として数える。
         if matches!(op, RestartKiroscribe) {
             s.candidate_since = None;
+            s.mic_confirmed_since = None;
             s.last_detected = 0;
         }
-        let mic_candidate = s.search_started.is_some() && (s.mic || matches!(op, TestMic));
+        let search_mic =
+            s.search_started.is_some() && (s.mic || matches!(op, TestMic | RestoreAndTestMic));
+        if search_mic {
+            s.mic_confirmed_since.get_or_insert(s.elapsed);
+        } else if s.search_started.is_none()
+            || s.mic_confirmed_since
+                .is_some_and(|at| s.elapsed - at < CONFIRM)
+        {
+            s.mic_confirmed_since = None;
+        }
+        let mic_candidate = search_mic || restored_from_gap;
         if s.joined || mic_candidate {
             let since = *s.candidate_since.get_or_insert(s.elapsed);
             if matches!(op, Join | JoinAndRotate | RestoreAndJoin) {
@@ -627,7 +678,7 @@ impl Desktop {
                 self.recording = false;
             }
             Hide => fs::rename(&self.log, hidden).unwrap(),
-            Restore => fs::rename(hidden, &self.log).unwrap(),
+            Restore | RestoreAndTestMic => fs::rename(hidden, &self.log).unwrap(),
             _ => {}
         }
         // MTG-051。参加の追記と次の読み取りの間にもログを切り替える。
@@ -650,7 +701,7 @@ impl Desktop {
             at_ms: self.wall,
             mic_users: vec![MicUser {
                 id: "slack.exe".into(),
-                in_use: s.mic || matches!(op, TestMic),
+                in_use: s.mic || matches!(op, TestMic | RestoreAndTestMic),
             }],
             capture: Some(CaptureSignal {
                 opened: !matches!(op, CaptureReadFailed),
@@ -753,12 +804,13 @@ proptest! {
     #![proptest_config(prop_config())]
     #[test]
     fn clock_rollback_near_restore(waits in 0..=10usize, offset in 0..1_000i64,
-        end in prop::sample::select(vec![RestartSlack, Leave])) {
+        end in prop::sample::select(vec![RestartSlack, Leave]),
+        restore in prop::sample::select(vec![Restore, RestoreAndTestMic])) {
         // 復帰直前の確認間隔に、補正前の参加時刻が重なるようにする。
         let rollback = 10_000 + POLL * waits as i64 + offset;
         let mut actions = vec![Join, Hide, end, RestartKiroscribe, Back(rollback)];
         actions.extend(std::iter::repeat_n(Wait, waits));
-        actions.push(Restore);
+        actions.push(restore);
         replay(&actions);
     }
 
@@ -1766,4 +1818,113 @@ fn restored_join_without_state_after_historical_exit() {
         RestartKiroscribe,
         ToggleMic,
     ]);
+}
+
+#[test]
+fn restore_with_mic_test_after_rollback() {
+    for actions in [
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            Hide,
+            RestartSlack,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            SilentRestart,
+            Hide,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            Hide,
+            Leave,
+            Back(10_000),
+            RestartKiroscribe,
+            RestoreAndTestMic,
+        ],
+        vec![
+            SilentRestart,
+            Join,
+            Hide,
+            Leave,
+            Rotate,
+            Rotate,
+            RestartKiroscribe,
+            Back(14_500),
+            RestoreAndTestMic,
+        ],
+    ] {
+        replay_with_delay(&actions, 80);
+        replay(&actions);
+    }
+    let mut double_gap = vec![
+        Join,
+        Hide,
+        Leave,
+        Restore,
+        Hide,
+        RestartKiroscribe,
+        Back(30_000),
+    ];
+    double_gap.extend([Wait; 8]);
+    double_gap.push(RestoreAndTestMic);
+    replay_generated(&double_gap);
+    replay_with_delay(&double_gap, 80);
+}
+
+#[test]
+fn restore_and_join_after_rollback_confirms_in_four_seconds() {
+    for actions in [
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndJoin,
+            Wait,
+            Wait,
+        ],
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndJoin,
+            ToggleMic,
+            Wait,
+        ],
+    ] {
+        replay_with_delay(&actions, 80);
+    }
+}
+
+#[test]
+fn invalid_utf8_prefix_before_initial_rows() {
+    let mut pc = Desktop::new();
+    pc.read_delay = Some(80);
+    let mut file = OpenOptions::new().append(true).open(&pc.log).unwrap();
+    file.write_all(&[0xFF; 40]).unwrap();
+    writeln!(file).unwrap();
+    drop(file);
+    let mut s = Model::default();
+    for op in [Join, SilentRestart, Back(7_010), RestartKiroscribe] {
+        s = Model::apply(s, &op);
+        pc.step(&s, op);
+    }
+    Desktop::teardown(pc, s);
 }
