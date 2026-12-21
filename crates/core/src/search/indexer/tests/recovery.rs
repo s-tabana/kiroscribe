@@ -816,3 +816,59 @@ fn rescan_cancels_retry_for_a_deleted_addition() {
     assert!(reader.inner.shared.lock().unwrap().file_retry.is_empty());
     assert_eq!(reader.status().files, 1);
 }
+
+// [IDX-003][IDX-035] 一覧の読み取りに失敗しても、削除済みの資料は上限に数えない。
+#[test]
+fn file_limit_after_failed_listing() {
+    for retry_write in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = PathBuf::from(&folders[0].path);
+        let old = root.join("old.txt");
+        std::fs::write(&old, "旧資料").unwrap();
+        let (reader, mut worker, rx) =
+            pending_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        worker.limits.max_files = 2;
+        worker.handle(1, Command::Enable(folders[..1].to_vec()));
+        assert_eq!(reader.status().files, 2);
+
+        std::fs::remove_file(&old).unwrap();
+        let plan = Plan::new(Fault::Read, 2, 2).run(|| {
+            worker.apply_changes(BTreeSet::from([root.clone()]));
+        });
+        assert_eq!(plan.failed, ["known_files", "known_files"]);
+        assert!(worker.index.as_ref().unwrap().contains(&old).unwrap());
+        assert_eq!(reader.status().files, 1);
+
+        let added = root.join("new.txt");
+        std::fs::write(&added, "追加資料").unwrap();
+        if retry_write {
+            worker.defer_file_writes(&root, std::slice::from_ref(&added));
+            worker.retry_file(&root, &added, worker.handled_generation);
+        } else {
+            worker.apply_changes(BTreeSet::from([added.clone()]));
+        }
+        assert!(worker.index.as_ref().unwrap().contains(&added).unwrap());
+        assert_eq!(
+            reader.search(&["追加資料".into()], None, 10).0[0].path,
+            added
+        );
+        assert_eq!(reader.status().files, 2);
+        assert!(!reader.status().folders[0].truncated);
+
+        std::fs::write(&old, "復元資料").unwrap();
+        worker.apply_changes(BTreeSet::from([old.clone()]));
+        assert!(reader.status().folders[0].truncated);
+        assert_eq!(reader.status().files, 2);
+        assert!(reader.search(&["復元資料".into()], None, 10).0.is_empty());
+        Plan::normal().run(|| retry(&reader, worker, rx, false, None));
+        assert_eq!(reader.status().files, 2);
+        assert_eq!(
+            SearchIndex::open_existing(&reader.inner.index_path)
+                .unwrap()
+                .count()
+                .unwrap(),
+            2
+        );
+    }
+}

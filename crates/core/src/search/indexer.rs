@@ -2504,6 +2504,18 @@ impl Worker {
         if self.stale(generation) {
             return false;
         }
+        // 未照合の行がある間は、フォルダを再走査して上限を判定する。
+        // 同じパスに資料が戻った場合も、新規の資料と同じ上限を適用する。
+        if !files.is_empty()
+            && self
+                .shared
+                .lock()
+                .unwrap()
+                .verified_files
+                .contains_key(root)
+        {
+            return false;
+        }
         // 名前変更などで届いた追加の上限を判定する前に、削除を反映する。
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
@@ -2700,10 +2712,7 @@ impl Worker {
             Ok(None) => true,
             Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => false,
             Ok(Some(_)) | Err(_) => match opened.inspect(path, self.limits) {
-                Some(file) => {
-                    self.apply_file_updates(&opened, &[file], Vec::new(), generation);
-                    false
-                }
+                Some(file) => !self.apply_file_updates(&opened, &[file], Vec::new(), generation),
                 None => {
                     let changes = self.changes;
                     self.apply_file_updates(&opened, &[], vec![path.to_path_buf()], generation);
