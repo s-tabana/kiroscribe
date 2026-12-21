@@ -823,11 +823,12 @@ pub fn spawn(app: AppHandle) {
                         let (mut observation, store) = observe_detailed();
                         let reading = current_reading();
                         let capture = reading.as_ref().map(|(signal, _)| signal);
-                        let update = slack.poll_with_processes_live(
+                        let update = slack.poll_snapshot(
                             now,
                             slack_mic_in_use(&observation, own_exe.as_deref()),
-                            &slack_processes(),
+                            slack_processes().as_deref(),
                             tracker.slack_capture_active_live(capture, now),
+                            Moment::now,
                         );
                         if let Some(reason) = update.switched_to_microphone {
                             crate::debug::record(
@@ -1073,10 +1074,10 @@ fn slack_watcher() -> SlackWatcher {
 }
 
 /// 動いている slack.exe のインストール先と起動時刻。E2E では作業フォルダの値で差し替える。
-fn slack_processes() -> Vec<slack_log::SlackProcess> {
+fn slack_processes() -> Option<Vec<slack_log::SlackProcess>> {
     #[cfg(feature = "e2e")]
     if let Some(started) = e2e_slack_started_ms() {
-        return vec![slack_log::SlackProcess::simulated(started)];
+        return Some(vec![slack_log::SlackProcess::simulated(started)]);
     }
     slack_log::running_slack_processes()
 }
