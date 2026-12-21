@@ -823,8 +823,8 @@ pub fn spawn(app: AppHandle) {
                         let (mut observation, store) = observe_detailed();
                         let reading = current_reading();
                         let capture = reading.as_ref().map(|(signal, _)| signal);
-                        let update = slack.poll_with_processes(
-                            now.wall_ms,
+                        let update = slack.poll_with_processes_live(
+                            now,
                             slack_mic_in_use(&observation, own_exe.as_deref()),
                             &slack_processes(),
                             tracker.slack_capture_active_live(capture, now),
