@@ -98,3 +98,40 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  credential-manager-repeat:
+    name: 資格情報マネージャーのテストの繰り返し（一時）
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: ビルド
+        run: cargo test -p kiroscribe-core --locked --lib --no-run
+
+      # 3つのテストを並列のまま100回繰り返し、失敗した回の出力を残す
+      - name: 100回の繰り返し
+        shell: bash
+        run: |
+          failures=0
+          for i in $(seq 100); do
+            if ! cargo test -p kiroscribe-core --locked --lib -- credential_manager --skip the_product_stores > run.log 2>&1; then
+              failures=$((failures + 1))
+              echo "== ${i} 回目: 失敗"
+              cat run.log
+            elif ! grep -q "3 passed" run.log; then
+              echo "== ${i} 回目: 対象の3件が実行されていない"
+              cat run.log
+              exit 1
+            fi
+          done
+          echo "失敗 ${failures} 回 / 100 回"
+          test "${failures}" -eq 0
