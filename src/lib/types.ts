@@ -58,6 +58,19 @@ export interface Settings {
   companionModel: string;
   /** 会議の相棒が、Kiroscribe の過去のノートからも探す */
   companionNotes: boolean;
+  /** 会議の相棒が、Chrome と Edge の履歴とブックマークからも探す */
+  companionBrowser: boolean;
+  /** 履歴とブックマークを探すプロファイル */
+  browserProfiles: BrowserProfileRef[];
+}
+
+/** 対象のブラウザ */
+export type BrowserKind = "chrome" | "edge";
+
+/** 選んだプロファイル（ユーザーデータのフォルダの中の、フォルダの名前で指す） */
+export interface BrowserProfileRef {
+  browser: BrowserKind;
+  dir: string;
 }
 
 /**
@@ -93,6 +106,8 @@ export const DEFAULT_SETTINGS: Settings = {
   companion: true,
   companionModel: "claude-haiku-5-5",
   companionNotes: true,
+  companionBrowser: false,
+  browserProfiles: [],
 };
 
 // ---- 会議の相棒の資料の索引 ----

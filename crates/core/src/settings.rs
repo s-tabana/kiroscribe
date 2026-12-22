@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::error::{CoreError, Result, ServiceName};
+use crate::search::browser::ProfileRef;
 use crate::secrets::Provider;
 
 pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
@@ -168,6 +169,10 @@ pub struct Settings {
     pub companion_model: String,
     /// 会議の相棒が、Kiroscribe の過去のノートからも探す。
     pub companion_notes: bool,
+    /// 会議の相棒が、Chrome と Edge の履歴とブックマークからも探す。
+    pub companion_browser: bool,
+    /// 履歴とブックマークを探すプロファイル。
+    pub browser_profiles: Vec<ProfileRef>,
 }
 
 /// 設定と、自動録音の保存値の通し番号の組。
@@ -208,6 +213,8 @@ impl Default for Settings {
             companion: true,
             companion_model: DEFAULT_COMPANION_MODEL.to_string(),
             companion_notes: true,
+            companion_browser: false,
+            browser_profiles: Vec::new(),
         }
     }
 }

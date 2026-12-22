@@ -78,6 +78,13 @@ jobs:
           KIROSCRIBE_LIVE_TESTS: "1"
         run: cargo test --workspace --locked
 
+      # ランナーに入っている Chrome と Edge を、テスト用のプロファイル（--user-data-dir）で起動し、
+      # 架空のページの履歴とブックマークを起動中に読めることを確かめる（crates/core/tests/browser_real.rs）
+      - name: Chrome と Edge の履歴とブックマークの読み取り
+        env:
+          KIROSCRIBE_BROWSER_TESTS: "1"
+        run: cargo test -p kiroscribe-core --test browser_real --locked -- --nocapture --test-threads=1
+
       # アプリ内更新の署名に使う秘密鍵は、リリース（release.yml）でだけ使う。
       # ここでは署名の要る成果物を作らない設定を重ねて、鍵なしでビルドする。
       # （bash にしているのは、PowerShell だと `--` 以降の引数が npm に正しく渡らないことがあるため）
