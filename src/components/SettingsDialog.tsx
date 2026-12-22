@@ -635,6 +635,8 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                   settings={settings}
                   onCompanionChange={(value) => update("companion", value)}
                   onNotesChange={(value) => update("companionNotes", value)}
+                  onBrowserChange={(value) => update("companionBrowser", value)}
+                  onBrowserProfilesChange={(value) => update("browserProfiles", value)}
                   onError={(text) => setMessage({ kind: "error", text })}
                   modelSelect={
                     <ModelSelect

@@ -276,6 +276,8 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
         companion::get_companion_state,
         companion::open_companion_file,
         companion::open_companion_note,
+        companion::open_companion_page,
+        companion::get_browser_profiles,
         companion::append_companion_result,
         companion::window::get_companion_window_state,
         companion::window::expand_companion_window,

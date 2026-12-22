@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use rusqlite::{params, params_from_iter};
+use serde::{Deserialize, Serialize};
 
 use super::{epoch_in, epoch_key, is_search_suspended, SearchIndex, EPOCHS};
 use crate::error::Result;
@@ -32,7 +33,8 @@ CREATE INDEX pages_url ON pages(url);
 "#;
 
 /// ページの行の出どころ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PageKind {
     History,
     Bookmark,

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::companion::{CompanionResult, SourceKind};
 use kiroscribe_core::notes::Note;
+use kiroscribe_core::search::browser::filter::openable_page_url;
+use kiroscribe_core::search::browser::profiles::{list_profiles, BrowserListing};
 use kiroscribe_core::search::browser::{selected_profiles, BrowserRoots};
 use kiroscribe_core::search::store::NoteDoc;
 use kiroscribe_core::search::{
@@ -82,6 +84,45 @@ pub fn open_companion_file(
     #[cfg(not(feature = "e2e"))]
     tauri_plugin_opener::open_path(&path, None::<&str>)
         .map_err(|_| CommandError("ファイルを開けませんでした".into()))
+}
+
+/// ブラウザの資料を、既定のブラウザで開く。保存した結果の URL が、いまも索引にあるときだけ開く。
+#[tauri::command(async)]
+pub fn open_companion_page(
+    state: State<'_, AppState>,
+    companion: State<'_, CompanionState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<()> {
+    let missing =
+        || CommandError("このページは、ブラウザの履歴とブックマークの索引にありません".into());
+    let result = state
+        .db()
+        .get_companion_result(&note_id, segment_id)
+        .map_err(|_| missing())?;
+    if result.source != SourceKind::Browser {
+        return Err(missing());
+    }
+    let url = openable_page_url(&result.location)
+        .ok_or_else(|| CommandError("このリンクは開けません".into()))?;
+    if !companion.indexer.has_page(&result.location) {
+        return Err(missing());
+    }
+    // E2E テスト用のビルドでは、ブラウザを開かずに記録だけする
+    #[cfg(feature = "e2e")]
+    {
+        crate::e2e::record_opened_url(&url);
+        Ok(())
+    }
+    #[cfg(not(feature = "e2e"))]
+    tauri_plugin_opener::open_url(url, None::<&str>)
+        .map_err(|err| CommandError(format!("ブラウザを開けませんでした: {err}")))
+}
+
+/// 設定の欄に一覧にする、Chrome と Edge のプロファイル。
+#[tauri::command(async)]
+pub fn get_browser_profiles() -> Vec<BrowserListing> {
+    list_profiles(&browser_roots())
 }
 
 #[tauri::command]

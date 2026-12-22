@@ -157,3 +157,53 @@ test("[CMP-021][CMP-022][CMP-027][CMP-029][CMP-034][DAT-001][SEC-011][IPC-005] �
   await session.waitForText(detail, question);
   assert.equal(ctx.server.messages.length, 2, "ノートを開き直しても API を再度呼ばない");
 });
+
+test("[IDX-020][IDX-029][IDX-026] ブラウザの履歴とブックマークは初期値でオフ。オンにしてプロファイルを選ぶと、ブックマークのページが資料になり、ブラウザで開ける", async (ctx) => {
+  const url = "http://wiki.example.com/expense?id=1";
+  const title = "経費の申請のページ";
+  const userData = path.join(ctx.work.dir, "browser", "Google", "Chrome", "User Data");
+  fs.mkdirSync(path.join(userData, "Default"), { recursive: true });
+  fs.writeFileSync(
+    path.join(userData, "Local State"),
+    JSON.stringify({ profile: { info_cache: { Default: { name: "架空のプロファイル" } } } }),
+  );
+  const bookmarks = { version: 1, roots: { other: { type: "folder", name: "other", children: [{ type: "url", name: title, url }] } } };
+  fs.writeFileSync(path.join(userData, "Default", "Bookmarks"), JSON.stringify(bookmarks));
+  ctx.server.openai.text = (n) => n === 1 ? "経費の申請のページ、どこでしたっけ" : `模擬の文字起こし ${n}。`;
+  ctx.server.anthropic.reply = (body) => body.max_tokens === 2_000
+    ? { json: { requested: true, target: "経費の申請", terms: ["経費", "申請", "ページ"], period: "なし" } }
+    : { json: { choice: 1, passage: title, clues: ["経費"] } };
+
+  const browser = settingsCheck("ブラウザの履歴とブックマーク（Chrome・Edge）");
+  const profile = settingsCheck("Chrome: 架空のプロファイル");
+  const profiles = `xpath:${SECTION}//div[@role="group"][@aria-labelledby="browser-profiles-title"]`;
+  let session = await ctx.launch();
+  await openSettings(session);
+  assert.equal(await (await session.$(browser)).isSelected(), false, "初期値はオフ");
+  assert.equal(await session.exists('[aria-labelledby="browser-profiles-title"]'), false, "オンにするまで一覧を出さない");
+  await session.click(browser);
+  await session.waitForText(profiles, "探すプロファイルを選んでください。");
+  await session.waitForText(profiles, "Edge: 見つかりません");
+  assert.equal(await (await session.$(profile)).isSelected(), false, "どのプロファイルも選んでいない");
+  await session.click(profile);
+  await saveSettings(session);
+  await closeSettings(session);
+
+  session = await ctx.relaunch();
+  await openSettings(session);
+  assert.equal(await (await session.$(profile)).isSelected(), true, "起動し直しても残る");
+  await closeSettings(session);
+
+  await createNote(session, { title: "相棒の動作確認" });
+  await pressBarButton(session, "録音を開始");
+  await openTranscript(session);
+  const badge = ".transcript-list button.companion-found";
+  await session.waitForText(badge, title, { timeout: 30_000 });
+  await session.waitForText(badge, "ブラウザ（wiki.example.com）");
+  await session.click(badge);
+  await session.click('xpath://article[@aria-label="相棒が見つけた情報"]//button[normalize-space(.)="ブラウザで開く"]');
+  await session.waitUntil(() => ctx.work.openedUrls().length === 1, { message: "既定のブラウザで開く" });
+  assert.deepEqual(ctx.work.openedUrls(), [url]);
+  await pressBarButton(session, "停止");
+  await session.$(barButton("録音を再開"), { timeout: 30_000 });
+});

@@ -1430,3 +1430,78 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     h.save_settings(|settings| settings.companion = false);
     assert!(!indexer.has_page("https://rebuilt.example/"));
 }
+
+/// ブックマークのページは、答えの資料になり、索引にあるあいだだけ既定のブラウザで開ける。
+/// AI には、クエリを除いた URL を送る。
+// [CMP-031][CMP-043][IDX-024][IDX-026]
+#[test]
+fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
+    const URL: &str = "http://wiki.example.com/expense?id=EXAMPLE";
+    let h = Harness::new();
+    let user_data = BrowserRoots::from_local_app_data(&h.fixture.file("browser"))
+        .chrome
+        .unwrap();
+    let profile = user_data.join("IpcPages");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("Bookmarks"),
+        json!({ "version": 1, "roots": { "other": { "type": "folder", "name": "other", "children": [
+            { "type": "url", "name": TITLE, "url": URL }
+        ] } } })
+        .to_string(),
+    )
+    .unwrap();
+    h.save_settings(|settings| settings.companion = false);
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_browser = true;
+        settings.browser_profiles = vec![ProfileRef {
+            browser: BrowserKind::Chrome,
+            dir: "IpcPages".into(),
+        }];
+    });
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+    wait_until("ブックマークの索引", || {
+        indexer.has_page(URL).then_some(())
+    });
+
+    let note = h.note("会議の題名", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            judgement("精算の手順")
+        } else {
+            companion_response(json!({ "choice": 1, "passage": TITLE, "clues": [] }))
+        }
+    });
+    utter(&h, Speaker::Them, REQUEST);
+    let badge = wait_badge(&h, &note, "found");
+    let result = &badge["result"];
+    assert_eq!(result["source"], "browser");
+    assert_eq!(result["title"], TITLE);
+    assert_eq!(result["location"], URL);
+    let sent = h
+        .claude_requests()
+        .iter()
+        .map(|body| body.to_string())
+        .collect::<String>();
+    assert!(sent.contains("ブラウザ（wiki.example.com）"), "{sent}");
+    assert!(sent.contains("http://wiki.example.com/expense"), "{sent}");
+    assert!(!sent.contains("id=EXAMPLE"), "{sent}");
+
+    let args = json!({ "noteId": note, "segmentId": result["segmentId"] });
+    assert!(h.call("open_companion_file", args.clone()).is_err());
+    assert_eq!(h.ok("open_companion_page", args.clone()), Value::Null);
+    let opened = std::fs::read_to_string(h.fixture.file("opened-urls.log")).unwrap();
+    assert_eq!(opened.trim(), URL);
+    h.ok("stop_recording", json!({}));
+
+    h.save_settings(|settings| settings.companion_browser = false);
+    assert_eq!(
+        h.call("open_companion_page", args.clone()).unwrap_err(),
+        "このページは、ブラウザの履歴とブックマークの索引にありません"
+    );
+    let opened = std::fs::read_to_string(h.fixture.file("opened-urls.log")).unwrap();
+    assert_eq!(opened.trim(), URL, "索引にないページは開かない");
+    assert_eq!(view(&h, &note)["results"][0]["location"], URL);
+}

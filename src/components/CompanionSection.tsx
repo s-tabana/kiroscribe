@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import { hourlyCostText, hourlyCostUsd, indexStatusText } from "../lib/companion";
-import type { SearchIndexStatus, Settings } from "../lib/types";
+import type { BrowserProfileRef, SearchIndexStatus, Settings } from "../lib/types";
+import { BrowserSources } from "./BrowserSources";
 
 interface CompanionSectionProps {
   settings: Settings;
@@ -9,6 +10,8 @@ interface CompanionSectionProps {
   modelSelect: ReactNode;
   onCompanionChange(value: boolean): void;
   onNotesChange(value: boolean): void;
+  onBrowserChange(value: boolean): void;
+  onBrowserProfilesChange(value: BrowserProfileRef[]): void;
   onError(message: string): void;
 }
 
@@ -16,7 +19,15 @@ interface CompanionSectionProps {
  * 設定画面の「会議の相棒」の欄。オンとオフと相棒のモデルは「設定を保存」で保存する。
  * 探すフォルダの追加・外す・「中身を送らない」は、その場で保存する。
  */
-export function CompanionSection({ settings, modelSelect, onCompanionChange, onNotesChange, onError }: CompanionSectionProps) {
+export function CompanionSection({
+  settings,
+  modelSelect,
+  onCompanionChange,
+  onNotesChange,
+  onBrowserChange,
+  onBrowserProfilesChange,
+  onError,
+}: CompanionSectionProps) {
   const backend = useBackend();
   const [index, setIndex] = useState<SearchIndexStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -78,7 +89,12 @@ export function CompanionSection({ settings, modelSelect, onCompanionChange, onN
             "探すフォルダで見つかった資料の題名・場所（フォルダの名前と、そこからの相対のパス）・抜粋" +
             "（「中身を送らない」にしたフォルダは、抜粋を送りません）。" +
             (settings.companionNotes ? "過去のノートで見つかったノートの題名・作成日時と抜粋。" : "") +
-            "資料のファイルそのもの・索引・PC の中のフルパスは送りません。"}
+            (settings.companionBrowser
+              ? "ブラウザの履歴とブックマークで見つかったページの題名と、クエリとフラグメントを除いた URL。"
+              : "") +
+            "資料のファイルそのもの・索引・PC の中のフルパス" +
+            (settings.companionBrowser ? "・ブラウザの履歴の全体・ブックマークのフォルダの名前" : "") +
+            "は送りません。"}
         </dd>
         <dt>費用</dt>
         <dd>
@@ -103,6 +119,14 @@ export function CompanionSection({ settings, modelSelect, onCompanionChange, onN
           </small>
         </span>
       </label>
+
+      <BrowserSources
+        settings={settings}
+        failures={index?.browser ?? []}
+        onEnabledChange={onBrowserChange}
+        onProfilesChange={onBrowserProfilesChange}
+        onError={onError}
+      />
 
       <div className="companion-folders">
         <h4 id="companion-folders-title">探すフォルダ</h4>

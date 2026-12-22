@@ -7,6 +7,7 @@ import type {
   AiKind,
   ApiKeyStatus,
   AudioDevice,
+  BrowserListing,
   ChatMessage,
   CompanionLive,
   CompanionNotice,
@@ -87,6 +88,10 @@ export interface Backend {
   getCompanionState(noteId: string): Promise<CompanionView>;
   openCompanionFile(noteId: string, segmentId: number): Promise<void>;
   openCompanionNote(noteId: string, segmentId: number): Promise<string>;
+  /** ブラウザの資料を、既定のブラウザで開く（いまも索引にある URL だけ） */
+  openCompanionPage(noteId: string, segmentId: number): Promise<void>;
+  /** 設定の欄に一覧にする、Chrome と Edge のプロファイル */
+  getBrowserProfiles(): Promise<BrowserListing[]>;
   appendCompanionResult(noteId: string, segmentId: number): Promise<Note>;
   onCompanionUpdated(cb: (live: CompanionLive) => void, onReady?: () => void): Unsubscribe;
   onCompanionNotice(cb: (notice: CompanionNotice) => void): Unsubscribe;
@@ -322,6 +327,8 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["ノートが見つかりません", "notFound"],
   ["ファイルが見つかりません（移動または削除された可能性があります）", "notFound"],
   ["相棒の結果が見つかりません", "notFound"],
+  ["このページは、ブラウザの履歴とブックマークの索引にありません", "notFound"],
+  ["このリンクは開けません", "invalidInput"],
   ["このフォルダは一覧にありません", "notFound"],
   ["公開されているリリースがありません", "notFound"],
   ["Chromium 系に読み込む拡張機能のフォルダがありません", "notFound"],
@@ -453,6 +460,8 @@ export function createTauriBackend(): Backend {
     getCompanionState: (noteId) => invoke("get_companion_state", { noteId }),
     openCompanionFile: (noteId, segmentId) => invoke("open_companion_file", { noteId, segmentId }),
     openCompanionNote: (noteId, segmentId) => invoke("open_companion_note", { noteId, segmentId }),
+    openCompanionPage: (noteId, segmentId) => invoke("open_companion_page", { noteId, segmentId }),
+    getBrowserProfiles: () => invoke("get_browser_profiles"),
     appendCompanionResult: (noteId, segmentId) => invoke("append_companion_result", { noteId, segmentId }),
     onCompanionUpdated: (cb, onReady) => subscribe("companion-updated", cb, onReady),
     onCompanionNotice: (cb) => subscribe("companion-notice", cb),

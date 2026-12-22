@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::browser::sync::{Batch, BrowserSync};
-use super::browser::{history::COPY_DIR, BrowserRoots, ProfileRef, ReadFailure};
+use super::browser::{history::COPY_DIR, BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use super::extract::{extract_within, Extracted};
 use super::store::{
     erase_marker, index_files, inherit_suspension, is_search_suspended, remove_index_files,
@@ -173,8 +173,21 @@ pub struct IndexStatus {
     /// 最後に索引を更新し終えた時刻
     pub updated_at: Option<i64>,
     pub folders: Vec<FolderStatus>,
+    /// 履歴かブックマークを読めなかったプロファイルと、その理由
+    pub browser: Vec<BrowserFailure>,
     /// 状態が変わるたびに増える番号（画面は、これが小さい古い状態で、新しい状態を上書きしない）
     pub revision: u64,
+}
+
+/// 読めなかったプロファイルの履歴かブックマーク 1 件（IDX-025）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFailure {
+    pub browser: BrowserKind,
+    /// プロファイルのフォルダの名前
+    pub dir: String,
+    pub kind: PageKind,
+    pub reason: ReadFailure,
 }
 
 type StatusCallback = Arc<dyn Fn(&IndexStatus) + Send + Sync>;
@@ -221,6 +234,8 @@ enum Message {
 
 struct Shared {
     status: IndexStatus,
+    /// 読めなかったブラウザの資料（状態を知らせるたびに添える）
+    browser_failures: Vec<BrowserFailure>,
     enabled: bool,
     /// 過去のノートの索引を作るか（相棒と「Kiroscribe の過去のノート」の両方がオン）
     notes: bool,
@@ -287,7 +302,11 @@ impl Shared {
 
     fn set_status(&mut self, status: IndexStatus) {
         let revision = self.status.revision + 1;
-        self.status = IndexStatus { revision, ..status };
+        self.status = IndexStatus {
+            revision,
+            browser: self.browser_failures.clone(),
+            ..status
+        };
     }
 }
 
@@ -420,8 +439,10 @@ impl Indexer {
                 files: 0,
                 updated_at: None,
                 folders: Vec::new(),
+                browser: Vec::new(),
                 revision: 0,
             },
+            browser_failures: Vec::new(),
             enabled: false,
             notes: false,
             notes_generation: 0,
@@ -2248,6 +2269,7 @@ impl Worker {
             while let Some(batch) = browser.take_batch() {
                 browser.finished(&batch);
             }
+            self.publish_browser_failures(&browser);
             return;
         }
         if self.suspended || self.folder_writes_paused() {
@@ -2270,6 +2292,33 @@ impl Worker {
             }
             browser.finished(&batch);
         }
+        self.publish_browser_failures(&browser);
+    }
+
+    /// 読めなかったブラウザの資料が変わったら、状態を知らせる。
+    fn publish_browser_failures(&mut self, browser: &BrowserSync) {
+        let failures: Vec<BrowserFailure> = browser
+            .failures()
+            .into_iter()
+            .map(|(profile, kind, reason)| BrowserFailure {
+                browser: profile.browser,
+                dir: profile.dir,
+                kind,
+                reason,
+            })
+            .collect();
+        let _order = self.order.lock().unwrap();
+        let status = {
+            let mut shared = self.shared.lock().unwrap();
+            if shared.browser_failures == failures {
+                return;
+            }
+            shared.browser_failures = failures;
+            let status = shared.status.clone();
+            shared.set_status(status);
+            shared.status.clone()
+        };
+        (self.on_status)(&status);
     }
 
     /// 1 回の読み直しの結果を索引に書く。書き込み中で読めなかったものは、前の内容を残す。
@@ -3650,6 +3699,7 @@ impl Worker {
                     None
                 },
                 folders: rows,
+                browser: Vec::new(),
                 revision: 0,
             };
             shared.set_status(status);
@@ -4659,8 +4709,10 @@ mod tests {
                 files: 0,
                 updated_at: None,
                 folders: Vec::new(),
+                browser: Vec::new(),
                 revision: 0,
             },
+            browser_failures: Vec::new(),
             enabled,
             notes: false,
             notes_generation: 0,

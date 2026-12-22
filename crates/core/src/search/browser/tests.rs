@@ -8,7 +8,7 @@ use super::history::tests::write_history;
 use super::history::COPY_DIR;
 use super::{BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use crate::debug_log::DebugLog;
-use crate::search::{IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
+use crate::search::{BrowserFailure, IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
 use crate::time::now_ms;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -275,6 +275,7 @@ fn removing_a_profile_or_turning_off_removes_its_pages() {
 }
 
 /// 書き込み中で読めないときは前の内容を残し、ほかの理由では消す。ほかのプロファイルは読む。
+/// 理由は、索引の状態にも添える。
 // [IDX-023]
 #[test]
 fn a_profile_being_written_keeps_its_previous_pages() {
@@ -303,11 +304,22 @@ fn a_profile_being_written_keeps_its_previous_pages() {
         indexer.browser_failures(),
         [(chrome(), PageKind::History, ReadFailure::Missing)]
     );
+    wait_until("状態の理由", || {
+        indexer.status().browser
+            == [BrowserFailure {
+                browser: BrowserKind::Chrome,
+                dir: "Default".into(),
+                kind: PageKind::History,
+                reason: ReadFailure::Missing,
+            }]
+    });
     // 読めるようになったら、理由を消す
     fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
     indexer.set_recording_note(Some("note"));
     wait_found(&indexer, &["https://a.example/", "https://e.example/"]);
-    wait_until("理由の消去", || indexer.browser_failures().is_empty());
+    wait_until("理由の消去", || {
+        indexer.browser_failures().is_empty() && indexer.status().browser.is_empty()
+    });
 }
 
 /// 索引に書けないあいだは反映せず、書けるようになったら反映する。

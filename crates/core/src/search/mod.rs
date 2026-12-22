@@ -19,7 +19,8 @@ pub mod url;
 pub mod walk;
 
 pub use indexer::{
-    FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource, SearchFolder,
+    BrowserFailure, FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource,
+    SearchFolder,
 };
 pub use store::{Hit, PageHit, PageKind, SearchIndex, INDEX_FILE};
 

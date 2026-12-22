@@ -422,6 +422,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     files: 0,
     updatedAt: settings.companion ? now() : null,
     folders: [],
+    browser: [],
     revision: 0,
   };
   const searchIndexEvents = new Emitter<SearchIndexStatus>();
@@ -925,6 +926,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     async openCompanionNote() {
       throw "ノートが見つかりません";
+    },
+    async openCompanionPage() {
+      throw "このページは、ブラウザの履歴とブックマークの索引にありません";
+    },
+    async getBrowserProfiles() {
+      return [];
     },
     async appendCompanionResult() {
       throw "相棒の結果が見つかりません";

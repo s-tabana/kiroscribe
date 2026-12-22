@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
-import { companionCopyText, COMPANION_SOURCE_LABEL } from "../lib/companion";
+import { COMPANION_ACTIONS, companionCopyText, companionSourceLabel } from "../lib/companion";
 import type { CompanionResult } from "../lib/types";
 
 interface Props {
@@ -19,7 +19,7 @@ export function CompanionDetail({ noteId, result, onClose, onOpenNote, onAppend,
   const [working, setWorking] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(true);
-  const file = result.source === "folder";
+  const actions = COMPANION_ACTIONS[result.source];
 
   useEffect(() => {
     mounted.current = true;
@@ -55,8 +55,10 @@ export function CompanionDetail({ noteId, result, onClose, onOpenNote, onAppend,
   };
 
   const open = () => act(async () => {
-    if (file) {
+    if (result.source === "folder") {
       await backend.openCompanionFile(noteId, result.segmentId);
+    } else if (result.source === "browser") {
+      await backend.openCompanionPage(noteId, result.segmentId);
     } else {
       const id = await backend.openCompanionNote(noteId, result.segmentId);
       if (mounted.current) onOpenNote(id);
@@ -75,7 +77,7 @@ export function CompanionDetail({ noteId, result, onClose, onOpenNote, onAppend,
         <span className="companion-detail-label">相棒が見つけた情報</span>
       </div>
       <h1>{result.title}</h1>
-      <p className="companion-detail-label">{COMPANION_SOURCE_LABEL[result.source]}</p>
+      <p className="companion-detail-label">{companionSourceLabel(result)}</p>
       <p className="companion-text">{result.location}</p>
       <h2>きっかけの発言</h2>
       <p className="companion-text">{result.utterance}</p>
@@ -93,8 +95,8 @@ export function CompanionDetail({ noteId, result, onClose, onOpenNote, onAppend,
         </>
       )}
       <div className="companion-actions">
-        <button type="button" className="button" onClick={() => void copy()}>{file ? "パスをコピー" : "要点をコピー"}</button>
-        <button type="button" className="button" onClick={() => void open()} disabled={working}>{file ? "ファイルを開く" : "ノートを開く"}</button>
+        <button type="button" className="button" onClick={() => void copy()}>{actions.copy}</button>
+        <button type="button" className="button" onClick={() => void open()} disabled={working}>{actions.open}</button>
         <button type="button" className="button" onClick={() => void append()} disabled={working || appending}>メモに追記</button>
       </div>
       {copyStatus && <p role="status">{copyStatus}</p>}
