@@ -2288,12 +2288,14 @@ mod tests {
                 os_rebooted: None,
                 had_panic: false,
                 had_session_ending: false,
+                version_changed: None,
             },
         );
 
         let entries = lines(&log.files()[0]);
         assert_eq!(entries[0].event, "app.previous_exit_missing");
         assert_eq!(entries[0].fields.get("osRebooted"), None);
+        assert_eq!(entries[0].fields.get("versionChanged"), None);
     }
 
     // [LOG-013]

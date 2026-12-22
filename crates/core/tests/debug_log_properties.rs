@@ -678,7 +678,8 @@ proptest! {
                 "event": "app.previous_exit_missing",
                 "fields": {
                     "activeWork": ["recording"],
-                    "osRebooted": os_rebooted_non_bool,
+                    "osRebooted": os_rebooted_non_bool.clone(),
+                    "versionChanged": os_rebooted_non_bool,
                     "hadPanic": false,
                     "hadSessionEnding": false,
                     "extraSecret": format!("{api_key} {user_path}"),
@@ -869,6 +870,11 @@ proptest! {
                 prop_assert!(
                     line.pointer("/fields/osRebooted").is_none(),
                     "非真偽値の osRebooted が残った: {}",
+                    line
+                );
+                prop_assert!(
+                    line.pointer("/fields/versionChanged").is_none(),
+                    "非真偽値の versionChanged が残った: {}",
                     line
                 );
             }
@@ -1498,6 +1504,7 @@ proptest! {
                 os_rebooted: Some(true),
                 had_panic: false,
                 had_session_ending: false,
+                version_changed: Some(false),
             },
             LogEvent::TraySaveFailed { diagnostic: diag.clone() },
             LogEvent::SettingsMigrationFailed { diagnostic: diag.clone() },

@@ -1115,6 +1115,7 @@ pub enum LogEvent {
         os_rebooted: Option<bool>,
         had_panic: bool,
         had_session_ending: bool,
+        version_changed: Option<bool>,
     },
     TraySaveFailed {
         diagnostic: ErrorDiagnostic,
@@ -1832,6 +1833,7 @@ impl LogEvent {
                 os_rebooted,
                 had_panic,
                 had_session_ending,
+                version_changed,
             } => {
                 if let Some(at) = prev_started_at.filter(|s| is_safe_rfc3339(s)) {
                     fields.insert("prevStartedAt".into(), json!(at));
@@ -1850,6 +1852,9 @@ impl LogEvent {
                 }
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
+                if let Some(version_changed) = version_changed {
+                    fields.insert("versionChanged".into(), json!(version_changed));
+                }
             }
             Self::SettingsMigrationFailed { diagnostic } | Self::TraySaveFailed { diagnostic } => {
                 insert_diagnostic(&mut fields, "kind", diagnostic);
@@ -2703,6 +2708,7 @@ fn validate_event_fields(
             copy_bool(raw, &mut out, "osRebooted");
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
+            copy_bool(raw, &mut out, "versionChanged");
         }
         "settings.migration_failed" | "settings.tray_save_failed" => {
             copy_diagnostic(raw, &mut out, "kind");
@@ -3870,6 +3876,7 @@ mod tests {
                 "osRebooted": true,
                 "hadPanic": false,
                 "hadSessionEnding": false,
+                "versionChanged": true,
                 "secret": "drop"
             })
             .as_object()
@@ -3884,9 +3891,27 @@ mod tests {
                 "activeWork": ["enhance"],
                 "osRebooted": true,
                 "hadPanic": false,
-                "hadSessionEnding": false
+                "hadSessionEnding": false,
+                "versionChanged": true
             })
         );
+
+        let same_version = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({ "versionChanged": false }).as_object().unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(same_version),
+            json!({ "versionChanged": false })
+        );
+
+        let version_not_bool = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({ "versionChanged": "true" }).as_object().unwrap(),
+            false,
+        );
+        assert_eq!(Value::Object(version_not_bool), json!({}));
 
         let missing_unknown_event = validate_event_fields(
             "app.previous_exit_missing",
@@ -4374,6 +4399,7 @@ mod tests {
                 os_rebooted: Some(false),
                 had_panic: true,
                 had_session_ending: false,
+                version_changed: Some(true),
             },
             LogEvent::SettingsMigrationFailed { diagnostic: diag },
             LogEvent::TraySaveFailed { diagnostic: diag },
