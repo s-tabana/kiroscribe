@@ -186,6 +186,9 @@ enum Message {
     TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
     #[cfg(test)]
     TestInspect(Box<dyn FnOnce(&Worker) + Send>),
+    /// まとめる時間を待たずに、受け付けた変更を反映する
+    #[cfg(test)]
+    TestFlush,
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -1077,6 +1080,8 @@ impl Worker {
                     step(&mut self);
                     false
                 }
+                #[cfg(test)]
+                Ok(Message::TestFlush) => true,
                 Ok(Message::Rescan) => {
                     pending.extend(self.folders().iter().map(|folder| PathBuf::from(&folder.path)));
                     pending_since.get_or_insert_with(Instant::now).elapsed() >= MAX_CHANGE_DELAY
@@ -6048,12 +6053,17 @@ mod tests {
         std::fs::rename(&returning, returning.with_extension("old")).unwrap();
         worker.check_roots();
         assert!(indexer.status().folders[1].missing);
-        let reader = indexer.clone();
+        let (reader, before_walk) = (indexer.clone(), indexer.clone());
         ON_WALK.set(Some((first, Box::new(move || {
             std::fs::rename(returning.with_extension("old"), &returning).unwrap();
-            ON_WALK.set(Some((last, Box::new(move || {
-                let row = &reader.status().folders[1];
-                assert_eq!((row.missing, row.files), (false, 1));
+            ON_WALK.set(Some((returning, Box::new(move || {
+                // 戻ったフォルダは、調べ終えるまで 0 件と表示する。
+                let row = &before_walk.status().folders[1];
+                assert_eq!((row.missing, row.files), (false, 0));
+                ON_WALK.set(Some((last, Box::new(move || {
+                    let row = &reader.status().folders[1];
+                    assert_eq!((row.missing, row.files), (false, 1));
+                }))));
             }))));
         }))));
         worker.build(1, false, worker.changes);
