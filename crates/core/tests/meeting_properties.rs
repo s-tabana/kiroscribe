@@ -18,7 +18,8 @@ use kiroscribe_core::browser_signals::{
     RunningProcess, NOTICE_BROWSERS, STALE_MS,
 };
 use kiroscribe_core::meeting_record::{
-    event_name, load_record, replay, MeetingRecord, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
+    event_name, load_record, replay, MeetingRecord, MeetingRecorder, RecordedSignals, ReplayError,
+    CAPACITY, POLL_MS,
 };
 use kiroscribe_core::meetings::{
     choose_candidate, detect, diagnose, meeting_candidates, same_service_continues,
@@ -1334,6 +1335,21 @@ fn arb_slack_actions() -> impl Strategy<Value = Vec<SlackLogAction>> {
                 poll,
             ]
         }),
+        // 参加中が開始の確定まで続いた後に、録音セッションが Active のまま退出する場合。
+        2 => Just({
+            let poll = |dt_ms| SlackLogAction::Poll {
+                dt_ms,
+                slack_capture_active: true,
+                slack_start_timing: SlackStartTiming::BeforeJoin,
+            };
+            vec![
+                SlackLogAction::Join,
+                poll(2_000),
+                poll(5_000),
+                SlackLogAction::Leave,
+                poll(2_000),
+            ]
+        }),
     ];
     proptest::collection::vec(chunk, 1..14)
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
@@ -2125,6 +2141,76 @@ struct RecordedRun {
     recorded: usize,
     /// 実行中の判定の出来事。
     events: Vec<String>,
+    /// 記録に渡した調査。
+    polls: Vec<RecordedPoll>,
+}
+
+/// 記録と照合するための、実行中の調査 1 回分。
+struct RecordedPoll {
+    at: i64,
+    /// 調べた様子（通知の時刻は 0）。
+    signals: RecordedSignals,
+    recording: Option<MeetingApp>,
+    event: Option<String>,
+}
+
+/// 通知の時刻を除いて様子を比べるために、時刻を 0 にする。
+fn without_notification_times(mut signals: RecordedSignals) -> RecordedSignals {
+    let frames = signals
+        .browser
+        .iter_mut()
+        .flat_map(|view| &mut view.processes)
+        .flat_map(|process| &mut process.tabs)
+        .flat_map(|tab| &mut tab.frames);
+    for frame in frames {
+        frame.notified_at_ms = 0;
+    }
+    signals
+}
+
+/// MTG-058: 記録が、実行中に調べた様子を表すことを確かめる。
+///
+/// - 各行の時刻は、調査した時刻である。
+/// - 各調査の時刻で有効な行（その時刻以前の最後の行）は、その調査の様子（通知の時刻を除く）と
+///   `recording` を持つ。
+/// - 確定した出来事は、その調査の時刻の行にある。
+///
+/// 記録が上限の件数に達した場合は古い行が消えるため、先頭の行より前の調査は確かめない。
+fn check_record_follows_polls(
+    record: &MeetingRecord,
+    polls: &[RecordedPoll],
+) -> Result<(), TestCaseError> {
+    for entry in &record.entries {
+        prop_assert!(
+            polls.iter().any(|poll| poll.at == entry.at),
+            "調査していない時刻の行がある: {}",
+            entry.at
+        );
+    }
+    for poll in polls {
+        let Some(row) = record.entries.iter().rfind(|entry| entry.at <= poll.at) else {
+            prop_assert_eq!(
+                record.entries.len(),
+                SPEC_RECORD_CAPACITY,
+                "調査の時刻 {} の行が無い",
+                poll.at
+            );
+            continue;
+        };
+        prop_assert_eq!(
+            &without_notification_times(row.signals.clone()),
+            &poll.signals,
+            "調査の時刻 {} の様子が、行 {} と異なる",
+            poll.at,
+            row.at
+        );
+        prop_assert_eq!(row.recording, poll.recording, "調査の時刻 {}", poll.at);
+        if poll.event.is_some() {
+            prop_assert_eq!(row.at, poll.at, "出来事の時刻の行が無い");
+            prop_assert_eq!(&row.event, &poll.event, "調査の時刻 {}", poll.at);
+        }
+    }
+    Ok(())
 }
 
 /// MTG-058 の文から作る、記録の再生の期待値。
@@ -2180,6 +2266,7 @@ fn run_recorded(steps: &[RecordStep], with_delay: bool) -> RecordedRun {
     let mut now_ms = 0i64;
 
     let mut events = Vec::new();
+    let mut polls = Vec::new();
     let mut last_obs = Observation::default();
     for (step, delay, pause, refresh_browser, repeat) in steps {
         // 通知時刻を固定したまま 75 秒の有効期間と 20 秒の終了猶予を超える場合も含める。
@@ -2194,6 +2281,12 @@ fn run_recorded(steps: &[RecordStep], with_delay: bool) -> RecordedRun {
             events.extend(ev.map(event_name));
             let shown = live_tracker.judged(&obs);
             recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording_app);
+            polls.push(RecordedPoll {
+                at: now_ms,
+                signals: without_notification_times(RecordedSignals::from_observation(&obs)),
+                recording: step.recording_app,
+                event: ev.map(event_name),
+            });
             // 同じ信号が続く区間の途中で、調査が止まる場合も試す。
             let interval = SPEC_POLL_MS + if with_delay { *delay } else { 0 };
             now_ms += if poll + 1 == repeat / 2 {
@@ -2220,6 +2313,7 @@ fn run_recorded(steps: &[RecordStep], with_delay: bool) -> RecordedRun {
         record,
         recorded,
         events,
+        polls,
     }
 }
 
@@ -2263,10 +2357,15 @@ proptest! {
         // MTG-058: 再生は、記録の行の間の調査を 2 秒ごとに補う。
         // 再生の出来事は、テスト側で同じ規則のとおりに補って判定した出来事と一致する。
         prop_assert_eq!(&replayed, &spec_replay(&record));
+        // ホスト名の重複が無ければ、記録の行が各調査の様子と出来事を表すことを確かめる。
+        if !collision {
+            check_record_follows_polls(&record, &run.polls)?;
+        }
 
         // 調査の遅れを 0 にした実行では、記録の先頭が欠けておらず、ホスト名の重複も無い場合に、
         // 再生の出来事と実行中の出来事が一致する。
-        // 2,500ms 以下の調査の遅れは記録に残らないため、遅れのある実行は実行中の出来事と比べない。
+        // 変化の無い回は調査の間隔が 10 秒以下なら記録に残らず、変化のある行も間隔が 2,500ms 以下なら
+        // 直前の調査時刻を残さないため、遅れのある実行は実行中の出来事と比べない。
         // 一致しないときは、最初に異なる出来事の前後で、両方の調査時刻を手作業で調べる。
         // 調べる境界は、通知の期限（75 秒）、開始確定の 4 秒、終了猶予の 20 秒、録音セッションの維持の 60 秒である。
         let undelayed = run_recorded(&steps, false);
