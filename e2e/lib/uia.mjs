@@ -147,10 +147,13 @@ public static class KiroscribeMenu {
 }
 "@
 # 見えているポップアップのメニュー（#32768）を、Windows の API で直接読む（UI オートメーションでは項目が見えないことがある）。
-# 項目ごとに 名前・チェック・区切り線か・画面の位置 を返す。メニューが出ていなければ $null
+# 対象のプロセス（$targetPid）のメニューの項目ごとに 名前・チェック・区切り線か・画面の位置 を返す。出ていなければ $null。
+# ほかのプロセスのメニューは読まず、見つけたら $script:otherMenu を $true にする
 function Read-OpenMenu {
+  $script:otherMenu = $false
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     if ($w.Current.ClassName -ne '#32768' -or -not (Is-Shown $w)) { continue }
+    if ($w.Current.ProcessId -ne $targetPid) { $script:otherMenu = $true; continue }
     $hwnd = [IntPtr]$w.Current.NativeWindowHandle
     $menu = [KiroscribeMenu]::SendMessage($hwnd, 0x01E1, [IntPtr]::Zero, [IntPtr]::Zero)  # MN_GETHMENU
     if ($menu -eq [IntPtr]::Zero) { continue }
@@ -185,7 +188,8 @@ function Find-TrayIcons($name) {
   $found = @()
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     foreach ($e in $w.FindAll($Scope::Descendants, (Named $name))) {
-      if (-not $e.Current.IsOffscreen) { $found += $e }
+      # 検索の途中で消えた要素は IsOffscreen が $null になるので、数えない
+      if ($e.Current.IsOffscreen -eq $false) { $found += $e }
     }
   }
   return ,$found
@@ -229,7 +233,7 @@ function trayScript(operation, body, env) {
 
 /**
  * 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す。
- * 2 件以上見えたときは、found に 1 件ごとの { type: 種類, className: クラス名, position: 位置 } を返す
+ * 見えたときは、found に 1 件ごとの { type: 種類, className: クラス名, position: 位置 } を返す
  */
 export function trayIcons(name) {
   const out = trayScript(
@@ -239,7 +243,7 @@ $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
 $found = @()
-if ($icons.Count -ge 2) {
+if ($icons.Count -ge 1) {
   foreach ($e in $icons) {
     # 読む前に消えた要素の値は、例外になるか $null になる
     $type = $null; $className = $null; $rect = $null
@@ -279,19 +283,31 @@ Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
 
 /**
  * プロセスが出しているメニュー（右クリックのメニュー）の項目。1 件は { name, checked }（checked は分からなければ null）。
- * メニューが出ていなければ null
+ * そのプロセスのメニューが出ていなければ null。
+ * ほかのプロセスのメニューだけが出ているときは、そのメニューを閉じて null を返す。
+ * onOtherMenu があるときは、閉じた後に呼び、続けてメニューを 1 回だけ読み直す
  */
-export function openMenu(pid) {
-  const out = trayScript(
-    openMenu.name,
-    `
+export function openMenu(pid, { onOtherMenu } = {}) {
+  const read = () =>
+    trayScript(
+      openMenu.name,
+      `
 $items = Read-OpenMenu
-if ($null -eq $items) { 'null'; exit 0 }
+if ($null -eq $items) { if ($script:otherMenu) { 'other' } else { 'null' }; exit 0 }
 ConvertTo-Json -Compress -InputObject @($items | Where-Object { -not $_.separator } | ForEach-Object { [pscustomobject]@{ name = $_.name; checked = $_.checked } })
 `,
-    { KIROSCRIBE_UIA_PID: String(pid) },
-  );
-  return out === "null" ? null : JSON.parse(out);
+      { KIROSCRIBE_UIA_PID: String(pid) },
+    );
+  let out = read();
+  if (out === "other") {
+    console.warn("ほかのプロセスのメニューを閉じます");
+    closeMenu();
+    if (onOtherMenu) {
+      onOtherMenu();
+      out = read();
+    }
+  }
+  return out === "null" || out === "other" ? null : JSON.parse(out);
 }
 
 /** 出ているメニューを Esc キーで閉じる */
@@ -312,8 +328,8 @@ public static class KiroscribeKey {
   );
 }
 
-/** 出ているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
-export function chooseMenuItem(name) {
+/** プロセスが出しているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
+export function chooseMenuItem(pid, name) {
   const out = trayScript(
     chooseMenuItem.name,
     `
@@ -324,7 +340,7 @@ if ($null -eq $item) { 'missing'; exit 0 }
 [KiroscribeMouse]::Click($item.x, $item.y, $false)
 'chosen'
 `,
-    { KIROSCRIBE_MENU_ITEM: name },
+    { KIROSCRIBE_UIA_PID: String(pid), KIROSCRIBE_MENU_ITEM: name },
   );
   return out === "chosen";
 }

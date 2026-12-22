@@ -122,7 +122,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
-         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
+         - Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
@@ -1199,7 +1199,7 @@ mod tests {
 
         // README にアプリ名の範囲と logs/ の記載がある
         assert!(
-            readme_text.contains(r"Program Files・Program Files (x86)・Program Files\WindowsApps")
+            readme_text.contains("Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリ")
                 && readme_text.contains("publisher")
                 && readme_text.contains("update.exe")
                 && readme_text.contains("logs/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕"),
