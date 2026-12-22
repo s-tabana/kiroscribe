@@ -78,8 +78,10 @@ fn check_unrelated(indexer: &Indexer) {
     assert_eq!(notes[0].note_id, "keep");
 }
 
-// 再試行の間隔だけを短縮する。各回に 1 件ずつ処理する資料 3 件とノート 2 件、
+// 再試行の間隔を短縮する。各回に 1 件ずつ処理する資料 3 件とノート 2 件、
 // 連続 2 回の失敗とフォルダの再登録を含め、12 回で打ち切る。
+// フォルダの定期確認は、経過時間で動くと `Root::open` の呼び出しの回数が処理の速さで変わるため、
+// 見つからないフォルダがある回だけ実行する。
 fn retry(
     indexer: &Indexer,
     mut worker: Worker,
@@ -88,6 +90,7 @@ fn retry(
     follow_up: Option<FollowUp>,
 ) {
     worker.intervals.purge_retry = Duration::ZERO;
+    worker.intervals.root_check = Duration::MAX;
     for _ in 0..12 {
         let reader = indexer.clone();
         let step = move |worker: &mut Worker| {
@@ -98,9 +101,11 @@ fn retry(
             {
                 check_unrelated(&reader);
             }
-            if !worker.missing.is_empty() {
-                worker.last_root_check -= worker.intervals.root_check;
-            }
+            worker.intervals.root_check = if worker.missing.is_empty() {
+                Duration::MAX
+            } else {
+                Duration::ZERO
+            };
         };
         indexer
             .inner
@@ -117,7 +122,10 @@ fn retry(
         .unwrap();
     if let Some(follow_up) = follow_up {
         let reader = indexer.clone();
-        let step = move |worker: &mut Worker| follow_up(&reader, worker);
+        let step = move |worker: &mut Worker| {
+            worker.intervals.root_check = Duration::MAX;
+            follow_up(&reader, worker);
+        };
         indexer
             .inner
             .tx

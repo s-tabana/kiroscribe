@@ -146,7 +146,7 @@ describe("ノートの作成", () => {
     const user = userEvent.setup();
     renderApp();
     const list = await screen.findByRole("navigation", { name: "ノート一覧" });
-    expect(within(list).getByText("まだノートがありません")).toBeInTheDocument();
+    expect(await within(list).findByText("まだノートがありません")).toBeInTheDocument();
     const guide = (await screen.findByText("最初の会議ノートを作りましょう")).closest(".empty-state") as HTMLElement;
 
     await user.click(within(guide).getByRole("button", { name: "新しいノート" }));
@@ -374,7 +374,7 @@ describe("検索", () => {
     expect(await screen.findByText("一致するノートがありません")).toBeInTheDocument();
 
     // 開いているノートのメモに書くと、見つかるようになる
-    await user.type(screen.getByLabelText("自分のメモ"), "{Enter}- 予算は来期に");
+    await user.type(await screen.findByLabelText("自分のメモ"), "{Enter}- 予算は来期に");
     await waitFor(() => expect(titles()).toEqual(["プロダクト定例"]), { timeout: 3000 });
     expect(await backend.searchNotes("予算")).not.toContain(untitled.id);
   });
