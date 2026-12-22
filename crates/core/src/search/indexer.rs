@@ -2307,11 +2307,11 @@ impl Worker {
         op: IndexFileOp,
         write: impl FnOnce(&SearchIndex) -> crate::error::Result<()>,
     ) -> bool {
-        let result = match self.open_index() {
-            Some(index) => write(index),
-            None => Err(crate::CoreError::Other("索引を開けません".into())),
+        let Some(index) = self.open_index() else {
+            self.browser_retry_at = Some(Instant::now());
+            return false;
         };
-        match result {
+        match write(index) {
             Ok(()) => {
                 self.browser_write_failed = false;
                 true

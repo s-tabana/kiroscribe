@@ -1396,11 +1396,13 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     };
     let indexer = h.app.state::<CompanionState>().indexer.clone();
     let wait_page = |url: &str| {
-        wait_until("ブラウザの資料", || {
+        wait_until(&format!("ブラウザの資料 {url}"), || {
             indexer.has_page(url).then_some(())
         });
     };
     write("https://first.example/");
+    // テストの土台の索引は、相棒がオフの状態で始まる。オンへの切り替えで索引を動かす
+    h.save_settings(|settings| settings.companion = false);
     h.save_settings(|settings| {
         settings.companion = true;
         settings.companion_browser = true;
