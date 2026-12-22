@@ -11,6 +11,7 @@
 // - 種類に「手動」がある項目は、実機チェックリスト（docs/release-checklist.md）に ID が載っていること
 // - テストとチェックリストが、仕様一覧にない ID を参照していないこと
 // - 〔実装待ち〕の印の付いた項目が、未対応の一覧に載っていること
+// - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
 //
 // テストは、名前（Rust は直前のコメント）に「[NOTE-001]」と書いて項目に結び付ける。
 //
@@ -28,6 +29,11 @@ export const SPEC_DIR = "docs/spec";
 export const PENDING_FILE = "docs/spec/pending.txt";
 export const RETIRED_FILE = "docs/spec/retired.txt";
 export const CHECKLIST_FILE = "docs/release-checklist.md";
+export const LIVE_API_TEST_FILE = "crates/core/tests/live_api.rs";
+export const LIVE_API_WORKFLOW = ".github/workflows/live-api.yml";
+
+/** live_api.rs で、専用のワークフローが実行するテストに付ける属性 */
+const LIVE_API_IGNORE = '#[ignore = "live-api.yml で流す"]';
 
 /** 確かめ方の種類。「未検証」は、テストもチェックリストも求めない（ほかの種類と一緒には書けない） */
 export const KINDS = ["単体", "結合", "E2E", "手動", "未検証"];
@@ -123,7 +129,7 @@ export function collectSpec(parsedFiles) {
  * `#[ignore]` 付きで数えるのは、`live_api.rs` で専用のワークフローが実行するテストだけ。
  */
 export function scanRust(text, file) {
-  const liveApiIgnore = file === "crates/core/tests/live_api.rs" ? '#[ignore = "live-api.yml で流す"]' : null;
+  const liveApiIgnore = file === LIVE_API_TEST_FILE ? LIVE_API_IGNORE : null;
   const lines = text.split(/\r?\n/);
   const tests = [];
   lines.forEach((line, index) => {
@@ -507,6 +513,35 @@ function readText(path) {
   }
 }
 
+/**
+ * live_api.rs に専用のワークフローで実行する属性のテストがあるときは、ワークフローの 1 行の `run:` に
+ * `--test live_api` と `--include-ignored` の両方があることを確かめる。返すのは問題の文の配列。
+ * ワークフローは行の単位で読む（複数行の `run: |` の中身は読まない）。
+ */
+function checkLiveApiWorkflow(root) {
+  const testPath = join(root, LIVE_API_TEST_FILE);
+  if (!existsSync(testPath)) return [];
+  const hasIgnored = readText(testPath)
+    .split(/\r?\n/)
+    .some((line) => line.trim() === LIVE_API_IGNORE);
+  if (!hasIgnored) return [];
+
+  const required =
+    `--test live_api と --include-ignored の両方を指定した 1 行の run: が必要です` +
+    `（${LIVE_API_TEST_FILE} の ${LIVE_API_IGNORE} のテストを実行するため）`;
+  let workflow;
+  try {
+    workflow = readFileSync(join(root, LIVE_API_WORKFLOW), "utf8");
+  } catch (error) {
+    return [`${LIVE_API_WORKFLOW} を読めません: ${error.message}。このファイルには ${required}`];
+  }
+  const runsIgnored = workflow.split(/\r?\n/).some((line) => {
+    const command = /^\s*(?:-\s+)?run:\s+(.*)$/.exec(line)?.[1] ?? "";
+    return /(?<![\w-])--test\s+live_api(?![\w-])/.test(command) && /(?<![\w-])--include-ignored(?![\w-])/.test(command);
+  });
+  return runsIgnored ? [] : [`${LIVE_API_WORKFLOW} に ${required}`];
+}
+
 /** リポジトリを調べる。返すのは { problems, summary } */
 export function checkRepository({ root = ".", strict = false } = {}) {
   const specDir = join(root, SPEC_DIR);
@@ -539,7 +574,7 @@ export function checkRepository({ root = ".", strict = false } = {}) {
     strict,
   });
   return {
-    problems: [...problems, ...pending.problems, ...retired.problems, ...result.problems],
+    problems: [...problems, ...pending.problems, ...retired.problems, ...result.problems, ...checkLiveApiWorkflow(root)],
     summary: result.summary,
   };
 }
