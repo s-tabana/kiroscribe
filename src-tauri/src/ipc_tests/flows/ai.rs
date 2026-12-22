@@ -274,6 +274,24 @@ fn minutes_of_a_resumed_note_are_split_by_round() {
 /// 議事録の作成と AI チャットは共有 HTTP クライアントを使い回し、モデルや API キーの変更は次回から反映する。
 #[test]
 fn ai_commands_reuse_http_client_and_reflect_model_and_key_changes() {
+    // AI チャットを先に呼ぶ場合。次の Harness を作る前に、ブロックの終わりで破棄する
+    {
+        let h = Harness::new();
+        assert!(!h.app.state::<AiState>().http_client_initialized_for_test());
+
+        let note = h.note("共有クライアント確認", "- メモ");
+        set_reply(&h, ClaudeReply::text(&["回答です。"]));
+        h.ok(
+            "send_chat_message",
+            json!({ "noteId": note, "content": "確認" }),
+        );
+        assert!(
+            h.app.state::<AiState>().http_client_initialized_for_test(),
+            "AI チャットが共有の HTTP クライアントを使っていない"
+        );
+    }
+
+    // 議事録の作成を先に呼ぶ場合
     let h = Harness::new();
     assert!(!h.app.state::<AiState>().http_client_initialized_for_test());
 

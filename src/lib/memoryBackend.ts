@@ -427,6 +427,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   const updateStep = () =>
     new Promise((resolve) => setTimeout(resolve, options.updateStepDelayMs ?? (options.demo ? 220 : 0)));
 
+  /** 更新してよい状態かを確かめる。録音中と AI の作成中は例外にする */
+  const ensureCanUpdate = () => {
+    if (recording.state !== "idle") throw MSG_UPDATE_WHILE_RECORDING;
+    if (running.size > 0) throw "AI が議事録や回答を作成しています。終わってから更新してください";
+  };
+
   /** 更新のダウンロードを進める（updateDownload 指定時はテスト側の制御に任せる） */
   const runUpdateDownload = async (onStep?: () => void) => {
     if (options.updateDownload) {
@@ -1319,8 +1325,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return next;
     },
     async installUpdate() {
-      if (recording.state !== "idle") throw MSG_UPDATE_WHILE_RECORDING;
-      if (running.size > 0) throw "AI が議事録や回答を作成しています。終わってから更新してください";
+      ensureCanUpdate();
       if (update.phase !== "idle") throw "更新を実行中です";
       const target = update.available;
       if (!target) throw "新しいバージョンは見つかっていません。先に更新を確認してください";
@@ -1329,10 +1334,12 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       if (!update.ready) {
         setUpdate({ ...update, phase: "downloading", downloadedBytes: 0, totalBytes: UPDATE_BYTES });
         await runUpdateDownload(() => {
-          // ダウンロード中に録音が始まったら、インストールせずに中止する
-          if (recording.state !== "idle") {
+          // ダウンロード中に録音や AI の作成が始まったら、インストールせずに中止する
+          try {
+            ensureCanUpdate();
+          } catch (err) {
             setUpdate({ ...update, phase: "idle", downloadedBytes: 0, totalBytes: null });
-            throw MSG_UPDATE_WHILE_RECORDING;
+            throw err;
           }
         });
       }

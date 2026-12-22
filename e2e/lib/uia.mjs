@@ -227,7 +227,10 @@ function trayScript(operation, body, env) {
   return powershell(operation, TRAY + body, { KIROSCRIBE_UIA_PID: "0", ...env });
 }
 
-/** 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す */
+/**
+ * 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す。
+ * 2 件以上見えたときは、found に 1 件ごとの { type: 種類, className: クラス名, position: 位置 } を返す
+ */
 export function trayIcons(name) {
   const out = trayScript(
     trayIcons.name,
@@ -235,7 +238,24 @@ export function trayIcons(name) {
 $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
-ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($tray) }) -Depth 3 -Compress
+$found = @()
+if ($icons.Count -ge 2) {
+  foreach ($e in $icons) {
+    # 読む前に消えた要素の値は、例外になるか $null になる
+    $type = $null; $className = $null; $rect = $null
+    try {
+      $type = $e.Current.ControlType.ProgrammaticName
+      $className = $e.Current.ClassName
+      $rect = $e.Current.BoundingRectangle
+    } catch {}
+    if ($null -eq $type) { $type = '読み取れません' }
+    if ($null -eq $className) { $className = '読み取れません' }
+    $position = '読み取れません'
+    if ($null -ne $rect) { $position = '{0},{1} {2}x{3}' -f $rect.X, $rect.Y, $rect.Width, $rect.Height }
+    $found += [pscustomobject]@{ type = $type; className = $className; position = $position }
+  }
+}
+ConvertTo-Json -InputObject ([pscustomobject]@{ count = $icons.Count; tray = @($tray); found = @($found) }) -Depth 3 -Compress
 `,
     { KIROSCRIBE_TRAY_NAME: name },
   );
