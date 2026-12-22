@@ -5,6 +5,7 @@
 //! - 失敗時の再現用ファイル（`*.proptest-regressions`）はリポジトリに含めて管理する運用とし、
 //!   テストファイルと同じ場所に書き出す設定（`FileFailurePersistence::WithSource`）を使う。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 
@@ -21,7 +22,8 @@ use kiroscribe_core::debug_log::{
     AutoDecisionReason, AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome,
     CompanionStopReason, CompanionWindowFailureKind, CompanionWindowStateKind,
     CompanionWindowTrigger, ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus,
-    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, Level, LogEvent,
+    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
+    LogEvent,
     MeetingCheckFields, PanicOrigin, PanicThreadKind,
     RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
     SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
@@ -1236,6 +1238,101 @@ proptest! {
 // 7. 記録側が書いた v:2 ログ行の ZIP 検証往復一致（LOG-005・LOG-009・LOG-011・LOG-013）
 // =============================================================================
 
+/// `LogEvent` の種類の名前の配列と、出来事から名前を返す関数を、同じ並びから作る。
+/// `match` はワイルドカードを持たないため、種類を足して並びに足さないとコンパイルが失敗する。
+macro_rules! log_event_names {
+    ($($name:ident),* $(,)?) => {
+        const LOG_EVENT_NAMES: &[&str] = &[$(stringify!($name)),*];
+
+        fn log_event_name(event: &LogEvent) -> &'static str {
+            match event {
+                $(LogEvent::$name { .. } => stringify!($name),)*
+            }
+        }
+    };
+}
+
+log_event_names!(
+    AppStarted,
+    AppStartFailed,
+    AppRestartedAfterUpdate,
+    AppExit,
+    AppSessionEnding,
+    AppPanic,
+    AppPreviousExitMissing,
+    TraySaveFailed,
+    SettingsMigrationFailed,
+    LogFileFull,
+    LogVerboseStarted,
+    LogVerboseStopped,
+    LogVerboseEnded,
+    LogBundleSaving,
+    LogSubmitStart,
+    LogSubmitDone,
+    LogSubmitFailed,
+    UpdateChecked,
+    UpdateAutoDecision,
+    UpdateInstalling,
+    UpdateInstallPostponed,
+    UpdateCheckFailed,
+    UpdateDownloadFailed,
+    UpdateInstallFailed,
+    RecordingDevicesFailed,
+    RecordingStarted,
+    RecordingStartFailed,
+    RecordingPaused,
+    RecordingResumed,
+    RecordingStopping,
+    RecordingStopped,
+    RecordingStreamRebuilt,
+    RecordingError,
+    RecordingCheck,
+    RecordingCheckAnswered,
+    TranscriptionStarted,
+    TranscriptionFinished,
+    TranscriptionRecovered,
+    TranscriptionFailed,
+    TranscriptionResult,
+    AiStarted,
+    AiFinished,
+    AiCancelled,
+    AiFailed,
+    CompanionStarted,
+    CompanionFinished,
+    CompanionFailed,
+    IndexFileWriteFailed,
+    CompanionSuggested,
+    CompanionStopped,
+    CompanionWindowState,
+    CompanionWindowFailed,
+    CompanionWindowProtection,
+    MeetingHostRegisterFailed,
+    MeetingHostCleanupRemoved,
+    MeetingHostCleanupDeferred,
+    MeetingHostCleanupFailed,
+    MeetingCheck,
+    MeetingSlackSwitched,
+    MeetingSlackLogSwitched,
+    MeetingStarted,
+    MeetingCaptureOnlyCleared,
+    MeetingEnded,
+    MeetingAutoRecordEnabled,
+    MeetingAutoRecordDeferred,
+    MeetingAutoRecordDeferCancelled,
+    MeetingAutoRecordConfirming,
+    MeetingAutoRecordConfirmWithdrawn,
+    MeetingAutoRecordConfirmIgnored,
+    MeetingAutoRecordStarted,
+    MeetingAutoRecordSkipped,
+    MeetingAutoStop,
+    MeetingAutoStopSkipped,
+    UiLoaded,
+    UiCommandFailed,
+    UiError,
+    UiUnhandledRejection,
+    UiInvalidEventName,
+);
+
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0207))]
 
@@ -1402,6 +1499,7 @@ proptest! {
                 had_panic: false,
                 had_session_ending: false,
             },
+            LogEvent::TraySaveFailed { diagnostic: diag.clone() },
             LogEvent::SettingsMigrationFailed { diagnostic: diag.clone() },
             LogEvent::LogFileFull,
             LogEvent::LogVerboseStarted {
@@ -1604,6 +1702,14 @@ proptest! {
                 op: AiOperation::Judge,
                 diagnostic: diag.clone(),
             },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Upsert,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Remove,
+                diagnostic: diag.clone(),
+            },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
                 reason: CompanionStopReason::Limit,
@@ -1711,6 +1817,15 @@ proptest! {
             },
             LogEvent::UiInvalidEventName { level: Level::Error },
         ];
+
+        // 一覧は、全種類の出来事を 1 件以上含む。
+        let listed: HashSet<&str> = events.iter().map(log_event_name).collect();
+        let missing: Vec<&str> = LOG_EVENT_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !listed.contains(name))
+            .collect();
+        prop_assert!(missing.is_empty(), "一覧に無い LogEvent の種類: {missing:?}");
 
         let event_count = events.len();
         log.set_verbose_until(Some(at.timestamp_millis() + 60_000));
