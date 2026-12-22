@@ -1347,9 +1347,9 @@ mod tests {
     #[test]
     fn an_audio_error_kind_that_is_not_an_enum_is_dropped() {
         let tampered = concat!(
-            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.error","fields":{"noteId":"invalid","kind":"micLost","cause":"audio","audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004885494}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.error","fields":{"noteId":"invalid","kind":"micLost","cause":"audio","audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004287478}}"#,
             "\n",
-            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"error","source":"app","event":"recording.start_failed","fields":{"noteId":"invalid","op":"startSession","kind":"audio","audioOp":"openMic","audioErrorKind":"deviceBusy","osError":-2004885494}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"error","source":"app","event":"recording.start_failed","fields":{"noteId":"invalid","op":"startSession","kind":"audio","audioOp":"openMic","audioErrorKind":"deviceBusy","osError":-2004287478}}"#,
             "\n",
         );
         let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
@@ -1363,9 +1363,9 @@ mod tests {
             lines[0]["fields"].get("audioErrorKind").is_none(),
             "{bundled}"
         );
-        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["osError"], -2004287478);
         assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
-        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["fields"]["osError"], -2004287478);
     }
 
     /// ストリーム作り直しの種類欄にパスが入った行は、その欄を捨てる。固定の種類と番号は残す。
@@ -1373,9 +1373,9 @@ mod tests {
     #[test]
     fn a_stream_rebuild_kind_that_is_not_an_enum_is_dropped() {
         let tampered = concat!(
-            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"me","reason":"streamError","ok":false,"audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004885494}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:00.000+09:00","level":"error","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"me","reason":"streamError","ok":false,"audioErrorKind":"C:\\Users\\taro\\mic","osError":-2004287478}}"#,
             "\n",
-            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"info","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"them","reason":"defaultDeviceChanged","ok":true,"audioErrorKind":"deviceBusy","osError":-2004885494}}"#,
+            r#"{"v":2,"at":"2026-12-06T12:00:01.000+09:00","level":"info","source":"app","event":"recording.stream_rebuilt","fields":{"noteId":"invalid","speaker":"them","reason":"defaultDeviceChanged","ok":true,"audioErrorKind":"deviceBusy","osError":-2004287478}}"#,
             "\n",
         );
         let bundled = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
@@ -1389,10 +1389,10 @@ mod tests {
             lines[0]["fields"].get("audioErrorKind").is_none(),
             "{bundled}"
         );
-        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["osError"], -2004287478);
         assert_eq!(lines[0]["fields"]["reason"], "streamError");
         assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
-        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["fields"]["osError"], -2004287478);
     }
 
     /// ライフサイクル関連イベント（終了理由・セッション終了・パニック・前回終了欠落）の ZIP 検証と README の説明を確かめる。
