@@ -331,4 +331,35 @@ mod tests {
             Some(format!("{until}:{VERBOSE_MS}"))
         );
     }
+
+    // [LOG-010]
+    #[test]
+    fn checkpoint_is_needed_only_while_on_or_expiry_is_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        assert!(!log.needs_verbose_checkpoint());
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
+        assert!(log.needs_verbose_checkpoint());
+        // 期限を過ぎた後は、保存した期限を消すまで定期確認が必要になる。
+        log.verbose_until(at(START + VERBOSE_MS));
+        assert!(log.needs_verbose_checkpoint());
+        log.clear_expired(&db).unwrap();
+        assert!(!log.needs_verbose_checkpoint());
+    }
+
+    // [LOG-010]
+    #[test]
+    fn periodic_checkpoint_deletes_the_saved_deadline_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
+        log.verbose_until(at(START + VERBOSE_MS));
+        log.checkpoint_verbose_with(&db, || at(START + VERBOSE_MS))
+            .unwrap();
+        assert_eq!(db.get_value(UNTIL_KEY).unwrap(), None);
+        assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
+        assert!(!log.needs_verbose_checkpoint());
+    }
 }
