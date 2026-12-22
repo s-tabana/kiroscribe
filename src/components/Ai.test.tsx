@@ -315,6 +315,7 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
     // 別のノートを開いている間に届いた文章も、そのノートには表示しない
     act(() => stream.emitThrough("## 要点\n"));
     expect(screen.queryByRole("region", { name: "議事録" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "議事録を作成" })).toBeEnabled();
 
     await openNote(user, "プロダクト定例");
     const minutes = await screen.findByRole("region", { name: "議事録" });
@@ -595,7 +596,12 @@ describe("AI 議事録: 編集で空にしたとき", () => {
     try {
       fireEvent.change(editor, { target: { value: "## 決定事項\n- 書き直した" } });
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(499);
+      });
+      // 0.5 秒たつまでは保存しない
+      expect((await backend.getNote(noteId)).enhancedNotes).not.toBe("## 決定事項\n- 書き直した");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
       });
     } finally {
       vi.useRealTimers();
