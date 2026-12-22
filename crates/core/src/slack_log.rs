@@ -776,7 +776,7 @@ struct StartupFacts {
     file_sizes: Vec<(FileId, u64)>,
     /// 起動時点で専用ログのフォルダが存在し、ログ本体が無かった稼働中のパッケージ版があるか。
     dedicated_log_gap: bool,
-    /// 起動時点の共有ログ（通常版の場所）に、有効な参加の行が残っていたか。
+    /// 起動時点の共有ログ（通常版の場所）に、本人の有効な参加の行が残っていたか。
     shared_had_join: bool,
 }
 
@@ -1162,24 +1162,28 @@ impl SlackWatcher {
         self.startup.dedicated_log_gap = !self.gap_packages.is_empty();
     }
 
-    /// 起動時点で共有ログにあった行から、参加の行の有無を記録する。
+    /// 起動時点で共有ログにあった行を通常の参加判定に通し、本人の有効な参加が残っていたかを記録する。
     fn record_startup_row(&mut self, index: usize, line: &str, poll: &Poll) {
-        let log = &self.logs[index];
-        if log.install != Some(SlackInstall::Regular) {
+        if self.logs[index].install != Some(SlackInstall::Regular) {
             return;
         }
-        match classify(line) {
-            Some(SlackLineKind::Join) => {
-                self.startup.shared_had_join = log
-                    .join_at_ms
-                    .is_some_and(|at| self.row(log, at).running(poll) != Some(false));
+        let Some(kind) = classify(line) else {
+            return;
+        };
+        self.refresh_running_times(index, poll);
+        let view = self.logs[index].view();
+        match kind {
+            SlackLineKind::Join => {
+                if view.in_huddle_with_capture(false) {
+                    self.startup.shared_had_join = true;
+                }
             }
-            Some(SlackLineKind::HuddleState)
-                if state_name(line).is_some_and(|name| name != "STARTED") =>
-            {
-                self.startup.shared_had_join = false;
+            SlackLineKind::HuddleState => {
+                if !view.in_huddle_with_capture(true) {
+                    self.startup.shared_had_join = false;
+                }
             }
-            _ => {}
+            SlackLineKind::Leave => {}
         }
     }
 
@@ -2486,16 +2490,20 @@ impl SlackWatcher {
         }
     }
 
-    fn refresh_running(&mut self, index: usize, poll: &Poll) {
+    fn refresh_running_times(&mut self, index: usize, poll: &Poll) {
         let log = &self.logs[index];
         let running = |row: LogRow| row.running(poll) == Some(true);
         let before_join = log.join_at_ms.is_some_and(|at| running(self.row(log, at)));
-        let awaiting_audio = self.awaits_startup_gap_audio(log, poll);
         self.logs[index].slack_running_before_huddle_state =
             log.store_end && log.local_state && !poll.slack_mic
                 || self.state_row(log).is_none_or(running);
         self.logs[index].slack_running_before_join = before_join;
-        self.logs[index].awaiting_startup_gap_audio = awaiting_audio;
+    }
+
+    fn refresh_running(&mut self, index: usize, poll: &Poll) {
+        self.refresh_running_times(index, poll);
+        self.logs[index].awaiting_startup_gap_audio =
+            self.awaits_startup_gap_audio(&self.logs[index], poll);
     }
 
     /// 書き手が複数考えられる場合は、録音セッションの終了まで待つ。
@@ -14221,19 +14229,135 @@ mod tests {
             assert_eq!(s.events, [(38, true)]);
 
             // 対照: 起動前の古い参加に状態の行や他者の退出が続いていても、起動後の参加の行だけでは開始しない。
-            for extra in [("huddleState STARTED,", 12), ("sh_room_leave,", 12)] {
+            for extra in [
+                &[("huddleState STARTED,", 12)][..],
+                &[("sh_room_leave,", 12)][..],
+                &[("sh_room_leave,", 12), ("huddleState STARTED,", 13)][..],
+            ] {
                 let mut s = Installs::running(&[STORE]);
                 fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
-                s.write(
-                    REGULAR,
-                    &[("huddleState STARTED,", 10), ("sh_room_join,", 11), extra],
-                );
+                let mut rows = vec![("huddleState STARTED,", 10), ("sh_room_join,", 11)];
+                rows.extend_from_slice(extra);
+                s.write(REGULAR, &rows);
                 s.now = 30;
                 s.to(32);
                 s.write(REGULAR, &[("sh_room_join,", 33)]);
                 s.to(70);
                 assert!(s.events.is_empty(), "extra={extra:?} {:?}", s.events);
             }
+        }
+
+        // [MTG-050][MTG-058]
+        /// 未参加状態や状態未取得の間に他者の参加と退出があった後、状態と本人の参加の間で起動し直しても開始する。
+        #[test]
+        fn startup_gap_idle_peer_join_before_split_start_still_starts() {
+            // NOT_STARTED 中の他者の参加・退出の後、STARTED と本人の参加の間で起動し直す場合。
+            // poll_with_processes・poll_with_processes_live・poll_snapshot・replay のすべてで一致する。
+            for (clock_shifted, read_delay) in [
+                (false, None),
+                (true, None),
+                (false, Some((0, 0))),
+                (false, Some((80, 80))),
+            ] {
+                let mut s = Installs::running(&[STORE]);
+                s.clock_shifted = clock_shifted;
+                s.read_delay = read_delay;
+                s.recorder = Default::default();
+                fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+                s.write(
+                    REGULAR,
+                    &[
+                        ("huddleState NOT_STARTED,", 10),
+                        ("sh_room_join,", 11),
+                        ("sh_room_leave,", 20),
+                        ("huddleState STARTED,", 31),
+                    ],
+                );
+                s.now = 30;
+                s.to(32);
+                assert!(
+                    s.events.is_empty(),
+                    "shifted={clock_shifted} delay={read_delay:?}"
+                );
+                s.write(REGULAR, &[("sh_room_join,", 33)]);
+                s.to(36);
+                assert!(
+                    s.events.is_empty(),
+                    "shifted={clock_shifted} delay={read_delay:?}"
+                );
+                s.to(38);
+                assert_eq!(
+                    s.events,
+                    [(38, true)],
+                    "shifted={clock_shifted} delay={read_delay:?}"
+                );
+                assert_eq!(
+                    s.replayed(),
+                    [true],
+                    "shifted={clock_shifted} delay={read_delay:?}"
+                );
+            }
+
+            // 未参加の各種状態で他者が参加したまま退出せず、その後 STARTED と本人の参加の間で起動した場合。
+            for state in ["NOT_STARTED", "PENDING", "SURVEY", "ENDING"] {
+                let mut s = Installs::running(&[STORE]);
+                fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+                let state_row = format!("huddleState {state},");
+                s.write(
+                    REGULAR,
+                    &[
+                        (state_row.as_str(), 10),
+                        ("sh_room_join,", 11),
+                        ("huddleState STARTED,", 31),
+                    ],
+                );
+                s.now = 30;
+                // 本人の参加の行が書かれる前は、他者の参加の行だけでは開始しない。
+                s.to(36);
+                assert!(s.events.is_empty(), "state={state} {:?}", s.events);
+                s.write(REGULAR, &[("sh_room_join,", 37)]);
+                s.to(40);
+                assert!(s.events.is_empty(), "state={state} {:?}", s.events);
+                s.to(42);
+                assert_eq!(s.events, [(42, true)], "state={state}");
+            }
+
+            // 状態未取得のまま他者の参加があった後に STARTED と本人の参加の間で起動した場合。
+            let mut s = Installs::running(&[STORE]);
+            fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 11), ("huddleState STARTED,", 31)],
+            );
+            s.now = 30;
+            s.to(32);
+            assert!(s.events.is_empty());
+            s.write(REGULAR, &[("sh_room_join,", 33)]);
+            s.to(36);
+            assert!(s.events.is_empty());
+            s.to(38);
+            assert_eq!(s.events, [(38, true)]);
+
+            // Slack 再起動前の古い STARTED の後に再起動後の他者の参加があり、続けて STARTED と本人の参加の間で起動した場合。
+            let mut s = Installs::running(&[STORE]);
+            fs::create_dir_all(s.path(STORE).parent().unwrap()).unwrap();
+            s.running = vec![(Some(STORE_EXE), Some(15))];
+            s.write(
+                REGULAR,
+                &[
+                    ("huddleState STARTED,", 10),
+                    ("sh_room_join,", 16),
+                    ("huddleState STARTED,", 31),
+                ],
+            );
+            s.now = 30;
+            s.to(32);
+            assert!(s.events.is_empty());
+            s.write(REGULAR, &[("sh_room_join,", 33)]);
+            s.to(36);
+            assert!(s.events.is_empty());
+            s.to(38);
+            assert_eq!(s.events, [(38, true)]);
         }
 
         // [MTG-050]
