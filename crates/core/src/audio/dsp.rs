@@ -196,13 +196,17 @@ mod tests {
     // [TRN-007][TRN-016]
     #[test]
     fn draining_the_tail_keeps_the_resampling_position_without_replaying_audio() {
-        let mut actual = Resampler::new(44_100, 16_000);
-        let mut reference = Resampler::new(44_100, 16_000);
-        actual.process(&[0.5; 1_000]);
-        reference.process(&[0.0; 1_000]);
-        assert!(rms(&actual.drain_tail()) > 0.0);
-        let next = sine(300.0, 44_100, 0.02, 0.4);
-        assert_eq!(actual.process(&next), reference.process(&next));
+        // 44.1 kHz では、1,000 サンプルの後は `pending` が空で、1,001 サンプルの後は 1 つ残る。
+        for (input_len, pending_len) in [(1_000, 0), (1_001, 1)] {
+            let mut actual = Resampler::new(44_100, 16_000);
+            let mut reference = Resampler::new(44_100, 16_000);
+            actual.process(&vec![0.5; input_len]);
+            reference.process(&vec![0.0; input_len]);
+            assert_eq!(actual.pending.len(), pending_len, "{input_len}");
+            assert!(rms(&actual.drain_tail()) > 0.0, "{input_len}");
+            let next = sine(300.0, 44_100, 0.02, 0.4);
+            assert_eq!(actual.process(&next), reference.process(&next), "{input_len}");
+        }
     }
 
     // [TRN-007]
