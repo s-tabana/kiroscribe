@@ -501,6 +501,45 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.getByLabelText("モデル")).toHaveValue("openai/gpt-transcribe");
   });
 
+  it("[TRY-004] 保存前に始めた確認の応答では保存後の確認待ちを解除しない", async () => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    await act(async () => { openSettingsDialog(backend); });
+    const { requests, resume } = pauseRead(backend);
+    act(() => notify(true));
+    let finish!: (settings: Settings) => void;
+    requests.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await act(async () => { save(); });
+    await act(async () => resume());
+    expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled();
+    await act(async () => finish(DEFAULT_SETTINGS));
+    expect(screen.getByRole("button", { name: "設定を保存" })).toBeEnabled();
+  });
+
+  it("[TRY-004] 開き直した後の読み直しに失敗しても未編集なら前の画面で保存した値を表示する", async () => {
+    const { backend, finish, unmount, request } = await startSave(() => fireEvent.click(auto()));
+    unmount();
+    await act(async () => { openSettingsDialog(backend); });
+    vi.spyOn(backend, "getApiKeyStatus").mockRejectedValueOnce("キー状態の取得失敗");
+    await act(async () => finish());
+    expect(auto()).not.toBeChecked();
+    await act(async () => { save(); });
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: false }), false);
+  });
+
+  it("[TRY-004] 保存中に自動録音を戻した後の古い通知では送信値と比較する", async () => {
+    const backend = createMemoryBackend();
+    const notify = captureNotice(backend);
+    const { finish, request } = await startSave(() => fireEvent.click(auto()), backend);
+    fireEvent.click(auto());
+    act(() => notify(true));
+    await act(async () => finish());
+    expect(auto()).toBeChecked();
+    expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+    await act(async () => { save(); });
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: true }), true);
+  });
+
   it.each([true, false])("[TRY-004] 初回の読み込み中の古い通知をまとめて確認する（初期値 %s）", async (initial) => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
     let checked = initial;
