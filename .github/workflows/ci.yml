@@ -98,3 +98,29 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  repeat-recovery:
+    name: Windows（索引の障害注入テストの繰り返し）
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: 繰り返し
+        shell: bash
+        run: |
+          cargo test -p kiroscribe-core --lib --locked --no-run
+          started=$SECONDS
+          for i in $(seq 1 30); do
+            cargo test -p kiroscribe-core --lib --locked recovery_after_each_failure -- --exact search::indexer::tests::recovery::recovery_after_each_failure || { echo "シャード ${{ matrix.shard }} の $i 回目で失敗"; exit 1; }
+            echo "シャード ${{ matrix.shard }} の $i 回目が成功（経過 $((SECONDS - started)) 秒）"
+          done
