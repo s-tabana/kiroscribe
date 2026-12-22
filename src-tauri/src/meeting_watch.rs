@@ -777,6 +777,40 @@ pub async fn answer_meeting_confirm(app: AppHandle, request_id: u64, record: boo
     Ok(())
 }
 
+/// 会議の検出で、調査の繰り返しをまたいで持つ値。
+pub(crate) struct Detector {
+    pub(crate) tracker: MeetingTracker,
+    slack: SlackWatcher,
+    browser_signals: BrowserSignalWatcher,
+    notices: ExtensionNotices,
+    /// 判定の様子を、変わったときと、一定の間隔ごとに書く
+    check_log: CheckLog,
+    /// この起動で最初に読めたマイクの記録を基準に、その後の Start と Stop の変化を覚える
+    mic_changes: kiroscribe_core::mic_store::MicChanges,
+    own_exe: Option<String>,
+    version: String,
+}
+
+impl Detector {
+    pub(crate) fn new(own_exe: Option<String>, version: String) -> Self {
+        #[allow(unused_mut)]
+        let mut tracker = MeetingTracker::default();
+        // E2E テスト用のビルドでだけ、待ち時間を縮め、実際の検出の代わりにテストが決めた状態を使う（src/e2e.rs）
+        #[cfg(feature = "e2e")]
+        crate::e2e::tune_tracker(&mut tracker);
+        Self {
+            tracker,
+            slack: slack_watcher(),
+            browser_signals: browser_signal_watcher(),
+            notices: ExtensionNotices::default(),
+            check_log: CheckLog::default(),
+            mic_changes: kiroscribe_core::mic_store::MicChanges::default(),
+            own_exe,
+            version,
+        }
+    }
+}
+
 /// 検出を続けるスレッドを起動する。
 pub fn spawn(app: AppHandle) {
     let own_exe = std::env::current_exe()
@@ -790,144 +824,140 @@ pub fn spawn(app: AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("kiroscribe-meetings".into())
         .spawn(move || {
-            #[allow(unused_mut)]
-            let mut tracker = MeetingTracker::default();
-            let mut slack = slack_watcher();
-            let mut browser_signals = browser_signal_watcher();
-            let mut notices = ExtensionNotices::default();
-            // 判定の様子を、変わったときと、一定の間隔ごとに書く
-            let mut check_log = CheckLog::default();
-            // この起動で最初に読めたマイクの記録を基準に、その後の Start と Stop の変化を覚える
-            let mut mic_changes = kiroscribe_core::mic_store::MicChanges::default();
-            // E2E テスト用のビルドでだけ、待ち時間を縮め、実際の検出の代わりにテストが決めた状態を使う（src/e2e.rs）
-            #[cfg(feature = "e2e")]
-            crate::e2e::tune_tracker(&mut tracker);
+            let mut detector = Detector::new(own_exe, version);
             loop {
                 std::thread::sleep(poll_interval());
-                crate::debug::checkpoint_verbose(&app);
-                #[cfg(feature = "e2e")]
-                let simulated = crate::e2e::simulated_detection(tracker.active());
-                #[cfg(not(feature = "e2e"))]
-                let simulated: Option<(
-                    Option<kiroscribe_core::meetings::Detection>,
-                    bool,
-                )> = None;
-                let (now, event) = match simulated {
-                    Some((detected, continuing)) => {
-                        let now = Moment::now();
-                        sync_recording_grace(&app, &mut tracker);
-                        (now, tracker.tick_live(detected, continuing, now))
-                    }
-                    None => {
-                        let now = Moment::now();
-                        let (mut observation, store) = observe_detailed();
-                        let reading = current_reading();
-                        let capture = reading.as_ref().map(|(signal, _)| signal);
-                        let update = slack.poll_snapshot(
-                            now,
-                            slack_mic_in_use(&observation, own_exe.as_deref()),
-                            slack_processes().as_deref(),
-                            tracker.slack_capture_active_live(capture, now),
-                            Moment::now,
-                        );
-                        if let Some(reason) = update.switched_to_microphone {
-                            crate::debug::record(
-                                &app,
-                                LogEvent::MeetingSlackSwitched {
-                                    mode: SlackMode::Microphone,
-                                    reason: Some(reason),
-                                },
-                            );
-                        }
-                        if update.returned_to_log {
-                            crate::debug::record(
-                                &app,
-                                LogEvent::MeetingSlackSwitched {
-                                    mode: SlackMode::Log,
-                                    reason: None,
-                                },
-                            );
-                        }
-                        if let Some(location) = update.switched_log_location {
-                            crate::debug::record(
-                                &app,
-                                LogEvent::MeetingSlackLogSwitched { location },
-                            );
-                        }
-                        observation.slack = Some(update.view);
-                        let running = list_running_processes();
-                        let browser = browser_signals.poll(now.wall_ms, &running);
-                        let mic_exes = mic_exe_names(&observation);
-                        if let Some(notice) =
-                            notices.next(&mic_exes, &browser, || extension_notice_allowed(&app))
-                        {
-                            enqueue(
-                                &app,
-                                Job::ExtensionNotice(notice.label.to_string(), notice.message),
-                            );
-                        }
-                        observation.browser = Some(browser);
-                        observation.at_ms = now.wall_ms;
-                        observation.capture = reading.as_ref().map(|(signal, _)| signal.clone());
-                        let recording_app = sync_recording_grace(&app, &mut tracker);
-                        let event = tracker.observe_live(&observation, own_exe.as_deref(), now);
-                        // 読めなかった回は、直前に読めたセッションで画面を出す。
-                        let shown = tracker.judged(&observation);
-                        sync_capture_sessions_queued(
-                            &app,
-                            shown.as_ref(),
-                            own_exe.as_deref(),
-                            now,
-                            tracker.end_grace_ms,
-                        );
-                        publish_observed(&app, shown.as_ref(), &version);
-                        app.state::<MeetingState>()
-                            .record
-                            .lock()
-                            .unwrap()
-                            .record_parts(
-                                now.wall_ms,
-                                &observation,
-                                shown.as_ref(),
-                                event,
-                                store.as_ref(),
-                                recording_app,
-                            );
-                        if let Some(store) = store.as_ref() {
-                            mic_changes.observe(store);
-                        }
-                        let (changed_total, changed) = store
-                            .as_ref()
-                            .map(|store| mic_changes.changed_entries(store))
-                            .unwrap_or((0, Vec::new()));
-                        let consent = current_consent();
-                        let capture = reading.as_ref().map(|(_, report)| report);
-                        let check = Check {
-                            observation: &observation,
-                            store: store.as_ref(),
-                            own_exe: own_exe.as_deref(),
-                            tracker: &tracker,
-                            verbose: crate::debug::verbose(&app),
-                            consent: consent.as_ref(),
-                            capture,
-                            changed: &changed,
-                            changed_total,
-                        };
-                        if let Some(payload) = check_log.next(&check, now) {
-                            crate::debug::record(&app, LogEvent::MeetingCheck(payload));
-                        }
-                        (now, event)
-                    }
-                };
-                if let Some(event) = event {
-                    submit(&app, event);
-                }
-                expire_pending_confirm_queued(&app, now);
+                poll_once(&app, &mut detector, Moment::now());
             }
         });
     if let Err(err) = spawned {
         eprintln!("会議の検出を開始できませんでした: {err}");
     }
+}
+
+/// 会議の検出の 1 回分。信号を調べて開始・終了を判定し、出来事と確認の時間切れをキューへ積む。
+pub(crate) fn poll_once(app: &AppHandle, detector: &mut Detector, now: Moment) {
+    let Detector {
+        tracker,
+        slack,
+        browser_signals,
+        notices,
+        check_log,
+        mic_changes,
+        own_exe,
+        version,
+    } = detector;
+    crate::debug::checkpoint_verbose(app);
+    #[cfg(feature = "e2e")]
+    let simulated = crate::e2e::simulated_detection(tracker.active());
+    #[cfg(not(feature = "e2e"))]
+    let simulated: Option<(Option<kiroscribe_core::meetings::Detection>, bool)> = None;
+    let event = match simulated {
+        Some((detected, continuing)) => {
+            sync_recording_grace(app, tracker);
+            tracker.tick_live(detected, continuing, now)
+        }
+        None => {
+            let (mut observation, store) = observe_detailed();
+            let reading = current_reading();
+            let capture = reading.as_ref().map(|(signal, _)| signal);
+            let update = slack.poll_snapshot(
+                now,
+                slack_mic_in_use(&observation, own_exe.as_deref()),
+                slack_processes().as_deref(),
+                tracker.slack_capture_active_live(capture, now),
+                Moment::now,
+            );
+            if let Some(reason) = update.switched_to_microphone {
+                crate::debug::record(
+                    app,
+                    LogEvent::MeetingSlackSwitched {
+                        mode: SlackMode::Microphone,
+                        reason: Some(reason),
+                    },
+                );
+            }
+            if update.returned_to_log {
+                crate::debug::record(
+                    app,
+                    LogEvent::MeetingSlackSwitched {
+                        mode: SlackMode::Log,
+                        reason: None,
+                    },
+                );
+            }
+            if let Some(location) = update.switched_log_location {
+                crate::debug::record(app, LogEvent::MeetingSlackLogSwitched { location });
+            }
+            observation.slack = Some(update.view);
+            let running = list_running_processes();
+            let browser = browser_signals.poll(now.wall_ms, &running);
+            let mic_exes = mic_exe_names(&observation);
+            if let Some(notice) =
+                notices.next(&mic_exes, &browser, || extension_notice_allowed(app))
+            {
+                enqueue(
+                    app,
+                    Job::ExtensionNotice(notice.label.to_string(), notice.message),
+                );
+            }
+            observation.browser = Some(browser);
+            observation.at_ms = now.wall_ms;
+            observation.capture = reading.as_ref().map(|(signal, _)| signal.clone());
+            let recording_app = sync_recording_grace(app, tracker);
+            let event = tracker.observe_live(&observation, own_exe.as_deref(), now);
+            // 読めなかった回は、直前に読めたセッションで画面を出す。
+            let shown = tracker.judged(&observation);
+            sync_capture_sessions_queued(
+                app,
+                shown.as_ref(),
+                own_exe.as_deref(),
+                now,
+                tracker.end_grace_ms,
+            );
+            publish_observed(app, shown.as_ref(), version);
+            app.state::<MeetingState>()
+                .record
+                .lock()
+                .unwrap()
+                .record_parts(
+                    now.wall_ms,
+                    &observation,
+                    shown.as_ref(),
+                    event,
+                    store.as_ref(),
+                    recording_app,
+                );
+            if let Some(store) = store.as_ref() {
+                mic_changes.observe(store);
+            }
+            let (changed_total, changed) = store
+                .as_ref()
+                .map(|store| mic_changes.changed_entries(store))
+                .unwrap_or((0, Vec::new()));
+            let consent = current_consent();
+            let capture = reading.as_ref().map(|(_, report)| report);
+            let check = Check {
+                observation: &observation,
+                store: store.as_ref(),
+                own_exe: own_exe.as_deref(),
+                tracker,
+                verbose: crate::debug::verbose(app),
+                consent: consent.as_ref(),
+                capture,
+                changed: &changed,
+                changed_total,
+            };
+            if let Some(payload) = check_log.next(&check, now) {
+                crate::debug::record(app, LogEvent::MeetingCheck(payload));
+            }
+            event
+        }
+    };
+    if let Some(event) = event {
+        submit(app, event);
+    }
+    expire_pending_confirm_queued(app, now);
 }
 
 /// 実際に調べた様子を、設定の画面へ出す。
