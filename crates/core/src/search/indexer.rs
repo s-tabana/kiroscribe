@@ -2977,6 +2977,7 @@ fn list_folders(shared: &mut Shared) {
 mod tests {
     use super::*;
 
+    mod changes;
     mod recovery;
 
     const INDEX_WAIT: Duration = Duration::from_secs(20);
