@@ -159,6 +159,9 @@ fn run(op: Operation, plan: Plan, follow_up: Option<FollowUp>) -> (ResultSet, Pl
     };
     let path = dir.path().join(INDEX_FILE_FOR_TEST);
     let (indexer, mut worker, rx) = pending_indexer(&path, before);
+    // 進捗の通知は経過時間で間引かれ、間引かれなかった回の分だけ件数の集計が増える。
+    // 処理の速さで集計の回数が変わらないよう、強制しない通知はすべて間引く。
+    worker.intervals.emit = Duration::MAX;
     let source = MemoryNotes::with(vec![
         note_doc("keep", "固定 記録"),
         note_doc("remove", "記録 旧ノート"),
@@ -239,6 +242,7 @@ fn change_during_scan() {
     let folders = rebuild_folders(dir.path());
     let (indexer, mut worker, rx) =
         pending_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..2]);
+    worker.intervals.emit = Duration::MAX;
     let next = PathBuf::from(&folders[1].path);
     let observer = indexer.clone();
     ON_CONTENT_READ.set(Some(Box::new(move || {
