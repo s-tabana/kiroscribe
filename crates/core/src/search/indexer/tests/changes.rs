@@ -1,6 +1,7 @@
 //! 見張りの知らせと再試行で、変更を反映する処理。
 
 use super::*;
+use crate::search::fault::{Fault, Plan};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -130,6 +131,37 @@ fn a_removal_from_a_full_folder_indexes_a_remaining_file() {
         let status = indexer.status();
         assert_eq!((status.state, status.files, status.folders[0].truncated), (IndexState::Ready, 2, truncated));
     }
+}
+
+/// 上限を超えたフォルダの資料を 1 件消し、反映前の件数の取得を失敗させて `apply` で反映する。
+fn check_removal_with_a_failed_count(apply: impl FnOnce(&mut Worker, &Path, &Path)) {
+    let dir = tempfile::tempdir().unwrap();
+    let (indexer, mut worker, _rx, root, indexed) = full_folder(dir.path(), 2, 4);
+    std::fs::remove_file(&indexed[0]).unwrap();
+
+    let plan = Plan::new(Fault::Count, 1, 1).run(|| apply(&mut worker, &root, &indexed[0]));
+
+    assert_eq!(plan.failed, ["count_folder_excluding"]);
+    let files = indexed_files(&indexer);
+    assert_eq!(files.len(), 2, "空いた枠に残りの資料を入れる");
+    assert!(!files.contains(&indexed[0]));
+}
+
+// [IDX-003][IDX-009]
+#[test]
+fn a_removal_indexes_a_remaining_file_when_the_count_fails() {
+    check_removal_with_a_failed_count(|worker, _root, removed| {
+        worker.apply_changes(BTreeSet::from([removed.to_path_buf()]));
+    });
+}
+
+// [IDX-003]
+#[test]
+fn a_retried_removal_indexes_a_remaining_file_when_the_count_fails() {
+    check_removal_with_a_failed_count(|worker, root, removed| {
+        assert!(worker.defer_file_writes(root, &[removed.to_path_buf()]));
+        worker.retry_file(root, removed, 1);
+    });
 }
 
 // [IDX-003][IDX-009]

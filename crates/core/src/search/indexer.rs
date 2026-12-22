@@ -2531,8 +2531,8 @@ impl Worker {
         {
             return false;
         }
-        // 上限を超えたフォルダは、この反映で件数が減ったかを確かめる。
-        let before = self.truncated.contains_key(root).then(|| self.stored_count(root)).flatten();
+        // 上限を超えたフォルダは、この反映で件数が減ったかを確かめる。上限の中のフォルダは None。
+        let before = self.truncated.contains_key(root).then(|| self.stored_count(root));
         // 名前変更などで届いた追加の上限を判定する前に、削除を反映する。
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
@@ -2568,7 +2568,8 @@ impl Worker {
         }
         self.flush_file_removals(root, &mut removals);
         // 件数が減ったら、上限のため登録を見送った資料を空いた枠に入れるために調べ直す。
-        before.is_none_or(|before| self.stored_count(root).is_some_and(|after| after >= before))
+        // 反映の前後の件数を読めなければ、減ったかを確かめられないため、調べ直す。
+        before.is_none_or(|before| before.zip(self.stored_count(root)).is_some_and(|(before, after)| after >= before))
     }
 
     /// 索引にあるフォルダの資料の件数。索引を読めなければ None。
