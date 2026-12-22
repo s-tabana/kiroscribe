@@ -21,17 +21,30 @@ pub async fn get_guide(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     if let Err(err) = &fetched {
         eprintln!("使い方を取得できませんでした: {err}");
     }
-    Ok(help::resolve_guide(&state.db(), &app_version(&app), fetched, now_ms()))
+    Ok(help::resolve_guide(
+        &state.db(),
+        &app_version(&app),
+        fetched,
+        now_ms(),
+    ))
 }
 
 /// リリースノート。取得できなければ、前回取得した内容か空の一覧 を返す。
 #[tauri::command]
-pub async fn get_release_notes(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ReleaseNotes> {
+pub async fn get_release_notes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<ReleaseNotes> {
     let fetched = HelpClient::new().fetch_releases().await;
     if let Err(err) = &fetched {
         eprintln!("リリースノートを取得できませんでした: {err}");
     }
-    Ok(help::resolve_releases(&state.db(), &app_version(&app), fetched, now_ms()))
+    Ok(help::resolve_releases(
+        &state.db(),
+        &app_version(&app),
+        fetched,
+        now_ms(),
+    ))
 }
 
 /// ヘルプの中のリンクを、既定のブラウザで開く。アプリのウィンドウは遷移させない。

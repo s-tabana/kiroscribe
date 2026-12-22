@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::log_submit::{
-    client, submit_logs, Intake, Progress, Submission, CLIENT_ID_HEADER, TOKEN_HEADER, VERSION_HEADER,
+    client, submit_logs, Intake, Progress, Submission, CLIENT_ID_HEADER, TOKEN_HEADER,
+    VERSION_HEADER,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -22,7 +23,10 @@ fn zip(size: usize) -> Vec<u8> {
 fn recorder() -> (Progress, Arc<Mutex<Vec<(u64, u64)>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
-    (Arc::new(move |sent, total| sink.lock().unwrap().push((sent, total))), seen)
+    (
+        Arc::new(move |sent, total| sink.lock().unwrap().push((sent, total))),
+        seen,
+    )
 }
 
 async fn send(server: &MockServer, body: Vec<u8>) -> kiroscribe_core::Result<Submission> {
@@ -48,20 +52,30 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         .and(path(ROUTE))
         .and(header("content-type", "application/zip"))
         .and(header(VERSION_HEADER, "0.4.1"))
-        .and(header(CLIENT_ID_HEADER, "3f6c0a5e-0000-4000-8000-000000000000"))
+        .and(header(
+            CLIENT_ID_HEADER,
+            "3f6c0a5e-0000-4000-8000-000000000000",
+        ))
         .and(header(TOKEN_HEADER, "kiroscribe-token"))
-        .respond_with(
-            ResponseTemplate::new(201)
-                .set_body_json(json!({ "id": "KS-20261127-7F3A", "receivedAt": "2026-11-27T12:50:30.217Z" })),
-        )
+        .respond_with(ResponseTemplate::new(201).set_body_json(
+            json!({ "id": "KS-20261127-7F3A", "receivedAt": "2026-11-27T12:50:30.217Z" }),
+        ))
         .expect(1)
         .mount(&server)
         .await;
 
     // パスやメソッドが異なる要求を先に送る。
     let probe = reqwest::Client::new();
-    probe.post(format!("{}/probe", server.uri())).send().await.unwrap();
-    probe.get(format!("{}{ROUTE}", server.uri())).send().await.unwrap();
+    probe
+        .post(format!("{}/probe", server.uri()))
+        .send()
+        .await
+        .unwrap();
+    probe
+        .get(format!("{}{ROUTE}", server.uri()))
+        .send()
+        .await
+        .unwrap();
     let body = zip(200_000);
     let (progress, seen) = recorder();
     let submission = submit_logs(
@@ -76,7 +90,10 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
     .unwrap();
     assert_eq!(
         submission,
-        Submission { id: "KS-20261127-7F3A".into(), received_at: "2026-11-27T12:50:30.217Z".into() }
+        Submission {
+            id: "KS-20261127-7F3A".into(),
+            received_at: "2026-11-27T12:50:30.217Z".into()
+        }
     );
 
     let requests = requests::expect_posts(&server, ROUTE).await;
@@ -99,7 +116,10 @@ async fn sends_the_zip_as_is_and_returns_the_submission() {
         "x-log-client-id".to_string(),
         "x-log-token".to_string(),
     ]);
-    assert_eq!(header_names, allowed, "送るヘッダーは、決めた名前だけである");
+    assert_eq!(
+        header_names, allowed,
+        "送るヘッダーは、決めた名前だけである"
+    );
 
     // 進み具合は、送った分が増えていき、最後は全体に届く
     let seen = seen.lock().unwrap().clone();
@@ -151,14 +171,21 @@ async fn unreadable_success_is_an_error() {
         .mount(&server)
         .await;
     let err = send(&server, zip(100)).await.unwrap_err();
-    assert_eq!(err.to_string(), "ログは送りましたが、送り先の応答を読めませんでした");
+    assert_eq!(
+        err.to_string(),
+        "ログは送りましたが、送り先の応答を読めませんでした"
+    );
 }
 
 // [SET-018]
 #[tokio::test]
 async fn unreachable_intake_says_to_check_the_connection() {
     // 使っていないポートを取ってから閉じ、つながらない送り先にする
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let (progress, _) = recorder();
     let err = submit_logs(
         &client().unwrap(),
@@ -171,8 +198,9 @@ async fn unreachable_intake_says_to_check_the_connection() {
     .await
     .unwrap_err();
     assert!(
-        err.to_string()
-            .starts_with("ログを送れませんでした。送り先につながりませんでした。インターネットに接続しているか"),
+        err.to_string().starts_with(
+            "ログを送れませんでした。送り先につながりませんでした。インターネットに接続しているか"
+        ),
         "{err}"
     );
 }
@@ -185,14 +213,20 @@ async fn redirects_are_not_followed() {
     Mock::given(method("POST"))
         .and(requests::is_app)
         .and(path("/v1/logs/kiroscribe"))
-        .respond_with(ResponseTemplate::new(308).insert_header("location", format!("{}/elsewhere", server.uri())))
+        .respond_with(
+            ResponseTemplate::new(308)
+                .insert_header("location", format!("{}/elsewhere", server.uri())),
+        )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(requests::is_app)
         .and(path("/elsewhere"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "KS-ELSEWHERE", "receivedAt": "" })))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({ "id": "KS-ELSEWHERE", "receivedAt": "" })),
+        )
         .expect(0)
         .mount(&server)
         .await;

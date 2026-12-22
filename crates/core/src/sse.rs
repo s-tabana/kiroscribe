@@ -104,7 +104,8 @@ mod tests {
     #[test]
     fn handles_crlf_comments_and_multiline_data() {
         let mut parser = SseParser::default();
-        let events = parser.push(b": keep-alive\r\n\r\nevent: x\r\ndata: a\r\ndata: b\r\n\r\npartial");
+        let events =
+            parser.push(b": keep-alive\r\n\r\nevent: x\r\ndata: a\r\ndata: b\r\n\r\npartial");
         assert_eq!(
             events,
             vec![SseEvent {

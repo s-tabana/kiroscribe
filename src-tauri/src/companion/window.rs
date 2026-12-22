@@ -407,7 +407,9 @@ impl CompanionWindowState {
         found.sort_by(|a, b| {
             let pos_a = self.found_order.iter().position(|&id| id == a.segment_id);
             let pos_b = self.found_order.iter().position(|&id| id == b.segment_id);
-            pos_b.cmp(&pos_a).then_with(|| b.segment_id.cmp(&a.segment_id))
+            pos_b
+                .cmp(&pos_a)
+                .then_with(|| b.segment_id.cmp(&a.segment_id))
         });
         new_not_found.sort_by_key(|item| item.segment_id);
         self.not_found_banners.extend(new_not_found);
@@ -509,7 +511,10 @@ impl CompanionWindowState {
         }
     }
 
-    fn user_expand(&mut self, now: Moment) -> (Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
+    fn user_expand(
+        &mut self,
+        now: Moment,
+    ) -> (Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
         if !self.mode.has_window() {
             return (None, None);
         }
@@ -527,7 +532,11 @@ impl CompanionWindowState {
     fn user_collapse(
         &mut self,
         now: Moment,
-    ) -> (WindowAction, Option<CompanionWindowPayload>, Option<StateTransitionLog>) {
+    ) -> (
+        WindowAction,
+        Option<CompanionWindowPayload>,
+        Option<StateTransitionLog>,
+    ) {
         if !self.mode.has_window() {
             return (WindowAction::None, None, None);
         }
@@ -577,7 +586,10 @@ impl CompanionWindowState {
         (action, log)
     }
 
-    fn close_for_quit(&mut self, window_exists: bool) -> (WindowAction, Option<StateTransitionLog>) {
+    fn close_for_quit(
+        &mut self,
+        window_exists: bool,
+    ) -> (WindowAction, Option<StateTransitionLog>) {
         let was_closed = self.mode == InternalMode::Closed;
         let found_count = self.found.len();
         self.mode = InternalMode::Closed;
@@ -809,15 +821,18 @@ fn open_companion_window(
     }
 
     let monitor = primary_monitor_geometry(app);
-    let layout = monitor
-        .as_ref()
-        .map(|m| companion_window_layout(m, height));
+    let layout = monitor.as_ref().map(|m| companion_window_layout(m, height));
     let (x, y, win_width, win_height) = match (&monitor, layout) {
         (Some(m), Some(layout)) => {
             let logical = layout.position.to_logical::<f64>(m.scale);
             (logical.x, logical.y, layout.width, layout.height)
         }
-        _ => (80.0, 80.0, COMPANION_WIDTH, height.max(COMPANION_PILL_HEIGHT)),
+        _ => (
+            80.0,
+            80.0,
+            COMPANION_WIDTH,
+            height.max(COMPANION_PILL_HEIGHT),
+        ),
     };
 
     #[allow(unused_mut)]
@@ -874,16 +889,16 @@ fn open_companion_window(
                 state.opening = false;
             }
             let (kind, os_error) = classify_window_error(&err);
-            crate::debug::record(
-                app,
-                LogEvent::CompanionWindowFailed { kind, os_error },
-            );
+            crate::debug::record(app, LogEvent::CompanionWindowFailed { kind, os_error });
             eprintln!("相棒のウィンドウを表示できませんでした: {err}");
         }
     }
 }
 
-fn record_content_protection(app: &AppHandle, window: &tauri::WebviewWindow<crate::runtime::Runtime>) {
+fn record_content_protection(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow<crate::runtime::Runtime>,
+) {
     #[cfg(all(windows, not(test)))]
     let (status, os_error) = match window.hwnd() {
         Ok(hwnd) => kiroscribe_core::windows_session::verify_capture_exclusion(hwnd.0 as isize),
@@ -894,7 +909,10 @@ fn record_content_protection(app: &AppHandle, window: &tauri::WebviewWindow<crat
         let _ = window;
         (ContentProtectionStatus::Unsupported, None)
     };
-    crate::debug::record(app, LogEvent::CompanionWindowProtection { status, os_error });
+    crate::debug::record(
+        app,
+        LogEvent::CompanionWindowProtection { status, os_error },
+    );
 }
 
 fn resize_existing_window(app: &AppHandle, previous_height: Option<f64>, target_height: f64) {
@@ -1019,12 +1037,24 @@ mod tests {
         let db = kiroscribe_core::Database::open_in_memory().unwrap();
         let note = db.create_note().unwrap();
         let mut segment = db
-            .add_segment(&note.id, kiroscribe_core::transcript::Speaker::Them, 0, 1_000, "経費精算の手順を教えてください")
+            .add_segment(
+                &note.id,
+                kiroscribe_core::transcript::Speaker::Them,
+                0,
+                1_000,
+                "経費精算の手順を教えてください",
+            )
             .unwrap();
         // 任意の segment_id でテストするため、同じ DB に件数分追加するか保存済みの id を使う
         while segment.id < segment_id {
             segment = db
-                .add_segment(&note.id, kiroscribe_core::transcript::Speaker::Them, 0, 1_000, "経費精算の手順を教えてください")
+                .add_segment(
+                    &note.id,
+                    kiroscribe_core::transcript::Speaker::Them,
+                    0,
+                    1_000,
+                    "経費精算の手順を教えてください",
+                )
                 .unwrap();
         }
         let location = format!("D:\\共有資料\\経理\\{title}");
@@ -1100,7 +1130,13 @@ mod tests {
         assert!(pill125.position.y + 50 < popup125.y);
 
         // 複数画面で主モニターの原点が負座標のとき
-        let multi = sample_monitor((-1920, -200), (1920, 1080), (-1920, -200), (1920, 1032), 1.0);
+        let multi = sample_monitor(
+            (-1920, -200),
+            (1920, 1080),
+            (-1920, -200),
+            (1920, 1032),
+            1.0,
+        );
         let popup_multi = popup_position(&multi.position, &multi.size, multi.scale);
         let pill_multi = companion_window_layout(&multi, 40.0);
         assert_eq!(pill_multi.position.x, popup_multi.x);
@@ -1152,7 +1188,12 @@ mod tests {
                 "note-1",
                 2,
                 Some(Listening::Listening),
-                vec![(1, Badge::Searching { target: "経費精算の手順".into() })],
+                vec![(
+                    1,
+                    Badge::Searching {
+                        target: "経費精算の手順".into(),
+                    },
+                )],
             ),
             SyncCause::Update,
             Moment::simulated(2_000, 2_000),
@@ -1202,7 +1243,12 @@ mod tests {
                 Some(Listening::Listening),
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
-                    (2, Badge::NotFound { target: "出張の日当の規程".into() }),
+                    (
+                        2,
+                        Badge::NotFound {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1218,7 +1264,11 @@ mod tests {
             _ => panic!("見つからなかった通知が含まれるはず"),
         }
         // 10 秒後には消える
-        assert!(state.payload(Moment::simulated(14_000, 14_000)).unwrap().not_found.is_empty());
+        assert!(state
+            .payload(Moment::simulated(14_000, 14_000))
+            .unwrap()
+            .not_found
+            .is_empty());
 
         // 5. 利用者が畳む: 帯へ戻る
         let (action, payload, log) = state.user_collapse(Moment::simulated(15_000, 15_000));
@@ -1259,7 +1309,10 @@ mod tests {
         // 7. 利用者が閉じる: Hidden になりウィンドウを閉じる
         let (action, log) = state.user_close(true);
         assert!(matches!(action, WindowAction::Close));
-        assert_eq!(log.as_ref().unwrap().state, CompanionWindowStateKind::Hidden);
+        assert_eq!(
+            log.as_ref().unwrap().state,
+            CompanionWindowStateKind::Hidden
+        );
         assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::UserClose);
         state.closing = false;
 
@@ -1272,7 +1325,12 @@ mod tests {
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
                     (3, Badge::Found { result: r2.clone() }),
-                    (4, Badge::Searching { target: "年末の締め".into() }),
+                    (
+                        4,
+                        Badge::Searching {
+                            target: "年末の締め".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1290,7 +1348,12 @@ mod tests {
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
                     (3, Badge::Found { result: r2.clone() }),
-                    (4, Badge::NotFound { target: "年末の締め".into() }),
+                    (
+                        4,
+                        Badge::NotFound {
+                            target: "年末の締め".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1319,7 +1382,9 @@ mod tests {
         );
         assert_eq!(log.unwrap().state, CompanionWindowStateKind::Pill);
         match action {
-            WindowAction::Open { payload, height, .. } => {
+            WindowAction::Open {
+                payload, height, ..
+            } => {
                 assert_eq!(height, 40.0);
                 assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
                 assert!(payload.has_unread_new);
@@ -1337,8 +1402,14 @@ mod tests {
             true,
         );
         assert!(matches!(action, WindowAction::Close));
-        assert_eq!(log.as_ref().unwrap().state, CompanionWindowStateKind::Closed);
-        assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::RecordingStopped);
+        assert_eq!(
+            log.as_ref().unwrap().state,
+            CompanionWindowStateKind::Closed
+        );
+        assert_eq!(
+            log.unwrap().trigger,
+            CompanionWindowTrigger::RecordingStopped
+        );
         state.closing = false;
 
         // 10. 次の録音では初めの動き（自動展開）に戻る
@@ -1426,8 +1497,18 @@ mod tests {
                 2,
                 Some(Listening::Listening),
                 vec![
-                    (10, Badge::Searching { target: "前の検索".into() }),
-                    (20, Badge::Found { result: r20.clone() }),
+                    (
+                        10,
+                        Badge::Searching {
+                            target: "前の検索".into(),
+                        },
+                    ),
+                    (
+                        20,
+                        Badge::Found {
+                            result: r20.clone(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1437,7 +1518,14 @@ mod tests {
         match action {
             WindowAction::Emit(payload) => {
                 assert_eq!(payload.fresh_segment_id, Some(20));
-                assert_eq!(payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(), vec![20]);
+                assert_eq!(
+                    payload
+                        .found
+                        .iter()
+                        .map(|r| r.segment_id)
+                        .collect::<Vec<_>>(),
+                    vec![20]
+                );
             }
             _ => panic!("展開の通知が送られるはず"),
         }
@@ -1449,8 +1537,18 @@ mod tests {
                 3,
                 Some(Listening::Listening),
                 vec![
-                    (10, Badge::Found { result: r10.clone() }),
-                    (20, Badge::Found { result: r20.clone() }),
+                    (
+                        10,
+                        Badge::Found {
+                            result: r10.clone(),
+                        },
+                    ),
+                    (
+                        20,
+                        Badge::Found {
+                            result: r20.clone(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1461,7 +1559,11 @@ mod tests {
             WindowAction::Emit(payload) => {
                 assert_eq!(payload.fresh_segment_id, Some(10));
                 assert_eq!(
-                    payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+                    payload
+                        .found
+                        .iter()
+                        .map(|r| r.segment_id)
+                        .collect::<Vec<_>>(),
                     vec![10, 20]
                 );
             }
@@ -1475,8 +1577,18 @@ mod tests {
                 4,
                 None,
                 vec![
-                    (10, Badge::Found { result: r10.clone() }),
-                    (20, Badge::Found { result: r20.clone() }),
+                    (
+                        10,
+                        Badge::Found {
+                            result: r10.clone(),
+                        },
+                    ),
+                    (
+                        20,
+                        Badge::Found {
+                            result: r20.clone(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Pause,
@@ -1503,7 +1615,11 @@ mod tests {
         match action {
             WindowAction::Open { payload, .. } => {
                 assert_eq!(
-                    payload.found.iter().map(|r| r.segment_id).collect::<Vec<_>>(),
+                    payload
+                        .found
+                        .iter()
+                        .map(|r| r.segment_id)
+                        .collect::<Vec<_>>(),
                     vec![10, 20]
                 );
             }
@@ -1530,7 +1646,12 @@ mod tests {
                 "note-1",
                 2,
                 Some(Listening::Limit),
-                vec![(1, Badge::Searching { target: "最後の検索".into() })],
+                vec![(
+                    1,
+                    Badge::Searching {
+                        target: "最後の検索".into(),
+                    },
+                )],
             ),
             SyncCause::Limit,
             Moment::simulated(2_000, 2_000),
@@ -1550,7 +1671,12 @@ mod tests {
                 "note-1",
                 3,
                 Some(Listening::Limit),
-                vec![(1, Badge::NotFound { target: "最後の検索".into() })],
+                vec![(
+                    1,
+                    Badge::NotFound {
+                        target: "最後の検索".into(),
+                    },
+                )],
             ),
             SyncCause::Update,
             Moment::simulated(3_000, 3_000),
@@ -1569,7 +1695,12 @@ mod tests {
                 "note-1",
                 4,
                 Some(Listening::Limit),
-                vec![(2, Badge::Searching { target: "100 回目の判定".into() })],
+                vec![(
+                    2,
+                    Badge::Searching {
+                        target: "100 回目の判定".into(),
+                    },
+                )],
             ),
             SyncCause::Update,
             Moment::simulated(4_000, 4_000),
@@ -1593,7 +1724,12 @@ mod tests {
                 "note-2",
                 11,
                 Some(Listening::Limit),
-                vec![(1, Badge::Searching { target: "40 回目の検索".into() })],
+                vec![(
+                    1,
+                    Badge::Searching {
+                        target: "40 回目の検索".into(),
+                    },
+                )],
             ),
             SyncCause::Limit,
             Moment::simulated(11_000, 11_000),
@@ -1633,7 +1769,12 @@ mod tests {
 
         // 一時停止で閉じたあと、再開しても回数上限のままなら再び開かない
         let (action, log) = state.apply_snapshot(
-            snapshot_of("note-2", 13, None, vec![(1, Badge::Found { result: r1.clone() })]),
+            snapshot_of(
+                "note-2",
+                13,
+                None,
+                vec![(1, Badge::Found { result: r1.clone() })],
+            ),
             SyncCause::Pause,
             Moment::simulated(14_000, 14_000),
             true,
@@ -1643,7 +1784,12 @@ mod tests {
         state.closing = false;
 
         let (action, log) = state.apply_snapshot(
-            snapshot_of("note-2", 14, Some(Listening::Limit), vec![(1, Badge::Found { result: r1 })]),
+            snapshot_of(
+                "note-2",
+                14,
+                Some(Listening::Limit),
+                vec![(1, Badge::Found { result: r1 })],
+            ),
             SyncCause::Resume,
             Moment::simulated(15_000, 15_000),
             false,
@@ -1688,8 +1834,18 @@ mod tests {
                 Some(Listening::Limit),
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
-                    (2, Badge::Searching { target: "交通費の上限".into() }),
-                    (3, Badge::Searching { target: "出張の日当の規程".into() }),
+                    (
+                        2,
+                        Badge::Searching {
+                            target: "交通費の上限".into(),
+                        },
+                    ),
+                    (
+                        3,
+                        Badge::Searching {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Limit,
@@ -1698,7 +1854,10 @@ mod tests {
         );
         let (action, log) = state.user_close(true);
         assert!(matches!(action, WindowAction::Close));
-        assert_eq!(log.as_ref().unwrap().state, CompanionWindowStateKind::Hidden);
+        assert_eq!(
+            log.as_ref().unwrap().state,
+            CompanionWindowStateKind::Hidden
+        );
         assert_eq!(log.unwrap().trigger, CompanionWindowTrigger::UserClose);
         state.closing = false;
 
@@ -1710,8 +1869,18 @@ mod tests {
                 Some(Listening::Limit),
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
-                    (2, Badge::Searching { target: "交通費の上限".into() }),
-                    (3, Badge::NotFound { target: "出張の日当の規程".into() }),
+                    (
+                        2,
+                        Badge::Searching {
+                            target: "交通費の上限".into(),
+                        },
+                    ),
+                    (
+                        3,
+                        Badge::NotFound {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1731,7 +1900,12 @@ mod tests {
                 vec![
                     (1, Badge::Found { result: r1.clone() }),
                     (2, Badge::Found { result: r2.clone() }),
-                    (3, Badge::NotFound { target: "出張の日当の規程".into() }),
+                    (
+                        3,
+                        Badge::NotFound {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1743,7 +1917,9 @@ mod tests {
         assert_eq!(log.trigger, CompanionWindowTrigger::Found);
         assert_eq!(log.found_count, 2);
         match action {
-            WindowAction::Open { payload, height, .. } => {
+            WindowAction::Open {
+                payload, height, ..
+            } => {
                 assert_eq!(height, 40.0);
                 assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
                 assert!(payload.has_unread_new);
@@ -1868,7 +2044,12 @@ mod tests {
                 "note-1",
                 2,
                 Some(Listening::Listening),
-                vec![(1, Badge::NotFound { target: "経費精算の手順".into() })],
+                vec![(
+                    1,
+                    Badge::NotFound {
+                        target: "経費精算の手順".into(),
+                    },
+                )],
             ),
             SyncCause::Update,
             Moment::simulated(2_000, 2_000),
@@ -1884,7 +2065,12 @@ mod tests {
                 3,
                 Some(Listening::Listening),
                 vec![
-                    (1, Badge::NotFound { target: "経費精算の手順".into() }),
+                    (
+                        1,
+                        Badge::NotFound {
+                            target: "経費精算の手順".into(),
+                        },
+                    ),
                     (2, Badge::Found { result: r1.clone() }),
                 ],
             ),
@@ -1897,7 +2083,9 @@ mod tests {
         assert_eq!(log.trigger, CompanionWindowTrigger::Found);
         assert_eq!(log.found_count, 1);
         match action {
-            WindowAction::Open { payload, height, .. } => {
+            WindowAction::Open {
+                payload, height, ..
+            } => {
                 assert_eq!(height, 40.0);
                 assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
                 assert!(payload.has_unread_new);
@@ -1917,8 +2105,18 @@ mod tests {
                 Some(Listening::Limit),
                 vec![
                     (2, Badge::Found { result: r1.clone() }),
-                    (3, Badge::Searching { target: "交通費の上限".into() }),
-                    (4, Badge::Searching { target: "出張の日当の規程".into() }),
+                    (
+                        3,
+                        Badge::Searching {
+                            target: "交通費の上限".into(),
+                        },
+                    ),
+                    (
+                        4,
+                        Badge::Searching {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Limit,
@@ -1938,8 +2136,18 @@ mod tests {
                 Some(Listening::Limit),
                 vec![
                     (2, Badge::Found { result: r1.clone() }),
-                    (3, Badge::Searching { target: "交通費の上限".into() }),
-                    (4, Badge::NotFound { target: "出張の日当の規程".into() }),
+                    (
+                        3,
+                        Badge::Searching {
+                            target: "交通費の上限".into(),
+                        },
+                    ),
+                    (
+                        4,
+                        Badge::NotFound {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1958,7 +2166,12 @@ mod tests {
                 vec![
                     (2, Badge::Found { result: r1 }),
                     (3, Badge::Found { result: r2 }),
-                    (4, Badge::NotFound { target: "出張の日当の規程".into() }),
+                    (
+                        4,
+                        Badge::NotFound {
+                            target: "出張の日当の規程".into(),
+                        },
+                    ),
                 ],
             ),
             SyncCause::Update,
@@ -1970,7 +2183,9 @@ mod tests {
         assert_eq!(log.trigger, CompanionWindowTrigger::Found);
         assert_eq!(log.found_count, 2);
         match action {
-            WindowAction::Open { payload, height, .. } => {
+            WindowAction::Open {
+                payload, height, ..
+            } => {
                 assert_eq!(height, 40.0);
                 assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
                 assert!(payload.has_unread_new);

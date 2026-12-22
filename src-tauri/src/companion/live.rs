@@ -134,7 +134,10 @@ impl ClientConfig {
 
     fn client(&self) -> Option<&ClaudeClient> {
         let key = self.key.as_deref()?;
-        Some(self.client.get_or_init(|| ClaudeClient::new(key, &self.model)))
+        Some(
+            self.client
+                .get_or_init(|| ClaudeClient::new(key, &self.model)),
+        )
     }
 }
 
@@ -246,7 +249,11 @@ impl LiveCompanion {
         self.publish(&mut run)
     }
 
-    fn apply_settings(&self, run: &mut Run, settings: &Settings) -> Option<(LiveSnapshot, SyncCause)> {
+    fn apply_settings(
+        &self,
+        run: &mut Run,
+        settings: &Settings,
+    ) -> Option<(LiveSnapshot, SyncCause)> {
         if run.client_config.model != settings.companion_model {
             run.client_config = Arc::new(ClientConfig::new(
                 run.client_config.key.clone(),
@@ -271,7 +278,10 @@ impl LiveCompanion {
     }
 
     /// 録音のロックの中で API キーの変更だけを反映し、ウィンドウ同期が必要ならスナップショットと理由を返す。
-    pub(crate) fn apply_key_locked(&self, key: Option<String>) -> Option<(LiveSnapshot, SyncCause)> {
+    pub(crate) fn apply_key_locked(
+        &self,
+        key: Option<String>,
+    ) -> Option<(LiveSnapshot, SyncCause)> {
         let mut run = self.state.lock().unwrap();
         if run.client_config.key == key {
             return None;
@@ -438,7 +448,9 @@ impl LiveCompanion {
                             let _ = self.app.emit(
                                 EVENT_COMPANION_NOTICE,
                                 Notice {
-                                    message: format!("相棒: AI に問い合わせできませんでした（{reason}）"),
+                                    message: format!(
+                                        "相棒: AI に問い合わせできませんでした（{reason}）"
+                                    ),
                                     open_settings: false,
                                 },
                             );
@@ -616,17 +628,25 @@ pub(crate) fn save_settings(
     live: Option<&LiveCompanion>,
     settings: Settings,
     tray_revision: Option<u64>,
-) -> Result<(Option<Settings>, RevisedSettings, Option<(LiveSnapshot, SyncCause)>)> {
+) -> Result<(
+    Option<Settings>,
+    RevisedSettings,
+    Option<(LiveSnapshot, SyncCause)>,
+)> {
     let live = live.map(|companion| (companion, companion.state.lock().unwrap()));
     // 保存した値と自動録音の通し番号は、同じ排他の中で組にして読む。
     let (before, revised) = {
         let db = state.db();
         let before = crate::debug::load_settings(app, &db);
-        let (before, saved) =
-            db.save_dialog_settings(settings, before, tray_revision == Some(state.tray_revision()))?;
+        let (before, saved) = db.save_dialog_settings(
+            settings,
+            before,
+            tray_revision == Some(state.tray_revision()),
+        )?;
         (before, db.with_auto_record_revision(saved))
     };
-    let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &revised.settings));
+    let sync =
+        live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &revised.settings));
     Ok((before, revised, sync))
 }
 

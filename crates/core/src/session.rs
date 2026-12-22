@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::audio::capture;
 use crate::error::{CoreError, Result};
-use crate::recorder::{run_transcription_worker_shared, spawn_source_thread, AudioFrame, RecorderSink, SourceProcessor};
+use crate::recorder::{
+    run_transcription_worker_shared, spawn_source_thread, AudioFrame, RecorderSink, SourceProcessor,
+};
 use crate::retry::RetryPolicy;
 use crate::transcribe::Transcribe;
 use crate::transcript::Speaker;
@@ -34,7 +36,13 @@ fn spawn_recording_source(
     frames: std::sync::mpsc::Receiver<AudioFrame>,
     capture_start: crate::time::Moment,
 ) -> JoinHandle<()> {
-    spawn_source_thread(processor, frames, capture_start, IDLE_INTERVAL, crate::time::Moment::now)
+    spawn_source_thread(
+        processor,
+        frames,
+        capture_start,
+        IDLE_INTERVAL,
+        crate::time::Moment::now,
+    )
 }
 
 impl RecordingSession {
@@ -82,7 +90,11 @@ impl RecordingSession {
                 job_tx,
                 sink.clone(),
             );
-            processor_threads.push(spawn_recording_source(processor, source.frames, capture_start));
+            processor_threads.push(spawn_recording_source(
+                processor,
+                source.frames,
+                capture_start,
+            ));
             workers.push(runtime.spawn(run_transcription_worker_shared(
                 job_rx,
                 transcriber.clone(),
@@ -167,7 +179,10 @@ async fn finish_session_handles(
         return true;
     };
     let deadline = tokio::time::Instant::now() + limit;
-    if tokio::time::timeout_at(deadline, drain_threads).await.is_err() {
+    if tokio::time::timeout_at(deadline, drain_threads)
+        .await
+        .is_err()
+    {
         for worker in &workers {
             worker.abort();
         }
@@ -178,7 +193,10 @@ async fn finish_session_handles(
             let _ = worker.await;
         }
     };
-    if tokio::time::timeout_at(deadline, wait_workers).await.is_err() {
+    if tokio::time::timeout_at(deadline, wait_workers)
+        .await
+        .is_err()
+    {
         for worker in &workers {
             worker.abort();
         }
@@ -219,7 +237,9 @@ mod tests {
         struct Sink(mpsc::Sender<()>);
         impl RecorderSink for Sink {
             fn on_transcript(&self, _: Speaker, _: i64, _: i64, _: String) {}
-            fn on_error(&self, message: String) { panic!("{message}"); }
+            fn on_error(&self, message: String) {
+                panic!("{message}");
+            }
             fn on_level(&self, _: Speaker, level: f32) {
                 if level == 0.0 {
                     let _ = self.0.send(());
@@ -231,12 +251,22 @@ mod tests {
         let (level, zero) = mpsc::channel();
         let (jobs, mut results) = tokio::sync::mpsc::unbounded_channel();
         let processor = SourceProcessor::new(
-            Speaker::Them, 16_000, Arc::new(AtomicBool::new(false)), jobs, Arc::new(Sink(level)),
+            Speaker::Them,
+            16_000,
+            Arc::new(AtomicBool::new(false)),
+            jobs,
+            Arc::new(Sink(level)),
         );
         // 最初の受信待ちで空きが 3 秒を超えるように、音声の末尾を 2.9 秒前にする。
         let end = crate::time::Moment::now().offset(-2_900);
-        let samples = (0..24_000).map(|i| if i % 4_800 < 3_200 { 0.3 } else { 0.001 }).collect();
-        tx.send(AudioFrame { captured_at: end, samples }).unwrap();
+        let samples = (0..24_000)
+            .map(|i| if i % 4_800 < 3_200 { 0.3 } else { 0.001 })
+            .collect();
+        tx.send(AudioFrame {
+            captured_at: end,
+            samples,
+        })
+        .unwrap();
         let thread = spawn_recording_source(processor, rx, end.offset(-1_500));
         let reset = zero.recv_timeout(Duration::from_millis(950));
         let first = results.try_recv();
@@ -297,9 +327,16 @@ mod tests {
         .await;
         assert!(!completed);
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(saved.load(Ordering::SeqCst), 1, "上限までに終わった発話は保存されている");
+        assert_eq!(
+            saved.load(Ordering::SeqCst),
+            1,
+            "上限までに終わった発話は保存されている"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!slow_finished.load(Ordering::SeqCst), "上限を超えたワーカーは中断される");
+        assert!(
+            !slow_finished.load(Ordering::SeqCst),
+            "上限を超えたワーカーは中断される"
+        );
     }
 
     /// 処理スレッドの終了待ち自体が上限を超えたときも、待機を打ち切ってワーカーを中断する。

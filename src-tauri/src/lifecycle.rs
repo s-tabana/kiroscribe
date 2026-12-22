@@ -223,11 +223,7 @@ pub fn resolve_exit_reason(app: &AppHandle) -> ExitReason {
 
 /// Windows のセッション終了通知を記録し、終了理由判定用のフラグを更新する。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn record_session_end(
-    app: &AppHandle,
-    phase: SessionEndPhase,
-    flags: SessionEndFlags,
-) {
+pub(crate) fn record_session_end(app: &AppHandle, phase: SessionEndPhase, flags: SessionEndFlags) {
     if let Some(state) = app.try_state::<LifecycleState>() {
         state.set_session_ending(phase != SessionEndPhase::Cancelled);
     }
@@ -350,11 +346,7 @@ fn record_panic_from_info(info: &PanicHookInfo<'_>) {
 
 /// パニック時に発生箇所とスレッド区分だけをデバッグログへ残すフックを登録する。
 /// 既存のパニックフックは連鎖して呼ぶ。
-pub fn install_panic_hook(
-    log: DebugLog,
-    counters: Arc<ActiveWorkCounters>,
-    main_thread: ThreadId,
-) {
+pub fn install_panic_hook(log: DebugLog, counters: Arc<ActiveWorkCounters>, main_thread: ThreadId) {
     {
         let mut slot = PANIC_TARGET
             .write()
@@ -407,7 +399,10 @@ fn log_matches_run_state(prev_run: &RunState, log: &PreviousSessionSummary) -> b
         return (started_ms - prev_run.started_at_ms).abs() <= SESSION_MATCH_TOLERANCE_MS;
     }
     if let Some(last_ms) = log.last_event_at.as_deref().and_then(parse_rfc3339_ms) {
-        return last_ms >= prev_run.started_at_ms.saturating_sub(SESSION_MATCH_TOLERANCE_MS);
+        return last_ms
+            >= prev_run
+                .started_at_ms
+                .saturating_sub(SESSION_MATCH_TOLERANCE_MS);
     }
     false
 }
@@ -659,7 +654,11 @@ mod tests {
 
         // 外部クレートのパス（利用者名を含む絶対パス）は書かず origin=external にする
         let ext_event = build_panic_event(
-            Some((r"C:\Users\alice\.cargo\registry\src\tao-0.38.0\src\lib.rs", 10, 2)),
+            Some((
+                r"C:\Users\alice\.cargo\registry\src\tao-0.38.0\src\lib.rs",
+                10,
+                2,
+            )),
             Some("custom-secret-thread"),
             false,
             Vec::new(),

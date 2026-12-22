@@ -125,9 +125,7 @@ impl CaptureSuppression {
         let suppressed = &self.suppressed;
         self.live.retain(|&app, entry| {
             let is_active = active_apps.contains(&app);
-            if (!is_active || entry.was_inactive)
-                && now.since(entry.since_active) >= end_grace_ms
-            {
+            if (!is_active || entry.was_inactive) && now.since(entry.since_active) >= end_grace_ms {
                 if suppressed
                     .get(&app)
                     .is_some_and(|saved| saved.session_id == Some(entry.session_id))
@@ -658,11 +656,7 @@ pub(crate) fn sync_capture_sessions(
 
 /// 自動検出で始めた録音が会議の終了以外で止まったときに呼ぶ。
 /// 同じアプリの録音セッションが続いているあいだは、別アプリへの切り替え後に確認を出し直さない。
-pub(crate) fn on_auto_recording_stopped(
-    app: &AppHandle,
-    meeting: MeetingApp,
-    reason: StopReason,
-) {
+pub(crate) fn on_auto_recording_stopped(app: &AppHandle, meeting: MeetingApp, reason: StopReason) {
     if matches!(reason, StopReason::MeetingEnded | StopReason::AppQuit) {
         return;
     }
@@ -763,7 +757,11 @@ pub(crate) fn sync_recording_grace(
 /// 録音前の確認に答える。`request_id` は確認の識別番号、`record` が真なら録音を始め、偽なら録音せず閉じる。
 /// もう出していない確認への答えは、録音にもポップアップにも触れない。
 #[tauri::command]
-pub async fn answer_meeting_confirm(app: AppHandle, request_id: u64, record: bool) -> CmdResult<()> {
+pub async fn answer_meeting_confirm(
+    app: AppHandle,
+    request_id: u64,
+    record: bool,
+) -> CmdResult<()> {
     let (done, wait) = oneshot::channel();
     enqueue(
         &app,
@@ -1032,15 +1030,22 @@ pub(crate) fn check_payload(check: &Check<'_>, now: Option<Moment>) -> MeetingCh
     let diagnosis = diagnose(judged.as_ref(), check.own_exe);
     let phase = check.tracker.phase();
     let confirming_ms = now.and_then(|at| check.tracker.confirming_ms(at));
-    let slack = check.observation.slack.as_ref().map(|slack| SlackLogFields {
-        mode: slack.mode_name(),
-        reason: slack.reason_name(),
-        line_kind: slack.last_line.as_ref().map(|line| line.kind.name()),
-        line_at: slack.last_line.as_ref().and_then(|line| line.at_text.clone()),
-        huddle_state: slack.huddle_state.clone(),
-        room: slack.room.as_ref().map(|line| line.kind.name()),
-        slack_running_before_join: slack.slack_running_before_join,
-    });
+    let slack = check
+        .observation
+        .slack
+        .as_ref()
+        .map(|slack| SlackLogFields {
+            mode: slack.mode_name(),
+            reason: slack.reason_name(),
+            line_kind: slack.last_line.as_ref().map(|line| line.kind.name()),
+            line_at: slack
+                .last_line
+                .as_ref()
+                .and_then(|line| line.at_text.clone()),
+            huddle_state: slack.huddle_state.clone(),
+            room: slack.room.as_ref().map(|line| line.kind.name()),
+            slack_running_before_join: slack.slack_running_before_join,
+        });
     MeetingCheckFields {
         mic_in_use: diagnosis.mic_in_use,
         verdict: diagnosis.verdict,
@@ -1199,7 +1204,8 @@ impl CheckLog {
 
     #[cfg(test)]
     pub(crate) fn next_value(&mut self, check: &Check<'_>, now: i64) -> Option<Value> {
-        self.next(check, Moment::simulated(now, now)).map(|payload| payload.as_value())
+        self.next(check, Moment::simulated(now, now))
+            .map(|payload| payload.as_value())
     }
 }
 
@@ -1434,10 +1440,7 @@ async fn on_recording_finished_job(app: &AppHandle) {
     let (target, cancelled) = {
         let state = app.state::<MeetingState>();
         let deferred = state.take_deferred_start();
-        let current = *state
-            .current
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let current = *state.current.lock().unwrap_or_else(|err| err.into_inner());
         match (deferred, current) {
             (Some(deferred), Some(current)) if current.app == deferred.app => {
                 let current = if deferred.confirmed {
@@ -1458,9 +1461,10 @@ async fn on_recording_finished_job(app: &AppHandle) {
                 )
             }
             (Some(deferred), None) => (None, Some((deferred.app, DeferCancelReason::MeetingEnded))),
-            (Some(deferred), Some(_)) => {
-                (None, Some((deferred.app, DeferCancelReason::MeetingStarted)))
-            }
+            (Some(deferred), Some(_)) => (
+                None,
+                Some((deferred.app, DeferCancelReason::MeetingStarted)),
+            ),
             (None, _) => (None, None),
         }
     };
@@ -2029,7 +2033,9 @@ mod tests {
             changed_total: 0,
         };
         let mut log = CheckLog::default();
-        let first = log.next_value(&check(false), 1_000_000).expect("最初は書く");
+        let first = log
+            .next_value(&check(false), 1_000_000)
+            .expect("最初は書く");
         assert_eq!(first["changed"], true);
         assert!(
             first["micStore"]["entries"].is_array(),
@@ -2709,7 +2715,9 @@ mod tests {
     // [LOG-005]
     #[test]
     fn a_browser_notification_time_does_not_keep_writing_changed_lines() {
-        use kiroscribe_core::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap};
+        use kiroscribe_core::browser_signals::{
+            BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap,
+        };
 
         fn meeting(notified_at_ms: i64) -> Observation {
             Observation {
@@ -2770,7 +2778,8 @@ mod tests {
         let later = start + 5_000;
         let later_obs = meeting(later);
         assert!(
-            log.next_value(&check(&later_obs, &tracker), later).is_none(),
+            log.next_value(&check(&later_obs, &tracker), later)
+                .is_none(),
             "通知の時刻だけでは書かない"
         );
 
@@ -2801,9 +2810,17 @@ mod tests {
     fn capture_suppression_tracks_grace_timeout_and_cleanup() {
         let mut sup = CaptureSuppression::default();
         // 観測で Discord が Active → 抑止
-        assert!(sup.observe(&[MeetingApp::Discord], at(0), 20_000).is_empty());
-        assert!(sup.observe(&[MeetingApp::Discord], at(4_000), 20_000).is_empty());
-        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        assert!(sup
+            .observe(&[MeetingApp::Discord], at(0), 20_000)
+            .is_empty());
+        assert!(sup
+            .observe(&[MeetingApp::Discord], at(4_000), 20_000)
+            .is_empty());
+        sup.suppress(
+            MeetingApp::Discord,
+            true,
+            AutoRecordSkipReason::ConfirmSuppressed,
+        );
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
         assert_eq!(
             sup.suppressed_reason(MeetingApp::Discord),
@@ -2811,16 +2828,22 @@ mod tests {
         );
 
         // Active のまま時刻が 20 秒以上飛んでも抑止は維持される
-        assert!(sup.observe(&[MeetingApp::Discord], at(40_000), 20_000).is_empty());
+        assert!(sup
+            .observe(&[MeetingApp::Discord], at(40_000), 20_000)
+            .is_empty());
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 20 秒未満の非 Active で Active に戻れば同一セッションのまま維持される
         assert!(sup.observe(&[], at(42_000), 20_000).is_empty());
-        assert!(sup.observe(&[MeetingApp::Discord], at(58_000), 20_000).is_empty());
+        assert!(sup
+            .observe(&[MeetingApp::Discord], at(58_000), 20_000)
+            .is_empty());
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 非 Active が 20 秒以上続いたら抑止の解除対象を返す（別アプリには影響しない）
-        assert!(sup.observe(&[MeetingApp::Teams], at(60_000), 20_000).is_empty());
+        assert!(sup
+            .observe(&[MeetingApp::Teams], at(60_000), 20_000)
+            .is_empty());
         assert!(sup.suppressed_reason(MeetingApp::Teams).is_none());
         let expired = sup.observe(&[MeetingApp::Teams], at(78_000), 20_000);
         assert_eq!(expired, vec![(MeetingApp::Discord, 1)]);
@@ -2828,8 +2851,14 @@ mod tests {
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
 
         // 再び Discord が Active になっても新しいセッション番号になり、古い解除では消えない
-        assert!(sup.observe(&[MeetingApp::Discord], at(80_000), 20_000).is_empty());
-        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmTimedOut);
+        assert!(sup
+            .observe(&[MeetingApp::Discord], at(80_000), 20_000)
+            .is_empty());
+        sup.suppress(
+            MeetingApp::Discord,
+            true,
+            AutoRecordSkipReason::ConfirmTimedOut,
+        );
         sup.expire(MeetingApp::Discord, 1);
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
         assert_eq!(
@@ -2840,13 +2869,21 @@ mod tests {
         // 自動検出オフは抑止だけを片づけ、進行中の live セッションは残す
         sup.clear_suppressed();
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
-        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        sup.suppress(
+            MeetingApp::Discord,
+            true,
+            AutoRecordSkipReason::ConfirmSuppressed,
+        );
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_some());
 
         // 終了処理は抑止と live セッションの両方を片づける
         sup.clear_all();
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
-        sup.suppress(MeetingApp::Discord, true, AutoRecordSkipReason::ConfirmSuppressed);
+        sup.suppress(
+            MeetingApp::Discord,
+            true,
+            AutoRecordSkipReason::ConfirmSuppressed,
+        );
         assert!(sup.suppressed_reason(MeetingApp::Discord).is_none());
     }
 
@@ -2879,15 +2916,25 @@ mod tests {
             "時刻の巻き戻り直後は期限切れにしない"
         );
         assert_eq!(
-            state.pending_start.lock().unwrap().map(|p| p.asked_at.wall_ms),
+            state
+                .pending_start
+                .lock()
+                .unwrap()
+                .map(|p| p.asked_at.wall_ms),
             Some(100_000)
         );
         assert_eq!(
-            state.expired_pending_confirm_id(Moment::simulated(9_000 + CONFIRM_TIMEOUT_MS - 1, 100_000 + CONFIRM_TIMEOUT_MS - 1)),
+            state.expired_pending_confirm_id(Moment::simulated(
+                9_000 + CONFIRM_TIMEOUT_MS - 1,
+                100_000 + CONFIRM_TIMEOUT_MS - 1
+            )),
             None
         );
         assert_eq!(
-            state.expired_pending_confirm_id(Moment::simulated(9_000 + CONFIRM_TIMEOUT_MS, 100_000 + CONFIRM_TIMEOUT_MS)),
+            state.expired_pending_confirm_id(Moment::simulated(
+                9_000 + CONFIRM_TIMEOUT_MS,
+                100_000 + CONFIRM_TIMEOUT_MS
+            )),
             Some(2)
         );
 
@@ -2907,8 +2954,14 @@ mod tests {
             suppression_skip_reason(ConfirmWithdrawReason::WindowDestroyed),
             Some(AutoRecordSkipReason::ConfirmSuppressed)
         );
-        assert_eq!(suppression_skip_reason(ConfirmWithdrawReason::MeetingEnded), None);
-        assert_eq!(suppression_skip_reason(ConfirmWithdrawReason::AutoRecordOff), None);
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::MeetingEnded),
+            None
+        );
+        assert_eq!(
+            suppression_skip_reason(ConfirmWithdrawReason::AutoRecordOff),
+            None
+        );
         assert_eq!(
             suppression_skip_reason(ConfirmWithdrawReason::CaptureOnlyCleared),
             None
@@ -2928,7 +2981,9 @@ mod tests {
             sup.observe(&[app], at(100_000), 20_000);
             sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
             assert!(sup.observe(&[], at(101_000), 20_000).is_empty());
-            assert!(sup.observe(&[], Moment::simulated(101_000 - rollback, 101_000), 20_000).is_empty());
+            assert!(sup
+                .observe(&[], Moment::simulated(101_000 - rollback, 101_000), 20_000)
+                .is_empty());
             let expired = sup.observe(&[], Moment::simulated(120_000 - rollback, 120_000), 20_000);
             assert_eq!(expired, vec![(app, 1)]);
             sup.expire(app, 1);
@@ -2958,12 +3013,20 @@ mod tests {
         sup.observe(&[app], at(100_000), 20_000);
         sup.suppress(app, true, AutoRecordSkipReason::ConfirmSuppressed);
         for (now, elapsed) in [(110_000, 110_000), (80_000, 110_000), (120_000, 150_000)] {
-            assert!(sup.observe(&[app], Moment::simulated(now, elapsed), 20_000).is_empty());
+            assert!(sup
+                .observe(&[app], Moment::simulated(now, elapsed), 20_000)
+                .is_empty());
             assert!(sup.suppressed_reason(app).is_some());
         }
-        assert!(sup.observe(&[], Moment::simulated(135_000, 165_000), 20_000).is_empty());
-        assert!(sup.observe(&[], Moment::simulated(130_000, 165_000), 20_000).is_empty());
-        assert!(sup.observe(&[app], Moment::simulated(134_999, 169_999), 20_000).is_empty());
+        assert!(sup
+            .observe(&[], Moment::simulated(135_000, 165_000), 20_000)
+            .is_empty());
+        assert!(sup
+            .observe(&[], Moment::simulated(130_000, 165_000), 20_000)
+            .is_empty());
+        assert!(sup
+            .observe(&[app], Moment::simulated(134_999, 169_999), 20_000)
+            .is_empty());
         assert!(sup.suppressed_reason(app).is_some());
     }
 
@@ -2974,17 +3037,36 @@ mod tests {
         let tracker = MeetingTracker::default();
         for (verbose, interval) in [(false, 60_000), (true, 15_000)] {
             let check = Check {
-                observation: &observation, store: None, own_exe: None, tracker: &tracker,
-                verbose, consent: None, capture: None, changed: &[], changed_total: 0,
+                observation: &observation,
+                store: None,
+                own_exe: None,
+                tracker: &tracker,
+                verbose,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
             };
             let mut log = CheckLog::default();
             let start = local_millis(2026, 12, 4, 12, 0, 0);
             assert!(log.next(&check, at(start)).is_some());
             assert!(log.next(&check, at(start + 10_000)).is_none());
             let shifted = start - 600_000;
-            assert!(log.next(&check, Moment::simulated(shifted + 10_000, start + 10_000)).is_none());
-            assert!(log.next(&check, Moment::simulated(shifted + interval - 1, start + interval - 1)).is_none());
-            assert!(log.next(&check, Moment::simulated(shifted + interval, start + interval)).is_some());
+            assert!(log
+                .next(&check, Moment::simulated(shifted + 10_000, start + 10_000))
+                .is_none());
+            assert!(log
+                .next(
+                    &check,
+                    Moment::simulated(shifted + interval - 1, start + interval - 1)
+                )
+                .is_none());
+            assert!(log
+                .next(
+                    &check,
+                    Moment::simulated(shifted + interval, start + interval)
+                )
+                .is_some());
         }
     }
 }

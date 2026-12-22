@@ -168,7 +168,12 @@ impl From<CoreError> for AiFailure {
 }
 
 /// AI の処理の始まりを書き、終わったら成否と時間を書く（送った内容と、返ってきた内容は書かない）。
-fn log_started(app: &AppHandle, kind: AiTaskKind, note_id: &str, model: &str) -> std::time::Instant {
+fn log_started(
+    app: &AppHandle,
+    kind: AiTaskKind,
+    note_id: &str,
+    model: &str,
+) -> std::time::Instant {
     crate::debug::record(
         app,
         LogEvent::AiStarted {
@@ -215,10 +220,18 @@ pub async fn enhance_note(
     ai: State<'_, AiState>,
     note_id: String,
 ) -> CmdResult<Note> {
-    let guard = ai.begin(format!("enhance:{note_id}"), "このノートの議事録を作成中です")?;
+    let guard = ai.begin(
+        format!("enhance:{note_id}"),
+        "このノートの議事録を作成中です",
+    )?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::Enhance);
     let loaded = load(&app, &state, &note_id)?;
-    let started = log_started(&app, AiTaskKind::Enhance, &note_id, &loaded.settings.claude_model);
+    let started = log_started(
+        &app,
+        AiTaskKind::Enhance,
+        &note_id,
+        &loaded.settings.claude_model,
+    );
     let result = enhance(&app, &state, &ai, &guard, &loaded, &note_id).await;
     log_finished(
         &app,
@@ -251,7 +264,12 @@ async fn enhance(
     let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_ENHANCE_DELTA, note_id);
     let result = client
-        .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
+        .stream(
+            &request,
+            &mut on_text,
+            &guard.cancel,
+            &RetryPolicy::default(),
+        )
         .await?;
 
     let (title, body) = split_title(&result.text);
@@ -338,7 +356,12 @@ pub async fn send_chat_message(
         let question = db.add_chat_message(&note_id, Role::User, &content)?;
         (question, db.list_chat_messages(&note_id)?)
     };
-    let started = log_started(&app, AiTaskKind::Chat, &note_id, &loaded.settings.claude_model);
+    let started = log_started(
+        &app,
+        AiTaskKind::Chat,
+        &note_id,
+        &loaded.settings.claude_model,
+    );
     let answered = answer_question(&app, &state, &ai, &guard, &loaded, &note_id, &history).await;
     log_finished(
         &app,
@@ -375,7 +398,12 @@ async fn answer_question(
     let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_CHAT_DELTA, note_id);
     let result = client
-        .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
+        .stream(
+            &request,
+            &mut on_text,
+            &guard.cancel,
+            &RetryPolicy::default(),
+        )
         .await?;
     let answer = result.text.trim();
     if answer.is_empty() {
@@ -384,7 +412,9 @@ async fn answer_question(
             diagnostic: ErrorDiagnostic::only(ErrorKind::EmptyResponse),
         });
     }
-    Ok(state.db().add_chat_message(note_id, Role::Assistant, answer)?)
+    Ok(state
+        .db()
+        .add_chat_message(note_id, Role::Assistant, answer)?)
 }
 
 #[cfg(test)]
@@ -425,7 +455,11 @@ mod tests {
         // 質問と回答が交互に 15 往復（30 件）
         let history: Vec<ChatMessage> = (0..30)
             .map(|i| {
-                let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+                let role = if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
                 msg(i, role, &format!("発言 {i}"))
             })
             .collect();
@@ -438,7 +472,10 @@ mod tests {
         // 20 件に切ったところが AI の回答から始まるときは、利用者の発言から始まるように詰める
         let turns = recent_turns(&history[..29]);
         assert_eq!(turns.len(), 19);
-        assert_eq!((turns[0].role, turns[0].content.as_str()), (Role::User, "発言 10"));
+        assert_eq!(
+            (turns[0].role, turns[0].content.as_str()),
+            (Role::User, "発言 10")
+        );
         assert_eq!(turns[18].content, "発言 28");
 
         // 20 件に満たなければ全部
@@ -454,17 +491,32 @@ mod tests {
         let guard = state.begin("enhance:a".into(), "busy").unwrap();
         assert!(state.is_busy());
         assert!(state.begin("enhance:a".into(), "busy").is_err());
-        assert_eq!(state.begin("enhance:a".into(), "このノートの議事録を作成中です").err().unwrap().0, "このノートの議事録を作成中です");
+        assert_eq!(
+            state
+                .begin("enhance:a".into(), "このノートの議事録を作成中です")
+                .err()
+                .unwrap()
+                .0,
+            "このノートの議事録を作成中です"
+        );
         // 同じノートの AI チャットや、別のノートの議事録とは同時に進められる
         assert!(state.begin("chat:a".into(), "busy").is_ok());
-        let other = state.begin("enhance:b".into(), "busy").expect("別のノートは始められる");
+        let other = state
+            .begin("enhance:b".into(), "busy")
+            .expect("別のノートは始められる");
         drop(other);
-        assert!(state.is_busy(), "ほかの作成が終わっても、このノートの作成は続いている");
+        assert!(
+            state.is_busy(),
+            "ほかの作成が終わっても、このノートの作成は続いている"
+        );
         state.cancel("enhance:a");
         assert!(guard.cancel.load(Ordering::SeqCst));
         drop(guard);
         assert!(!state.is_busy());
-        assert!(state.begin("enhance:a".into(), "busy").is_ok(), "終わったら次を始められる");
+        assert!(
+            state.begin("enhance:a".into(), "busy").is_ok(),
+            "終わったら次を始められる"
+        );
     }
 
     #[test]

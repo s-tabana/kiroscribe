@@ -251,7 +251,8 @@ impl CaptureSignal {
     pub fn from_samples(samples: &[crate::mic_store::CaptureSample], incomplete: bool) -> Self {
         let mut sessions: Vec<CaptureSnap> = Vec::new();
         for sample in samples {
-            let name = SafeCaptureName::from_raw(&crate::mic_store::capture_process_name_raw(sample));
+            let name =
+                SafeCaptureName::from_raw(&crate::mic_store::capture_process_name_raw(sample));
             let state = crate::mic_store::session_state_name(sample.state).to_string();
             if let Some(existing) = sessions.iter_mut().find(|row| row.name == name) {
                 if capture_state_rank(&state) > capture_state_rank(&existing.state) {
@@ -438,7 +439,10 @@ where
 /// パッケージ名（小文字）の先頭と、ログ・記録に残す固定の正規化名。
 const CANONICAL_PACKAGES: &[(&str, &str)] = &[
     ("91750d7e.slack_", "91750d7e.slack_package"),
-    ("com.tinyspeck.slackdesktop_", "com.tinyspeck.slackdesktop_package"),
+    (
+        "com.tinyspeck.slackdesktop_",
+        "com.tinyspeck.slackdesktop_package",
+    ),
     ("msteams_", "msteams_package"),
     ("microsoftteams_", "microsoftteams_package"),
 ];
@@ -508,9 +512,7 @@ impl InstallRoot {
         if !drive.is_ascii_alphabetic() {
             return None;
         }
-        let rel = rel_path
-            .replace('/', "\\")
-            .to_ascii_lowercase();
+        let rel = rel_path.replace('/', "\\").to_ascii_lowercase();
         let rel = rel.trim_matches('\\');
         if rel.is_empty()
             || rel
@@ -672,7 +674,9 @@ fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<String> {
         while *raw.add(len) != 0 {
             len += 1;
         }
-        Some(String::from_utf16_lossy(std::slice::from_raw_parts(raw, len)))
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            raw, len,
+        )))
     }
 }
 
@@ -755,7 +759,10 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<LocationKind>
             return is_valid_install_rel(rel).then_some(LocationKind::WindowsApps);
         }
     }
-    let x86_distinct = match (roots.program_files_x86.as_ref(), roots.program_files.as_ref()) {
+    let x86_distinct = match (
+        roots.program_files_x86.as_ref(),
+        roots.program_files.as_ref(),
+    ) {
         (Some(x86), Some(pf)) => x86 != pf,
         (Some(_), None) => true,
         _ => false,
@@ -1289,9 +1296,9 @@ pub fn choose_candidate(candidates: &[MeetingCandidate]) -> Option<MeetingCandid
 /// 同じサービスに録音セッション以外の候補（ConsentStore、Zoom の会議の窓、拡張機能の通知など）があるときは偽。
 fn is_capture_only(chosen: MeetingCandidate, candidates: &[MeetingCandidate]) -> bool {
     chosen.source == SignalSource::Capture
-        && !candidates
-            .iter()
-            .any(|candidate| candidate.service == chosen.service && candidate.source != SignalSource::Capture)
+        && !candidates.iter().any(|candidate| {
+            candidate.service == chosen.service && candidate.source != SignalSource::Capture
+        })
 }
 
 fn detect_from_candidates(candidates: &[MeetingCandidate]) -> Option<Detection> {
@@ -1460,7 +1467,10 @@ pub fn app_name(id: &str) -> String {
 /// 判定の様子を調べる（判定そのものは [`detect`] と同じ）。
 pub fn diagnose(observation: &Observation, own_exe: Option<&str>) -> Diagnosis {
     let active = active_mic_users(observation, own_exe);
-    let mut mic_in_use: Vec<SafeAppName> = active.iter().map(|u| SafeAppName::from_raw(&u.id)).collect();
+    let mut mic_in_use: Vec<SafeAppName> = active
+        .iter()
+        .map(|u| SafeAppName::from_raw(&u.id))
+        .collect();
     mic_in_use.sort();
     mic_in_use.dedup();
     let mic_browsers = browsers_in_use(&active);
@@ -1619,20 +1629,35 @@ impl MeetingTracker {
     }
 
     /// 実行中は単調時計で判定し、記録の再生では記録した時刻を使う。
-    pub fn tick_live(&mut self, detected: Option<Detection>, continuing: bool, now: Moment) -> Option<MeetingEvent> {
+    pub fn tick_live(
+        &mut self,
+        detected: Option<Detection>,
+        continuing: bool,
+        now: Moment,
+    ) -> Option<MeetingEvent> {
         self.tick(detected, continuing, now.ticks)
     }
 
-    pub fn observe_live(&mut self, observation: &Observation, own_exe: Option<&str>, now: Moment) -> Option<MeetingEvent> {
+    pub fn observe_live(
+        &mut self,
+        observation: &Observation,
+        own_exe: Option<&str>,
+        now: Moment,
+    ) -> Option<MeetingEvent> {
         self.observe(observation, own_exe, now.ticks)
     }
 
-    pub fn slack_capture_active_live(&mut self, capture: Option<&CaptureSignal>, now: Moment) -> bool {
+    pub fn slack_capture_active_live(
+        &mut self,
+        capture: Option<&CaptureSignal>,
+        now: Moment,
+    ) -> bool {
         self.slack_capture_active(capture, now.ticks)
     }
 
     pub fn confirming_ms(&self, now: Moment) -> Option<i64> {
-        self.confirming_since().map(|since| now.ticks.saturating_sub(since))
+        self.confirming_since()
+            .map(|since| now.ticks.saturating_sub(since))
     }
 
     /// 記録の再生で時刻が戻った場合は、各起点を同じだけ戻す。
@@ -1846,7 +1871,10 @@ impl MeetingTracker {
     ///
     /// 同じ回の [`observe`] と同じく、[`CAPTURE_HOLD_MS`] の保持を当てはめた一覧で決める。
     pub fn slack_capture_active(&mut self, capture: Option<&CaptureSignal>, now_ms: i64) -> bool {
-        slack_exe_capture_active(self.capture_for_detection(capture.cloned(), now_ms).as_ref())
+        slack_exe_capture_active(
+            self.capture_for_detection(capture.cloned(), now_ms)
+                .as_ref(),
+        )
     }
 
     /// 判定に使う録音セッション。
@@ -2724,8 +2752,11 @@ mod tests {
 
             // 退出直後に時計が 30 秒戻り、退出の 2 秒後に初めて不在を検出する。
             let ended_after = (2_000..=60_000).step_by(2_000).find(|elapsed| {
-                tracker.tick_live(None, false, Moment::simulated(60_000 - 30_000 + elapsed, 60_000 + elapsed))
-                    == Some(MeetingEvent::Ended(app))
+                tracker.tick_live(
+                    None,
+                    false,
+                    Moment::simulated(60_000 - 30_000 + elapsed, 60_000 + elapsed),
+                ) == Some(MeetingEvent::Ended(app))
             });
             assert_eq!(ended_after, Some(20_000), "{app:?}");
             assert_eq!(tracker.recording_app(), None);
@@ -2736,17 +2767,24 @@ mod tests {
     #[test]
     fn wall_change_alone_does_not_end_a_meeting() {
         let mut live = MeetingTracker::default();
-        let zoom = Observation { zoom_meeting_window: true, ..Observation::default() };
+        let zoom = Observation {
+            zoom_meeting_window: true,
+            ..Observation::default()
+        };
         live.observe_live(&zoom, None, Moment::simulated(0, 0));
         let changed = Moment::simulated(600_000, 2_000);
         assert_eq!(live.observe_live(&zoom, None, changed), None);
         assert_eq!(live.confirming_ms(changed), Some(2_000));
-        assert_eq!(live.observe_live(&zoom, None, changed.offset(2_000)), Some(MeetingEvent::started(MeetingApp::Zoom)));
+        assert_eq!(
+            live.observe_live(&zoom, None, changed.offset(2_000)),
+            Some(MeetingEvent::started(MeetingApp::Zoom))
+        );
         let active = opened(vec![snap("slack.exe", "active")]);
         let mut sessions = MeetingTracker::default();
         assert!(sessions.slack_capture_active_live(Some(&active), Moment::simulated(0, 0)));
         assert!(sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed));
-        assert!(!sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed.offset(58_001)));
+        assert!(!sessions
+            .slack_capture_active_live(Some(&CaptureSignal::failed()), changed.offset(58_001)));
 
         let mut tracker = MeetingTracker::default();
         let meeting = found(MeetingApp::Zoom, false);
@@ -3223,12 +3261,20 @@ mod tests {
             "録音中は 20 秒では終わらない"
         );
         assert_eq!(
-            tracker.observe(&quiet, None, recorded_at + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            tracker.observe(
+                &quiet,
+                None,
+                recorded_at + CAPTURE_ONLY_END_GRACE_MS - 2_000
+            ),
             None,
             "録音中は 5 分未満の Inactive（ミュート）では終わらない"
         );
         assert_eq!(
-            tracker.observe(&active, None, recorded_at + CAPTURE_ONLY_END_GRACE_MS - 1_000),
+            tracker.observe(
+                &active,
+                None,
+                recorded_at + CAPTURE_ONLY_END_GRACE_MS - 1_000
+            ),
             None,
             "5 分以内に Active に戻れば続く"
         );
@@ -3237,7 +3283,11 @@ mod tests {
         let last_active = recorded_at + CAPTURE_ONLY_END_GRACE_MS - 1_000;
         assert_eq!(tracker.observe(&quiet, None, last_active + 2_000), None);
         assert_eq!(
-            tracker.observe(&quiet, None, last_active + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            tracker.observe(
+                &quiet,
+                None,
+                last_active + CAPTURE_ONLY_END_GRACE_MS - 2_000
+            ),
             None,
             "5 分未満では終わらない"
         );
@@ -3302,7 +3352,10 @@ mod tests {
             mic_users: vec![mic("discord.exe", false)],
             ..with_capture(opened(vec![snap("discord.exe", "inactive")]))
         };
-        assert_eq!(tracker.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS - 2_000), None);
+        assert_eq!(
+            tracker.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS - 2_000),
+            None
+        );
         assert_eq!(
             tracker.observe(&quiet, None, 6_000 + DEFAULT_END_GRACE_MS),
             Some(MeetingEvent::Ended(MeetingApp::Discord))
@@ -3477,7 +3530,11 @@ mod tests {
             None
         );
         assert_eq!(
-            direct.tick(Some(Detection::capture_only(MeetingApp::Teams)), false, 4_000),
+            direct.tick(
+                Some(Detection::capture_only(MeetingApp::Teams)),
+                false,
+                4_000
+            ),
             Some(MeetingEvent::started_capture_only(MeetingApp::Teams))
         );
         assert_eq!(
@@ -3603,10 +3660,7 @@ mod tests {
         recording.set_recording_app(Some(MeetingApp::Discord));
         for now in [10_000, 12_000, 14_000, 20_000, 30_000] {
             assert_eq!(recording.observe(&slack_with_discord, None, now), None);
-            assert_eq!(
-                recording.active().map(|d| d.app),
-                Some(MeetingApp::Discord)
-            );
+            assert_eq!(recording.active().map(|d| d.app), Some(MeetingApp::Discord));
         }
     }
 
@@ -3709,10 +3763,7 @@ mod tests {
                 recording.observe(&meet_with_discord_capture(now), None, now),
                 None
             );
-            assert_eq!(
-                recording.active().map(|d| d.app),
-                Some(MeetingApp::Discord)
-            );
+            assert_eq!(recording.active().map(|d| d.app), Some(MeetingApp::Discord));
         }
     }
 
@@ -3798,7 +3849,10 @@ mod tests {
         let expired = at_limit + 2_000;
         assert_eq!(tracker.observe(&failed, None, expired), None);
         assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Discord));
-        assert!(tracker.judged(&failed).capture.is_none(), "期限のあとは分からない");
+        assert!(
+            tracker.judged(&failed).capture.is_none(),
+            "期限のあとは分からない"
+        );
         assert_eq!(
             tracker.observe(&failed, None, at_limit + CAPTURE_ONLY_END_GRACE_MS - 2_000),
             None
@@ -3906,11 +3960,19 @@ mod tests {
             "60 秒を過ぎた読み残しでは直前の Active を使わず、終了の猶予に入る"
         );
         assert_eq!(
-            tracker.observe(&with_capture(partial.clone()), None, during + CAPTURE_ONLY_END_GRACE_MS - 2_000),
+            tracker.observe(
+                &with_capture(partial.clone()),
+                None,
+                during + CAPTURE_ONLY_END_GRACE_MS - 2_000
+            ),
             None
         );
         assert_eq!(
-            tracker.observe(&with_capture(partial), None, during + CAPTURE_ONLY_END_GRACE_MS),
+            tracker.observe(
+                &with_capture(partial),
+                None,
+                during + CAPTURE_ONLY_END_GRACE_MS
+            ),
             Some(MeetingEvent::Ended(MeetingApp::Discord))
         );
     }
@@ -4209,7 +4271,11 @@ mod tests {
 
         // 1. 他人の参加の行（NOT_STARTED・PENDING・ENDING・SURVEY）は、録音セッションの状態によらず候補にしない。
         for state in ["NOT_STARTED", "PENDING", "ENDING", "SURVEY"] {
-            for sessions in [vec![], vec![snap("slack.exe", "inactive")], vec![snap("slack.exe", "active")]] {
+            for sessions in [
+                vec![],
+                vec![snap("slack.exe", "inactive")],
+                vec![snap("slack.exe", "active")],
+            ] {
                 let other_join = slack_huddle(
                     SlackLineKind::Join,
                     SLACK_JOIN_AT,
@@ -4251,13 +4317,25 @@ mod tests {
                 vec![snap("slack.exe", "inactive")],
             );
             for now in (0..=4_000).step_by(2_000) {
-                assert_eq!(full_meeting.observe(&join_1, None, now), None, "{state:?} {now}");
+                assert_eq!(
+                    full_meeting.observe(&join_1, None, now),
+                    None,
+                    "{state:?} {now}"
+                );
             }
             for now in (6_000..=38_000).step_by(2_000) {
-                assert_eq!(full_meeting.observe(&join_2, None, now), None, "{state:?} {now}");
+                assert_eq!(
+                    full_meeting.observe(&join_2, None, now),
+                    None,
+                    "{state:?} {now}"
+                );
             }
             for now in (40_000..=70_000).step_by(2_000) {
-                assert_eq!(full_meeting.observe(&leave, None, now), None, "{state:?} {now}");
+                assert_eq!(
+                    full_meeting.observe(&leave, None, now),
+                    None,
+                    "{state:?} {now}"
+                );
             }
             assert_eq!(full_meeting.phase(), Phase::Idle, "{state:?}");
             assert!(full_meeting.active().is_none(), "{state:?}");
@@ -4281,12 +4359,8 @@ mod tests {
         );
         let user_started_no_capture = Observation {
             slack: Some(
-                crate::slack_log::SlackView::log_room(
-                    SlackLineKind::Join,
-                    SLACK_JOIN_AT,
-                    true,
-                )
-                .with_huddle_state("STARTED"),
+                crate::slack_log::SlackView::log_room(SlackLineKind::Join, SLACK_JOIN_AT, true)
+                    .with_huddle_state("STARTED"),
             ),
             capture: Some(CaptureSignal::failed()),
             ..Observation::default()
@@ -4307,7 +4381,10 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Idle);
 
         // STARTED になれば、録音セッションの一覧を開けなくても 4 秒後に開始する。
-        assert_eq!(tracker.observe(&user_started_no_capture, None, 20_000), None);
+        assert_eq!(
+            tracker.observe(&user_started_no_capture, None, 20_000),
+            None
+        );
         assert_eq!(tracker.phase(), Phase::Confirming(MeetingApp::SlackHuddle));
         assert_eq!(
             tracker.observe(&user_started_no_capture, None, 24_000),
@@ -4342,14 +4419,25 @@ mod tests {
             vec![snap("slack.exe", "inactive")],
         );
         let mut switch_pc = start_slack_huddle(&started_local);
-        assert_eq!(switch_pc.observe(&left_local_other_pc_join, None, 6_000), None);
+        assert_eq!(
+            switch_pc.observe(&left_local_other_pc_join, None, 6_000),
+            None
+        );
         assert_eq!(switch_pc.phase(), Phase::Fading(MeetingApp::SlackHuddle));
         assert_eq!(
-            switch_pc.observe(&left_local_other_pc_join, None, 4_000 + DEFAULT_END_GRACE_MS - 2_000),
+            switch_pc.observe(
+                &left_local_other_pc_join,
+                None,
+                4_000 + DEFAULT_END_GRACE_MS - 2_000
+            ),
             None
         );
         assert_eq!(
-            switch_pc.observe(&left_local_other_pc_join, None, 4_000 + DEFAULT_END_GRACE_MS),
+            switch_pc.observe(
+                &left_local_other_pc_join,
+                None,
+                4_000 + DEFAULT_END_GRACE_MS
+            ),
             Some(MeetingEvent::Ended(MeetingApp::SlackHuddle))
         );
         assert_eq!(switch_pc.phase(), Phase::Idle);
@@ -4401,12 +4489,18 @@ mod tests {
             fallback_tracker.observe(&none_failed, None, 4_000 + CAPTURE_HOLD_MS),
             None
         );
-        assert_eq!(fallback_tracker.phase(), Phase::Active(MeetingApp::SlackHuddle));
+        assert_eq!(
+            fallback_tracker.phase(),
+            Phase::Active(MeetingApp::SlackHuddle)
+        );
         assert_eq!(
             fallback_tracker.observe(&none_failed, None, 4_000 + CAPTURE_HOLD_MS + 2_000),
             None
         );
-        assert_eq!(fallback_tracker.phase(), Phase::Fading(MeetingApp::SlackHuddle));
+        assert_eq!(
+            fallback_tracker.phase(),
+            Phase::Fading(MeetingApp::SlackHuddle)
+        );
         assert_eq!(
             fallback_tracker.observe(
                 &none_failed,
@@ -4522,14 +4616,8 @@ mod tests {
                 r"C:#Program Files#WindowsApps#Vendor.App_1.0.0.0_x64__8wekyb3d8bbwe#App.exe",
                 "app.exe",
             ),
-            (
-                r"##?#C:#Program Files#NewMeet#NewMeet.exe",
-                "newmeet.exe",
-            ),
-            (
-                r"##.#C:#Program Files#NewMeet#NewMeet.exe",
-                "newmeet.exe",
-            ),
+            (r"##?#C:#Program Files#NewMeet#NewMeet.exe", "newmeet.exe"),
+            (r"##.#C:#Program Files#NewMeet#NewMeet.exe", "newmeet.exe"),
             (r"\\?\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (r"\\.\C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (
@@ -4559,10 +4647,7 @@ mod tests {
                 r"C:#Users#sample-user#AppData#Local#slack#slack.exe",
                 "slack.exe",
             ),
-            (
-                r"D:\Program Files\Slack\slack.exe",
-                "slack.exe",
-            ),
+            (r"D:\Program Files\Slack\slack.exe", "slack.exe"),
             (
                 r"C:\Users\sample-user\AppData\Local\Vendor\Update.exe",
                 "update.exe",
@@ -4613,10 +4698,7 @@ mod tests {
                 "DevSample.MeetApp_9x8y7z6w5v4u3",
                 "devsample.meetapp_publisher",
             ),
-            (
-                "devsample.meetapp_publisher",
-                "devsample.meetapp_publisher",
-            ),
+            ("devsample.meetapp_publisher", "devsample.meetapp_publisher"),
             (
                 "DevSample.MeetApp_1.0.0.0_x64__9x8y7z6w5v4u3",
                 "devsample.meetapp_1.0.0.0_x64__publisher",
@@ -4654,10 +4736,8 @@ mod tests {
             assert_eq!(safe_recorded_app_name(&app), app, "{extensionless}");
         }
         // .exe を持つ実行ファイル名は、名前にアンダースコアと 13 文字を含んでもそのまま保たれる。
-        let installed_exe = safe_app_name_with(
-            r"C:\Program Files\Vendor\MyApp_abcdefghijklm.exe",
-            &roots,
-        );
+        let installed_exe =
+            safe_app_name_with(r"C:\Program Files\Vendor\MyApp_abcdefghijklm.exe", &roots);
         assert_eq!(installed_exe, "myapp_abcdefghijklm.exe");
         assert_eq!(safe_recorded_app_name(&installed_exe), installed_exe);
         // 既知名 kiroscribe は拡張子が無くても既知判定で残る。
@@ -4727,7 +4807,11 @@ mod tests {
             "",
         ] {
             assert_eq!(safe_app_name_with(rejected, &roots), "other", "{rejected}");
-            assert_eq!(safe_app_name(rejected), "other", "current roots: {rejected}");
+            assert_eq!(
+                safe_app_name(rejected),
+                "other",
+                "current roots: {rejected}"
+            );
         }
 
         // システムドライブが C: 以外の環境（例: E:）でも、指定ルートと対応ボリュームだけを許可する

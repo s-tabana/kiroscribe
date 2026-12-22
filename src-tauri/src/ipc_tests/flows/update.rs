@@ -12,7 +12,10 @@ use super::super::fixture::{wait_until, ClaudeReply, Harness};
 use crate::state::AppState;
 
 fn phases(h: &Harness) -> Vec<Value> {
-    h.events("update-status").iter().map(|status| status["phase"].clone()).collect()
+    h.events("update-status")
+        .iter()
+        .map(|status| status["phase"].clone())
+        .collect()
 }
 
 /// 中止後は変更番号が進み、更新の内容と進捗は開始前に戻る。
@@ -40,11 +43,17 @@ fn run_auto_update_step(h: &Harness) {
 #[test]
 fn checking_by_hand_reports_the_result_or_the_reason() {
     let h = Harness::new();
-    assert_eq!(h.ok("get_update_status", json!({}))["available"], Value::Null);
+    assert_eq!(
+        h.ok("get_update_status", json!({}))["available"],
+        Value::Null
+    );
     let status = h.ok("check_for_update", json!({}));
     assert_eq!(status["available"]["version"], "99.0.0");
     assert_eq!(status["available"]["notes"], "- 模擬サーバーの更新");
-    assert_eq!((&status["phase"], &status["ready"]), (&json!("idle"), &json!(false)));
+    assert_eq!(
+        (&status["phase"], &status["ready"]),
+        (&json!("idle"), &json!(false))
+    );
     assert!(status["checkedAt"].as_i64().unwrap() <= now_ms());
     assert_eq!(h.ok("get_update_status", json!({})), status);
     // 自動インストールがオフ（最初の値）なら、見つけても知らせるだけで、ダウンロードしない。
@@ -64,7 +73,10 @@ fn checking_by_hand_reports_the_result_or_the_reason() {
         err,
         "更新の情報を取得できませんでした。まだリリースが公開されていないか、一時的に取得できない状態です"
     );
-    assert_eq!(h.ok("get_update_status", json!({}))["available"], Value::Null);
+    assert_eq!(
+        h.ok("get_update_status", json!({}))["available"],
+        Value::Null
+    );
 }
 
 /// 自動の確認が失敗しても、画面には何も出さない。
@@ -73,14 +85,22 @@ fn checking_by_hand_reports_the_result_or_the_reason() {
 fn a_failed_automatic_check_stays_silent() {
     let h = Harness::with_endpoint("/update-none/latest.json");
     start_auto_check(&h);
-    wait_until("自動の確認", || (!h.requests("/update-none/latest.json").is_empty()).then_some(()));
+    wait_until("自動の確認", || {
+        (!h.requests("/update-none/latest.json").is_empty()).then_some(())
+    });
     h.wait_debug_log_event("update.check_failed", |_| true);
     // 確認の失敗を記録したあとの定期処理は、知らせもログも出さないため、処理の完了を知る手段がない。
     // そのため、固定の時間を待つ
     std::thread::sleep(Duration::from_millis(300));
-    assert!(h.events("update-status").is_empty(), "失敗を画面に知らせている");
+    assert!(
+        h.events("update-status").is_empty(),
+        "失敗を画面に知らせている"
+    );
     let status = h.ok("get_update_status", json!({}));
-    assert_eq!((&status["available"], &status["checkedAt"]), (&Value::Null, &Value::Null));
+    assert_eq!(
+        (&status["available"], &status["checkedAt"]),
+        (&Value::Null, &Value::Null)
+    );
 }
 
 /// 録音中と AI の作成中は、更新を始めない（画面の確認をすり抜けても、本体が断る）。
@@ -101,15 +121,28 @@ fn updating_is_refused_while_recording_or_generating() {
     }
     h.ok("stop_recording", json!({}));
 
-    *h.fixture.api.claude.lock().unwrap() = ClaudeReply::text(&["# タイトル\n\n本文"]).after(Duration::from_millis(1500));
+    *h.fixture.api.claude.lock().unwrap() =
+        ClaudeReply::text(&["# タイトル\n\n本文"]).after(Duration::from_millis(1500));
     let generating = h.spawn("enhance_note", json!({ "noteId": note }));
-    wait_until("議事録の作成の開始", || (h.claude_requests().len() == 1).then_some(()));
+    wait_until("議事録の作成の開始", || {
+        (h.claude_requests().len() == 1).then_some(())
+    });
     let err = h.call("install_update", json!({})).unwrap_err();
-    assert_eq!(err, "AI が議事録や回答を作成しています。終わってから更新してください");
+    assert_eq!(
+        err,
+        "AI が議事録や回答を作成しています。終わってから更新してください"
+    );
     generating.join().unwrap().unwrap();
 
-    assert!(h.requests("/update/package").is_empty(), "断ったのにダウンロードしている");
-    assert!(phases(&h).iter().all(|phase| phase == "idle"), "{:?}", phases(&h));
+    assert!(
+        h.requests("/update/package").is_empty(),
+        "断ったのにダウンロードしている"
+    );
+    assert!(
+        phases(&h).iter().all(|phase| phase == "idle"),
+        "{:?}",
+        phases(&h)
+    );
 }
 
 /// 署名の合わない更新は、ダウンロードしてもインストールしない。知らせは残り、もう一度試せる。
@@ -119,18 +152,31 @@ fn an_update_with_a_wrong_signature_is_not_installed() {
     let h = Harness::new();
     let status = h.ok("check_for_update", json!({}));
     let err = h.call("install_update", json!({})).unwrap_err();
-    assert_eq!(err, "ダウンロードしたファイルの署名を確認できなかったため、更新を中止しました");
+    assert_eq!(
+        err,
+        "ダウンロードしたファイルの署名を確認できなかったため、更新を中止しました"
+    );
     assert_eq!(h.requests("/update/package").len(), 1);
     assert!(phases(&h).contains(&json!("downloading")));
-    assert!(!phases(&h).contains(&json!("installing")), "署名を確かめる前に、インストールへ進んでいる");
+    assert!(
+        !phases(&h).contains(&json!("installing")),
+        "署名を確かめる前に、インストールへ進んでいる"
+    );
     // 元の状態に戻り、新しいバージョンの知らせは残る（もう一度試せる）
     assert_status_restored(&h, &status);
     let err = h.call("install_update", json!({})).unwrap_err();
     assert!(err.contains("署名を確認できなかった"), "{err}");
-    assert_eq!(h.requests("/update/package").len(), 2, "失敗したファイルを使い回さず、ダウンロードからやり直す");
+    assert_eq!(
+        h.requests("/update/package").len(),
+        2,
+        "失敗したファイルを使い回さず、ダウンロードからやり直す"
+    );
     // 更新のための再起動の印を残していない（次の起動を、更新の直後として扱わない）
     let state = h.app.state::<AppState>();
-    assert_eq!(crate::update::take_restart(&state.db(), "0.1.0", now_ms()), None);
+    assert_eq!(
+        crate::update::take_restart(&state.db(), "0.1.0", now_ms()),
+        None
+    );
 }
 
 /// 署名が正しくても、ダウンロードの間に録音が始まっていたら、インストールせずに中止する。
@@ -138,16 +184,27 @@ fn an_update_with_a_wrong_signature_is_not_installed() {
 #[test]
 fn a_recording_started_during_the_download_stops_the_install() {
     let h = Harness::with_endpoint("/update-signed-slow/latest.json");
-    h.set_key(kiroscribe_core::secrets::Provider::OpenAi, super::super::fixture::OPENAI_KEY);
+    h.set_key(
+        kiroscribe_core::secrets::Provider::OpenAi,
+        super::super::fixture::OPENAI_KEY,
+    );
     let note = h.note("更新のテスト", "");
     let status = h.ok("check_for_update", json!({}));
 
     let installing = h.spawn("install_update", json!({}));
-    wait_until("ダウンロードの開始", || phases(&h).contains(&json!("downloading")).then_some(()));
+    wait_until("ダウンロードの開始", || {
+        phases(&h).contains(&json!("downloading")).then_some(())
+    });
     // 更新の進行中は、もう 1 つ始められない
-    assert_eq!(h.call("install_update", json!({})).unwrap_err(), "更新を実行中です");
+    assert_eq!(
+        h.call("install_update", json!({})).unwrap_err(),
+        "更新を実行中です"
+    );
     h.ok("start_recording", json!({ "noteId": note }));
-    assert_eq!(installing.join().unwrap().unwrap_err(), "録音を停止してから更新してください");
+    assert_eq!(
+        installing.join().unwrap().unwrap_err(),
+        "録音を停止してから更新してください"
+    );
     assert!(!phases(&h).contains(&json!("installing")));
     assert_eq!(h.recording_state(), "recording", "録音を止めている");
     let status = assert_status_restored(&h, &status);
@@ -155,7 +212,10 @@ fn a_recording_started_during_the_download_stops_the_install() {
 
     // 録音していなければ、署名の確認を通ってインストールへ進む（このファイルはインストーラではないので、そこで止まる）
     let err = h.call("install_update", json!({})).unwrap_err();
-    assert!(err.starts_with("更新をインストールできませんでした: "), "{err}");
+    assert!(
+        err.starts_with("更新をインストールできませんでした: "),
+        "{err}"
+    );
     assert!(phases(&h).contains(&json!("installing")));
     assert_status_restored(&h, &status);
 }
@@ -169,14 +229,19 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     assert!(!h.settings().auto_update, "最初はオフ");
     start_auto_check(&h);
     let found = wait_until("自動の確認で見つかる", || {
-        h.events("update-status").into_iter().find(|status| status["available"]["version"] == "99.0.0")
+        h.events("update-status")
+            .into_iter()
+            .find(|status| status["available"]["version"] == "99.0.0")
     });
     // 定期処理が、確認のあとの自動更新の判断を書くまで待つ。同じ処理をもう一度呼んで、終わるのを待っても変わらない
     h.wait_debug_log_event("update.auto_decision", |line| {
         line["fields"]["reason"] == "autoOff"
     });
     run_auto_update_step(&h);
-    assert!(h.requests("/update-signed/package").is_empty(), "オフなのにダウンロードしている");
+    assert!(
+        h.requests("/update-signed/package").is_empty(),
+        "オフなのにダウンロードしている"
+    );
     let status = h.ok("get_update_status", json!({}));
     assert_eq!(status["ready"], false);
     assert_eq!(
@@ -188,9 +253,15 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     h.clear_events();
     let saved = h.save_settings(|settings| settings.auto_update = true);
     assert_eq!(saved["autoUpdate"], true);
-    wait_until("ダウンロードと署名の確認", || (h.ok("get_update_status", json!({}))["ready"] == true).then_some(()));
+    wait_until("ダウンロードと署名の確認", || {
+        (h.ok("get_update_status", json!({}))["ready"] == true).then_some(())
+    });
     assert_eq!(h.requests("/update-signed/package").len(), 1);
-    assert!(phases(&h).contains(&json!("downloading")), "ダウンロードの間の進み具合を知らせる: {:?}", phases(&h));
+    assert!(
+        phases(&h).contains(&json!("downloading")),
+        "ダウンロードの間の進み具合を知らせる: {:?}",
+        phases(&h)
+    );
     // メインウィンドウを表示している間は、インストールへ進まない。
     // 定期処理がダウンロードのあとの判断を書くまで待ち、同じ処理をもう一度呼んで、終わるのを待つ
     let decision = h.wait_debug_log_event("update.auto_decision", |line| {
@@ -199,7 +270,10 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     assert_eq!(decision["fields"]["reason"], "windowVisible");
     run_auto_update_step(&h);
     let status = h.ok("get_update_status", json!({}));
-    assert_eq!((&status["phase"], &status["ready"]), (&json!("idle"), &json!(true)));
+    assert_eq!(
+        (&status["phase"], &status["ready"]),
+        (&json!("idle"), &json!(true))
+    );
     assert!(!phases(&h).contains(&json!("installing")));
     // 「更新を確認」をもう一度押しても、同じバージョンならダウンロードし直さない
     let checked = h.ok("check_for_update", json!({}));
@@ -220,7 +294,10 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     assert_eq!(saved["autoUpdate"], false);
     let status = h.ok("get_update_status", json!({}));
     assert_eq!(status["ready"], false);
-    assert_eq!(status["available"]["version"], "99.0.0", "新しいバージョンの知らせは残す");
+    assert_eq!(
+        status["available"]["version"], "99.0.0",
+        "新しいバージョンの知らせは残す"
+    );
     assert_eq!(h.events("update-status").last().unwrap()["ready"], false);
 }
 
@@ -264,7 +341,10 @@ fn failed_manual_install_waits_for_a_successful_check_before_downloading_again()
     assert_eq!(downloads(), 2);
 
     let err = h.call("install_update", json!({})).unwrap_err();
-    assert!(err.starts_with("更新をインストールできませんでした: "), "{err}");
+    assert!(
+        err.starts_with("更新をインストールできませんでした: "),
+        "{err}"
+    );
     let failed = h.ok("get_update_status", json!({}));
     assert_eq!(failed["phase"], "idle");
     assert_eq!(failed["ready"], false);
@@ -287,11 +367,18 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
     let h = Harness::new();
     h.save_settings(|settings| settings.auto_update = true);
     start_auto_check(&h);
-    wait_until("自動のダウンロード", || (!h.requests("/update/package").is_empty()).then_some(()));
-    wait_until("ダウンロードの後始末", || (h.events("update-status").last()?["phase"] == "idle").then_some(()));
+    wait_until("自動のダウンロード", || {
+        (!h.requests("/update/package").is_empty()).then_some(())
+    });
+    wait_until("ダウンロードの後始末", || {
+        (h.events("update-status").last()?["phase"] == "idle").then_some(())
+    });
     let status = h.ok("get_update_status", json!({}));
     assert_eq!(status["ready"], false, "署名の合わないファイルを持っている");
-    assert_eq!(status["available"]["version"], "99.0.0", "新しいバージョンの知らせ（「更新」ボタン）は残す");
+    assert_eq!(
+        status["available"]["version"], "99.0.0",
+        "新しいバージョンの知らせ（「更新」ボタン）は残す"
+    );
     assert!(!phases(&h).contains(&json!("installing")));
     // 失敗は、更新の状態のほかには何も知らせない。次に確認できるまで、自動では試し直さない
     assert!(h.events("recording-error").is_empty());
@@ -305,7 +392,10 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
     );
     assert_eq!(h.requests("/update/package").len(), 1);
     // 利用者がボタンを押して更新することはできる（署名が合わないので、理由を知らせて止まる）
-    assert!(h.call("install_update", json!({})).unwrap_err().contains("署名を確認できなかった"));
+    assert!(h
+        .call("install_update", json!({}))
+        .unwrap_err()
+        .contains("署名を確認できなかった"));
 }
 
 /// 自動で更新したあとの知らせは、メインウィンドウを表示しているときに 1 回だけ渡す。
@@ -313,16 +403,27 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
 #[test]
 fn the_notice_after_an_automatic_update_is_handed_over_once() {
     let h = Harness::new();
-    assert_eq!(h.ok("take_update_notice", json!({})), Value::Null, "知らせるものがなければ null");
+    assert_eq!(
+        h.ok("take_update_notice", json!({})),
+        Value::Null,
+        "知らせるものがなければ null"
+    );
     {
         // 自動で 0.0.9 から更新して起動し直した直後の状態（模擬のアプリのバージョンは 0.1.0）
         let state = h.app.state::<AppState>();
         let db = state.db();
         crate::update::mark_auto_restart(&db, "0.0.9", "0.1.0", now_ms());
-        assert_eq!(crate::update::take_restart(&db, "0.1.0", now_ms()), Some(crate::update::Restart::Auto));
+        assert_eq!(
+            crate::update::take_restart(&db, "0.1.0", now_ms()),
+            Some(crate::update::Restart::Auto)
+        );
     }
     assert_eq!(h.ok("take_update_notice", json!({})), "0.1.0");
-    assert_eq!(h.ok("take_update_notice", json!({})), Value::Null, "2 回目は渡さない");
+    assert_eq!(
+        h.ok("take_update_notice", json!({})),
+        Value::Null,
+        "2 回目は渡さない"
+    );
 
     // 閉じていたメインウィンドウを表示したときは、画面に知らせる（画面は、そこで知らせを受け取りに来る）
     assert!(h.events("main-shown").is_empty());

@@ -75,7 +75,10 @@ pub fn open_data(data_dir: &Path) -> Result<Opened, StartupFailure> {
         }
     }
     let db = Database::open(&db_path).map_err(|err| StartupFailure {
-        user_message: format!("データベース（{}）を開けませんでした: {err}", db_path.display()),
+        user_message: format!(
+            "データベース（{}）を開けませんでした: {err}",
+            db_path.display()
+        ),
         op: StartupOp::DbOpen,
         target: StartupTarget::Database,
         file: Some(AppFixedFile::KiroscribeDb),

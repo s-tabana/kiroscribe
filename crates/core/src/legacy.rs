@@ -21,7 +21,9 @@ const STAGING_SUFFIX: &str = ".migrating";
 
 /// 改名前のアプリのデータフォルダ。いまのデータフォルダと同じ親フォルダにある。
 pub fn legacy_data_dir(data_dir: &Path) -> Option<PathBuf> {
-    data_dir.parent().map(|parent| parent.join(LEGACY_IDENTIFIER))
+    data_dir
+        .parent()
+        .map(|parent| parent.join(LEGACY_IDENTIFIER))
 }
 
 /// 改名前のアプリのデータベースの場所。
@@ -76,7 +78,10 @@ impl std::error::Error for MigrateError {
 /// 新しい場所に既にデータベースがあるとき、旧データベースがないときは何もしない。
 /// SQLite の WAL（`-wal`）と共有メモリ（`-shm`）のファイルがあれば一緒にコピーする
 /// （WAL には、本体にまだ書き戻されていない最近の変更が入っている）。
-pub fn migrate_database(legacy_db: &Path, new_db: &Path) -> std::result::Result<bool, MigrateError> {
+pub fn migrate_database(
+    legacy_db: &Path,
+    new_db: &Path,
+) -> std::result::Result<bool, MigrateError> {
     if new_db.exists() || !legacy_db.is_file() {
         return Ok(false);
     }
@@ -155,7 +160,9 @@ fn copy_file(from: &Path, to: &Path) -> std::result::Result<(), MigrateError> {
         if read == 0 {
             break;
         }
-        target.write_all(&buf[..read]).map_err(MigrateError::write)?;
+        target
+            .write_all(&buf[..read])
+            .map_err(MigrateError::write)?;
     }
     target.sync_all().map_err(MigrateError::write)
 }

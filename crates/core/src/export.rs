@@ -51,10 +51,23 @@ fn title_of(note: &Note) -> &str {
 }
 
 /// 共有用の Markdown。議事録の見出し（##）がそのまま節になるよう、議事録は日時の直後に置く。
-pub fn note_to_markdown(note: &Note, segments: &[Segment], options: ExportOptions, my_name: &str) -> String {
-    let mut out = format!("# {}\n\n{}\n", title_of(note), datetime_label(note.created_at));
+pub fn note_to_markdown(
+    note: &Note,
+    segments: &[Segment],
+    options: ExportOptions,
+    my_name: &str,
+) -> String {
+    let mut out = format!(
+        "# {}\n\n{}\n",
+        title_of(note),
+        datetime_label(note.created_at)
+    );
 
-    let minutes = note.enhanced_notes.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let minutes = note
+        .enhanced_notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
     if options.minutes {
         if let Some(minutes) = minutes {
             out.push_str(&format!("\n{minutes}\n"));
@@ -99,7 +112,13 @@ pub fn suggested_file_name(note: &Note) -> String {
         .unwrap_or_default();
     let title: String = title_of(note)
         .chars()
-        .map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if r#"\/:*?"<>|"#.contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(80)
         .collect();
     let title = title.trim().trim_end_matches('.');
@@ -111,7 +130,10 @@ mod tests {
     use super::*;
 
     fn note(title: &str, user_notes: &str, enhanced: Option<&str>) -> Note {
-        let t = Local.with_ymd_and_hms(2026, 11, 20, 15, 4, 0).unwrap().timestamp_millis();
+        let t = Local
+            .with_ymd_and_hms(2026, 11, 20, 15, 4, 0)
+            .unwrap()
+            .timestamp_millis();
         Note {
             id: "n".into(),
             title: title.into(),
@@ -124,7 +146,10 @@ mod tests {
     }
 
     fn segments() -> Vec<Segment> {
-        let t = Local.with_ymd_and_hms(2026, 11, 20, 15, 5, 0).unwrap().timestamp_millis();
+        let t = Local
+            .with_ymd_and_hms(2026, 11, 20, 15, 5, 0)
+            .unwrap()
+            .timestamp_millis();
         vec![
             Segment {
                 id: 1,
@@ -203,8 +228,17 @@ mod tests {
     // [SHR-008]
     #[test]
     fn file_name_is_safe_for_windows() {
-        assert_eq!(suggested_file_name(&note("定例 1/2: 予算?", "", None)), "2026-11-20 定例 1_2_ 予算_.md");
-        assert_eq!(suggested_file_name(&note("", "", None)), "2026-11-20 無題のノート.md");
-        assert_eq!(suggested_file_name(&note("報告書...", "", None)), "2026-11-20 報告書.md");
+        assert_eq!(
+            suggested_file_name(&note("定例 1/2: 予算?", "", None)),
+            "2026-11-20 定例 1_2_ 予算_.md"
+        );
+        assert_eq!(
+            suggested_file_name(&note("", "", None)),
+            "2026-11-20 無題のノート.md"
+        );
+        assert_eq!(
+            suggested_file_name(&note("報告書...", "", None)),
+            "2026-11-20 報告書.md"
+        );
     }
 }

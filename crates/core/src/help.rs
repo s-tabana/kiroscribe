@@ -185,7 +185,10 @@ impl HelpClient {
         let status = response.status();
         if !status.is_success() {
             return Err(CoreError::http_with(
-                format!("GitHub から取得できませんでした（HTTP {}）", status.as_u16()),
+                format!(
+                    "GitHub から取得できませんでした（HTTP {}）",
+                    status.as_u16()
+                ),
                 ErrorKind::Network,
                 None,
                 Some(status.as_u16()),
@@ -218,7 +221,9 @@ impl HelpClient {
             .map(ReleaseNote::from)
             .collect();
         if notes.is_empty() {
-            return Err(CoreError::Other("公開されているリリースがありません".into()));
+            return Err(CoreError::Other(
+                "公開されているリリースがありません".into(),
+            ));
         }
         Ok(notes)
     }
@@ -245,7 +250,13 @@ fn load_cache<T: serde::de::DeserializeOwned>(
 }
 
 /// 保存に失敗しても、取得できた内容はそのまま表示できるので無視する。
-fn save_cache<T: Serialize>(db: &Database, key: &str, app_version: &str, fetched_at: i64, content: &T) {
+fn save_cache<T: Serialize>(
+    db: &Database,
+    key: &str,
+    app_version: &str,
+    fetched_at: i64,
+    content: &T,
+) {
     let cached = Cached {
         app_version: app_version.to_string(),
         fetched_at,
@@ -257,7 +268,12 @@ fn save_cache<T: Serialize>(db: &Database, key: &str, app_version: &str, fetched
 }
 
 /// 使い方の取得結果を確定する。取得できていれば保存して返し、できていなければ 保存済み → 同梱版 の順に使う。
-pub fn resolve_guide(db: &Database, app_version: &str, fetched: Result<String>, now_ms: i64) -> Guide {
+pub fn resolve_guide(
+    db: &Database,
+    app_version: &str,
+    fetched: Result<String>,
+    now_ms: i64,
+) -> Guide {
     if let Ok(markdown) = fetched {
         save_cache(db, GUIDE_CACHE_KEY, app_version, now_ms, &markdown);
         return Guide {
@@ -419,7 +435,11 @@ mod tests {
         assert_eq!(guide.markdown, "# 使い方\n\n最新版");
         assert_eq!(guide.source, ContentSource::Network);
         assert_eq!(guide.fetched_at, Some(1_000));
-        assert!(db.get_value(GUIDE_CACHE_KEY).unwrap().unwrap().contains("最新版"));
+        assert!(db
+            .get_value(GUIDE_CACHE_KEY)
+            .unwrap()
+            .unwrap()
+            .contains("最新版"));
     }
 
     // [HLP-005]
@@ -427,7 +447,11 @@ mod tests {
     async fn guide_falls_back_to_cache_when_fetch_fails() {
         let server = MockServer::start().await;
         let db = Database::open_in_memory().unwrap();
-        mount_guide(&server, ResponseTemplate::new(200).set_body_string("前回の内容")).await;
+        mount_guide(
+            &server,
+            ResponseTemplate::new(200).set_body_string("前回の内容"),
+        )
+        .await;
         resolve_guide(&db, VERSION, client(&server).fetch_guide().await, 1_000);
 
         // サーバーがエラーを返すようになった
@@ -445,7 +469,11 @@ mod tests {
     #[tokio::test]
     async fn guide_falls_back_to_bundled_copy_without_cache() {
         let server = MockServer::start().await;
-        mount_guide(&server, ResponseTemplate::new(404).set_body_string("404: Not Found")).await;
+        mount_guide(
+            &server,
+            ResponseTemplate::new(404).set_body_string("404: Not Found"),
+        )
+        .await;
         let db = Database::open_in_memory().unwrap();
 
         let fetched = client(&server).fetch_guide().await;
@@ -456,14 +484,19 @@ mod tests {
         assert_eq!(guide.fetched_at, None);
         assert_eq!(guide.markdown, BUNDLED_GUIDE);
         assert!(guide.markdown.starts_with("# Kiroscribe の使い方"));
-        assert_eq!(db.get_value(GUIDE_CACHE_KEY).unwrap(), None, "失敗は保存しない");
+        assert_eq!(
+            db.get_value(GUIDE_CACHE_KEY).unwrap(),
+            None,
+            "失敗は保存しない"
+        );
     }
 
     // [HLP-005]
     #[tokio::test]
     async fn guide_fetch_failure_without_server_uses_bundled_copy() {
         // 接続できない（オフライン相当）
-        let unreachable = HelpClient::new().with_base_urls("http://127.0.0.1:1", "http://127.0.0.1:1");
+        let unreachable =
+            HelpClient::new().with_base_urls("http://127.0.0.1:1", "http://127.0.0.1:1");
         let db = Database::open_in_memory().unwrap();
         let guide = resolve_guide(&db, VERSION, unreachable.fetch_guide().await, 1_000);
         assert_eq!(guide.source, ContentSource::Bundled);
@@ -485,13 +518,30 @@ mod tests {
         let release: GithubRelease = serde_json::from_value(json!({"tag_name": "v0.2.0"})).unwrap();
         resolve_releases(&db, "0.2.0", Ok(vec![release.into()]), 1_000);
         fn offline<T>() -> Result<T> {
-            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None))
+            Err(CoreError::http_with(
+                "オフライン",
+                ErrorKind::Network,
+                None,
+                None,
+            ))
         }
 
-        assert_eq!(resolve_guide(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
-        assert_eq!(resolve_guide(&db, "0.3.0", offline(), 2_000).source, ContentSource::Bundled);
-        assert_eq!(resolve_releases(&db, "0.2.0", offline(), 2_000).source, ContentSource::Cache);
-        assert_eq!(resolve_releases(&db, "0.3.0", offline(), 2_000).source, ContentSource::Unavailable);
+        assert_eq!(
+            resolve_guide(&db, "0.2.0", offline(), 2_000).source,
+            ContentSource::Cache
+        );
+        assert_eq!(
+            resolve_guide(&db, "0.3.0", offline(), 2_000).source,
+            ContentSource::Bundled
+        );
+        assert_eq!(
+            resolve_releases(&db, "0.2.0", offline(), 2_000).source,
+            ContentSource::Cache
+        );
+        assert_eq!(
+            resolve_releases(&db, "0.3.0", offline(), 2_000).source,
+            ContentSource::Unavailable
+        );
     }
 
     // [HLP-006]
@@ -502,7 +552,12 @@ mod tests {
         let guide = resolve_guide(
             &db,
             VERSION,
-            Err(CoreError::http_with("オフライン", ErrorKind::Network, None, None)),
+            Err(CoreError::http_with(
+                "オフライン",
+                ErrorKind::Network,
+                None,
+                None,
+            )),
             1_000,
         );
         assert_eq!(guide.source, ContentSource::Bundled);
@@ -545,7 +600,9 @@ mod tests {
                     name: "Kiroscribe 0.3.0".into(),
                     published_at: Some("2026-12-01T09:30:00Z".into()),
                     body: "### 新しい機能\n\n- 話者の名前".into(),
-                    html_url: Some("https://github.com/s-tabana/kiroscribe/releases/tag/v0.3.0".into()),
+                    html_url: Some(
+                        "https://github.com/s-tabana/kiroscribe/releases/tag/v0.3.0".into()
+                    ),
                 },
                 ReleaseNote {
                     tag_name: "v0.2.0".into(),
@@ -553,7 +610,9 @@ mod tests {
                     name: "v0.2.0".into(),
                     published_at: Some("2026-11-21T03:00:00Z".into()),
                     body: String::new(),
-                    html_url: Some("https://github.com/s-tabana/kiroscribe/releases/tag/v0.2.0".into()),
+                    html_url: Some(
+                        "https://github.com/s-tabana/kiroscribe/releases/tag/v0.2.0".into()
+                    ),
                 },
             ]
         );
@@ -565,7 +624,10 @@ mod tests {
             .find(|request| request.url.path() == RELEASES_ROUTE)
             .expect("リリース一覧への要求");
         let user_agent = request.headers.get("user-agent").unwrap().to_str().unwrap();
-        assert_eq!(user_agent, concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            user_agent,
+            concat!("Kiroscribe/", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     // [HLP-005]
@@ -574,9 +636,16 @@ mod tests {
         let server = MockServer::start().await;
         let db = Database::open_in_memory().unwrap();
 
-        mount_releases(&server, ResponseTemplate::new(200).set_body_string("<html>メンテナンス中</html>")).await;
+        mount_releases(
+            &server,
+            ResponseTemplate::new(200).set_body_string("<html>メンテナンス中</html>"),
+        )
+        .await;
         let fetched = client(&server).fetch_releases().await;
-        assert!(matches!(fetched, Err(CoreError::Serde(_))), "JSON として読めない");
+        assert!(
+            matches!(fetched, Err(CoreError::Serde(_))),
+            "JSON として読めない"
+        );
         let notes = resolve_releases(&db, VERSION, fetched, 1_000);
         assert_eq!(notes.source, ContentSource::Unavailable);
         assert_eq!(notes.fetched_at, None);
@@ -584,10 +653,18 @@ mod tests {
 
         // 一度取得できたあとは、保存済みを使う
         server.reset().await;
-        mount_releases(&server, ResponseTemplate::new(200).set_body_json(sample_releases())).await;
+        mount_releases(
+            &server,
+            ResponseTemplate::new(200).set_body_json(sample_releases()),
+        )
+        .await;
         resolve_releases(&db, VERSION, client(&server).fetch_releases().await, 2_000);
         server.reset().await;
-        mount_releases(&server, ResponseTemplate::new(200).set_body_json(json!({"message": "配列ではない"}))).await;
+        mount_releases(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({"message": "配列ではない"})),
+        )
+        .await;
         let notes = resolve_releases(&db, VERSION, client(&server).fetch_releases().await, 3_000);
         assert_eq!(notes.source, ContentSource::Cache);
         assert_eq!(notes.fetched_at, Some(2_000));
@@ -607,7 +684,11 @@ mod tests {
             )
             .await;
             let fetched = client(&server).fetch_releases().await;
-            assert!(fetched.as_ref().unwrap_err().to_string().contains(&format!("HTTP {status}")));
+            assert!(fetched
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("HTTP {status}")));
             let notes = resolve_releases(&db, VERSION, fetched, 1_000);
             assert_eq!(notes.source, ContentSource::Unavailable);
             assert!(notes.releases.is_empty());
@@ -622,7 +703,10 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let fetched = client(&server).fetch_releases().await;
         assert!(fetched.is_err());
-        assert_eq!(resolve_releases(&db, VERSION, fetched, 1_000).source, ContentSource::Unavailable);
+        assert_eq!(
+            resolve_releases(&db, VERSION, fetched, 1_000).source,
+            ContentSource::Unavailable
+        );
     }
 
     // ---- 外部リンク ----

@@ -11,8 +11,8 @@ mod registry;
 mod store;
 
 pub use install::{
-    cleanup_old_hosts, cleanup_should_log, install_bundled_host, register, uninstall, uninstall_installed_host,
-    DeferredHost, FailedHost, HostCleanup,
+    cleanup_old_hosts, cleanup_should_log, install_bundled_host, register, uninstall,
+    uninstall_installed_host, DeferredHost, FailedHost, HostCleanup,
 };
 pub use message::{consume, Message, MAX_MESSAGE_BYTES};
 pub use process::{current_browser, BrowserProcess};

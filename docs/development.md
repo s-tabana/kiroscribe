@@ -32,6 +32,7 @@ npm run lint                  # ast-grep で経過時間とロックの規則を
 npm run tauri dev             # アプリを開発モードで起動
 npm run dev                   # ブラウザで画面だけを確認（デモデータ。保存されない）
 npm test                      # 画面のテスト（vitest）と Rust のテスト（cargo test）
+cargo fmt --all -- --check    # Rust ワークスペース全体の書式の検査
 (cd scripts && node --test)   # リリース用スクリプトのテスト
 node scripts/check-spec-coverage.mjs   # 仕様一覧の項目が、テストとチェックリストに結び付いているか
 npm run test:web:coverage     # 画面のテストの網羅率（結果は target/coverage-web/）

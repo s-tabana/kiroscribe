@@ -13,9 +13,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use kiroscribe_core::browser_signals::{
-    active_tabs, extension_connected, is_target_host, safe_host, BrowserFrameSnap, BrowserProcessSnap,
-    BrowserSignalWatcher, BrowserSignals, BrowserTabSnap, BrowserView, ExtensionNotices,
-    RunningProcess, NOTICE_BROWSERS, STALE_MS,
+    active_tabs, extension_connected, is_target_host, safe_host, BrowserFrameSnap,
+    BrowserProcessSnap, BrowserSignalWatcher, BrowserSignals, BrowserTabSnap, BrowserView,
+    ExtensionNotices, RunningProcess, NOTICE_BROWSERS, STALE_MS,
 };
 use kiroscribe_core::meeting_record::{
     event_name, load_record, replay, MeetingRecord, MeetingRecorder, RecordedSignals, ReplayError,
@@ -108,7 +108,10 @@ fn arb_mic_id() -> impl Strategy<Value = String> {
         Just("com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()),
         Just(r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\Zoom.exe".to_string()),
         Just(r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\CptHost.exe".to_string()),
-        Just(r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe".to_string()),
+        Just(
+            r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe"
+                .to_string()
+        ),
         Just("ms-teams_modulehost.exe".to_string()),
         Just("MSTeams_8wekyb3d8bbwe".to_string()),
         Just("MicrosoftTeams_8wekyb3d8bbwe".to_string()),
@@ -120,7 +123,10 @@ fn arb_mic_id() -> impl Strategy<Value = String> {
         Just(r"C:\Program Files\Zen Browser\zen.exe".to_string()),
         Just(OWN_EXE_PATH.to_string()),
         Just(r"C:\Users\SampleUser\AppData\Local\slack\Update.exe".to_string()),
-        Just(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe".to_string()),
+        Just(
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"
+                .to_string()
+        ),
         Just(r"C:\Users\SampleUser\Apps\SampleRecorder\recorder.exe".to_string()),
     ]
 }
@@ -425,9 +431,8 @@ fn arb_step_blueprint() -> impl Strategy<Value = StepBlueprint> {
 /// 現実的な会議シナリオ（開始・継続・途切れ・切替・終了）を多く含む入力列を作る。
 fn arb_step_sequence() -> impl Strategy<Value = Vec<StepBlueprint>> {
     // 同じ観測を数回繰り返す塊を混ぜ、開始確定（4 秒以上）と終了猶予を十分に踏ませる。
-    let burst = (arb_step_blueprint(), 1usize..5).prop_map(|(step, repeat)| {
-        std::iter::repeat_n(step, repeat).collect::<Vec<_>>()
-    });
+    let burst = (arb_step_blueprint(), 1usize..5)
+        .prop_map(|(step, repeat)| std::iter::repeat_n(step, repeat).collect::<Vec<_>>());
     proptest::collection::vec(burst, 1..15)
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
@@ -453,11 +458,14 @@ fn format_rfc3339(unix_ms: i64) -> String {
 /// MTG-006: デスクトップの会議アプリ、ブラウザの会議、録音セッションだけのデスクトップの順に選ぶ。
 /// 同じ順位の中は、候補の並びの先頭を選ぶ。
 fn spec_chosen(candidates: &[MeetingCandidate]) -> Option<MeetingCandidate> {
-    candidates.iter().copied().min_by_key(|c| match (c.identity, c.source) {
-        (MeetingIdentity::Desktop(_), SignalSource::Capture) => 2,
-        (MeetingIdentity::Desktop(_), _) => 0,
-        (MeetingIdentity::Tab(_), _) => 1,
-    })
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|c| match (c.identity, c.source) {
+            (MeetingIdentity::Desktop(_), SignalSource::Capture) => 2,
+            (MeetingIdentity::Desktop(_), _) => 0,
+            (MeetingIdentity::Tab(_), _) => 1,
+        })
 }
 
 /// MTG-006・MTG-064: 候補から、いま検出している会議を決める。
@@ -1252,13 +1260,13 @@ fn arb_slack_poll(
         any::<bool>(),
         timing,
     )
-        .prop_map(|(dt_ms, slack_capture_active, slack_start_timing)| {
-            SlackLogAction::Poll {
+        .prop_map(
+            |(dt_ms, slack_capture_active, slack_start_timing)| SlackLogAction::Poll {
                 dt_ms,
                 slack_capture_active,
                 slack_start_timing,
-            }
-        })
+            },
+        )
 }
 
 fn arb_slack_rotate() -> impl Strategy<Value = SlackLogAction> {
@@ -1814,11 +1822,28 @@ proptest! {
 
 #[derive(Debug, Clone)]
 enum BrowserEventOp {
-    Hello { version: &'static str },
-    PageStart { tab_id: u64, frame_id: u64, host: String },
-    Mics { tab_id: u64, frame_id: u64, host: String, mic_count: u64 },
-    TabLeft { tab_id: u64, host: String },
-    TabClosed { tab_id: u64, host: String },
+    Hello {
+        version: &'static str,
+    },
+    PageStart {
+        tab_id: u64,
+        frame_id: u64,
+        host: String,
+    },
+    Mics {
+        tab_id: u64,
+        frame_id: u64,
+        host: String,
+        mic_count: u64,
+    },
+    TabLeft {
+        tab_id: u64,
+        host: String,
+    },
+    TabClosed {
+        tab_id: u64,
+        host: String,
+    },
     Malformed,
 }
 
@@ -1849,7 +1874,11 @@ fn format_signal_line(
     let received_at = format_rfc3339(received_at_ms);
     let message = match op {
         BrowserEventOp::Hello { version } => json!({ "kind": "hello", "version": version }),
-        BrowserEventOp::PageStart { tab_id, frame_id, host } => json!({
+        BrowserEventOp::PageStart {
+            tab_id,
+            frame_id,
+            host,
+        } => json!({
             "kind": "page-start",
             "tabId": tab_id,
             "frameId": frame_id,
@@ -1918,15 +1947,30 @@ impl SpecBrowserTabs {
         match op {
             // MTG-043・MTG-046: ページが始まったフレームのマイクの数は 0。
             // 最上位のフレーム（番号 0）で始まり直したら、そのタブの候補を消す。
-            BrowserEventOp::PageStart { tab_id, frame_id, host } => {
-                let tab = self.tabs.entry(key(*tab_id)).or_insert_with(|| new_tab(host));
+            BrowserEventOp::PageStart {
+                tab_id,
+                frame_id,
+                host,
+            } => {
+                let tab = self
+                    .tabs
+                    .entry(key(*tab_id))
+                    .or_insert_with(|| new_tab(host));
                 if *frame_id == 0 {
                     tab.frames.clear();
                 }
                 tab.frames.insert(*frame_id, (0, at_ms));
             }
-            BrowserEventOp::Mics { tab_id, frame_id, host, mic_count } => {
-                let tab = self.tabs.entry(key(*tab_id)).or_insert_with(|| new_tab(host));
+            BrowserEventOp::Mics {
+                tab_id,
+                frame_id,
+                host,
+                mic_count,
+            } => {
+                let tab = self
+                    .tabs
+                    .entry(key(*tab_id))
+                    .or_insert_with(|| new_tab(host));
                 tab.frames.insert(*frame_id, (*mic_count, at_ms));
             }
             // MTG-046: 対象のサイトから移ったタブと、閉じたタブの候補を消す。
@@ -1955,7 +1999,14 @@ impl SpecBrowserTabs {
                     .map(|(mic_count, _)| mic_count)
                     .sum();
                 (mic_count >= 1).then(|| {
-                    (exe.clone(), *pid, *started_ms, *tab_id, tab.host.clone(), mic_count)
+                    (
+                        exe.clone(),
+                        *pid,
+                        *started_ms,
+                        *tab_id,
+                        tab.host.clone(),
+                        mic_count,
+                    )
                 })
             })
             .collect()
@@ -2229,7 +2280,11 @@ fn spec_replay(record: &MeetingRecord) -> Vec<String> {
         tracker.set_recording_app(entry.recording);
         let mut observe = |tracker: &mut MeetingTracker, at: i64| {
             obs.at_ms = at;
-            events.extend(tracker.observe(&obs, record.own_exe.as_deref(), at).map(event_name));
+            events.extend(
+                tracker
+                    .observe(&obs, record.own_exe.as_deref(), at)
+                    .map(event_name),
+            );
         };
         let mut at = entry.at;
         observe(&mut tracker, at);

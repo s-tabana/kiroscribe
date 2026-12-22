@@ -235,10 +235,16 @@ fn extension_tabs_are_meeting_candidates_and_bare_mic_use_is_not() {
         assert_eq!(detect(&seen, None), browser(app), "{host}");
     }
     let mic_only = observation(
-        vec![mic(r"C:\Program Files\Google\Chrome\Application\chrome.exe")],
+        vec![mic(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        )],
         vec![],
     );
-    assert_eq!(detect(&mic_only, None), None, "拡張機能が無いブラウザは会議にしない");
+    assert_eq!(
+        detect(&mic_only, None),
+        None,
+        "拡張機能が無いブラウザは会議にしない"
+    );
     assert_eq!(
         detect(&on_site(mic_only, "meet.google.com", 1), None),
         browser(MeetingApp::GoogleMeet)
@@ -530,7 +536,9 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     if let Some(browser) = two_tabs.browser.clone() {
         let mut merged = browser;
         if let Some(extra) = meet.browser.take() {
-            merged.processes[0].tabs.extend(extra.processes[0].tabs.clone());
+            merged.processes[0]
+                .tabs
+                .extend(extra.processes[0].tabs.clone());
         }
         meet = two_tabs.clone();
         meet.browser = Some(merged);
@@ -676,7 +684,10 @@ fn a_different_service_on_the_same_tab_does_not_continue_the_meeting_by_itself()
     let active = tracker.active().unwrap();
     let zoom_candidates = meeting_candidates(&zoom_tab, None);
     assert_eq!(active.tab, Some(tab_key(1)));
-    assert_eq!(zoom_candidates[0].identity, MeetingIdentity::Tab(tab_key(1)));
+    assert_eq!(
+        zoom_candidates[0].identity,
+        MeetingIdentity::Tab(tab_key(1))
+    );
     assert_ne!(zoom_candidates[0].service, active.app);
     assert!(
         !same_service_continues(&active, &zoom_candidates),

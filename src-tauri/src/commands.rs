@@ -36,7 +36,12 @@ pub fn get_note(state: State<'_, AppState>, id: String) -> CmdResult<Note> {
 }
 
 #[tauri::command]
-pub fn update_note(app: AppHandle, state: State<'_, AppState>, id: String, patch: NotePatch) -> CmdResult<Note> {
+pub fn update_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    patch: NotePatch,
+) -> CmdResult<Note> {
     let note = state.db().update_note(&id, &patch)?;
     crate::companion::note_saved(&app, &id);
     Ok(note)
@@ -118,11 +123,15 @@ async fn save_settings_inner(
     if let Some((snapshot, cause)) = companion_sync {
         crate::companion::window::sync_snapshot(&app, snapshot, cause);
     }
-    let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    let was_auto_recording = before
+        .as_ref()
+        .is_some_and(|before| before.auto_record_meetings);
     let saved = &revised.settings;
     let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
-    tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), saved));
+    tokio::task::block_in_place(|| {
+        crate::companion::settings_changed(&app, before.as_ref(), saved)
+    });
     crate::background::apply_settings(&app, saved, &save).await;
     crate::update::apply_settings(&app, saved);
     crate::meeting_watch::settings_changed(&app, was_auto_recording, saved);

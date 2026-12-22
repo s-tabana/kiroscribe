@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex};
 use kiroscribe_core::companion::{CompanionResult, SourceKind};
 use kiroscribe_core::notes::Note;
 use kiroscribe_core::search::store::NoteDoc;
-use kiroscribe_core::search::{overlap, IndexStatus, Indexer, NoteSource, Overlap, SearchFolder, INDEX_FILE};
+use kiroscribe_core::search::{
+    overlap, IndexStatus, Indexer, NoteSource, Overlap, SearchFolder, INDEX_FILE,
+};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::{CoreError, Database};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
 use crate::error::{CmdResult, CommandError};
-use crate::runtime::AppHandle;
 use crate::recording::RecorderState;
+use crate::runtime::AppHandle;
 use crate::state::AppState;
 
 pub(crate) mod live;
@@ -44,7 +46,9 @@ pub async fn get_companion_state(
     recorder: State<'_, RecorderState>,
     note_id: String,
 ) -> CmdResult<CompanionView> {
-    let live = recorder.with_companion(|active| active.map(live::LiveCompanion::snapshot)).await;
+    let live = recorder
+        .with_companion(|active| active.map(live::LiveCompanion::snapshot))
+        .await;
     let results = state.db().list_companion_results(&note_id)?;
     Ok(CompanionView { results, live })
 }
@@ -56,12 +60,19 @@ pub fn open_companion_file(
     note_id: String,
     segment_id: i64,
 ) -> CmdResult<()> {
-    let missing = || CommandError("ファイルが見つかりません（移動または削除された可能性があります）".into());
-    let result = state.db().get_companion_result(&note_id, segment_id).map_err(|_| missing())?;
+    let missing =
+        || CommandError("ファイルが見つかりません（移動または削除された可能性があります）".into());
+    let result = state
+        .db()
+        .get_companion_result(&note_id, segment_id)
+        .map_err(|_| missing())?;
     if result.source != SourceKind::Folder {
         return Err(missing());
     }
-    let path = companion.indexer.file_to_open(Path::new(&result.location)).ok_or_else(missing)?;
+    let path = companion
+        .indexer
+        .file_to_open(Path::new(&result.location))
+        .ok_or_else(missing)?;
     #[cfg(feature = "e2e")]
     {
         crate::e2e::record_opened_path(&path);
@@ -73,7 +84,11 @@ pub fn open_companion_file(
 }
 
 #[tauri::command]
-pub fn open_companion_note(state: State<'_, AppState>, note_id: String, segment_id: i64) -> CmdResult<String> {
+pub fn open_companion_note(
+    state: State<'_, AppState>,
+    note_id: String,
+    segment_id: i64,
+) -> CmdResult<String> {
     resolve_companion_note(&state, &note_id, segment_id)
 }
 
@@ -111,7 +126,10 @@ pub fn open_companion_detail(
     let _ = app.emit_to(
         crate::background::MAIN_LABEL,
         EVENT_OPEN_COMPANION_DETAIL,
-        window::OpenCompanionDetailEvent { note_id, segment_id },
+        window::OpenCompanionDetailEvent {
+            note_id,
+            segment_id,
+        },
     );
     Ok(())
 }
@@ -175,7 +193,10 @@ struct NoteDatabase {
 
 impl NoteDatabase {
     /// 読むためだけの接続で読む。開けないとき（データベースがファイルでないときなど）は、共有の接続を借りる。
-    fn read<T>(&self, f: impl Fn(&Database) -> kiroscribe_core::Result<T>) -> kiroscribe_core::Result<T> {
+    fn read<T>(
+        &self,
+        f: impl Fn(&Database) -> kiroscribe_core::Result<T>,
+    ) -> kiroscribe_core::Result<T> {
         let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         if reader.is_none() {
             *reader = Database::open_read_only(&self.db_path).ok();
@@ -189,7 +210,10 @@ impl NoteDatabase {
             return result;
         }
         drop(reader);
-        let state = self.app.try_state::<AppState>().ok_or_else(|| CoreError::Other("ノートのデータベースを開けません".into()))?;
+        let state = self
+            .app
+            .try_state::<AppState>()
+            .ok_or_else(|| CoreError::Other("ノートのデータベースを開けません".into()))?;
         let db = state.db();
         f(&db)
     }
@@ -214,13 +238,17 @@ impl CompanionState {
 /// 過去のノートの索引を、保存した設定に合わせる（作るなら空にして入れ直し、作らないなら空にする）。
 /// 入れ直しは、索引の作業用のスレッドが、原本から 1 件ずつ読んで行う。
 fn sync_notes(app: &AppHandle, settings: &Settings) {
-    let Some(companion) = app.try_state::<CompanionState>() else { return };
+    let Some(companion) = app.try_state::<CompanionState>() else {
+        return;
+    };
     companion.indexer.set_notes(notes_on(settings));
 }
 
 /// ノート・議事録・文字起こしが保存されたら呼ぶ。録音中のノートは、録音が終わってから入れる。
 pub fn note_saved(app: &AppHandle, note_id: &str) {
-    let Some(companion) = app.try_state::<CompanionState>() else { return };
+    let Some(companion) = app.try_state::<CompanionState>() else {
+        return;
+    };
     if companion.recording_note().as_deref() == Some(note_id) {
         return;
     }
@@ -238,7 +266,9 @@ pub fn note_deleted(app: &AppHandle, note_id: &str) {
 /// 止まったことは、止めたノートを指定する [`recording_stopped`] だけで反映する
 /// （録音の状態の知らせは、止める処理と次の録音の開始の順と前後することがあるため使わない）。
 pub fn recording_started(app: &AppHandle, note_id: &str) {
-    let Some(companion) = app.try_state::<CompanionState>() else { return };
+    let Some(companion) = app.try_state::<CompanionState>() else {
+        return;
+    };
     *companion.recording.lock().unwrap() = Some(note_id.to_string());
     companion.indexer.set_recording_note(Some(note_id));
 }
@@ -246,7 +276,9 @@ pub fn recording_started(app: &AppHandle, note_id: &str) {
 /// 録音を止め終えたら（残りの文字起こしを保存し終えたら）、止めたノート `note_id` で呼ぶ。
 /// 仕上げ中のあいだ（次の録音を始められないあいだ）に呼ぶ。止めたノートを、索引に入れ直す。
 pub fn recording_stopped(app: &AppHandle, note_id: &str) {
-    let Some(companion) = app.try_state::<CompanionState>() else { return };
+    let Some(companion) = app.try_state::<CompanionState>() else {
+        return;
+    };
     {
         let mut recording = companion.recording.lock().unwrap();
         if recording.as_deref() == Some(note_id) {
@@ -266,7 +298,12 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     let index_path = data_dir.join(INDEX_FILE);
     #[cfg(windows)]
     let indexer = match app.try_state::<AppState>() {
-        Some(state) => Indexer::spawn_with_folder_settings(index_path, Default::default(), state.shared_db(), on_status),
+        Some(state) => Indexer::spawn_with_folder_settings(
+            index_path,
+            Default::default(),
+            state.shared_db(),
+            on_status,
+        ),
         None => Indexer::spawn(index_path, on_status),
     };
     #[cfg(not(windows))]
@@ -286,7 +323,10 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
         db_path: data_dir.join(crate::startup::DB_FILE),
         reader: Mutex::new(None),
     }));
-    let companion = CompanionState { indexer, recording: Mutex::new(None) };
+    let companion = CompanionState {
+        indexer,
+        recording: Mutex::new(None),
+    };
     app.manage(companion);
     sync_notes(app, settings);
 }
@@ -357,7 +397,11 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
     }
 }
 
-fn save_folders(db: &Database, companion: &CompanionState, folders: Vec<SearchFolder>) -> CmdResult<IndexStatus> {
+fn save_folders(
+    db: &Database,
+    companion: &CompanionState,
+    folders: Vec<SearchFolder>,
+) -> CmdResult<IndexStatus> {
     db.save_search_folders(&folders)?;
     Ok(companion.indexer.set_folders(folders))
 }
@@ -372,7 +416,12 @@ fn pick_folder(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(not(feature = "e2e"))]
     {
         use tauri_plugin_dialog::DialogExt;
-        app.dialog().file().set_title("探すフォルダを追加").blocking_pick_folder()?.into_path().ok()
+        app.dialog()
+            .file()
+            .set_title("探すフォルダを追加")
+            .blocking_pick_folder()?
+            .into_path()
+            .ok()
     }
 }
 
@@ -405,7 +454,8 @@ pub async fn add_search_folder(
         ));
     }
     // 選んだフォルダをその場で開き、その実体を記録する（あとで別の場所のフォルダに替わっても、中身を読まない）
-    let folder = SearchFolder::register(&path).map_err(|err| CommandError(format!("フォルダを追加できません: {err}")))?;
+    let folder = SearchFolder::register(&path)
+        .map_err(|err| CommandError(format!("フォルダを追加できません: {err}")))?;
     let db = state.db();
     let mut folders = db.load_search_folders()?;
     match overlap(&folders, &folder.path) {
@@ -475,8 +525,13 @@ pub fn rebuild_search_index(
     companion: State<'_, CompanionState>,
 ) -> CmdResult<IndexStatus> {
     let settings = crate::debug::load_settings(&app, &state.db())?;
-    let rebuilt = if settings.companion { companion.indexer.rebuild() } else { None };
-    let status = rebuilt.ok_or_else(|| CommandError("会議の相棒がオフのときは、索引を作り直せません".into()))?;
+    let rebuilt = if settings.companion {
+        companion.indexer.rebuild()
+    } else {
+        None
+    };
+    let status = rebuilt
+        .ok_or_else(|| CommandError("会議の相棒がオフのときは、索引を作り直せません".into()))?;
     // 過去のノートも、両方がオンなら入れ直す
     sync_notes(&app, &settings);
     Ok(status)

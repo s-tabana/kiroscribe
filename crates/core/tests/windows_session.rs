@@ -133,7 +133,10 @@ impl TestWindow {
                 ptr::null(),
             )
         };
-        assert!(!hwnd.is_null(), "CreateWindowExW が失敗しました ({class_name})");
+        assert!(
+            !hwnd.is_null(),
+            "CreateWindowExW が失敗しました ({class_name})"
+        );
 
         if simulate_tao_target {
             unsafe {
@@ -214,53 +217,49 @@ fn subclass_forwards_messages_preserves_return_values_and_cleans_up() {
     let window = TestWindow::create(&unique_class("single"), "main", Arc::clone(&trace), false);
     let guard_first = DropCounter(Arc::clone(&dropped));
     let trace_first = Arc::clone(&trace);
-    assert!(install_session_end_subclass(window.hwnd_isize(), move |phase, flags| {
-        let _ = &guard_first;
-        trace_first
-            .lock()
-            .unwrap()
-            .push(format!("cb1:{phase:?}:{:?}", flags.kind));
-    }));
+    assert!(install_session_end_subclass(
+        window.hwnd_isize(),
+        move |phase, flags| {
+            let _ = &guard_first;
+            trace_first
+                .lock()
+                .unwrap()
+                .push(format!("cb1:{phase:?}:{:?}", flags.kind));
+        }
+    ));
 
     // WM_QUERYENDSESSION: DefWindowProcW の既定戻り値 TRUE（1）を変えず、コールバック後に元プロシージャへ転送する
     let query_res = unsafe { SendMessageW(window.hwnd, WM_QUERYENDSESSION, 0, 0) };
-    assert_eq!(query_res, 1, "WM_QUERYENDSESSION の戻り値 TRUE を変えてはならない");
+    assert_eq!(
+        query_res, 1,
+        "WM_QUERYENDSESSION の戻り値 TRUE を変えてはならない"
+    );
 
     // WM_ENDSESSION (wParam = 0): 取り消し通知を観測し、元プロシージャへ転送する
-    let cancel_res = unsafe {
-        SendMessageW(
-            window.hwnd,
-            WM_ENDSESSION,
-            0,
-            0x0000_0001_u32 as isize,
-        )
-    };
+    let cancel_res =
+        unsafe { SendMessageW(window.hwnd, WM_ENDSESSION, 0, 0x0000_0001_u32 as isize) };
     assert_eq!(cancel_res, 0);
 
     // 同じウィンドウへ再登録すると、古いコールバックが解放され新しいコールバックへ差し替わる
     let guard_second = DropCounter(Arc::clone(&dropped));
     let trace_second = Arc::clone(&trace);
-    assert!(install_session_end_subclass(window.hwnd_isize(), move |phase, flags| {
-        let _ = &guard_second;
-        trace_second
-            .lock()
-            .unwrap()
-            .push(format!("cb2:{phase:?}:{:?}", flags.kind));
-    }));
+    assert!(install_session_end_subclass(
+        window.hwnd_isize(),
+        move |phase, flags| {
+            let _ = &guard_second;
+            trace_second
+                .lock()
+                .unwrap()
+                .push(format!("cb2:{phase:?}:{:?}", flags.kind));
+        }
+    ));
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         2,
         "再登録時に古いコールバックが解放されていない"
     );
 
-    let end_res = unsafe {
-        SendMessageW(
-            window.hwnd,
-            WM_ENDSESSION,
-            1,
-            0x8000_0000_u32 as isize,
-        )
-    };
+    let end_res = unsafe { SendMessageW(window.hwnd, WM_ENDSESSION, 1, 0x8000_0000_u32 as isize) };
     assert_eq!(end_res, 0);
 
     assert_eq!(
@@ -326,7 +325,10 @@ fn watcher_records_ending_before_event_target_exits_regardless_of_order() {
             1
         );
         // tao の隠しウィンドウへ WM_ENDSESSION が先に届き、ここで終了する想定（main には送らない）
-        assert_eq!(unsafe { SendMessageW(tao_window.hwnd, WM_ENDSESSION, 1, 0) }, 0);
+        assert_eq!(
+            unsafe { SendMessageW(tao_window.hwnd, WM_ENDSESSION, 1, 0) },
+            0
+        );
 
         assert_eq!(
             *trace.lock().unwrap(),
@@ -369,8 +371,14 @@ fn watcher_records_ending_before_event_target_exits_regardless_of_order() {
             unsafe { SendMessageW(tao_window.hwnd, WM_QUERYENDSESSION, 0, 0) },
             1
         );
-        assert_eq!(unsafe { SendMessageW(main_window.hwnd, WM_ENDSESSION, 1, 0) }, 0);
-        assert_eq!(unsafe { SendMessageW(tao_window.hwnd, WM_ENDSESSION, 1, 0) }, 0);
+        assert_eq!(
+            unsafe { SendMessageW(main_window.hwnd, WM_ENDSESSION, 1, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { SendMessageW(tao_window.hwnd, WM_ENDSESSION, 1, 0) },
+            0
+        );
 
         assert_eq!(
             *trace.lock().unwrap(),
@@ -465,8 +473,12 @@ fn watcher_finds_tao_class_and_falls_back_to_current_module_windows() {
             Arc::clone(&trace),
             true,
         );
-        let main_window =
-            TestWindow::create(&unique_class("fallback_main"), "main", Arc::clone(&trace), false);
+        let main_window = TestWindow::create(
+            &unique_class("fallback_main"),
+            "main",
+            Arc::clone(&trace),
+            false,
+        );
 
         let targets =
             collect_session_end_targets(Some(main_window.hwnd_isize()), "NoSuchEventTargetClass");
@@ -475,11 +487,16 @@ fn watcher_finds_tao_class_and_falls_back_to_current_module_windows() {
 
         let recorded = Arc::new(Mutex::new(Vec::<(SessionEndPhase, SessionEndKind)>::new()));
         let recorded_cb = Arc::clone(&recorded);
-        assert!(install_session_end_subclasses(&targets, move |phase, flags| {
-            recorded_cb.lock().unwrap().push((phase, flags.kind));
-        }) >= 2);
+        assert!(
+            install_session_end_subclasses(&targets, move |phase, flags| {
+                recorded_cb.lock().unwrap().push((phase, flags.kind));
+            }) >= 2
+        );
 
-        assert_eq!(unsafe { SendMessageW(renamed_target.hwnd, WM_ENDSESSION, 1, 0) }, 0);
+        assert_eq!(
+            unsafe { SendMessageW(renamed_target.hwnd, WM_ENDSESSION, 1, 0) },
+            0
+        );
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![(SessionEndPhase::Ending, SessionEndKind::Shutdown)]

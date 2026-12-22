@@ -14,7 +14,23 @@ const SCHEMES: [&str; 2] = ["https://", "http://"];
 fn ends_url(c: char) -> bool {
     if matches!(
         c,
-        '（' | '）' | '［' | '］' | '｛' | '｝' | '「' | '」' | '『' | '』' | '【' | '】' | '〈' | '〉' | '《' | '》' | '〔' | '〕'
+        '（' | '）'
+            | '［'
+            | '］'
+            | '｛'
+            | '｝'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '〈'
+            | '〉'
+            | '《'
+            | '》'
+            | '〔'
+            | '〕'
     ) {
         return true;
     }
@@ -27,7 +43,10 @@ fn scheme_at(chars: &[char], at: usize) -> Option<usize> {
     SCHEMES.iter().find_map(|scheme| {
         let len = scheme.chars().count();
         let head = chars.get(at..at + len)?;
-        head.iter().zip(scheme.chars()).all(|(&c, s)| fold(c) == s).then_some(len)
+        head.iter()
+            .zip(scheme.chars())
+            .all(|(&c, s)| fold(c) == s)
+            .then_some(len)
     })
 }
 
@@ -55,7 +74,10 @@ pub fn query_spans(chars: &[char]) -> Vec<(usize, usize)> {
 
 /// `chars[from..to]` から、送らない範囲を除いた文字列。
 pub fn without_spans(chars: &[char], from: usize, to: usize, spans: &[(usize, usize)]) -> String {
-    (from..to).filter(|&i| !spans.iter().any(|&(s, e)| s <= i && i < e)).map(|i| chars[i]).collect()
+    (from..to)
+        .filter(|&i| !spans.iter().any(|&(s, e)| s <= i && i < e))
+        .map(|i| chars[i])
+        .collect()
 }
 
 /// 文の中の URL から、クエリとフラグメントを除く。
@@ -72,12 +94,30 @@ mod tests {
     // [CMP-043]
     #[test]
     fn queries_are_found_regardless_of_case_and_width() {
-        assert_eq!(strip_queries("見て https://a.example.com/x?y=1#z と http://b.example.com/p#frag。"), "見て https://a.example.com/x と http://b.example.com/p");
-        assert_eq!(strip_queries("HTTPS://A.example.com/x?token=1 と Http://b/c#d"), "HTTPS://A.example.com/x と Http://b/c");
-        assert_eq!(strip_queries("ｈｔｔｐｓ：／／ａ．ｊｐ／ｘ？ｔｏｋｅｎ＝１ を見る"), "ｈｔｔｐｓ：／／ａ．ｊｐ／ｘ を見る");
-        assert_eq!(strip_queries("URL なし。?や#は残す"), "URL なし。?や#は残す");
-        assert_eq!(strip_queries("（https://a.jp/x?k=1）"), "（https://a.jp/x）");
-        assert_eq!(strip_queries("「https://a.jp/x#y」を開く"), "「https://a.jp/x」を開く");
+        assert_eq!(
+            strip_queries("見て https://a.example.com/x?y=1#z と http://b.example.com/p#frag。"),
+            "見て https://a.example.com/x と http://b.example.com/p"
+        );
+        assert_eq!(
+            strip_queries("HTTPS://A.example.com/x?token=1 と Http://b/c#d"),
+            "HTTPS://A.example.com/x と Http://b/c"
+        );
+        assert_eq!(
+            strip_queries("ｈｔｔｐｓ：／／ａ．ｊｐ／ｘ？ｔｏｋｅｎ＝１ を見る"),
+            "ｈｔｔｐｓ：／／ａ．ｊｐ／ｘ を見る"
+        );
+        assert_eq!(
+            strip_queries("URL なし。?や#は残す"),
+            "URL なし。?や#は残す"
+        );
+        assert_eq!(
+            strip_queries("（https://a.jp/x?k=1）"),
+            "（https://a.jp/x）"
+        );
+        assert_eq!(
+            strip_queries("「https://a.jp/x#y」を開く"),
+            "「https://a.jp/x」を開く"
+        );
         assert_eq!(strip_queries("<https://a.jp/x#y>"), "<https://a.jp/x>");
     }
 
@@ -86,12 +126,31 @@ mod tests {
     // [CMP-043]
     #[test]
     fn queries_after_non_ascii_or_apostrophes_are_dropped() {
-        assert_eq!(strip_queries("https://example.test/資料?token=EXAMPLE"), "https://example.test/資料");
-        assert_eq!(strip_queries("https://example.test/x?q=東京&token=EXAMPLE を見る"), "https://example.test/x を見る");
-        assert_eq!(strip_queries("https://example.test/x?q=it's&token=EXAMPLE"), "https://example.test/x");
-        assert_eq!(strip_queries("https://example.test/x?k=1を見る。次も"), "https://example.test/x");
-        assert_eq!(strip_queries("https://example.test/議事録#token=EXAMPLE、以上"), "https://example.test/議事録");
-        for text in ["https://example.test/資料?token=EXAMPLE", "x https://example.test/a?q=日本&token=EXAMPLE。", "https://example.test/x?q=it's&token=EXAMPLE"] {
+        assert_eq!(
+            strip_queries("https://example.test/資料?token=EXAMPLE"),
+            "https://example.test/資料"
+        );
+        assert_eq!(
+            strip_queries("https://example.test/x?q=東京&token=EXAMPLE を見る"),
+            "https://example.test/x を見る"
+        );
+        assert_eq!(
+            strip_queries("https://example.test/x?q=it's&token=EXAMPLE"),
+            "https://example.test/x"
+        );
+        assert_eq!(
+            strip_queries("https://example.test/x?k=1を見る。次も"),
+            "https://example.test/x"
+        );
+        assert_eq!(
+            strip_queries("https://example.test/議事録#token=EXAMPLE、以上"),
+            "https://example.test/議事録"
+        );
+        for text in [
+            "https://example.test/資料?token=EXAMPLE",
+            "x https://example.test/a?q=日本&token=EXAMPLE。",
+            "https://example.test/x?q=it's&token=EXAMPLE",
+        ] {
             assert!(!strip_queries(text).contains("EXAMPLE"), "{text}");
         }
     }

@@ -58,7 +58,11 @@ fn speechlike(seconds: f32) -> Vec<f32> {
     (0..(RATE as f32 * seconds) as usize)
         .map(|i| {
             let s = 0.25 * (2.0 * std::f32::consts::PI * 180.0 * i as f32 / RATE as f32).sin();
-            if (i as u64 * 1000 / RATE as u64) % 300 < 200 { s } else { s * 0.02 }
+            if (i as u64 * 1000 / RATE as u64) % 300 < 200 {
+                s
+            } else {
+                s * 0.02
+            }
         })
         .collect()
 }
@@ -106,7 +110,12 @@ async fn audio_flows_through_to_transcripts() {
         base_delay: std::time::Duration::from_millis(5),
         max_delay: std::time::Duration::from_millis(10),
     };
-    let worker = tokio::spawn(run_transcription_worker(job_rx, transcriber, sink.clone(), policy));
+    let worker = tokio::spawn(run_transcription_worker(
+        job_rx,
+        transcriber,
+        sink.clone(),
+        policy,
+    ));
 
     // 実際のデバイスと同じく 10ms ごとに届く音声: 無音1s・発話2s・無音1.5s・発話1.5s
     let mut audio = vec![0.0; RATE as usize];
@@ -130,15 +139,27 @@ async fn audio_flows_through_to_transcripts() {
     worker.await.unwrap();
 
     let transcripts = sink.transcripts.lock().unwrap().clone();
-    assert!(sink.errors.lock().unwrap().is_empty(), "{:?}", sink.errors.lock().unwrap());
+    assert!(
+        sink.errors.lock().unwrap().is_empty(),
+        "{:?}",
+        sink.errors.lock().unwrap()
+    );
     assert_eq!(transcripts.len(), 2, "{transcripts:?}");
     // 1 件目は 500 のあと再試行で成功している
     assert_eq!(transcripts[0].3, "文1。");
     assert_eq!(transcripts[1].3, "文2。");
     assert!(transcripts.iter().all(|t| t.0 == Speaker::Them));
     // 実時間に沿った時刻（2 件目は約 4.5 秒後に始まる。語頭の余白 0.3 秒を含む）
-    assert!((transcripts[0].1 - (T0 + 700)).abs() < 150, "{}", transcripts[0].1 - T0);
-    assert!((transcripts[1].1 - (T0 + 4_200)).abs() < 150, "{}", transcripts[1].1 - T0);
+    assert!(
+        (transcripts[0].1 - (T0 + 700)).abs() < 150,
+        "{}",
+        transcripts[0].1 - T0
+    );
+    assert!(
+        (transcripts[1].1 - (T0 + 4_200)).abs() < 150,
+        "{}",
+        transcripts[1].1 - T0
+    );
     assert!(transcripts[0].2 < transcripts[1].1);
 
     let requests = requests::expect_posts(&server, "/audio/transcriptions").await;

@@ -65,7 +65,8 @@ pub fn speechlike(sample_rate: u32, ms: u32) -> Vec<f32> {
     let count = sample_rate as u64 * ms as u64 / 1000;
     (0..count)
         .map(|i| {
-            let s = 0.25 * (2.0 * std::f32::consts::PI * 180.0 * i as f32 / sample_rate as f32).sin();
+            let s =
+                0.25 * (2.0 * std::f32::consts::PI * 180.0 * i as f32 / sample_rate as f32).sin();
             if (i * 1000 / sample_rate as u64) % 300 < 200 {
                 s
             } else {
@@ -98,7 +99,11 @@ struct Signal {
 
 impl Signal {
     fn load(source: &Source, speaker: Speaker) -> Result<Self> {
-        let lead_ms = if speaker == Speaker::Them { THEM_DELAY_MS } else { 0 };
+        let lead_ms = if speaker == Speaker::Them {
+            THEM_DELAY_MS
+        } else {
+            0
+        };
         let (sample_rate, body, looped) = match source {
             Source::Speech => (SYNTH_RATE, speech_period(SYNTH_RATE), true),
             Source::Silence => (SYNTH_RATE, Vec::new(), false),
@@ -142,7 +147,8 @@ pub fn decode_wav(bytes: &[u8]) -> std::result::Result<(u32, Vec<f32>), String> 
         return Err("WAV ファイルではありません".into());
     }
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-    let u32_at = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let u32_at =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
 
     let mut format: Option<(usize, u32)> = None; // (チャンネル数, サンプルレート)
     let mut at = 12;
@@ -165,7 +171,8 @@ pub fn decode_wav(bytes: &[u8]) -> std::result::Result<(u32, Vec<f32>), String> 
                 format = Some((channels as usize, u32_at(body + 4)));
             }
             b"data" => {
-                let (channels, sample_rate) = format.ok_or("data チャンクの前に fmt チャンクがありません")?;
+                let (channels, sample_rate) =
+                    format.ok_or("data チャンクの前に fmt チャンクがありません")?;
                 let samples = bytes[body..end]
                     .chunks_exact(2 * channels)
                     .map(|frame| {
@@ -187,9 +194,12 @@ pub fn decode_wav(bytes: &[u8]) -> std::result::Result<(u32, Vec<f32>), String> 
 }
 
 fn read_wav(path: &Path) -> Result<(u32, Vec<f32>)> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display())))?;
-    decode_wav(&bytes).map_err(|err| CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display())))
+    let bytes = std::fs::read(path).map_err(|err| {
+        CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display()))
+    })?;
+    decode_wav(&bytes).map_err(|err| {
+        CoreError::audio(format!("模擬の音声 {} を読めません: {err}", path.display()))
+    })
 }
 
 /// 動いている模擬の取り込み。破棄すると止まり、音声の送信側も閉じる（実際のデバイスの `cpal::Stream` と同じ）。
@@ -235,8 +245,12 @@ fn source_for(speaker: Speaker) -> Result<Source> {
         Speaker::Me => audio.mic.as_deref(),
         Speaker::Them => audio.system.as_deref(),
     };
-    spec.map(parse_source)
-        .ok_or_else(|| CoreError::audio(format!("{}の模擬の音声が指定されていません", speaker.label())))
+    spec.map(parse_source).ok_or_else(|| {
+        CoreError::audio(format!(
+            "{}の模擬の音声が指定されていません",
+            speaker.label()
+        ))
+    })
 }
 
 /// 作業フォルダにこのファイルがあるあいだは、マイクを開けなかったことにする（中身が理由の文）。
@@ -292,7 +306,10 @@ mod tests {
     fn source_names() {
         assert_eq!(parse_source("speech"), Source::Speech);
         assert_eq!(parse_source(" silence "), Source::Silence);
-        assert_eq!(parse_source("/tmp/a.wav"), Source::Wav(PathBuf::from("/tmp/a.wav")));
+        assert_eq!(
+            parse_source("/tmp/a.wav"),
+            Source::Wav(PathBuf::from("/tmp/a.wav"))
+        );
     }
 
     /// 合成音は、製品の区切りの設定で 1 周期につき 1 つの発話として切り出される
@@ -309,11 +326,18 @@ mod tests {
         }
         assert_eq!(chunks.len(), 3, "3 周期で 3 つの発話");
         for chunk in &chunks {
-            assert!(chunk.speech_ms >= 1_000, "発話の長さ: {} ms", chunk.speech_ms);
+            assert!(
+                chunk.speech_ms >= 1_000,
+                "発話の長さ: {} ms",
+                chunk.speech_ms
+            );
         }
         // 1 つ目は、最初の発話が終わって区切りの無音（0.7 秒）がたった時点で確定している
         let first_end_ms = chunks[0].end_sample() * 1000 / TARGET_SAMPLE_RATE as u64;
-        assert!(first_end_ms <= (SPEECH_LEAD_MS + SPEECH_TALK_MS + 700) as u64, "{first_end_ms}");
+        assert!(
+            first_end_ms <= (SPEECH_LEAD_MS + SPEECH_TALK_MS + 700) as u64,
+            "{first_end_ms}"
+        );
     }
 
     #[test]
@@ -403,10 +427,17 @@ mod tests {
         drop(capture);
 
         let frames: Vec<AudioFrame> = rx.iter().collect(); // 送信側が閉じているので終わる
-        assert!((15..=30).contains(&frames.len()), "約 0.25 秒ぶん: {}", frames.len());
+        assert!(
+            (15..=30).contains(&frames.len()),
+            "約 0.25 秒ぶん: {}",
+            frames.len()
+        );
         assert!(frames.iter().all(|f| f.samples.len() == 160));
         for pair in frames.windows(2) {
-            assert_eq!(pair[1].captured_at.since(pair[0].captured_at), FRAME_MS as i64);
+            assert_eq!(
+                pair[1].captured_at.since(pair[0].captured_at),
+                FRAME_MS as i64
+            );
         }
         assert!((frames[0].captured_at.since(before) - FRAME_MS as i64).abs() < 100);
     }

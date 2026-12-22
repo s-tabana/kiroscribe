@@ -10,7 +10,8 @@ use kiroscribe_core::time::Moment;
 use tauri::Manager;
 
 use crate::background::{
-    notify, popup_note_title, popup_recording_stopped, show_popup, withdraw_confirm_end, PopupPayload,
+    notify, popup_note_title, popup_recording_stopped, show_popup, withdraw_confirm_end,
+    PopupPayload,
 };
 use crate::error::CmdResult;
 use crate::meeting_watch::MeetingState;
@@ -60,9 +61,15 @@ pub(crate) async fn tick_with_clock(app: &AppHandle, clock: impl FnOnce() -> Mom
                 title: note_title(app, &step.note_id),
             },
         ),
-        CheckAction::Withdraw => withdraw_confirm_end(app, &step.note_id, step.auto.map(MeetingApp::label)),
+        CheckAction::Withdraw => {
+            withdraw_confirm_end(app, &step.note_id, step.auto.map(MeetingApp::label))
+        }
     };
-    let Some((step, taken)) = app.state::<RecorderState>().check(meeting_detected, clock, on_step, app).await else {
+    let Some((step, taken)) = app
+        .state::<RecorderState>()
+        .check(meeting_detected, clock, on_step, app)
+        .await
+    else {
         return;
     };
     crate::debug::record(
@@ -120,10 +127,17 @@ pub fn unanswered_message(title: &str) -> String {
 /// `keep` なら録音を続け（次に確かめるのは 30 分後）、そうでなければ止めて保存する。
 /// その確認がもう有効でなければ（答えがなく止めた・ほかで止めた・取り下げた・同じノートで録音し直した）、録音には触れない。
 #[tauri::command]
-pub async fn answer_recording_check(app: AppHandle, note_id: String, deadline: i64, keep: bool) -> CmdResult<()> {
+pub async fn answer_recording_check(
+    app: AppHandle,
+    note_id: String,
+    deadline: i64,
+    keep: bool,
+) -> CmdResult<()> {
     let recorder = app.state::<RecorderState>();
     let answer = if keep {
-        let withdraw = |auto: Option<MeetingApp>| withdraw_confirm_end(&app, &note_id, auto.map(MeetingApp::label));
+        let withdraw = |auto: Option<MeetingApp>| {
+            withdraw_confirm_end(&app, &note_id, auto.map(MeetingApp::label))
+        };
         crate::debug::record(
             &app,
             LogEvent::RecordingCheckAnswered {

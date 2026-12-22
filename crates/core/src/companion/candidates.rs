@@ -73,7 +73,10 @@ impl Candidate {
         if self.no_content {
             return None;
         }
-        self.sent_excerpt.as_deref().or(self.excerpt.as_deref()).map(strip_url_queries)
+        self.sent_excerpt
+            .as_deref()
+            .or(self.excerpt.as_deref())
+            .map(strip_url_queries)
     }
 
     /// AI に送る題名（中の URL は整える）。
@@ -103,10 +106,17 @@ pub fn strip_url_queries(text: &str) -> String {
 
 /// AI に送るローカルのフォルダの資料の場所: 追加したフォルダの名前と、そこからの相対のパス。
 pub fn folder_send_location(folder: &Path, path: &Path) -> String {
-    let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     let relative = path.strip_prefix(folder).unwrap_or(path);
     let mut parts = vec![name];
-    parts.extend(relative.components().map(|c| c.as_os_str().to_string_lossy().to_string()));
+    parts.extend(
+        relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string()),
+    );
     parts.retain(|p| !p.is_empty());
     parts.join(std::path::MAIN_SEPARATOR_STR)
 }
@@ -130,19 +140,27 @@ pub fn note_date_label(created_at: i64) -> String {
 
 /// 過去のノートの場所（「ノート「<題名>」 <作成日時>」）。
 pub fn note_location(title: &str, created_at: i64) -> String {
-    let title = if title.trim().is_empty() { "無題" } else { title.trim() };
+    let title = if title.trim().is_empty() {
+        "無題"
+    } else {
+        title.trim()
+    };
     format!("ノート「{title}」 {}", note_date_label(created_at))
 }
 
 /// 記号と空白を除いて正規化した文字列（題名の似かたを比べるため）。
 fn plain(text: &str) -> Vec<char> {
-    normalize(text).chars().filter(|c| c.is_alphanumeric()).collect()
+    normalize(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-012）と同じ。
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let grams = |chars: &[char]| -> std::collections::HashSet<(char, char)> {
-        let mut set: std::collections::HashSet<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+        let mut set: std::collections::HashSet<(char, char)> =
+            chars.windows(2).map(|w| (w[0], w[1])).collect();
         if chars.len() == 1 {
             set.insert((chars[0], '\0'));
         }
@@ -212,10 +230,25 @@ fn note_tier(hit: &NoteHit, period: Option<Period>, current: Option<&CurrentNote
 pub type RankKey = (u8, i64, usize, bool, i64);
 
 /// 過去のノートの並びの鍵。「前回」で上げたノートは、同じ段の中を新しい順にする（IDX-018）。
-pub fn note_key(hit: &NoteHit, period: Option<Period>, current: Option<&CurrentNote>, now: i64) -> RankKey {
+pub fn note_key(
+    hit: &NoteHit,
+    period: Option<Period>,
+    current: Option<&CurrentNote>,
+    now: i64,
+) -> RankKey {
     let tier = note_tier(hit, period, current, now);
-    let previous = if tier > 0 && period == Some(Period::Previous) { hit.created_at } else { 0 };
-    (tier, previous, hit.matched_terms, hit.in_title, hit.created_at)
+    let previous = if tier > 0 && period == Some(Period::Previous) {
+        hit.created_at
+    } else {
+        0
+    };
+    (
+        tier,
+        previous,
+        hit.matched_terms,
+        hit.in_title,
+        hit.created_at,
+    )
 }
 
 /// 検索語で、オンにしてある探し先を同時に探し、上位 8 件までの候補にする。
@@ -230,7 +263,9 @@ pub fn search(
     now: i64,
 ) -> Vec<Candidate> {
     let exclude = current.map(|note| note.id.as_str());
-    let (hits, note_hits) = indexer.search_by(terms, exclude, MAX_CANDIDATES, |hit| note_key(hit, period, current, now));
+    let (hits, note_hits) = indexer.search_by(terms, exclude, MAX_CANDIDATES, |hit| {
+        note_key(hit, period, current, now)
+    });
     merge(hits, note_hits, folders, period, current, now)
 }
 
@@ -281,7 +316,11 @@ pub fn merge(
             key,
             candidate: Candidate {
                 kind: SourceKind::Note,
-                title: if hit.title.trim().is_empty() { "無題".into() } else { hit.title.clone() },
+                title: if hit.title.trim().is_empty() {
+                    "無題".into()
+                } else {
+                    hit.title.clone()
+                },
                 send_location: location.clone(),
                 location,
                 excerpt: hit.excerpt.as_ref().map(|(_, text)| text.clone()),
@@ -295,7 +334,11 @@ pub fn merge(
     }
     // 並べ替えは安定なので、同じ順位どうしは、探し先ごとの並びのまま
     ranked.sort_by(|a, b| b.key.cmp(&a.key));
-    ranked.into_iter().take(MAX_CANDIDATES).map(|r| r.candidate).collect()
+    ranked
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .map(|r| r.candidate)
+        .collect()
 }
 
 #[cfg(test)]
@@ -304,7 +347,10 @@ mod tests {
     use std::path::PathBuf;
 
     fn ms(y: i32, m: u32, d: u32, h: u32) -> i64 {
-        Local.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap().timestamp_millis()
+        Local
+            .with_ymd_and_hms(y, m, d, h, 0, 0)
+            .unwrap()
+            .timestamp_millis()
     }
 
     fn note_hit(id: &str, title: &str, created_at: i64, matched: usize) -> NoteHit {
@@ -312,7 +358,10 @@ mod tests {
             note_id: id.into(),
             title: title.into(),
             created_at,
-            excerpt: Some((crate::search::store::NotePart::Minutes, format!("{title}の議事録"))),
+            excerpt: Some((
+                crate::search::store::NotePart::Minutes,
+                format!("{title}の議事録"),
+            )),
             send_excerpt: None,
             matched_terms: matched,
             in_title: false,
@@ -343,27 +392,60 @@ mod tests {
             format!("共有資料{sep}経理{sep}経費精算.docx")
         );
         assert_eq!(
-            strip_url_queries("見て https://a.example.com/x?y=1#z と HTTP://b.example.com/p#frag。"),
+            strip_url_queries(
+                "見て https://a.example.com/x?y=1#z と HTTP://b.example.com/p#frag。"
+            ),
             "見て https://a.example.com/x と HTTP://b.example.com/p"
         );
         assert_eq!(strip_url_queries("URL なし"), "URL なし");
 
-        let candidates = merge(vec![folder_hit("/home/u/共有資料/経理/経費精算.docx", 1)], vec![], &listed(false), None, None, 0);
+        let candidates = merge(
+            vec![folder_hit("/home/u/共有資料/経理/経費精算.docx", 1)],
+            vec![],
+            &listed(false),
+            None,
+            None,
+            0,
+        );
         let c = &candidates[0];
-        assert!(!c.send_location.contains("/home/u"), "フルパスは送らない: {}", c.send_location);
-        assert_eq!(c.location, "/home/u/共有資料/経理/経費精算.docx", "画面の表示・開くには保存した場所を使う");
-        assert_eq!(c.send_excerpt().unwrap(), "申請は https://wiki.example.com/page を見る");
-        assert!(c.excerpt.as_ref().unwrap().contains("token=x"), "保存する抜粋はそのまま");
+        assert!(
+            !c.send_location.contains("/home/u"),
+            "フルパスは送らない: {}",
+            c.send_location
+        );
+        assert_eq!(
+            c.location, "/home/u/共有資料/経理/経費精算.docx",
+            "画面の表示・開くには保存した場所を使う"
+        );
+        assert_eq!(
+            c.send_excerpt().unwrap(),
+            "申請は https://wiki.example.com/page を見る"
+        );
+        assert!(
+            c.excerpt.as_ref().unwrap().contains("token=x"),
+            "保存する抜粋はそのまま"
+        );
     }
 
     fn listed(no_content: bool) -> Vec<SearchFolder> {
-        vec![SearchFolder { path: "/home/u/共有資料".into(), no_content, place: None }]
+        vec![SearchFolder {
+            path: "/home/u/共有資料".into(),
+            no_content,
+            place: None,
+        }]
     }
 
     // [CMP-013][IDX-034]
     #[test]
     fn no_content_folders_send_no_excerpt() {
-        let candidates = merge(vec![folder_hit("/home/u/共有資料/a.docx", 1)], vec![], &listed(true), None, None, 0);
+        let candidates = merge(
+            vec![folder_hit("/home/u/共有資料/a.docx", 1)],
+            vec![],
+            &listed(true),
+            None,
+            None,
+            0,
+        );
         assert!(candidates[0].no_content);
         assert_eq!(candidates[0].send_excerpt(), None);
         assert!(candidates[0].excerpt.is_some(), "画面には抜粋を出す");
@@ -373,10 +455,29 @@ mod tests {
     // [CMP-012][IDX-010][IDX-034]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
-        let candidates = merge(vec![folder_hit("/home/u/共有資料/a.docx", 1)], vec![], &[], None, None, 0);
+        let candidates = merge(
+            vec![folder_hit("/home/u/共有資料/a.docx", 1)],
+            vec![],
+            &[],
+            None,
+            None,
+            0,
+        );
         assert!(candidates.is_empty());
-        let other = vec![SearchFolder { path: "/home/u/別".into(), no_content: false, place: None }];
-        assert!(merge(vec![folder_hit("/home/u/共有資料/a.docx", 1)], vec![], &other, None, None, 0).is_empty());
+        let other = vec![SearchFolder {
+            path: "/home/u/別".into(),
+            no_content: false,
+            place: None,
+        }];
+        assert!(merge(
+            vec![folder_hit("/home/u/共有資料/a.docx", 1)],
+            vec![],
+            &other,
+            None,
+            None,
+            0
+        )
+        .is_empty());
     }
 
     /// 送るのは、抜粋の元の本文で URL を見つけて整えたもの。題名と場所の中の URL も整える。
@@ -384,52 +485,102 @@ mod tests {
     #[test]
     fn every_field_to_send_drops_url_queries() {
         let mut hit = note_hit("n", "https://Docs.example.com/d?usp=sharing の確認", 1, 1);
-        hit.excerpt = Some((crate::search::store::NotePart::Memo, "ken=abc https://x.example.com/y".into()));
+        hit.excerpt = Some((
+            crate::search::store::NotePart::Memo,
+            "ken=abc https://x.example.com/y".into(),
+        ));
         hit.send_excerpt = Some("https://x.example.com/y".into());
         let c = &merge(vec![], vec![hit], &[], None, None, 0)[0];
-        assert_eq!(c.send_excerpt().as_deref(), Some("https://x.example.com/y"), "切れた URL の残りも送らない");
+        assert_eq!(
+            c.send_excerpt().as_deref(),
+            Some("https://x.example.com/y"),
+            "切れた URL の残りも送らない"
+        );
         assert_eq!(c.send_title(), "https://Docs.example.com/d の確認");
-        assert!(!c.send_place().contains("usp=sharing"), "{}", c.send_place());
+        assert!(
+            !c.send_place().contains("usp=sharing"),
+            "{}",
+            c.send_place()
+        );
     }
 
     // [CMP-012]
     #[test]
     fn merges_sources_into_the_top_eight() {
-        let hits: Vec<Hit> = (0..6).map(|i| folder_hit(&format!("/home/u/共有資料/{i}.docx"), 1)).collect();
-        let notes: Vec<NoteHit> = (0..6).map(|i| note_hit(&format!("n{i}"), "定例", i, if i == 5 { 2 } else { 1 })).collect();
+        let hits: Vec<Hit> = (0..6)
+            .map(|i| folder_hit(&format!("/home/u/共有資料/{i}.docx"), 1))
+            .collect();
+        let notes: Vec<NoteHit> = (0..6)
+            .map(|i| note_hit(&format!("n{i}"), "定例", i, if i == 5 { 2 } else { 1 }))
+            .collect();
         let candidates = merge(hits, notes, &listed(false), None, None, 0);
         assert_eq!(candidates.len(), MAX_CANDIDATES);
-        assert_eq!(candidates[0].note_id.as_deref(), Some("n5"), "一致した検索語の多いものが上");
-        assert!(candidates.iter().any(|c| c.kind == SourceKind::Folder) && candidates.iter().any(|c| c.kind == SourceKind::Note));
-        let note = candidates.iter().find(|c| c.kind == SourceKind::Note).unwrap();
+        assert_eq!(
+            candidates[0].note_id.as_deref(),
+            Some("n5"),
+            "一致した検索語の多いものが上"
+        );
+        assert!(
+            candidates.iter().any(|c| c.kind == SourceKind::Folder)
+                && candidates.iter().any(|c| c.kind == SourceKind::Note)
+        );
+        let note = candidates
+            .iter()
+            .find(|c| c.kind == SourceKind::Note)
+            .unwrap();
         assert_eq!(note.part, Some("議事録"));
-        assert!(note.location.starts_with("ノート「定例」 "), "{}", note.location);
+        assert!(
+            note.location.starts_with("ノート「定例」 "),
+            "{}",
+            note.location
+        );
     }
 
     // [IDX-018]
     #[test]
     fn previous_meeting_prefers_earlier_notes_with_a_similar_title() {
-        let current = CurrentNote { id: "now".into(), title: "週次定例（11月27日）".into(), created_at: ms(2026, 11, 27, 10) };
+        let current = CurrentNote {
+            id: "now".into(),
+            title: "週次定例（11月27日）".into(),
+            created_at: ms(2026, 11, 27, 10),
+        };
         let notes = vec![
             note_hit("later", "週次定例（12月）", ms(2026, 11, 28, 10), 1),
             note_hit("other", "採用面談", ms(2026, 11, 26, 10), 1),
             note_hit("similar", "週次定例（11月20日）", ms(2026, 11, 20, 10), 1),
             note_hit("older", "予算", ms(2026, 11, 1, 10), 1),
         ];
-        let ids: Vec<String> = merge(vec![], notes, &[], Some(Period::Previous), Some(&current), ms(2026, 11, 27, 11))
-            .into_iter()
-            .map(|c| c.note_id.unwrap())
-            .collect();
+        let ids: Vec<String> = merge(
+            vec![],
+            notes,
+            &[],
+            Some(Period::Previous),
+            Some(&current),
+            ms(2026, 11, 27, 11),
+        )
+        .into_iter()
+        .map(|c| c.note_id.unwrap())
+        .collect();
         assert_eq!(ids, ["similar", "other", "older", "later"]);
         assert!(title_similarity("週次定例（11月27日）", "週次定例（11月20日）") >= 0.5);
         assert!(title_similarity("週次定例", "採用面談") < 0.5);
 
         // 「前回」で上げたノートは、同じ段の中を、一致した語の数ではなく新しい順にする
-        let notes = vec![note_hit("old-many", "採用面談", ms(2026, 11, 1, 10), 3), note_hit("new-few", "予算", ms(2026, 11, 26, 10), 1)];
-        let ids: Vec<String> = merge(vec![], notes, &[], Some(Period::Previous), Some(&current), ms(2026, 11, 27, 11))
-            .into_iter()
-            .map(|c| c.note_id.unwrap())
-            .collect();
+        let notes = vec![
+            note_hit("old-many", "採用面談", ms(2026, 11, 1, 10), 3),
+            note_hit("new-few", "予算", ms(2026, 11, 26, 10), 1),
+        ];
+        let ids: Vec<String> = merge(
+            vec![],
+            notes,
+            &[],
+            Some(Period::Previous),
+            Some(&current),
+            ms(2026, 11, 27, 11),
+        )
+        .into_iter()
+        .map(|c| c.note_id.unwrap())
+        .collect();
         assert_eq!(ids, ["new-few", "old-many"]);
     }
 
@@ -438,8 +589,14 @@ mod tests {
     fn last_week_and_last_month_prefer_notes_in_that_period() {
         // 2026-11-27 は金曜日。先週は 11/16（月）〜 11/22（日）、先月は 10 月
         let now = ms(2026, 11, 27, 12);
-        assert_eq!(period_range(Period::LastWeek, now), Some((ms(2026, 11, 16, 0), ms(2026, 11, 23, 0))));
-        assert_eq!(period_range(Period::LastMonth, now), Some((ms(2026, 10, 1, 0), ms(2026, 11, 1, 0))));
+        assert_eq!(
+            period_range(Period::LastWeek, now),
+            Some((ms(2026, 11, 16, 0), ms(2026, 11, 23, 0)))
+        );
+        assert_eq!(
+            period_range(Period::LastMonth, now),
+            Some((ms(2026, 10, 1, 0), ms(2026, 11, 1, 0)))
+        );
         let notes = || {
             vec![
                 note_hit("this-week", "a", ms(2026, 11, 24, 10), 1),
@@ -447,16 +604,33 @@ mod tests {
                 note_hit("last-month", "c", ms(2026, 10, 15, 10), 1),
             ]
         };
-        let first = |period| merge(vec![], notes(), &[], Some(period), None, now)[0].note_id.clone().unwrap();
+        let first = |period| {
+            merge(vec![], notes(), &[], Some(period), None, now)[0]
+                .note_id
+                .clone()
+                .unwrap()
+        };
         assert_eq!(first(Period::LastWeek), "last-week");
         assert_eq!(first(Period::LastMonth), "last-month");
-        assert_eq!(merge(vec![], notes(), &[], None, None, now)[0].note_id.as_deref(), Some("this-week"), "手がかりがなければ新しい順");
+        assert_eq!(
+            merge(vec![], notes(), &[], None, None, now)[0]
+                .note_id
+                .as_deref(),
+            Some("this-week"),
+            "手がかりがなければ新しい順"
+        );
     }
 
     // [IDX-019]
     #[test]
     fn note_date_label_matches_the_note_header() {
-        assert_eq!(note_date_label(ms(2026, 11, 20, 15) + 4 * 60_000), "2026年11月20日（金） 15:04");
-        assert_eq!(note_location("", ms(2026, 11, 20, 15)), "ノート「無題」 2026年11月20日（金） 15:00");
+        assert_eq!(
+            note_date_label(ms(2026, 11, 20, 15) + 4 * 60_000),
+            "2026年11月20日（金） 15:04"
+        );
+        assert_eq!(
+            note_location("", ms(2026, 11, 20, 15)),
+            "ノート「無題」 2026年11月20日（金） 15:00"
+        );
     }
 }

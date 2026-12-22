@@ -51,9 +51,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: システムの依存関係
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev
+        timeout-minutes: 20
+        run: bash scripts/apt-install.sh libasound2-dev
 
       # 依存関係のビルド（外部のコードが走る）は、資格情報を渡さずに済ませておく
       - name: ビルド

@@ -409,9 +409,8 @@ fn open_capture(
     let pipeline_rate = target_rate.unwrap_or(sample_rate);
     let (fault_tx, fault_rx) = channel();
     let frames = frames.clone();
-    let stream =
-        build_stream(device, config, frames, speaker, fault_tx, pipeline_rate)
-            .map_err(|err| device_error(speaker, open_op, &err))?;
+    let stream = build_stream(device, config, frames, speaker, fault_tx, pipeline_rate)
+        .map_err(|err| device_error(speaker, open_op, &err))?;
     stream
         .play()
         .map_err(|err| device_error(speaker, start_op, &err))?;
@@ -628,7 +627,10 @@ mod tests {
                     failure.message,
                     "自分の音声を開けません: The requested device is no longer available."
                 );
-                assert_eq!(failure.os_error, None, "文末に番号が無いときは番号を残さない");
+                assert_eq!(
+                    failure.os_error, None,
+                    "文末に番号が無いときは番号を残さない"
+                );
                 assert_eq!(
                     failure.audio_error_kind,
                     Some(AudioErrorKind::DeviceNotAvailable)

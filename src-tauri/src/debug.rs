@@ -131,7 +131,11 @@ pub fn get_debug_log_status(app: AppHandle) -> DebugLogStatus {
 
 /// 「詳しい記録」を切り替える。オンにすると、いまから 24 時間だけ細かい出来事も書く。
 #[tauri::command]
-pub fn set_debug_verbose(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> CmdResult<DebugLogStatus> {
+pub fn set_debug_verbose(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<DebugLogStatus> {
     let log = app
         .try_state::<DebugLog>()
         .ok_or_else(|| CommandError("デバッグ用のログを書けない状態です".into()))?;
@@ -176,7 +180,10 @@ fn environment(app: &AppHandle) -> Environment {
 pub fn build_bundle(app: &AppHandle) -> std::io::Result<(Vec<u8>, Vec<String>)> {
     let environment = environment(app);
     let record = crate::meeting_watch::export_record(app);
-    let log_files = app.try_state::<DebugLog>().map(|log| log.files()).unwrap_or_default();
+    let log_files = app
+        .try_state::<DebugLog>()
+        .map(|log| log.files())
+        .unwrap_or_default();
     debug_bundle::build_bundle(&BundleInput {
         log_files: &log_files,
         environment: &environment,
@@ -197,8 +204,9 @@ pub fn save_debug_bundle(app: AppHandle, path: String) -> CmdResult<usize> {
         return Err(CommandError("保存できるのは .zip ファイルだけです".into()));
     }
     record(&app, LogEvent::LogBundleSaving);
-    let (bytes, names) =
-        build_bundle(&app).map_err(|e| CommandError(format!("デバッグ用のログをまとめられませんでした: {e}")))?;
-    std::fs::write(&path, bytes).map_err(|e| CommandError(format!("ファイルを保存できませんでした: {e}")))?;
+    let (bytes, names) = build_bundle(&app)
+        .map_err(|e| CommandError(format!("デバッグ用のログをまとめられませんでした: {e}")))?;
+    std::fs::write(&path, bytes)
+        .map_err(|e| CommandError(format!("ファイルを保存できませんでした: {e}")))?;
     Ok(names.len())
 }

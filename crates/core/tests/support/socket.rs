@@ -38,7 +38,8 @@ async fn read_headers(stream: TcpStream) -> Option<(TcpStream, String)> {
             return app.then(|| (input.into_inner(), request));
         }
         if let Some((name, value)) = line.split_once(':') {
-            app |= name.eq_ignore_ascii_case("user-agent") && crate::requests::is_app_agent(value.trim().as_bytes());
+            app |= name.eq_ignore_ascii_case("user-agent")
+                && crate::requests::is_app_agent(value.trim().as_bytes());
         }
     }
 }
