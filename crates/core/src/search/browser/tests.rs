@@ -1,0 +1,381 @@
+//! 索引の作業用のスレッドを通した、履歴とブックマークの読み直しと消去のテスト。
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::bookmarks::tests::write_bookmarks;
+use super::history::tests::write_history;
+use super::history::COPY_DIR;
+use super::{BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
+use crate::debug_log::DebugLog;
+use crate::search::{IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
+use crate::time::now_ms;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+fn profile(browser: BrowserKind, dir: &str) -> ProfileRef {
+    ProfileRef {
+        browser,
+        dir: dir.into(),
+    }
+}
+
+fn chrome() -> ProfileRef {
+    profile(BrowserKind::Chrome, "Default")
+}
+
+fn edge() -> ProfileRef {
+    profile(BrowserKind::Edge, "Default")
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    roots: BrowserRoots,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = BrowserRoots::from_local_app_data(&dir.path().join("local"));
+        Self { dir, roots }
+    }
+
+    fn profile_dir(&self, profile: &ProfileRef) -> PathBuf {
+        self.roots.get(profile.browser).unwrap().join(&profile.dir)
+    }
+
+    /// 履歴に `pages`（URL と題名）を書く。
+    fn history(&self, profile: &ProfileRef, pages: &[(&str, &str)]) {
+        let now = now_ms();
+        let pages: Vec<_> = pages
+            .iter()
+            .map(|(url, title)| (*url, *title, now, 1))
+            .collect();
+        write_history(&self.profile_dir(profile), &pages);
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn spawn(&self, intervals: Intervals) -> Indexer {
+        let indexer = Indexer::spawn_with_intervals(
+            self.data().join(INDEX_FILE),
+            Default::default(),
+            intervals,
+            |_| {},
+        );
+        indexer.set_browser_roots(self.roots.clone());
+        indexer
+    }
+
+    /// 相棒をオンにして起動し、`profiles` を選ぶ。
+    fn start(&self, profiles: &[&ProfileRef]) -> Indexer {
+        let indexer = self.spawn(Intervals {
+            purge_retry: Duration::from_millis(100),
+            ..Intervals::default()
+        });
+        indexer.enable(Vec::new());
+        select(&indexer, profiles);
+        indexer
+    }
+}
+
+fn select(indexer: &Indexer, profiles: &[&ProfileRef]) {
+    indexer.set_browser_profiles(profiles.iter().map(|p| (*p).clone()).collect());
+}
+
+/// 「ページ」を含むページの URL を、順に並べて返す。
+fn found(indexer: &Indexer) -> Vec<String> {
+    let mut urls: Vec<String> = indexer
+        .search_pages(&["ページ".to_string()], 20)
+        .into_iter()
+        .map(|hit| hit.url)
+        .collect();
+    urls.sort();
+    urls
+}
+
+#[track_caller]
+fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < WAIT, "{what}を待てませんでした");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[track_caller]
+fn wait_found(indexer: &Indexer, expected: &[&str]) {
+    let start = Instant::now();
+    while found(indexer) != expected {
+        assert!(
+            start.elapsed() < WAIT,
+            "検索の結果が {:?} のまま（求めるのは {expected:?}）",
+            found(indexer)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 読み直しが終わって何も残っていないことを、少し待って確かめる。
+fn settle() {
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+// [IDX-021][IDX-023]
+#[test]
+fn selected_profiles_are_read_at_startup_and_leftover_copies_are_removed() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    write_bookmarks(
+        &fixture.profile_dir(&chrome()).join("Bookmarks"),
+        r#"[{"type":"url","name":"ページ B","url":"https://b.example/"}]"#,
+    );
+    // 前回の起動が途中で終わって残った写し（アプリの更新の途中で終わったときも同じ）
+    let leftover = fixture.data().join(COPY_DIR).join("leftover");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("History"), b"leftover").unwrap();
+    let indexer = fixture.spawn(Intervals::default());
+    assert!(!leftover.exists(), "起動したときに消す");
+    indexer.enable(Vec::new());
+    select(&indexer, &[&chrome()]);
+    wait_found(&indexer, &["https://a.example/", "https://b.example/"]);
+    assert!(indexer.has_page("https://a.example/"));
+    assert!(!indexer.has_page("https://c.example/"));
+    wait_until("写しの消去", || {
+        std::fs::read_dir(fixture.data().join(COPY_DIR)).map_or(true, |mut d| d.next().is_none())
+    });
+}
+
+// [IDX-023]
+#[test]
+fn nothing_is_read_without_a_selected_profile_or_the_companion() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.spawn(Intervals::default());
+    indexer.enable(Vec::new());
+    indexer.set_recording_note(Some("note"));
+    indexer.set_recording_note(None);
+    indexer.rebuild();
+    settle();
+    assert!(found(&indexer).is_empty());
+    indexer.disable();
+    wait_until("消去", || indexer.status().state == IndexState::Off);
+    // 相棒がオフなら、録音を始めても読まない（選択は、設定のとおり空になる）
+    select(&indexer, &[]);
+    indexer.set_recording_note(Some("note"));
+    settle();
+    assert!(found(&indexer).is_empty());
+    assert!(!fixture.data().join(INDEX_FILE).exists());
+    assert!(!fixture.data().join(COPY_DIR).exists());
+}
+
+// [IDX-011][IDX-023]
+#[test]
+fn pages_are_read_again_when_recording_starts_while_recording_and_on_rebuild() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_found(&indexer, &["https://a.example/"]);
+
+    fixture.history(&chrome(), &[("https://b.example/", "ページ B")]);
+    settle();
+    assert_eq!(
+        found(&indexer),
+        ["https://a.example/"],
+        "時点のないときは読まない"
+    );
+    indexer.set_recording_note(Some("note"));
+    wait_found(&indexer, &["https://b.example/"]);
+    indexer.set_recording_note(None);
+
+    fixture.history(&chrome(), &[("https://c.example/", "ページ C")]);
+    indexer.rebuild();
+    wait_found(&indexer, &["https://c.example/"]);
+
+    // 録音中の間隔ごと
+    indexer.set_browser_period(Duration::from_millis(50));
+    indexer.set_recording_note(Some("note"));
+    fixture.history(&chrome(), &[("https://d.example/", "ページ D")]);
+    wait_found(&indexer, &["https://d.example/"]);
+    fixture.history(&chrome(), &[("https://e.example/", "ページ E")]);
+    wait_found(&indexer, &["https://e.example/"]);
+    indexer.set_recording_note(None);
+    settle();
+    fixture.history(&chrome(), &[("https://f.example/", "ページ F")]);
+    settle();
+    assert_eq!(
+        found(&indexer),
+        ["https://e.example/"],
+        "録音を止めたら読まない"
+    );
+}
+
+// [IDX-023][IDX-030]
+#[test]
+fn removing_a_profile_or_turning_off_removes_its_pages() {
+    let fixture = Fixture::new();
+    fixture.history(
+        &chrome(),
+        &[
+            ("https://same.example/", "ページ 共通"),
+            ("https://chrome.example/", "ページ Chrome"),
+        ],
+    );
+    let indexer = fixture.start(&[&chrome()]);
+    wait_found(
+        &indexer,
+        &["https://chrome.example/", "https://same.example/"],
+    );
+    // 足して保存した時点で読む
+    fixture.history(
+        &edge(),
+        &[
+            ("https://same.example/", "ページ 共通"),
+            ("https://edge.example/", "ページ Edge"),
+        ],
+    );
+    select(&indexer, &[&chrome(), &edge()]);
+    wait_found(
+        &indexer,
+        &[
+            "https://chrome.example/",
+            "https://edge.example/",
+            "https://same.example/",
+        ],
+    );
+    select(&indexer, &[&edge()]);
+    assert_eq!(
+        found(&indexer),
+        ["https://edge.example/", "https://same.example/"],
+        "外した直後から、外したプロファイルは探さない"
+    );
+    select(&indexer, &[]);
+    assert!(found(&indexer).is_empty());
+    let index_path = fixture.data().join(INDEX_FILE);
+    wait_until("行の消去", || {
+        let index = crate::search::SearchIndex::open_existing(&index_path).unwrap();
+        [chrome(), edge()].iter().all(|p| {
+            PageKind::ALL
+                .iter()
+                .all(|kind| index.count_pages(&p.key(), *kind).unwrap() == 0)
+        })
+    });
+    // 再び選ぶと読み直す
+    select(&indexer, &[&chrome()]);
+    wait_found(
+        &indexer,
+        &["https://chrome.example/", "https://same.example/"],
+    );
+    indexer.disable();
+    assert!(found(&indexer).is_empty());
+    wait_until("消去", || indexer.status().state == IndexState::Off);
+    assert!(!index_path.exists());
+}
+
+/// 書き込み中で読めないときは前の内容を残し、ほかの理由では消す。ほかのプロファイルは読む。
+// [IDX-023]
+#[test]
+fn a_profile_being_written_keeps_its_previous_pages() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    fixture.history(&edge(), &[("https://e.example/", "ページ E")]);
+    let indexer = fixture.start(&[&chrome(), &edge()]);
+    wait_found(&indexer, &["https://a.example/", "https://e.example/"]);
+
+    let history = fixture.profile_dir(&chrome()).join("History");
+    std::fs::write(&history, b"").unwrap();
+    indexer.set_recording_note(Some("note"));
+    let writing = (chrome(), PageKind::History, ReadFailure::Writing);
+    wait_until("書き込み中の理由", || {
+        indexer.browser_failures().contains(&writing)
+    });
+    assert_eq!(
+        found(&indexer),
+        ["https://a.example/", "https://e.example/"]
+    );
+
+    std::fs::remove_file(&history).unwrap();
+    indexer.set_recording_note(Some("note"));
+    wait_found(&indexer, &["https://e.example/"]);
+    assert_eq!(
+        indexer.browser_failures(),
+        [(chrome(), PageKind::History, ReadFailure::Missing)]
+    );
+    // 読めるようになったら、理由を消す
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    indexer.set_recording_note(Some("note"));
+    wait_found(&indexer, &["https://a.example/", "https://e.example/"]);
+    wait_until("理由の消去", || indexer.browser_failures().is_empty());
+}
+
+/// 索引に書けないあいだは反映せず、書けるようになったら反映する。
+// [IDX-023]
+#[test]
+fn pages_are_stored_after_the_index_becomes_writable() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_found(&indexer, &["https://a.example/"]);
+    let lock = rusqlite::Connection::open(fixture.data().join(INDEX_FILE)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    fixture.history(&chrome(), &[("https://b.example/", "ページ B")]);
+    indexer.set_recording_note(Some("note"));
+    // ロックの解除を待つ時間（2 秒）を過ぎるまで
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(found(&indexer), ["https://a.example/"]);
+    lock.execute_batch("ROLLBACK").unwrap();
+    wait_found(&indexer, &["https://b.example/"]);
+}
+
+/// ログには、読み直しの開始と結果の件数と理由の種類だけを書く。
+// [LOG-009][LOG-012]
+#[test]
+fn the_log_has_only_counts_and_failure_kinds() {
+    let fixture = Fixture::new();
+    fixture.history(
+        &profile(BrowserKind::Chrome, "Secret Profile"),
+        &[("https://private.example/path", "ページ 秘密の題名")],
+    );
+    write_bookmarks(
+        &fixture
+            .profile_dir(&profile(BrowserKind::Chrome, "Secret Profile"))
+            .join("Bookmarks"),
+        r#"[{"type":"folder","name":"秘密のフォルダ","children":[
+            {"type":"url","name":"ページ 名前","url":"https://bookmark.example/"}]}]"#,
+    );
+    let log = DebugLog::open(fixture.data().join("logs")).unwrap();
+    let indexer = fixture.spawn(Intervals::default());
+    indexer.set_debug_log(log.clone());
+    indexer.enable(Vec::new());
+    select(
+        &indexer,
+        &[&profile(BrowserKind::Chrome, "Secret Profile"), &edge()],
+    );
+    wait_found(
+        &indexer,
+        &["https://bookmark.example/", "https://private.example/path"],
+    );
+    search_and_check(&indexer, &log, &fixture.data());
+}
+
+fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
+    indexer.search_pages(&["秘密の検索語".to_string()], 8);
+    let raw = std::fs::read_to_string(&log.files()[0]).unwrap();
+    assert!(raw.contains("\"companion.browser.started\""), "{raw}");
+    assert!(raw.contains("\"companion.browser.finished\""), "{raw}");
+    assert!(raw.contains("\"history\":1"), "{raw}");
+    assert!(raw.contains("\"bookmarks\":1"), "{raw}");
+    // Edge のプロファイルは見つからない（履歴とブックマーク）
+    assert!(raw.contains("\"missing\":2"), "{raw}");
+    for secret in [
+        "example",
+        "秘密",
+        "Secret Profile",
+        "ページ",
+        data.to_str().unwrap(),
+    ] {
+        assert!(!raw.contains(secret), "{secret} を書かない: {raw}");
+    }
+}

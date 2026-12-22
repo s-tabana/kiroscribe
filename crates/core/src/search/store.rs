@@ -12,6 +12,9 @@ use super::url;
 use super::walk::FileEntry;
 use crate::error::Result;
 
+mod pages;
+pub use pages::{PageHit, PageKind, PageScope};
+
 /// 索引のファイルの名前。
 pub const INDEX_FILE: &str = "search-index.db";
 /// 書き込みのロック（ほかの接続の書き込み・チェックポイント・`VACUUM`）が外れるのを待つ時間。過ぎたら SQLITE_BUSY のエラーにする
@@ -20,12 +23,15 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// 抜粋の長さの上限（文字）。
 pub const EXCERPT_CHARS: usize = 600;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+/// ブラウザの履歴とブックマークの表がない版。
+const SCHEMA_VERSION_WITHOUT_PAGES: i64 = 5;
 const SCHEMA_VERSION_WITHOUT_FTS: i64 = 4;
 /// 過去のノートの表がない版（指定したフォルダの資料と、どの実体から読んだかの記録だけを持つ）。
 const SCHEMA_VERSION_WITHOUT_NOTES: i64 = 3;
 const DOCS_FTS_COLUMNS: &[&str] = &["norm_title", "norm_name", "norm_body"];
 const NOTES_FTS_COLUMNS: &[&str] = &["norm_title", "norm_memo", "norm_minutes", "norm_transcript"];
+const PAGES_FTS_COLUMNS: &[&str] = &["norm_title", "norm_url", "norm_folder"];
 const SCHEMA: &str = r#"
 CREATE TABLE docs (
     id          INTEGER PRIMARY KEY,
@@ -487,19 +493,22 @@ impl SearchIndex {
             let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if version != SCHEMA_VERSION {
                 match version {
-                    SCHEMA_VERSION_WITHOUT_FTS => {}
+                    SCHEMA_VERSION_WITHOUT_PAGES | SCHEMA_VERSION_WITHOUT_FTS => {}
                     SCHEMA_VERSION_WITHOUT_NOTES => tx.execute_batch(SCHEMA_NOTES)?,
                     _ => {
-                        tx.execute_batch("DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS notes;")?;
+                        tx.execute_batch("DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS pages;")?;
                         tx.execute_batch(SCHEMA)?;
                         tx.execute_batch(SCHEMA_NOTES)?;
                     }
                 }
+                tx.execute_batch(pages::SCHEMA)?;
                 // 取り外したドライブの資料も検索できるように、保存済みの行から部分一致の索引を作る。
                 substring::drop_index(&tx, "docs")?;
                 substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
                 substring::drop_index(&tx, "notes")?;
                 substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+                substring::drop_index(&tx, "pages")?;
+                substring::create(&tx, "pages", PAGES_FTS_COLUMNS)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
@@ -699,9 +708,13 @@ impl SearchIndex {
         let tx = self.conn.unchecked_transaction()?;
         substring::drop_index(&tx, "docs")?;
         substring::drop_index(&tx, "notes")?;
-        tx.execute_batch("DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes;")?;
+        substring::drop_index(&tx, "pages")?;
+        tx.execute_batch(
+            "DELETE FROM docs; DELETE FROM bindings; DELETE FROM notes; DELETE FROM pages;",
+        )?;
         substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
         substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
+        substring::create(&tx, "pages", PAGES_FTS_COLUMNS)?;
         tx.commit()?;
         // 空き領域を詰めてから、書き込みの途中の内容（-wal）を本体に反映して空にする
         self.conn.execute_batch("VACUUM;")?;
@@ -1685,6 +1698,19 @@ mod tests {
             .upsert_note(&note("n", "経費", 1, "", "", ""))
             .unwrap();
         index
+            .replace_pages(
+                "chrome:Default",
+                PageKind::History,
+                &[crate::search::browser::PageEntry {
+                    url: "https://a.example/".into(),
+                    title: "手順".into(),
+                    folder: String::new(),
+                    last_visit: 1,
+                    visits: 1,
+                }],
+            )
+            .unwrap();
+        index
             .conn
             .execute_batch(
                 "CREATE TRIGGER fail_delete BEFORE DELETE ON notes BEGIN
@@ -1698,12 +1724,14 @@ mod tests {
             assert_eq!(index.count_notes().unwrap(), 1);
             assert!(matches_substring(&index, "docs_fts", "予算"));
             assert!(matches_substring(&index, "notes_fts", "経費"));
+            assert!(matches_substring(&index, "pages_fts", "手順"));
             let triggers = index.conn.query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name GLOB '*_fts_*'",
                 [],
                 |row| row.get::<_, i64>(0),
             ).unwrap();
-            assert_eq!(triggers, 6);
+            // 資料・ノート・ページの 3 つの表に、3 つずつ
+            assert_eq!(triggers, 9);
         }
     }
 

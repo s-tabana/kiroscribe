@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::browser::sync::{Batch, BrowserSync};
+use super::browser::{history::COPY_DIR, BrowserRoots, ProfileRef, ReadFailure};
 use super::extract::{extract_within, Extracted};
 use super::store::{
     erase_marker, index_files, inherit_suspension, is_search_suspended, remove_index_files,
     resume_search, search_during_rebuild, stamp_of_file, stop_search, suspend_search, Binding, Hit,
-    NoteDoc, NoteHit, SearchIndex,
+    NoteDoc, NoteHit, PageHit, PageKind, PageScope, SearchIndex,
 };
 use super::walk::{is_online_only, is_outside, FileEntry, FileId, Limits, Place, Root};
 use crate::debug_log::{DebugLog, IndexFileOp, LogEvent};
@@ -204,6 +206,8 @@ enum Message {
     /// ノートが削除された
     RemoveNote(String),
     SetDebugLog(DebugLog),
+    /// 履歴とブックマークの読み直しの結果か、選択の変更がある
+    Browser,
     #[cfg(test)]
     TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
     #[cfg(test)]
@@ -320,6 +324,8 @@ struct Inner {
     note_source: SharedSource,
     #[cfg(windows)]
     folder_settings: Option<FolderSettings>,
+    /// 作業用のスレッドを止めたあとに手放し、読み直しのスレッドを止める
+    browser: Arc<BrowserSync>,
 }
 
 impl Drop for Inner {
@@ -446,6 +452,15 @@ impl Indexer {
         );
         worker.reader = reader.clone();
         worker.note_source = note_source.clone();
+        let notify = tx.clone();
+        let work_dir = index_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(COPY_DIR);
+        let browser = Arc::new(BrowserSync::spawn(work_dir, move || {
+            let _ = notify.send(Message::Browser);
+        }));
+        worker.browser = Some(browser.clone());
         #[cfg(windows)]
         {
             worker.folder_settings = folder_settings.clone();
@@ -465,6 +480,7 @@ impl Indexer {
                 note_source,
                 #[cfg(windows)]
                 folder_settings,
+                browser,
             }),
         }
     }
@@ -530,6 +546,9 @@ impl Worker {
             list_pending: None,
             note_retry: BTreeSet::new(),
             debug_log: None,
+            browser: None,
+            browser_retry_at: None,
+            browser_write_failed: false,
             index_path,
         }
     }
@@ -572,6 +591,8 @@ impl Indexer {
         let mut reader = self.inner.reader.lock().unwrap();
         reader.index = None;
         reader.blocks += 1;
+        // 読み直しを止める（読んでいる途中の結果は入れない）
+        self.inner.browser.select(Vec::new());
         self.command(|shared| {
             shared.enabled = false;
             shared.discarded_folders.clear();
@@ -693,7 +714,74 @@ impl Indexer {
 
     /// 資料の索引の作業用スレッドが使うデバッグ用のログを設定する。
     pub fn set_debug_log(&self, log: DebugLog) {
+        self.inner.browser.set_log(log.clone());
         let _ = self.inner.tx.send(Message::SetDebugLog(log));
+    }
+
+    /// 履歴とブックマークを読むブラウザのフォルダを決める（決めるまでは読まない）。
+    pub fn set_browser_roots(&self, roots: BrowserRoots) {
+        self.inner.browser.set_roots(roots);
+    }
+
+    /// 履歴とブックマークを読むプロファイルを決める（空なら読まず、索引のブラウザの資料を消す）。
+    /// 足したプロファイルがあれば読み直す。保存した設定のとおりに、[`super::browser::selected_profiles`] の値を渡す。
+    pub fn set_browser_profiles(&self, profiles: Vec<ProfileRef>) {
+        self.inner.browser.select(profiles);
+        let _ = self.inner.tx.send(Message::Browser);
+    }
+
+    /// 録音中に読み直す間隔を変える（テスト用）。
+    #[doc(hidden)]
+    pub fn set_browser_period(&self, period: Duration) {
+        self.inner.browser.set_period(period);
+    }
+
+    /// 読めなかったプロファイルの履歴かブックマークと、その理由。
+    pub fn browser_failures(&self) -> Vec<(ProfileRef, PageKind, ReadFailure)> {
+        self.inner.browser.failures()
+    }
+
+    /// 検索語で、ブラウザの履歴とブックマークのページを探す（相棒がオフなら、何も見つからない）。
+    pub fn search_pages(&self, terms: &[String], limit: usize) -> Vec<PageHit> {
+        self.with_pages(|index, scope| index.search_pages(terms, scope, limit).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    /// その URL のページが、いまも索引にあるか。
+    pub fn has_page(&self, url: &str) -> bool {
+        self.with_pages(|index, scope| index.contains_page(url, scope).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// 選んでいるプロファイルのページを対象に、索引を読む。
+    fn with_pages<T>(&self, read: impl FnOnce(&SearchIndex, &PageScope<'_>) -> T) -> Option<T> {
+        let mut reader = self.inner.reader.lock().unwrap();
+        let enabled = self.inner.shared.lock().unwrap().enabled;
+        let profiles: Vec<String> = self
+            .inner
+            .browser
+            .selected()
+            .iter()
+            .map(ProfileRef::key)
+            .collect();
+        if profiles.is_empty() {
+            return None;
+        }
+        let hidden: Vec<(String, PageKind)> = self
+            .inner
+            .browser
+            .hidden()
+            .into_iter()
+            .map(|(profile, kind)| (profile.key(), kind))
+            .collect();
+        let index = self.read_index(&mut reader, enabled)?;
+        Some(read(
+            index,
+            &PageScope {
+                profiles: &profiles,
+                hidden: &hidden,
+            },
+        ))
     }
 
     /// 過去のノートの索引を作るかを決め、ノートの索引を空にする。戻り値は、入れ直しの世代。
@@ -744,6 +832,8 @@ impl Indexer {
     /// 録音中のノートを決める（録音中のあいだ、そのノートを検索に出さない）。
     pub fn set_recording_note(&self, note_id: Option<&str>) {
         self.inner.shared.lock().unwrap().recording_note = note_id.map(str::to_string);
+        // 録音を始めた時点と、録音中の間隔ごとに、履歴とブックマークを読み直す
+        self.inner.browser.set_recording(note_id.is_some());
     }
 
     /// 検索語で、指定したフォルダと過去のノートを探す（相棒がオフなら、何も見つからない）。
@@ -886,6 +976,7 @@ impl Indexer {
     /// 作業用のスレッドを止める（終わるのは待たない。最後の窓口がなくなったときは、終わるまで待つ）。
     pub fn shutdown(&self) {
         self.inner.shared.lock().unwrap().generation += 1;
+        self.inner.browser.shutdown();
         let _ = self.inner.tx.send(Message::Shutdown);
     }
 
@@ -895,15 +986,22 @@ impl Indexer {
         let start = Instant::now();
         let mut thread = self.inner.thread.lock().unwrap();
         loop {
-            match thread.as_ref() {
-                None => return true,
+            let finished = match thread.as_ref() {
+                None => true,
                 Some(handle) if handle.is_finished() => {
                     let _ = thread.take().map(JoinHandle::join);
-                    return true;
+                    true
                 }
-                Some(_) if start.elapsed() >= timeout => return false,
-                Some(_) => std::thread::sleep(Duration::from_millis(10)),
+                Some(_) => false,
+            };
+            // 読み直しのスレッドは、読み終えて写しを消してから止まる
+            if finished && self.inner.browser.is_stopped() {
+                return true;
             }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1069,6 +1167,12 @@ struct Worker {
     /// 読めなかった・書けなかったノート（読み直す間隔で、原本から読み直す。そのあいだは検索に出さない）
     note_retry: BTreeSet<String>,
     debug_log: Option<DebugLog>,
+    /// 履歴とブックマークの読み直し
+    browser: Option<Arc<BrowserSync>>,
+    /// 読み直した内容を索引に反映できず、あとで反映する（反映を試みた時刻）
+    browser_retry_at: Option<Instant>,
+    /// 反映の失敗を記録した（反映できるまで、記録を繰り返さない）
+    browser_write_failed: bool,
 }
 
 /// 探すフォルダの行を、どの実体から読むかの記録（足したときの実体と、開いたフォルダの識別子）。
@@ -1202,6 +1306,7 @@ impl Worker {
             || !self.deferred_folders.is_empty()
             || !self.shared.lock().unwrap().file_retry.is_empty()
             || self.reopen_pending
+            || self.browser_retry_at.is_some()
         {
             normal.min(self.intervals.purge_retry)
         } else {
@@ -1306,6 +1411,8 @@ impl Worker {
                     self.debug_log = Some(log);
                     false
                 }
+                // 反映は、このあとの apply_browser で行う
+                Ok(Message::Browser) => false,
                 Ok(Message::Command(generation, command)) => {
                     // 命令は、どれもフォルダをすべて調べ直して見張り直すか、索引を消す
                     pending.clear();
@@ -1361,6 +1468,7 @@ impl Worker {
                 self.retry_notes();
             }
             self.load_next_note();
+            self.apply_browser();
             if self.enabled()
                 && self.reopen_pending
                 && self.last_reopen.elapsed() >= self.intervals.purge_retry
@@ -2111,8 +2219,115 @@ impl Worker {
                 self.deferred_folders.clear();
             }
             self.resume();
+            // 履歴とブックマークの行も消えたので、読み直す
+            if let Some(browser) = &self.browser {
+                browser.reload();
+            }
         }
         reset
+    }
+
+    /// 読み直した履歴とブックマークを索引に反映する。消去待ちと書き込めないあいだは、あとで反映する。
+    fn apply_browser(&mut self) {
+        let Some(browser) = self.browser.clone() else {
+            return;
+        };
+        if self
+            .browser_retry_at
+            .is_some_and(|at| at.elapsed() < self.intervals.purge_retry)
+            || !browser.has_pending()
+        {
+            return;
+        }
+        self.browser_retry_at = None;
+        if !self.enabled() {
+            // オフのあいだは索引を消しているので、読み直した内容は捨てる
+            browser.take_prune();
+            while let Some(batch) = browser.take_batch() {
+                browser.finished(&batch);
+            }
+            return;
+        }
+        if self.suspended || self.folder_writes_paused() {
+            self.browser_retry_at = Some(Instant::now());
+            return;
+        }
+        if let Some(profiles) = browser.take_prune() {
+            let keys: Vec<String> = profiles.iter().map(ProfileRef::key).collect();
+            // 読むプロファイルがなく、索引もまだなければ、消す行はない
+            let empty = keys.is_empty() && self.index.is_none() && !self.index_path.exists();
+            if !empty && !self.write_pages(IndexFileOp::Remove, |index| index.retain_pages(&keys)) {
+                browser.prune_again();
+                return;
+            }
+        }
+        while let Some(batch) = browser.take_batch() {
+            if !self.write_batch(&batch) {
+                browser.put_back(batch);
+                return;
+            }
+            browser.finished(&batch);
+        }
+    }
+
+    /// 1 回の読み直しの結果を索引に書く。書き込み中で読めなかったものは、前の内容を残す。
+    fn write_batch(&mut self, batch: &Batch) -> bool {
+        for read in &batch.results {
+            let history = match &read.history {
+                Ok(pages) => Some(pages.as_slice()),
+                Err(failure) => failure.discards_previous().then_some(&[][..]),
+            };
+            let bookmarks = match &read.bookmarks {
+                Ok(found) => Some(found.pages.as_slice()),
+                Err(failure) => failure.discards_previous().then_some(&[][..]),
+            };
+            let profile = read.profile.key();
+            for (kind, pages) in [
+                (PageKind::History, history),
+                (PageKind::Bookmark, bookmarks),
+            ] {
+                let Some(pages) = pages else {
+                    continue;
+                };
+                if !self.write_pages(IndexFileOp::Upsert, |index| {
+                    index.replace_pages(&profile, kind, pages)
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// ページの行を書く。書けなければ、記録して、あとで書き直す。
+    fn write_pages(
+        &mut self,
+        op: IndexFileOp,
+        write: impl FnOnce(&SearchIndex) -> crate::error::Result<()>,
+    ) -> bool {
+        let result = match self.open_index() {
+            Some(index) => write(index),
+            None => Err(crate::CoreError::Other("索引を開けません".into())),
+        };
+        match result {
+            Ok(()) => {
+                self.browser_write_failed = false;
+                true
+            }
+            Err(err) => {
+                eprintln!("ブラウザの資料を索引に反映できません（あとで反映します）: {err}");
+                if !std::mem::replace(&mut self.browser_write_failed, true) {
+                    if let Some(log) = &self.debug_log {
+                        log.record(LogEvent::IndexFileWriteFailed {
+                            op,
+                            diagnostic: err.diagnostic(),
+                        });
+                    }
+                }
+                self.browser_retry_at = Some(Instant::now());
+                false
+            }
+        }
     }
 
     fn reset_index_files(&mut self) -> bool {
@@ -2592,6 +2807,8 @@ impl Worker {
                 // 作り直し中は、資料と並行して過去のノートも 1 件ずつ入れ直す。
                 self.load_scan_note(notes_generation);
             }
+            // 長い走査の間も、読み直した履歴とブックマークを反映する。
+            self.apply_browser();
             let stamp = match &known {
                 Ok(files) => files.get(&file.path).copied(),
                 Err(_) => self
@@ -4947,6 +5164,7 @@ mod tests {
                 note_source: worker.note_source.clone(),
                 #[cfg(windows)]
                 folder_settings: None,
+                browser: Arc::new(BrowserSync::spawn(path.with_extension("copy"), || {})),
             }),
         };
         (indexer, worker, rx)

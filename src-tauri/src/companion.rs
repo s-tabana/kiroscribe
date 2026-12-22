@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::companion::{CompanionResult, SourceKind};
 use kiroscribe_core::notes::Note;
+use kiroscribe_core::search::browser::{selected_profiles, BrowserRoots};
 use kiroscribe_core::search::store::NoteDoc;
 use kiroscribe_core::search::{
     overlap, IndexStatus, Indexer, NoteSource, Overlap, SearchFolder, INDEX_FILE,
@@ -289,6 +290,27 @@ pub fn recording_stopped(app: &AppHandle, note_id: &str) {
     note_saved(app, note_id);
 }
 
+/// 履歴とブックマークを読むブラウザのフォルダ。テストでは、利用者のブラウザのデータを読まない
+/// （E2E テストは、作業フォルダの中の架空のデータを読む）。
+fn browser_roots() -> BrowserRoots {
+    #[cfg(feature = "e2e")]
+    {
+        kiroscribe_core::e2e::file("browser")
+            .map(|dir| BrowserRoots::from_local_app_data(&dir))
+            .unwrap_or_default()
+    }
+    #[cfg(all(not(feature = "e2e"), test))]
+    {
+        BrowserRoots::default()
+    }
+    #[cfg(all(not(feature = "e2e"), not(test)))]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|dir| BrowserRoots::from_local_app_data(Path::new(&dir)))
+            .unwrap_or_default()
+    }
+}
+
 /// 索引の作業用のスレッドを起こし、保存した設定に合わせて索引を作り始める（オフなら中身を消す）。
 pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec<SearchFolder>) {
     let handle = app.clone();
@@ -311,12 +333,14 @@ pub fn setup(app: &AppHandle, data_dir: &Path, settings: &Settings, folders: Vec
     if let Some(log) = app.try_state::<kiroscribe_core::debug_log::DebugLog>() {
         indexer.set_debug_log((*log).clone());
     }
+    indexer.set_browser_roots(browser_roots());
     if settings.companion {
         indexer.enable(folders);
     } else {
         indexer.set_folders(folders);
         indexer.disable();
     }
+    indexer.set_browser_profiles(selected_profiles(settings));
     // 過去のノートは、作業用のスレッドが、ノートのデータベースから 1 件ずつ読む
     indexer.set_note_source(Arc::new(NoteDatabase {
         app: app.clone(),
@@ -391,6 +415,12 @@ pub fn settings_changed(app: &AppHandle, before: Option<&Settings>, saved: &Sett
         };
         // 設定画面に受け付け時の状態を知らせる。完了の通知が先に届いても、画面は番号の新しい状態を保つ。
         let _ = app.emit(EVENT_SEARCH_INDEX_STATUS, &status);
+    }
+    // 読むプロファイルが変わったときだけ渡す（足したプロファイルがあれば読み直し、外したプロファイルの資料は消す）。
+    // 相棒のオンとオフを切り替えたときは、索引を消すか作り直すので、選択が同じでも渡し直す
+    let profiles = selected_profiles(saved);
+    if companion_changed || before.map(selected_profiles).as_ref() != Some(&profiles) {
+        companion.indexer.set_browser_profiles(profiles);
     }
     if companion_changed || before.map(notes_on) != Some(notes_on(saved)) {
         sync_notes(app, saved);

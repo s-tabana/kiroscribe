@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
+use kiroscribe_core::search::browser::{BrowserKind, BrowserRoots, ProfileRef};
 use kiroscribe_core::search::Indexer;
 use kiroscribe_core::secrets::Provider;
 use kiroscribe_core::transcript::Speaker;
@@ -1370,4 +1371,60 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
 
     h.ok("stop_recording", json!({}));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
+}
+
+/// 「設定を保存」でプロファイルを選んだ時点・録音を始めた時点・「索引を作り直す」で読み直し、オフにすると探さない。
+/// ブックマークは、作業フォルダの中の架空のプロファイルから読む。
+// [IDX-023][IDX-030]
+#[test]
+fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
+    let h = Harness::new();
+    let user_data = BrowserRoots::from_local_app_data(&h.fixture.file("browser"))
+        .chrome
+        .unwrap();
+    let profile = user_data.join("IpcBrowser");
+    std::fs::create_dir_all(&profile).unwrap();
+    let write = |url: &str| {
+        std::fs::write(
+            profile.join("Bookmarks"),
+            json!({ "version": 1, "roots": { "other": { "type": "folder", "name": "other", "children": [
+                { "type": "url", "name": "架空の経費のページ", "url": url }
+            ] } } })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+    let wait_page = |url: &str| {
+        wait_until("ブラウザの資料", || {
+            indexer.has_page(url).then_some(())
+        });
+    };
+    write("https://first.example/");
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_browser = true;
+        settings.browser_profiles = vec![ProfileRef {
+            browser: BrowserKind::Chrome,
+            dir: "IpcBrowser".into(),
+        }];
+    });
+    wait_page("https://first.example/");
+
+    write("https://recording.example/");
+    let note = h.note("録音中の会議", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    wait_page("https://recording.example/");
+    h.ok("stop_recording", json!({}));
+
+    write("https://rebuilt.example/");
+    h.ok("rebuild_search_index", json!({}));
+    wait_page("https://rebuilt.example/");
+
+    h.save_settings(|settings| settings.companion_browser = false);
+    assert!(!indexer.has_page("https://rebuilt.example/"));
+    h.save_settings(|settings| settings.companion_browser = true);
+    wait_page("https://rebuilt.example/");
+    h.save_settings(|settings| settings.companion = false);
+    assert!(!indexer.has_page("https://rebuilt.example/"));
 }

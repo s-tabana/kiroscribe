@@ -21,7 +21,7 @@ pub mod walk;
 pub use indexer::{
     FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource, SearchFolder,
 };
-pub use store::{Hit, SearchIndex, INDEX_FILE};
+pub use store::{Hit, PageHit, PageKind, SearchIndex, INDEX_FILE};
 
 use std::ffi::OsStr;
 use std::path::{Component, Path};

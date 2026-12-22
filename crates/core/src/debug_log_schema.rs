@@ -1322,6 +1322,17 @@ pub enum LogEvent {
         op: IndexFileOp,
         diagnostic: ErrorDiagnostic,
     },
+    BrowserReadStarted {
+        profiles: usize,
+    },
+    BrowserReadFinished {
+        history: usize,
+        bookmarks: usize,
+        missing: usize,
+        unopenable: usize,
+        writing: usize,
+        unsupported: usize,
+    },
     CompanionSuggested,
     CompanionStopped {
         reason: CompanionStopReason,
@@ -1680,6 +1691,8 @@ impl LogEvent {
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
             Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
+            Self::BrowserReadStarted { .. } => "companion.browser.started",
+            Self::BrowserReadFinished { .. } => "companion.browser.finished",
             Self::CompanionSuggested => "companion.suggested",
             Self::CompanionStopped { .. } => "companion.stopped",
             Self::CompanionWindowState { .. } => "companion.window.state",
@@ -2230,6 +2243,28 @@ impl LogEvent {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
             }
+            Self::BrowserReadStarted { profiles } => {
+                fields.insert("profiles".into(), json!(profiles));
+            }
+            Self::BrowserReadFinished {
+                history,
+                bookmarks,
+                missing,
+                unopenable,
+                writing,
+                unsupported,
+            } => {
+                for (key, count) in [
+                    ("history", history),
+                    ("bookmarks", bookmarks),
+                    ("missing", missing),
+                    ("unopenable", unopenable),
+                    ("writing", writing),
+                    ("unsupported", unsupported),
+                ] {
+                    fields.insert(key.into(), json!(count));
+                }
+            }
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
                 fields.insert("reason".into(), json!(reason));
@@ -2553,6 +2588,8 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.finished"
             | "companion.failed"
             | "companion.index.write_failed"
+            | "companion.browser.started"
+            | "companion.browser.finished"
             | "companion.suggested"
             | "companion.stopped"
             | "companion.window.state"
@@ -2947,6 +2984,21 @@ fn validate_event_fields(
                 copy_u16(raw, &mut out, "status");
                 copy_i32(raw, &mut out, "sqliteCode");
                 copy_i32(raw, &mut out, "osError");
+            }
+        }
+        "companion.browser.started" => {
+            copy_u64(raw, &mut out, "profiles");
+        }
+        "companion.browser.finished" => {
+            for key in [
+                "history",
+                "bookmarks",
+                "missing",
+                "unopenable",
+                "writing",
+                "unsupported",
+            ] {
+                copy_u64(raw, &mut out, key);
             }
         }
         "companion.index.write_failed" => {
@@ -4607,6 +4659,15 @@ mod tests {
                     ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
                 },
             },
+            LogEvent::BrowserReadStarted { profiles: 2 },
+            LogEvent::BrowserReadFinished {
+                history: 3,
+                bookmarks: 1,
+                missing: 1,
+                unopenable: 0,
+                writing: 0,
+                unsupported: 0,
+            },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
                 reason: CompanionStopReason::Limit,
@@ -4773,6 +4834,8 @@ mod tests {
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
                 LogEvent::IndexFileWriteFailed { .. } => "IndexFileWriteFailed",
+                LogEvent::BrowserReadStarted { .. } => "BrowserReadStarted",
+                LogEvent::BrowserReadFinished { .. } => "BrowserReadFinished",
                 LogEvent::CompanionSuggested => "CompanionSuggested",
                 LogEvent::CompanionStopped { .. } => "CompanionStopped",
                 LogEvent::CompanionWindowState { .. } => "CompanionWindowState",

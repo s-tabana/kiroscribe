@@ -6,11 +6,15 @@
 //! - [`history`]: 履歴（`History` をアプリのデータのフォルダへ写してから読む）
 //! - [`bookmarks`]: ブックマーク（`Bookmarks` と `AccountBookmarks`）
 //! - [`filter`]: 索引に入れる URL の条件
+//! - `sync`: 読み直しのスレッド
 
 pub mod bookmarks;
 pub mod filter;
 pub mod history;
 pub mod profiles;
+pub(crate) mod sync;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 
@@ -170,7 +174,7 @@ fn merge_by_url(entries: Vec<PageEntry>) -> Vec<PageEntry> {
 }
 
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::*;
 
     // [IDX-023]
