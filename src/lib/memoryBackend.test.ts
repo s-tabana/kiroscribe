@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMemoryBackend } from "./memoryBackend";
+import type { UpdateStatus } from "./types";
 
 // 画面のテストが相手にする模擬のバックエンドが、本体（Rust 側）と同じ答えを返すことを確かめる。
 // 本体そのもののテストではないので、仕様の ID は付けない（本体の側は、コマンドの層のテストで確かめる）。
@@ -127,4 +128,19 @@ it("時計の変更後も、再表示と次の確認で単調時計の期限を�
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("既定の更新のダウンロードは総量に達し、インストールすると版が上がる", async () => {
+  const backend = createMemoryBackend({ version: "0.2.0" });
+  const statuses: UpdateStatus[] = [];
+  backend.onUpdateStatus((status) => statuses.push(status));
+  backend.simulateUpdate("0.3.0", { announce: true });
+
+  await backend.installUpdate();
+
+  // インストール後は downloadedBytes と totalBytes が初めの値に戻るので、ダウンロード中の最後の状態を確かめる
+  const last = statuses.filter((status) => status.phase === "downloading").at(-1)!;
+  expect(last.totalBytes).toBeGreaterThan(0);
+  expect(last.downloadedBytes).toBe(last.totalBytes);
+  expect(await backend.getAppVersion()).toBe("0.3.0");
 });
