@@ -36,7 +36,8 @@ function isAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
     return false;
   }
 }
@@ -82,10 +83,11 @@ export class Workspace {
     return path.join(this.dir, name);
   }
 
-  #read(name) {
+  #read(name, strict = false) {
     try {
       return fs.readFileSync(this.file(name), "utf8");
-    } catch {
+    } catch (error) {
+      if (strict && error.code !== "ENOENT") throw error;
       return null;
     }
   }
@@ -211,8 +213,11 @@ export class Workspace {
   }
 
   /** 起動しているアプリのプロセス ID（まだ起動していなければ null） */
-  pid() {
-    const text = this.#read("app.pid");
+  pid({ strict = false } = {}) {
+    const text = this.#read("app.pid", strict);
+    if (strict && text !== null && !/^[1-9]\d*$/.test(text.trim())) {
+      throw new Error("app.pid のプロセス ID が不正です");
+    }
     return text ? Number(text.trim()) : null;
   }
 
@@ -279,15 +284,11 @@ export class App {
       }
       return app;
     } catch (err) {
-      try {
-        app.stopDriver();
-      } finally {
-        app.stopApp();
-      }
+      const errors = await app.stopProcesses();
       throw new Error(
         `アプリ（${binary}）を起動できませんでした: ${err.message}\n` +
           `（Windows では、msedgedriver と WebView2 のバージョンが合っていないと、ここで止まることがあります）\n` +
-          tail(logFile),
+          tail(logFile) + errors.map((error) => `\n${error.message}`).join(""),
       );
     }
   }
@@ -363,41 +364,85 @@ export class App {
   }
 
   stopDriver() {
-    // Linux では親が終了しても残る子を含めて停止する。
+    // ChildProcess.kill は権限エラーを同期的に error イベントで通知する。
+    const onError = (error) => { throw error; };
     try {
-      if (IS_WINDOWS || !this.driver.pid) this.driver.kill();
-      else process.kill(-this.driver.pid, "SIGTERM");
+      if (IS_WINDOWS || !this.driver.pid) {
+        this.driver.once("error", onError);
+        this.driver.kill();
+      } else {
+        // Linux では親が終了しても残る子を含めて停止する。
+        process.kill(-this.driver.pid, "SIGTERM");
+      }
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
+    } finally {
+      this.unregisterDriver();
+      this.driver.off("error", onError);
     }
-    this.unregisterDriver();
   }
 
   // トレイに常駐するアプリは、ドライバーが止まっても残ることがある。
-  stopApp(pid = this.workspace.pid()) {
-    if (pid !== null && isAlive(pid)) {
+  stopApp(pid) {
+    try {
+      if (pid === undefined) pid = this.workspace.pid({ strict: true });
+      if (pid !== null && isAlive(pid)) process.kill(pid, "SIGKILL");
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    } finally {
+      this.unregisterApp();
+    }
+  }
+
+  // 起動失敗時はその場で両方を止める。通常終了時は終了前に取得した PID で停止を待つ。
+  async stopProcesses(pid) {
+    const errors = [];
+    for (const [name, stop, final] of [
+      ["ドライバー", () => this.stopDriver(), false],
+      ["アプリ", () => this.stopApp(pid), true],
+    ]) {
       try {
-        process.kill(pid, "SIGKILL");
+        stop();
       } catch (error) {
-        if (error.code !== "ESRCH") throw error;
+        errors.push(new Error(`${name}の停止に失敗しました（${error.message}）`, { cause: error }));
+      }
+      if (pid != null) {
+        try {
+          let waits = 0;
+          for (; waits < 50 && isAlive(pid); waits++) await sleep(100);
+          if (final && waits === 50 && isAlive(pid)) {
+            errors.push(new Error(`強制終了後もアプリの終了を確認できませんでした（PID ${pid}）`));
+          }
+        } catch (error) {
+          errors.push(new Error(`アプリの生存確認に失敗しました（${error.message}）`, { cause: error }));
+        }
       }
     }
-    this.unregisterApp();
+    return errors;
   }
 
   /** アプリを終了する */
   async stop() {
-    const pid = this.workspace.pid();
+    const errors = [];
+    let pid = null;
+    try {
+      pid = this.workspace.pid({ strict: true });
+    } catch (error) {
+      errors.push(new Error(`app.pid の読み取りに失敗しました（${error.message}）`, { cause: error }));
+    }
     await this.session.quit().catch(() => {});
     this.driver.removeAllListeners("exit");
-    this.stopDriver();
-    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
-    this.stopApp(pid);
-    for (let i = 0; pid !== null && i < 50 && isAlive(pid); i++) await sleep(100);
-    fs.rmSync(this.workspace.file("app.pid"), { force: true });
+    errors.push(...(await this.stopProcesses(pid)));
+    try {
+      fs.rmSync(this.workspace.file("app.pid"), { force: true });
+    } catch (error) {
+      errors.push(error);
+    }
     // Windows では、ウェブビューのプロセスが少し遅れて終わる。同じデータのまますぐ起動し直すと、
     // 前のプロセスがデータフォルダをつかんでいて起動に失敗することがあるので、少し待つ
     if (IS_WINDOWS) await sleep(1_500);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
   }
 }
 
@@ -492,8 +537,9 @@ export class Context {
 
   /** アプリを終了する（データはそのまま残る） */
   async stop() {
-    await this.app.stop();
+    const app = this.app;
     this.app = null;
+    await app.stop();
   }
 
   /**
@@ -518,11 +564,13 @@ export class Context {
   }
 
   /** 失敗したときに、調べるための材料を e2e/artifacts/<テスト名>/ に残す */
-  async saveArtifacts(error) {
-    const dir = path.join(ARTIFACTS_DIR, safeName(this.name));
+  async saveArtifacts(error, root = ARTIFACTS_DIR) {
+    const dir = path.join(root, safeName(this.name));
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "error.txt"), `${error?.stack ?? error}\n`);
+    const errorFile = path.join(dir, "error.txt");
+    fs.writeFileSync(errorFile, `${error?.stack ?? error}\n`);
+    this.errorFile = errorFile;
 
     // ジョブのログだけでも様子が分かるよう、画面に出ている文字とログの末尾を、エラーの文にも付ける
     const summary = [];
@@ -573,17 +621,34 @@ export class Context {
       bodyBytes: request.body.length,
     }));
     fs.writeFileSync(path.join(dir, "mock-server-requests.json"), JSON.stringify(requests, null, 2));
-    return dir;
   }
 
-  async dispose() {
-    if (this.app) await this.app.stop().catch(() => {});
-    await this.server.stop();
+  async dispose(testError) {
+    const errors = [];
+    for (const stop of [() => this.app && this.stop(), () => this.server.stop()]) {
+      try {
+        await stop();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
     try {
       fs.rmSync(this.work.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch (err) {
       // ウェブビューのプロセスが少し遅れて終わり、ファイルをつかんでいることがある（一時フォルダなので残っても害はない）
       console.warn(`作業フォルダを消せませんでした（${this.work.dir}）: ${err.message}`);
+    }
+    if (!errors.length) return;
+    const message = errors.map((error) => error.message).join("\n");
+    if (!testError) throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
+    testError.message += `\n${message}`;
+    console.error(message);
+    if (this.errorFile) {
+      try {
+        fs.appendFileSync(this.errorFile, `${message}\n`);
+      } catch (error) {
+        console.error(`停止エラーを保存できませんでした（${error.message}）`);
+      }
     }
   }
 }
@@ -601,16 +666,22 @@ export function test(name, options, fn) {
   const { timeout = 180_000, skip = false, ...contextOptions } = options;
   nodeTest(name, { timeout, skip }, async () => {
     const context = await Context.create(name, contextOptions);
+    let testError;
     try {
       await fn(context);
     } catch (error) {
-      const dir = await context.saveArtifacts(error).catch((err) => `（保存できませんでした: ${err.message}）`);
-      error.message += `\n調べるための材料: ${dir}`;
+      testError = error;
+      try {
+        await context.saveArtifacts(error);
+      } catch (err) {
+        error.message += `\n診断を保存できませんでした（${err.message}）`;
+      }
+      if (context.errorFile) error.message += `\n調べるための材料: ${path.dirname(context.errorFile)}`;
       // ジョブのログだけでも様子が分かるよう、画面に出ていた文字とログの末尾を出す
       console.error(`\n===== 失敗: ${name} =====\n${error.message}\n${context.failureSummary ?? ""}\n=====`);
       throw error;
     } finally {
-      await context.dispose();
+      await context.dispose(testError);
     }
   });
 }

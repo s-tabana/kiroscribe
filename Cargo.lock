@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "chrono",
  "kiroscribe-core",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-core"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "chrono",
  "cpal",
@@ -2595,6 +2595,7 @@ dependencies = [
  "notify",
  "pdf-extract",
  "proptest",
+ "proptest-state-machine",
  "quick-xml 0.42.0",
  "reqwest",
  "rusqlite",
@@ -2613,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-meeting-host"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3808,6 +3809,15 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "proptest-state-machine"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76fe42bc434fdb72020f41a6e9dbc6d29fdcc3ac43fb3470dba5147039cf5220"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]

@@ -7,6 +7,8 @@
 //! - [`indexer`]: 索引を裏で作り、フォルダの変更を見張る
 
 pub mod extract;
+#[cfg(test)]
+mod fault;
 pub mod indexer;
 pub mod normalize;
 pub mod store;

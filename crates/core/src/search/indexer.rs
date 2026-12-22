@@ -31,7 +31,7 @@ pub const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 /// 変更の知らせが途切れずに届き続けても、最初の知らせからこの時間がたったら反映する。
 pub const MAX_CHANGE_DELAY: Duration = Duration::from_secs(10);
-/// 索引の書き込みや消去を再試行する間隔。
+/// 索引の読み書きや消去を再試行する間隔。
 pub const PURGE_RETRY: Duration = Duration::from_secs(60);
 
 /// 見直しの間隔。
@@ -41,7 +41,7 @@ pub struct Intervals {
     pub poll: Duration,
     /// 見張っているフォルダそのものがあるかを確かめる間隔
     pub root_check: Duration,
-    /// 索引の書き込みや消去を再試行する間隔
+    /// 索引の読み書きや消去を再試行する間隔
     pub purge_retry: Duration,
 }
 
@@ -178,6 +178,10 @@ enum Message {
     /// ノートが削除された
     RemoveNote(String),
     SetDebugLog(DebugLog),
+    #[cfg(test)]
+    TestStep(Box<dyn FnOnce(&mut Worker) + Send>),
+    #[cfg(test)]
+    TestInspect(Box<dyn FnOnce(&Worker) + Send>),
     /// 作業用のスレッドを止める
     Shutdown,
 }
@@ -204,6 +208,8 @@ struct Shared {
     file_retry: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// 登録を照合できないか、照合に合わないフォルダ（消去か再確認まで検索に出さない）
     hidden_folders: HashSet<PathBuf>,
+    /// 一覧を読めなかったフォルダでは、再走査まで個別に確認した資料だけを探す。
+    verified_files: HashMap<PathBuf, HashSet<PathBuf>>,
     folders: Vec<SearchFolder>,
     /// 命令を出すたびに増やす。作っている途中の処理は、これが変わったら途中でやめ、古い状態を知らせない
     generation: u64,
@@ -361,6 +367,7 @@ impl Indexer {
             unsynced_notes: HashSet::new(),
             file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
+            verified_files: HashMap::new(),
             folders: Vec::new(),
             generation: 0,
             rebuild_generation: None,
@@ -430,6 +437,8 @@ impl Worker {
             last_purge: Instant::now(),
             changes: 0,
             incomplete: HashMap::new(),
+            scan_retry: BTreeSet::new(),
+            count_retry: false,
             unverified: HashSet::new(),
             last_retry: Instant::now(),
             last_note_retry: Instant::now(),
@@ -653,7 +662,7 @@ impl Indexer {
     ) -> (Vec<Hit>, Vec<NoteHit>) {
         // 接続の鍵を持ってからオンかを読む（オフにする処理が接続を閉じたあとに、開き直さないように）
         let mut reader = self.inner.reader.lock().unwrap();
-        let (enabled, notes, exclude, scope, exclude_files) = {
+        let (enabled, notes, exclude, scope, exclude_files, verified) = {
             let shared = self.inner.shared.lock().unwrap();
             let mut exclude: Vec<String> = shared.removed_notes.iter().cloned().collect();
             exclude.extend(shared.unsynced_notes.iter().cloned());
@@ -669,12 +678,12 @@ impl Indexer {
                 .filter_map(|f| Some((f.path.clone(), f.place.as_ref()?.binding_key())))
                 .collect();
             let exclude_files: Vec<PathBuf> = shared.file_retry.values().flatten().cloned().collect();
-            (shared.enabled, notes, exclude, scope, exclude_files)
+            (shared.enabled, notes, exclude, scope, exclude_files, shared.verified_files.clone())
         };
         let Some(index) = self.read_index(&mut reader, enabled) else {
             return (Vec::new(), Vec::new());
         };
-        let hits = index.search_in_excluding(terms, &scope, &exclude_files, limit).unwrap_or_default();
+        let hits = index.search_in_excluding(terms, &scope, &exclude_files, &verified, limit).unwrap_or_default();
         let note_hits = if notes { index.search_notes_by(terms, &exclude, limit, note_key).unwrap_or_default() } else { Vec::new() };
         (hits, note_hits)
     }
@@ -716,6 +725,7 @@ impl Indexer {
         let current = shared.folders.iter().find(|current| current.path == folder.path)?.place.as_ref()?;
         if shared.hidden_folders.contains(root.path())
             || shared.file_retry.get(root.path()).is_some_and(|files| files.contains(path))
+            || shared.verified_files.get(root.path()).is_some_and(|files| !files.contains(path))
             || !current.same_registration(place)
             || !current.admits_place(&opened)
         {
@@ -850,6 +860,10 @@ struct Worker {
     changes: u64,
     /// 中を読めなかったフォルダがあり、調べ切れていないフォルダ（見直しの間隔で調べ直す）
     incomplete: HashMap<PathBuf, FileId>,
+    /// 索引の既存行を読めなかったフォルダだけを再走査する。
+    scan_retry: BTreeSet<PathBuf>,
+    /// 件数の集計に失敗した場合は、変更の通知がなくても数え直す。
+    count_retry: bool,
     /// 出どころを確かめられない行を消せなかったフォルダ（検索には出さず、消し直す間隔で消し直す。
     /// 起動し直したあとは、索引の記録から同じことが分かる）
     unverified: HashSet<PathBuf>,
@@ -990,27 +1004,54 @@ impl Worker {
         if note_ready || retrying_files { Duration::ZERO } else { timeout }
     }
 
+    /// 変更通知がないときは、保留中の処理に合わせて待ち時間を短くする。
+    fn idle_timeout(&self) -> Duration {
+        let normal = self.intervals.root_check.min(self.intervals.poll);
+        if self.erasure == Erasure::Pending
+            || !self.unverified.is_empty()
+            || self.suspended
+            || self.count_retry
+            || !self.scan_retry.is_empty()
+            || self.notes_need_retry()
+            || !self.deferred_folders.is_empty()
+            || !self.shared.lock().unwrap().file_retry.is_empty()
+            || self.reopen_pending
+        {
+            normal.min(self.intervals.purge_retry)
+        } else {
+            normal
+        }
+    }
+
+    fn retry_reads(&mut self, last_read_retry: &mut Instant) {
+        let handled_generation = self.handled_generation;
+        if (self.count_retry || !self.scan_retry.is_empty())
+            && last_read_retry.elapsed() >= self.intervals.purge_retry
+            && self.enabled_generation() == Some(handled_generation)
+        {
+            // 再走査の完了通知でも全件を数え直す。
+            if self.scan_retry.is_empty() {
+                self.emit_changed_counts(handled_generation, None);
+            } else {
+                let folders = std::mem::take(&mut self.scan_retry);
+                self.apply_changes(folders);
+            }
+            *last_read_retry = Instant::now();
+        }
+    }
+
     fn run(mut self, rx: Receiver<Message>) {
         let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
         let mut pending_since: Option<Instant> = None;
         let mut watch_failed = false;
         let mut file_retries = VecDeque::new();
         let mut retried_files_changed = false;
+        let mut last_read_retry = Instant::now();
         // 最後に変更の知らせを受けた時刻（知らせが途切れて CHANGE_DEBOUNCE たったら反映する）
         let mut last_change = Instant::now();
         loop {
             let timeout = match pending_since {
-                None if self.erasure == Erasure::Pending
-                    || !self.unverified.is_empty()
-                    || self.suspended
-                    || self.notes_need_retry()
-                    || !self.deferred_folders.is_empty()
-                    || !self.shared.lock().unwrap().file_retry.is_empty()
-                    || self.reopen_pending =>
-                {
-                    self.intervals.root_check.min(self.intervals.poll).min(self.intervals.purge_retry)
-                }
-                None => self.intervals.root_check.min(self.intervals.poll),
+                None => self.idle_timeout(),
                 Some(since) => CHANGE_DEBOUNCE.saturating_sub(last_change.elapsed()).min(MAX_CHANGE_DELAY.saturating_sub(since.elapsed())),
             };
             let received = rx.recv_timeout(self.receive_timeout(timeout, !file_retries.is_empty()));
@@ -1021,6 +1062,16 @@ impl Worker {
                 Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     self.set_rebuild_pending(false);
                     return;
+                }
+                #[cfg(test)]
+                Ok(Message::TestInspect(check)) => {
+                    check(&self);
+                    continue;
+                }
+                #[cfg(test)]
+                Ok(Message::TestStep(step)) => {
+                    step(&mut self);
+                    false
                 }
                 Ok(Message::Rescan) => {
                     pending.extend(self.folders().iter().map(|folder| PathBuf::from(&folder.path)));
@@ -1117,6 +1168,7 @@ impl Worker {
                 // 消せたフォルダは、一覧にあれば、すべて読み直す（消せなかったフォルダは、また消し直す）
                 self.last_retry = Instant::now();
                 let (was_suspended, was_rescanning) = (self.suspended, self.rescan);
+                let changes = self.changes;
                 let mut erased = BTreeSet::new();
                 for folder in std::mem::take(&mut self.unverified) {
                     if self.erase_folder(&folder) {
@@ -1127,7 +1179,7 @@ impl Worker {
                 if stopped {
                     self.emit(self.handled_generation, IndexState::Ready, (0, 0), true, None);
                 }
-                self.apply_changes(erased);
+                self.apply_changes_since(erased, changes);
             }
             if self.enabled() && self.last_root_check.elapsed() >= self.intervals.root_check {
                 self.last_root_check = Instant::now();
@@ -1140,6 +1192,7 @@ impl Worker {
                 self.apply_changes(folders);
             }
             let handled_generation = self.handled_generation;
+            self.retry_reads(&mut last_read_retry);
             if file_retries.is_empty() && self.last_file_retry.elapsed() >= self.intervals.purge_retry {
                 file_retries = self.files_to_retry(handled_generation);
                 if !self.deferred_folders.is_empty() && !self.suspended && self.enabled_generation() == Some(handled_generation) {
@@ -1284,6 +1337,9 @@ impl Worker {
     }
 
     fn handle_queued(&mut self, generation: u64, command: Command) {
+        // 新しい命令で全件を走査するか、索引を消す。
+        self.scan_retry.clear();
+        self.count_retry = false;
         self.handled_generation = generation;
         let release = matches!(command, Command::Disable | Command::Rebuild);
         let build = self.prepare(generation, command);
@@ -1686,7 +1742,11 @@ impl Worker {
     /// 索引の中身を消し、ファイルも消す。消せなかったら、あとで消し直す。
     fn purge(&mut self) {
         self.block_reader();
-        self.shared.lock().unwrap().file_retry.clear();
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.file_retry.clear();
+            shared.verified_files.clear();
+        }
         self.file_writes_paused_at = None;
         self.deferred_folders.clear();
         self.purge_files();
@@ -1761,6 +1821,7 @@ impl Worker {
                 let mut shared = self.shared.lock().unwrap();
                 shared.hidden_folders.clear();
                 shared.file_retry.clear();
+                shared.verified_files.clear();
                 self.file_writes_paused_at = None;
                 self.deferred_folders.clear();
             }
@@ -1911,9 +1972,9 @@ impl Worker {
             return false;
         }
         match index.remove_folder(folder) {
-            Ok(()) => {
+            Ok(removed) => {
                 self.folder_erased(folder);
-                self.changes += 1;
+                self.changes += u64::from(removed > 0);
                 true
             }
             Err(err) => {
@@ -1935,6 +1996,7 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         shared.hidden_folders.remove(folder);
         shared.file_retry.remove(folder);
+        shared.verified_files.remove(folder);
         if shared.file_retry.is_empty() {
             self.file_writes_paused_at = None;
         }
@@ -2136,19 +2198,26 @@ impl Worker {
         } else {
             self.truncated.remove(root);
         }
-        *total += walked.files.len();
         let Some(index) = self.index.as_ref() else { return true };
-        let known = index.known_files(root).unwrap_or_default();
+        let known = index.known_files(root).or_else(|_| index.known_files(root));
+        *total += walked.files.len();
         let failed = self.shared.lock().unwrap().file_retry.get(root).cloned().unwrap_or_default();
-        let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
-        // 中を読めなかったフォルダのファイルは、消えたとみなさない（読めるようになったら調べ直す）
-        let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
-        let mut removals: Vec<_> = known
-            .keys()
-            .chain(failed.iter().filter(|p| !known.contains_key(*p)))
-            .filter(|p| !found.contains(p) && !kept(p))
-            .cloned()
-            .collect();
+        let mut removals: Vec<PathBuf> = if let Ok(known) = &known {
+            self.scan_retry.remove(root);
+            let found: HashSet<&PathBuf> = walked.files.iter().map(|f| &f.path).collect();
+            // 中を読めなかったフォルダの資料は、消えたとみなさない。
+            let kept = |path: &Path| walked.unreadable.iter().any(|dir| path.starts_with(dir));
+            known.keys()
+                .chain(failed.iter().filter(|p| !known.contains_key(*p)))
+                .filter(|p| !found.contains(p) && !kept(p))
+                .cloned()
+                .collect()
+        } else {
+            // 一覧を照合できるまで削除を保留し、個別に確認した行だけを検索と集計に戻す。
+            self.scan_retry.insert(root.to_path_buf());
+            self.shared.lock().unwrap().verified_files.insert(root.to_path_buf(), HashSet::new());
+            Vec::new()
+        };
         if self.stale(generation) {
             return false;
         }
@@ -2170,9 +2239,15 @@ impl Worker {
                 // 作り直し中は、資料と並行して過去のノートも 1 件ずつ入れ直す。
                 self.load_scan_note(notes_generation);
             }
-            let unchanged = known.get(&file.path) == Some(&stamp_of_file(file));
+            let stamp = match &known {
+                Ok(files) => files.get(&file.path).copied(),
+                Err(_) => self.index.as_ref().and_then(|index| index.stamp(&file.path).ok().flatten()),
+            };
+            let unchanged = stamp == Some(stamp_of_file(file));
             if all || !unchanged || failed.contains(&file.path) {
                 self.index_file_content(&opened, file, &mut removals, generation);
+            } else if let Some(verified) = self.shared.lock().unwrap().verified_files.get_mut(root) {
+                verified.insert(file.path.clone());
             }
             *done += 1;
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
@@ -2183,6 +2258,9 @@ impl Worker {
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
             self.emit(generation, IndexState::Building, (*done, *total), false, None);
+        }
+        if known.is_ok() {
+            self.shared.lock().unwrap().verified_files.remove(root);
         }
         // 消去前に元の登録を選び直した場合も、照合と走査が済めば検索に戻す。
         if !self.unverified.contains(root) {
@@ -2249,6 +2327,11 @@ impl Worker {
 
     /// 見張りの知らせ・見直しで届いたパスを、それを含むフォルダごとに反映する。
     fn apply_changes(&mut self, changed: BTreeSet<PathBuf>) {
+        self.apply_changes_since(changed, self.changes);
+    }
+
+    /// 再試行で削除した行も、今回の更新に含める。
+    fn apply_changes_since(&mut self, changed: BTreeSet<PathBuf>, changes: u64) {
         if changed.is_empty() {
             return;
         }
@@ -2265,6 +2348,10 @@ impl Worker {
             }
         }
         if roots.is_empty() {
+            // 取り外したフォルダだけを削除した場合は、再走査なしで完了を知らせる。
+            if self.changes != changes {
+                self.emit(generation, IndexState::Ready, (0, 0), true, Some(now_ms()));
+            }
             return;
         }
         // ノートの処理が先に索引を開いた場合も、資料の変更を反映する前に登録を照合する。
@@ -2275,7 +2362,6 @@ impl Worker {
             }
         }
         let (mut done, mut total) = (0, 0);
-        let changes = self.changes;
         // 戻ったフォルダは、調べ始める前に見張る（調べているあいだの変更も、知らせで反映する）。
         // 見張れるようになったフォルダは、見張っていないあいだの変更を拾うため、すべて調べ直す
         let rewatched = self.rewatch();
@@ -2418,6 +2504,18 @@ impl Worker {
         if self.stale(generation) {
             return false;
         }
+        // 未照合の行がある間は、フォルダを再走査して上限を判定する。
+        // 同じパスに資料が戻った場合も、新規の資料と同じ上限を適用する。
+        if !files.is_empty()
+            && self
+                .shared
+                .lock()
+                .unwrap()
+                .verified_files
+                .contains_key(root)
+        {
+            return false;
+        }
         // 名前変更などで届いた追加の上限を判定する前に、削除を反映する。
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
@@ -2489,6 +2587,9 @@ impl Worker {
             Ok(()) => {
                 self.changes += 1;
                 self.finish_file_writes(root, paths);
+                if let Some(verified) = self.shared.lock().unwrap().verified_files.get_mut(root) {
+                    verified.insert(file.path.clone());
+                }
             }
             Err(err) => self.queue_file_retry(root, paths, IndexFileOp::Upsert, &err),
         }
@@ -2611,10 +2712,7 @@ impl Worker {
             Ok(None) => true,
             Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => false,
             Ok(Some(_)) | Err(_) => match opened.inspect(path, self.limits) {
-                Some(file) => {
-                    self.apply_file_updates(&opened, &[file], Vec::new(), generation);
-                    false
-                }
+                Some(file) => !self.apply_file_updates(&opened, &[file], Vec::new(), generation),
                 None => {
                     let changes = self.changes;
                     self.apply_file_updates(&opened, &[], vec![path.to_path_buf()], generation);
@@ -2717,22 +2815,23 @@ impl Worker {
     /// 検索を止めている間は全行を 0 件とし、検索から外したフォルダも数えない。
     /// 復帰や選び直しの後は、走査が完了するまで以前の件数を表示しない。
     /// 不在の間は索引の件数を保つ。上限を超えた行も、実体が変わっていなければそのまま数える。
-    fn folder_count(&self, root: &Path, index: Option<&SearchIndex>) -> usize {
+    fn folder_count(&self, root: &Path, index: Option<&SearchIndex>) -> Option<usize> {
         if self.suspended {
-            return 0;
+            return Some(0);
         }
-        let Some(index) = index else { return 0 };
+        let Some(index) = index else { return Some(0) };
         let shared = self.shared.lock().unwrap();
         if shared.hidden_folders.contains(root) || self.deferred_folders.contains(root) {
-            return 0;
+            return Some(0);
         }
         if self.awaiting_scan.contains(root) && !self.missing.contains(root) {
-            return 0;
+            return Some(0);
         }
         let retry = shared.file_retry.get(root).cloned();
+        let verified = shared.verified_files.get(root).cloned();
         drop(shared);
         let excluded = retry.iter().flatten().map(PathBuf::as_path);
-        index.count_folder_excluding(root, excluded).unwrap_or(0)
+        index.count_folder_excluding(root, excluded, verified.as_ref()).ok()
     }
 
     /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
@@ -2762,27 +2861,37 @@ impl Worker {
             self.open_file_index();
         }
         let index = if enabled { self.index.as_ref() } else { None };
-        let rows: Vec<FolderStatus> = folders
-            .iter()
-            .map(|folder| {
-                let root = Path::new(&folder.path);
-                FolderStatus {
-                    path: folder.path.clone(),
-                    no_content: folder.no_content,
-                    files: self.folder_count(root, index),
-                    missing: enabled && self.missing.contains(root),
-                    // 復帰後の上限超過は、新しい件数と一緒に知らせる。
-                    truncated: enabled && self.truncated.contains_key(root) && !self.awaiting_scan.contains(root),
-                    unconfirmed: folder.place.is_none() || (enabled && self.unplaced.contains(root)),
+        let mut count_retry = false;
+        let mut rows = Vec::with_capacity(folders.len());
+        for folder in &folders {
+            let root = Path::new(&folder.path);
+            let files = match self.folder_count(root, index) {
+                Some(files) => files,
+                None => {
+                    // 集計できるまで前の件数を保つ。登録が外れた行は通知しない。
+                    count_retry = true;
+                    let shared = self.shared.lock().unwrap();
+                    let Some(previous) = shared.status.folders.iter().find(|row| row.path == folder.path) else { return };
+                    previous.files
                 }
-            })
-            .collect();
+            };
+            rows.push(FolderStatus {
+                path: folder.path.clone(),
+                no_content: folder.no_content,
+                files,
+                missing: enabled && self.missing.contains(root),
+                // 復帰後の上限超過は、新しい件数と一緒に知らせる。
+                truncated: enabled && self.truncated.contains_key(root) && !self.awaiting_scan.contains(root),
+                unconfirmed: folder.place.is_none() || (enabled && self.unplaced.contains(root)),
+            });
+        }
         let _order = self.order.lock().unwrap();
         let status = {
             let mut shared = self.shared.lock().unwrap();
             if !current(&shared) {
                 return;
             }
+            self.count_retry = count_retry;
             // 同じ世代の行は登録順に並ぶ。まだ表示していない行は初回の通知に任せる。
             if counts_only && !rows.iter().zip(&shared.status.folders).any(|(row, prior)| {
                 row.files != prior.files || row.missing != prior.missing
@@ -2863,6 +2972,8 @@ fn list_folders(shared: &mut Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod recovery;
 
     const INDEX_WAIT: Duration = Duration::from_secs(20);
 
@@ -3542,6 +3653,7 @@ mod tests {
             unsynced_notes: HashSet::new(),
             file_retry: BTreeMap::new(),
             hidden_folders: HashSet::new(),
+            verified_files: HashMap::new(),
             folders: Vec::new(),
             generation,
             rebuild_generation: None,

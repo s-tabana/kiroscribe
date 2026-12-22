@@ -1,7 +1,7 @@
 {
   "name": "kiroscribe",
   "private": true,
-  "version": "0.5.14",
+  "version": "0.5.15",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
+    "lint": "ast-grep test && node lint/test-paths.mjs && ast-grep scan src src-tauri/src crates/core/src",
     "build:e2e": "tauri build --debug --no-bundle --features e2e --config scripts/tauri.ci.conf.json",
     "test:e2e": "node e2e/run.mjs",
     "test:e2e:browser": "node --test --test-concurrency=1 --test-timeout=180000 e2e/browser/harness.test.mjs e2e/browser/lint.test.mjs e2e/browser/browser.test.mjs",
@@ -30,6 +31,7 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@ast-grep/cli": "0.51.4",
     "@tauri-apps/cli": "^2.13.0",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
