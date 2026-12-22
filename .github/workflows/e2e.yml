@@ -69,13 +69,11 @@ jobs:
       # 入れたあと、実行ファイルの場所を確かめて、E2E の起動スクリプトに渡す
       - name: システムの依存関係（Linux）
         if: runner.os == 'Linux'
+        timeout-minutes: 20
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/apt-install.sh --webdriver \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libasound2-dev \
             xvfb dbus
-          sudo apt-get install -y --no-install-recommends webkitgtk-webdriver \
-            || sudo apt-get install -y --no-install-recommends webkit2gtk-driver
           driver="$(command -v WebKitWebDriver || true)"
           if [ -z "$driver" ]; then
             driver="$(dpkg -L webkitgtk-webdriver webkit2gtk-driver 2>/dev/null | grep -m1 '/WebKitWebDriver$' || true)"
