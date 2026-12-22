@@ -325,42 +325,40 @@ impl ReferenceStateMachine for Model {
     }
 
     fn preconditions(s: &Self, op: &Action) -> bool {
-        // 既知の不具合。退出後に古い参加だけを読んで再起動すると、
-        // 専用ログがないまま4秒たった時点で録音が始まる。
-        let stale_join = !s.joined
-            && s.hidden()
-            && s.shared.readable()
-            && s.shared.has_state()
-            && s.restarted_in_gap.is_some();
-        if stale_join
-            && s.restarted_in_gap
-                .is_some_and(|at| s.elapsed + POLL - at >= CONFIRM)
-            && matches!(
-                op,
-                Wait | Forward | Back(_) | Rotate | TestMic | RestoreAndTestMic | CaptureReadFailed
-            )
-        {
-            return false;
-        }
         let previous_gap = s.joined_in_gap
             && s.hidden_since
                 .is_some_and(|since| s.shared_updated <= Some(since));
+        let stale_shared = !s.joined
+            && s.restarted_in_gap.is_some()
+            && s.shared.readable()
+            && s.shared.has_state()
+            && !s.shared.peer_left;
+        // MTG-050。古い共有参加が残る間は、4秒連続のマイク使用で開始が確定するため、
+        // 確定に達する連続確認だけを除外し、4秒未満の確認は生成する。
+        let confirms_stale_mic = stale_shared
+            && s.candidate_since
+                .is_some_and(|at| s.elapsed + POLL - at >= CONFIRM);
         match op {
             Restore => s.hidden(),
             Hide => !s.hidden(),
             // MTG-049・052。以前の消失中の共有参加を再検索している場合を除く。
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
-            // MTG-049・052。再検索中にも単発のマイク確認を行う。
-            TestMic => !s.joined && (s.search_started.is_none() || s.candidate_since.is_none()),
+            // MTG-049・050・052。再検索中は単発のマイク確認を行う。
+            // 古い共有参加が残る場合は4秒未満の連続確認を許す。
+            TestMic => {
+                !s.joined
+                    && (s.search_started.is_none() || s.candidate_since.is_none())
+                    && !confirms_stale_mic
+            }
             RestoreAndTestMic => {
                 !s.joined
                     && s.hidden()
                     && (s.search_started.is_none() || s.candidate_since.is_none())
+                    && !confirms_stale_mic
             }
             Leave | LeaveWithCapture => s.can_leave(matches!(op, LeaveWithCapture)),
             Join | RestoreAndJoin | JoinAndRotate => {
-                // 既知の不具合。古い参加を読み直した直後の再参加は4秒未満で録音が始まる。
-                !s.joined && !stale_join && (!matches!(op, RestoreAndJoin) || s.hidden())
+                !s.joined && (!matches!(op, RestoreAndJoin) || s.hidden())
             }
             // MTG-050。時計の戻り後にディスク上の時刻順が逆転した状態での再起動は、
             // 再起動後の監視が過去の時計変更を知らないため除外する。
@@ -412,6 +410,7 @@ impl ReferenceStateMachine for Model {
         s.update_search(*op);
         let at = row_time(s.wall_offset, 0);
         let join_wall = row_time(s.wall_offset, 1);
+        let had_store_exit = s.store.disk_exit_wall.is_some();
         let record = if hidden { &mut s.shared } else { &mut s.store };
         match op {
             PeerJoin if !s.joined => {
@@ -522,6 +521,9 @@ impl ReferenceStateMachine for Model {
             }
             Restore | RestoreAndTestMic => {
                 s.hidden_since = None;
+                if matches!(op, Restore) && !s.joined && s.store.disk_exit_wall.is_some() {
+                    s.restarted_in_gap = None;
+                }
                 if s.joined && s.store.readable() {
                     s.unknown_state &= !s.store.has_state();
                     s.readable_since.get_or_insert(s.elapsed);
@@ -575,7 +577,20 @@ impl ReferenceStateMachine for Model {
         {
             s.mic_confirmed_since = None;
         }
-        let mic_candidate = search_mic || restored_from_gap;
+        let stale_mic = !s.joined
+            && s.restarted_in_gap.is_some()
+            && s.shared.readable()
+            && s.shared.has_state()
+            && !s.shared.peer_left
+            && matches!(op, TestMic | RestoreAndTestMic);
+        if !s.hidden()
+            && !s.joined
+            && (had_store_exit || s.store.disk_exit_wall.is_some())
+            && !matches!(op, TestMic | RestoreAndTestMic)
+        {
+            s.restarted_in_gap = None;
+        }
+        let mic_candidate = search_mic || restored_from_gap || stale_mic;
         if s.joined || mic_candidate {
             let since = *s.candidate_since.get_or_insert(s.elapsed);
             if matches!(op, Join | JoinAndRotate | RestoreAndJoin) {
@@ -1041,13 +1056,27 @@ fn late_stop_after_restart_in_gap() {
     ]);
 }
 
-// 既知の不具合。専用ログに退出を書いた後、消失中に再起動すると録音が始まる。
+// 専用ログに退出を書いた後、消失中に再起動しても録音が始まらない。
 #[test]
-#[should_panic(expected = "未参加で開始")]
 fn restart_after_store_exit() {
-    replay(&[
+    replay_generated(&[
         Hide,
         Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        Wait,
+        Wait,
+    ]);
+}
+
+// 前世代の共有ログだけに古い参加が残る状態で消失中に再起動しても録音が始まらない。
+#[test]
+fn restart_after_store_exit_with_rotated_shared_join() {
+    replay_generated(&[
+        Hide,
+        JoinAndRotate,
         Restore,
         Leave,
         Hide,
@@ -1116,11 +1145,10 @@ fn restart_in_other_log_after_rollback() {
     replay_generated(&[Join, Hide, Back(30_000), RestartSlack]);
 }
 
-// 既知の不具合。退出済みの記録を読んだ直後に再参加すると、開始の確定が早まる。
+// 退出済みの記録を読んだ直後に再参加しても、新しい参加から 4 秒で確定する。
 #[test]
-#[should_panic(expected = "開始の確定前に録音")]
 fn rejoin_after_stale_start() {
-    replay(&[Hide, Join, Restore, Leave, Hide, RestartKiroscribe, Join]);
+    replay_generated(&[Hide, Join, Restore, Leave, Hide, RestartKiroscribe, Join]);
 }
 
 #[test]
@@ -1927,4 +1955,143 @@ fn invalid_utf8_prefix_before_initial_rows() {
         pc.step(&s, op);
     }
     Desktop::teardown(pc, s);
+}
+
+#[test]
+fn stale_shared_join_boundaries_in_recording_model() {
+    // 消失中の再起動後に他者の参加行だけが増えても録音を始めない。
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        PeerJoinWithoutState,
+        Wait,
+        Wait,
+    ]);
+    // 終了が切り替わって消えた専用ログが戻っても、音声未使用なら録音を始めない。
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Rotate,
+        Rotate,
+        Hide,
+        RestartKiroscribe,
+        Restore,
+        Wait,
+        Wait,
+    ]);
+    // 単発のマイク確認の後に待機すれば録音を始めず、直後に再参加すればマイク確認から 4 秒で確定する。
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        TestMic,
+        Wait,
+        Wait,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        TestMic,
+        Join,
+        Wait,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        RestoreAndTestMic,
+        Join,
+        Wait,
+    ]);
+    // 専用ログの復帰直後にマイクの確認を続けても、古い共有参加の制限が不要な場合は生成・再生できる。
+    replay_generated(&[
+        Join,
+        Hide,
+        Leave,
+        RestartKiroscribe,
+        RestoreAndTestMic,
+        TestMic,
+        Wait,
+        Wait,
+    ]);
+}
+
+// 古い共有参加が残る場合でも、4秒の確定前までは連続したマイク確認を生成・再生できる。
+#[test]
+fn restore_and_retest_mic_with_stale_shared_join() {
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        RestoreAndTestMic,
+        TestMic,
+        Wait,
+        Wait,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        RestoreAndTestMic,
+        TestMic,
+        Join,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        TestMic,
+        TestMic,
+        Wait,
+        Wait,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        TestMic,
+        RestoreAndTestMic,
+        Wait,
+        Wait,
+    ]);
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        PeerLeave,
+        TestMic,
+        Join,
+        Wait,
+    ]);
 }
