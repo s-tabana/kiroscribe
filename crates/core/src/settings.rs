@@ -399,19 +399,36 @@ impl Database {
     /// 設定を保存する。自動録音の保存値が変わったときは、通し番号を 1 つ進める。
     /// 保存値の読み書きと番号の読み書きは、呼び出し側が `Database` の排他を持つ間に行う。
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
+        let previous = self.stored_auto_record_meetings();
+        let settings = self.write_settings(settings)?;
+        // 読めなかったときは、変わったものとして進める。番号が余分に進んでも、画面が使う値は保存値のままである。
+        if previous != Some(settings.auto_record_meetings) {
+            self.advance_auto_record_revision();
+        }
+        Ok(settings)
+    }
+
+    /// トレイでの自動録音の切り替えを保存する。値が前と同じでも、通し番号を 1 つ進める。
+    /// 画面は、番号が進んだことで、画面で値を変えた後の切り替えを見分ける。排他は `save_settings` と同じ。
+    pub fn save_tray_settings(&self, settings: Settings) -> Result<Settings> {
+        let settings = self.write_settings(settings)?;
+        self.advance_auto_record_revision();
+        Ok(settings)
+    }
+
+    fn write_settings(&self, settings: Settings) -> Result<Settings> {
         let settings = settings.validated()?;
         let json = serde_json::to_string(&settings)?;
-        let previous = self.stored_auto_record_meetings();
         self.conn().execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SETTINGS_KEY, json],
         )?;
-        // 読めなかったときは、変わったものとして進める。番号が余分に進んでも、画面が使う値は保存値のままである。
-        if previous != Some(settings.auto_record_meetings) {
-            self.auto_record_revision.fetch_add(1, Ordering::SeqCst);
-        }
         Ok(settings)
+    }
+
+    fn advance_auto_record_revision(&self) {
+        self.auto_record_revision.fetch_add(1, Ordering::SeqCst);
     }
 
     /// 保存してある自動録音の値。保存したことがなければ既定値。読めないときは `None`。
@@ -521,6 +538,37 @@ mod tests {
         assert!(!db.load_settings().unwrap().auto_record_meetings);
     }
 
+    // [TRY-004]
+    #[test]
+    fn a_tray_save_advances_the_revision_even_when_the_value_stays_the_same() {
+        let db = Database::open_in_memory().unwrap();
+        for (value, expected) in [(true, 1), (false, 2), (false, 3)] {
+            db.save_tray_settings(Settings { auto_record_meetings: value, ..Settings::default() }).unwrap();
+            assert_eq!(db.auto_record_revision(), expected, "値 {value} を保存した後");
+            assert_eq!(db.load_settings().unwrap().auto_record_meetings, value);
+        }
+    }
+
+    // [TRY-004][SET-002]
+    #[test]
+    fn a_failed_write_keeps_the_stored_value_and_the_revision() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_settings_insert BEFORE INSERT ON settings
+                 BEGIN SELECT RAISE(ABORT, '書き込みを拒否'); END;",
+            )
+            .unwrap();
+        for value in [true, false] {
+            let draft = Settings { auto_record_meetings: value, ..Settings::default() };
+            assert!(db.save_settings(draft.clone()).is_err(), "画面の保存（値 {value}）");
+            assert!(db.save_tray_settings(draft).is_err(), "トレイの保存（値 {value}）");
+            assert_eq!(db.auto_record_revision(), 1);
+            assert!(!db.load_settings().unwrap().auto_record_meetings);
+        }
+    }
+
     // [TRY-004][SET-002]
     #[test]
     fn the_revised_pair_matches_the_stored_value_after_every_kind_of_save() {
@@ -533,7 +581,7 @@ mod tests {
 
         // トレイの保存。
         let before = db.load_settings().unwrap();
-        db.save_settings(Settings { auto_record_meetings: false, ..before.clone() }).unwrap();
+        db.save_tray_settings(Settings { auto_record_meetings: false, ..before.clone() }).unwrap();
         assert_eq!(pair(&db), (false, 1));
 
         // 画面の保存で、自動録音を変えないときは、値も番号も進まない。

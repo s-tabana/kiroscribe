@@ -655,7 +655,7 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
     let result = {
         let db = state.db();
         crate::debug::load_settings(app, &db).map(|before| {
-            let saved = db.save_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            let saved = db.save_tray_settings(Settings { auto_record_meetings: checked, ..before.clone() });
             (before, saved, db.auto_record_revision())
         })
     };

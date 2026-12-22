@@ -191,7 +191,7 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
     assert_eq!(h.events("settings-changed")[1]["autoRecordMeetings"], true);
 }
 
-/// 自動録音の保存値が変わるたびに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
+/// 自動録音の保存値が変わったときと、トレイで保存したときに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
 /// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
 // [TRY-004][IPC-002][IPC-005]
 #[test]
@@ -628,6 +628,18 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
     assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+}
+
+// [TRY-004][IPC-005]
+#[test]
+fn a_tray_save_of_the_stored_value_advances_the_revision() {
+    let h = Harness::new();
+    let revision = h.state().next_tray_revision();
+    tauri::async_runtime::block_on(crate::background::save_tray_choice(h.app.handle(), true, revision)).unwrap();
+    let told = h.events("settings-changed");
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(true), json!(1)));
+    assert_eq!(told[0], h.ok("get_settings", json!({})));
 }
 
 pub(super) fn register_auto_item(h: &Harness) -> tauri::menu::CheckMenuItem<crate::runtime::Runtime> {

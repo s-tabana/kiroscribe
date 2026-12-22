@@ -422,6 +422,149 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
   });
 });
 
+/** 画面の保存を、本体が受け付けた後、書き込みの前で止める backend。 */
+function gatedBackend(initial: boolean) {
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  const backend = createMemoryBackend({
+    settings: { autoRecordMeetings: initial },
+    beforeSettingsWrite: () => {
+      if (!first) return undefined;
+      first = false;
+      return waiting;
+    },
+  });
+  return { backend, release: () => act(async () => release()) };
+}
+
+/** 保存し直しても、画面に出ている自動録音の値が保存値のまま変わらないことを確かめる。 */
+async function expectResaveKeeps(backend: MemoryBackend, value: boolean) {
+  rename("再保存");
+  const again = vi.spyOn(backend, "saveSettings");
+  await act(async () => { save(); });
+  expect(again).toHaveBeenLastCalledWith(expect.objectContaining({ myName: "再保存" }), false);
+  expect(await stored(backend)).toBe(value);
+  expect(auto().checked).toBe(value);
+}
+
+describe("設定画面の自動録音: 保存の受付後と、保存値が変わらないトレイの切り替え", () => {
+  it.each([
+    { initial: true, early: false },
+    { initial: true, early: true },
+    { initial: false, early: false },
+    { initial: false, early: true },
+  ])(
+    "[TRY-004] 保存の受付後にトレイを 2 回押したときは、画面も保存値にする（初期値 $initial、通知が応答より先 $early）",
+    async ({ initial, early }) => {
+      const { backend, release } = gatedBackend(initial);
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      click();
+      const saving = holdSave(backend);
+      await act(async () => { save(); });
+      // 書き込みを待つ間に、トレイを 2 回押す。
+      await act(async () => {
+        void backend.toggleAutoRecordFromTray();
+        void backend.toggleAutoRecordFromTray();
+      });
+      await release();
+      const deliver = async () => { for (const notice of notices.queue) await notices.send(notice); };
+      if (early) await deliver();
+      await saving.respond();
+      expect(screen.getByRole("status")).toHaveTextContent("設定を保存しました");
+      expect(await stored(backend)).toBe(initial);
+      expect(auto().checked).toBe(initial);
+      if (!early) await deliver();
+      expect(auto().checked).toBe(initial);
+      await expectResaveKeeps(backend, initial);
+    },
+  );
+
+  it.each([true, false])(
+    "[TRY-004] 前の保存が失敗した後の読み直しが通知より先に届いても、最後のトレイの切り替えを表示する（初期値 %s）",
+    async (initial) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
+      const first = open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      click();
+      const failing = holdSave(backend, "failure");
+      await act(async () => { save(); });
+      first.unmount();
+      const notices = holdNotices(backend);
+      await act(async () => { open(backend); });
+      // 画面で 2 回変えた後に、トレイで切り替える。
+      click();
+      click();
+      await toggle(backend);
+      await failing.respond();
+      expect(screen.getByRole("status")).toHaveTextContent("入力エラー");
+      expect(await stored(backend)).toBe(!initial);
+      expect(auto().checked).toBe(!initial);
+      await notices.send(notices.queue[0]);
+      expect(auto().checked).toBe(!initial);
+      await expectResaveKeeps(backend, !initial);
+    },
+  );
+
+  it.each([
+    { initial: true, early: false },
+    { initial: true, early: true },
+    { initial: false, early: false },
+    { initial: false, early: true },
+  ])(
+    "[TRY-004] 画面で変えた後に、保存値と同じ値になるトレイの切り替えがあれば、その値を表示する（初期値 $initial、通知が応答より先 $early）",
+    async ({ initial, early }) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      click();
+      const saving = holdSave(backend);
+      await act(async () => { save(); });
+      // 保存の後で、トレイのチェックは初期値のまま。画面で初期値に戻してから、トレイを押す。
+      click();
+      expect(auto().checked).toBe(initial);
+      await act(async () => { await backend.toggleAutoRecordFromTray(!initial); });
+      if (early) await notices.send(notices.queue[0]);
+      await saving.respond();
+      if (!early) await notices.send(notices.queue[0]);
+      expect(await stored(backend)).toBe(!initial);
+      expect(auto().checked).toBe(!initial);
+      await expectResaveKeeps(backend, !initial);
+    },
+  );
+
+  it.each([true, false])(
+    "[TRY-004] 通知の後の保存値の確かめの途中に古い通知が届き、保存が失敗しても、保存値に合わせる（初期値 %s）",
+    async (initial) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      await toggle(backend);
+      await toggle(backend);
+      const [older, newer] = notices.queue;
+
+      // 次の読み取りを止める。通知の後に保存値を読み直す画面では、その読み取りが止まる。
+      const checking = holdRead(backend);
+      await notices.send(newer);
+      rename("保存前");
+      const failing = holdSave(backend, "failure");
+      await act(async () => { save(); });
+      await notices.send(older);
+      await checking.resume();
+      await failing.respond();
+
+      expect(screen.getByRole("status")).toHaveTextContent("入力エラー");
+      expect(await stored(backend)).toBe(initial);
+      expect(auto().checked).toBe(initial);
+      await expectResaveKeeps(backend, initial);
+    },
+  );
+});
+
 // ---- 届く順番を入れ替える、固定した乱数の種のテスト ----
 
 /** 乱数（mulberry32）。種を固定して、同じ順番を繰り返す。 */
@@ -436,43 +579,67 @@ function random(seed: number) {
   };
 }
 
-type Delivery =
-  | { type: "reread-call"; instance: number }
-  | { type: "read"; instance: number; initial: boolean; value: RevisedSettings }
-  | { type: "notice"; instance: number; value: RevisedSettings }
-  | { type: "saved"; instance: number; value: RevisedSettings }
-  | { type: "click"; instance: number };
+/** 保存値に影響する操作。順番は、値が決まった順番。 */
+type Operation =
+  | { type: "open" }
+  | { type: "tray" }
+  | { type: "click"; value: boolean }
+  | { type: "save"; succeeds: boolean };
 
-interface Instance {
-  id: number;
-  reads: number;
-  /** 設定を開いたときに、前の画面の保存が終わっていなかったか */
-  afterPendingSave: boolean;
+interface Pending {
+  release: () => void;
+  /** いま開いている画面が、この通知・応答を受け取ると知るトレイの切り替えの数 */
+  notice?: { instance: number; trays: number };
 }
 
 /**
- * 読み取り・保存の応答・通知を、すぐには届けずに保留にし、乱数の順番で届ける。
+ * 画面の保存の書き込み・読み取り・保存の応答・通知を、すぐには進めずに保留にし、乱数の順番で進める。
  * 本体の値は、読み取りと保存の時点の値を、応答に載せて返す。
  */
 function scrambledWorld(initial: boolean, next: () => number) {
-  const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
-  const pending: { release: () => void }[] = [];
-  const log: Delivery[] = [];
-  let current: Instance | null = null;
-  let seq = 0;
+  const pending: Pending[] = [];
+  let holdWrite = false;
+  let writing = false;
+  const seen = { unapplied: 0, failed: 0, clickWhileSaving: 0, sameValueTray: 0 };
+  const backend = createMemoryBackend({
+    settings: { autoRecordMeetings: initial },
+    beforeSettingsWrite: () => {
+      if (!holdWrite) return undefined;
+      writing = true;
+      return new Promise<void>((resolve) => {
+        pending.push({ release: () => { writing = false; resolve(); } });
+      });
+    },
+  });
+  const operations: Operation[] = [];
+  let instance = 0;
+  let trays = 0;
+  /** いま開いている画面が、読み取りか通知で知ったトレイの切り替えの数 */
+  let known = 0;
   let pendingSaves = 0;
   const subscriptions = new Set<number>();
+  let seq = 0;
+  // 通知は、トレイの保存が終わった時点で出る。
+  void backend.onSettingsChanged(() => {
+    trays += 1;
+    operations.push({ type: "tray" });
+  });
+  const learn = (owner: number, count: number) => {
+    if (owner === instance) known = Math.max(known, count);
+  };
 
   const listen = backend.onSettingsChanged;
   vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
-    const owner = current!;
+    const owner = instance;
     const id = ++seq;
     subscriptions.add(id);
     const unsubscribe = await listen((value) => {
+      const count = trays;
       pending.push({
+        notice: { instance: owner, trays: count },
         release: () => {
           if (!subscriptions.has(id)) return;
-          log.push({ type: "notice", instance: owner.id, value });
+          learn(owner, count);
           cb(value);
         },
       });
@@ -485,71 +652,80 @@ function scrambledWorld(initial: boolean, next: () => number) {
 
   const read = backend.getSettings;
   vi.spyOn(backend, "getSettings").mockImplementation(() => {
-    const owner = current!;
-    const initialRead = owner.reads++ === 0;
-    if (!initialRead) log.push({ type: "reread-call", instance: owner.id });
+    const owner = instance;
+    const count = trays;
     const snapshot = read();
     return new Promise((resolve) => {
       pending.push({
         release: () => {
-          void snapshot.then((value) => {
-            log.push({ type: "read", instance: owner.id, initial: initialRead, value });
-            resolve(value);
-          });
+          learn(owner, count);
+          void snapshot.then(resolve);
         },
       });
     });
   });
 
   const write = backend.saveSettings;
-  let failNext = false;
   vi.spyOn(backend, "saveSettings").mockImplementation((settings, changed) => {
-    const owner = current!;
-    const fails = failNext;
-    failNext = false;
+    const fails = next() < 0.25;
+    holdWrite = !fails && next() < 0.6;
+    operations.push({ type: "save", succeeds: !fails });
+    if (fails) seen.failed += 1;
     pendingSaves += 1;
     const applied = fails ? null : write(settings, changed);
+    holdWrite = false;
     return new Promise((resolve, reject) => {
       pending.push({
         release: () => {
           pendingSaves -= 1;
           if (!applied) return reject("入力エラー");
-          void applied.then((value) => {
-            log.push({ type: "saved", instance: owner.id, value });
-            resolve(value);
-          });
+          void applied.then(resolve);
         },
       });
     });
   });
 
-  const deliverOne = async () => {
-    const [message] = pending.splice(Math.floor(next() * pending.length), 1);
+  const deliver = async (index: number) => {
+    const [message] = pending.splice(index, 1);
     await act(async () => { message.release(); });
   };
+  const deliverOne = () => deliver(Math.floor(next() * pending.length));
 
   let view: ReturnType<typeof open> | null = null;
   const openInstance = async () => {
     view?.unmount();
-    current = { id: (current?.id ?? 0) + 1, reads: 0, afterPendingSave: pendingSaves > 0 };
+    instance += 1;
+    known = 0;
+    operations.push({ type: "open" });
     await act(async () => { view = open(backend); });
   };
 
-  const enabledSave = () => {
-    const button = screen.queryByRole("button", { name: "設定を保存" });
-    return button && !(button as HTMLButtonElement).disabled ? button : null;
-  };
   const actions = {
-    toggle: async () => { await toggle(backend); },
+    toggle: async () => {
+      // トレイのチェックは保存の後で更新されるため、保存値と同じ値を選ぶことがある。
+      const current = (await read()).autoRecordMeetings;
+      const same = !writing && next() < 0.25;
+      if (same) seen.sameValueTray += 1;
+      // 保存の受付後の操作。本体は、画面の自動録音の値を適用しない。
+      if (writing) seen.unapplied += 1;
+      await act(async () => { void backend.toggleAutoRecordFromTray(same ? current : undefined); });
+    },
     click: async () => {
-      if (!screen.queryByLabelText(/会議を検出したら自動で録音/) || !enabledSave()) return;
-      log.push({ type: "click", instance: current!.id });
+      if (!screen.queryByLabelText(/会議を検出したら自動で録音/)) return;
+      // 利用者は、保存されたトレイの切り替えが画面に届いた後で、画面の値を変える。
+      for (;;) {
+        const index = pending.findIndex((item) => item.notice?.instance === instance && item.notice.trays > known);
+        if (known >= trays || index < 0) break;
+        await deliver(index);
+      }
+      if (pendingSaves > 0) seen.clickWhileSaving += 1;
       await act(async () => { click(); });
+      operations.push({ type: "click", value: auto().checked });
     },
     save: async () => {
-      const button = enabledSave();
-      if (!button) return;
-      failNext = next() < 0.25;
+      // 役割での検索は遅いため、ボタンの文字で探す（保存中は文字が「保存中…」になる）。
+      const button = screen.queryByText<HTMLButtonElement>("設定を保存", { selector: "button" });
+      if (!button || button.disabled) return;
       await act(async () => { fireEvent.click(button); });
     },
     reopen: openInstance,
@@ -559,71 +735,55 @@ function scrambledWorld(initial: boolean, next: () => number) {
     .flatMap(([name, weight]) => Array<keyof typeof actions>(weight).fill(name));
 
   return {
-    backend,
-    log,
+    operations,
+    seen,
     /** 本体の保存値（保留にしない読み取り） */
     stored: async () => (await read()).autoRecordMeetings,
-    get instance() { return current!; },
     async run(steps: number) {
       await openInstance();
       for (let step = 0; step < steps; step++) await actions[bag[Math.floor(next() * bag.length)]]();
-      // 保留の応答と通知を、すべて乱数の順番で届ける。届けた結果の読み直しも、同じように届ける。
+      // 保留の書き込み・応答・通知を、すべて乱数の順番で進める。その結果の読み直しも、同じように進める。
       for (let guard = 0; pending.length && guard < 200; guard++) await deliverOne();
       expect(pending).toHaveLength(0);
     },
   };
 }
 
-/** 届いた順番から、最後の画面が出すはずの値と、利用者の未保存の変更の有無を求める。 */
-function expectedView(log: Delivery[], instance: Instance) {
-  let held: RevisedSettings | null = null;
-  let shown: boolean | null = null;
-  let edited = false;
-  let rereadStarted = false;
-  const adopt = (value: RevisedSettings) => {
-    if (held && value.autoRecordRevision <= held.autoRecordRevision) return;
-    held = value;
-    shown = value.autoRecordMeetings;
-    edited = false;
-  };
-  for (const entry of log.filter((item) => item.instance === instance.id)) {
-    if (entry.type === "click") {
-      shown = !shown;
-      edited = true;
-    } else if (entry.type === "reread-call") {
-      rereadStarted = true;
-    } else if (entry.type === "read") {
-      // 開き直した画面の最初の読み取りは、読み直しを始めた後に届いたら捨てる。
-      if (entry.initial && instance.afterPendingSave && rereadStarted) continue;
-      adopt(entry.value);
-    } else {
-      adopt(entry.value);
-    }
+/**
+ * 操作の順番だけから、最後の画面に残る、保存していない画面の値を求める。無ければ null。
+ * 最後に開いた画面で値を変え、その後にトレイの切り替えも、成功する保存も無いときに残る。
+ */
+function unsavedEdit(operations: Operation[]) {
+  let edit: boolean | null = null;
+  for (const operation of operations) {
+    if (operation.type === "click") edit = operation.value;
+    else if (operation.type !== "save" || operation.succeeds) edit = null;
   }
-  return { shown, edited };
+  return edit;
 }
 
 const ROUNDS = 240;
 
 describe("設定画面の自動録音: 通知と応答の届く順番を入れ替える", () => {
-  it("[TRY-004] 固定した乱数の種で順番を入れ替えても、未保存の変更が無ければ本体の値と、あればその変更と同じになる", async () => {
+  it("[TRY-004] 固定した乱数の種で順番を入れ替えても、保存していない画面の値があればその値、無ければ本体の値と同じになる", async () => {
     const next = random(20261222);
     let withEdit = 0;
+    const total = { unapplied: 0, failed: 0, clickWhileSaving: 0, sameValueTray: 0 };
     for (let round = 0; round < ROUNDS; round++) {
       cleanup();
       vi.restoreAllMocks();
       const world = scrambledWorld(next() < 0.5, next);
       await world.run(6 + Math.floor(next() * 8));
 
-      const expected = expectedView(world.log, world.instance);
-      const actual = auto().checked;
-      const label = `${round} 回目: ${JSON.stringify(world.log.map((item) => item.type))}`;
-      expect(actual, label).toBe(expected.shown);
-      if (expected.edited) withEdit += 1;
-      else expect(actual, label).toBe(await world.stored());
+      const edit = unsavedEdit(world.operations);
+      const label = `${round} 回目: ${JSON.stringify(world.operations)}`;
+      expect(auto().checked, label).toBe(edit ?? await world.stored());
+      if (edit !== null) withEdit += 1;
+      for (const key of Object.keys(total) as (keyof typeof total)[]) total[key] += world.seen[key];
     }
-    // 未保存の変更が残る場合と、残らない場合の両方を、数を数えて確かめる。
+    // 対象の順番が含まれていることを、数を数えて確かめる。
     expect(withEdit).toBeGreaterThan(10);
     expect(withEdit).toBeLessThan(ROUNDS - 10);
+    for (const count of Object.values(total)) expect(count, JSON.stringify(total)).toBeGreaterThan(10);
   }, 30_000);
 });

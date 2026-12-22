@@ -77,7 +77,7 @@ const MIGRATIONS: &[&str] = &[
 /// アプリのデータベース。`rusqlite::Connection` は `Sync` ではないため、呼び出し側で `Mutex` に包む。
 pub struct Database {
     conn: Connection,
-    /// 自動録音の保存値の通し番号。保存値が変わるたびに 1 つ進める。起動の間だけ有効で、保存しない。
+    /// 自動録音の保存値の通し番号。保存値が変わるたびと、トレイで保存するたびに 1 つ進める。起動の間だけ有効で、保存しない。
     /// 値と同じ排他（呼び出し側の `Mutex`）の中で読み書きする（`settings.rs`）。
     pub(crate) auto_record_revision: AtomicU64,
 }

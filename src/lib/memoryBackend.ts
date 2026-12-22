@@ -121,6 +121,11 @@ interface MemoryOptions {
   submitLogs?: (progress: (value: Omit<LogSubmitProgress, "requestId">) => void) => Promise<LogSubmission>;
   /** テスト用: 前のホスト用の「その他（OpenAI 互換）」キー削除を失敗させるか返す */
   failCustomKeyDelete?: () => boolean;
+  /**
+   * テスト用: 画面の保存を受け付けてから書き込むまで待たせる Promise を返す（本体がロックを待つ状態の再現）。
+   * 返さなければ、すぐに書き込む。
+   */
+  beforeSettingsWrite?: () => Promise<void> | undefined;
 }
 
 /** テストから文字起こしやエラーを発生させるための追加機能 */
@@ -133,8 +138,11 @@ export interface MemoryBackend extends Backend {
   /** 会議の自動検出を再現する（テスト・プレビュー用） */
   simulateMeetingNote(title: string): Note;
   simulateMeetingNoteDeletion(id: string): Promise<void>;
-  /** タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする */
-  toggleAutoRecordFromTray(): Promise<void>;
+  /**
+   * タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする。`checked` は選んだ後のチェック。
+   * 本体はチェックを保存の後で更新するため、保存中は、保存値と同じ値を選ぶことがある。省略すると切り替える。
+   */
+  toggleAutoRecordFromTray(checked?: boolean): Promise<void>;
   requestOpenNote(request: OpenNoteRequest): void;
   requestOpenCompanionDetail(request: OpenCompanionDetailRequest): void;
   setCompanionWindow(payload: CompanionWindowPayload | null): void;
@@ -326,13 +334,19 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     ...DEFAULT_SETTINGS,
     ...options.settings,
   });
-  /** 自動録音の保存値の通し番号。保存値が変わるたびに 1 つ進める（本体と同じ規則）。 */
+  /** 自動録音の保存値の通し番号。保存値が変わるたびと、トレイで保存するたびに 1 つ進める（本体と同じ規則）。 */
   let autoRecordRevision = 0;
   /** 設定の保存値を入れ替え、自動録音の値が変わったときは通し番号を進める。 */
   const store = (next: Settings) => {
     if (next.autoRecordMeetings !== settings.autoRecordMeetings) autoRecordRevision += 1;
     settings = next;
   };
+  /** トレイの操作の回数。画面の保存の受付後に操作があれば、画面で変えた自動録音は適用しない（本体と同じ規則）。 */
+  let trayClicks = 0;
+  /** 保存を待っているトレイの操作で選んだ値（トレイのメニューのチェック） */
+  let trayChoice: boolean | null = null;
+  /** 受け付けた画面の保存が、書き込みを待っている間の Promise。終わるまで、トレイの保存は待つ。 */
+  let dialogWrite: Promise<void> | null = null;
   /** 保存値と通し番号を、同じ時点の組にして返す。 */
   const revised = (): RevisedSettings => ({ ...settings, autoRecordRevision });
   const keys: Record<Exclude<Provider, "custom">, boolean> = {
@@ -765,6 +779,17 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       return revised();
     },
     async saveSettings(next, autoRecordChanged = true) {
+      const accepted = trayClicks;
+      const waiting = options.beforeSettingsWrite?.();
+      if (waiting) {
+        dialogWrite = waiting.catch(() => undefined);
+        try {
+          await waiting;
+        } finally {
+          dialogWrite = null;
+        }
+      }
+      const applyAutoRecord = autoRecordChanged && accepted === trayClicks;
       const companionBefore = settings.companion;
       let normalizedUrl = "";
       let model = next.transcriptionModel.trim();
@@ -782,7 +807,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       }
       store({
         ...next,
-        autoRecordMeetings: autoRecordChanged ? next.autoRecordMeetings : settings.autoRecordMeetings,
+        autoRecordMeetings: applyAutoRecord ? next.autoRecordMeetings : settings.autoRecordMeetings,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
         transcriptionBaseUrl: normalizedUrl,
         transcriptionModel: model,
@@ -1364,8 +1389,15 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
     onSettingsChanged: async (cb) => settingsEvents.on(cb),
-    async toggleAutoRecordFromTray() {
-      store({ ...settings, autoRecordMeetings: !settings.autoRecordMeetings });
+    async toggleAutoRecordFromTray(checked = !(trayChoice ?? settings.autoRecordMeetings)) {
+      const click = ++trayClicks;
+      trayChoice = checked;
+      if (dialogWrite) await dialogWrite;
+      // 後の操作があれば、この操作は保存しない。
+      if (click !== trayClicks) return;
+      trayChoice = null;
+      settings = { ...settings, autoRecordMeetings: checked };
+      autoRecordRevision += 1;
       settingsEvents.emit(revised());
     },
     simulateUpdate(version, { notes, announce } = {}) {
