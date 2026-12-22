@@ -7747,6 +7747,32 @@ mod tests {
         }
     }
 
+    // [MTG-049]
+    /// パスを読めないプロセスの動作中に使っていない古い Store 版のログは、Slack の終了後に、ログがある根拠にしない。
+    #[test]
+    fn an_old_log_unused_while_the_path_is_unreadable_is_not_evidence_after_slack_exits() {
+        for unused in [false, true] {
+            let mut s = Installs::running(&[]);
+            s.running = vec![(None, Some(-100))];
+            if unused {
+                s.write(STORE, &[("huddleState NOT_STARTED,", -90)]);
+                make_old(&s, STORE);
+            }
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", -80)]);
+            s.to(10);
+            assert_eq!(regular_state(&s).used, Some(true), "unused={unused}");
+            s.running.clear();
+            let path = s.path(REGULAR);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(100);
+            s.mic = true;
+            s.to(120);
+            s.mic = false;
+            s.to(200);
+            assert_eq!(s.events, [(106, true), (140, false)], "unused={unused}");
+        }
+    }
+
     // [MTG-050]
     /// 専用のログを見つける前に共有の参加が終わっても、起動し直した Store 版は、参加の行だけで次の参加をすぐに検出する。
     #[test]
