@@ -916,6 +916,18 @@ fn stored_rows(index_path: &Path, root: &Path) -> usize {
     SearchIndex::open(index_path).unwrap().stored_rows(root).unwrap()
 }
 
+/// 作業用のスレッドを止めて、終わるのを確かめてから破棄する。
+///
+/// SQLite は、索引の最後の接続を閉じるときに、書き込みの内容を本体に反映してディスクと同期する。
+/// その時間はディスクの混み具合で変わるので、別の接続を開いておき、終了を待つ時間に含めない
+/// （反映は、作業用のスレッドが終わったあと、この接続を閉じるときに行われる）。
+fn stop(indexer: Indexer, index_path: &Path) {
+    let connection = SearchIndex::open_existing(index_path).unwrap();
+    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    drop(indexer);
+    drop(connection);
+}
+
 /// 出どころを確かめられない行（実体を記録していない設定のときの行）は、消せないあいだも検索に出さない。
 /// 消す前に選び直しても、アプリを起動し直しても、その行を使い回さず、消し直す。消せたら、いまの中身を読み直す。
 // [IDX-027][IDX-001]
@@ -952,8 +964,7 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     assert_eq!(stored_rows(&index_path, &root), 1);
     assert!(search_at(&index_path, "経費").is_empty());
     assert!(search_at(&index_path, "予算").is_empty());
-    assert!(first.shutdown_and_wait(Duration::from_secs(5)));
-    drop(first);
+    stop(first, &index_path);
 
     // 起動し直しても、消すまでは検索に出さない
     let second = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
@@ -968,7 +979,7 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     settled(&second, 0, 1);
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
     assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
-    assert!(second.shutdown_and_wait(Duration::from_secs(5)));
+    stop(second, &index_path);
 }
 
 /// 出どころを確かめられない行を、検索から外すこともできないときは、索引のファイルを消して作り直す。
