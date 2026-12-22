@@ -1566,7 +1566,7 @@ mod tests {
             mic_in_use: vec![],
             verdict: Verdict::NoMicUse,
             app: None,
-            phase: "idle",
+            phase: crate::meetings::PhaseName::Idle,
             phase_app: None,
             confirming_ms: None,
             store: Some(&current),
@@ -1850,9 +1850,9 @@ mod tests {
         let log = DebugLog::open(dir.path()).unwrap();
         let now = at("2026-12-06T12:00:00+09:00");
         let err = CoreError::audio_with(
-            r"自分の音声を開けません: C:\Users\taro\mic is in use. (os error -2004885494)",
+            r"自分の音声を開けません: C:\Users\taro\mic is in use. (os error -2004287478)",
             AudioOp::OpenMic,
-            Some(-2004885494),
+            Some(-2004287478),
             Some(AudioErrorKind::DeviceBusy),
         );
         let diagnostic = ErrorDiagnostic::from_core(&err);
@@ -1885,12 +1885,12 @@ mod tests {
         assert_eq!(lines[0]["fields"]["kind"], "audio");
         assert_eq!(lines[0]["fields"]["audioOp"], "openMic");
         assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
-        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["osError"], -2004287478);
         assert_eq!(lines[1]["event"], "recording.error");
         assert_eq!(lines[1]["fields"]["kind"], "micLost");
         assert_eq!(lines[1]["fields"]["cause"], "audio");
         assert_eq!(lines[1]["fields"]["audioErrorKind"], "deviceBusy");
-        assert_eq!(lines[1]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[1]["fields"]["osError"], -2004287478);
         assert!(!written.contains("taro"), "{written}");
         assert!(!written.contains("in use"), "{written}");
         assert!(!written.contains("os error"), "{written}");
@@ -1912,7 +1912,7 @@ mod tests {
                 reason: StreamRebuildReason::StreamError,
                 ok: true,
                 audio_error_kind: Some(AudioErrorKind::DeviceBusy),
-                os_error: Some(-2004885494),
+                os_error: Some(-2004287478),
             },
         );
         log.record_at(
@@ -1936,7 +1936,7 @@ mod tests {
         assert_eq!(lines[0]["fields"]["reason"], "streamError");
         assert_eq!(lines[0]["fields"]["ok"], true);
         assert_eq!(lines[0]["fields"]["audioErrorKind"], "deviceBusy");
-        assert_eq!(lines[0]["fields"]["osError"], -2004885494);
+        assert_eq!(lines[0]["fields"]["osError"], -2004287478);
         assert_eq!(lines[0]["fields"]["noteId"], "invalid");
         assert_eq!(lines[1]["fields"]["reason"], "defaultDeviceChanged");
         assert!(lines[1]["fields"].get("audioErrorKind").is_none(), "{written}");
@@ -2288,12 +2288,14 @@ mod tests {
                 os_rebooted: None,
                 had_panic: false,
                 had_session_ending: false,
+                version_changed: None,
             },
         );
 
         let entries = lines(&log.files()[0]);
         assert_eq!(entries[0].event, "app.previous_exit_missing");
         assert_eq!(entries[0].fields.get("osRebooted"), None);
+        assert_eq!(entries[0].fields.get("versionChanged"), None);
     }
 
     // [LOG-013]

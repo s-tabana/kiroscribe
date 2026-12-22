@@ -59,6 +59,71 @@ const LOOKS_LIKE: &[&str] = &[
     "msedgewebview2",
 ];
 
+/// 名前の分類（ログの `nameKind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NameKind {
+    #[serde(rename = "exe")]
+    Exe,
+    #[serde(rename = "package")]
+    Package,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl NameKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exe => "exe",
+            Self::Package => "package",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// 置き場所の区分（ログの `location`）。利用者の名前を含まない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocationKind {
+    #[serde(rename = "WindowsApps")]
+    WindowsApps,
+    #[serde(rename = "ProgramFilesX86")]
+    ProgramFilesX86,
+    #[serde(rename = "ProgramFiles")]
+    ProgramFiles,
+    #[serde(rename = "AppDataLocal")]
+    AppDataLocal,
+    #[serde(rename = "AppDataRoaming")]
+    AppDataRoaming,
+    #[serde(rename = "Windows")]
+    Windows,
+    #[serde(rename = "UserFolder")]
+    UserFolder,
+    /// パッケージファミリ名だけで、パスが無い
+    #[serde(rename = "package")]
+    Package,
+    /// パスもパッケージファミリ名も無い
+    #[serde(rename = "unknown")]
+    Unknown,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl LocationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsApps => "WindowsApps",
+            Self::ProgramFilesX86 => "ProgramFilesX86",
+            Self::ProgramFiles => "ProgramFiles",
+            Self::AppDataLocal => "AppDataLocal",
+            Self::AppDataRoaming => "AppDataRoaming",
+            Self::Windows => "Windows",
+            Self::UserFolder => "UserFolder",
+            Self::Package => "package",
+            Self::Unknown => "unknown",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// ログに書く、記録 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,9 +131,9 @@ pub struct MicEntryReport {
     /// 実行ファイルの名前（小文字）か、パッケージ名
     pub name: String,
     /// 名前の分類: `exe`（実行ファイル）・`package`（パッケージ名）・`other`
-    pub name_kind: &'static str,
+    pub name_kind: NameKind,
     /// 置き場所の区分（[`location`]）
-    pub location: &'static str,
+    pub location: LocationKind,
     /// 会議アプリとして当たるなら、そのアプリ
     pub app: Option<MeetingApp>,
     /// ブラウザか
@@ -112,7 +177,7 @@ pub struct ChangedMic {
     /// 実行ファイルの名前（小文字）か、パッケージ名
     pub name: String,
     /// 置き場所の区分（[`location`]）
-    pub location: &'static str,
+    pub location: LocationKind,
     /// `LastUsedTimeStart`（FILETIME の十進文字列）
     pub start: String,
     /// `LastUsedTimeStop`。値が無いときは書かない
@@ -242,9 +307,9 @@ impl MicChanges {
             rows.push(ChangedMic::from_id(id, start, stop));
         }
         rows.sort_by(|left, right| {
-            (&left.name, left.location, &left.start, &left.stop).cmp(&(
+            (&left.name, left.location.as_str(), &left.start, &left.stop).cmp(&(
                 &right.name,
-                right.location,
+                right.location.as_str(),
                 &right.start,
                 &right.stop,
             ))
@@ -445,49 +510,49 @@ pub fn usage_fields(log: UsageLog<'_>) -> Value {
 }
 
 /// 名前の分類。
-pub fn name_kind(id: &str) -> &'static str {
+pub fn name_kind(id: &str) -> NameKind {
     let normalized = normalize_path_separators(id);
     let lower = normalized.to_lowercase();
     if lower.contains(['\\', '/']) {
         if lower.ends_with(".exe") {
-            "exe"
+            NameKind::Exe
         } else {
-            "other"
+            NameKind::Other
         }
     } else if lower.ends_with(".exe") {
-        "exe"
+        NameKind::Exe
     } else if lower.contains('_') {
         // パッケージファミリ名（<名前>_<発行元の ID>）
-        "package"
+        NameKind::Package
     } else {
-        "other"
+        NameKind::Other
     }
 }
 
 /// 置き場所の区分（利用者の名前を含まない）。
-pub fn location(id: &str) -> &'static str {
+pub fn location(id: &str) -> LocationKind {
     let normalized = normalize_path_separators(id);
     let lower = normalized.to_lowercase().replace('/', "\\");
     if !lower.contains('\\') {
-        return if name_kind(id) == "package" {
-            "package"
+        return if name_kind(id) == NameKind::Package {
+            LocationKind::Package
         } else {
-            "unknown"
+            LocationKind::Unknown
         };
     }
     if let Some(installed) = install_location(id) {
         return installed;
     }
     if lower.contains("\\appdata\\local\\") {
-        "AppDataLocal"
+        LocationKind::AppDataLocal
     } else if lower.contains("\\appdata\\roaming\\") {
-        "AppDataRoaming"
+        LocationKind::AppDataRoaming
     } else if lower.contains(":\\windows\\") {
-        "Windows"
+        LocationKind::Windows
     } else if lower.contains("\\users\\") {
-        "UserFolder"
+        LocationKind::UserFolder
     } else {
-        "other"
+        LocationKind::Other
     }
 }
 
@@ -537,7 +602,7 @@ fn report_with(
                 .and_then(|now| entry.last_stop.and_then(|stop| age_sec(stop, now))),
         })
         .collect();
-    entries.sort_by(|a, b| (&a.name, &a.location).cmp(&(&b.name, &b.location)));
+    entries.sort_by(|a, b| (&a.name, a.location.as_str()).cmp(&(&b.name, b.location.as_str())));
     let entry_count = entries.len();
     MicStoreReport {
         opened: store.opened,
@@ -604,7 +669,10 @@ mod tests {
         );
 
         let slack = &report.entries[2];
-        assert_eq!((slack.name_kind, slack.location), ("exe", "AppDataLocal"));
+        assert_eq!(
+            (slack.name_kind.as_str(), slack.location.as_str()),
+            ("exe", "AppDataLocal")
+        );
         assert_eq!(slack.app, Some(MeetingApp::SlackHuddle));
         assert!(!slack.in_use);
         assert_eq!(
@@ -615,7 +683,10 @@ mod tests {
         assert_eq!(slack.since_start_sec, Some(3 * 86_400));
 
         let msix = &report.entries[0];
-        assert_eq!((msix.name_kind, msix.location), ("package", "package"));
+        assert_eq!(
+            (msix.name_kind.as_str(), msix.location.as_str()),
+            ("package", "package")
+        );
         assert!(msix.in_use);
         assert_eq!(
             msix.since_stop_sec, None,
@@ -625,7 +696,7 @@ mod tests {
 
         let webview = &report.entries[1];
         assert_eq!(
-            (webview.location, webview.app, webview.stop.clone()),
+            (webview.location.as_str(), webview.app, webview.stop.clone()),
             ("ProgramFilesX86", None, None)
         );
         assert!(!webview.in_use, "Stop がない記録は使用中にしない");
@@ -652,6 +723,8 @@ mod tests {
 
     #[test]
     fn locations_and_name_kinds() {
+        let location = |id: &str| super::location(id).as_str();
+        let name_kind = |id: &str| super::name_kind(id).as_str();
         assert_eq!(
             location(
                 r"C:\Program Files\WindowsApps\com.tinyspeck.slackdesktop_4.53.0.0_x64__8yrtsj140pw4g\app\Slack.exe"
@@ -674,6 +747,45 @@ mod tests {
         assert_eq!(location("MSTeams_8wekyb3d8bbwe"), "package");
         assert_eq!(name_kind("slack.exe"), "exe");
         assert_eq!(name_kind(r"C:\x\runner"), "other");
+    }
+
+    /// ログに書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
+    // [LOG-005]
+    #[test]
+    fn name_kind_and_location_strings_are_fixed() {
+        for (kind, text) in [
+            (NameKind::Exe, "exe"),
+            (NameKind::Package, "package"),
+            (NameKind::Other, "other"),
+        ] {
+            assert_eq!(kind.as_str(), text);
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<NameKind>(json!(text)).unwrap(),
+                kind
+            );
+        }
+        for (location, text) in [
+            (LocationKind::WindowsApps, "WindowsApps"),
+            (LocationKind::ProgramFilesX86, "ProgramFilesX86"),
+            (LocationKind::ProgramFiles, "ProgramFiles"),
+            (LocationKind::AppDataLocal, "AppDataLocal"),
+            (LocationKind::AppDataRoaming, "AppDataRoaming"),
+            (LocationKind::Windows, "Windows"),
+            (LocationKind::UserFolder, "UserFolder"),
+            (LocationKind::Package, "package"),
+            (LocationKind::Unknown, "unknown"),
+            (LocationKind::Other, "other"),
+        ] {
+            assert_eq!(location.as_str(), text);
+            assert_eq!(serde_json::to_value(location).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<LocationKind>(json!(text)).unwrap(),
+                location
+            );
+        }
+        assert!(serde_json::from_value::<NameKind>(json!("Exe")).is_err());
+        assert!(serde_json::from_value::<LocationKind>(json!("Package")).is_err());
     }
 
     fn entry(id: &str, start: u64, stop: Option<u64>) -> MicEntry {
@@ -996,7 +1108,7 @@ mod tests {
         let entry_names: Vec<(&str, &str)> = reported
             .entries
             .iter()
-            .map(|e| (e.name.as_str(), e.location))
+            .map(|e| (e.name.as_str(), e.location.as_str()))
             .collect();
         assert_eq!(
             entry_names,
