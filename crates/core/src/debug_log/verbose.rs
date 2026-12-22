@@ -331,4 +331,20 @@ mod tests {
             Some(format!("{until}:{VERBOSE_MS}"))
         );
     }
+
+    // [LOG-010]
+    #[test]
+    fn checkpoint_is_needed_only_while_on_or_expiry_is_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        assert!(!log.needs_verbose_checkpoint());
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
+        assert!(log.needs_verbose_checkpoint());
+        // 期限を過ぎた後は、保存した期限を消すまで定期確認が必要になる。
+        log.verbose_until(at(START + VERBOSE_MS));
+        assert!(log.needs_verbose_checkpoint());
+        log.clear_expired(&db).unwrap();
+        assert!(!log.needs_verbose_checkpoint());
+    }
 }
