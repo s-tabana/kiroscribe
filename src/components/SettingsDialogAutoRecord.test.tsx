@@ -422,6 +422,31 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     expect(again).toHaveBeenLastCalledWith(expect.anything(), false);
     expect(await stored(backend)).toBe(false);
   });
+
+  it.each([true, false])(
+    "[TRY-004] 画面で変えた後、保存の前にトレイで 2 回切り替えて保存に失敗しても、切り替えた値を表示し、保存し直しで戻さない（初期値 %s）",
+    async (initial) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      click();
+      await toggle(backend);
+      await toggle(backend);
+      const failing = holdSave(backend, "failure");
+      await act(async () => { save(); });
+      await failing.respond();
+      for (const notice of notices.queue) await notices.send(notice);
+
+      expect(await stored(backend)).toBe(initial);
+      expect(auto().checked).toBe(initial);
+      rename("再保存");
+      const again = vi.spyOn(backend, "saveSettings");
+      await act(async () => { save(); });
+      expect(again).toHaveBeenLastCalledWith(expect.objectContaining({ myName: "再保存" }), false);
+      expect(await stored(backend)).toBe(initial);
+    },
+  );
 });
 
 describe("設定画面の自動録音: 保存の失敗が続くとき", () => {
