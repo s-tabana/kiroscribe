@@ -590,15 +590,23 @@ describe("メイン画面との連携: ポップアップからの操作", () =>
       note = backend.simulateMeetingNote("Zoom 11/20 10:00");
     });
 
-    await act(async () => {
-      await backend.openNoteFromPopup(note.id, false);
-    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await backend.openNoteFromPopup(note.id, false);
+      });
+      // ノートの読み込みと、そのあとに始まる処理が終わるところまで時計を進める
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
 
-    expect(await screen.findByDisplayValue("Zoom 11/20 10:00")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("Zoom 11/20 10:00")).toBeInTheDocument();
     expect(search).toHaveValue("");
     expect(backend.popupClosed).toBe(true);
     // 「ノートを開く」だけでは、議事録の作成は始めない
-    await new Promise((resolve) => setTimeout(resolve, 50));
     expect(enhance).not.toHaveBeenCalled();
   });
 
