@@ -338,6 +338,45 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
     expect((await backend.getNote(noteId)).enhancedNotes).toContain("## ToDo");
   });
 
+  it("[MIN-019] 戻った画面の購読の登録が済む前に届いた文章も、登録が済んだら 1 回ずつ表示する", async () => {
+    const user = userEvent.setup();
+    const stream = createStreamController();
+    const backend = await setup({ stream: stream.handler });
+
+    await user.click(screen.getByRole("button", { name: "議事録を作成" }));
+    await screen.findByRole("region", { name: "議事録" });
+    act(() => stream.emitThrough("## 概要\n"));
+    await openNote(user, "採用面談（バックエンド）");
+
+    // ここから後の購読（戻った画面のもの）は、register まで文字を受け取らず、ready で登録の完了を知る
+    const subscribe = backend.onEnhanceDelta.bind(backend);
+    let register = () => undefined as void;
+    let ready = () => undefined as void;
+    vi.spyOn(backend, "onEnhanceDelta").mockImplementation((cb, onReady) => {
+      let registered = false;
+      const off = subscribe((event) => registered && cb(event));
+      register = () => {
+        registered = true;
+      };
+      ready = () => onReady?.();
+      return off;
+    });
+    await openNote(user, "プロダクト定例");
+    const minutes = await screen.findByRole("region", { name: "議事録" });
+
+    act(() => stream.emitThrough("## 要点\n"));
+    expect(within(minutes).queryByRole("heading", { name: "要点" })).not.toBeInTheDocument();
+    // 本体への登録が済んでから、画面が完了を知るまでの間に届く文字
+    register();
+    act(() => stream.emitThrough("## 決定事項\n"));
+    act(() => ready());
+    act(() => stream.emitThrough("## ToDo\n"));
+
+    for (const name of ["概要", "要点", "決定事項", "ToDo"]) {
+      expect(within(minutes).getAllByRole("heading", { name })).toHaveLength(1);
+    }
+  });
+
   it("[MIN-019] 作成は別のノートを開いている間も続いて保存され、終わってから戻ると完成した議事録を表示する", async () => {
     const user = userEvent.setup();
     const stream = createStreamController();

@@ -71,6 +71,21 @@ describe("会議検出のポップアップ", () => {
     expect(screen.getByText(STOPPED_TEXT)).toBeInTheDocument();
   });
 
+  it("[POP-002] 読み直しが失敗したときは、先に始めた取得の応答を表示する", async () => {
+    const backend = createMemoryBackend();
+    let respond!: (payload: PopupPayload) => void;
+    const read = vi.spyOn(backend, "getPopupState")
+      .mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }))
+      .mockRejectedValueOnce("取得に失敗しました");
+    const registration = holdPopupRegistration(backend);
+    renderWith(backend, <MeetingPopup />);
+
+    await registration.finish();
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => respond(RECORDING));
+    expect(screen.getByText(/自動で録音・文字起こしを始めました/)).toBeInTheDocument();
+  });
+
   it("[POP-002] 最初の取得の応答が、読み直しの応答より後に届いても使わない", async () => {
     const backend = createMemoryBackend();
     let respond!: (payload: PopupPayload) => void;

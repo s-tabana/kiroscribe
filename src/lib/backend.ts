@@ -123,7 +123,7 @@ export interface Backend {
   /** メモと文字起こしから議事録を作って保存し、更新後のノートを返す。途中経過は onEnhanceDelta */
   enhanceNote(noteId: string): Promise<Note>;
   cancelAi(noteId: string, kind: AiKind): Promise<void>;
-  onEnhanceDelta(cb: (event: DeltaEvent) => void): Unsubscribe;
+  onEnhanceDelta(cb: (event: DeltaEvent) => void, onReady?: () => void): Unsubscribe;
   listChatMessages(noteId: string): Promise<ChatMessage[]>;
   /** 質問を送り、保存された回答を返す。途中経過は onChatDelta */
   sendChatMessage(noteId: string, content: string): Promise<ChatMessage>;
@@ -481,7 +481,7 @@ export function createTauriBackend(): Backend {
     onRecordingError: (cb) => subscribe("recording-error", cb),
     enhanceNote: (noteId) => invoke("enhance_note", { noteId }),
     cancelAi: (noteId, kind) => invoke("cancel_ai", { noteId, kind }),
-    onEnhanceDelta: (cb) => subscribe("enhance-delta", cb),
+    onEnhanceDelta: (cb, onReady) => subscribe("enhance-delta", cb, onReady),
     listChatMessages: (noteId) => invoke("list_chat_messages", { noteId }),
     sendChatMessage: (noteId, content) => invoke("send_chat_message", { noteId, content }),
     clearChatMessages: (noteId) => invoke("clear_chat_messages", { noteId }),

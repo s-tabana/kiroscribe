@@ -1235,7 +1235,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     async cancelAi(noteId, kind) {
       running.get(`${kind}:${noteId}`)?.abort();
     },
-    onEnhanceDelta: (cb) => enhanceEvents.on(cb),
+    onEnhanceDelta(cb, onReady) {
+      const off = enhanceEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     async listChatMessages(noteId) {
       return [...(chats.get(noteId) ?? [])];
     },
