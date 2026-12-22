@@ -2344,6 +2344,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
 
+        let before = now_ms();
         assert!(log.record_panic(LogEvent::AppPanic {
             origin: PanicOrigin::App,
             file: None,
@@ -2352,12 +2353,17 @@ mod tests {
             thread: PanicThreadKind::Main,
             active_work: Vec::new(),
         }));
+        let after = now_ms();
 
         let files = log.files();
         assert_eq!(files.len(), 1);
         let entries = lines(&files[0]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event, "app.panic");
+        let written = DateTime::parse_from_rfc3339(&entries[0].at)
+            .unwrap()
+            .timestamp_millis();
+        assert!((before..=after).contains(&written), "{written}");
     }
 
     // [SEC-014][LOG-009]

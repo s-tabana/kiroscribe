@@ -347,4 +347,19 @@ mod tests {
         log.clear_expired(&db).unwrap();
         assert!(!log.needs_verbose_checkpoint());
     }
+
+    // [LOG-010]
+    #[test]
+    fn periodic_checkpoint_deletes_the_saved_deadline_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        log.set_verbose_at(&db, true, || at(START)).unwrap();
+        log.verbose_until(at(START + VERBOSE_MS));
+        log.checkpoint_verbose_with(&db, || at(START + VERBOSE_MS))
+            .unwrap();
+        assert_eq!(db.get_value(UNTIL_KEY).unwrap(), None);
+        assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
+        assert!(!log.needs_verbose_checkpoint());
+    }
 }
