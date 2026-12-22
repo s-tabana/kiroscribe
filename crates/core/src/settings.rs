@@ -182,6 +182,14 @@ pub struct RevisedSettings {
     pub auto_record_revision: u64,
 }
 
+impl std::ops::Deref for RevisedSettings {
+    type Target = Settings;
+
+    fn deref(&self) -> &Settings {
+        &self.settings
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
