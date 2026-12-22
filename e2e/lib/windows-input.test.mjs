@@ -272,6 +272,28 @@ test("ダイアログとトレイの操作が 15 秒を超えて成功したと�
   for (const call of warn.mock.calls) assert.match(call.arguments[0], /powershell\.exe: 15001 ms/);
 });
 
+test("ほかのアプリのメニューは Esc で閉じ、onOtherMenu を呼んだ後に 1 回だけ読み直す", (t) => {
+  let events = [];
+  let outputs = [];
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(childProcess, "spawnSync", (command, args) => {
+    const escape = args.at(-1).includes("keybd_event(0x1B");
+    events.push(escape ? "Esc" : "読み取り");
+    return { status: 0, stdout: escape ? "" : outputs.shift() };
+  });
+  const onOtherMenu = () => events.push("onOtherMenu");
+  const expected = ["読み取り", "Esc", "onOtherMenu", "読み取り"];
+
+  outputs = ["other", "other"];
+  assert.equal(openMenu(1, { onOtherMenu }), null);
+  assert.deepEqual(events, expected);
+
+  events = [];
+  outputs = ["other", "[]"];
+  assert.deepEqual(openMenu(1, { onOtherMenu }), []);
+  assert.deepEqual(events, expected);
+});
+
 test("UI オートメーションの起動失敗と時間切れで理由と両方の出力を表示する", (t) => {
   for (const code of ["ENOENT", "ETIMEDOUT"]) {
     const spawn = t.mock.method(childProcess, "spawnSync", () => ({

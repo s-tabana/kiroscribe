@@ -284,25 +284,30 @@ Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
 /**
  * プロセスが出しているメニュー（右クリックのメニュー）の項目。1 件は { name, checked }（checked は分からなければ null）。
  * そのプロセスのメニューが出ていなければ null。
- * ほかのプロセスのメニューだけが出ているときは、そのメニューを閉じて onOtherMenu を呼び、null を返す
+ * ほかのプロセスのメニューだけが出ているときは、そのメニューを閉じて null を返す。
+ * onOtherMenu があるときは、閉じた後に呼び、続けてメニューを 1 回だけ読み直す
  */
 export function openMenu(pid, { onOtherMenu } = {}) {
-  const out = trayScript(
-    openMenu.name,
-    `
+  const read = () =>
+    trayScript(
+      openMenu.name,
+      `
 $items = Read-OpenMenu
 if ($null -eq $items) { if ($script:otherMenu) { 'other' } else { 'null' }; exit 0 }
 ConvertTo-Json -Compress -InputObject @($items | Where-Object { -not $_.separator } | ForEach-Object { [pscustomobject]@{ name = $_.name; checked = $_.checked } })
 `,
-    { KIROSCRIBE_UIA_PID: String(pid) },
-  );
+      { KIROSCRIBE_UIA_PID: String(pid) },
+    );
+  let out = read();
   if (out === "other") {
     console.warn("ほかのプロセスのメニューを閉じます");
     closeMenu();
-    onOtherMenu?.();
-    return null;
+    if (onOtherMenu) {
+      onOtherMenu();
+      out = read();
+    }
   }
-  return out === "null" ? null : JSON.parse(out);
+  return out === "null" || out === "other" ? null : JSON.parse(out);
 }
 
 /** 出ているメニューを Esc キーで閉じる */
