@@ -1,5 +1,7 @@
 //! アプリ設定（API キー以外）。SQLite の settings テーブルに JSON で保存する。
 
+use std::sync::atomic::Ordering;
+
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +168,18 @@ pub struct Settings {
     pub companion_model: String,
     /// 会議の相棒が、Kiroscribe の過去のノートからも探す。
     pub companion_notes: bool,
+}
+
+/// 設定と、自動録音の保存値の通し番号の組。
+/// 設定の読み取りの応答・設定の保存の応答・`settings-changed` の通知は、すべてこの形で画面に渡す。
+/// 画面は、持っている番号より新しい値だけを使う。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisedSettings {
+    #[serde(flatten)]
+    pub settings: Settings,
+    /// 自動録音の保存値が変わるたびに 1 つ進む番号。起動の間だけ有効で、起動のたびに 0 から始まる。
+    pub auto_record_revision: u64,
 }
 
 impl Default for Settings {
@@ -374,15 +388,41 @@ impl Database {
         Ok((before, self.save_settings(draft)?))
     }
 
+    /// 設定を保存する。自動録音の保存値が変わったときは、通し番号を 1 つ進める。
+    /// 保存値の読み書きと番号の読み書きは、呼び出し側が `Database` の排他を持つ間に行う。
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
         let settings = settings.validated()?;
         let json = serde_json::to_string(&settings)?;
+        let previous = self.stored_auto_record_meetings();
         self.conn().execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SETTINGS_KEY, json],
         )?;
+        // 読めなかったときは、変わったものとして進める。番号が余分に進んでも、画面が使う値は保存値のままである。
+        if previous != Some(settings.auto_record_meetings) {
+            self.auto_record_revision.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(settings)
+    }
+
+    /// 保存してある自動録音の値。保存したことがなければ既定値。読めないときは `None`。
+    fn stored_auto_record_meetings(&self) -> Option<bool> {
+        match self.settings_json() {
+            Ok(Some(json)) => serde_json::from_str::<Settings>(&json).ok().map(|stored| stored.auto_record_meetings),
+            Ok(None) => Some(Settings::default().auto_record_meetings),
+            Err(_) => None,
+        }
+    }
+
+    /// 自動録音の保存値の通し番号。
+    pub fn auto_record_revision(&self) -> u64 {
+        self.auto_record_revision.load(Ordering::SeqCst)
+    }
+
+    /// 設定に、今の通し番号を組にして付ける。設定を読んだ排他の中で呼ぶ。
+    pub fn with_auto_record_revision(&self, settings: Settings) -> RevisedSettings {
+        RevisedSettings { settings, auto_record_revision: self.auto_record_revision() }
     }
 
     /// settings テーブルの任意のキーの値（ヘルプのキャッシュなど、設定以外の小さなデータ用）。
@@ -443,6 +483,76 @@ mod tests {
             assert_ne!(saved, before);
             assert_eq!(previous, Some(before));
         }
+    }
+
+    // [TRY-004][SET-002]
+    #[test]
+    fn auto_record_revision_advances_only_when_the_stored_value_changes() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.auto_record_revision(), 0);
+
+        // 保存していない間の既定値（オン）と同じ値の保存では進まない。
+        db.save_settings(Settings::default()).unwrap();
+        assert_eq!(db.auto_record_revision(), 0);
+
+        for (value, expected) in [(false, 1), (false, 1), (true, 2), (false, 3)] {
+            db.save_settings(Settings { auto_record_meetings: value, my_name: format!("{expected}"), ..Settings::default() })
+                .unwrap();
+            assert_eq!(db.auto_record_revision(), expected, "値 {value} を保存した後");
+        }
+
+        // 保存に失敗したときは、値も番号も変わらない。
+        let invalid = Settings {
+            auto_record_meetings: true,
+            transcription_provider: TranscriptionProvider::Custom,
+            transcription_base_url: "http://insecure.example.com".into(),
+            ..Settings::default()
+        };
+        assert!(db.save_settings(invalid).is_err());
+        assert_eq!(db.auto_record_revision(), 3);
+        assert!(!db.load_settings().unwrap().auto_record_meetings);
+    }
+
+    // [TRY-004][SET-002]
+    #[test]
+    fn the_revised_pair_matches_the_stored_value_after_every_kind_of_save() {
+        let db = Database::open_in_memory().unwrap();
+        let pair = |db: &Database| {
+            let revised = db.with_auto_record_revision(db.load_settings().unwrap());
+            (revised.settings.auto_record_meetings, revised.auto_record_revision)
+        };
+        assert_eq!(pair(&db), (true, 0));
+
+        // トレイの保存。
+        let before = db.load_settings().unwrap();
+        db.save_settings(Settings { auto_record_meetings: false, ..before.clone() }).unwrap();
+        assert_eq!(pair(&db), (false, 1));
+
+        // 画面の保存で、自動録音を変えないときは、値も番号も進まない。
+        let draft = Settings { auto_record_meetings: true, my_name: "試験用".into(), ..before.clone() };
+        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), false).unwrap();
+        assert!(!saved.auto_record_meetings);
+        assert_eq!(pair(&db), (false, 1));
+
+        // 画面の保存で、自動録音を変えたときは、1 つ進む。
+        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), true).unwrap();
+        assert!(saved.auto_record_meetings);
+        assert_eq!(pair(&db), (true, 2));
+
+        // 値が同じ保存では進まない。
+        db.save_dialog_settings(draft, db.load_settings(), true).unwrap();
+        assert_eq!(pair(&db), (true, 2));
+    }
+
+    // [TRY-004]
+    #[test]
+    fn the_revised_settings_serialize_the_revision_next_to_the_settings() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
+        let value = serde_json::to_value(db.with_auto_record_revision(db.load_settings().unwrap())).unwrap();
+        assert_eq!(value["autoRecordMeetings"], false);
+        assert_eq!(value["autoRecordRevision"], 1);
+        assert_eq!(value["language"], "ja");
     }
 
     // [SET-001]

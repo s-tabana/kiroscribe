@@ -191,6 +191,42 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
     assert_eq!(h.events("settings-changed")[1]["autoRecordMeetings"], true);
 }
 
+/// 自動録音の保存値が変わるたびに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
+/// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
+// [TRY-004][IPC-002][IPC-005]
+#[test]
+fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
+    let h = Harness::new();
+    let first = h.ok("get_settings", json!({}));
+    assert_eq!((first["autoRecordMeetings"].clone(), first["autoRecordRevision"].clone()), (json!(true), json!(0)));
+
+    // 画面の保存で自動録音を変えないときは、値も番号も進まない。
+    let mut draft = h.settings();
+    draft.my_name = "試験用".into();
+    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": false }));
+    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(0)));
+    assert!(h.events("settings-changed").is_empty());
+
+    // トレイで切り替えると、番号が 1 つ進み、通知と読み取りが同じ組を返す。
+    crate::background::toggle_auto_record(h.app.handle()).unwrap();
+    let told = h.events("settings-changed");
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(false), json!(1)));
+    assert_eq!(told[0], h.ok("get_settings", json!({})));
+
+    // 画面の保存で自動録音を変えると、番号がもう 1 つ進み、応答と読み取りが同じ組を返す。画面の保存は通知を出さない。
+    let mut draft = h.settings();
+    draft.auto_record_meetings = true;
+    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": true }));
+    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(2)));
+    assert_eq!(saved, h.ok("get_settings", json!({})));
+    assert_eq!(h.events("settings-changed").len(), 1);
+
+    // 値が同じ保存では、番号が進まない。
+    let saved = h.ok("save_settings", json!({ "settings": h.settings(), "autoRecordChanged": true }));
+    assert_eq!(saved["autoRecordRevision"], 2);
+}
+
 /// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
 /// 録音中なら録音を止め、話している途中の発話まで文字起こし・保存してから終了を記録する。
 // [TRY-012][LOG-003][LOG-006]
@@ -554,6 +590,11 @@ fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
     assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap(),
+        &h.ok("get_settings", json!({})),
+        "保存に失敗したときも、通知は保存済みの値と番号の組を送る"
+    );
     let events = h.debug_log_events("settings.tray_save_failed");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["fields"]["kind"], "readOnly");
