@@ -9,6 +9,6 @@ describe("設定の最初の値", () => {
     expect(DEFAULT_SETTINGS).toEqual(defaultSettings);
     expect(Object.keys(DEFAULT_SETTINGS).sort()).toEqual(Object.keys(defaultSettings).sort());
     // プレビュー・テスト用のバックエンドも同じ値から始まる
-    expect(await createMemoryBackend().getSettings()).toEqual(defaultSettings);
+    expect(await createMemoryBackend().getSettings()).toEqual({ ...defaultSettings, autoRecordRevision: 0 });
   });
 });
