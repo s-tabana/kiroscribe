@@ -17,8 +17,8 @@ use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorK
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
 use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, SafeAppName, Verdict};
 use crate::mic_store::{
-    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
-    UsageLog,
+    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, LocationKind,
+    MicConsent, MicStore, NameKind, UsageLog,
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
@@ -3265,12 +3265,8 @@ fn validate_mic_entry(raw: &Map<String, Value>, legacy: bool) -> Map<String, Val
             Value::String(validate_located_app_name(name, location, legacy)),
         );
     }
-    if let Some(kind) = raw.get("nameKind").and_then(Value::as_str) {
-        if matches!(kind, "exe" | "package" | "other") {
-            out.insert("nameKind".into(), Value::String(kind.to_string()));
-        }
-    }
-    copy_location(raw, &mut out, "location");
+    copy_typed::<NameKind>(raw, &mut out, "nameKind");
+    copy_typed::<LocationKind>(raw, &mut out, "location");
     copy_opt_typed::<MeetingApp>(raw, &mut out, "app");
     copy_bool(raw, &mut out, "browser");
     copy_bool(raw, &mut out, "inUse");
@@ -3290,7 +3286,7 @@ fn validate_changed_mic(raw: &Map<String, Value>, legacy: bool) -> Map<String, V
             Value::String(validate_located_app_name(name, location, legacy)),
         );
     }
-    copy_location(raw, &mut out, "location");
+    copy_typed::<LocationKind>(raw, &mut out, "location");
     copy_digits_str(raw, &mut out, "start", false);
     copy_digits_str(raw, &mut out, "stop", true);
     out
@@ -3628,26 +3624,6 @@ fn copy_note_id(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &st
 
 fn copy_speaker_str(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     copy_typed::<Speaker>(raw, out, key);
-}
-
-fn copy_location(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
-    if let Some(val) = raw.get(key).and_then(Value::as_str) {
-        if matches!(
-            val,
-            "WindowsApps"
-                | "ProgramFilesX86"
-                | "ProgramFiles"
-                | "AppDataLocal"
-                | "AppDataRoaming"
-                | "Windows"
-                | "UserFolder"
-                | "package"
-                | "unknown"
-                | "other"
-        ) {
-            out.insert(key.into(), Value::String(val.to_string()));
-        }
-    }
 }
 
 fn copy_active_work(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
@@ -4230,7 +4206,7 @@ mod tests {
         use crate::meetings::Phase;
         use crate::mic_store::{
             capture_report, capture_unavailable, CaptureSample, ChangedMic, ConsentToken,
-            MicChanges, MicConsent, MicEntry, MicStore,
+            LocationKind, MicChanges, MicConsent, MicEntry, MicStore,
         };
         use crate::slack_log::{SlackFallbackReason, SlackMode};
         use crate::transcribe::TranscriptDrop;
@@ -4263,7 +4239,7 @@ mod tests {
         };
         let changed_mics = vec![ChangedMic {
             name: "sampleapp.exe".into(),
-            location: "ProgramFiles",
+            location: LocationKind::ProgramFiles,
             start: "100".into(),
             stop: Some("200".into()),
         }];
@@ -4806,12 +4782,14 @@ mod tests {
             assert!(seen.insert(tag), "重複した種別: {tag}");
         }
 
-        for phase in [
-            Phase::Idle,
-            Phase::Confirming(MeetingApp::Discord),
-            Phase::Active(MeetingApp::Discord),
-            Phase::Fading(MeetingApp::Discord),
-        ] {
+        // `Phase` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
+        let next_phase = |phase: &Phase| match *phase {
+            Phase::Idle => Some(Phase::Confirming(MeetingApp::Discord)),
+            Phase::Confirming(app) => Some(Phase::Active(app)),
+            Phase::Active(app) => Some(Phase::Fading(app)),
+            Phase::Fading(_) => None,
+        };
+        for phase in std::iter::successors(Some(Phase::Idle), next_phase) {
             meeting_check.phase = phase.name();
             meeting_check.phase_app = phase.app();
             let payload = meeting_check.prepare();

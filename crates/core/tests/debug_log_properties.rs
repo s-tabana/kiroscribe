@@ -47,7 +47,7 @@ use kiroscribe_core::meeting_record::{
 use kiroscribe_core::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
 use kiroscribe_core::mic_store::{
     capture_report, location, safe_capture_name, safe_recorded_capture_name, CaptureSample,
-    ChangedMic, MicEntry, MicStore,
+    ChangedMic, LocationKind, MicEntry, MicStore,
 };
 use kiroscribe_core::secrets::ApiKeyStatus;
 use kiroscribe_core::settings::{Settings, TranscriptionProvider};
@@ -391,7 +391,7 @@ proptest! {
         for path in &disallowed_paths {
             let app = safe_app_name(path);
             let cap = safe_capture_name(path);
-            let loc = location(path);
+            let loc = location(path).as_str();
             prop_assert_eq!(&app, "other", "対象外パスが許可された: {} -> {}", path, app);
             prop_assert_eq!(&cap, "other", "対象外パスが録音セッションで許可された: {} -> {}", path, cap);
             prop_assert!(!loc.contains(&username) && !loc.contains('\\') && !loc.contains('/'));
@@ -939,7 +939,7 @@ proptest! {
         let changed_mics: Vec<ChangedMic> = (0..changed_count)
             .map(|i| ChangedMic {
                 name: "discord.exe".to_string(),
-                location: "ProgramFiles",
+                location: LocationKind::ProgramFiles,
                 start: format!("{}", 100 + i),
                 stop: Some("0".to_string()),
             })
