@@ -62,10 +62,14 @@ jobs:
       # RustSec の勧告データベースと照合する。
       #
       # 脆弱性が 1 件でもあれば失敗する。警告（unmaintained・unsound・yanked）は表示するだけにしている。
-      # 2026-11-21 の時点で警告が 6 件あり、どれもこのリポジトリの側では直せないため:
-      #   - chrono（unmaintained）: 直接使っているが、勧告に「修正版なし」とある
-      #   - zvariant・zvariant_derive・zbus_names（unmaintained）、proc-macro-error（unmaintained）、
-      #     glib 0.18（unsound）: Tauri が Linux でだけ使う。配布している Windows 版には含まれない
+      # 2026-12-22 の時点で警告は 5 件ある。どれも unmaintained で、勧告に修正版がなく、
+      # 依存の版を上げても解消できない:
+      #   - chrono: このリポジトリが直接使っている
+      #   - ttf-parser: PDF の本文の読み取りで、pdf-extract が lopdf を通して使う。配布している
+      #     Windows 版にも含まれる。pdf-extract の最新版（0.12.1）は、ttf-parser に依存する lopdf 0.42 を使う
+      #   - zvariant・zvariant_derive・zbus_names: Tauri のプラグイン（notification・opener・
+      #     single-instance）が zbus を通して Linux で使う。配布している Windows 版には含まれない。
+      #     どのプラグインも、最新の安定版は zbus 5 を使う
       # これらを失敗にすると常に赤いままになり、本当に対処の要る脆弱性が出たときに気づけなくなる。
       # 警告の内容は、実行結果の Summary で確かめられる。
       - name: cargo audit
