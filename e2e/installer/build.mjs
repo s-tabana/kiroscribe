@@ -24,7 +24,7 @@ const TAURI_CLI = path.join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.j
 export const OUT_DIR = path.join(ROOT, "target", "installer-e2e");
 export const BUILD_INFO = path.join(OUT_DIR, "build.json");
 
-/** テストに使うバージョン。製品のバージョンとは関係なく、新しい版のほうが大きければよい */
+/** テストに使うバージョン。上書きインストールに使う新しい版には、前の公開版より大きい番号を指定する */
 export const OLD_VERSION = "0.0.1";
 export const NEW_VERSION = "99.0.0";
 
