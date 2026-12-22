@@ -339,7 +339,12 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     if (!settings || saving) return;
     setSaving("settings");
     const sent = settings.autoRecordMeetings;
-    if (autoEdit.current) autoEdit.current.afterSend = false;
+    const edit = autoEdit.current;
+    if (edit) {
+      edit.afterSend = false;
+      // 持っている番号の保存値は判断に使い終えている。失敗の後の読み直しで、新しい切り替えとみなさない。
+      edit.known = Math.max(edit.known, autoRecord.current?.revision ?? edit.known);
+    }
     try {
       // 画面で変えていない自動録音は、保存値を変えないよう本体に伝える。
       const changed = sent !== savedSettings?.autoRecordMeetings;

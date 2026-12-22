@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
+import { MSG_MISSING_CUSTOM_MODEL } from "../lib/transcription";
 import type { RevisedSettings } from "../lib/types";
 
 // 設定画面の「会議の自動録音」の表示は、読み取り・保存の応答・通知が届く順番によらず、保存した値と同じになる。
@@ -54,7 +55,8 @@ function holdSave(backend: MemoryBackend, outcome: "success" | "failure" = "succ
       await waiting;
       throw "入力エラー";
     }
-    const saved = await write(...args);
+    const saved = write(...args);
+    await saved.catch(() => undefined);
     await waiting;
     return saved;
   });
@@ -420,6 +422,56 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     expect(again).toHaveBeenLastCalledWith(expect.anything(), false);
     expect(await stored(backend)).toBe(false);
   });
+});
+
+describe("設定画面の自動録音: 保存の失敗が続くとき", () => {
+  it.each([true, false])(
+    "[TRY-004] 保存の後の処理が失敗し、次の保存も失敗しても、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",
+    async (initial) => {
+      const failKeyDelete = vi.fn(() => false).mockReturnValueOnce(true);
+      const backend = createMemoryBackend({
+        settings: {
+          autoRecordMeetings: initial,
+          transcriptionProvider: "custom",
+          transcriptionBaseUrl: "https://first.example.com/v1",
+          transcriptionModel: "test-model",
+        },
+        failCustomKeyDelete: failKeyDelete,
+      });
+      await backend.setApiKey("custom", "test-key");
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      const model = (value: string) =>
+        fireEvent.change(screen.getByLabelText("モデル"), { target: { value } });
+
+      // 接続先のホストと自動録音を変えて保存し、保存が終わる前に画面で自動録音を戻す。
+      fireEvent.change(screen.getByLabelText("接続先 URL"), { target: { value: "https://second.example.com/v1" } });
+      click();
+      const saving = holdSave(backend);
+      await act(async () => { save(); });
+      click();
+      // 設定は保存され、前のホスト用のキーの削除が失敗する。
+      expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled();
+      await saving.respond();
+      expect(screen.getByRole("status")).toHaveTextContent("削除できませんでした");
+      expect(await stored(backend)).toBe(!initial);
+      expect(auto().checked).toBe(initial);
+
+      // ほかの欄に誤りがある状態で保存し、失敗する。
+      model("");
+      await act(async () => { save(); });
+      expect(screen.getByRole("status")).toHaveTextContent(MSG_MISSING_CUSTOM_MODEL);
+      expect(await stored(backend)).toBe(!initial);
+      expect(auto().checked).toBe(initial);
+
+      // 誤りを直して保存する。
+      model("test-model");
+      await act(async () => { save(); });
+      expect(screen.getByRole("status")).toHaveTextContent("設定を保存しました");
+      expect(await stored(backend)).toBe(initial);
+      expect(auto().checked).toBe(initial);
+    },
+  );
 });
 
 /** 画面の保存を、本体が受け付けた後、書き込みの前で止める backend。 */

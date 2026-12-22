@@ -178,7 +178,8 @@ pub struct Settings {
 pub struct RevisedSettings {
     #[serde(flatten)]
     pub settings: Settings,
-    /// 自動録音の保存値が変わるたびに 1 つ進む番号。起動の間だけ有効で、起動のたびに 0 から始まる。
+    /// 自動録音の保存値が変わるたびと、トレイで保存するたびに 1 つ進む番号。
+    /// 起動の間だけ有効で、起動のたびに 0 から始まる。
     pub auto_record_revision: u64,
 }
 
