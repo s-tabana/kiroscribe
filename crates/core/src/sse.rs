@@ -116,3 +116,135 @@ mod tests {
         assert!(parser.push(b" event").is_empty());
     }
 }
+
+pub fn temporary_sum_1(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_2(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_3(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_4(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_5(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_6(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_7(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_8(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_9(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_10(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_11(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_12(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_13(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_14(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_15(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_16(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_17(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_18(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_19(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_20(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_21(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_22(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_23(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_24(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_25(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_26(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_27(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_28(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_29(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_30(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_31(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn temporary_sum_33(a: u32, b: u32) -> u32 {
+    a + b
+}
