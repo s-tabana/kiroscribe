@@ -865,3 +865,41 @@ describe("TranscriptList の自動スクロール", () => {
     expect(list.scrollTop).toBe(2_352);
   });
 });
+
+describe("録音停止で表示が減るときのスクロール位置", () => {
+  const segments = [makeSegment(1, 0), makeSegment(2, 10_000, "me", "会議の資料はどこですか？")];
+  const heading = makeBreak(3, 2, 120_000);
+
+  it("[TRN-019][CMP-024][REC-018] バッジと注記が順に消えても位置を保ち、次の録音再開で末尾へ追従する", () => {
+    const badges = new Map<number, CompanionBadge>([[2, { segmentId: 2, state: "notFound", target: "会議の資料" }]]);
+    const { list, rerenderProps } = renderList({ segments, badges, live: true, sources: ["me"] });
+    setListMetrics(list, 734, 1_712);
+    list.scrollTop = 880;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 734, 1_662);
+    rerenderProps({ segments, live: true, sources: ["me"] });
+    expect(list.scrollTop).toBe(880);
+    expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(48);
+
+    setListMetrics(list, 773, 1_662);
+    rerenderProps({ segments, live: false, sources: [] });
+    expect(list.scrollTop).toBe(880);
+
+    setListMetrics(list, 734, 1_698);
+    rerenderProps({ segments, live: true, sources: ["me"], breaks: [heading] });
+    expect(list.scrollTop).toBe(1_698);
+  });
+
+  it("[TRN-019][TRN-024] 末尾から48pxで発言のない回の見出しだけが消えても位置を保つ", () => {
+    const { list, rerenderProps } = renderList({ segments, live: true, breaks: [heading] });
+    setListMetrics(list, 773, 2_302);
+    list.scrollTop = 1_481;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_266);
+    rerenderProps({ segments, live: false, breaks: [heading] });
+    expect(list.querySelector("h3")).toBeNull();
+    expect(list.scrollTop).toBe(1_481);
+  });
+});

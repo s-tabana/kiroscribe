@@ -57,9 +57,9 @@ export function splitRounds(segments: Segment[], breaks: TranscriptBreak[]): Tra
 }
 
 type TranscriptRow =
-  | { kind: "heading"; reactKey: string; signature: string; break: TranscriptBreak }
-  | { kind: "utterance"; reactKey: string; signature: string; group: Segment[] }
-  | { kind: "badge"; reactKey: string; signature: string; badge: CompanionBadge };
+  | { kind: "heading"; reactKey: string; break: TranscriptBreak }
+  | { kind: "utterance"; reactKey: string; group: Segment[] }
+  | { kind: "badge"; reactKey: string; badge: CompanionBadge };
 
 function badgeSignature(badge: CompanionBadge): string {
   if (badge.state === "found") {
@@ -75,7 +75,6 @@ function buildRoundRows(round: TranscriptRound, badges: ReadonlyMap<number, Comp
     rows.push({
       kind: "heading",
       reactKey: `break-${round.start.id}`,
-      signature: `break:${round.start.id}:${round.start.round}:${round.start.startedAt}`,
       break: round.start,
     });
   }
@@ -84,7 +83,6 @@ function buildRoundRows(round: TranscriptRound, badges: ReadonlyMap<number, Comp
     rows.push({
       kind: "utterance",
       reactKey: `utterance-${first.id}`,
-      signature: `utterance:${group.map((s) => s.id).join(",")}`,
       group,
     });
     const badge = badges.get(group[group.length - 1].id);
@@ -92,7 +90,6 @@ function buildRoundRows(round: TranscriptRound, badges: ReadonlyMap<number, Comp
       rows.push({
         kind: "badge",
         reactKey: `badge-${badge.segmentId}`,
-        signature: badgeSignature(badge),
         badge,
       });
     }
@@ -127,7 +124,7 @@ function isNearBottom(el: HTMLElement): boolean {
 /** 会話形式の文字起こし */
 export function TranscriptList({ segments, breaks, live, sources, badges, selectedResult, onSelectResult }: TranscriptListProps) {
   const listRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
+  const stickToBottom = useRef({ near: true, displayed: new Set<number | string>() });
 
   // 発話のない回は表示しない。ただし録音中は、始まったばかりの回の見出しを出す
   const rounds =
@@ -140,29 +137,40 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
     key: round.start?.id ?? "first",
     rows: buildRoundRows(round, badges),
   }));
-  const displayKey = displayedRounds
-    .flatMap((round) => round.rows.map((row) => row.signature))
-    .join("\n");
   const showMicOnlyNotice = live && !sources.includes("them");
 
-  // 末尾を見ているときだけ、表示行や下部注記の変化に合わせて自動でスクロールする。
+  // バッジが消えると発話のまとまりが変わるため、発話は個別の ID で比較する。
+  const displayed: (number | string)[] = segments.map((segment) => segment.id);
+  for (const { rows } of displayedRounds) {
+    for (const row of rows) {
+      if (row.kind === "heading") displayed.push(row.reactKey);
+      if (row.kind === "badge") displayed.push(badgeSignature(row.badge));
+    }
+  }
+  if (showMicOnlyNotice) displayed.push("mic-only");
+
+  // 表示項目の追加やバッジの更新があったときだけ、変更前の位置に応じて移動する。
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (!el || !stickToBottom.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [displayKey, showMicOnlyNotice]);
+    if (!el) return;
+    const previous = stickToBottom.current.displayed;
+    stickToBottom.current.displayed = new Set(displayed);
+    if (stickToBottom.current.near && displayed.some((item) => !previous.has(item))) {
+      el.scrollTop = el.scrollHeight;
+    }
+  });
 
   // 描画のたびに末尾までの距離から追従可否を測り直す。
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (el && el.clientHeight > 0) stickToBottom.current = isNearBottom(el);
+    if (el && el.clientHeight > 0) stickToBottom.current.near = isNearBottom(el);
   });
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     const syncStickToBottom = () => {
-      stickToBottom.current = isNearBottom(el);
+      stickToBottom.current.near = isNearBottom(el);
     };
     const onResize = () => {
       if (el.clientHeight > 0) syncStickToBottom();
