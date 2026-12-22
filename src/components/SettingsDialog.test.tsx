@@ -386,6 +386,95 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
+  it.each(["保存", "開き直した後の読み直し", "保存失敗後の読み直し"])(
+    "[TRY-004] %sの応答よりトレイの通知が遅れても再保存で自動録音を戻さない",
+    async (step) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
+      const listen = backend.onSettingsChanged;
+      let deliver!: () => void;
+      vi.spyOn(backend, "onSettingsChanged").mockImplementation((cb) =>
+        listen((settings) => { deliver = () => cb(settings); }),
+      );
+      const write = backend.saveSettings;
+      const fails = step === "保存失敗後の読み直し";
+      let finish!: () => void;
+      const request = vi.spyOn(backend, "saveSettings").mockImplementationOnce(async (...args) => {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        if (fails) throw "入力エラー";
+        return write(...args);
+      });
+      const { unmount } = openSettingsDialog(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      change("議事録での自分の呼び名", "保存前");
+      if (fails) fireEvent.click(auto());
+      save();
+      expect(request).toHaveBeenCalledWith(expect.anything(), fails);
+      if (step === "開き直した後の読み直し") {
+        unmount();
+        await act(async () => { openSettingsDialog(backend); });
+      }
+      if (!fails) fireEvent.click(auto());
+      fireEvent.click(auto());
+      expect(auto()).toBeChecked();
+      await backend.toggleAutoRecordFromTray();
+      await act(async () => finish());
+      expect(screen.getByRole("button", { name: "設定を保存" })).toBeEnabled();
+      if (fails) expect(screen.getByRole("status")).toHaveTextContent("入力エラー");
+      await act(async () => deliver());
+      expect.soft(auto()).not.toBeChecked();
+      expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
+      change("議事録での自分の呼び名", "再保存");
+      await act(async () => { save(); });
+      expect.soft(request).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: false }), false);
+      expect(await backend.getSettings()).toMatchObject({ myName: "再保存", autoRecordMeetings: false });
+    },
+  );
+
+  it("[TRY-004] 開き直す前のトレイの変更を読み直し失敗後も画面と次の保存に反映する", async () => {
+    const { backend, finish, unmount, request } = await startSave();
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ autoRecordMeetings: true }), false);
+    unmount();
+    await backend.toggleAutoRecordFromTray();
+    await act(async () => { openSettingsDialog(backend); });
+    expect(auto()).not.toBeChecked();
+    vi.spyOn(backend, "getApiKeyStatus").mockRejectedValueOnce("キーの取得に失敗しました");
+    await act(async () => finish());
+    expect(screen.getByRole("status")).toHaveTextContent("キーの取得に失敗しました");
+    expect.soft(auto()).not.toBeChecked();
+    change("議事録での自分の呼び名", "再保存");
+    await act(async () => { save(); });
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: false }), false);
+    expect(await backend.getSettings()).toMatchObject({ myName: "再保存", autoRecordMeetings: false });
+  });
+
+  it.each(["設定", "API キー"])(
+    "[SET-002][KEY-001] 画面を閉じた後に%sの保存が失敗しても設定とキーの状態を読み直さない",
+    async (target) => {
+      const backend = createMemoryBackend();
+      const { unmount } = openSettingsDialog(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      let fail!: () => void;
+      const pending = new Promise<never>((_, reject) => { fail = () => reject("保存エラー"); });
+      if (target === "設定") {
+        const request = vi.spyOn(backend, "saveSettings").mockReturnValueOnce(pending);
+        save();
+        expect(request).toHaveBeenCalledOnce();
+      } else {
+        const request = vi.spyOn(backend, "setApiKey").mockReturnValueOnce(pending);
+        const key = screen.getByLabelText("Anthropic（Claude） の API キー");
+        fireEvent.change(key, { target: { value: "test-key" } });
+        fireEvent.click(within(key.closest(".api-key") as HTMLElement).getByRole("button", { name: "保存" }));
+        expect(request).toHaveBeenCalledOnce();
+      }
+      unmount();
+      const read = vi.spyOn(backend, "getSettings");
+      const status = vi.spyOn(backend, "getApiKeyStatus");
+      await act(async () => fail());
+      expect.soft(read).not.toHaveBeenCalled();
+      expect(status).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["キー削除", "開き直した後のキー削除", "開き直した後の読み直し"])(
     "[TRY-004] 書き込み後に%sが失敗しても古い通知で保存開始後の編集を失わない",
     async (failure) => {

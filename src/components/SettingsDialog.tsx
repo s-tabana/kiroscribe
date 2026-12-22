@@ -126,7 +126,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
   const rememberSavedSettings = useCallback((stored: Settings, written = sync.current.saved?.autoRecordMeetings) => {
     const { notice } = sync.current;
-    if (notice && !notice.editedAfter && written !== stored.autoRecordMeetings) sync.current.editedAuto = false;
+    if (!notice?.editedAfter && written !== stored.autoRecordMeetings) sync.current.editedAuto = false;
     sync.current.saved = stored;
     setSavedSettings(stored);
   }, []);
