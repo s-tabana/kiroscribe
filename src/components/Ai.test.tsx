@@ -15,7 +15,7 @@ async function waitForMinutes() {
 
 /** 回答の生成が終わって送信ボタンに戻るまで待つ */
 async function waitForChatIdle(panel: HTMLElement) {
-  await within(panel).findByRole("button", { name: "送信" }, { timeout: 5000 });
+  await within(panel).findByRole("button", { name: "送信" }, { timeout: 3000 });
 }
 
 async function setup(opts: { key?: boolean; confirm?: () => boolean; stream?: (ctx: StreamContext) => Promise<void> } = {}) {
@@ -312,13 +312,17 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
     // 別のノートは、作成中の表示にならない
     expect(screen.queryByRole("region", { name: "議事録" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "議事録を作成" })).toBeEnabled();
+    // 別のノートを開いている間に届いた文章も、そのノートには表示しない
+    act(() => stream.emitThrough("## 要点\n"));
+    expect(screen.queryByRole("region", { name: "議事録" })).not.toBeInTheDocument();
 
     await openNote(user, "プロダクト定例");
     const minutes = await screen.findByRole("region", { name: "議事録" });
     expect(minutes).toHaveAttribute("aria-busy", "true");
     expect(within(minutes).getByText("議事録を作成しています…")).toBeInTheDocument();
-    // 離れる前に届いていた文章も表示している
+    // 離れる前と、離れている間に届いた文章を表示している
     expect(within(minutes).getByRole("heading", { name: "概要" })).toBeInTheDocument();
+    expect(within(minutes).getByRole("heading", { name: "要点" })).toBeInTheDocument();
     expect(within(minutes).getByRole("button", { name: "中止" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "議事録" })).toHaveAttribute("aria-selected", "true");
 
@@ -346,7 +350,7 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
 
     // 別のノートを開いている間に作成が終わる
     act(() => stream.finish());
-    await waitFor(async () => expect((await backend.getNote(noteId)).enhancedNotes).not.toBeNull(), { timeout: 5000 });
+    await waitFor(async () => expect((await backend.getNote(noteId)).enhancedNotes).not.toBeNull(), { timeout: 3000 });
     // 一覧のプレビューも、議事録のものに変わる
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
     expect(await within(list).findByText("12月5日のリリースに向けた残課題と、価格改定の扱いを確認した。")).toBeInTheDocument();
@@ -587,11 +591,17 @@ describe("AI 議事録: 編集で空にしたとき", () => {
     await user.click(within(minutes).getByRole("button", { name: "編集" }));
     const editor = screen.getByLabelText("議事録の編集");
     await user.clear(editor);
-    await user.type(editor, "## 決定事項{Enter}- 書き直した");
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(editor, { target: { value: "## 決定事項\n- 書き直した" } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     // 「編集を終える」を押さなくても保存される
-    await waitFor(async () => expect((await backend.getNote(noteId)).enhancedNotes).toBe("## 決定事項\n- 書き直した"), {
-      timeout: 3000,
-    });
+    expect((await backend.getNote(noteId)).enhancedNotes).toBe("## 決定事項\n- 書き直した");
     expect(screen.getByLabelText("議事録の編集")).toBeInTheDocument();
     expect((await backend.listNotes())[0].hasEnhanced).toBe(true);
   });
