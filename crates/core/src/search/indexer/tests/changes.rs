@@ -1,6 +1,8 @@
 //! 見張りの知らせと再試行で、変更を反映する処理。
 
 use super::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 // [IDX-009][IDX-010]
 #[test]
@@ -73,4 +75,102 @@ fn counts_are_reported_before_rescanning_a_full_folder_after_a_retried_removal()
 
     assert!(ON_WALK.take().is_none());
     check_notified_count(&indexer, &root, 2);
+}
+
+/// `root` の一覧を取るたびに数える。
+fn count_walks(root: PathBuf, walks: Rc<Cell<usize>>) {
+    ON_WALK.set(Some((root.clone(), Box::new(move || {
+        walks.set(walks.get() + 1);
+        count_walks(root, walks);
+    }))));
+}
+
+/// 上限が `limit` 件のフォルダに `total` 件の資料を置いて索引を作り、索引に入った資料を返す。
+fn full_folder(dir: &Path, limit: usize, total: usize) -> (Indexer, Worker, Receiver<Message>, PathBuf, Vec<PathBuf>) {
+    let root = dir.join("資料");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..total {
+        std::fs::write(root.join(format!("{i:02}.txt")), "予算の資料").unwrap();
+    }
+    let folders = [SearchFolder::register(&root).unwrap()];
+    let (indexer, mut worker, rx) = pending_indexer(&dir.join(INDEX_FILE_FOR_TEST), &folders);
+    worker.limits.max_files = limit;
+    worker.handle(1, Command::Enable(folders.to_vec()));
+    let indexed = indexed_files(&indexer);
+    assert_eq!(indexed.len(), limit);
+    assert!(indexer.status().folders[0].truncated);
+    (indexer, worker, rx, root, indexed)
+}
+
+/// 検索に出る資料。
+fn indexed_files(indexer: &Indexer) -> Vec<PathBuf> {
+    let mut files: Vec<_> = indexer.search(&["予算".into()], None, 100).0.into_iter().map(|hit| hit.path).collect();
+    files.sort();
+    files
+}
+
+// [IDX-003][IDX-009]
+#[test]
+fn a_removal_from_a_full_folder_indexes_a_remaining_file() {
+    for (total, truncated) in [(3, false), (4, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (indexer, mut worker, _rx, root, indexed) = full_folder(dir.path(), 2, total);
+        std::fs::remove_file(&indexed[0]).unwrap();
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        let reader = indexer.clone();
+        // 一覧を取り直す前に、消した件数を知らせる。
+        ON_WALK.set(Some((root, Box::new(move || assert_eq!(reader.status().files, 1)))));
+
+        worker.apply_changes(BTreeSet::from([indexed[0].clone()]));
+
+        assert!(ON_WALK.take().is_none());
+        let files = indexed_files(&indexer);
+        assert_eq!(files.len(), 2, "空いた枠に残りの資料を入れる");
+        assert!(!files.contains(&indexed[0]));
+        let status = indexer.status();
+        assert_eq!((status.state, status.files, status.folders[0].truncated), (IndexState::Ready, 2, truncated));
+    }
+}
+
+// [IDX-003][IDX-009]
+#[test]
+fn many_removals_from_a_full_folder_list_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (indexer, worker, rx, root, indexed) = full_folder(dir.path(), 4, 10);
+    let walks = Rc::new(Cell::new(0));
+    count_walks(root, walks.clone());
+    // 続けて届いた知らせは、まとめて 1 回で反映する。
+    for file in &indexed[..3] {
+        std::fs::remove_file(file).unwrap();
+        indexer.inner.tx.send(Message::Changed(file.clone())).unwrap();
+    }
+    indexer.inner.tx.send(Message::TestFlush).unwrap();
+    indexer.inner.tx.send(Message::Shutdown).unwrap();
+
+    worker.run(rx);
+
+    ON_WALK.take();
+    assert_eq!(walks.get(), 1);
+    let files = indexed_files(&indexer);
+    assert_eq!(files.len(), 4);
+    assert!(indexed[..3].iter().all(|file| !files.contains(file)));
+}
+
+// [IDX-003][IDX-009]
+#[test]
+fn a_full_folder_is_not_listed_while_its_file_count_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (indexer, mut worker, _rx, root, indexed) = full_folder(dir.path(), 2, 3);
+    let walks = Rc::new(Cell::new(0));
+    count_walks(root.clone(), walks.clone());
+    std::fs::write(&indexed[0], "予算の資料の追記").unwrap();
+    worker.apply_changes(BTreeSet::from([indexed[0].clone()]));
+    let renamed = root.join("renamed.txt");
+    std::fs::rename(&indexed[1], &renamed).unwrap();
+
+    worker.apply_changes(BTreeSet::from([indexed[1].clone(), renamed.clone()]));
+
+    ON_WALK.take();
+    assert_eq!(walks.get(), 0);
+    assert_eq!(indexed_files(&indexer), [indexed[0].clone(), renamed]);
 }

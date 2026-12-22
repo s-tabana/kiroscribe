@@ -2463,7 +2463,7 @@ impl Worker {
         self.emit(generation, IndexState::Ready, (0, 0), true, updated_at);
     }
 
-    /// 個別のファイルの変更を反映する。再走査が必要なパスがあれば、反映前に false を返す。
+    /// 個別のファイルの変更を反映する。フォルダの再走査が必要なら false を返す。
     fn apply_files(&mut self, opened: &Root, paths: &[&PathBuf], generation: u64) -> bool {
         let limits = self.limits;
         let Some(index) = self.index.as_ref() else { return false };
@@ -2499,9 +2499,15 @@ impl Worker {
                 }
             }
         }
-        self.apply_file_updates(opened, &files, removals, generation) && !paths.is_empty()
+        let applied = self.apply_file_updates(opened, &files, removals, generation);
+        if !applied {
+            // 一覧を取り直す前に、反映した件数を知らせる。
+            self.emit_changed_counts(generation, None);
+        }
+        applied && !paths.is_empty()
     }
 
+    /// 個別のファイルの変更を索引に反映する。途中でやめた場合と、フォルダの調べ直しが必要な場合は false を返す。
     fn apply_file_updates(
         &mut self,
         opened: &Root,
@@ -2525,6 +2531,8 @@ impl Worker {
         {
             return false;
         }
+        // 上限を超えたフォルダは、この反映で件数が減ったかを確かめる。
+        let before = self.truncated.contains_key(root).then(|| self.stored_count(root)).flatten();
         // 名前変更などで届いた追加の上限を判定する前に、削除を反映する。
         if !removals.is_empty() {
             self.flush_file_removals(root, &mut removals);
@@ -2544,8 +2552,7 @@ impl Worker {
             }
             if known.is_none() {
                 self.flush_file_removals(root, &mut removals);
-                let files = self.index.as_ref().and_then(|index| index.count_folder(root).ok());
-                if files.unwrap_or(0) >= self.limits.max_files {
+                if self.stored_count(root).unwrap_or(0) >= self.limits.max_files {
                     self.truncated.insert(root.to_path_buf(), opened.id());
                     continue;
                 }
@@ -2560,7 +2567,13 @@ impl Worker {
             return false;
         }
         self.flush_file_removals(root, &mut removals);
-        true
+        // 件数が減ったら、上限のため登録を見送った資料を空いた枠に入れるために調べ直す。
+        before.is_none_or(|before| self.stored_count(root).is_some_and(|after| after >= before))
+    }
+
+    /// 索引にあるフォルダの資料の件数。索引を読めなければ None。
+    fn stored_count(&self, root: &Path) -> Option<usize> {
+        self.index.as_ref().and_then(|index| index.count_folder(root).ok())
     }
 
     fn index_file_content(&mut self, opened: &Root, file: &FileEntry, removals: &mut Vec<PathBuf>, generation: u64) {
@@ -2720,15 +2733,13 @@ impl Worker {
             // Windows でパスの表記を確かめられなければ、フォルダから実際の名前を取り直す。
             Ok(None) => true,
             Err(err) if err.kind() != std::io::ErrorKind::NotFound && !is_outside(&err) => false,
-            Ok(Some(_)) | Err(_) => match opened.inspect(path, self.limits) {
-                Some(file) => !self.apply_file_updates(&opened, &[file], Vec::new(), generation),
-                None => {
-                    let changes = self.changes;
-                    self.apply_file_updates(&opened, &[], vec![path.to_path_buf()], generation);
-                    // 上限のため登録を見送った資料を、削除で空いた枠に入れる。
-                    self.changes != changes && self.truncated.contains_key(root)
-                }
-            },
+            Ok(Some(_)) | Err(_) => {
+                let (files, removals) = match opened.inspect(path, self.limits) {
+                    Some(file) => (vec![file], Vec::new()),
+                    None => (Vec::new(), vec![path.to_path_buf()]),
+                };
+                !self.apply_file_updates(&opened, &files, removals, generation)
+            }
         };
         if rescan && !self.stale(generation) {
             drop(opened);
