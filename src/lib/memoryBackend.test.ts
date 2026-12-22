@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createMemoryBackend } from "./memoryBackend";
+import { createStreamController } from "../test/memoryBackendControls";
+import { createMemoryBackend, type MemoryBackend } from "./memoryBackend";
 import type { UpdateStatus } from "./types";
 
 // 画面のテストが相手にする模擬のバックエンドが、本体（Rust 側）と同じ答えを返すことを確かめる。
@@ -143,4 +144,44 @@ it("既定の更新のダウンロードは総量に達し、インストール�
   expect(last.totalBytes).toBeGreaterThan(0);
   expect(last.downloadedBytes).toBe(last.totalBytes);
   expect(await backend.getAppVersion()).toBe("0.3.0");
+});
+
+describe("模擬のバックエンド: 既定の更新のダウンロード中の中止", () => {
+  async function updateWhileDownloading(
+    start: (backend: MemoryBackend, noteId: string) => Promise<unknown>,
+    options: Parameters<typeof createMemoryBackend>[0] = {},
+  ) {
+    const backend = createMemoryBackend({ ...options, seed: true, version: "0.2.0" });
+    await backend.setApiKey("openai", "sk-test");
+    await backend.setApiKey("anthropic", "sk-ant-test");
+    const [{ id }] = await backend.listNotes();
+    backend.simulateUpdate("0.3.0", { announce: true });
+    let started: Promise<unknown> | undefined;
+    backend.onUpdateStatus((status) => {
+      if (status.phase === "downloading") started ??= start(backend, id);
+    });
+    const installed = backend.installUpdate();
+    return { backend, installed, started: () => started };
+  }
+
+  it("録音を始めると中止し、版を変えない", async () => {
+    const { backend, installed, started } = await updateWhileDownloading((target, id) => target.startRecording(id));
+
+    await expect(installed).rejects.toBe("録音を停止してから更新してください");
+    await started();
+    expect(await backend.getAppVersion()).toBe("0.2.0");
+  });
+
+  it("AI の作成を始めると中止し、版を変えない", async () => {
+    const stream = createStreamController();
+    const { backend, installed, started } = await updateWhileDownloading(
+      (target, id) => target.sendChatMessage(id, "決定事項は何ですか"),
+      { stream: stream.handler },
+    );
+
+    await expect(installed).rejects.toBe("AI が議事録や回答を作成しています。終わってから更新してください");
+    stream.finish();
+    await started();
+    expect(await backend.getAppVersion()).toBe("0.2.0");
+  });
 });
