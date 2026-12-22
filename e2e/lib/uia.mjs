@@ -185,7 +185,8 @@ function Find-TrayIcons($name) {
   $found = @()
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     foreach ($e in $w.FindAll($Scope::Descendants, (Named $name))) {
-      if (-not $e.Current.IsOffscreen) { $found += $e }
+      # 検索の途中で消えた要素は IsOffscreen が $null になるので、数えない
+      if ($e.Current.IsOffscreen -eq $false) { $found += $e }
     }
   }
   return ,$found
@@ -229,7 +230,7 @@ function trayScript(operation, body, env) {
 
 /**
  * 通知領域に、名前（ツールチップ）が name のアイコンがいくつ見えているか。見えなければ、調べるための材料も返す。
- * 2 件以上見えたときは、found に 1 件ごとの { type: 種類, className: クラス名, position: 位置 } を返す
+ * 見えたときは、found に 1 件ごとの { type: 種類, className: クラス名, position: 位置 } を返す
  */
 export function trayIcons(name) {
   const out = trayScript(
@@ -239,7 +240,7 @@ $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
 $found = @()
-if ($icons.Count -ge 2) {
+if ($icons.Count -ge 1) {
   foreach ($e in $icons) {
     # 読む前に消えた要素の値は、例外になるか $null になる
     $type = $null; $className = $null; $rect = $null

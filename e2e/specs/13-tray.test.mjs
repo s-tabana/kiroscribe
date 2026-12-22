@@ -44,7 +44,7 @@ async function menuItems(pid) {
   }
 }
 
-/** アイコンの数が 1 でないときに、調べるための内訳 */
+/** アイコンの数が期待と違うときに、調べるための内訳 */
 function describeIcons({ count, tray, found = [] }) {
   const details = count === 0
     ? ["通知領域にあるもの:", ...tray]
@@ -113,6 +113,12 @@ test(
     // 「Kiroscribe を終了」で終了し、通知領域のアイコンも消える
     assert.ok(chooseMenuItem(QUIT));
     await until(() => !isAlive(pid), { timeout: 30_000, message: "アプリが終了する" });
-    await until(() => trayIcons(TOOLTIP).count === 0, { timeout: 15_000, message: "通知領域のアイコンが消える" });
+    let remaining;
+    try {
+      await until(() => (remaining = trayIcons(TOOLTIP)).count === 0, { timeout: 15_000, message: "通知領域のアイコンが消える" });
+    } catch (error) {
+      if (remaining) error.message += `\n--- 残ったアイコン ---\n${describeIcons(remaining)}`;
+      throw error;
+    }
   },
 );
