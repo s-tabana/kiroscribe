@@ -1151,8 +1151,10 @@ fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_conten
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
 
     // 行を消せないので、索引のファイルを消して作り直す
-    indexer.rebuild().unwrap();
-    wait_until(&indexer, "作り直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
+    let returned = indexer.rebuild().unwrap();
+    wait_until(&indexer, "作り直したあとの読み直し", INDEX_WAIT, |status| {
+        status.state == IndexState::Ready && status.revision > returned.revision && status.files == 1
+    });
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "開いていた接続からは、消したファイルの行が見える");
     assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "作り直す前に開いた接続からは、前の中身を出さない");
     assert!(held.search(&["予算".to_string()], 8).unwrap().is_empty(), "古い接続は検索に使わない");
