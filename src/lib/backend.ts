@@ -269,8 +269,6 @@ export type UiCommandErrorKind =
   | "error"
   | "unknown";
 
-export const CUSTOM_KEY_DELETE_ERROR_PREFIX = "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした";
-
 /**
  * 本体が返す固定の文の先頭と、その分類。
  * 長い方を先に採用する。後ろに続く自由な文（パスや OS の文）は見ない。
@@ -319,7 +317,7 @@ const COMMAND_ERROR_PREFIXES: ReadonlyArray<readonly [string, UiCommandErrorKind
   ["設定を読み込めませんでした:", "database"],
   ["資格情報ストアのエラー:", "secretStore"],
   ["API キーの保存先を開けませんでした:", "secretStore"],
-  [CUSTOM_KEY_DELETE_ERROR_PREFIX, "secretStore"],
+  ["設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした", "secretStore"],
   ["ノートが見つかりません", "notFound"],
   ["ファイルが見つかりません（移動または削除された可能性があります）", "notFound"],
   ["相棒の結果が見つかりません", "notFound"],
