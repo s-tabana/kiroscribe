@@ -35,15 +35,41 @@ export function MeetingPopup() {
   const localFinishing = useRef<PopupPayload | null>(null);
 
   useEffect(() => {
+    // 購読開始の前後に内容を取得する。表示へ反映した取得や通知より古い応答は使わない。
     let active = true;
-    let updated = false;
-    void backend.getPopupState().then((p) => active && !updated && p && setPayload(p));
-    const off = backend.onPopupUpdate((p) => {
-      updated = true;
+    let latest = 0;
+    /** 表示へ反映した取得・通知の番号 */
+    let applied = 0;
+    let notified = false;
+    const show = (next: PopupPayload) => {
       localFinishing.current = null;
-      setPayload(p);
+      setPayload(next);
       setStoppedHere(false);
-    });
+    };
+    const load = () => {
+      const request = ++latest;
+      void backend
+        .getPopupState()
+        .then((p) => {
+          if (!active || request <= applied || !p) return;
+          applied = request;
+          show(p);
+        })
+        // 失敗したときは、ほかの取得の応答か通知の内容を表示する
+        .catch(() => undefined);
+    };
+    load();
+    const off = backend.onPopupUpdate(
+      (p) => {
+        notified = true;
+        applied = ++latest;
+        show(p);
+      },
+      // 通知は内容の全体を持つので、受け取っていれば読み直さない
+      () => {
+        if (!notified) load();
+      },
+    );
     return () => {
       active = false;
       off();
