@@ -911,6 +911,50 @@ mod tests {
         check_short_gap_after_idle(0.0, 1.52, 1_000, 3_250, 3_500, 2_220);
     }
 
+    /// 発話の後の時間切れの確定と 2 秒の空きを繰り返し、時間切れの無い場合と結果を比べる。
+    fn check_later_chunks_after_idle(utterances: &[f32], expected_continues: &[bool]) {
+        for rate in [TARGET_SAMPLE_RATE, RATE] {
+            let record = |timeout| {
+                let mut h = harness_with_rate(Speaker::Them, rate);
+                for (index, &seconds) in utterances.iter().enumerate() {
+                    if index > 0 {
+                        let end = h.clock.load(Ordering::SeqCst);
+                        if timeout {
+                            h.processor.observe_idle(Moment::simulated(end + 3_250, end + 3_250));
+                            assert_eq!(h.jobs.len(), index, "{rate}");
+                        }
+                        h.clock.store(end + 2_000, Ordering::SeqCst);
+                    }
+                    h.play_in_blocks(&tone(seconds), 20);
+                }
+                h.processor.finish();
+                h.drain_jobs()
+            };
+            let (actual, expected) = (record(true), record(false));
+            assert_eq!(actual.len(), expected_continues.len(), "{rate}");
+            assert_eq!(expected.len(), expected_continues.len(), "{rate}");
+            for (index, (job, reference)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(job.started_at, reference.started_at, "{rate} {index}");
+                assert_eq!(job.ended_at, reference.ended_at, "{rate} {index}");
+                assert_eq!(job.continues_utterance, expected_continues[index], "{rate} {index}");
+                assert_eq!(reference.continues_utterance, expected_continues[index], "{rate} {index}");
+                assert!(job.wav == reference.wav, "{rate} {index}");
+            }
+        }
+    }
+
+    // [TRN-006][TRN-016]
+    #[test]
+    fn a_second_idle_confirmation_keeps_capture_times() {
+        check_later_chunks_after_idle(&[1.5, 1.5, 1.5], &[false, false, false]);
+    }
+
+    // [TRN-004][TRN-006][TRN-016]
+    #[test]
+    fn a_max_length_split_after_idle_keeps_capture_times() {
+        check_later_chunks_after_idle(&[1.5, 27.0], &[false, false, true]);
+    }
+
     // [TRN-005][TRN-016][TRN-006][TRN-010]
     #[test]
     fn idle_then_delayed_batch_preserves_audio_and_capture_times() {
