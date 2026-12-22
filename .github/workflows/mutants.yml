@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       shards: ${{ steps.list.outputs.shards }}
+      # スキップされたジョブは名前が式のまま出るため、件数のジョブの名前に「対象なし」を直接書かない。
+      empty_label: ${{ steps.list.outputs.shards == '[]' && '対象なし' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,13 +56,14 @@ jobs:
       - name: 件数を保存するフォルダの作成
         run: mkdir "$RUNNER_TEMP/incomplete" && touch "$RUNNER_TEMP/incomplete/started-${{ strategy.job-index }}"
       # 再実行で失敗したときに、前の試行の件数が集計に残らないようにする。
+      # 件数の成果物は、ジョブを再実行できる30日より長く保存する。
       - name: 前の試行の件数の上書き
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-incomplete-${{ strategy.job-index }}
           path: ${{ runner.temp }}/incomplete
           overwrite: true
-          retention-days: 1
+          retention-days: 31
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -83,7 +86,7 @@ jobs:
           name: mutants-incomplete-${{ strategy.job-index }}
           path: ${{ runner.temp }}/incomplete
           overwrite: true
-          retention-days: 1
+          retention-days: 31
 
   collect:
     name: Rust の変異の未完了の集計
@@ -111,13 +114,13 @@ jobs:
 
   # チェックの一覧で件数が分かるように、ジョブの名前に件数を入れる。
   incomplete:
-    name: Rust の変異の未完了 ${{ needs.collect.outputs.count }}
-    needs: collect
-    if: ${{ !cancelled() && needs.collect.result == 'success' }}
+    name: Rust の変異の未完了 ${{ needs.collect.outputs.count || needs.plan.outputs.empty_label }}
+    needs: [plan, collect]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.shards == '[]' || needs.collect.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: 件数の表示
         env:
-          COUNT: ${{ needs.collect.outputs.count }}
+          COUNT: ${{ needs.collect.outputs.count || needs.plan.outputs.empty_label }}
         run: echo "未完了 $COUNT"

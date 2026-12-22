@@ -338,6 +338,23 @@ test("分割ごとの未完了を合計し、件数の無い分割があれば�
   }
 });
 
+test("SHARDS を指定して起動すると、未完了の件数を合計して出力する", (t) => {
+  const dir = workspace(t);
+  const output = join(dir, "output");
+  mkdirSync(join(dir, "incomplete"));
+  writeFileSync(join(dir, "incomplete", "shard-0"), "3");
+  const script = fileURLToPath(new URL("./mutants.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [script], {
+    env: {
+      RUNNER_TEMP: dir, SHARDS: JSON.stringify(["0/1"]),
+      GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(dir, "summary"), PATH: dir,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(output, "utf8"), "count=3 件\n");
+});
+
 function repository(t) {
   const cwd = workspace(t);
   const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
