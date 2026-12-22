@@ -387,6 +387,10 @@ struct SlackLog {
     slack_running_before_join: bool,
     /// 直近の `huddleState` の行の時刻より前から `slack.exe` が動いているか（時刻の無い行では真）。
     slack_running_before_huddle_state: bool,
+    /// 専用ログ消失中の起動時に読んだ共有ログの参加が、開始確定まで音声使用を待っているか。
+    awaiting_startup_gap_audio: bool,
+    /// 専用ログ消失中の起動時に読んだ共有ログの参加が、音声使用で開始確定済みか。
+    startup_gap_confirmed: bool,
 }
 
 impl SlackLog {
@@ -414,7 +418,10 @@ impl SlackLog {
 
     fn view(&self) -> SlackView {
         SlackView {
-            room: self.room.clone(),
+            room: self
+                .room
+                .clone()
+                .filter(|_| !self.awaiting_startup_gap_audio),
             last_line: self.last_line.clone(),
             huddle_state: self
                 .huddle_state
@@ -1117,6 +1124,24 @@ impl SlackWatcher {
             })
     }
 
+    fn has_startup_gap(&self) -> bool {
+        !self.gap_packages.is_empty()
+            || self
+                .shared_periods
+                .iter()
+                .any(|p| p.gap && p.from_ms == i64::MIN)
+    }
+
+    /// 専用のログが消えている間の起動で、共有のログに残る以前の参加しか根拠が無いとき、
+    /// 開始が確定するまでマイクか録音セッションの使用を要求する。
+    fn awaits_startup_gap_audio(&self, log: &SlackLog, poll: &Poll) -> bool {
+        log.install == Some(SlackInstall::Regular)
+            && (log.initial_state || log.initial_join)
+            && self.has_startup_gap()
+            && !log.startup_gap_confirmed
+            && !(poll.slack_mic || poll.slack_capture_active)
+    }
+
     fn record_startup_gaps(&mut self, processes: &[SlackProcess], now_ticks: i64) {
         let LogRoots::System { local_app_data, .. } = &self.roots else {
             return;
@@ -1534,6 +1559,13 @@ impl SlackWatcher {
         let confirmed = now_ms.saturating_sub(since) >= DEFAULT_START_CONFIRM_MS;
         self.in_huddle_since_ms =
             present.then_some(if confirmed { START_CONFIRMED } else { since });
+        for (index, log) in self.logs.iter_mut().enumerate() {
+            if in_huddle && joined == Some(index) {
+                log.startup_gap_confirmed |= confirmed;
+            } else {
+                log.startup_gap_confirmed = false;
+            }
+        }
         if self.in_huddle_since_ms == Some(START_CONFIRMED) {
             for log in &mut self.logs {
                 log.return_state = None;
@@ -2141,7 +2173,7 @@ impl SlackWatcher {
                 log.state_at_ms = at_ms;
                 log.state_ticks = at_ticks;
                 log.state_read_ticks = at_ticks.map(|_| read_ticks);
-                log.initial_state = poll.startup;
+                log.initial_state = poll.startup && read_ticks == poll.now_ms;
                 log.local_state = local;
                 log.moved_state = moved;
                 // 判定に使わなかった退出の行も、直後に `STARTED` 以外の行があれば、この Slack の退出として使う。
@@ -2405,10 +2437,12 @@ impl SlackWatcher {
         let log = &self.logs[index];
         let running = |row: LogRow| row.running(poll) == Some(true);
         let before_join = log.join_at_ms.is_some_and(|at| running(self.row(log, at)));
+        let awaiting_audio = self.awaits_startup_gap_audio(log, poll);
         self.logs[index].slack_running_before_huddle_state =
             log.store_end && log.local_state && !poll.slack_mic
                 || self.state_row(log).is_none_or(running);
         self.logs[index].slack_running_before_join = before_join;
+        self.logs[index].awaiting_startup_gap_audio = awaiting_audio;
     }
 
     /// 書き手が複数考えられる場合は、録音セッションの終了まで待つ。
@@ -4337,10 +4371,18 @@ mod tests {
             let base = parse_stamp("11/28/26, 13:30:02:000").unwrap();
             let mut poll = |elapsed: i64| {
                 let now = base + elapsed;
-                let update = slack.poll_with_processes(now, false, &processes, false);
+                let mic = elapsed <= 4_000;
+                let update = slack.poll_with_processes(now, mic, &processes, false);
                 assert_eq!(update.view.mode, SlackMode::Log);
                 let event = tracker.observe(
                     &Observation {
+                        mic_users: mic
+                            .then(|| crate::meetings::MicUser {
+                                id: "slack.exe".into(),
+                                in_use: true,
+                            })
+                            .into_iter()
+                            .collect(),
                         slack: Some(update.view),
                         ..Observation::default()
                     },
@@ -12170,27 +12212,35 @@ mod tests {
     }
 
     // [MTG-040][MTG-050]
-    /// 起動前の時計の戻りで未来に写った共有の参加は、復帰後の別版の再起動で途切れず、本人の再起動では止まる。
+    /// 起動前の時計の戻りで未来に写った共有の参加は、音声使用で再開した後に復帰後の別版の再起動で途切れず、本人の再起動では止まる。
     #[test]
     fn pre_startup_future_regular_huddle_survives_restore_and_regular_restart() {
-        // 通常版が再起動しても、Store 版の共有の参加は継続する。
-        let mut s = both_logs(&[REGULAR, STORE]);
-        s.capture = true;
-        let path = s.path(STORE);
-        let kept = path.with_extension("kept");
-        fs::rename(&path, &kept).unwrap();
-        s.to(22);
-        s.join(REGULAR, false);
-        s.to(26);
-        s.clock_shift -= 30;
-        s.to(28);
-        s.restart_app();
-        s.to(34);
-        fs::rename(&kept, &path).unwrap();
-        s.to(38);
-        s.running[0].1 = Some(s.wall());
-        s.to(70);
-        assert_eq!(s.events, [(34, true)]);
+        // 通常版が再起動しても、音声使用で再開した Store 版の共有の参加は継続する。
+        // マイクも録音セッションも未使用なら、専用ログ消失中の起動後に再開しない。
+        for capture_only in [false, true] {
+            let mut s = both_logs(&[REGULAR, STORE]);
+            s.capture = true;
+            let path = s.path(STORE);
+            let kept = path.with_extension("kept");
+            fs::rename(&path, &kept).unwrap();
+            s.to(22);
+            s.join(REGULAR, false);
+            s.capture_only = capture_only;
+            s.to(26);
+            s.clock_shift -= 30;
+            s.to(28);
+            s.restart_app();
+            s.to(34);
+            fs::rename(&kept, &path).unwrap();
+            s.to(38);
+            s.running[0].1 = Some(s.wall());
+            s.to(70);
+            if capture_only {
+                assert_eq!(s.events, [(34, true)]);
+            } else {
+                assert!(s.events.is_empty(), "{:?}", s.events);
+            }
+        }
 
         // 一方で、Store 版が起動後に再起動すれば、起動前の共有の参加は終了する。
         let mut s = both_logs(&[STORE]);
@@ -13769,6 +13819,288 @@ mod tests {
                 s.slack.remembered(id, join_pos, base + 1_001),
                 Some((8_011, 8_000))
             );
+        }
+
+        fn restart_in_gap_with_stale_shared_join(exited: bool) -> (Installs, PathBuf, PathBuf) {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            let path = s.path(STORE);
+            let kept = path.with_extension("kept");
+            fs::rename(&path, &kept).unwrap();
+            s.to(22);
+            s.join(REGULAR, true);
+            s.to(24);
+            if exited {
+                fs::rename(&kept, &path).unwrap();
+                s.to(26);
+                s.leave(STORE);
+                s.to(28);
+                fs::rename(&path, &kept).unwrap();
+                s.to(30);
+            } else {
+                s.mic = false;
+                s.to(30);
+            }
+            s.restart_app();
+            (s, path, kept)
+        }
+
+        // [MTG-050][MTG-064]
+        /// 専用ログ消失中の起動で共有ログの以前の参加しか無いとき、マイク単独または録音セッション単独の使用で 4 秒後に開始する。
+        #[test]
+        fn startup_gap_shared_join_starts_with_mic_or_capture_and_continues_after_confirm() {
+            for (mic, capture_only) in [(true, false), (false, true)] {
+                let (mut s, _, _) = restart_in_gap_with_stale_shared_join(false);
+                // マイク単独では録音セッションの一覧が空でも開始する。
+                s.unread_capture = mic.then_some(false);
+                s.mic = mic;
+                s.capture_only = capture_only;
+                // 起動直後は 4 秒未満で開始せず、4 秒で確定する。
+                s.to(34);
+                assert!(s.events.is_empty(), "mic={mic} cap={capture_only}");
+                s.to(36);
+                assert_eq!(s.events, [(36, true)], "mic={mic} cap={capture_only}");
+                // 開始確定後に音声使用が終わっても、そのまま録音を継続する。
+                s.unread_capture = None;
+                s.mic = false;
+                s.capture_only = false;
+                s.to(70);
+                assert_eq!(s.events, [(36, true)], "mic={mic} cap={capture_only}");
+                // 退出行で終了した後、音声未使用で他者の参加行だけが書かれても再開しない。
+                s.write(REGULAR, &[("sh_room_leave,", s.wall())]);
+                s.to(100);
+                assert_eq!(
+                    s.events,
+                    [(36, true), (90, false)],
+                    "mic={mic} cap={capture_only}"
+                );
+                s.write(REGULAR, &[("sh_room_join,", s.wall())]);
+                s.to(130);
+                assert_eq!(
+                    s.events,
+                    [(36, true), (90, false)],
+                    "mic={mic} cap={capture_only}"
+                );
+            }
+
+            // 開始確定前（2 秒）に音声使用が終われば録音を始めない。
+            for (mic, capture_only) in [(true, false), (false, true)] {
+                let (mut s, _, _) = restart_in_gap_with_stale_shared_join(true);
+                s.unread_capture = mic.then_some(false);
+                s.mic = mic;
+                s.capture_only = capture_only;
+                s.to(34);
+                s.unread_capture = None;
+                s.mic = false;
+                s.capture_only = false;
+                s.to(70);
+                assert!(s.events.is_empty(), "mic={mic} cap={capture_only}");
+            }
+        }
+
+        // [MTG-050]
+        /// 専用ログ消失中の起動でマイクも録音セッションも未使用なら録音を始めず、他者の参加行だけでも始めない。
+        #[test]
+        fn startup_gap_shared_join_does_not_start_without_audio() {
+            for peer_join_only in [false, true] {
+                let (mut s, _, _) = restart_in_gap_with_stale_shared_join(true);
+                s.to(36);
+                if peer_join_only {
+                    s.write(REGULAR, &[("sh_room_join,", s.wall())]);
+                }
+                s.to(80);
+                assert!(
+                    s.events.is_empty(),
+                    "peer_join_only={peer_join_only} {:?}",
+                    s.events
+                );
+            }
+        }
+
+        // [MTG-050][MTG-064]
+        /// 未使用の状態からマイクか録音セッションの使用が始まったら、その時点から 4 秒で開始を判定する。
+        #[test]
+        fn startup_gap_shared_join_starts_when_audio_begins_later() {
+            for (mic, capture_only) in [(true, false), (false, true)] {
+                let (mut s, _, _) = restart_in_gap_with_stale_shared_join(false);
+                s.to(40);
+                assert!(s.events.is_empty());
+                // 単発（2 秒）の音声使用では確定しない。
+                s.unread_capture = mic.then_some(false);
+                s.mic = mic;
+                s.capture_only = capture_only;
+                s.to(42);
+                s.unread_capture = None;
+                s.mic = false;
+                s.capture_only = false;
+                s.to(46);
+                assert!(s.events.is_empty());
+                // 48 秒から使用が始まり、50 秒では未確定、52 秒で確定する。
+                s.unread_capture = mic.then_some(false);
+                s.mic = mic;
+                s.capture_only = capture_only;
+                s.to(50);
+                assert!(s.events.is_empty(), "mic={mic} cap={capture_only}");
+                s.to(52);
+                assert_eq!(s.events, [(52, true)], "mic={mic} cap={capture_only}");
+            }
+        }
+
+        // [MTG-050]
+        /// 起動し直した後に新しい参加の行が書かれたら、音声未使用でも新しい参加から 4 秒で確定する。
+        #[test]
+        fn startup_gap_new_join_after_restart_confirms_in_four_seconds() {
+            let (mut s, _, _) = restart_in_gap_with_stale_shared_join(true);
+            s.to(36);
+            assert!(s.events.is_empty());
+            s.join(REGULAR, false);
+            s.to(40);
+            assert!(s.events.is_empty());
+            s.to(42);
+            assert_eq!(s.events, [(42, true)]);
+
+            // 新しい状態行が先、新しい参加行が次の回に書かれた場合は、参加行から 4 秒で確定する。
+            let (mut s, _, _) = restart_in_gap_with_stale_shared_join(true);
+            s.to(36);
+            s.write(REGULAR, &[("huddleState STARTED,", s.wall())]);
+            s.to(38);
+            s.write(REGULAR, &[("sh_room_join,", s.wall())]);
+            s.to(42);
+            assert!(s.events.is_empty());
+            s.to(44);
+            assert_eq!(s.events, [(44, true)]);
+
+            // 初回の確認中に追記された新しい参加は、音声未使用でも初回から候補になる。
+            let mut s = Installs::running(&[STORE]);
+            let base = s.base_ms;
+            let store_path = s.path(STORE);
+            let regular_path = s.path(REGULAR);
+            fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+            fs::create_dir_all(regular_path.parent().unwrap()).unwrap();
+            fs::write(&regular_path, "info: ready\n").unwrap();
+            let ps = [SlackProcess::from_image_path(
+                Some(STORE_EXE),
+                Some(base - 60_000),
+            )];
+            let t0 = Moment::simulated(base + 10_000, 10_000);
+            let appended = std::cell::Cell::new(false);
+            let stamp = Local
+                .timestamp_millis_opt(base + 10_000)
+                .unwrap()
+                .format("%m/%d/%y, %H:%M:%S:%3f")
+                .to_string();
+            let first = s.slack.poll_snapshot(t0, false, Some(&ps), false, || {
+                if !appended.replace(true) {
+                    use std::io::Write;
+                    let mut file = OpenOptions::new().append(true).open(&regular_path).unwrap();
+                    writeln!(file, "[{stamp}] info: [HUDDLES] huddleState STARTED,").unwrap();
+                    writeln!(file, "[{stamp}] info: [HUDDLES] sh_room_join,").unwrap();
+                }
+                t0.offset(80)
+            });
+            assert!(first.view.in_huddle_with_capture(false));
+        }
+
+        // [MTG-050]
+        /// 専用のログが戻って参加中と分かった場合は MTG-050 の復帰の決まりで開始し、空の復帰では開始しない。
+        #[test]
+        fn startup_gap_restored_dedicated_log_follows_mt050_rules() {
+            // 専用ログに参加が残っていて復帰した場合は、音声未使用でも 4 秒で開始する。
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            let path = s.path(STORE);
+            let kept = path.with_extension("kept");
+            s.to(22);
+            s.join(STORE, false);
+            s.to(26);
+            fs::rename(&path, &kept).unwrap();
+            s.to(28);
+            s.restart_app();
+            s.to(34);
+            assert!(s.events.is_empty());
+            fs::rename(&kept, &path).unwrap();
+            s.to(38);
+            assert!(s.events.is_empty());
+            s.to(40);
+            assert_eq!(s.events, [(40, true)]);
+
+            // 専用ログが終了の行を含んで復帰した場合は開始しない。
+            let (mut s, path, kept) = restart_in_gap_with_stale_shared_join(true);
+            s.to(34);
+            fs::rename(&kept, &path).unwrap();
+            s.to(60);
+            assert!(s.events.is_empty());
+
+            // 終了が切り替わって消えた空の専用ログが復帰した場合も、音声未使用なら開始しない。
+            let (mut s, path, _) = restart_in_gap_with_stale_shared_join(false);
+            s.to(34);
+            fs::write(&path, "info: ready\n").unwrap();
+            s.to(60);
+            assert!(s.events.is_empty());
+        }
+
+        // [MTG-050]
+        /// 専用ログが存在する起動、専用ログのフォルダが無い起動、通常版だけの起動は音声未使用でも開始する。
+        #[test]
+        fn non_gap_restarts_continue_to_start_without_audio() {
+            // 専用ログが存在する起動。
+            let mut s = both_logs(&[STORE]);
+            s.to(22);
+            s.join(STORE, false);
+            s.to(26);
+            s.restart_app();
+            s.to(32);
+            assert_eq!(s.events, [(32, true)]);
+
+            // 専用ログのフォルダ自体が無い Store 版の起動。
+            let mut s = Installs::running(&[STORE]);
+            s.write(REGULAR, &[]);
+            s.to(22);
+            s.join(REGULAR, false);
+            s.to(26);
+            s.restart_app();
+            s.to(32);
+            assert_eq!(s.events, [(32, true)]);
+
+            // 通常版だけが動く起動。
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(22);
+            s.join(REGULAR, false);
+            s.to(26);
+            s.restart_app();
+            s.to(32);
+            assert_eq!(s.events, [(32, true)]);
+
+            // 別のパッケージ版の専用ログが欠けていても、存在する専用ログの参加は音声未使用で開始する。
+            let mut s = both_logs(&[STORE]);
+            let msix_log = package_log(
+                &s.root
+                    .path()
+                    .join("local/Packages/com.tinyspeck.slackdesktop_fedc765432109"),
+            );
+            fs::create_dir_all(msix_log.parent().unwrap()).unwrap();
+            s.running.push((Some(MSIX_EXE), Some(-100)));
+            s.to(22);
+            s.join(STORE, false);
+            s.to(26);
+            s.restart_app();
+            s.to(32);
+            assert_eq!(s.events, [(32, true)]);
+        }
+
+        // [MTG-050][MTG-058]
+        /// 専用ログ消失中の起動で音声使用が始まる前後の記録を再生しても、実測と同じ結果になる。
+        #[test]
+        fn startup_gap_audio_start_matches_record_replay() {
+            let (mut s, _, _) = restart_in_gap_with_stale_shared_join(false);
+            s.recorder = Default::default();
+            s.to(40);
+            assert!(s.replayed().is_empty());
+            s.mic = true;
+            s.to(50);
+            assert_eq!(s.events, [(46, true)]);
+            assert_eq!(s.replayed(), [true]);
         }
     }
 }
