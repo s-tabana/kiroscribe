@@ -540,6 +540,16 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ autoRecordMeetings: true }), true);
   });
 
+  it("[SET-002] 保存が終わってから開き直すと読み込みは1回で済む", async () => {
+    const { backend, finish, unmount } = await startSave();
+    await act(async () => finish());
+    unmount();
+    const read = vi.spyOn(backend, "getSettings");
+    await act(async () => { openSettingsDialog(backend); });
+    expect(read).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "設定を保存" })).toBeEnabled();
+  });
+
   it.each([true, false])("[TRY-004] 初回の読み込み中の古い通知をまとめて確認する（初期値 %s）", async (initial) => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
     let checked = initial;
