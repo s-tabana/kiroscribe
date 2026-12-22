@@ -957,6 +957,7 @@ pub(crate) fn poll_once(app: &AppHandle, detector: &mut Detector, now: Moment) {
     if let Some(event) = event {
         submit(app, event);
     }
+    expire_pending_confirm_queued(app, now);
 }
 
 /// 実際に調べた様子を、設定の画面へ出す。
