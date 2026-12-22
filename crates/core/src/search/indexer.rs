@@ -33,6 +33,8 @@ pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 pub const MAX_CHANGE_DELAY: Duration = Duration::from_secs(10);
 /// 索引の読み書きや消去を再試行する間隔。
 pub const PURGE_RETRY: Duration = Duration::from_secs(60);
+/// 進捗の通知を間引く間隔。
+pub const EMIT_THROTTLE: Duration = Duration::from_millis(300);
 
 /// 見直しの間隔。
 #[derive(Debug, Clone, Copy)]
@@ -43,11 +45,13 @@ pub struct Intervals {
     pub root_check: Duration,
     /// 索引の読み書きや消去を再試行する間隔
     pub purge_retry: Duration,
+    /// 進捗の通知を間引く間隔
+    pub emit: Duration,
 }
 
 impl Default for Intervals {
     fn default() -> Self {
-        Self { poll: POLL_INTERVAL, root_check: ROOT_CHECK_INTERVAL, purge_retry: PURGE_RETRY }
+        Self { poll: POLL_INTERVAL, root_check: ROOT_CHECK_INTERVAL, purge_retry: PURGE_RETRY, emit: EMIT_THROTTLE }
     }
 }
 
@@ -2834,11 +2838,11 @@ impl Worker {
         index.count_folder_excluding(root, excluded, verified.as_ref()).ok()
     }
 
-    /// 状態を更新して知らせる。`force` でなければ、0.3 秒に 1 回に間引く。
+    /// 状態を更新して知らせる。`force` でなければ、`intervals.emit`（既定は 0.3 秒）に 1 回に間引く。
     /// `generation` のあとに新しい命令が出ていたら、古い状態なので知らせない。
     /// `updated_at` を渡したら、最後に更新し終えた時刻をそれにする。
     fn emit(&mut self, generation: u64, state: IndexState, progress: (usize, usize), force: bool, updated_at: Option<i64>) {
-        if !force && self.last_emit.elapsed() < Duration::from_millis(300) {
+        if !force && self.last_emit.elapsed() < self.intervals.emit {
             return;
         }
         self.publish(generation, state, progress, updated_at, false);
@@ -3497,7 +3501,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "経費").unwrap();
         let index_path = dir.path().join("data").join(INDEX_FILE_FOR_TEST);
         let intervals =
-            Intervals { root_check: Duration::from_millis(100), poll: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) };
+            Intervals { root_check: Duration::from_millis(100), poll: Duration::from_secs(3600), purge_retry: Duration::from_millis(100), ..Intervals::default() };
         let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
         let registered = SearchFolder::register(&root).unwrap();
         indexer.enable(vec![registered.clone()]);
@@ -3633,7 +3637,7 @@ mod tests {
         }
         std::fs::write(erase_marker(&index_path), "erase\n").unwrap();
         let intervals =
-            Intervals { root_check: Duration::from_millis(100), poll: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) };
+            Intervals { root_check: Duration::from_millis(100), poll: Duration::from_secs(3600), purge_retry: Duration::from_millis(100), ..Intervals::default() };
         let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
         wait_for(&indexer, "消去待ちの索引の削除", |_| !erase_marker(&index_path).exists() && !index_path.exists());
         assert_eq!(indexer.status().state, IndexState::Off);
@@ -3701,7 +3705,7 @@ mod tests {
     }
 
     fn file_retry_intervals() -> Intervals {
-        Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_secs(3600), purge_retry: Duration::from_millis(100) }
+        Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_secs(3600), purge_retry: Duration::from_millis(100), ..Intervals::default() }
     }
 
     // [IDX-035]
@@ -5305,6 +5309,23 @@ mod tests {
         worker.on_status = Arc::new(move |status| tx.send(status.clone()).unwrap());
         worker.last_emit -= Duration::from_millis(300);
         events
+    }
+
+    // [IDX-001]
+    #[test]
+    fn progress_notifications_follow_the_emit_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let (_indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        let events = folder_notifications(&mut worker);
+        worker.intervals.emit = Duration::MAX;
+        worker.emit_file_counts(1, false);
+        assert_eq!(events.try_iter().count(), 0);
+        worker.emit_file_counts(1, true);
+        assert_eq!(events.try_iter().count(), 1);
+        worker.intervals.emit = Duration::ZERO;
+        worker.emit_file_counts(1, false);
+        assert_eq!(events.try_iter().count(), 1);
     }
 
     // [IDX-001][IDX-010][IDX-028]
