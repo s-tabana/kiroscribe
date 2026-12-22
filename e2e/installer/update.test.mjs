@@ -315,7 +315,7 @@ async function waitForInstallFailure(ctx, { pid, auto }) {
 /**
  * トレイのアイコンの右クリックのメニューから「Kiroscribe を開く」を選び、メインウィンドウが表示されたら true。
  * 強制終了したアプリのアイコンが通知領域に残ることがあり、そのアイコンはメニューを出さない。
- * また、ほかのアプリのメニューが出ていることもあるので、「Kiroscribe を開く」があるメニューが出るまで繰り返す
+ * また、ほかのアプリのメニューが出ることもある（openMenu が閉じる）ので、「Kiroscribe を開く」があるメニューが出るまで繰り返す
  */
 async function openFromTray(ctx, pid) {
   const deadline = Date.now() + 30_000;
@@ -336,7 +336,7 @@ async function openFromTray(ctx, pid) {
     }
     if (!found) await sleep(1_000);
   }
-  if (!found || !chooseMenuItem(TRAY_OPEN)) return false;
+  if (!found || !chooseMenuItem(pid, TRAY_OPEN)) return false;
   return waitFor(() => ctx.app.isMainVisible(), { timeout: 15_000, message: "メインウィンドウが表示される" }).then(
     () => true,
     () => false,
