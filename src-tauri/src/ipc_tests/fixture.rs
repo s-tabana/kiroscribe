@@ -791,6 +791,17 @@ impl Harness {
             .collect()
     }
 
+    /// 別のスレッドがデバッグ用のログに `event` の行を書き、その行が `matches` に当てはまるまで待つ。
+    /// 書いている途中の行は、次の回で読む。
+    pub fn wait_debug_log_event(&self, event: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        wait_until(&format!("デバッグ用のログの {event}"), || {
+            self.debug_log_text()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|line| line["event"] == event && matches(line))
+        })
+    }
+
     /// 会議の検出の結果を、検出のスレッドと同じように、順番待ちの列へ入れる（処理が終わるのは待たない）。
     pub fn submit_meeting(&self, event: MeetingEvent) {
         crate::meeting_watch::submit(self.app.handle(), event);
