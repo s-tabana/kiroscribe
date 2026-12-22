@@ -102,12 +102,31 @@ struct LogHistory {
     started_elapsed: i64,
     exit_elapsed: i64,
     exit_age: u32,
+    // 直近の状態の行が未参加（NOT_STARTED）のときの、世代と書いた時刻。
+    not_started: Option<NotStarted>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NotStarted {
+    age: u32,
+    wall: i64,
+    elapsed: i64,
 }
 
 impl LogHistory {
-    fn readable(&self) -> bool {
+    fn readable(&self, restarted_elapsed: Option<i64>) -> bool {
         // MTG-050。最後が退出で状態もなければ参加者を特定できない。
-        self.join.is_some_and(|age| age < 2) && (!self.peer_left || self.has_state())
+        // 未参加の状態を読めるログの参加の行は、状態が読めない場合と違い、候補にしない。
+        self.join.is_some_and(|age| age < 2)
+            && (!self.peer_left || self.has_state())
+            && !self.ended_by_state(restarted_elapsed)
+    }
+
+    // MTG-050。Slack の起動時刻以前（同時刻を含む）の状態は未取得とする。
+    fn ended_by_state(&self, restarted_elapsed: Option<i64>) -> bool {
+        self.not_started.is_some_and(|state| {
+            state.age < 2 && restarted_elapsed.is_none_or(|at| state.elapsed > at)
+        })
     }
 
     fn has_state(&self) -> bool {
@@ -123,6 +142,9 @@ impl LogHistory {
             *age += 1;
         }
         self.disk_age = self.disk_age.saturating_add(1);
+        if let Some(state) = &mut self.not_started {
+            state.age += 1;
+        }
         self.exit_age += 1;
         if self.exit_age >= 2 {
             self.disk_exit_wall = None;
@@ -277,6 +299,8 @@ impl Model {
                 && self
                     .restarted_elapsed
                     .is_some_and(|at| self.elapsed - at < 20_000);
+            // MTG-051。20 秒に達する回にログが戻った場合は、消失として扱わない。
+            let restored = matches!(op, Restore | RestoreAndTestMic);
             let missing = if let Some(start) = self.restarted_in_gap {
                 // 起動前の共有ログは、次の Slack の起動か更新まで再評価しない。
                 self.restarted_elapsed
@@ -286,7 +310,7 @@ impl Model {
                     && (self.shared_updated <= Some(since)
                         || self.shared_updated < self.restarted_elapsed)
             };
-            if !(self.joined && self.joined_in_gap) && missing && !launching {
+            if !(self.joined && self.joined_in_gap) && missing && !launching && !restored {
                 self.search_started.get_or_insert(self.elapsed);
                 self.removed |= self.joined && !self.joined_in_gap;
             }
@@ -330,7 +354,7 @@ impl ReferenceStateMachine for Model {
                 .is_some_and(|since| s.shared_updated <= Some(since));
         let stale_shared = !s.joined
             && s.restarted_in_gap.is_some()
-            && s.shared.readable()
+            && s.shared.readable(s.restarted_elapsed)
             && s.shared.has_state()
             && !s.shared.peer_left;
         // MTG-050。古い共有参加が残る間は、4秒連続のマイク使用で開始が確定するため、
@@ -412,11 +436,17 @@ impl ReferenceStateMachine for Model {
         let join_wall = row_time(s.wall_offset, 1);
         let had_store_exit = s.store.disk_exit_wall.is_some();
         let record = if hidden { &mut s.shared } else { &mut s.store };
+        let not_started = Some(NotStarted {
+            age: 0,
+            wall: at,
+            elapsed: s.elapsed,
+        });
         match op {
             PeerJoin if !s.joined => {
                 *record = LogHistory {
                     disk_exit_wall: Some(at),
                     exit_elapsed: s.elapsed,
+                    not_started,
                     ..LogHistory::default()
                 };
             }
@@ -433,6 +463,7 @@ impl ReferenceStateMachine for Model {
                 s.unknown_state = false;
                 record.join = Some(0);
                 record.started = Some(0);
+                record.not_started = None;
                 record.peer_left = false;
                 record.disk_join_wall = Some(join_wall);
                 record.disk_started_wall = Some(at);
@@ -477,6 +508,10 @@ impl ReferenceStateMachine for Model {
                     *record = LogHistory {
                         disk_exit_wall: Some(exit_wall),
                         exit_elapsed: s.elapsed,
+                        not_started: not_started.map(|state| NotStarted {
+                            wall: exit_wall,
+                            ..state
+                        }),
                         ..LogHistory::default()
                     };
                 }
@@ -500,7 +535,7 @@ impl ReferenceStateMachine for Model {
                 record.peer_left = false;
                 record.disk_join_wall = Some(at);
                 // MTG-050。短い消失中は状態の行がないと共有期間にならない。
-                if !hidden {
+                if !hidden && !record.ended_by_state(s.restarted_elapsed) {
                     s.readable_since.get_or_insert(s.elapsed);
                 }
             }
@@ -529,7 +564,7 @@ impl ReferenceStateMachine for Model {
                 if matches!(op, Restore) && !s.joined && s.store.disk_exit_wall.is_some() {
                     s.restarted_in_gap = None;
                 }
-                if s.joined && s.store.readable() {
+                if s.joined && s.store.readable(s.restarted_elapsed) {
                     s.unknown_state &= !s.store.has_state();
                     s.readable_since.get_or_insert(s.elapsed);
                 }
@@ -545,11 +580,14 @@ impl ReferenceStateMachine for Model {
                         if log.disk_join_wall <= s.restarted_at {
                             log.join = None;
                         }
+                        if log.not_started.map(|state| state.wall) <= s.restarted_at {
+                            log.not_started = None;
+                        }
                     }
                     // MTG-050・051。初回に共有期間が分からないときは専用ログを使う。
                     let log = if hidden { &s.shared } else { &s.store };
                     s.unknown_state = !log.has_state();
-                    s.readable_since = log.readable().then_some(s.elapsed);
+                    s.readable_since = log.readable(s.restarted_elapsed).then_some(s.elapsed);
                 }
             }
             _ => {}
@@ -577,14 +615,15 @@ impl ReferenceStateMachine for Model {
         if search_mic {
             s.mic_confirmed_since.get_or_insert(s.elapsed);
         } else if s.search_started.is_none()
+            // MTG-007・MTG-049。4 秒の回にもマイクの使用が続かなければ、開始は確定しない。
             || s.mic_confirmed_since
-                .is_some_and(|at| s.elapsed - at < CONFIRM)
+                .is_some_and(|at| s.elapsed - at <= CONFIRM)
         {
             s.mic_confirmed_since = None;
         }
         let stale_mic = !s.joined
             && s.restarted_in_gap.is_some()
-            && s.shared.readable()
+            && s.shared.readable(s.restarted_elapsed)
             && s.shared.has_state()
             && !s.shared.peer_left
             && matches!(op, TestMic | RestoreAndTestMic);
@@ -866,16 +905,89 @@ fn leave_in_other_log_with_lingering_capture() {
 }
 
 // 固定手順で確認した操作が自動生成の候補にも残ることを確かめる。
-fn replay_generated(actions: &[Action]) {
+// 返り値は、各操作の後のモデル。
+fn replay_generated(actions: &[Action]) -> Vec<Model> {
     let mut model = Model::default();
+    let mut states = Vec::new();
     for op in actions {
         assert!(
             Model::choices(&model).contains(op),
             "生成できない操作 {op:?}"
         );
         model = Model::apply(model, op);
+        states.push(model.clone());
     }
     replay(actions);
+    states
+}
+
+// MTG-007・MTG-049。マイクの使用が 4 秒の回に途切れたら開始は確定せず、ログの探索が続く。
+#[test]
+fn mic_interrupted_at_the_confirmation_poll_does_not_confirm() {
+    let states = replay_generated(&[
+        Hide,
+        PeerJoin,
+        SilentRestart,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Back(30_000),
+        SilentRestart,
+        Join,
+        ToggleMic,
+    ]);
+    // 12 秒と 14 秒にマイクを使い、4 秒の回（16 秒）には使っていない。
+    assert_eq!(states[7].mic_confirmed_since, None);
+    assert!(states[8].search_started.is_some());
+}
+
+// MTG-008・MTG-051。消失が 20 秒に達する回に戻ったログは消失として扱わず、
+// 最後の参加の確認から 20 秒後の停止を期限どおりと判定する。
+#[test]
+fn restore_at_the_end_of_the_missing_log_grace_keeps_the_deadline() {
+    let states = replay_generated(&[
+        Join,
+        Leave,
+        JoinAndRotate,
+        Hide,
+        Wait,
+        Wait,
+        SilentRestart,
+        Back(3_000),
+        Back(3_000),
+        TestMic,
+        Back(3_000),
+        Wait,
+        Back(600_000),
+        RestoreAndTestMic,
+        RestartSlack,
+        TestMic,
+    ]);
+    assert_eq!(states[13].search_started, None);
+}
+
+// MTG-007・MTG-050。未参加の状態が残る共有ログの他者の参加は再開の起点にせず、
+// 本人の参加を確かめた回から 4 秒で録音の再開を求める。
+#[test]
+fn peer_join_after_explicit_end_does_not_start_the_confirmation() {
+    let states = replay_generated(&[
+        JoinAndRotate,
+        Leave,
+        Join,
+        Hide,
+        Restore,
+        Hide,
+        Leave,
+        RestoreAndJoin,
+        Hide,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+        Restore,
+        Wait,
+        Wait,
+    ]);
+    assert_eq!(states[10].readable_since, None);
+    assert_eq!(states[11].readable_since, Some(24_000));
 }
 
 #[test]

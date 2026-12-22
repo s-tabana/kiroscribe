@@ -13798,6 +13798,14 @@ mod tests {
                 for (step, ticks) in [12_000, 14_000, 16_000].into_iter().enumerate() {
                     let now = Moment::simulated(base + ticks - 10_500, ticks);
                     let on = step < active_polls;
+                    // 仮の換算を戻す前の、状態と参加の行の位置。
+                    let restored: Vec<_> = watcher
+                        .logs
+                        .iter()
+                        .flat_map(|log| [log.return_state, log.return_join])
+                        .flatten()
+                        .map(|(file, stamp)| (file, stamp.position, stamp.wall_ms))
+                        .collect();
                     let update =
                         watcher.poll_snapshot(now, on && mic, Some(&ps), on && capture, || {
                             now.offset(80)
@@ -13806,6 +13814,21 @@ mod tests {
                         assert!(
                             !update.view.in_huddle_with_capture(false),
                             "mic={mic} cap={capture} active_polls={active_polls} ticks={ticks}"
+                        );
+                    }
+                    // [MTG-050] 音声が終わった回に、読み直し用の履歴も起動時の時計の換算に戻る。
+                    // 状態の行は 1,000ms、参加の行は 1,001ms で、存在を確かめた時刻は起動時の 8,000ms。
+                    if step == active_polls {
+                        let history: Vec<_> = restored
+                            .iter()
+                            .map(|&(file, position, wall_ms)| {
+                                (wall_ms - base, watcher.remembered(file, position, wall_ms))
+                            })
+                            .collect();
+                        assert_eq!(
+                            history,
+                            [(1_000, Some((1_000, 8_000))), (1_001, Some((1_001, 8_000)))],
+                            "mic={mic} cap={capture} active_polls={active_polls}"
                         );
                     }
                 }
