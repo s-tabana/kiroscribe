@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { COMPANION_SOURCE_LABEL } from "../lib/companion";
 import { SPEAKER_LABEL, type CompanionBadge, type Segment, type Speaker, type TranscriptBreak } from "../lib/types";
 import { timeLabel } from "../lib/dates";
@@ -56,6 +56,50 @@ export function splitRounds(segments: Segment[], breaks: TranscriptBreak[]): Tra
   return rounds;
 }
 
+type TranscriptRow =
+  | { kind: "heading"; reactKey: string; signature: string; break: TranscriptBreak }
+  | { kind: "utterance"; reactKey: string; signature: string; group: Segment[] }
+  | { kind: "badge"; reactKey: string; signature: string; badge: CompanionBadge };
+
+function badgeSignature(badge: CompanionBadge): string {
+  if (badge.state === "found") {
+    return `badge:${badge.segmentId}:found:${badge.result.source}:${JSON.stringify(badge.result.title)}`;
+  }
+  return `badge:${badge.segmentId}:${badge.state}:${JSON.stringify(badge.target)}`;
+}
+
+/** 1 回分の表示行（見出し・発話のまとまり・相棒のバッジ）を並べる */
+function buildRoundRows(round: TranscriptRound, badges: ReadonlyMap<number, CompanionBadge>): TranscriptRow[] {
+  const rows: TranscriptRow[] = [];
+  if (round.start) {
+    rows.push({
+      kind: "heading",
+      reactKey: `break-${round.start.id}`,
+      signature: `break:${round.start.id}:${round.start.round}:${round.start.startedAt}`,
+      break: round.start,
+    });
+  }
+  for (const group of groupSegments(round.segments, undefined, (id) => badges.has(id))) {
+    const first = group[0];
+    rows.push({
+      kind: "utterance",
+      reactKey: `utterance-${first.id}`,
+      signature: `utterance:${group.map((s) => s.id).join(",")}`,
+      group,
+    });
+    const badge = badges.get(group[group.length - 1].id);
+    if (badge) {
+      rows.push({
+        kind: "badge",
+        reactKey: `badge-${badge.segmentId}`,
+        signature: badgeSignature(badge),
+        badge,
+      });
+    }
+  }
+  return rows;
+}
+
 function ResultBadge({ badge, selected, onClick }: { badge: CompanionBadge; selected: boolean; onClick(): void }) {
   if (badge.state === "found") {
     return (
@@ -78,11 +122,27 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
   const listRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
-  // 末尾を見ているときだけ、新しい発話に合わせて自動でスクロールする
+  // 発話のない回は表示しない。ただし録音中は、始まったばかりの回の見出しを出す
+  const rounds =
+    segments.length === 0
+      ? []
+      : splitRounds(segments, breaks).filter(
+          (round, index, all) => round.segments.length > 0 || (live && round.start && index === all.length - 1),
+        );
+  const displayedRounds = rounds.map((round) => ({
+    key: round.start?.id ?? "first",
+    rows: buildRoundRows(round, badges),
+  }));
+  const displayKey = displayedRounds
+    .flatMap((round) => round.rows.map((row) => row.signature))
+    .join("\n");
+  const showMicOnlyNotice = live && !sources.includes("them");
+
+  // 末尾を見ているときだけ、表示行や下部注記の変化に合わせて自動でスクロールする
   useLayoutEffect(() => {
     const el = listRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [segments.length, badges]);
+  }, [displayKey, showMicOnlyNotice]);
 
   useEffect(() => {
     const el = listRef.current;
@@ -94,11 +154,6 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
     return () => el.removeEventListener("scroll", onScroll);
   }, []);
 
-  // 発話のない回は表示しない。ただし録音中は、始まったばかりの回の見出しを出す
-  const rounds = splitRounds(segments, breaks).filter(
-    (round, index, all) => round.segments.length > 0 || (live && round.start && index === all.length - 1),
-  );
-
   return (
     <>
       <div className="transcript-list" ref={listRef}>
@@ -109,36 +164,44 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
               : "録音を開始すると、会話の文字起こしがここに表示されます。"}
           </p>
         ) : (
-          rounds.map((round) => (
-            <section key={round.start?.id ?? "first"} className="transcript-round">
-              {round.start && (
-                <h3 className="transcript-break">{roundLabel(round.start.round, round.start.startedAt)}</h3>
-              )}
-              {groupSegments(round.segments, undefined, (id) => badges.has(id)).map((group) => {
-                const first = group[0];
-                const badge = badges.get(group[group.length - 1].id);
+          displayedRounds.map((round) => (
+            <section key={round.key} className="transcript-round">
+              {round.rows.map((row) => {
+                if (row.kind === "heading") {
+                  return (
+                    <h3 key={row.reactKey} className="transcript-break">
+                      {roundLabel(row.break.round, row.break.startedAt)}
+                    </h3>
+                  );
+                }
+                if (row.kind === "badge") {
+                  return (
+                    <ResultBadge
+                      key={row.reactKey}
+                      badge={row.badge}
+                      selected={selectedResult === row.badge.segmentId}
+                      onClick={() => onSelectResult(row.badge.segmentId)}
+                    />
+                  );
+                }
+                const first = row.group[0];
                 return (
-                  <Fragment key={first.id}>
-                    <div className={`utterance from-${first.speaker}`}>
-                      <div className="utterance-meta">
-                        <span>{SPEAKER_LABEL[first.speaker]}</span>
-                        <time>{timeLabel(first.startedAt)}</time>
-                      </div>
-                      <div className="utterance-bubble">
-                        {group.map((s) => <p key={s.id}>{s.text}</p>)}
-                      </div>
+                  <div key={row.reactKey} className={`utterance from-${first.speaker}`}>
+                    <div className="utterance-meta">
+                      <span>{SPEAKER_LABEL[first.speaker]}</span>
+                      <time>{timeLabel(first.startedAt)}</time>
                     </div>
-                    {badge && (
-                      <ResultBadge badge={badge} selected={selectedResult === badge.segmentId} onClick={() => onSelectResult(badge.segmentId)} />
-                    )}
-                  </Fragment>
+                    <div className="utterance-bubble">
+                      {row.group.map((s) => <p key={s.id}>{s.text}</p>)}
+                    </div>
+                  </div>
                 );
               })}
             </section>
           ))
         )}
       </div>
-      {live && !sources.includes("them") && (
+      {showMicOnlyNotice && (
         <p className="panel-footnote">相手の声は取り込んでいません（マイクのみ）</p>
       )}
     </>
