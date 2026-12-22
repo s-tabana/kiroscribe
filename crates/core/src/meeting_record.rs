@@ -2,6 +2,7 @@
 //!
 //! 様子の変化や出来事の確定時に、検出に使う情報だけを残す。
 //! 調査を再開したときや時計が戻ったときも記録する。
+//! 拡張機能の通知の時刻だけが変わったときは、行を足さずに最後の行の時刻を置き換える（条件は [`MeetingRecorder::record_parts`]）。
 //! - マイクを使ったアプリは、実行ファイルの名前か、ストアアプリのパッケージ名と、Start と Stop の生の値（フルパスは残さない）
 //! - 拡張機能の通知は、タブとフレームの番号、ホスト名、マイクの数、接続中の数、ブラウザのプロセスだけ
 //! - Slack のログからは、判定の仕方、読んだ行の種類と時刻、`huddleState` の状態の名前、参加前から slack.exe が動いていたか、参加中の専用ログを外したかだけ
@@ -16,7 +17,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserView};
+use crate::browser_signals::{safe_browser_exe, sanitize_browser_view, BrowserView, STALE_MS};
 use crate::meetings::{
     meeting_candidates, safe_app_name, safe_own_exe, safe_recorded_app_name, CaptureSignal,
     CaptureSnap, MeetingApp, MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker,
@@ -668,6 +669,8 @@ impl MeetingRecorder {
     /// 読み取りに失敗した回は、信号には失敗が残り、候補には維持した判定が残る。
     /// `recording` はその時点で自動検出により録音中の会議アプリ。信号か `recording` が変わったとき、
     /// 出来事があるとき、調査の再開時、または時計が戻ったときに記録を残す。
+    /// 違いが拡張機能の通知の時刻だけで、調査間隔が 2,500 ミリ秒以下で、時刻が変わったフレームの
+    /// 前後の時刻がどちらも期限内（[`STALE_MS`]）のときは、行を足さずに最後の行の時刻を置き換える。
     pub fn record_parts(
         &mut self,
         at: i64,
@@ -686,6 +689,16 @@ impl MeetingRecorder {
         let interval = last_poll_at.map_or(0, |last| at.saturating_sub(last));
         if unchanged && event.is_none() && (0..=POLL_GAP_MS).contains(&interval) {
             return;
+        }
+        if !unchanged && event.is_none() && (0..=DELAYED_POLL_MS).contains(&interval) {
+            if let Some(last) = self.entries.back_mut() {
+                if last.recording == recording
+                    && only_notification_times_changed(&last.signals, &signals, at)
+                {
+                    last.signals = signals;
+                    return;
+                }
+            }
         }
         let previous_at = last_poll_at.filter(|_| !(0..=DELAYED_POLL_MS).contains(&interval));
         if self.entries.len() == CAPACITY {
@@ -720,6 +733,43 @@ impl MeetingRecorder {
             description: String::new(),
         }
     }
+}
+
+/// 違いが拡張機能の通知の時刻だけで、時刻が変わったすべてのフレームの前後の時刻が、
+/// 調査の時刻 `at` で期限内かを返す。
+///
+/// 再生は行の通知の時刻で期限を判定するので、途中で期限が切れた通知の時刻を置き換えると、
+/// 実行中にあった会議の終了が再生に出なくなる。
+fn only_notification_times_changed(
+    last: &RecordedSignals,
+    next: &RecordedSignals,
+    at: i64,
+) -> bool {
+    let fresh = |notified_at_ms: i64| at.saturating_sub(notified_at_ms) <= STALE_MS;
+    // 最後の行の様子の時刻だけを新しい値にしたものが、今回の様子と等しいかを比べる。
+    let mut patched = last.clone();
+    let patched_frames = patched
+        .browser
+        .iter_mut()
+        .flat_map(|browser| browser.processes.iter_mut())
+        .flat_map(|process| process.tabs.iter_mut())
+        .flat_map(|tab| tab.frames.iter_mut());
+    let next_frames = next
+        .browser
+        .iter()
+        .flat_map(|browser| browser.processes.iter())
+        .flat_map(|process| process.tabs.iter())
+        .flat_map(|tab| tab.frames.iter());
+    for (old, new) in patched_frames.zip(next_frames) {
+        if old.notified_at_ms == new.notified_at_ms {
+            continue;
+        }
+        if !fresh(old.notified_at_ms) || !fresh(new.notified_at_ms) {
+            return false;
+        }
+        old.notified_at_ms = new.notified_at_ms;
+    }
+    patched == *next
 }
 
 fn replay_interval(start: i64, until: i64, mut observe: impl FnMut(i64)) {
@@ -1821,6 +1871,142 @@ mod tests {
             recorder.record_parts(at, &obs, live.judged(&obs).as_ref(), event, None, None);
         }
         (recorder.export("0.5.11", None), events)
+    }
+
+    fn meet_tab(notified_at_ms: i64) -> Observation {
+        with_tab(Observation::default(), "meet.google.com", 1, notified_at_ms)
+    }
+
+    fn record_at(recorder: &mut MeetingRecorder, at: i64, mut obs: Observation) {
+        obs.at_ms = at;
+        recorder.record(at, &obs, None);
+    }
+
+    fn frames(obs: &mut Observation) -> &mut Vec<crate::browser_signals::BrowserFrameSnap> {
+        &mut obs.browser.as_mut().unwrap().processes[0].tabs[0].frames
+    }
+
+    fn notified_times(entry: &RecordEntry) -> Vec<i64> {
+        entry.signals.browser.as_ref().unwrap().processes[0].tabs[0]
+            .frames
+            .iter()
+            .map(|frame| frame.notified_at_ms)
+            .collect()
+    }
+
+    /// 通知の時刻だけが約 5 秒ごとに変わる会議が 60 分続いても、会議の開始の行が残り、再生が一致する。
+    // [MTG-046][MTG-058][MTG-059]
+    #[test]
+    fn an_hour_of_notification_refreshes_keeps_the_start_row() {
+        let (record, live) = record_observations(poll_times(0..3_600_000).map(|at| {
+            let obs = if at < 3_570_000 {
+                meet_tab(at - at % 5_000)
+            } else {
+                Observation::default()
+            };
+            (at, obs)
+        }));
+
+        assert_eq!(live, vec!["started:googleMeet", "ended:googleMeet"]);
+        assert!(record
+            .entries
+            .iter()
+            .any(|entry| entry.event.as_deref() == Some("started:googleMeet")));
+        assert!(record.entries.len() <= 10, "{}", record.entries.len());
+        assert_eq!(replay(&record).unwrap(), live);
+        assert_eq!(replay(&record.redacted()).unwrap(), live);
+    }
+
+    /// 前の時刻と新しい時刻のどちらかが期限（75 秒）を過ぎていれば、行を足す。
+    // [MTG-046][MTG-058]
+    #[test]
+    fn a_notification_time_is_replaced_only_while_both_times_are_fresh() {
+        // (2 回目の調査の時刻, 2 回目に見える通知の時刻, 行数)。1 回目の通知の時刻は 0。
+        for (at, notified, rows) in [
+            (STALE_MS, STALE_MS, 1),
+            (STALE_MS + 1, STALE_MS + 1, 2),
+            (70_000, 70_000 - 76_000, 2),
+        ] {
+            let mut recorder = MeetingRecorder::default();
+            record_at(&mut recorder, at - POLL_MS, meet_tab(0));
+            record_at(&mut recorder, at, meet_tab(notified));
+            let record = recorder.export("0.5.11", None);
+            assert_eq!(record.entries.len(), rows, "{at} {notified}");
+            assert_eq!(record.entries[0].at, at - POLL_MS);
+            let kept = if rows == 1 { notified } else { 0 };
+            assert_eq!(notified_times(&record.entries[0]), vec![kept]);
+        }
+    }
+
+    /// 調査間隔が 2,500 ミリ秒を超えた回は、通知の時刻だけの変化でも行を足して直前の調査時刻を残す。
+    // [MTG-046][MTG-058]
+    #[test]
+    fn a_delayed_poll_keeps_a_row_for_a_notification_refresh() {
+        let mut recorder = MeetingRecorder::default();
+        record_at(&mut recorder, 0, meet_tab(0));
+        record_at(&mut recorder, DELAYED_POLL_MS, meet_tab(DELAYED_POLL_MS));
+        assert_eq!(recorder.len(), 1);
+
+        let at = DELAYED_POLL_MS * 2 + 1;
+        record_at(&mut recorder, at, meet_tab(at));
+        let record = recorder.export("0.5.11", None);
+        assert_eq!(record.entries.len(), 2);
+        assert_eq!(record.entries[1].previous_at, Some(DELAYED_POLL_MS));
+    }
+
+    /// 通知の時刻と一緒にほかの値が変わった回と、出来事がある回は、行を足す。
+    // [MTG-046][MTG-058]
+    #[test]
+    fn a_notification_refresh_with_another_change_or_an_event_adds_a_row() {
+        let mut more_mics = meet_tab(POLL_MS);
+        frames(&mut more_mics)[0].mic_count = 2;
+        let mut more_connections = meet_tab(POLL_MS);
+        frames(&mut more_connections)[0].connection_count = 2;
+        let ended = Some(MeetingEvent::Ended(MeetingApp::GoogleMeet));
+
+        for (name, obs, event, recording) in [
+            ("micCount", more_mics, None, None),
+            ("connectionCount", more_connections, None, None),
+            (
+                "recording",
+                meet_tab(POLL_MS),
+                None,
+                Some(MeetingApp::GoogleMeet),
+            ),
+            ("event", meet_tab(POLL_MS), ended, None),
+        ] {
+            let mut recorder = MeetingRecorder::default();
+            record_at(&mut recorder, 0, meet_tab(0));
+            recorder.record_parts(POLL_MS, &obs, &obs, event, None, recording);
+            assert_eq!(recorder.len(), 2, "{name}");
+        }
+    }
+
+    /// 片方のフレームだけ通知が続くとき、止まったフレームの時刻は置き換わらず、
+    /// 再生でも 75 秒で期限が切れる。
+    // [MTG-046][MTG-058][MTG-059]
+    #[test]
+    fn a_silent_frame_expires_while_another_frame_keeps_notifying() {
+        let (record, live) = record_observations(poll_times(0..120_000).map(|at| {
+            let mut obs = meet_tab(0);
+            let mut second = frames(&mut obs)[0].clone();
+            second.frame_id = 1;
+            second.mic_count = 0;
+            second.notified_at_ms = at - at % 5_000;
+            frames(&mut obs).push(second);
+            (at, obs)
+        }));
+
+        assert_eq!(live, vec!["started:googleMeet", "ended:googleMeet"]);
+        let ended = record.entries.last().unwrap();
+        assert_eq!(ended.event.as_deref(), Some("ended:googleMeet"));
+        assert_eq!(ended.at, 94_000);
+        // 開始の行は、続いたフレームの時刻だけが置き換わる。
+        let started = &record.entries[record.entries.len() - 2];
+        assert_eq!(started.event.as_deref(), Some("started:googleMeet"));
+        assert_eq!(notified_times(started), vec![0, 90_000]);
+        assert_eq!(replay(&record).unwrap(), live);
+        assert_eq!(replay(&record.redacted()).unwrap(), live);
     }
 
     // [MTG-058][MTG-059]
