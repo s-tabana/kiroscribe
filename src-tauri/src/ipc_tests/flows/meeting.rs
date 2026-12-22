@@ -284,7 +284,7 @@ fn turning_automatic_recording_on_during_a_meeting_starts_recording() {
     // 自動で始めた録音を利用者が止めたあとは、同じ会議が続いていても、設定を保存し直しても、始め直さない
     h.ok("stop_recording", json!({}));
     h.save_settings(|settings| settings.my_name = "田中".into());
-    std::thread::sleep(Duration::from_millis(400));
+    flush_meeting_queue(&h);
     assert_eq!(h.recording_state(), "idle", "止めた録音を、勝手に始め直している");
     assert_eq!(note_ids(&h).len(), 1);
 
@@ -307,7 +307,7 @@ fn turning_automatic_recording_on_during_a_meeting_starts_recording() {
     h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
     h.save_settings(|settings| settings.auto_record_meetings = false);
     h.save_settings(|settings| settings.auto_record_meetings = true);
-    std::thread::sleep(Duration::from_millis(400));
+    flush_meeting_queue(&h);
     assert_eq!(h.recording_state(), "idle");
     assert_eq!(note_ids(&h).len(), 3);
 }
@@ -765,6 +765,7 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
     end_in_twenty_seconds(&mut tracker, &mut t);
     h.save_settings(|settings| settings.auto_record_meetings = true);
     // 設定変更を処理したあとも、取り下げた確認への答えは効かない。
+    // 答えは処理キューを通るため、この呼び出しは直前の設定の変更の処理が終わるのを待つ役目もある。
     h.ok("answer_meeting_confirm", json!({ "requestId": disabled_id, "record": true }));
     assert_eq!(h.popup(), Value::Null, "終了済みの会議に確認を出し直している");
 
@@ -842,7 +843,7 @@ fn capture_only_confirmation_handles_decline_close_and_toggle() {
     );
     // 同じ会議が続いている間に別の設定を保存しても、確認は出し直さない
     h.save_settings(|settings| settings.my_name = "佐藤".into());
-    std::thread::sleep(Duration::from_millis(200));
+    flush_meeting_queue(&h);
     assert_eq!(h.popup(), Value::Null);
 
     // オフ→オン（設定の保存）で、録音セッションだけの会議中なら自動録音ではなく確認を出す
@@ -901,7 +902,7 @@ fn capture_only_confirmation_handles_decline_close_and_toggle() {
 }
 
 /// 会議がないときに自動検出をオンにし、次の会議で出た確認を手動録音の開始で取り下げる。
-// [MTG-019][POP-016][LOG-005]
+// [MTG-011][MTG-019][POP-016][LOG-005]
 #[test]
 fn manual_recording_withdraws_confirmation_after_enabling_automatic_recording() {
     let h = Harness::new();

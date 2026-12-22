@@ -753,7 +753,8 @@ impl Harness {
         wait_until("最初の発話の文字起こし", || (!self.segments(note_id).is_empty()).then_some(()));
     }
 
-    /// 会議の検出の結果（開始・終了）を、検出のスレッドと同じ入口に渡す。
+    /// 会議の検出の結果（開始・終了）を、処理キューを通らずに直接処理し、処理が終わるまで待つ。
+    /// 設定の変更や確認への答えと順序をそろえるときは、`submit_meeting` を使う。
     pub fn meeting(&self, event: MeetingEvent) {
         let handle = self.app.handle().clone();
         tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
