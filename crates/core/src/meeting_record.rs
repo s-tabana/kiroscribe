@@ -667,8 +667,8 @@ impl MeetingRecorder {
     /// 信号は調べたままを残し、候補は判定に使った様子から残す。
     ///
     /// 読み取りに失敗した回は、信号には失敗が残り、候補には維持した判定が残る。
-    /// `recording` はその時点で自動検出により録音中の会議アプリ。信号か `recording` が変わったとき、
-    /// 出来事があるとき、調査の再開時、または時計が戻ったときに記録を残す。
+    /// `recording` はその時点で自動検出により録音中の会議アプリ。信号、会議の候補、`recording` の
+    /// いずれかが変わったとき、出来事があるとき、調査の再開時、または時計が戻ったときに記録を残す。
     /// 違いが拡張機能の通知の時刻だけで、会議の候補が最後の行と同じで、調査間隔が 2,500 ミリ秒以下で、
     /// 時刻が変わったフレームの前後の時刻がどちらも期限内（[`STALE_MS`]）のときは、
     /// 行を足さずに最後の行の時刻を置き換える。
@@ -686,12 +686,17 @@ impl MeetingRecorder {
             .entries
             .back()
             .is_some_and(|last| last.signals == signals && last.recording == recording);
+        let candidates = recorded_candidates(candidates_from);
+        let same_candidates = self
+            .entries
+            .back()
+            .is_some_and(|last| last.candidates == candidates);
         let last_poll_at = self.last_poll_at.replace(at);
         let interval = last_poll_at.map_or(0, |last| at.saturating_sub(last));
-        if unchanged && event.is_none() && (0..=POLL_GAP_MS).contains(&interval) {
+        if unchanged && same_candidates && event.is_none() && (0..=POLL_GAP_MS).contains(&interval)
+        {
             return;
         }
-        let candidates = recorded_candidates(candidates_from);
         if !unchanged && event.is_none() && (0..=DELAYED_POLL_MS).contains(&interval) {
             if let Some(last) = self.entries.back_mut() {
                 // 候補が減った時刻が行に残らないと、再生で終了の確定に届かないことがある。
@@ -1927,7 +1932,28 @@ mod tests {
     #[test]
     fn a_candidate_change_keeps_a_row_while_another_tab_keeps_notifying() {
         let (record, live) =
-            record_observations((0..120).map(|step| two_tabs(step * 2_020, 60_000, 81_000)));
+            record_observations((0..120).map(|step| two_tabs(step * 2_020, 60_000, 81_000, 0)));
+
+        assert_eq!(
+            live,
+            [
+                "started:googleMeet",
+                "ended:googleMeet",
+                "started:googleMeet",
+                "ended:googleMeet"
+            ]
+        );
+        assert_eq!(replay(&record).unwrap(), live);
+        assert_eq!(replay(&record.redacted()).unwrap(), live);
+    }
+
+    /// 通知の期限が切れた回にほかのタブの通知が届かず、様子が前の回と同じでも、
+    /// 候補が減った行を足し、再生が実行中の判定と一致する。
+    // [MTG-046][MTG-058][MTG-059]
+    #[test]
+    fn a_candidate_change_adds_a_row_while_the_signals_stay() {
+        let (record, live) =
+            record_observations((0..120).map(|step| two_tabs(step * 2_020, 60_000, 81_000, 2_500)));
 
         assert_eq!(
             live,
@@ -1943,8 +1969,8 @@ mod tests {
     }
 
     /// Google Meet と Teams のタブの通知。Meet の通知は `silent_from` から `gap` の間だけ途切れ、
-    /// 200 秒で両方のタブが閉じる。
-    fn two_tabs(at: i64, silent_from: i64, gap: i64) -> (i64, Observation) {
+    /// Teams の通知は Meet の通知から `teams_offset` だけ遅れた時刻に届き、200 秒で両方のタブが閉じる。
+    fn two_tabs(at: i64, silent_from: i64, gap: i64, teams_offset: i64) -> (i64, Observation) {
         if at >= 200_000 {
             return (at, Observation::default());
         }
@@ -1961,7 +1987,7 @@ mod tests {
         let mut teams = tabs[0].clone();
         teams.tab_id = 4;
         teams.frames[0].host = "teams.microsoft.com".into();
-        teams.frames[0].notified_at_ms = at - at % 5_000;
+        teams.frames[0].notified_at_ms = at - (at - teams_offset).rem_euclid(5_000);
         tabs.push(teams);
         (at, obs)
     }
