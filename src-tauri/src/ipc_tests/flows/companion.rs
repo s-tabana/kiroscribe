@@ -978,14 +978,27 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
             judgement("遅延する手順")
         } else {
             companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
-                .set_delay(Duration::from_millis(500))
+                .set_delay(Duration::from_secs(5))
         }
     });
     utter(&h, Speaker::Them, REQUEST);
     wait_until("選択が始まった状態", || (selections(&h) == 1).then_some(()));
+    // 相棒の検索のタスクは、終わるまで Claude のクライアントの設定を参照する。参照の数で、タスクの終了を知る
+    let recorder = h.app.state::<RecorderState>();
+    let client = tauri::async_runtime::block_on(
+        recorder.with_companion(|live| live.unwrap().initialized_client_for_test()),
+    )
+    .unwrap();
+    assert!(
+        Arc::strong_count(&client) > 2,
+        "検索のタスクがクライアントの設定を参照していない"
+    );
     h.save_settings(|s| s.companion = false);
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
-    std::thread::sleep(Duration::from_millis(600));
+    // 参照が、録音中の相棒とこのテストの 2 つになれば、検索のタスクはすべて終わっている
+    wait_until("検索のタスクの終了", || {
+        (Arc::strong_count(&client) == 2).then_some(())
+    });
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
 
     // 設定をオンに戻すと再表示する（companionResumed）

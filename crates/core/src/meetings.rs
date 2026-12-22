@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
+use crate::mic_store::LocationKind;
 use crate::slack_log::{SlackFallbackReason, SlackView};
 use crate::time::Moment;
 
@@ -743,7 +744,7 @@ fn is_valid_install_rel(rel: &str) -> bool {
 /// 指定したインストール先ルートの配下（`Program Files\WindowsApps`・`Program Files (x86)`・`Program Files`）
 /// にパスがあれば、その区分名を返す。ドライブ直下の `X:\WindowsApps\` や対象外ドライブ、
 /// 相対パス・UNC パス・`..` や `.` を含むパス・末尾が区切り文字のパスは対象にしない。
-fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str> {
+fn install_location_with(id: &str, roots: &InstallRoots) -> Option<LocationKind> {
     let normalized = normalize_path_separators(id);
     if !normalized.contains(['\\', '/']) {
         return None;
@@ -751,7 +752,7 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
     let lower = normalized.replace('/', "\\").to_ascii_lowercase();
     if let Some(pf) = roots.program_files.as_ref() {
         if let Some(rel) = pf.strip_under(&lower, Some("windowsapps")) {
-            return is_valid_install_rel(rel).then_some("WindowsApps");
+            return is_valid_install_rel(rel).then_some(LocationKind::WindowsApps);
         }
     }
     let x86_distinct = match (roots.program_files_x86.as_ref(), roots.program_files.as_ref()) {
@@ -762,13 +763,13 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
     if x86_distinct {
         if let Some(x86) = roots.program_files_x86.as_ref() {
             if let Some(rel) = x86.strip_under(&lower, None) {
-                return is_valid_install_rel(rel).then_some("ProgramFilesX86");
+                return is_valid_install_rel(rel).then_some(LocationKind::ProgramFilesX86);
             }
         }
     }
     if let Some(pf) = roots.program_files.as_ref() {
         if let Some(rel) = pf.strip_under(&lower, None) {
-            return is_valid_install_rel(rel).then_some("ProgramFiles");
+            return is_valid_install_rel(rel).then_some(LocationKind::ProgramFiles);
         }
     }
     None
@@ -777,7 +778,7 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
 /// パスがシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
 /// Program Files・Program Files (x86)・Program Files\WindowsApps 配下にあれば、その区分名を返す。
 /// ドライブ直下の `X:\WindowsApps\` や別ドライブ、相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
-pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+pub(crate) fn install_location(id: &str) -> Option<LocationKind> {
     install_location_with(id, current_install_roots())
 }
 
@@ -1356,6 +1357,16 @@ pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Opt
     still_active_in_candidates(&meeting_candidates(observation, own_exe), meeting)
 }
 
+/// 段階の短い名前（ログの `phase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PhaseName {
+    Idle,
+    Confirming,
+    Active,
+    Fading,
+}
+
 /// 会議の開始・終了を確定するまでの段階（[`MeetingTracker::phase`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -1371,12 +1382,12 @@ pub enum Phase {
 
 impl Phase {
     /// 段階の短い名前（ログに書く）。
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> PhaseName {
         match self {
-            Phase::Idle => "idle",
-            Phase::Confirming(_) => "confirming",
-            Phase::Active(_) => "active",
-            Phase::Fading(_) => "fading",
+            Phase::Idle => PhaseName::Idle,
+            Phase::Confirming(_) => PhaseName::Confirming,
+            Phase::Active(_) => PhaseName::Active,
+            Phase::Fading(_) => PhaseName::Fading,
         }
     }
 
@@ -2284,6 +2295,31 @@ mod tests {
         }
     }
 
+    /// ログの `phase` に書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
+    // [LOG-005]
+    #[test]
+    fn phase_name_strings_are_fixed() {
+        // `PhaseName` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
+        let text_and_next = |phase: PhaseName| match phase {
+            PhaseName::Idle => ("idle", Some(PhaseName::Confirming)),
+            PhaseName::Confirming => ("confirming", Some(PhaseName::Active)),
+            PhaseName::Active => ("active", Some(PhaseName::Fading)),
+            PhaseName::Fading => ("fading", None),
+        };
+        for phase in std::iter::successors(Some(PhaseName::Idle), |phase| text_and_next(*phase).1) {
+            let text = text_and_next(phase).0;
+            assert_eq!(
+                serde_json::to_value(phase).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(
+                serde_json::from_value::<PhaseName>(serde_json::json!(text)).unwrap(),
+                phase
+            );
+        }
+        assert!(serde_json::from_value::<PhaseName>(serde_json::json!("Idle")).is_err());
+    }
+
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
     /// フルパス（利用者の名前を含む）とウィンドウのタイトルは入れない。
     // [LOG-005]
@@ -2407,7 +2443,7 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
         tracker.tick(None, false, 6_000);
         assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Zoom));
-        assert_eq!(tracker.phase().name(), "fading");
+        assert_eq!(serde_json::json!(tracker.phase().name()), "fading");
         tracker.tick(None, true, 8_000);
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
     }

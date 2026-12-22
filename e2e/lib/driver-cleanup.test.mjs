@@ -245,6 +245,58 @@ test("テスト自体の失敗を残し、終了時の停止失敗を追記す�
   assert.equal(error.message, "テスト失敗\n停止失敗");
 });
 
+test("後片付けの前に画面を保存し、本体と後片付けの失敗の理由を両方残す", async (t) => {
+  const { workspace } = mockApp(t, "");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "diagnostics-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const context = new Context("後片付け", { requests: [] }, workspace);
+  const save = context.saveArtifacts.bind(context);
+  context.saveArtifacts = (error) => save(error, dir);
+  context.app = {
+    mainHandle: "main",
+    session: {
+      windowHandles: async () => ["main"],
+      switchToWindow: async () => {},
+      execute: async () => "画面の文字",
+      url: async () => "about:blank",
+      screenshot: async () => Buffer.from("png"),
+      source: async () => "<html></html>",
+    },
+    stop: async () => {},
+  };
+  const stderr = t.mock.method(console, "error", () => {});
+  const last = t.mock.fn();
+  const error = new Error("本体の失敗");
+  await assert.rejects(
+    context.withCleanup(
+      async () => { throw error; },
+      [() => context.stop(), () => { throw new Error("後片付けの失敗"); }, last],
+    ),
+    (thrown) => thrown === error,
+  );
+  await context.recordFailure(error);
+
+  assert.equal(error.message, "本体の失敗\n後片付けの失敗");
+  assert.equal(last.mock.callCount(), 1);
+  assert.deepEqual(stderr.mock.calls[0].arguments, ["後片付けの失敗"]);
+  const saved = path.join(dir, "後片付け");
+  assert.equal(fs.readFileSync(path.join(saved, "main.png"), "utf8"), "png");
+  assert.equal(fs.readFileSync(path.join(saved, "main.html"), "utf8"), "<html></html>");
+  assert.match(fs.readFileSync(path.join(saved, "error.txt"), "utf8"), /本体の失敗[^]*後片付けの失敗\n$/);
+});
+
+test("本体が成功して後片付けが失敗したときは、残りの後片付けを行ってから失敗を返す", async (t) => {
+  const { workspace } = mockApp(t, "");
+  const context = new Context("後片付け", { requests: [] }, workspace);
+  const last = t.mock.fn();
+  await assert.rejects(
+    context.withCleanup(async () => {}, [() => { throw new Error("後片付けの失敗"); }, last]),
+    /^Error: 後片付けの失敗$/,
+  );
+  assert.equal(last.mock.callCount(), 1);
+  assert.equal(context.errorFile, undefined);
+});
+
 function checkDiagnostics(t, failCopy) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "diagnostics-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
