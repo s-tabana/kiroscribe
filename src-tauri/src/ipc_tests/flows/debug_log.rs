@@ -1021,8 +1021,15 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
             os_uptime_ms: Some(3_600_000),
             clean_exit: false,
             exit_reason: None,
+            app_version: Some("0.0.1".into()),
         },
     );
+    let app_version = h.app.package_info().version.to_string();
+    let saved_version = || {
+        crate::lifecycle::load_run_state(&h.state().db())
+            .unwrap()
+            .app_version
+    };
 
     // 次の起動: 既存ログを読んでから新しい起動を記録する
     let prev = log.inspect_previous_session();
@@ -1037,6 +1044,7 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
         Some(3_720_000),
     );
     assert!(emitted.is_some());
+    assert_eq!(saved_version().as_deref(), Some(app_version.as_str()));
 
     let missing = h.debug_log_events("app.previous_exit_missing");
     assert_eq!(missing.len(), 1);
@@ -1046,12 +1054,15 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
     assert_eq!(missing[0]["fields"]["osRebooted"], false);
     assert_eq!(missing[0]["fields"]["hadPanic"], false);
     assert_eq!(missing[0]["fields"]["hadSessionEnding"], false);
+    assert_eq!(missing[0]["fields"]["versionChanged"], true);
 
     // 更新インストール前の正常終了マーク後、失敗したら実行中状態へ戻す
     crate::lifecycle::mark_clean_exit_for_app(h.app.handle(), ExitReason::Update);
     assert!(crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+    assert_eq!(saved_version().as_deref(), Some(app_version.as_str()));
     crate::lifecycle::restore_running_state(h.app.handle(), &h.state().db());
     assert!(!crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+    assert_eq!(saved_version().as_deref(), Some(app_version.as_str()));
 
     // 正常終了後の次回起動では app.previous_exit_missing を出さない
     crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);

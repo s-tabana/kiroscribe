@@ -9,8 +9,6 @@
   会議の検出か録音の停止の判定を変えたリリースでは、Discord のミュートの確認に約 8 分（うち待ち時間 約 6 分）かかります。
 - 録音の停止処理や Windows の終了処理を変更したリリースは、公開前に録音の保存を確認します。
   所要時間は約 10 分です。
-- 更新処理やトレイの表示を変更したリリースは、公開前に「更新のインストーラを起動できなかった場合の確認」を行います。
-  所要時間は約 15 分（ビルド時間を除く）です。
 - 結果は、手順ごとに「OK／NG（起きたこと）」を残します。
 - A 節で NG があったときは、配った版はそのままにします。次の版で直し、自動更新で配ります。
 - 「作り替えのあと最初のリリースの前に 1 回」と書いた項目は、NG があればリリースの前に直します。
@@ -212,107 +210,6 @@ Anthropic のテスト用の資格情報を登録した状態で、Actions の `
 3. Discord の通話でも、1 と 2 と同じことを確かめる。
 4. 結果（ミュートのまま録音が始まったか、解除してから始まったか）を、リリースの記録に残す。
 
-## 更新のインストーラを起動できなかった場合の確認
-
-更新処理やトレイの表示を変更したリリースの公開前に、Windows の確認用ユーザーで行います。
-
-### テスト用の更新の準備
-
-確認する版のソースで `npm ci` と `npm run build:e2e:installer` を実行します。
-`target\installer-e2e\Kiroscribe_0.0.1_x64-setup.exe` を既定の場所に入れます。
-インストールの完了画面では、Kiroscribe を起動せずに終了します。
-[インストールと更新の通しのテスト](development.md#インストールと更新の通しのテストwindows)
-
-リポジトリのルートで Windows PowerShell を開き、署名済みの 99.0.0 を模擬サーバーで配ります。
-手動の更新中にメインウィンドウを閉じられるよう、Enter を押すまでファイルの応答を保留します。
-設定ファイル（`config.json`）の `nativeStartupDialog: true` は、E2E 用のビルドでも更新の確認ダイアログを本物で出して手順 1 を進めるために指定します。
-
-```powershell
-@'
-import fs from "node:fs";
-import path from "node:path";
-import { createGate, startMockServer } from "../../e2e/lib/mock-server.mjs";
-import { publishFile } from "../../e2e/lib/update-fixture.mjs";
-
-const folder = "target/installer-e2e";
-const { new: update } = JSON.parse(fs.readFileSync(`${folder}/build.json`, "utf8"));
-const server = await startMockServer();
-const download = createGate();
-const serve = server.server.listeners("request")[0];
-server.server.off("request", serve).on("request", async (req, res) => {
-  if (req.url.startsWith("/update/files/")) await download.promise;
-  serve(req, res);
-});
-publishFile(server, {
-  version: update.version,
-  fileName: path.basename(update.installer),
-  bytes: fs.readFileSync(update.installer),
-  signature: fs.readFileSync(update.signature, "utf8").trim(),
-});
-fs.writeFileSync(`${folder}/config.json`, JSON.stringify({
-  ...server.endpoints,
-  nativeStartupDialog: true,
-}));
-process.stdin.once("data", download.open);
-console.log(server.endpoints.updateEndpoint);
-'@ | Set-Content -Encoding UTF8 target\installer-e2e\serve.mjs
-node target\installer-e2e\serve.mjs
-```
-
-### 起動失敗の再現
-
-別の Windows PowerShell をリポジトリのルートで開き、次を実行します。
-Kiroscribe 専用の NTFS の一時フォルダで、ファイルの実行権限だけを拒否します。
-更新プラグインは、署名検証と書き出しが済んだインストーラを `ShellExecuteW` で起動します。
-[tauri-plugin-updater 2.14.1 の起動処理](https://github.com/tauri-apps/plugins-workspace/blob/128190689dbe59b59d344e01bf07b00862aa3791/plugins/updater/src/updater.rs#L1009-L1048)・[icacls の実行権限](https://learn.microsoft.com/ja-jp/windows-server/administration/windows-commands/icacls)・[Windows の権限の継承](https://learn.microsoft.com/ja-jp/windows/win32/secauthz/ace-inheritance-rules)
-
-```powershell
-$work = (Resolve-Path 'target\installer-e2e' -ErrorAction Stop).Path
-$installerTemp = Join-Path $env:LOCALAPPDATA "kiroscribe-upd-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory -Path $installerTemp -ErrorAction Stop | Out-Null
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-icacls.exe $installerTemp /deny "*${sid}:(OI)(IO)(X)"
-if ($LASTEXITCODE -ne 0) { throw 'ファイルの実行拒否を設定できませんでした' }
-
-$start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = "$env:LOCALAPPDATA\Kiroscribe\kiroscribe.exe"
-$start.Arguments = ('"--kiroscribe-e2e-dir={0}"' -f $work)
-$start.UseShellExecute = $false
-$start.EnvironmentVariables['TEMP'] = $installerTemp
-$start.EnvironmentVariables['TMP'] = $installerTemp
-[System.Diagnostics.Process]::Start($start) | Out-Null
-```
-
-1. 自動インストールをオフにした状態で「更新を確認」を押す。
-   99.0.0 の知らせが出たら設定を閉じ、サイドバーの「更新」を押す。
-   確認に同意し、メインウィンドウを × で閉じてから、模擬サーバーの PowerShell で Enter を押す。
-2. メインウィンドウが表示され、「更新をインストールできませんでした」と理由が出ることを確かめる。
-   トレイのアイコンが表示されていることを確かめる（隠れているアイコンの一覧も見る）。
-   メインウィンドウを閉じ、トレイのメニューの「Kiroscribe を開く」で開き直せることを確かめる。
-3. 「新しいバージョンを自動でインストールする」をオンにして保存する。
-   更新の準備ができたという表示を確認し、メインウィンドウを閉じる。
-   自動の起動失敗がログに出たら、メインウィンドウが閉じたままであることを確かめる。
-   トレイのアイコンが表示され、「Kiroscribe を開く」で開けることを確かめる。
-
-Windows がアクセス拒否のダイアログを表示した場合は、そのダイアログを閉じてから確かめます。
-`target\installer-e2e\data\logs\` で、各試行の `app.exit`（`reason` が `update`）に続く `update.install_failed` を確認します。
-その `osError` は `5`（アクセス拒否）、`auto` は手動で `false`、自動で `true` です。
-自動インストールの判定は 1 分ごとに行われます。
-
-### 確認後の後片付け
-
-テスト用の Kiroscribe を終了し、アンインストールします。
-トレイから終了できない場合は、タスク マネージャーで終了します。
-模擬サーバーを Ctrl+C で止めます。
-リポジトリのルートで開いた PowerShell で、次のコマンドを実行します。
-
-```powershell
-Remove-Item -LiteralPath 'target\installer-e2e' -Recurse -Force
-Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'kiroscribe-upd-*' | Remove-Item -Recurse -Force
-```
-
-対応する仕様は UPD-015、UPD-030。
-
 ## Windows のセッション終了時の録音保存（約 10 分）
 
 録音の停止処理や Windows の終了処理を変更したリリースの公開前に行います。
@@ -336,7 +233,7 @@ Windows の確認用ユーザーに、CI（main ブランチ）が保存した�
 
 公開の直後の確認は、リリースのワークフローが行います（利用者のアプリが見る latest.json が新しいバージョンを指し、そこから取得したインストーラが、ビルドしたものと同じで、署名をアプリの公開鍵と 1 つ前のリリースの公開鍵で検証できること。ビルドの来歴の証明も確かめます）。確かめられなければ、ワークフローがリリースをプレリリースに戻して、利用者のアプリに配られないようにします。
 
-アプリ内の更新（ボタンを押した場合と自動の場合、署名の合わない更新を入れないこと）・古い版の上へのインストール・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が、本物のインストーラで確かめています。リリースのワークフローは、このテストが通らなければ公開しません。
+アプリ内の更新（ボタンを押した場合と自動の場合、署名の合わない更新を入れないこと）・更新のインストーラを起動できなかったとき（手動と自動）にトレイとウィンドウが戻ること・古い版の上へのインストール・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が、本物のインストーラで確かめています。リリースのワークフローは、このテストが通らなければ公開しません。
 
 ## 対応する仕様の一覧
 
@@ -353,5 +250,4 @@ Windows の確認用ユーザーに、CI（main ブランチ）が保存した�
 | 相棒のウィンドウの表示・画面共有除外・入力先 | 4 分 | CMP-047、CMP-053 |
 | 登録した資料フォルダの改名と作り直し | 4 分 | IDX-010、IDX-027、CMP-032 |
 | A-8 拡張機能とホストの登録 | 5 分 | MTG-045 |
-| 更新のインストーラを起動できなかった場合の確認 | 約 15 分（ビルド時間を除く） | UPD-015、UPD-030 |
 | Windows のセッション終了時の録音保存 | 約 10 分 | TRY-012 |

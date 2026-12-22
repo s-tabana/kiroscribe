@@ -96,6 +96,9 @@ pub struct RunState {
     pub clean_exit: bool,
     #[serde(default)]
     pub exit_reason: Option<ExitReason>,
+    /// 起動したときのアプリの版
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 /// アプリのライフサイクル状態（Tauri state として管理する）。
@@ -417,6 +420,7 @@ pub(crate) fn evaluate_previous_exit(
     restarted_after_update: bool,
     curr_started_at_ms: i64,
     curr_uptime_ms: Option<u64>,
+    curr_app_version: &str,
 ) -> Option<LogEvent> {
     match prev_run {
         Some(run) => {
@@ -448,6 +452,10 @@ pub(crate) fn evaluate_previous_exit(
                 ),
                 had_panic: matched_log.is_some_and(|log| log.had_panic),
                 had_session_ending: matched_log.is_some_and(|log| log.had_session_ending),
+                version_changed: run
+                    .app_version
+                    .as_deref()
+                    .map(|prev| prev != curr_app_version),
             })
         }
         None => {
@@ -467,6 +475,7 @@ pub(crate) fn evaluate_previous_exit(
                 os_rebooted: None,
                 had_panic: log.had_panic,
                 had_session_ending: log.had_session_ending,
+                version_changed: None,
             })
         }
     }
@@ -482,12 +491,14 @@ pub fn on_startup_db_opened(
     curr_uptime_ms: Option<u64>,
 ) -> Option<LogEvent> {
     let prev_run = load_run_state(db);
+    let app_version = app.package_info().version.to_string();
     let missing = evaluate_previous_exit(
         prev_run.as_ref(),
         prev_log,
         restarted_after_update,
         started_at_ms,
         curr_uptime_ms,
+        &app_version,
     );
     if let Some(event) = &missing {
         crate::debug::record(app, event.clone());
@@ -497,6 +508,7 @@ pub fn on_startup_db_opened(
         os_uptime_ms: curr_uptime_ms,
         clean_exit: false,
         exit_reason: None,
+        app_version: Some(app_version),
     };
     save_run_state(db, &current);
     if let Some(state) = app.try_state::<LifecycleState>() {
@@ -698,6 +710,8 @@ mod tests {
         let prev_started_ms = 1_770_000_000_000_i64;
         let prev_started_str = format_ms(prev_started_ms);
         let curr_started_ms = prev_started_ms + 120_000;
+        let prev_version = "0.0.1";
+        let curr_version = "0.0.2";
 
         // 正常終了済みなら出さない
         let clean_run = RunState {
@@ -705,11 +719,17 @@ mod tests {
             os_uptime_ms: Some(3_600_000),
             clean_exit: true,
             exit_reason: Some(ExitReason::TrayQuit),
+            app_version: Some(prev_version.into()),
         };
-        assert!(
-            evaluate_previous_exit(Some(&clean_run), None, false, curr_started_ms, Some(3_720_000))
-                .is_none()
-        );
+        assert!(evaluate_previous_exit(
+            Some(&clean_run),
+            None,
+            false,
+            curr_started_ms,
+            Some(3_720_000),
+            curr_version,
+        )
+        .is_none());
 
         // 異常終了（同じ OS 起動のまま）＋ enhance 進行中
         let unclean_run = RunState {
@@ -717,6 +737,7 @@ mod tests {
             os_uptime_ms: Some(3_600_000),
             clean_exit: false,
             exit_reason: None,
+            app_version: Some(prev_version.into()),
         };
         let mut summary = prev_summary(
             Some(&prev_started_str),
@@ -731,6 +752,7 @@ mod tests {
             false,
             curr_started_ms,
             Some(3_720_000),
+            curr_version,
         )
         .unwrap();
         match detected {
@@ -742,6 +764,7 @@ mod tests {
                 os_rebooted,
                 had_panic,
                 had_session_ending,
+                version_changed,
             } => {
                 assert_eq!(prev_started_at.as_deref(), Some(prev_started_str.as_str()));
                 assert_eq!(last_event.as_deref(), Some("ai.started"));
@@ -750,6 +773,7 @@ mod tests {
                 assert_eq!(os_rebooted, Some(false));
                 assert!(had_panic);
                 assert!(!had_session_ending);
+                assert_eq!(version_changed, Some(true));
             }
             other => panic!("想定外のイベント: {other:?}"),
         }
@@ -761,6 +785,7 @@ mod tests {
             false,
             curr_started_ms,
             Some(45_000),
+            curr_version,
         );
         assert!(matches!(
             rebooted,
@@ -771,30 +796,77 @@ mod tests {
         ));
 
         // 更新による再起動なら出さない
-        assert!(
-            evaluate_previous_exit(
-                Some(&unclean_run),
-                Some(&summary),
-                true,
-                curr_started_ms,
-                Some(3_720_000),
-            )
-            .is_none()
+        assert!(evaluate_previous_exit(
+            Some(&unclean_run),
+            Some(&summary),
+            true,
+            curr_started_ms,
+            Some(3_720_000),
+            curr_version,
+        )
+        .is_none());
+
+        // 保存した版が今の版と同じ
+        let same_version = evaluate_previous_exit(
+            Some(&unclean_run),
+            Some(&summary),
+            false,
+            curr_started_ms,
+            Some(3_720_000),
+            prev_version,
         );
+        assert!(matches!(
+            same_version,
+            Some(LogEvent::AppPreviousExitMissing {
+                version_changed: Some(false),
+                ..
+            })
+        ));
+
+        // 版を保存していない実行状態では、版が変わったかを判定しない
+        let run_without_version = RunState {
+            app_version: None,
+            ..unclean_run.clone()
+        };
+        let unknown_version = evaluate_previous_exit(
+            Some(&run_without_version),
+            Some(&summary),
+            false,
+            curr_started_ms,
+            Some(3_720_000),
+            curr_version,
+        );
+        assert!(matches!(
+            unknown_version,
+            Some(LogEvent::AppPreviousExitMissing {
+                version_changed: None,
+                ..
+            })
+        ));
 
         // 旧バージョンからの初回移行（DB 状態なし）: update.installing 終わりや log.file.full は誤検知しない
         let mut old_update = prev_summary(Some(&prev_started_str), Some("update.installing"), None);
         old_update.ended_with_update_installing = true;
-        assert!(
-            evaluate_previous_exit(None, Some(&old_update), false, curr_started_ms, Some(100_000))
-                .is_none()
-        );
+        assert!(evaluate_previous_exit(
+            None,
+            Some(&old_update),
+            false,
+            curr_started_ms,
+            Some(100_000),
+            curr_version,
+        )
+        .is_none());
         let mut old_full = prev_summary(Some(&prev_started_str), Some("log.file.full"), None);
         old_full.hit_log_full = true;
-        assert!(
-            evaluate_previous_exit(None, Some(&old_full), false, curr_started_ms, Some(100_000))
-                .is_none()
-        );
+        assert!(evaluate_previous_exit(
+            None,
+            Some(&old_full),
+            false,
+            curr_started_ms,
+            Some(100_000),
+            curr_version,
+        )
+        .is_none());
         // 旧バージョンでの異常終了は検知する（os_rebooted は判定材料がないため None）
         let old_crash = evaluate_previous_exit(
             None,
@@ -802,14 +874,27 @@ mod tests {
             false,
             curr_started_ms,
             Some(100_000),
+            curr_version,
         );
         assert!(matches!(
             old_crash,
             Some(LogEvent::AppPreviousExitMissing {
                 os_rebooted: None,
                 had_panic: true,
+                version_changed: None,
                 ..
             })
         ));
+    }
+
+    /// 版の欄が無い実行状態も読める。
+    // [LOG-013]
+    #[test]
+    fn run_state_without_app_version_is_readable() {
+        let run: RunState = serde_json::from_str(
+            r#"{"startedAtMs":1,"osUptimeMs":2,"cleanExit":false,"exitReason":null}"#,
+        )
+        .unwrap();
+        assert_eq!(run.app_version, None);
     }
 }
