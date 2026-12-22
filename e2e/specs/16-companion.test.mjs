@@ -196,6 +196,7 @@ test("[IDX-020][IDX-029][IDX-026] ブラウザの履歴とブックマークは�
 
   await createNote(session, { title: "相棒の動作確認" });
   await pressBarButton(session, "録音を開始");
+  await session.waitForText(sel.recordingBar, "相棒 聞き取り中");
   await openTranscript(session);
   const badge = ".transcript-list button.companion-found";
   await session.waitForText(badge, title, { timeout: 30_000 });
