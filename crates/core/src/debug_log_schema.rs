@@ -15,10 +15,12 @@ use crate::debug_log::{
 };
 use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
-use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, SafeAppName, Verdict};
+use crate::meetings::{
+    safe_app_name, safe_recorded_app_name, MeetingApp, PhaseName, SafeAppName, Verdict,
+};
 use crate::mic_store::{
-    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, MicConsent, MicStore,
-    UsageLog,
+    safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, LocationKind,
+    MicConsent, MicStore, NameKind, UsageLog,
 };
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
@@ -941,7 +943,7 @@ pub struct MeetingCheckFields<'a> {
     pub mic_in_use: Vec<SafeAppName>,
     pub verdict: Verdict,
     pub app: Option<MeetingApp>,
-    pub phase: &'static str,
+    pub phase: PhaseName,
     pub phase_app: Option<MeetingApp>,
     pub confirming_ms: Option<i64>,
     pub store: Option<&'a MicStore>,
@@ -1001,17 +1003,12 @@ impl MeetingCheckFields<'_> {
             capture: self.capture,
         });
         let browser = self.browser.map(sanitize_browser_view);
-        let phase = if matches!(self.phase, "idle" | "confirming" | "active" | "fading") {
-            self.phase
-        } else {
-            "idle"
-        };
         let mut fields = json!({
             "micInUse": mic_in_use,
             "verdict": self.verdict,
             "why": self.verdict.describe(),
             "app": self.app,
-            "phase": phase,
+            "phase": self.phase,
             "phaseApp": self.phase_app,
             "changed": self.changed,
         });
@@ -1115,6 +1112,7 @@ pub enum LogEvent {
         os_rebooted: Option<bool>,
         had_panic: bool,
         had_session_ending: bool,
+        version_changed: Option<bool>,
     },
     TraySaveFailed {
         diagnostic: ErrorDiagnostic,
@@ -1832,6 +1830,7 @@ impl LogEvent {
                 os_rebooted,
                 had_panic,
                 had_session_ending,
+                version_changed,
             } => {
                 if let Some(at) = prev_started_at.filter(|s| is_safe_rfc3339(s)) {
                     fields.insert("prevStartedAt".into(), json!(at));
@@ -1850,6 +1849,9 @@ impl LogEvent {
                 }
                 fields.insert("hadPanic".into(), json!(had_panic));
                 fields.insert("hadSessionEnding".into(), json!(had_session_ending));
+                if let Some(version_changed) = version_changed {
+                    fields.insert("versionChanged".into(), json!(version_changed));
+                }
             }
             Self::SettingsMigrationFailed { diagnostic } | Self::TraySaveFailed { diagnostic } => {
                 insert_diagnostic(&mut fields, "kind", diagnostic);
@@ -2703,6 +2705,7 @@ fn validate_event_fields(
             copy_bool(raw, &mut out, "osRebooted");
             copy_bool(raw, &mut out, "hadPanic");
             copy_bool(raw, &mut out, "hadSessionEnding");
+            copy_bool(raw, &mut out, "versionChanged");
         }
         "settings.migration_failed" | "settings.tray_save_failed" => {
             copy_diagnostic(raw, &mut out, "kind");
@@ -3147,11 +3150,7 @@ fn validate_meeting_check_fields(
         }
     }
     copy_opt_typed::<MeetingApp>(raw, out, "app");
-    if let Some(phase) = raw.get("phase").and_then(Value::as_str) {
-        if matches!(phase, "idle" | "confirming" | "active" | "fading") {
-            out.insert("phase".into(), Value::String(phase.to_string()));
-        }
-    }
+    copy_typed::<PhaseName>(raw, out, "phase");
     copy_opt_typed::<MeetingApp>(raw, out, "phaseApp");
     copy_i64(raw, out, "confirmingMs");
     copy_bool(raw, out, "changed");
@@ -3265,12 +3264,8 @@ fn validate_mic_entry(raw: &Map<String, Value>, legacy: bool) -> Map<String, Val
             Value::String(validate_located_app_name(name, location, legacy)),
         );
     }
-    if let Some(kind) = raw.get("nameKind").and_then(Value::as_str) {
-        if matches!(kind, "exe" | "package" | "other") {
-            out.insert("nameKind".into(), Value::String(kind.to_string()));
-        }
-    }
-    copy_location(raw, &mut out, "location");
+    copy_typed::<NameKind>(raw, &mut out, "nameKind");
+    copy_typed::<LocationKind>(raw, &mut out, "location");
     copy_opt_typed::<MeetingApp>(raw, &mut out, "app");
     copy_bool(raw, &mut out, "browser");
     copy_bool(raw, &mut out, "inUse");
@@ -3290,7 +3285,7 @@ fn validate_changed_mic(raw: &Map<String, Value>, legacy: bool) -> Map<String, V
             Value::String(validate_located_app_name(name, location, legacy)),
         );
     }
-    copy_location(raw, &mut out, "location");
+    copy_typed::<LocationKind>(raw, &mut out, "location");
     copy_digits_str(raw, &mut out, "start", false);
     copy_digits_str(raw, &mut out, "stop", true);
     out
@@ -3630,26 +3625,6 @@ fn copy_speaker_str(raw: &Map<String, Value>, out: &mut Map<String, Value>, key:
     copy_typed::<Speaker>(raw, out, key);
 }
 
-fn copy_location(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
-    if let Some(val) = raw.get(key).and_then(Value::as_str) {
-        if matches!(
-            val,
-            "WindowsApps"
-                | "ProgramFilesX86"
-                | "ProgramFiles"
-                | "AppDataLocal"
-                | "AppDataRoaming"
-                | "Windows"
-                | "UserFolder"
-                | "package"
-                | "unknown"
-                | "other"
-        ) {
-            out.insert(key.into(), Value::String(val.to_string()));
-        }
-    }
-}
-
 fn copy_active_work(raw: &Map<String, Value>, out: &mut Map<String, Value>, key: &str) {
     if let Some(items) = raw.get(key).and_then(Value::as_array) {
         let mut parsed: Vec<ActiveWorkKind> = items
@@ -3894,6 +3869,7 @@ mod tests {
                 "osRebooted": true,
                 "hadPanic": false,
                 "hadSessionEnding": false,
+                "versionChanged": true,
                 "secret": "drop"
             })
             .as_object()
@@ -3908,9 +3884,27 @@ mod tests {
                 "activeWork": ["enhance"],
                 "osRebooted": true,
                 "hadPanic": false,
-                "hadSessionEnding": false
+                "hadSessionEnding": false,
+                "versionChanged": true
             })
         );
+
+        let same_version = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({ "versionChanged": false }).as_object().unwrap(),
+            false,
+        );
+        assert_eq!(
+            Value::Object(same_version),
+            json!({ "versionChanged": false })
+        );
+
+        let version_not_bool = validate_event_fields(
+            "app.previous_exit_missing",
+            json!({ "versionChanged": "true" }).as_object().unwrap(),
+            false,
+        );
+        assert_eq!(Value::Object(version_not_bool), json!({}));
 
         let missing_unknown_event = validate_event_fields(
             "app.previous_exit_missing",
@@ -4192,7 +4186,7 @@ mod tests {
             ],
             verdict: Verdict::NoMeetingApp,
             app: None,
-            phase: "idle",
+            phase: PhaseName::Idle,
             phase_app: None,
             confirming_ms: None,
             store: None,
@@ -4230,7 +4224,7 @@ mod tests {
         use crate::meetings::Phase;
         use crate::mic_store::{
             capture_report, capture_unavailable, CaptureSample, ChangedMic, ConsentToken,
-            MicChanges, MicConsent, MicEntry, MicStore,
+            LocationKind, MicChanges, MicConsent, MicEntry, MicStore,
         };
         use crate::slack_log::{SlackFallbackReason, SlackMode};
         use crate::transcribe::TranscriptDrop;
@@ -4263,7 +4257,7 @@ mod tests {
         };
         let changed_mics = vec![ChangedMic {
             name: "sampleapp.exe".into(),
-            location: "ProgramFiles",
+            location: LocationKind::ProgramFiles,
             start: "100".into(),
             stop: Some("200".into()),
         }];
@@ -4322,7 +4316,7 @@ mod tests {
             mic_in_use: vec![SafeAppName::from_raw("discord.exe")],
             verdict: Verdict::CaptureSession,
             app: Some(MeetingApp::Discord),
-            phase: "active",
+            phase: PhaseName::Active,
             phase_app: Some(MeetingApp::Discord),
             confirming_ms: Some(2_000),
             store: Some(&store),
@@ -4398,6 +4392,7 @@ mod tests {
                 os_rebooted: Some(false),
                 had_panic: true,
                 had_session_ending: false,
+                version_changed: Some(true),
             },
             LogEvent::SettingsMigrationFailed { diagnostic: diag },
             LogEvent::TraySaveFailed { diagnostic: diag },
@@ -4806,16 +4801,18 @@ mod tests {
             assert!(seen.insert(tag), "重複した種別: {tag}");
         }
 
-        for phase in [
-            Phase::Idle,
-            Phase::Confirming(MeetingApp::Discord),
-            Phase::Active(MeetingApp::Discord),
-            Phase::Fading(MeetingApp::Discord),
-        ] {
+        // `Phase` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
+        let next_phase = |phase: &Phase| match *phase {
+            Phase::Idle => Some(Phase::Confirming(MeetingApp::Discord)),
+            Phase::Confirming(app) => Some(Phase::Active(app)),
+            Phase::Active(app) => Some(Phase::Fading(app)),
+            Phase::Fading(_) => None,
+        };
+        for phase in std::iter::successors(Some(Phase::Idle), next_phase) {
             meeting_check.phase = phase.name();
             meeting_check.phase_app = phase.app();
             let payload = meeting_check.prepare();
-            assert_eq!(payload.fields()["phase"], phase.name());
+            assert_eq!(payload.fields()["phase"], json!(phase.name()));
             samples.push(LogEvent::MeetingCheck(payload));
         }
 
@@ -4869,7 +4866,7 @@ mod tests {
                 mic_in_use: vec![],
                 verdict: Verdict::NoMicUse,
                 app: None,
-                phase: "idle",
+                phase: PhaseName::Idle,
                 phase_app: None,
                 confirming_ms: None,
                 store: None,
