@@ -275,8 +275,7 @@ fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
         assert_eq!(states, [json!("recording"), json!("finishing"), json!("idle")]);
 
         // 自分と相手の両方の発話が拒否されても、知らせは 1 回だけ。止まったあとは、何も送らない。
-        // recording.stopped は、取り込みと処理のスレッドと文字起こしのワーカーがすべて終わってから書く。
-        // この行があれば、これより後に送信も知らせも増えない
+        // recording.stopped は、取り込みと処理のスレッドと文字起こしのワーカーがすべて終わってから書く
         let stopped = h.debug_log_events("recording.stopped");
         assert_eq!(
             stopped.len(),
@@ -284,11 +283,15 @@ fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
             "取り込みと文字起こしが終わっていない: {stopped:?}"
         );
         let sent = h.transcriptions().len();
-        assert_eq!(h.events("recording-error").len(), 1, "{:?}", h.events("recording-error"));
         assert_eq!(
             stopped[0]["fields"]["transcriptionFailed"], sent,
             "結果の出ていない送信がある"
         );
+        // 停止の記録の後にも製品の処理が動き、起きないことの完了を知る手段がない。
+        // そのため、模擬の音声の発話 1 回ぶんより長い固定の時間を待つ
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(h.events("recording-error").len(), 1, "{:?}", h.events("recording-error"));
+        assert_eq!(h.transcriptions().len(), sent, "録音を止めたあとも、音声を送っている");
         assert!(sent <= 2, "拒否されたあとも、発話を送り続けている（{sent} 回）");
         assert!(h.segments(&note).is_empty());
 
