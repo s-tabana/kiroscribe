@@ -326,7 +326,7 @@ CI の実行結果の Summary と、テストの出力にその旨が出ます�
 
 GitHub Actions は、ジョブごとに「どのリポジトリの、どのワークフローの、どのブランチの実行か」を書いた ID のトークン（OIDC）を発行します。Anthropic と OpenAI は、このトークンを信頼する設定を作っておくと、短い期限（数分〜1 時間）のアクセストークンと交換してくれます（Workload Identity Federation）。保管する鍵がないので、漏れる鍵もありません。交換は `crates/core/tests/live_api.rs` がします。
 
-**Anthropic**（Claude Console の [Workload identity](https://platform.claude.com/settings/workload-identity-federation) の「Connect workload」→「GitHub Actions」。組織の管理者の権限が要ります）
+**Anthropic**（Claude Console の [Workload identity](https://platform.claude.com/keys/workload-identity) の「Connect workload」→「GitHub Actions」。組織の管理者の権限が要ります）
 
 1. 発行元（federation issuer）: `https://token.actions.githubusercontent.com`（JWKS は discovery）。
 2. サービス アカウントを作り、テスト専用のワークスペース（使える金額の上限を付けたもの）のメンバーにします。
@@ -346,7 +346,7 @@ GitHub Actions は、ジョブごとに「どのリポジトリの、どのワ�
 1. ID プロバイダ（Workload Identity Provider）: 発行元 `https://token.actions.githubusercontent.com`、audience `https://api.openai.com/v1`（ほかの値にしたときは、Secret `KIROSCRIBE_LIVE_OPENAI_AUDIENCE` にも同じ値を登録します）。
 2. テスト専用のプロジェクト（使える金額の上限を付けたもの）のサービス アカウントに、上の Anthropic の 3. と同じ条件（リポジトリ `s-tabana/kiroscribe`、`workflow_ref` がこのワークフロー、ブランチが `main` か `next`）で対応付けます（mapping）。
    - 対応付けの条件は、属性ごとの完全一致です（末尾の `*` による前方一致だけ使えます）。このため、ブランチごとに対応付けを 1 つずつ作り、同じサービス アカウントを選びます。
-   - 各対応付けの属性は、`sub`（`repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/<ブランチ>`）・`repository`・`repository_owner`・`workflow_ref`（`s-tabana/kiroscribe/.github/workflows/live-api.yml@refs/heads/<ブランチ>`）・`ref`（`refs/heads/<ブランチ>`）です。
+   - 各対応付けの属性は、`sub`（`repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/<ブランチ>`）・`repository`（`s-tabana/kiroscribe`）・`repository_owner`（`s-tabana`）・`workflow_ref`（`s-tabana/kiroscribe/.github/workflows/live-api.yml@refs/heads/<ブランチ>`）・`ref`（`refs/heads/<ブランチ>`）です。
    - サービス アカウントは、対応付けの画面の「Create a new service account in this project」で作れます。API キーは作られません。
 3. リポジトリの Secret に、ID プロバイダの ID を `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`、サービス アカウントの ID を `KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID` として登録します。
    サービス アカウントの ID は、プロジェクトの「Members」→「Service accounts」の詳細に出る「User ID」（`user-…`）です。
