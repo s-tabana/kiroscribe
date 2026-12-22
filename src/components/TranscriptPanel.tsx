@@ -117,6 +117,13 @@ function ResultBadge({ badge, selected, onClick }: { badge: CompanionBadge; sele
   );
 }
 
+/** 末尾とみなす下端からの距離（px） */
+const STICK_TO_BOTTOM_THRESHOLD_PX = 48;
+
+function isNearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_TO_BOTTOM_THRESHOLD_PX;
+}
+
 /** 会話形式の文字起こし */
 export function TranscriptList({ segments, breaks, live, sources, badges, selectedResult, onSelectResult }: TranscriptListProps) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -138,20 +145,33 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
     .join("\n");
   const showMicOnlyNotice = live && !sources.includes("them");
 
-  // 末尾を見ているときだけ、表示行や下部注記の変化に合わせて自動でスクロールする
+  // 末尾を見ているときだけ、表示行や下部注記の変化に合わせて自動でスクロールする。
+  // 見出しや注記が消えて末尾付近に戻った場合にも次回に追従できるよう、描画後に距離を測り直す。
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+    if (el.clientHeight > 0) stickToBottom.current = isNearBottom(el);
   }, [displayKey, showMicOnlyNotice]);
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
-    const onScroll = () => {
-      stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+    const syncStickToBottom = () => {
+      stickToBottom.current = isNearBottom(el);
     };
-    el.addEventListener("scroll", onScroll);
-    return () => el.removeEventListener("scroll", onScroll);
+    const onResize = () => {
+      if (el.clientHeight > 0) syncStickToBottom();
+    };
+    el.addEventListener("scroll", syncStickToBottom);
+    window.addEventListener("resize", onResize);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
+    observer?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", syncStickToBottom);
+      window.removeEventListener("resize", onResize);
+      observer?.disconnect();
+    };
   }, []);
 
   return (
