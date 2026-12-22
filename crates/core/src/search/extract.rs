@@ -53,7 +53,11 @@ pub struct Extracted {
 
 impl Extracted {
     pub fn name_only() -> Self {
-        Self { title: None, body: String::new(), name_only: true }
+        Self {
+            title: None,
+            body: String::new(),
+            name_only: true,
+        }
     }
 }
 
@@ -86,7 +90,9 @@ pub fn extract_bytes(bytes: &[u8], kind: Kind) -> Extracted {
     });
     match result {
         Ok(Some((title, body))) if !body.trim().is_empty() => Extracted {
-            title: title.map(|t| clean(&t)).filter(|t| !t.is_empty() && t.chars().count() <= MAX_TITLE_CHARS),
+            title: title
+                .map(|t| clean(&t))
+                .filter(|t| !t.is_empty() && t.chars().count() <= MAX_TITLE_CHARS),
             body: truncate(body),
             name_only: false,
         },
@@ -112,21 +118,34 @@ pub fn decode_text(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(rest).into_owned();
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        return encoding_rs::UTF_16LE.decode_with_bom_removal(bytes).0.into_owned();
+        return encoding_rs::UTF_16LE
+            .decode_with_bom_removal(bytes)
+            .0
+            .into_owned();
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        return encoding_rs::UTF_16BE.decode_with_bom_removal(bytes).0.into_owned();
+        return encoding_rs::UTF_16BE
+            .decode_with_bom_removal(bytes)
+            .0
+            .into_owned();
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
-        Err(_) => encoding_rs::SHIFT_JIS.decode_without_bom_handling(bytes).0.into_owned(),
+        Err(_) => encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned(),
     }
 }
 
 // ---- HTML ----
 
 fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    haystack.get(from..)?.to_ascii_lowercase().find(needle).map(|i| i + from)
+    haystack
+        .get(from..)?
+        .to_ascii_lowercase()
+        .find(needle)
+        .map(|i| i + from)
 }
 
 fn html_title(html: &str) -> Option<String> {
@@ -211,7 +230,10 @@ fn zip_entry(archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) 
     let mut file = archive.by_name(name).ok()?;
     let mut text = String::new();
     // 中身が大きすぎる（壊れた・細工した）ファイルで止まらないよう、読む量に上限を付ける
-    file.by_ref().take(64 * 1024 * 1024).read_to_string(&mut text).ok()?;
+    file.by_ref()
+        .take(64 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
     Some(text)
 }
 
@@ -220,7 +242,11 @@ fn open_zip(bytes: &[u8]) -> Option<zip::ZipArchive<std::io::Cursor<&[u8]>>> {
 }
 
 fn attr(e: &BytesStart, name: &str) -> Option<String> {
-    e.try_get_attribute(name).ok().flatten().and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned()))
+    e.try_get_attribute(name).ok().flatten().and_then(|a| {
+        a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .ok()
+            .map(|v| v.into_owned())
+    })
 }
 
 /// XML を読み、イベントごとに `f` を呼ぶ。`f` には、要素の始まり（空の要素を含む）・文字・終わりを渡す。
@@ -274,13 +300,22 @@ fn attr_local(e: &BytesStart, name: &str) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| local(a.key.as_ref()) == name)
-        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned()))
+        .and_then(|a| {
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
+        })
 }
 
 /// Word の段落スタイルが見出しか（英語版は Heading1・Title、日本語版の組み込みの見出しは 1〜9）。
 fn is_heading_style(style: &str) -> bool {
     let style = style.to_ascii_lowercase();
-    style.starts_with("heading") || style == "title" || matches!(style.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+    style.starts_with("heading")
+        || style == "title"
+        || matches!(
+            style.as_str(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        )
 }
 
 /// Word: 本文と、最初の見出し（見出しの段落スタイルか、アウトラインのレベルがある段落）。
@@ -346,12 +381,19 @@ fn docx(bytes: &[u8]) -> Option<(Option<String>, String)> {
 }
 
 /// zip の中の、`prefix` + 番号 + `.xml` の名前を、番号の順に並べる。
-fn numbered_entries(archive: &zip::ZipArchive<std::io::Cursor<&[u8]>>, prefix: &str) -> Vec<String> {
+fn numbered_entries(
+    archive: &zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    prefix: &str,
+) -> Vec<String> {
     let mut names: Vec<(u32, String)> = archive
         .file_names()
         .filter_map(|name| {
             let name = name.ok()?;
-            let number = name.strip_prefix(prefix)?.strip_suffix(".xml")?.parse().ok()?;
+            let number = name
+                .strip_prefix(prefix)?
+                .strip_suffix(".xml")?
+                .parse()
+                .ok()?;
             Some((number, name.to_string()))
         })
         .collect();
@@ -486,7 +528,10 @@ fn pptx(bytes: &[u8]) -> Option<(Option<String>, String)> {
 /// PDF の文字列（UTF-16BE〔BOM 付き〕か、それ以外は 1 バイト 1 文字）。
 fn pdf_string(bytes: &[u8]) -> String {
     match bytes.strip_prefix(&[0xFE, 0xFF]) {
-        Some(rest) => encoding_rs::UTF_16BE.decode_without_bom_handling(rest).0.into_owned(),
+        Some(rest) => encoding_rs::UTF_16BE
+            .decode_without_bom_handling(rest)
+            .0
+            .into_owned(),
         None => bytes.iter().map(|&b| b as char).collect(),
     }
 }
@@ -530,7 +575,9 @@ pub(crate) mod tests {
         {
             let mut writer = zip::ZipWriter::new(&mut buffer);
             for (name, content) in entries {
-                writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
                 writer.write_all(content.as_bytes()).unwrap();
             }
             writer.finish().unwrap();
@@ -567,12 +614,18 @@ pub(crate) mod tests {
             out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
         }
         let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
         for offset in offsets {
             out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
         out.extend_from_slice(
-            format!("trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
         );
         out
     }
@@ -590,13 +643,18 @@ pub(crate) mod tests {
         assert_eq!(kind("a.pdf"), Some(Kind::Pdf));
         assert_eq!(kind("a.html"), Some(Kind::Html));
         assert_eq!(kind("a.HTM"), Some(Kind::Html));
-        for name in ["a.doc", "a.xls", "a.ppt", "a.rtf", "a.zip", "a.png", "a.jpg", "a.jpeg"] {
+        for name in [
+            "a.doc", "a.xls", "a.ppt", "a.rtf", "a.zip", "a.png", "a.jpg", "a.jpeg",
+        ] {
             assert_eq!(kind(name), Some(Kind::NameOnly), "{name}");
         }
         for name in ["a.exe", "a.bat", "a.ps1", "a.js", "a.lnk", "a.dll", "noext"] {
             assert_eq!(kind(name), None, "{name}");
         }
-        assert_eq!(extract_bytes(b"anything", Kind::NameOnly), Extracted::name_only());
+        assert_eq!(
+            extract_bytes(b"anything", Kind::NameOnly),
+            Extracted::name_only()
+        );
     }
 
     // [IDX-005]
@@ -620,47 +678,103 @@ pub(crate) mod tests {
     // [IDX-005]
     #[test]
     fn unreadable_files_are_searched_by_name_only() {
-        assert!(extract_bytes(b"not a zip", Kind::Docx).name_only, "壊れた Word");
-        assert!(extract_bytes(b"%PDF-1.4 broken", Kind::Pdf).name_only, "壊れた PDF");
+        assert!(
+            extract_bytes(b"not a zip", Kind::Docx).name_only,
+            "壊れた Word"
+        );
+        assert!(
+            extract_bytes(b"%PDF-1.4 broken", Kind::Pdf).name_only,
+            "壊れた PDF"
+        );
         // 文字を含まない PDF（画像だけのものと同じく、取り出せる文字がない）
-        assert!(extract_bytes(&pdf_of("", "t"), Kind::Pdf).name_only, "文字のない PDF");
+        assert!(
+            extract_bytes(&pdf_of("", "t"), Kind::Pdf).name_only,
+            "文字のない PDF"
+        );
         // パスワード付きの Office の文書は zip ではない（OLE の形式）
-        assert!(extract_bytes(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], Kind::Xlsx).name_only);
+        assert!(
+            extract_bytes(
+                &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+                Kind::Xlsx
+            )
+            .name_only
+        );
         // 暗号化した PDF
-        let encrypted = String::from_utf8_lossy(&pdf_of("secret", "t"))
-            .replace("/Info 6 0 R", "/Info 6 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O (x) /U (y) /P -4 >>");
-        assert!(extract_bytes(encrypted.as_bytes(), Kind::Pdf).name_only, "パスワード付きの PDF");
+        let encrypted = String::from_utf8_lossy(&pdf_of("secret", "t")).replace(
+            "/Info 6 0 R",
+            "/Info 6 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O (x) /U (y) /P -4 >>",
+        );
+        assert!(
+            extract_bytes(encrypted.as_bytes(), Kind::Pdf).name_only,
+            "パスワード付きの PDF"
+        );
     }
 
     // [IDX-004][IDX-006]
     #[test]
     fn office_pdf_and_html_contents_and_titles() {
-        let word = extract_bytes(&docx_of("経費精算のマニュアル", "申請は月末まで"), Kind::Docx);
-        assert_eq!(word.title.as_deref(), Some("経費精算のマニュアル"), "Word の最初の見出し");
+        let word = extract_bytes(
+            &docx_of("経費精算のマニュアル", "申請は月末まで"),
+            Kind::Docx,
+        );
+        assert_eq!(
+            word.title.as_deref(),
+            Some("経費精算のマニュアル"),
+            "Word の最初の見出し"
+        );
         assert!(word.body.contains("申請は月末まで & 続き"), "{}", word.body);
         assert!(!word.name_only);
 
         let sheet = zip_of(&[
-            ("xl/sharedStrings.xml", r#"<sst><si><t>交通費</t></si><si><r><t>宿泊</t></r><r><t>費</t></r></si></sst>"#),
-            ("xl/worksheets/sheet1.xml", r#"<worksheet><c t="inlineStr"><is><t>出張の上限</t></is></c></worksheet>"#),
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst><si><t>交通費</t></si><si><r><t>宿泊</t></r><r><t>費</t></r></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><c t="inlineStr"><is><t>出張の上限</t></is></c></worksheet>"#,
+            ),
         ]);
         let excel = extract_bytes(&sheet, Kind::Xlsx);
-        assert_eq!(excel.title, None, "Excel は題名を持たない（ファイル名を使う）");
-        assert!(excel.body.contains("交通費") && excel.body.contains("宿泊費") && excel.body.contains("出張の上限"), "{}", excel.body);
+        assert_eq!(
+            excel.title, None,
+            "Excel は題名を持たない（ファイル名を使う）"
+        );
+        assert!(
+            excel.body.contains("交通費")
+                && excel.body.contains("宿泊費")
+                && excel.body.contains("出張の上限"),
+            "{}",
+            excel.body
+        );
 
         let slide = |title: &str, text: &str| {
-            format!(r#"<p:sld><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{title}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:sld>"#)
+            format!(
+                r#"<p:sld><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{title}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:sld>"#
+            )
         };
         let deck = zip_of(&[
             ("ppt/slides/slide2.xml", &slide("2 枚目", "予算の内訳")),
             ("ppt/slides/slide1.xml", &slide("新製品の発表", "日程")),
         ]);
         let ppt = extract_bytes(&deck, Kind::Pptx);
-        assert_eq!(ppt.title.as_deref(), Some("新製品の発表"), "1 枚目のタイトル");
-        assert!(ppt.body.find("日程").unwrap() < ppt.body.find("予算の内訳").unwrap(), "スライドの順: {}", ppt.body);
+        assert_eq!(
+            ppt.title.as_deref(),
+            Some("新製品の発表"),
+            "1 枚目のタイトル"
+        );
+        assert!(
+            ppt.body.find("日程").unwrap() < ppt.body.find("予算の内訳").unwrap(),
+            "スライドの順: {}",
+            ppt.body
+        );
 
         let pdf = extract_bytes(&pdf_of("Expense policy", "Travel Guide"), Kind::Pdf);
-        assert_eq!(pdf.title.as_deref(), Some("Travel Guide"), "PDF の文書のプロパティの題名");
+        assert_eq!(
+            pdf.title.as_deref(),
+            Some("Travel Guide"),
+            "PDF の文書のプロパティの題名"
+        );
         assert!(pdf.body.contains("Expense policy"), "{}", pdf.body);
 
         let html = "<html><head><title>社内 Wiki &amp; 手順</title><style>p{}</style><script>var x=1</script></head><body><p>VPN の&nbsp;設定</p></body></html>";
@@ -670,8 +784,14 @@ pub(crate) mod tests {
 
         // 60 文字を超える題名は使わない
         let long = "長".repeat(61);
-        assert_eq!(extract_bytes(&docx_of(&long, "本文"), Kind::Docx).title, None);
-        assert_eq!(extract_bytes(&docx_of(&"長".repeat(60), "本文"), Kind::Docx).title, Some("長".repeat(60)));
+        assert_eq!(
+            extract_bytes(&docx_of(&long, "本文"), Kind::Docx).title,
+            None
+        );
+        assert_eq!(
+            extract_bytes(&docx_of(&"長".repeat(60), "本文"), Kind::Docx).title,
+            Some("長".repeat(60))
+        );
     }
 
     // [IDX-004]
@@ -692,7 +812,10 @@ pub(crate) mod tests {
                 <c r="E1" t="inlineStr"><is><t>出張</t><rPh><t>シュッチョウ</t></rPh></is></c>
                 </row></sheetData></worksheet>"#,
             ),
-            ("xl/worksheets/sheet2.xml", r#"<x:worksheet xmlns:x="x"><x:c t="inlineStr"><x:is><x:t>宿泊</x:t></x:is></x:c></x:worksheet>"#),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<x:worksheet xmlns:x="x"><x:c t="inlineStr"><x:is><x:t>宿泊</x:t></x:is></x:c></x:worksheet>"#,
+            ),
         ]);
         let body = extract_bytes(&sheet, Kind::Xlsx).body;
         for text in ["経費", "精算", "125000", "経費の上限", "出張", "宿泊"] {
@@ -701,7 +824,10 @@ pub(crate) mod tests {
         for text in ["ケイヒ", "セイサン", "シュッチョウ", "の上限\"", "A1&"] {
             assert!(!body.contains(text), "{text} は入れない: {body}");
         }
-        assert!(!body.lines().any(|line| line == "0" || line == "1"), "共有の文字列の番号と真偽値は入れない: {body}");
+        assert!(
+            !body.lines().any(|line| line == "0" || line == "1"),
+            "共有の文字列の番号と真偽値は入れない: {body}"
+        );
     }
 
     // [IDX-006]
@@ -714,7 +840,11 @@ pub(crate) mod tests {
             <w:p><w:pPr><w:pStyle w:val="2"/></w:pPr><w:r><w:t>見出し 2</w:t></w:r></w:p>
             </w:body></w:document>"#,
         )]);
-        assert_eq!(extract_bytes(&style0, Kind::Docx).title.as_deref(), Some("見出し 2"), "スタイル 0 は見出しではない");
+        assert_eq!(
+            extract_bytes(&style0, Kind::Docx).title.as_deref(),
+            Some("見出し 2"),
+            "スタイル 0 は見出しではない"
+        );
 
         let prefixed = zip_of(&[(
             "word/document.xml",
@@ -732,19 +862,45 @@ pub(crate) mod tests {
     #[test]
     fn word_outline_level_9_is_body_text_and_nested_paragraphs_are_separate() {
         let document = |paragraphs: &str| {
-            zip_of(&[("word/document.xml", &format!(r#"<w:document xmlns:w="w"><w:body>{paragraphs}</w:body></w:document>"#))])
+            zip_of(&[(
+                "word/document.xml",
+                &format!(r#"<w:document xmlns:w="w"><w:body>{paragraphs}</w:body></w:document>"#),
+            )])
         };
-        let level = |n: u8, text: &str| format!(r#"<w:p><w:pPr><w:outlineLvl w:val="{n}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#);
-        let word = extract_bytes(&document(&format!("{}{}", level(9, "本文のレベル"), level(8, "見出し 9"))), Kind::Docx);
-        assert_eq!(word.title.as_deref(), Some("見出し 9"), "レベル 9 は本文、8（見出し 9）は見出し");
+        let level = |n: u8, text: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="{n}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let word = extract_bytes(
+            &document(&format!(
+                "{}{}",
+                level(9, "本文のレベル"),
+                level(8, "見出し 9")
+            )),
+            Kind::Docx,
+        );
+        assert_eq!(
+            word.title.as_deref(),
+            Some("見出し 9"),
+            "レベル 9 は本文、8（見出し 9）は見出し"
+        );
 
         // 本文の段落の中のテキストボックスに、見出しの段落がある
         let nested = r#"<w:p><w:r><w:t>前半</w:t></w:r><w:r><w:pict><w:txbxContent>
             <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>箱の見出し</w:t></w:r></w:p>
             </w:txbxContent></w:pict></w:r><w:r><w:t>後半</w:t></w:r></w:p>"#;
         let word = extract_bytes(&document(nested), Kind::Docx);
-        assert_eq!(word.title.as_deref(), Some("箱の見出し"), "外の段落の見出しにしない");
-        assert!(word.body.contains("前半後半"), "外の段落の文字は消えない: {}", word.body);
+        assert_eq!(
+            word.title.as_deref(),
+            Some("箱の見出し"),
+            "外の段落の見出しにしない"
+        );
+        assert!(
+            word.body.contains("前半後半"),
+            "外の段落の文字は消えない: {}",
+            word.body
+        );
         assert!(word.body.contains("箱の見出し"), "{}", word.body);
     }
 

@@ -16,11 +16,13 @@ use tauri::Manager;
 use wiremock::ResponseTemplate;
 
 use super::super::fixture::{
-    companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY, WAIT,
+    companion_response, companion_response_text, wait_until, Harness, ANTHROPIC_KEY, OPENAI_KEY,
+    WAIT,
 };
 use crate::companion::CompanionState;
 use crate::recording::{
-    pause_recording, stop_by_user, transcript_for_test, RecorderState, RecordingState, StopReason, EVENT_SEGMENT,
+    pause_recording, stop_by_user, transcript_for_test, RecorderState, RecordingState, StopReason,
+    EVENT_SEGMENT,
 };
 
 const REQUEST: &str = "経費精算の手順を教えてください。";
@@ -299,21 +301,28 @@ fn companion_reuses_the_client_until_the_model_or_api_key_changes() {
 
     let h = Harness::new();
     let model = h.settings().companion_model;
-    h.fixture.api.companion_reply(|_| companion_response(json!({ "requested": false })));
+    h.fixture
+        .api
+        .companion_reply(|_| companion_response(json!({ "requested": false })));
     let note = h.note("会議の相棒の設定", "");
     h.record_until_transcribed(&note);
     let recorder = h.app.state::<RecorderState>();
     let send_and_get_client = |count| {
         utter(&h, Speaker::Them, REQUEST);
-        wait_until("判定のリクエスト", || (judgements(&h) == count).then_some(()));
-        tauri::async_runtime::block_on(recorder.with_companion(|live| {
-            live.unwrap().initialized_client_for_test()
-        }))
+        wait_until("判定のリクエスト", || {
+            (judgements(&h) == count).then_some(())
+        });
+        tauri::async_runtime::block_on(
+            recorder.with_companion(|live| live.unwrap().initialized_client_for_test()),
+        )
         .unwrap()
     };
     let first = send_and_get_client(1);
     h.save_settings(|settings| settings.capture_system_audio = false);
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }),
+    );
     let second = send_and_get_client(2);
     assert!(Arc::ptr_eq(&first, &second));
 
@@ -321,7 +330,10 @@ fn companion_reuses_the_client_until_the_model_or_api_key_changes() {
     let third = send_and_get_client(3);
     assert!(!Arc::ptr_eq(&second, &third));
 
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": NEW_KEY }));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": NEW_KEY }),
+    );
     let fourth = send_and_get_client(4);
     assert!(!Arc::ptr_eq(&third, &fourth));
 
@@ -362,24 +374,39 @@ fn companion_stops_sending_when_the_api_key_is_deleted_during_recording() {
         }
     });
     utter(&h, Speaker::Them, REQUEST);
-    wait_until("判定のリクエスト", || (judgements(&h) == 1).then_some(()));
+    wait_until("判定のリクエスト", || {
+        (judgements(&h) == 1).then_some(())
+    });
 
-    let status = h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    let status = h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": "" }),
+    );
     let removed_at = Instant::now();
     assert_eq!(status["anthropic"], false);
     assert_eq!(view(&h, &note)["live"]["status"], "apiKey");
     let transcriptions = h.transcriptions().len();
     let question = "経費精算の申請書はどこですか？";
     utter(&h, Speaker::Me, question);
-    assert!(h.segments(&note).iter().any(|segment| segment["text"] == question));
-    wait_until("判定の応答の待ち時間を過ぎても文字起こしが続く", || {
-        (removed_at.elapsed() >= delay && h.transcriptions().len() > transcriptions).then_some(())
-    });
+    assert!(h
+        .segments(&note)
+        .iter()
+        .any(|segment| segment["text"] == question));
+    wait_until(
+        "判定の応答の待ち時間を過ぎても文字起こしが続く",
+        || {
+            (removed_at.elapsed() >= delay && h.transcriptions().len() > transcriptions)
+                .then_some(())
+        },
+    );
     assert_eq!(h.recording_state(), "recording");
     assert_eq!(view(&h, &note)["live"]["badges"], json!([]));
     let requests = h.requests("/anthropic/v1/messages");
     assert_eq!(requests.len(), 1, "キーの削除後は選択も判定も送らない");
-    assert_eq!(requests[0].headers["x-api-key"].to_str().unwrap(), ANTHROPIC_KEY);
+    assert_eq!(
+        requests[0].headers["x-api-key"].to_str().unwrap(),
+        ANTHROPIC_KEY
+    );
     h.ok("stop_recording", json!({}));
 }
 
@@ -420,14 +447,22 @@ fn enabling_companion_notifies_the_index_status_at_acceptance() {
         let accepted = off["revision"].as_u64().unwrap() + 1;
         h.save_settings(|settings| settings.companion = true);
         // 作業用のスレッドが最初に送る通知は、受け付け時よりも番号が大きい。
-        assert!(events().iter().any(|s| s["revision"] == accepted && s["state"] == "building"));
+        assert!(events()
+            .iter()
+            .any(|s| s["revision"] == accepted && s["state"] == "building"));
         wait_until("作成完了の通知", || {
-            events().iter().any(|s| s["state"] == "ready" && s["revision"].as_u64().unwrap() > accepted).then_some(())
+            events()
+                .iter()
+                .any(|s| s["state"] == "ready" && s["revision"].as_u64().unwrap() > accepted)
+                .then_some(())
         });
 
         h.clear_events();
         h.save_settings(|settings| settings.companion_notes = !settings.companion_notes);
-        assert!(events().is_empty(), "ノートの設定だけを変えても、資料の索引の状態を通知しない");
+        assert!(
+            events().is_empty(),
+            "ノートの設定だけを変えても、資料の索引の状態を通知しない"
+        );
     }
 }
 
@@ -452,7 +487,9 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     let mut settings = h.settings();
     settings.companion = false;
     let off = h.spawn("save_settings", json!({ "settings": settings }));
-    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    wait_until("相棒をオフにした設定の保存", || {
+        (!h.settings().companion).then_some(())
+    });
     settings.companion = true;
     let on = h.spawn("save_settings", json!({ "settings": settings }));
 
@@ -460,11 +497,20 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     let transcript = std::thread::spawn(move || {
         tauri::async_runtime::block_on(transcript_for_test(&app, Speaker::Me, TEXT));
     });
-    wait_until("索引の終了を待つ間の発言の保存と通知", || {
-        h.events(EVENT_SEGMENT).iter().any(|segment| segment["text"] == TEXT).then_some(())
-    });
+    wait_until(
+        "索引の終了を待つ間の発言の保存と通知",
+        || {
+            h.events(EVENT_SEGMENT)
+                .iter()
+                .any(|segment| segment["text"] == TEXT)
+                .then_some(())
+        },
+    );
     transcript.join().unwrap();
-    assert!(h.segments(&note).iter().any(|segment| segment["text"] == TEXT));
+    assert!(h
+        .segments(&note)
+        .iter()
+        .any(|segment| segment["text"] == TEXT));
     assert!(!off.is_finished());
 
     drop(release_search);
@@ -472,9 +518,10 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     assert_eq!(off.join().unwrap().unwrap()["companion"], false);
     assert_eq!(on.join().unwrap().unwrap()["companion"], true);
     assert!(h.settings().companion);
-    wait_until("最後に保存した設定でノートの索引を作成した状態", || {
-        (indexer.search(&terms, None, 2).1.len() == 2).then_some(())
-    });
+    wait_until(
+        "最後に保存した設定でノートの索引を作成した状態",
+        || (indexer.search(&terms, None, 2).1.len() == 2).then_some(()),
+    );
 }
 
 // [TRY-004][SET-002]
@@ -495,7 +542,9 @@ fn tray_click_during_search_wait_is_saved_before_quit() {
     let save = tauri::async_runtime::spawn(async move {
         crate::commands::save_settings(app.clone(), app.state(), settings).await
     });
-    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    wait_until("相棒をオフにした設定の保存", || {
+        (!h.settings().companion).then_some(())
+    });
     assert!(h.state().settings_save.try_lock().is_err());
     item.set_checked(false).unwrap();
     on_tray_menu(h.app.handle(), "auto-record");
@@ -514,7 +563,10 @@ fn tray_click_during_search_wait_is_saved_before_quit() {
         quit.await;
         assert!(!h.settings().auto_record_meetings);
         assert!(!item.is_checked().unwrap());
-        assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+        assert_eq!(
+            h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+            false
+        );
         save.await.unwrap().unwrap();
     });
     search.join().unwrap();
@@ -546,7 +598,9 @@ fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker(
     let save = runtime.spawn(async move {
         crate::commands::save_settings(app.clone(), app.state(), settings).await
     });
-    wait_until("相棒をオフにした設定の保存", || (!h.settings().companion).then_some(()));
+    wait_until("相棒をオフにした設定の保存", || {
+        (!h.settings().companion).then_some(())
+    });
 
     let app = h.app.handle().clone();
     let (completed, result) = mpsc::channel();
@@ -790,7 +844,10 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     let off_note = h.note("相棒オフ", "");
     h.ok("start_recording", json!({ "noteId": off_note }));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
-    assert!(h.app.get_webview_window(crate::companion::COMPANION_LABEL).is_none());
+    assert!(h
+        .app
+        .get_webview_window(crate::companion::COMPANION_LABEL)
+        .is_none());
     h.ok("stop_recording", json!({}));
 
     // 相棒をオンに戻して手動録音を始めると帯で開く
@@ -804,7 +861,10 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     let initial = h.ok("get_companion_window_state", json!({}));
     assert_eq!(initial["mode"], "pill");
     assert_eq!(initial["found"], json!([]));
-    assert!(h.app.get_webview_window(crate::companion::COMPANION_LABEL).is_some());
+    assert!(h
+        .app
+        .get_webview_window(crate::companion::COMPANION_LABEL)
+        .is_some());
 
     // 1 件目が見つかり自動展開する
     h.fixture.api.companion_reply(|body| {
@@ -823,13 +883,22 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
 
     // 詳細・ノートを開くの検証
     assert_eq!(
-        h.ok("open_companion_detail", json!({ "noteId": note, "segmentId": seg1 })),
+        h.ok(
+            "open_companion_detail",
+            json!({ "noteId": note, "segmentId": seg1 })
+        ),
         Value::Null
     );
     let detail_events = h.events("open-companion-detail");
-    assert_eq!(detail_events.last(), Some(&json!({ "noteId": note, "segmentId": seg1 })));
+    assert_eq!(
+        detail_events.last(),
+        Some(&json!({ "noteId": note, "segmentId": seg1 }))
+    );
     assert!(h
-        .call("open_companion_note_in_main", json!({ "noteId": note, "segmentId": seg1 }))
+        .call(
+            "open_companion_note_in_main",
+            json!({ "noteId": note, "segmentId": seg1 })
+        )
         .is_err());
 
     // 畳んで閉じたあとに 2 件目（過去ノート）が見つかると、自動展開せず新着の帯で出す
@@ -856,7 +925,10 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     assert_eq!(pill_new["hasUnreadNew"], true);
     assert_eq!(pill_new["freshSegmentId"], seg2);
     assert_eq!(
-        h.ok("open_companion_note_in_main", json!({ "noteId": note, "segmentId": seg2 })),
+        h.ok(
+            "open_companion_note_in_main",
+            json!({ "noteId": note, "segmentId": seg2 })
+        ),
         Value::Null
     );
     assert_eq!(
@@ -875,15 +947,22 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
         "{state_logs:?}"
     );
     assert!(
-        state_logs.iter().any(|e| e["fields"]["state"] == "expanded" && e["fields"]["trigger"] == "found"),
+        state_logs
+            .iter()
+            .any(|e| e["fields"]["state"] == "expanded" && e["fields"]["trigger"] == "found"),
         "{state_logs:?}"
     );
     assert!(
-        state_logs.iter().any(|e| e["fields"]["state"] == "hidden" && e["fields"]["trigger"] == "userClose"),
+        state_logs
+            .iter()
+            .any(|e| e["fields"]["state"] == "hidden" && e["fields"]["trigger"] == "userClose"),
         "{state_logs:?}"
     );
     assert!(
-        state_logs.iter().any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "recordingStopped"),
+        state_logs
+            .iter()
+            .any(|e| e["fields"]["state"] == "closed"
+                && e["fields"]["trigger"] == "recordingStopped"),
         "{state_logs:?}"
     );
     let prot_logs = h.debug_log_events("companion.window.protection");
@@ -909,7 +988,10 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
         ("探した言葉", "交通費の上限"),
         ("資料のパス", file.to_str().unwrap()),
     ] {
-        assert!(!all_logs.contains(forbidden), "ログに本文が混入しています: {label}");
+        assert!(
+            !all_logs.contains(forbidden),
+            "ログに本文が混入しています: {label}"
+        );
     }
 }
 
@@ -919,45 +1001,69 @@ fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     let h = Harness::new();
 
     // Anthropic API キーが無いときはウィンドウを出さない
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": "" }),
+    );
     let note1 = h.note("キー未設定", "");
     h.ok("start_recording", json!({ "noteId": note1 }));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
     h.ok("stop_recording", json!({}));
 
     // キーを入れて録音開始 → マイク異常（録音失敗による停止）で閉じる
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }),
+    );
     let note2 = h.note("録音失敗で終了", "");
     h.ok("start_recording", json!({ "noteId": note2 }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
-    tauri::async_runtime::block_on(crate::recording::stop_now(h.app.handle(), StopReason::DeviceLost));
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
+    tauri::async_runtime::block_on(crate::recording::stop_now(
+        h.app.handle(),
+        StopReason::DeviceLost,
+    ));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
 
     // 録音中にアプリ終了処理に入ると閉じる
     let note3 = h.note("アプリ終了", "");
     h.ok("start_recording", json!({ "noteId": note3 }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
     tauri::async_runtime::block_on(crate::background::prepare_quit(h.app.handle()));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
     let state_logs = h.debug_log_events("companion.window.state");
     assert!(
-        state_logs.iter().any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "appQuit"),
+        state_logs
+            .iter()
+            .any(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "appQuit"),
         "{state_logs:?}"
     );
 }
 
 // [CMP-046][CMP-052][LOG-012]
 #[test]
-fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error() {
+fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error(
+) {
     let h = Harness::new();
     let (_dir, _file) = folder(&h);
     let note = h.note("各閉じる経路の確認", "");
 
     h.ok("start_recording", json!({ "noteId": note }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
 
     // 利用者が手動で広げる（userExpand）→ OS 側から閉じられたときは hidden になり windowClosed を記録する
-    assert_eq!(h.ok("expand_companion_window", json!({}))["mode"], "expanded");
+    assert_eq!(
+        h.ok("expand_companion_window", json!({}))["mode"],
+        "expanded"
+    );
     crate::companion::window::on_window_close_requested(h.app.handle());
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
     crate::companion::window::on_window_destroyed(h.app.handle());
@@ -966,11 +1072,17 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     // 録音の一時停止で閉じ、再開で戻る（paused・companionResumed）
     let note2 = h.note("一時停止と設定とキーの確認", "");
     h.ok("start_recording", json!({ "noteId": note2 }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
     h.ok("pause_recording", json!({}));
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
     h.ok("resume_recording", json!({}));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
 
     // 実行中の検索がある状態で設定をオフにすると閉じ、オフ前の遅延応答でも再び開かない（disabled）
     h.fixture.api.companion_reply(|body| {
@@ -982,7 +1094,9 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
         }
     });
     utter(&h, Speaker::Them, REQUEST);
-    wait_until("選択が始まった状態", || (selections(&h) == 1).then_some(()));
+    wait_until("選択が始まった状態", || {
+        (selections(&h) == 1).then_some(())
+    });
     // 相棒の検索のタスクは、終わるまで Claude のクライアントの設定を参照する。参照の数で、タスクの終了を知る
     let recorder = h.app.state::<RecorderState>();
     let client = tauri::async_runtime::block_on(
@@ -1003,15 +1117,27 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
 
     // 設定をオンに戻すと再表示する（companionResumed）
     h.save_settings(|s| s.companion = true);
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
     // 相棒のオフ時に消去されたフォルダの索引が再作成されるのを待ってから以降の検索へ進む
     wait_folder_index(&h, 1);
 
     // 録音中に API キーを削除すると閉じ、入れ直すと再表示する（missingApiKey・companionResumed）
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": "" }));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": "" }),
+    );
     assert_eq!(h.ok("get_companion_window_state", json!({})), Value::Null);
-    h.ok("set_api_key", json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    h.ok(
+        "set_api_key",
+        json!({ "provider": "anthropic", "value": ANTHROPIC_KEY }),
+    );
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
     h.ok("stop_recording", json!({}));
 
     // 判定（401）と選択（403）の認証エラーでウィンドウを閉じ、authError を記録する
@@ -1019,7 +1145,10 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
         let auth_note = h.note(&format!("認証エラー {status}"), "");
         h.ok("start_recording", json!({ "noteId": auth_note }));
         h.clear_events();
-        assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+        assert_eq!(
+            h.ok("get_companion_window_state", json!({}))["mode"],
+            "pill"
+        );
         let target = format!("認証確認{status}");
         h.fixture.api.companion_reply(move |body| {
             if status == 403 && body["max_tokens"] == JUDGE_MAX_TOKENS {
@@ -1059,7 +1188,10 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
         .iter()
         .filter(|e| e["fields"]["state"] == "closed" && e["fields"]["trigger"] == "authError")
         .count();
-    assert_eq!(auth_closes, 2, "401 と 403 の両方で authError の閉じる記録が出る");
+    assert_eq!(
+        auth_closes, 2,
+        "401 と 403 の両方で authError の閉じる記録が出る"
+    );
 }
 
 // [CMP-010][CMP-046][CMP-048][CMP-049][LOG-012]
@@ -1078,7 +1210,10 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
             _ => companion_response(json!({ "requested": false })),
         });
     h.ok("start_recording", json!({ "noteId": zero_note }));
-    assert_eq!(h.ok("get_companion_window_state", json!({}))["mode"], "pill");
+    assert_eq!(
+        h.ok("get_companion_window_state", json!({}))["mode"],
+        "pill"
+    );
     for i in 0..100 {
         utter(&h, Speaker::Me, &format!("手順の資料 {i} はどこですか？"));
     }
@@ -1112,8 +1247,10 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
         } else {
             let idx = select_n.fetch_add(1, Ordering::Relaxed);
             if idx == 39 {
-                companion_response(json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }))
-                    .set_delay(Duration::from_millis(200))
+                companion_response(
+                    json!({ "choice": 1, "passage": PASSAGE, "clues": ["経費精算"] }),
+                )
+                .set_delay(Duration::from_millis(200))
             } else {
                 companion_response(json!({ "choice": 0, "passage": "", "clues": [] }))
             }
@@ -1124,7 +1261,9 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
         utter(&h, Speaker::Me, &format!("単独の資料 {i} はどこですか？"));
     }
     wait_until("39 回目までの選択完了", || {
-        let badges = view(&h, &fortieth_note)["live"]["badges"].as_array()?.clone();
+        let badges = view(&h, &fortieth_note)["live"]["badges"]
+            .as_array()?
+            .clone();
         (badges.len() == 39 && badges.iter().all(|b| b["state"] == "notFound")).then_some(())
     });
     utter(&h, Speaker::Them, "40 回目の資料はどこですか？");
@@ -1164,7 +1303,9 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
         utter(&h, Speaker::Me, &format!("並行の資料 {i} はどこですか？"));
     }
     wait_until("38 回目までの選択完了", || {
-        let badges = view(&h, &concurrent_note)["live"]["badges"].as_array()?.clone();
+        let badges = view(&h, &concurrent_note)["live"]["badges"]
+            .as_array()?
+            .clone();
         (badges.len() == 38 && badges.iter().all(|b| b["state"] == "notFound")).then_some(())
     });
 

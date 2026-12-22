@@ -14,7 +14,9 @@ use kiroscribe_core::recorder::{
     RecorderSink, RecordingErrorKind, RecordingErrorReport, TranscriptObservation,
     TranscriptionAttemptFailure, TranscriptionAttemptSuccess,
 };
-use kiroscribe_core::recording_check::{CheckAction, RecordingCheck, RecordingTime, Signals, Silence};
+use kiroscribe_core::recording_check::{
+    CheckAction, RecordingCheck, RecordingTime, Signals, Silence,
+};
 use kiroscribe_core::secrets::{require_api_key, require_transcription_api_key, Provider};
 use kiroscribe_core::session::{RecordingSession, SessionOptions};
 use kiroscribe_core::time::{now_ms, Moment};
@@ -225,12 +227,11 @@ pub enum Answer<T> {
 }
 
 impl RecorderState {
-    pub(crate) async fn with_companion<T>(
-        &self,
-        f: impl FnOnce(Option<&LiveCompanion>) -> T,
-    ) -> T {
+    pub(crate) async fn with_companion<T>(&self, f: impl FnOnce(Option<&LiveCompanion>) -> T) -> T {
         let active = self.active.lock().await;
-        f(active.as_ref().map(|recording| recording.companion.as_ref()))
+        f(active
+            .as_ref()
+            .map(|recording| recording.companion.as_ref()))
     }
 
     /// 録音中（または仕上げ中）のノート ID。
@@ -340,7 +341,10 @@ impl RecorderState {
         on_kept: impl FnOnce(Option<MeetingApp>),
     ) -> Answer<()> {
         let mut active = self.active.lock().await;
-        match active.as_mut().filter(|recording| recording.asks(note_id, deadline)) {
+        match active
+            .as_mut()
+            .filter(|recording| recording.asks(note_id, deadline))
+        {
             Some(recording) => {
                 let elapsed = recording.time.elapsed_ms(Moment::now());
                 recording.check.keep(elapsed);
@@ -354,10 +358,17 @@ impl RecorderState {
     }
 
     /// 確認に「止める」と答えた。その確認をいま出している録音なら、取り出して返す（仕上げは [`finish_stop`] で行う）。
-    pub(crate) async fn take_for_answer(&self, note_id: &str, deadline: i64) -> Answer<TakenRecording> {
+    pub(crate) async fn take_for_answer(
+        &self,
+        note_id: &str,
+        deadline: i64,
+    ) -> Answer<TakenRecording> {
         let mut answer = {
             let mut active = self.active.lock().await;
-            if active.as_ref().is_some_and(|recording| recording.asks(note_id, deadline)) {
+            if active
+                .as_ref()
+                .is_some_and(|recording| recording.asks(note_id, deadline))
+            {
                 if let Some(taken) = self.take(&mut active, StopReason::CheckStop) {
                     Answer::Applied(taken)
                 } else {
@@ -398,7 +409,11 @@ impl RecorderState {
 
     /// 録音を取り出し、仕上げ中にする（録音のロックを持ったまま呼ぶ。録音中でも仕上げ中でもない間ができないように）。
     /// 相棒のウィンドウの同期は、呼び出し側でロックを外したあとに [`TakenRecording::sync_companion_window`] で行う。
-    fn take(&self, active: &mut Option<ActiveRecording>, reason: StopReason) -> Option<TakenRecording> {
+    fn take(
+        &self,
+        active: &mut Option<ActiveRecording>,
+        reason: StopReason,
+    ) -> Option<TakenRecording> {
         let recording = active.take()?;
         let companion_stop = Some(recording.companion.stop_locked());
         let mut finishing = self.finishing.lock().unwrap();
@@ -420,7 +435,9 @@ impl RecorderState {
     }
 
     fn busy_with(&self, active: &Option<ActiveRecording>, note_id: &str) -> bool {
-        active.as_ref().is_some_and(|recording| recording.note_id == note_id)
+        active
+            .as_ref()
+            .is_some_and(|recording| recording.note_id == note_id)
             || self
                 .finishing
                 .lock()
@@ -578,7 +595,10 @@ impl RecorderSink for TauriSink {
     fn on_transcript(&self, speaker: Speaker, started_at: i64, ended_at: i64, text: String) {
         let state = self.app.state::<AppState>();
         let saved = self.companion.save_segment(|| {
-            let segment = state.db().add_segment(&self.note_id, speaker, started_at, ended_at, &text)?;
+            let segment =
+                state
+                    .db()
+                    .add_segment(&self.note_id, speaker, started_at, ended_at, &text)?;
             let _ = self.app.emit(EVENT_SEGMENT, &segment);
             Ok(segment)
         });
@@ -601,7 +621,10 @@ impl RecorderSink for TauriSink {
     }
 
     fn on_error(&self, message: String) {
-        self.on_error_reported(message, RecordingErrorReport::new(RecordingErrorKind::Other));
+        self.on_error_reported(
+            message,
+            RecordingErrorReport::new(RecordingErrorKind::Other),
+        );
     }
 
     fn on_error_reported(&self, message: String, report: RecordingErrorReport) {
@@ -759,7 +782,10 @@ fn emit_status_event(app: &AppHandle, status: &RecordingStatus) {
     // イベントの受信処理が遅れても、送信時点でのロックの保持を検査する。
     #[cfg(all(test, feature = "e2e"))]
     if let Some(probe) = app.try_state::<StatusLockProbe>() {
-        let _ = probe.inner().0.send(app.state::<RecorderState>().active_locked_for_test());
+        let _ = probe
+            .inner()
+            .0
+            .send(app.state::<RecorderState>().active_locked_for_test());
     }
 }
 
@@ -789,12 +815,17 @@ pub fn list_segments(state: State<'_, AppState>, note_id: String) -> CmdResult<V
 }
 
 #[tauri::command]
-pub fn list_transcript_breaks(state: State<'_, AppState>, note_id: String) -> CmdResult<Vec<TranscriptBreak>> {
+pub fn list_transcript_breaks(
+    state: State<'_, AppState>,
+    note_id: String,
+) -> CmdResult<Vec<TranscriptBreak>> {
     Ok(state.db().list_breaks(&note_id)?)
 }
 
 #[tauri::command]
-pub async fn get_recording_status(recorder: State<'_, RecorderState>) -> CmdResult<RecordingStatus> {
+pub async fn get_recording_status(
+    recorder: State<'_, RecorderState>,
+) -> CmdResult<RecordingStatus> {
     Ok(recorder.status().await)
 }
 
@@ -910,13 +941,14 @@ async fn start_inner(
             command: err.into(),
             op: RecordingStartOp::LoadSettings,
         })?;
-    let api_key = require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(
-        |err| StartFailure {
-            diagnostic: ErrorDiagnostic::from_core(&err),
-            command: err.into(),
-            op: RecordingStartOp::LoadApiKey,
-        },
-    )?;
+    let api_key =
+        require_transcription_api_key(state.secrets.as_ref(), &settings).map_err(|err| {
+            StartFailure {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+                command: err.into(),
+                op: RecordingStartOp::LoadApiKey,
+            }
+        })?;
     let transcriber = Arc::new(
         OpenAiTranscriber::from_settings(&settings, &api_key).map_err(|err| StartFailure {
             diagnostic: ErrorDiagnostic::from_core(&err),
@@ -928,7 +960,9 @@ async fn start_inner(
     let silence = Arc::new(Mutex::new(Silence::new(Moment::now())));
     let auth_error = Arc::new(Mutex::new(None));
     let companion = Arc::new(LiveCompanion::new(
-        app.clone(), note_id.clone(), &settings,
+        app.clone(),
+        note_id.clone(),
+        &settings,
         require_api_key(state.secrets.as_ref(), Provider::Anthropic).ok(),
     ));
     let sink = Arc::new(TauriSink {
@@ -1019,10 +1053,7 @@ async fn start_inner(
         finishing.generation = finishing.generation.wrapping_add(1);
     }
     if auto.is_none() {
-        crate::meeting_watch::cancel_deferred_start(
-            app,
-            DeferCancelReason::ManualRecordingStarted,
-        );
+        crate::meeting_watch::cancel_deferred_start(app, DeferCancelReason::ManualRecordingStarted);
     }
     *active = Some(recording);
     emit_status(app, &status);
@@ -1065,7 +1096,10 @@ pub async fn pause_recording(
     let status = recording.status_for_event(Moment::now());
     emit_status(&app, &status);
     drop(active);
-    companion_handle.sync_window(companion_snapshot, crate::companion::window::SyncCause::Pause);
+    companion_handle.sync_window(
+        companion_snapshot,
+        crate::companion::window::SyncCause::Pause,
+    );
     Ok(status)
 }
 
@@ -1240,7 +1274,11 @@ fn should_show_auth_error_popup(app: &AppHandle, reason: StopReason) -> bool {
 /// 録音を止め、残りの文字起こしが終わるまで待つ。録音していなければ `None`。
 /// `only_note` を渡したときは、そのノートの録音だけを止める（その間に始まった別のノートの録音には触れない）。
 /// `reason` は `recording.stopping` に書く。止め方は理由で変えない。
-pub async fn stop_active(app: &AppHandle, only_note: Option<&str>, reason: StopReason) -> Option<Stopped> {
+pub async fn stop_active(
+    app: &AppHandle,
+    only_note: Option<&str>,
+    reason: StopReason,
+) -> Option<Stopped> {
     stop_active_with(app, only_note, reason, |_| {}).await
 }
 
@@ -1491,10 +1529,12 @@ pub(crate) async fn stop_now_with_timeout(
             }
         }
         Ok(None) | Err(false) => StopOutcome::Idle,
-        Err(true) => match tokio::time::timeout_at(deadline, recorder.wait_until_finished()).await {
-            Ok(()) => StopOutcome::Completed,
-            Err(_) => StopOutcome::TimedOut,
-        },
+        Err(true) => {
+            match tokio::time::timeout_at(deadline, recorder.wait_until_finished()).await {
+                Ok(()) => StopOutcome::Completed,
+                Err(_) => StopOutcome::TimedOut,
+            }
+        }
     }
 }
 
@@ -1510,7 +1550,10 @@ pub async fn stop_by_user(app: &AppHandle, reason: StopReason) -> RecordingStatu
 }
 
 #[tauri::command]
-pub async fn stop_recording(app: AppHandle, webview: tauri::Webview<Runtime>) -> CmdResult<RecordingStatus> {
+pub async fn stop_recording(
+    app: AppHandle,
+    webview: tauri::Webview<Runtime>,
+) -> CmdResult<RecordingStatus> {
     Ok(stop_by_user(&app, StopReason::from_label(webview.label())).await)
 }
 

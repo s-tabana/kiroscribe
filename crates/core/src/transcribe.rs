@@ -187,11 +187,10 @@ impl OpenAiTranscriber {
                 message: api_error_message(&body),
             });
         }
-        let parsed: TranscriptionResponse = serde_json::from_str(&body).map_err(|_| {
-            CoreError::InvalidResponse {
+        let parsed: TranscriptionResponse =
+            serde_json::from_str(&body).map_err(|_| CoreError::InvalidResponse {
                 service: self.provider.service_name(),
-            }
-        })?;
+            })?;
         Ok(parsed.text)
     }
 }
@@ -466,8 +465,16 @@ mod tests {
     async fn server_with_probe(route: &str) -> MockServer {
         let server = MockServer::start().await;
         let client = reqwest::Client::new();
-        client.post(format!("{}/probe", server.uri())).send().await.unwrap();
-        client.get(format!("{}{route}", server.uri())).send().await.unwrap();
+        client
+            .post(format!("{}/probe", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        client
+            .get(format!("{}{route}", server.uri()))
+            .send()
+            .await
+            .unwrap();
         server
     }
 
@@ -500,7 +507,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let t = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri());
+        let t =
+            OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&server.uri());
         assert_eq!(Transcribe::language(&t), "ja");
         let text = t
             .transcribe(b"RIFFfake".to_vec(), Some("前回の続き".into()))
@@ -589,8 +597,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let t =
-            OpenAiTranscriber::new("bad", "gpt-transcribe", "ja").with_base_url(&server.uri());
+        let t = OpenAiTranscriber::new("bad", "gpt-transcribe", "ja").with_base_url(&server.uri());
         let err = t.transcribe(vec![0; 4], None).await.unwrap_err();
         match err {
             CoreError::Api {
@@ -774,12 +781,25 @@ mod tests {
         let or_ja = OpenAiTranscriber::openrouter("sk-or-test", "openai/gpt-transcribe", "ja")
             .with_base_url(&base);
         assert_eq!(or_ja.provider(), TranscriptionProvider::OpenRouter);
-        assert_eq!(or_ja.transcribe(b"RIFFfake".to_vec(), Some("文脈".into())).await.unwrap(), "こんにちは");
+        assert_eq!(
+            or_ja
+                .transcribe(b"RIFFfake".to_vec(), Some("文脈".into()))
+                .await
+                .unwrap(),
+            "こんにちは"
+        );
 
         // 2. OpenRouter（自動判定）: language も languages[] も送らない
-        let or_auto = OpenAiTranscriber::openrouter("sk-or-test", "openai/whisper-large-v3", "auto")
-            .with_base_url(&base);
-        assert_eq!(or_auto.transcribe(b"RIFFfake".to_vec(), None).await.unwrap(), "こんにちは");
+        let or_auto =
+            OpenAiTranscriber::openrouter("sk-or-test", "openai/whisper-large-v3", "auto")
+                .with_base_url(&base);
+        assert_eq!(
+            or_auto
+                .transcribe(b"RIFFfake".to_vec(), None)
+                .await
+                .unwrap(),
+            "こんにちは"
+        );
 
         // 3. その他（言語指定あり）: /audio/transcriptions 付き URL を正規化して language を 1 件だけ送る
         let custom_en = OpenAiTranscriber::custom(
@@ -792,7 +812,11 @@ mod tests {
         assert_eq!(custom_en.provider(), TranscriptionProvider::Custom);
         assert_eq!(custom_en.base_url(), "https://api.example.com/v1");
         assert_eq!(
-            custom_en.with_base_url(&base).transcribe(b"RIFFfake".to_vec(), None).await.unwrap(),
+            custom_en
+                .with_base_url(&base)
+                .transcribe(b"RIFFfake".to_vec(), None)
+                .await
+                .unwrap(),
             "こんにちは"
         );
 
@@ -805,13 +829,22 @@ mod tests {
         )
         .unwrap()
         .with_base_url(&base);
-        assert_eq!(custom_auto.transcribe(b"RIFFfake".to_vec(), None).await.unwrap(), "こんにちは");
+        assert_eq!(
+            custom_auto
+                .transcribe(b"RIFFfake".to_vec(), None)
+                .await
+                .unwrap(),
+            "こんにちは"
+        );
 
         let requests = requests::expect_posts(&server, V1_ROUTE).await;
         assert_eq!(requests.len(), 4);
 
         let body0 = String::from_utf8_lossy(&requests[0].body);
-        assert_eq!(requests[0].headers.get("authorization").unwrap(), "Bearer sk-or-test");
+        assert_eq!(
+            requests[0].headers.get("authorization").unwrap(),
+            "Bearer sk-or-test"
+        );
         assert!(body0.contains("openai/gpt-transcribe"));
         assert_eq!(form_field_count(&body0, "language"), 1);
         assert_eq!(form_field_count(&body0, "languages[]"), 0);
@@ -823,7 +856,10 @@ mod tests {
         assert_eq!(form_field_count(&body1, "languages[]"), 0);
 
         let body2 = String::from_utf8_lossy(&requests[2].body);
-        assert_eq!(requests[2].headers.get("authorization").unwrap(), "Bearer sk-custom-test");
+        assert_eq!(
+            requests[2].headers.get("authorization").unwrap(),
+            "Bearer sk-custom-test"
+        );
         assert!(body2.contains("whisper-large-v3"));
         assert_eq!(form_field_count(&body2, "language"), 1);
         assert_eq!(form_field_count(&body2, "languages[]"), 0);
@@ -847,17 +883,34 @@ mod tests {
             .transcribe(b"RIFFfake".to_vec(), None)
             .await
             .unwrap_err();
-        assert!(err_or.to_string().starts_with("OpenRouter の API キーが正しくないか、権限がありません（HTTP 401"), "{err_or}");
-        assert_eq!(err_or.diagnostic().service, Some(crate::error::ServiceName::Openrouter));
+        assert!(
+            err_or
+                .to_string()
+                .starts_with("OpenRouter の API キーが正しくないか、権限がありません（HTTP 401"),
+            "{err_or}"
+        );
+        assert_eq!(
+            err_or.diagnostic().service,
+            Some(crate::error::ServiceName::Openrouter)
+        );
 
-        let err_custom = OpenAiTranscriber::custom("https://api.example.com/v1", "sk-bad", "m", "ja")
-            .unwrap()
-            .with_base_url(&err_server.uri())
-            .transcribe(b"RIFFfake".to_vec(), None)
-            .await
-            .unwrap_err();
-        assert!(err_custom.to_string().starts_with("OpenAI 互換 API の API キーが正しくないか、権限がありません（HTTP 401"), "{err_custom}");
-        assert_eq!(err_custom.diagnostic().service, Some(crate::error::ServiceName::Custom));
+        let err_custom =
+            OpenAiTranscriber::custom("https://api.example.com/v1", "sk-bad", "m", "ja")
+                .unwrap()
+                .with_base_url(&err_server.uri())
+                .transcribe(b"RIFFfake".to_vec(), None)
+                .await
+                .unwrap_err();
+        assert!(
+            err_custom.to_string().starts_with(
+                "OpenAI 互換 API の API キーが正しくないか、権限がありません（HTTP 401"
+            ),
+            "{err_custom}"
+        );
+        assert_eq!(
+            err_custom.diagnostic().service,
+            Some(crate::error::ServiceName::Custom)
+        );
     }
 
     // [SEC-004][TRN-008]
@@ -866,7 +919,9 @@ mod tests {
         let target = MockServer::start().await;
         Mock::given(method("POST"))
             .and(requests::is_app)
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "漏えい"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "漏えい"})),
+            )
             .mount(&target)
             .await;
 
@@ -876,8 +931,10 @@ mod tests {
                 .and(requests::is_app)
                 .and(path("/audio/transcriptions"))
                 .respond_with(
-                    ResponseTemplate::new(status)
-                        .insert_header("location", format!("{}/audio/transcriptions", target.uri())),
+                    ResponseTemplate::new(status).insert_header(
+                        "location",
+                        format!("{}/audio/transcriptions", target.uri()),
+                    ),
                 )
                 .expect(1)
                 .mount(&source)
@@ -907,7 +964,8 @@ mod tests {
         use crate::error::{ErrorDiagnostic, ErrorKind, ServiceName};
         use crate::retry::{is_retryable, retry_async, RetryPolicy};
 
-        let html_body = "<html><title>secret-gateway.internal</title><body>sk-secret-body-token</body></html>";
+        let html_body =
+            "<html><title>secret-gateway.internal</title><body>sk-secret-body-token</body></html>";
         let missing_text_body = r#"{"ok":true,"host":"secret-gateway.internal"}"#;
 
         let cases = [
@@ -973,7 +1031,12 @@ mod tests {
                 .unwrap_err();
 
                 assert!(!is_retryable(&err), "{provider:?}");
-                assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 1);
+                assert_eq!(
+                    requests::expect_posts(&server, "/audio/transcriptions")
+                        .await
+                        .len(),
+                    1
+                );
 
                 let message = err.to_string();
                 assert_eq!(message, expected_message, "{provider:?}");

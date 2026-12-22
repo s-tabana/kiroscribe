@@ -40,7 +40,14 @@ impl Plan {
     }
 
     pub fn new(fault: Fault, first: usize, length: usize) -> Self {
-        Self { fault, first, length, calls: 0, failed: Vec::new(), failed_counts: BTreeSet::new() }
+        Self {
+            fault,
+            first,
+            length,
+            calls: 0,
+            failed: Vec::new(),
+            failed_counts: BTreeSet::new(),
+        }
     }
 
     pub fn failed_at(site: &str) -> bool {
@@ -83,13 +90,20 @@ pub(super) fn write(site: &'static str) -> rusqlite::Result<()> {
             Fault::ReadOnly => ffi::SQLITE_READONLY,
             _ => return Ok(()),
         };
-        if plan.fail(site) { Err(error(code)) } else { Ok(()) }
+        if plan.fail(site) {
+            Err(error(code))
+        } else {
+            Ok(())
+        }
     })
 }
 
 pub(super) fn read(site: &'static str) -> rusqlite::Result<()> {
     ACTIVE.with_borrow_mut(|active| {
-        if active.as_mut().is_some_and(|p| p.fault == Fault::Read && p.fail(site)) {
+        if active
+            .as_mut()
+            .is_some_and(|p| p.fault == Fault::Read && p.fail(site))
+        {
             return Err(error(ffi::SQLITE_IOERR_READ));
         }
         Ok(())
@@ -98,7 +112,9 @@ pub(super) fn read(site: &'static str) -> rusqlite::Result<()> {
 
 pub(super) fn count(folder: &Path) -> rusqlite::Result<()> {
     ACTIVE.with_borrow_mut(|active| {
-        let Some(plan) = active.as_mut().filter(|p| p.fault == Fault::Count) else { return Ok(()) };
+        let Some(plan) = active.as_mut().filter(|p| p.fault == Fault::Count) else {
+            return Ok(());
+        };
         if plan.fail("count_folder_excluding") {
             plan.failed_counts.insert(folder.to_owned());
             return Err(error(ffi::SQLITE_IOERR_READ));
@@ -110,7 +126,10 @@ pub(super) fn count(folder: &Path) -> rusqlite::Result<()> {
 
 pub(super) fn open_folder() -> std::io::Result<()> {
     ACTIVE.with_borrow_mut(|active| {
-        if active.as_mut().is_some_and(|p| p.fault == Fault::OpenFolder && p.fail("Root::open")) {
+        if active
+            .as_mut()
+            .is_some_and(|p| p.fault == Fault::OpenFolder && p.fail("Root::open"))
+        {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         Ok(())

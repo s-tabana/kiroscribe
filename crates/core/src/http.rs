@@ -99,7 +99,10 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("init failed"));
         assert!(!shared.is_initialized());
-        assert!(shared.get_or_init().is_ok(), "失敗のあとは次回に初期化をやり直す");
+        assert!(
+            shared.get_or_init().is_ok(),
+            "失敗のあとは次回に初期化をやり直す"
+        );
         assert!(shared.is_initialized());
     }
 
@@ -109,7 +112,10 @@ mod tests {
         let second = first.clone();
         assert!(!second.is_initialized());
         assert!(first.get_or_init().is_ok());
-        assert!(second.is_initialized(), "複製した保持器は同じ初期化済みクライアントを共有する");
+        assert!(
+            second.is_initialized(),
+            "複製した保持器は同じ初期化済みクライアントを共有する"
+        );
     }
 
     #[test]

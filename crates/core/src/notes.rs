@@ -46,10 +46,12 @@ pub struct NotePatch {
 const PREVIEW_CHARS: usize = 60;
 
 fn strip_markers(line: &str) -> &str {
-    line.trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '・' | '>') || c.is_whitespace())
-        .trim_start_matches("[ ] ")
-        .trim_start_matches("[x] ")
-        .trim_end()
+    line.trim_start_matches(|c: char| {
+        matches!(c, '#' | '-' | '*' | '・' | '>') || c.is_whitespace()
+    })
+    .trim_start_matches("[ ] ")
+    .trim_start_matches("[x] ")
+    .trim_end()
 }
 
 /// 一覧に出す 1 行。見出しより本文の最初の行を優先し、記号（見出し・箇条書き）は外す。
@@ -95,7 +97,13 @@ impl Database {
         self.conn().execute(
             "INSERT INTO notes (id, title, user_notes, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![note.id, note.title, note.user_notes, note.created_at, note.updated_at],
+            params![
+                note.id,
+                note.title,
+                note.user_notes,
+                note.created_at,
+                note.updated_at
+            ],
         )?;
         Ok(note)
     }
@@ -125,7 +133,9 @@ impl Database {
                 title: row.get("title")?,
                 preview: make_preview(source),
                 // 中身のない議事録は「議事録なし」として扱う
-                has_enhanced: enhanced.as_deref().is_some_and(|text| !text.trim().is_empty()),
+                has_enhanced: enhanced
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty()),
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
             })
@@ -157,21 +167,31 @@ impl Database {
         })?;
         for row in rows {
             let (id, title, user_notes, enhanced) = row?;
-            if contains(&title) || contains(&user_notes) || enhanced.as_deref().is_some_and(contains) {
+            if contains(&title)
+                || contains(&user_notes)
+                || enhanced.as_deref().is_some_and(contains)
+            {
                 matched.insert(id.clone());
             }
             ordered.push(id);
         }
 
-        let mut segments = self.conn().prepare("SELECT note_id, text FROM transcript_segments")?;
-        let rows = segments.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut segments = self
+            .conn()
+            .prepare("SELECT note_id, text FROM transcript_segments")?;
+        let rows = segments.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
             let (note_id, text) = row?;
             if !matched.contains(&note_id) && contains(&text) {
                 matched.insert(note_id);
             }
         }
-        Ok(ordered.into_iter().filter(|id| matched.contains(id)).collect())
+        Ok(ordered
+            .into_iter()
+            .filter(|id| matched.contains(id))
+            .collect())
     }
 
     pub fn update_note(&self, id: &str, patch: &NotePatch) -> Result<Note> {
@@ -240,7 +260,9 @@ impl Database {
     }
 
     pub fn delete_note(&self, id: &str) -> Result<()> {
-        let affected = self.conn().execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        let affected = self
+            .conn()
+            .execute("DELETE FROM notes WHERE id = ?1", [id])?;
         if affected == 0 {
             return Err(CoreError::NoteNotFound(id.to_string()));
         }
@@ -311,7 +333,10 @@ mod tests {
         let note = db.create_note().unwrap();
         let future = note.updated_at + 60_000;
         db.conn()
-            .execute("UPDATE notes SET updated_at = ?1 WHERE id = ?2", params![future, note.id])
+            .execute(
+                "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+                params![future, note.id],
+            )
             .unwrap();
         let saved = db.update_note(&note.id, &NotePatch::default()).unwrap();
         let minutes = db.save_enhanced_notes(&note.id, "決定事項", None).unwrap();

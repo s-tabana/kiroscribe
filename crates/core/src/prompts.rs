@@ -44,7 +44,9 @@ fn local_time(ms: i64) -> String {
 impl MeetingContext<'_> {
     fn speaker_name(&self, speaker: Speaker) -> String {
         match speaker {
-            Speaker::Me if !self.my_name.trim().is_empty() => format!("自分（{}）", self.my_name.trim()),
+            Speaker::Me if !self.my_name.trim().is_empty() => {
+                format!("自分（{}）", self.my_name.trim())
+            }
             other => other.label().to_string(),
         }
     }
@@ -60,7 +62,14 @@ impl MeetingContext<'_> {
     fn lines(&self, segments: &[Segment]) -> Vec<String> {
         segments
             .iter()
-            .map(|s| format!("[{}] {}: {}", local_time(s.started_at), self.speaker_name(s.speaker), s.text))
+            .map(|s| {
+                format!(
+                    "[{}] {}: {}",
+                    local_time(s.started_at),
+                    self.speaker_name(s.speaker),
+                    s.text
+                )
+            })
             .collect()
     }
 
@@ -73,7 +82,10 @@ impl MeetingContext<'_> {
         }
         let mut out = Vec::new();
         for round in rounds {
-            out.push(format!("--- {} ---", round_label(round.number, &local_time(round.started_at))));
+            out.push(format!(
+                "--- {} ---",
+                round_label(round.number, &local_time(round.started_at))
+            ));
             out.extend(self.lines(round.segments));
         }
         out.join("\n")
@@ -136,12 +148,20 @@ pub fn enhance_user_message(ctx: &MeetingContext<'_>) -> Result<String> {
             "メモも文字起こしもないため、議事録を作れません。メモを書くか録音してから試してください".into(),
         ));
     }
-    let mut message = format!("{}\n\n上の会議の議事録を作成してください。", ctx.meeting_block(false));
+    let mut message = format!(
+        "{}\n\n上の会議の議事録を作成してください。",
+        ctx.meeting_block(false)
+    );
     let rounds = ctx.rounds();
     if rounds.len() >= 2 {
         let headings = rounds
             .iter()
-            .map(|round| format!("## {}", round_label(round.number, &local_time(round.started_at))))
+            .map(|round| {
+                format!(
+                    "## {}",
+                    round_label(round.number, &local_time(round.started_at))
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         message.push_str(&format!(
@@ -305,7 +325,9 @@ mod tests {
         // 区切りのないノートは、今までどおり（回の見出しも、節の指示もない）
         let plain = MeetingContext { breaks: &[], ..ctx };
         assert!(!plain.transcript_text().contains("---"));
-        assert!(!enhance_user_message(&plain).unwrap().contains("回に分けて録音"));
+        assert!(!enhance_user_message(&plain)
+            .unwrap()
+            .contains("回に分けて録音"));
     }
 
     // [MIN-021]
@@ -324,7 +346,9 @@ mod tests {
             my_name: "",
         };
         assert!(!ctx.transcript_text().contains("---"));
-        assert!(!enhance_user_message(&ctx).unwrap().contains("回に分けて録音"));
+        assert!(!enhance_user_message(&ctx)
+            .unwrap()
+            .contains("回に分けて録音"));
     }
 
     // [MIN-006]
@@ -334,7 +358,13 @@ mod tests {
             split_title("\n# 予算会議\n\n## 決定事項\n- A"),
             (Some("予算会議".into()), "## 決定事項\n- A".into())
         );
-        assert_eq!(split_title("## 決定事項\n- A"), (None, "## 決定事項\n- A".into()));
-        assert_eq!(split_title("# 題名だけ"), (Some("題名だけ".into()), "".into()));
+        assert_eq!(
+            split_title("## 決定事項\n- A"),
+            (None, "## 決定事項\n- A".into())
+        );
+        assert_eq!(
+            split_title("# 題名だけ"),
+            (Some("題名だけ".into()), "".into())
+        );
     }
 }

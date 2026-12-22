@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kiroscribe_core::debug_log::{
-    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause, UpdateFailureKind,
-    UpdatePostponeReason,
+    ActiveWorkKind, AutoDecisionReason, ExitReason, LogEvent, UpdateFailureCause,
+    UpdateFailureKind, UpdatePostponeReason,
 };
 use kiroscribe_core::error::{extract_os_error, IoErrorKind};
 use kiroscribe_core::help::trim_release_body;
@@ -236,7 +236,12 @@ impl<U: Clone> Tracker<U> {
     }
 
     /// インストール中や、後から始めた確認の結果を記録済みの場合は、現在の状態だけを返す。
-    fn record_check(&mut self, check_id: u64, found: Option<(AvailableUpdate, U)>, now_ms: i64) -> CheckOutcome {
+    fn record_check(
+        &mut self,
+        check_id: u64,
+        found: Option<(AvailableUpdate, U)>,
+        now_ms: i64,
+    ) -> CheckOutcome {
         let recorded = !self.installing() && check_id > self.last_recorded_check;
         if recorded {
             self.last_recorded_check = check_id;
@@ -263,7 +268,10 @@ impl<U: Clone> Tracker<U> {
                 }
             }
         }
-        CheckOutcome { status: self.status(), recorded }
+        CheckOutcome {
+            status: self.status(),
+            recorded,
+        }
     }
 
     /// 自動のダウンロードを始める。設定がオンで、まだダウンロードしていない更新があるときだけ、その更新を返す。
@@ -340,7 +348,10 @@ impl<U: Clone> Tracker<U> {
         if self.installing() {
             return Err(MSG_IN_PROGRESS.to_string());
         }
-        let update = self.pending.clone().ok_or_else(|| MSG_NO_UPDATE.to_string())?;
+        let update = self
+            .pending
+            .clone()
+            .ok_or_else(|| MSG_NO_UPDATE.to_string())?;
         self.set_phase(match self.package {
             Some(_) => UpdatePhase::Installing,
             None => UpdatePhase::Downloading,
@@ -356,7 +367,11 @@ impl<U: Clone> Tracker<U> {
     }
 
     /// ダウンロードの進み具合を足す。画面へ知らせるほど進んだとき（1% ごと）だけ状態を返す。
-    pub fn add_progress(&mut self, chunk_bytes: u64, total_bytes: Option<u64>) -> Option<UpdateStatus> {
+    pub fn add_progress(
+        &mut self,
+        chunk_bytes: u64,
+        total_bytes: Option<u64>,
+    ) -> Option<UpdateStatus> {
         if self.status.phase != UpdatePhase::Downloading {
             return None;
         }
@@ -406,7 +421,9 @@ impl UpdateState {
     }
 
     fn lock(&self) -> MutexGuard<'_, Tracker<Update>> {
-        self.tracker.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -483,7 +500,12 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<CheckOutcome> {
         let mut tracker = state.lock();
         match tracker.begin_check(now_ms()) {
             Some(id) => id,
-            None => return Ok(CheckOutcome { status: tracker.status(), recorded: false }),
+            None => {
+                return Ok(CheckOutcome {
+                    status: tracker.status(),
+                    recorded: false,
+                })
+            }
         }
     };
     let current = app.package_info().version.to_string();
@@ -605,9 +627,22 @@ pub(crate) async fn auto_install_input(app: &AppHandle) -> (AutoInstallInput, Op
     let (version, auto_update, version_skipped, auto_failed, downloading, downloaded) = {
         let state = app.state::<UpdateState>();
         let tracker = state.lock();
-        let version = tracker.status().available.as_ref().map(|update| update.version.clone());
-        let version_skipped = version.as_deref().is_some_and(|version| tracker.skips_version(version));
-        (version, tracker.auto_update(), version_skipped, tracker.auto_failed(), tracker.downloading(), tracker.downloaded())
+        let version = tracker
+            .status()
+            .available
+            .as_ref()
+            .map(|update| update.version.clone());
+        let version_skipped = version
+            .as_deref()
+            .is_some_and(|version| tracker.skips_version(version));
+        (
+            version,
+            tracker.auto_update(),
+            version_skipped,
+            tracker.auto_failed(),
+            tracker.downloading(),
+            tracker.downloaded(),
+        )
     };
     let input = AutoInstallInput {
         has_update: version.is_some(),
@@ -632,7 +667,10 @@ fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<
     }
     let version_key = version.unwrap_or("").to_string();
     let state = app.state::<UpdateState>();
-    let mut last = state.last_decision.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = state
+        .last_decision
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if *last == Some((decision.reason, version_key.clone())) {
         return;
     }
@@ -703,7 +741,12 @@ pub(crate) async fn auto_update_step(app: &AppHandle) {
             to: update.version.clone(),
         },
     );
-    mark_auto_restart(&app.state::<AppState>().db(), &current_version, &update.version, now_ms());
+    mark_auto_restart(
+        &app.state::<AppState>().db(),
+        &current_version,
+        &update.version,
+        now_ms(),
+    );
     // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
     if let Err(err) = update.install(package.as_slice()) {
         handle_install_failure(app, Restart::Auto, &err);
@@ -810,7 +853,12 @@ fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_
         clear_restart_markers(&db);
         crate::lifecycle::restore_running_state(app, &db);
     }
-    log_failure(app, UpdateFailureStage::Install, Some(restart == Restart::Auto), err);
+    log_failure(
+        app,
+        UpdateFailureStage::Install,
+        Some(restart == Restart::Auto),
+        err,
+    );
     #[cfg(windows)]
     {
         background::set_tray_visible(app, true);
@@ -830,7 +878,8 @@ pub fn take_restart(db: &Database, current_version: &str, now_ms: i64) -> Option
     let auto = db.get_value(AUTO_RESTART_MARKER_KEY).ok().flatten();
     clear_restart_markers(db);
 
-    if let Some(marker) = auto.and_then(|raw| serde_json::from_str::<AutoRestartMarker>(&raw).ok()) {
+    if let Some(marker) = auto.and_then(|raw| serde_json::from_str::<AutoRestartMarker>(&raw).ok())
+    {
         if marker.from == current_version {
             let _ = db.set_value(AUTO_SKIP_KEY, &marker.to);
         } else {
@@ -906,7 +955,11 @@ async fn download(app: &AppHandle, update: &Update) -> tauri_plugin_updater::Res
     Ok(Arc::new(bytes))
 }
 
-async fn download_and_install(app: &AppHandle, update: &Update, package: Option<Package>) -> CmdResult<()> {
+async fn download_and_install(
+    app: &AppHandle,
+    update: &Update,
+    package: Option<Package>,
+) -> CmdResult<()> {
     let state = app.state::<UpdateState>();
     let package = match package {
         Some(package) => package,
@@ -1047,9 +1100,12 @@ pub(crate) fn classify_updater_error(
         Error::PreviousAppNotRestored(_) => {
             (UpdateFailureCause::PreviousAppNotRestored, None, None, None)
         }
-        Error::BinaryNotFoundInArchive => {
-            (UpdateFailureCause::BinaryNotFoundInArchive, None, None, None)
-        }
+        Error::BinaryNotFoundInArchive => (
+            UpdateFailureCause::BinaryNotFoundInArchive,
+            None,
+            None,
+            None,
+        ),
         Error::TempDirNotFound => (UpdateFailureCause::TempDirNotFound, None, None, None),
         Error::AuthenticationFailed => (UpdateFailureCause::AuthenticationFailed, None, None, None),
         Error::DebInstallFailed => (UpdateFailureCause::DebInstallFailed, None, None, None),
@@ -1209,7 +1265,9 @@ mod tests {
     fn downloaded() -> Tracker<&'static str> {
         let mut tracker = Tracker::new(true, None);
         tracker.check_now(found("0.3.0"), 1_000);
-        tracker.begin_background_download().expect("ダウンロードを始める");
+        tracker
+            .begin_background_download()
+            .expect("ダウンロードを始める");
         tracker.finish_background_download(package());
         tracker
     }
@@ -1353,27 +1411,48 @@ mod tests {
     #[test]
     fn with_auto_update_on_a_found_update_is_downloaded_and_kept_until_it_can_be_installed() {
         let mut tracker = Tracker::<&str>::new(true, None);
-        assert_eq!(tracker.begin_background_download(), None, "更新が見つかっていなければ何もしない");
+        assert_eq!(
+            tracker.begin_background_download(),
+            None,
+            "更新が見つかっていなければ何もしない"
+        );
 
         tracker.check_now(found("0.3.0"), 1_000);
         assert!(tracker.auto_update());
-        assert!(!tracker.downloaded(), "ダウンロードが済むまではインストールしない");
+        assert!(
+            !tracker.downloaded(),
+            "ダウンロードが済むまではインストールしない"
+        );
         assert_eq!(tracker.begin_auto_install(), None);
 
         assert_eq!(tracker.begin_background_download(), Some("更新の本体"));
         assert_eq!(tracker.status().phase, UpdatePhase::Downloading);
-        assert_eq!(tracker.begin_background_download(), None, "同時に 2 つはダウンロードしない");
+        assert_eq!(
+            tracker.begin_background_download(),
+            None,
+            "同時に 2 つはダウンロードしない"
+        );
         assert_eq!(tracker.begin_install(), Err(MSG_IN_PROGRESS.to_string()));
-        assert!(tracker.add_progress(500, Some(1_000)).is_some(), "進み具合は手動のときと同じに知らせる");
+        assert!(
+            tracker.add_progress(500, Some(1_000)).is_some(),
+            "進み具合は手動のときと同じに知らせる"
+        );
 
         let status = tracker.finish_background_download(package());
         assert_eq!(status.phase, UpdatePhase::Idle);
         assert!(status.ready);
         assert_eq!((status.downloaded_bytes, status.total_bytes), (0, None));
         assert!(tracker.downloaded());
-        assert_eq!(tracker.begin_background_download(), None, "ダウンロード済みなら繰り返さない");
+        assert_eq!(
+            tracker.begin_background_download(),
+            None,
+            "ダウンロード済みなら繰り返さない"
+        );
 
-        assert_eq!(tracker.begin_auto_install(), Some(("更新の本体", package())));
+        assert_eq!(
+            tracker.begin_auto_install(),
+            Some(("更新の本体", package()))
+        );
         assert_eq!(tracker.status().phase, UpdatePhase::Installing);
         assert_eq!(tracker.begin_auto_install(), None);
     }
@@ -1383,7 +1462,11 @@ mod tests {
     fn manual_install_uses_the_downloaded_package() {
         let mut tracker = downloaded();
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", Some(package()))));
-        assert_eq!(tracker.status().phase, UpdatePhase::Installing, "ダウンロードは飛ばす");
+        assert_eq!(
+            tracker.status().phase,
+            UpdatePhase::Installing,
+            "ダウンロードは飛ばす"
+        );
 
         // 録音が始まっていた等で中止しても、ファイルは持ったまま次の機会を待つ
         let status = tracker.abort_install();
@@ -1394,7 +1477,11 @@ mod tests {
         tracker.begin_install().unwrap();
         tracker.record_failure();
         assert!(!tracker.abort_install().ready);
-        assert_eq!(tracker.begin_background_download(), None, "失敗後の定期処理では再取得しない");
+        assert_eq!(
+            tracker.begin_background_download(),
+            None,
+            "失敗後の定期処理では再取得しない"
+        );
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
@@ -1402,11 +1489,19 @@ mod tests {
     #[test]
     fn turning_auto_update_off_stops_the_pending_install_without_a_restart() {
         let mut tracker = downloaded();
-        assert_eq!(tracker.set_auto_update(true), None, "変わらなければ何もしない");
+        assert_eq!(
+            tracker.set_auto_update(true),
+            None,
+            "変わらなければ何もしない"
+        );
 
         let status = tracker.set_auto_update(false).expect("オフにした");
         assert!(!status.ready);
-        assert_eq!(status.available, Some(available("0.3.0")), "更新があることは知らせ続ける");
+        assert_eq!(
+            status.available,
+            Some(available("0.3.0")),
+            "更新があることは知らせ続ける"
+        );
         assert!(!tracker.auto_update());
         assert!(!tracker.downloaded());
         assert_eq!(tracker.begin_auto_install(), None);
@@ -1434,7 +1529,11 @@ mod tests {
         assert_eq!(status.phase, UpdatePhase::Idle);
         assert!(!status.ready);
         assert_eq!(status.available, Some(available("0.3.0")));
-        assert_eq!(tracker.begin_background_download(), None, "すぐには繰り返さない");
+        assert_eq!(
+            tracker.begin_background_download(),
+            None,
+            "すぐには繰り返さない"
+        );
         // 利用者の操作では試せる
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
         tracker.abort_install();
@@ -1455,10 +1554,16 @@ mod tests {
     #[test]
     fn downloaded_package_is_kept_only_for_the_same_version() {
         let mut tracker = downloaded();
-        assert!(tracker.check_now(found("0.3.0"), 2_000).ready, "同じバージョンなら持ったまま");
+        assert!(
+            tracker.check_now(found("0.3.0"), 2_000).ready,
+            "同じバージョンなら持ったまま"
+        );
 
         let status = tracker.check_now(found("0.3.1"), 3_000);
-        assert!(!status.ready, "別のバージョンが出たら、前のファイルは使わない");
+        assert!(
+            !status.ready,
+            "別のバージョンが出たら、前のファイルは使わない"
+        );
         assert_eq!(tracker.begin_auto_install(), None);
         assert_eq!(tracker.begin_background_download(), Some("更新の本体"));
         tracker.finish_background_download(package());
@@ -1474,7 +1579,11 @@ mod tests {
         let mut tracker = Tracker::<&str>::new(true, Some("0.3.0".into()));
         tracker.check_now(found("0.3.0"), 1_000);
         assert_eq!(tracker.begin_background_download(), None);
-        assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)), "知らせと手動の更新はそのまま");
+        assert_eq!(
+            tracker.begin_install(),
+            Ok(("更新の本体", None)),
+            "知らせと手動の更新はそのまま"
+        );
         tracker.abort_install();
 
         // その次のバージョンは、また自動で入れる
@@ -1497,14 +1606,65 @@ mod tests {
             window_visible: Some(false),
             popup_open: false,
         };
-        assert!(quiet.decide().install, "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない");
+        assert!(
+            quiet.decide().install,
+            "設定がオンで、ダウンロード済みで、トレイに隠れていて、何もしていない"
+        );
 
-        assert!(!AutoInstallInput { auto_update: false, ..quiet }.decide().install, "設定がオフ");
-        assert!(!AutoInstallInput { downloaded: false, ..quiet }.decide().install, "ダウンロードがまだ");
-        assert!(!AutoInstallInput { recording: true, ..quiet }.decide().install, "録音中");
-        assert!(!AutoInstallInput { ai_busy: true, ..quiet }.decide().install, "AI の生成中");
-        assert!(!AutoInstallInput { window_visible: Some(true), ..quiet }.decide().install, "ウィンドウを表示中");
-        assert!(!AutoInstallInput { popup_open: true, ..quiet }.decide().install, "ポップアップを表示中");
+        assert!(
+            !AutoInstallInput {
+                auto_update: false,
+                ..quiet
+            }
+            .decide()
+            .install,
+            "設定がオフ"
+        );
+        assert!(
+            !AutoInstallInput {
+                downloaded: false,
+                ..quiet
+            }
+            .decide()
+            .install,
+            "ダウンロードがまだ"
+        );
+        assert!(
+            !AutoInstallInput {
+                recording: true,
+                ..quiet
+            }
+            .decide()
+            .install,
+            "録音中"
+        );
+        assert!(
+            !AutoInstallInput {
+                ai_busy: true,
+                ..quiet
+            }
+            .decide()
+            .install,
+            "AI の生成中"
+        );
+        assert!(
+            !AutoInstallInput {
+                window_visible: Some(true),
+                ..quiet
+            }
+            .decide()
+            .install,
+            "ウィンドウを表示中"
+        );
+        assert!(
+            !AutoInstallInput {
+                popup_open: true,
+                ..quiet
+            }
+            .decide()
+            .install,
+            "ポップアップを表示中"
+        );
 
         // 組み合わせをすべて確かめる: 1 つでも当てはまれば待つ
         for bits in 0..64_u8 {
@@ -1542,16 +1702,77 @@ mod tests {
         assert!(ready.decide().report);
 
         let cases = [
-            (AutoInstallInput { auto_update: false, ..ready }, "autoOff"),
-            (AutoInstallInput { version_skipped: true, ..ready }, "versionSkipped"),
-            (AutoInstallInput { auto_failed: true, ..ready }, "waitingAfterFailure"),
-            (AutoInstallInput { downloading: true, downloaded: false, ..ready }, "downloading"),
-            (AutoInstallInput { downloaded: false, ..ready }, "notDownloaded"),
-            (AutoInstallInput { recording: true, ..ready }, "recording"),
-            (AutoInstallInput { ai_busy: true, ..ready }, "aiBusy"),
-            (AutoInstallInput { window_visible: None, ..ready }, "windowUnknown"),
-            (AutoInstallInput { window_visible: Some(true), ..ready }, "windowVisible"),
-            (AutoInstallInput { popup_open: true, ..ready }, "popupOpen"),
+            (
+                AutoInstallInput {
+                    auto_update: false,
+                    ..ready
+                },
+                "autoOff",
+            ),
+            (
+                AutoInstallInput {
+                    version_skipped: true,
+                    ..ready
+                },
+                "versionSkipped",
+            ),
+            (
+                AutoInstallInput {
+                    auto_failed: true,
+                    ..ready
+                },
+                "waitingAfterFailure",
+            ),
+            (
+                AutoInstallInput {
+                    downloading: true,
+                    downloaded: false,
+                    ..ready
+                },
+                "downloading",
+            ),
+            (
+                AutoInstallInput {
+                    downloaded: false,
+                    ..ready
+                },
+                "notDownloaded",
+            ),
+            (
+                AutoInstallInput {
+                    recording: true,
+                    ..ready
+                },
+                "recording",
+            ),
+            (
+                AutoInstallInput {
+                    ai_busy: true,
+                    ..ready
+                },
+                "aiBusy",
+            ),
+            (
+                AutoInstallInput {
+                    window_visible: None,
+                    ..ready
+                },
+                "windowUnknown",
+            ),
+            (
+                AutoInstallInput {
+                    window_visible: Some(true),
+                    ..ready
+                },
+                "windowVisible",
+            ),
+            (
+                AutoInstallInput {
+                    popup_open: true,
+                    ..ready
+                },
+                "popupOpen",
+            ),
         ];
         for (input, reason) in cases {
             let decision = input.decide();
@@ -1561,16 +1782,31 @@ mod tests {
         }
 
         // 録音中かつウィンドウを表示中なら、先に録音中と分かる
-        let both = AutoInstallInput { recording: true, window_visible: Some(true), ..ready };
+        let both = AutoInstallInput {
+            recording: true,
+            window_visible: Some(true),
+            ..ready
+        };
         assert_eq!(both.decide().reason, "recording");
 
         // 新しい版が無いあいだは、ログに書かない
-        let idle = AutoInstallInput { has_update: false, downloaded: false, ..ready };
+        let idle = AutoInstallInput {
+            has_update: false,
+            downloaded: false,
+            ..ready
+        };
         assert!(!idle.decide().report);
         assert!(!idle.decide().install);
 
         // 判定できないウィンドウは、閉じて見えても入れない
-        assert!(!AutoInstallInput { window_visible: None, ..ready }.decide().install);
+        assert!(
+            !AutoInstallInput {
+                window_visible: None,
+                ..ready
+            }
+            .decide()
+            .install
+        );
     }
 
     // [UPD-022]
@@ -1597,7 +1833,10 @@ mod tests {
 
         // 失敗した確認（begin_check だけで結果が記録されない）のあとは 30 分後に試す
         assert!(tracker.begin_check(0).is_some());
-        assert!(!tracker.check_due(20_000), "手動確認後は起動の 20 秒後に再確認しない");
+        assert!(
+            !tracker.check_due(20_000),
+            "手動確認後は起動の 20 秒後に再確認しない"
+        );
         assert!(!tracker.check_due(29 * 60 * 1000));
         assert!(tracker.check_due(30 * 60 * 1000));
 
@@ -1643,7 +1882,11 @@ mod tests {
     fn download_progress_is_reported_once_per_percent() {
         let mut tracker = Tracker::<&str>::default();
         tracker.check_now(found("0.3.0"), 1_000);
-        assert_eq!(tracker.add_progress(10, Some(1_000)), None, "ダウンロード中でなければ数えない");
+        assert_eq!(
+            tracker.add_progress(10, Some(1_000)),
+            None,
+            "ダウンロード中でなければ数えない"
+        );
         tracker.begin_install().unwrap();
 
         let total = Some(10_000);
@@ -1678,7 +1921,9 @@ mod tests {
         tracker.check_now(found("0.3.0"), 1_000);
         tracker.begin_install().unwrap();
         assert_eq!(tracker.add_progress(PROGRESS_STEP_BYTES - 1, None), None);
-        let status = tracker.add_progress(1, Some(0)).expect("512KB ごとに知らせる");
+        let status = tracker
+            .add_progress(1, Some(0))
+            .expect("512KB ごとに知らせる");
         assert_eq!(status.total_bytes, None, "大きさ 0 は不明として扱う");
     }
 
@@ -1744,42 +1989,73 @@ mod tests {
                 "ready": false,
             })
         );
-        assert_eq!(serde_json::to_value(downloaded().status()).unwrap()["ready"], true);
+        assert_eq!(
+            serde_json::to_value(downloaded().status()).unwrap()["ready"],
+            true
+        );
     }
 
     // [UPD-006][UPD-010][UPD-015]
     #[test]
     fn check_errors_are_explained_in_japanese() {
         use tauri_plugin_updater::Error;
-        assert!(check_error_message(&Error::ReleaseNotFound).contains("まだリリースが公開されていない"));
+        assert!(
+            check_error_message(&Error::ReleaseNotFound).contains("まだリリースが公開されていない")
+        );
         for err in [
             Error::TargetNotFound("linux-x86_64".into()),
             Error::TargetsNotFound(vec!["windows-x86_64-nsis".into(), "windows-x86_64".into()]),
             Error::UnsupportedOs,
         ] {
-            assert_eq!(check_error_message(&err), "このパソコンの環境向けの更新は配布されていません");
+            assert_eq!(
+                check_error_message(&err),
+                "このパソコンの環境向けの更新は配布されていません"
+            );
         }
-        assert!(check_error_message(&Error::Network("timeout".into())).contains("インターネット接続"));
-        assert!(check_error_message(&Error::EmptyEndpoints).starts_with("更新を確認できませんでした: "));
+        assert!(
+            check_error_message(&Error::Network("timeout".into())).contains("インターネット接続")
+        );
+        assert!(
+            check_error_message(&Error::EmptyEndpoints).starts_with("更新を確認できませんでした: ")
+        );
 
-        assert!(install_error_message(&Error::MissingSignedVersion).contains("署名を確認できなかった"));
-        assert!(install_error_message(&Error::Network("503".into())).contains("ダウンロードできませんでした"));
-        assert!(install_error_message(&Error::InvalidUpdaterFormat).starts_with("更新をインストールできませんでした: "));
+        assert!(
+            install_error_message(&Error::MissingSignedVersion).contains("署名を確認できなかった")
+        );
+        assert!(install_error_message(&Error::Network("503".into()))
+            .contains("ダウンロードできませんでした"));
+        assert!(install_error_message(&Error::InvalidUpdaterFormat)
+            .starts_with("更新をインストールできませんでした: "));
     }
 
     // [UPD-013]
     #[test]
     fn manual_restart_marker_is_used_once_and_expires() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(take_restart(&db, "0.3.0", 1_000), None, "印がなければ通常の起動");
+        assert_eq!(
+            take_restart(&db, "0.3.0", 1_000),
+            None,
+            "印がなければ通常の起動"
+        );
 
         mark_restart(&db, 1_000);
-        assert_eq!(take_restart(&db, "0.3.0", 31_000), Some(Restart::Manual), "更新の直後の起動");
-        assert_eq!(take_restart(&db, "0.3.0", 32_000), None, "2 回目の起動では使わない");
+        assert_eq!(
+            take_restart(&db, "0.3.0", 31_000),
+            Some(Restart::Manual),
+            "更新の直後の起動"
+        );
+        assert_eq!(
+            take_restart(&db, "0.3.0", 32_000),
+            None,
+            "2 回目の起動では使わない"
+        );
 
         // インストールが途中で止まった等で残った古い印は無視して消す
         mark_restart(&db, 1_000);
-        assert_eq!(take_restart(&db, "0.3.0", 1_000 + RESTART_MARKER_TTL_MS + 1), None);
+        assert_eq!(
+            take_restart(&db, "0.3.0", 1_000 + RESTART_MARKER_TTL_MS + 1),
+            None
+        );
         assert_eq!(db.get_value(RESTART_MARKER_KEY).unwrap(), None);
 
         mark_restart(&db, 5_000);
@@ -1797,7 +2073,11 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         mark_auto_restart(&db, "0.3.0", "0.4.0", 1_000);
         assert_eq!(take_restart(&db, "0.4.0", 31_000), Some(Restart::Auto));
-        assert_eq!(take_restart(&db, "0.4.0", 32_000), None, "2 回目の起動では使わない");
+        assert_eq!(
+            take_restart(&db, "0.4.0", 32_000),
+            None,
+            "2 回目の起動では使わない"
+        );
         assert_eq!(auto_skip_version(&db), None);
 
         // 印は、あとから付けた方だけが残る
@@ -1831,9 +2111,10 @@ mod tests {
             Database::open_in_memory().unwrap(),
             Box::new(MemorySecretStore::default()),
         ));
-        let window = tauri::WebviewWindowBuilder::new(&app, background::MAIN_LABEL, Default::default())
-            .build()
-            .unwrap();
+        let window =
+            tauri::WebviewWindowBuilder::new(&app, background::MAIN_LABEL, Default::default())
+                .build()
+                .unwrap();
         let native_window = window.as_ref().window();
         let app_resource = app.resources_table().add(TestResource);
         let window_resource = native_window.resources_table().add(TestResource);
@@ -1900,7 +2181,11 @@ mod tests {
     fn automatic_update_leaves_a_notice_that_is_shown_once() {
         let db = Database::open_in_memory().unwrap();
         mark_auto_restart(&db, "0.3.0", "0.4.0", 1_000);
-        assert_eq!(take_notice(&db, "0.3.0"), None, "起動し直すまでは知らせない");
+        assert_eq!(
+            take_notice(&db, "0.3.0"),
+            None,
+            "起動し直すまでは知らせない"
+        );
 
         assert_eq!(take_restart(&db, "0.4.0", 31_000), Some(Restart::Auto));
         // ウィンドウを開かないまま起動し直しても残る
@@ -1910,7 +2195,10 @@ mod tests {
 
         // 起動し直されるのが遅れても（印が古くても）、更新したことは知らせる。ウィンドウは通常どおりに出す
         mark_auto_restart(&db, "0.4.0", "0.5.0", 1_000);
-        assert_eq!(take_restart(&db, "0.5.0", 1_000 + RESTART_MARKER_TTL_MS + 1), None);
+        assert_eq!(
+            take_restart(&db, "0.5.0", 1_000 + RESTART_MARKER_TTL_MS + 1),
+            None
+        );
         // その後さらに別のバージョンになっていたら、古い知らせは出さない
         assert_eq!(take_notice(&db, "0.6.0"), None);
         assert_eq!(take_notice(&db, "0.5.0"), None);
@@ -1922,9 +2210,17 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         mark_auto_restart(&db, "0.3.0", "0.4.0", 1_000);
         // 起動してみたら、バージョンが変わっていない（インストーラが失敗した等）
-        assert_eq!(take_restart(&db, "0.3.0", 31_000), None, "通常の起動として扱う");
+        assert_eq!(
+            take_restart(&db, "0.3.0", 31_000),
+            None,
+            "通常の起動として扱う"
+        );
         assert_eq!(auto_skip_version(&db).as_deref(), Some("0.4.0"));
-        assert_eq!(take_notice(&db, "0.3.0"), None, "更新していないので知らせない");
+        assert_eq!(
+            take_notice(&db, "0.3.0"),
+            None,
+            "更新していないので知らせない"
+        );
 
         // 壊れた印は無視する
         db.set_value(AUTO_RESTART_MARKER_KEY, "壊れた値").unwrap();
@@ -1942,7 +2238,10 @@ mod tests {
         for (message, status) in [
             ("Download request failed with status: 404 Not Found", 404u16),
             ("Download request failed with status: 403 Forbidden", 403),
-            ("Download request failed with status: 503 Service Unavailable", 503),
+            (
+                "Download request failed with status: 503 Service Unavailable",
+                503,
+            ),
         ] {
             let (kind, cause, code, io_kind, os_error) = classified(message);
             assert_eq!(kind, UpdateFailureKind::Network, "{message}");

@@ -13,10 +13,15 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 fn main() {
-    let seconds: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let seconds: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
     let host = cpal::default_host();
     let device = host.default_input_device().expect("マイクが見つかりません");
-    let config = device.default_input_config().expect("マイクの設定を取得できません");
+    let config = device
+        .default_input_config()
+        .expect("マイクの設定を取得できません");
     let format = config.sample_format();
     let stream = device
         .build_input_stream_raw(

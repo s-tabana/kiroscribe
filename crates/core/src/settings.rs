@@ -435,7 +435,9 @@ impl Database {
     /// 保存してある自動録音の値。保存したことがなければ既定値。読めないときは `None`。
     fn stored_auto_record_meetings(&self) -> Option<bool> {
         match self.settings_json() {
-            Ok(Some(json)) => serde_json::from_str::<Settings>(&json).ok().map(|stored| stored.auto_record_meetings),
+            Ok(Some(json)) => serde_json::from_str::<Settings>(&json)
+                .ok()
+                .map(|stored| stored.auto_record_meetings),
             Ok(None) => Some(Settings::default().auto_record_meetings),
             Err(_) => None,
         }
@@ -448,14 +450,19 @@ impl Database {
 
     /// 設定に、今の通し番号を組にして付ける。設定を読んだ排他の中で呼ぶ。
     pub fn with_auto_record_revision(&self, settings: Settings) -> RevisedSettings {
-        RevisedSettings { settings, auto_record_revision: self.auto_record_revision() }
+        RevisedSettings {
+            settings,
+            auto_record_revision: self.auto_record_revision(),
+        }
     }
 
     /// settings テーブルの任意のキーの値（ヘルプのキャッシュなど、設定以外の小さなデータ用）。
     pub fn get_value(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn()
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0))
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
             .optional()?)
     }
 
@@ -469,7 +476,8 @@ impl Database {
     }
 
     pub fn delete_value(&self, key: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        self.conn()
+            .execute("DELETE FROM settings WHERE key = ?1", [key])?;
         Ok(())
     }
 }
@@ -484,12 +492,20 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let mut draft = db.load_settings().unwrap();
         draft.my_name = "試験用".into();
-        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
-        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), false).unwrap();
+        db.save_settings(Settings {
+            auto_record_meetings: false,
+            ..Settings::default()
+        })
+        .unwrap();
+        let (_, saved) = db
+            .save_dialog_settings(draft.clone(), db.load_settings(), false)
+            .unwrap();
         assert!(!saved.auto_record_meetings);
         assert_eq!(saved.my_name, "試験用");
         assert_eq!(db.load_settings().unwrap(), saved);
-        let (_, updated) = db.save_dialog_settings(draft, db.load_settings(), true).unwrap();
+        let (_, updated) = db
+            .save_dialog_settings(draft, db.load_settings(), true)
+            .unwrap();
         assert!(updated.auto_record_meetings);
         assert_eq!(db.load_settings().unwrap(), updated);
     }
@@ -505,7 +521,9 @@ mod tests {
                 my_name: format!("{}試験", before.my_name),
                 ..before.clone()
             };
-            let (previous, saved) = db.save_dialog_settings(draft, db.load_settings(), apply).unwrap();
+            let (previous, saved) = db
+                .save_dialog_settings(draft, db.load_settings(), apply)
+                .unwrap();
             assert_ne!(saved, before);
             assert_eq!(previous, Some(before));
         }
@@ -522,9 +540,17 @@ mod tests {
         assert_eq!(db.auto_record_revision(), 0);
 
         for (value, expected) in [(false, 1), (false, 1), (true, 2), (false, 3)] {
-            db.save_settings(Settings { auto_record_meetings: value, my_name: format!("{expected}"), ..Settings::default() })
-                .unwrap();
-            assert_eq!(db.auto_record_revision(), expected, "値 {value} を保存した後");
+            db.save_settings(Settings {
+                auto_record_meetings: value,
+                my_name: format!("{expected}"),
+                ..Settings::default()
+            })
+            .unwrap();
+            assert_eq!(
+                db.auto_record_revision(),
+                expected,
+                "値 {value} を保存した後"
+            );
         }
 
         // 保存に失敗したときは、値も番号も変わらない。
@@ -544,8 +570,16 @@ mod tests {
     fn a_tray_save_advances_the_revision_even_when_the_value_stays_the_same() {
         let db = Database::open_in_memory().unwrap();
         for (value, expected) in [(true, 1), (false, 2), (false, 3)] {
-            db.save_tray_settings(Settings { auto_record_meetings: value, ..Settings::default() }).unwrap();
-            assert_eq!(db.auto_record_revision(), expected, "値 {value} を保存した後");
+            db.save_tray_settings(Settings {
+                auto_record_meetings: value,
+                ..Settings::default()
+            })
+            .unwrap();
+            assert_eq!(
+                db.auto_record_revision(),
+                expected,
+                "値 {value} を保存した後"
+            );
             assert_eq!(db.load_settings().unwrap().auto_record_meetings, value);
         }
     }
@@ -554,7 +588,11 @@ mod tests {
     #[test]
     fn a_failed_write_keeps_the_stored_value_and_the_revision() {
         let db = Database::open_in_memory().unwrap();
-        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
+        db.save_settings(Settings {
+            auto_record_meetings: false,
+            ..Settings::default()
+        })
+        .unwrap();
         db.conn()
             .execute_batch(
                 "CREATE TRIGGER reject_settings_insert BEFORE INSERT ON settings
@@ -562,9 +600,18 @@ mod tests {
             )
             .unwrap();
         for value in [true, false] {
-            let draft = Settings { auto_record_meetings: value, ..Settings::default() };
-            assert!(db.save_settings(draft.clone()).is_err(), "画面の保存（値 {value}）");
-            assert!(db.save_tray_settings(draft).is_err(), "トレイの保存（値 {value}）");
+            let draft = Settings {
+                auto_record_meetings: value,
+                ..Settings::default()
+            };
+            assert!(
+                db.save_settings(draft.clone()).is_err(),
+                "画面の保存（値 {value}）"
+            );
+            assert!(
+                db.save_tray_settings(draft).is_err(),
+                "トレイの保存（値 {value}）"
+            );
             assert_eq!(db.auto_record_revision(), 1);
             assert!(!db.load_settings().unwrap().auto_record_meetings);
         }
@@ -576,28 +623,44 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let pair = |db: &Database| {
             let revised = db.with_auto_record_revision(db.load_settings().unwrap());
-            (revised.settings.auto_record_meetings, revised.auto_record_revision)
+            (
+                revised.settings.auto_record_meetings,
+                revised.auto_record_revision,
+            )
         };
         assert_eq!(pair(&db), (true, 0));
 
         // トレイの保存。
         let before = db.load_settings().unwrap();
-        db.save_tray_settings(Settings { auto_record_meetings: false, ..before.clone() }).unwrap();
+        db.save_tray_settings(Settings {
+            auto_record_meetings: false,
+            ..before.clone()
+        })
+        .unwrap();
         assert_eq!(pair(&db), (false, 1));
 
         // 画面の保存で、自動録音を変えないときは、値も番号も進まない。
-        let draft = Settings { auto_record_meetings: true, my_name: "試験用".into(), ..before.clone() };
-        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), false).unwrap();
+        let draft = Settings {
+            auto_record_meetings: true,
+            my_name: "試験用".into(),
+            ..before.clone()
+        };
+        let (_, saved) = db
+            .save_dialog_settings(draft.clone(), db.load_settings(), false)
+            .unwrap();
         assert!(!saved.auto_record_meetings);
         assert_eq!(pair(&db), (false, 1));
 
         // 画面の保存で、自動録音を変えたときは、1 つ進む。
-        let (_, saved) = db.save_dialog_settings(draft.clone(), db.load_settings(), true).unwrap();
+        let (_, saved) = db
+            .save_dialog_settings(draft.clone(), db.load_settings(), true)
+            .unwrap();
         assert!(saved.auto_record_meetings);
         assert_eq!(pair(&db), (true, 2));
 
         // 値が同じ保存では進まない。
-        db.save_dialog_settings(draft, db.load_settings(), true).unwrap();
+        db.save_dialog_settings(draft, db.load_settings(), true)
+            .unwrap();
         assert_eq!(pair(&db), (true, 2));
     }
 
@@ -605,8 +668,13 @@ mod tests {
     #[test]
     fn the_revised_settings_serialize_the_revision_next_to_the_settings() {
         let db = Database::open_in_memory().unwrap();
-        db.save_settings(Settings { auto_record_meetings: false, ..Settings::default() }).unwrap();
-        let value = serde_json::to_value(db.with_auto_record_revision(db.load_settings().unwrap())).unwrap();
+        db.save_settings(Settings {
+            auto_record_meetings: false,
+            ..Settings::default()
+        })
+        .unwrap();
+        let value = serde_json::to_value(db.with_auto_record_revision(db.load_settings().unwrap()))
+            .unwrap();
         assert_eq!(value["autoRecordMeetings"], false);
         assert_eq!(value["autoRecordRevision"], 1);
         assert_eq!(value["language"], "ja");
@@ -625,7 +693,10 @@ mod tests {
         assert!(!Settings::default().auto_update);
 
         let db = Database::open_in_memory().unwrap();
-        assert!(!db.load_settings().unwrap().auto_update, "何も保存していないとき");
+        assert!(
+            !db.load_settings().unwrap().auto_update,
+            "何も保存していないとき"
+        );
         let saved = db
             .save_settings(Settings {
                 auto_update: true,
@@ -640,7 +711,12 @@ mod tests {
         assert!(from_frontend.auto_update);
 
         // オフに戻せる
-        let saved = db.save_settings(Settings { auto_update: false, ..saved }).unwrap();
+        let saved = db
+            .save_settings(Settings {
+                auto_update: false,
+                ..saved
+            })
+            .unwrap();
         assert!(!saved.auto_update);
         assert!(!db.load_settings().unwrap().auto_update);
     }
@@ -707,19 +783,39 @@ mod tests {
         assert!(defaults.companion);
         assert_eq!(defaults.companion_model, "claude-haiku-5-5");
         let json = serde_json::to_value(&defaults).unwrap();
-        assert_eq!((&json["companion"], &json["companionModel"]), (&serde_json::json!(true), &serde_json::json!("claude-haiku-5-5")));
+        assert_eq!(
+            (&json["companion"], &json["companionModel"]),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!("claude-haiku-5-5")
+            )
+        );
 
         let db = Database::open_in_memory().unwrap();
         let saved = db
-            .save_settings(Settings { companion: false, companion_model: " claude-sonnet-5-5 ".into(), ..Default::default() })
+            .save_settings(Settings {
+                companion: false,
+                companion_model: " claude-sonnet-5-5 ".into(),
+                ..Default::default()
+            })
             .unwrap();
         assert!(!saved.companion);
         assert_eq!(saved.companion_model, "claude-sonnet-5-5");
         assert_eq!(db.load_settings().unwrap(), saved);
         // 一覧にないモデルも、そのまま保存する（SET-009 と同じ）。空なら初期値に戻す
-        let saved = db.save_settings(Settings { companion_model: "claude-future-9".into(), ..Default::default() }).unwrap();
+        let saved = db
+            .save_settings(Settings {
+                companion_model: "claude-future-9".into(),
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(saved.companion_model, "claude-future-9");
-        let saved = db.save_settings(Settings { companion_model: "  ".into(), ..Default::default() }).unwrap();
+        let saved = db
+            .save_settings(Settings {
+                companion_model: "  ".into(),
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(saved.companion_model, DEFAULT_COMPANION_MODEL);
     }
 
@@ -728,7 +824,10 @@ mod tests {
     #[test]
     fn log_intake_is_not_a_setting() {
         let json = serde_json::to_value(Settings::default()).unwrap();
-        assert!(json.get("logIntakeUrl").is_none() && json.get("logIntakeToken").is_none(), "{json}");
+        assert!(
+            json.get("logIntakeUrl").is_none() && json.get("logIntakeToken").is_none(),
+            "{json}"
+        );
 
         let db = Database::open_in_memory().unwrap();
         db.set_value(
@@ -752,7 +851,10 @@ mod tests {
         .unwrap();
         #[cfg(not(feature = "e2e"))]
         let intake = crate::log_submit::intake().unwrap();
-        assert_eq!(intake.url(), "https://log-intake.seita-tabana.workers.dev/v1/logs/kiroscribe");
+        assert_eq!(
+            intake.url(),
+            "https://log-intake.seita-tabana.workers.dev/v1/logs/kiroscribe"
+        );
     }
 
     #[test]
@@ -784,29 +886,41 @@ mod tests {
                 r#"{{"transcriptionModel":"{model}","claudeModel":"claude-sonnet-5-5","myName":" 田花 ","companionModel":"claude-haiku-5-5","logIntakeUrl":"https://example.invalid"}}"#
             );
             db.set_value(SETTINGS_KEY, &original).unwrap();
-            db.set_value("transcription_default_migrated", "gpt-4o-transcribe").unwrap();
+            db.set_value("transcription_default_migrated", "gpt-4o-transcribe")
+                .unwrap();
 
             let loaded = db.load_settings().unwrap();
-            assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL, "{model}");
+            assert_eq!(
+                loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL,
+                "{model}"
+            );
             assert_eq!(loaded.claude_model, "claude-sonnet-5-5", "{model}");
             assert_eq!(loaded.my_name, "田花", "{model}");
             assert_eq!(loaded.companion_model, "claude-haiku-5-5", "{model}");
 
             let stored: serde_json::Value =
                 serde_json::from_str(&db.get_value(SETTINGS_KEY).unwrap().unwrap()).unwrap();
-            assert_eq!(stored["transcriptionModel"], DEFAULT_TRANSCRIPTION_MODEL, "{model}");
+            assert_eq!(
+                stored["transcriptionModel"], DEFAULT_TRANSCRIPTION_MODEL,
+                "{model}"
+            );
             assert_eq!(stored["claudeModel"], "claude-sonnet-5-5", "{model}");
             assert_eq!(stored["myName"], " 田花 ", "{model}");
             assert_eq!(stored["companionModel"], "claude-haiku-5-5", "{model}");
             assert_eq!(stored["logIntakeUrl"], "https://example.invalid", "{model}");
             assert_eq!(
-                db.get_value("transcription_default_migrated").unwrap().as_deref(),
+                db.get_value("transcription_default_migrated")
+                    .unwrap()
+                    .as_deref(),
                 Some("gpt-4o-transcribe"),
                 "{model}"
             );
 
             let again = db.get_value(SETTINGS_KEY).unwrap();
-            assert_eq!(db.load_settings().unwrap().transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
+            assert_eq!(
+                db.load_settings().unwrap().transcription_model,
+                DEFAULT_TRANSCRIPTION_MODEL
+            );
             assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), again, "{model}");
         }
     }
@@ -822,7 +936,10 @@ mod tests {
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), None);
         assert_eq!(db.get_value("help.guide").unwrap().as_deref(), Some("v1"));
-        assert_eq!(db.get_value("transcription_default_migrated").unwrap(), None);
+        assert_eq!(
+            db.get_value("transcription_default_migrated").unwrap(),
+            None
+        );
     }
 
     /// 文字起こしのモデルの項目が無い保存値は、書き換えない。読み込み結果のモデルは gpt-transcribe。
@@ -836,7 +953,10 @@ mod tests {
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
         assert_eq!(loaded.my_name, "田花");
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(original)
+        );
     }
 
     /// 移す書き込みに失敗しても、読み込んだ設定を返して起動を続ける。保存値は変えない。
@@ -844,8 +964,7 @@ mod tests {
     #[test]
     fn failed_transcription_model_migration_still_returns_settings() {
         let db = Database::open_in_memory().unwrap();
-        let original =
-            r#"{"transcriptionModel":"whisper-1","claudeModel":"claude-sonnet-5-5","myName":"田花"}"#;
+        let original = r#"{"transcriptionModel":"whisper-1","claudeModel":"claude-sonnet-5-5","myName":"田花"}"#;
         db.set_value(SETTINGS_KEY, original).unwrap();
         db.conn()
             .execute_batch(
@@ -858,20 +977,34 @@ mod tests {
             )
             .unwrap();
         let (loaded, migration_error) = db.load_settings_with_migration_error().unwrap();
-        assert!(db.conn().is_autocommit(), "移行書き込みの失敗後にトランザクションが戻っている");
+        assert!(
+            db.conn().is_autocommit(),
+            "移行書き込みの失敗後にトランザクションが戻っている"
+        );
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(loaded.claude_model, "claude-sonnet-5-5");
         assert_eq!(loaded.my_name, "田花");
         assert!(migration_error.is_some(), "移行書き込みの失敗が返る");
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(original)
+        );
 
         // 通常の load_settings も引き続き設定を返す
         let loaded = db.load_settings().unwrap();
-        assert!(db.conn().is_autocommit(), "load_settings の直後もトランザクションが残らない");
+        assert!(
+            db.conn().is_autocommit(),
+            "load_settings の直後もトランザクションが残らない"
+        );
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(original)
+        );
 
-        db.conn().execute_batch("DROP TRIGGER settings_app_update_fails;").unwrap();
+        db.conn()
+            .execute_batch("DROP TRIGGER settings_app_update_fails;")
+            .unwrap();
         db.save_settings(loaded).unwrap();
         let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
         assert!(stored.contains(DEFAULT_TRANSCRIPTION_MODEL), "{stored}");
@@ -885,11 +1018,15 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let original = r#"{"transcriptionModel":"gpt-transcribe","myName":"田花","logIntakeUrl":"https://example.invalid"}"#;
         db.set_value(SETTINGS_KEY, original).unwrap();
-        db.set_value("transcription_default_migrated", "gpt-4o-transcribe").unwrap();
+        db.set_value("transcription_default_migrated", "gpt-4o-transcribe")
+            .unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(loaded.my_name, "田花");
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap().as_deref(), Some(original));
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap().as_deref(),
+            Some(original)
+        );
     }
 
     /// 保存するときも、gpt-transcribe 以外は gpt-transcribe になる。Claude のモデルは変えない。
@@ -906,8 +1043,14 @@ mod tests {
             .unwrap();
         assert_eq!(saved.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
         assert_eq!(saved.claude_model, "claude-sonnet-5-5");
-        assert_eq!(db.load_settings().unwrap().transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
-        assert_eq!(db.load_settings().unwrap().claude_model, "claude-sonnet-5-5");
+        assert_eq!(
+            db.load_settings().unwrap().transcription_model,
+            DEFAULT_TRANSCRIPTION_MODEL
+        );
+        assert_eq!(
+            db.load_settings().unwrap().claude_model,
+            "claude-sonnet-5-5"
+        );
         let stored = db.get_value(SETTINGS_KEY).unwrap().unwrap();
         assert!(!stored.contains("whisper-1"), "{stored}");
     }
@@ -939,14 +1082,20 @@ mod tests {
     #[test]
     fn transcription_provider_settings_and_migration_scope() {
         let defaults = Settings::default();
-        assert_eq!(defaults.transcription_provider, TranscriptionProvider::OpenAi);
+        assert_eq!(
+            defaults.transcription_provider,
+            TranscriptionProvider::OpenAi
+        );
         assert_eq!(defaults.transcription_base_url, "");
         assert_eq!(defaults.transcription_model, DEFAULT_TRANSCRIPTION_MODEL);
 
         // 古い設定（transcriptionProvider なし）は OpenAI として読み込まれる
         let db = Database::open_in_memory().unwrap();
-        db.set_value(SETTINGS_KEY, r#"{"language":"ja","transcriptionModel":"gpt-transcribe"}"#)
-            .unwrap();
+        db.set_value(
+            SETTINGS_KEY,
+            r#"{"language":"ja","transcriptionModel":"gpt-transcribe"}"#,
+        )
+        .unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded.transcription_provider, TranscriptionProvider::OpenAi);
         assert_eq!(loaded.transcription_base_url, "");
@@ -960,8 +1109,14 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(saved.transcription_provider, TranscriptionProvider::OpenRouter);
-        assert_eq!(saved.transcription_model, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL);
+        assert_eq!(
+            saved.transcription_provider,
+            TranscriptionProvider::OpenRouter
+        );
+        assert_eq!(
+            saved.transcription_model,
+            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+        );
 
         let saved = db
             .save_settings(Settings {
@@ -973,9 +1128,16 @@ mod tests {
         assert_eq!(saved.transcription_model, "openai/whisper-large-v3");
         let raw_before = db.get_value(SETTINGS_KEY).unwrap();
         let reloaded = db.load_settings().unwrap();
-        assert_eq!(reloaded.transcription_provider, TranscriptionProvider::OpenRouter);
+        assert_eq!(
+            reloaded.transcription_provider,
+            TranscriptionProvider::OpenRouter
+        );
         assert_eq!(reloaded.transcription_model, "openai/whisper-large-v3");
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), raw_before, "OpenRouter のモデルは書き換えない");
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap(),
+            raw_before,
+            "OpenRouter のモデルは書き換えない"
+        );
 
         // その他（OpenAI 互換）: URL は正規化され、モデル名は SET-008 で書き換わらない
         let saved = db
@@ -991,10 +1153,20 @@ mod tests {
         assert_eq!(saved.transcription_model, "custom-stt-v2");
         let raw_custom = db.get_value(SETTINGS_KEY).unwrap();
         let reloaded = db.load_settings().unwrap();
-        assert_eq!(reloaded.transcription_provider, TranscriptionProvider::Custom);
-        assert_eq!(reloaded.transcription_base_url, "https://api.example.com/v1");
+        assert_eq!(
+            reloaded.transcription_provider,
+            TranscriptionProvider::Custom
+        );
+        assert_eq!(
+            reloaded.transcription_base_url,
+            "https://api.example.com/v1"
+        );
         assert_eq!(reloaded.transcription_model, "custom-stt-v2");
-        assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), raw_custom, "その他のモデルは書き換えない");
+        assert_eq!(
+            db.get_value(SETTINGS_KEY).unwrap(),
+            raw_custom,
+            "その他のモデルは書き換えない"
+        );
 
         // OpenAI を明示した設定で gpt-transcribe でないモデルは SET-008 で移す
         db.set_value(
@@ -1015,12 +1187,36 @@ mod tests {
     #[test]
     fn custom_base_url_validation_and_normalization() {
         for (input, expected, origin) in [
-            ("https://api.example.com/v1", "https://api.example.com/v1", "https://api.example.com"),
-            ("https://api.example.com/v1/", "https://api.example.com/v1", "https://api.example.com"),
-            ("https://api.example.com/v1///", "https://api.example.com/v1", "https://api.example.com"),
-            (" https://API.Example.com:443/v1/ ", "https://api.example.com/v1", "https://api.example.com"),
-            ("https://api.example.com:8443/v1/", "https://api.example.com:8443/v1", "https://api.example.com:8443"),
-            ("https://api.example.com/", "https://api.example.com", "https://api.example.com"),
+            (
+                "https://api.example.com/v1",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                "https://api.example.com/v1/",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                "https://api.example.com/v1///",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                " https://API.Example.com:443/v1/ ",
+                "https://api.example.com/v1",
+                "https://api.example.com",
+            ),
+            (
+                "https://api.example.com:8443/v1/",
+                "https://api.example.com:8443/v1",
+                "https://api.example.com:8443",
+            ),
+            (
+                "https://api.example.com/",
+                "https://api.example.com",
+                "https://api.example.com",
+            ),
             (
                 "https://api.example.com/v1/audio/transcriptions",
                 "https://api.example.com/v1",
@@ -1037,8 +1233,16 @@ mod tests {
                 "https://api.example.com",
             ),
         ] {
-            assert_eq!(normalize_custom_base_url(input).unwrap(), expected, "{input}");
-            assert_eq!(custom_base_url_origin(input).as_deref(), Some(origin), "{input}");
+            assert_eq!(
+                normalize_custom_base_url(input).unwrap(),
+                expected,
+                "{input}"
+            );
+            assert_eq!(
+                custom_base_url_origin(input).as_deref(),
+                Some(origin),
+                "{input}"
+            );
         }
 
         let too_long = format!("https://api.example.com/{}", "a".repeat(CUSTOM_URL_MAX_LEN));
@@ -1064,7 +1268,10 @@ mod tests {
             "https://evil.example\\@good.example/v1",
             too_long.as_str(),
         ] {
-            assert!(normalize_custom_base_url(invalid).is_err(), "通ってしまった: {invalid:?}");
+            assert!(
+                normalize_custom_base_url(invalid).is_err(),
+                "通ってしまった: {invalid:?}"
+            );
             assert_eq!(custom_base_url_origin(invalid), None, "{invalid:?}");
         }
 
@@ -1101,7 +1308,8 @@ mod tests {
     #[test]
     fn unknown_transcription_provider_fails_to_load_without_fallback() {
         let db = Database::open_in_memory().unwrap();
-        let stored = r#"{"transcriptionProvider":"future-provider","transcriptionModel":"future-model"}"#;
+        let stored =
+            r#"{"transcriptionProvider":"future-provider","transcriptionModel":"future-model"}"#;
         db.set_value(SETTINGS_KEY, stored).unwrap();
 
         let err = db.load_settings().unwrap_err();

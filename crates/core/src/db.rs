@@ -114,7 +114,10 @@ impl Database {
     }
 
     fn with_connection(conn: Connection) -> Self {
-        Self { conn, auto_record_revision: AtomicU64::new(0) }
+        Self {
+            conn,
+            auto_record_revision: AtomicU64::new(0),
+        }
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -174,7 +177,9 @@ mod tests {
         conn.pragma_update(None, "user_version", 2).unwrap();
         let old = Database::with_connection(conn);
         let note = old.create_note().unwrap();
-        let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
+        let segment = old
+            .add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言")
+            .unwrap();
         drop(old);
 
         let db = Database::open(&path).unwrap();
@@ -224,7 +229,13 @@ mod tests {
         let rounds = crate::transcript::split_rounds(&segments, &[]);
         assert_eq!(rounds.len(), 1, "区切りのない古いノートは 1 回分の録音");
         // 古いノートで録音を再開すると、2 回目の区切りが付く
-        assert_eq!(db.add_break_if_resumed("old", 1_000).unwrap().unwrap().round, 2);
+        assert_eq!(
+            db.add_break_if_resumed("old", 1_000)
+                .unwrap()
+                .unwrap()
+                .round,
+            2
+        );
     }
 
     // [DAT-003]

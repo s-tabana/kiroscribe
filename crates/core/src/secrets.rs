@@ -541,7 +541,9 @@ mod tests {
         legacy.set(Provider::OpenAi, "sk-old-openai").unwrap();
         legacy.set(Provider::Anthropic, "sk-old-anthropic").unwrap();
         // 新ストアに既にあるキーは上書きしない
-        current.set(Provider::Anthropic, "sk-new-anthropic").unwrap();
+        current
+            .set(Provider::Anthropic, "sk-new-anthropic")
+            .unwrap();
 
         assert_eq!(migrate_secrets(&legacy, &current).unwrap(), 1);
         assert_eq!(
@@ -572,13 +574,19 @@ mod tests {
         let current = platform_store(&data_dir).unwrap();
 
         // 旧アプリのファイルがなければ何もしない（新しいファイルも作らない）
-        assert_eq!(migrate_legacy_api_keys(&data_dir, current.as_ref()).unwrap(), 0);
+        assert_eq!(
+            migrate_legacy_api_keys(&data_dir, current.as_ref()).unwrap(),
+            0
+        );
         assert!(!data_dir.join(SECRETS_FILE).exists());
 
         FileSecretStore::new(legacy_file.clone())
             .set(Provider::OpenAi, "sk-old-openai")
             .unwrap();
-        assert_eq!(migrate_legacy_api_keys(&data_dir, current.as_ref()).unwrap(), 1);
+        assert_eq!(
+            migrate_legacy_api_keys(&data_dir, current.as_ref()).unwrap(),
+            1
+        );
         assert_eq!(
             require_api_key(current.as_ref(), Provider::OpenAi).unwrap(),
             "sk-old-openai"
@@ -631,7 +639,11 @@ mod tests {
                 .chunks_exact(2)
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
-            (c.Persist, wide_to_string(c.UserName), String::from_utf16_lossy(&utf16))
+            (
+                c.Persist,
+                wide_to_string(c.UserName),
+                String::from_utf16_lossy(&utf16),
+            )
         };
         unsafe { CredFree(credential as *const _) };
         Some(read)
@@ -669,24 +681,41 @@ mod tests {
             // サインインし直しても残る種類（エンタープライズ）で、アカウント名がユーザー名に入っている
             assert_eq!(
                 read_generic_credential(&openai),
-                Some((CRED_PERSIST_ENTERPRISE, "openai-api-key".into(), "sk-openai-テスト".into()))
+                Some((
+                    CRED_PERSIST_ENTERPRISE,
+                    "openai-api-key".into(),
+                    "sk-openai-テスト".into()
+                ))
             );
             assert_eq!(
                 read_generic_credential(&openrouter),
-                Some((CRED_PERSIST_ENTERPRISE, "openrouter-api-key".into(), "sk-or-テスト".into()))
+                Some((
+                    CRED_PERSIST_ENTERPRISE,
+                    "openrouter-api-key".into(),
+                    "sk-or-テスト".into()
+                ))
             );
-            assert!(
-                read_generic_credential(&custom)
-                    .is_some_and(|(persist, user, _)| persist == CRED_PERSIST_ENTERPRISE && user == "custom-transcription-api-key")
-            );
+            assert!(read_generic_credential(&custom)
+                .is_some_and(|(persist, user, _)| persist == CRED_PERSIST_ENTERPRISE
+                    && user == "custom-transcription-api-key"));
             assert_eq!(
                 read_generic_credential(&anthropic),
-                Some((CRED_PERSIST_ENTERPRISE, "anthropic-api-key".into(), "sk-ant-テスト".into()))
+                Some((
+                    CRED_PERSIST_ENTERPRISE,
+                    "anthropic-api-key".into(),
+                    "sk-ant-テスト".into()
+                ))
             );
             // アプリを起動し直したのと同じく、新しく作ったストアからも読める
             let reopened = CredentialManagerStore::with_service(&service).unwrap();
-            assert_eq!(reopened.get(Provider::OpenAi).unwrap().as_deref(), Some("sk-openai-テスト"));
-            assert_eq!(reopened.get(Provider::OpenRouter).unwrap().as_deref(), Some("sk-or-テスト"));
+            assert_eq!(
+                reopened.get(Provider::OpenAi).unwrap().as_deref(),
+                Some("sk-openai-テスト")
+            );
+            assert_eq!(
+                reopened.get(Provider::OpenRouter).unwrap().as_deref(),
+                Some("sk-or-テスト")
+            );
             assert_eq!(
                 require_custom_api_key(&reopened, "https://stt.example.com").unwrap(),
                 "sk-custom-テスト"
@@ -731,7 +760,10 @@ mod tests {
         assert_eq!(Provider::OpenRouter.account(), "openrouter-api-key");
         assert_eq!(Provider::Custom.account(), "custom-transcription-api-key");
         assert_eq!(Provider::Anthropic.account(), "anthropic-api-key");
-        assert!(!dir.path().join("secrets.json").exists(), "キーのファイルを作った");
+        assert!(
+            !dir.path().join("secrets.json").exists(),
+            "キーのファイルを作った"
+        );
     }
 
     /// 本物の資格情報マネージャーで、サービス名をまたぐ引き継ぎを確かめる（Windows の CI で実行される）。
@@ -860,11 +892,21 @@ mod tests {
         }
 
         // ホストが変わったときに不一致のキーを削除すると、OpenAI や OpenRouter のキーには影響しない
-        assert!(!delete_mismatched_custom_api_key(&store, Some("https://api-a.example.com")).unwrap());
-        assert!(delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+        assert!(
+            !delete_mismatched_custom_api_key(&store, Some("https://api-a.example.com")).unwrap()
+        );
+        assert!(
+            delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap()
+        );
         assert_eq!(store.get(Provider::Custom).unwrap(), None);
-        assert_eq!(store.get(Provider::OpenAi).unwrap().as_deref(), Some("sk-openai-only"));
-        assert_eq!(store.get(Provider::OpenRouter).unwrap().as_deref(), Some("sk-or-only"));
+        assert_eq!(
+            store.get(Provider::OpenAi).unwrap().as_deref(),
+            Some("sk-openai-only")
+        );
+        assert_eq!(
+            store.get(Provider::OpenRouter).unwrap().as_deref(),
+            Some("sk-or-only")
+        );
 
         // OpenRouter のキーを削除しても OpenAI のキーは残る
         set_api_key(&store, Provider::OpenRouter, "").unwrap();
@@ -914,8 +956,8 @@ mod tests {
         set_custom_api_key(&store, "https://api-a.example.com", "sk-custom-a").unwrap();
 
         // 別のホスト向けの削除が失敗しても、残ったキーは新しいホストでは取り出せない
-        let err =
-            delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap_err();
+        let err = delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com"))
+            .unwrap_err();
         assert!(matches!(err, CoreError::Secret(_)), "{err:?}");
         assert!(store.get(Provider::Custom).unwrap().is_some());
 
@@ -937,8 +979,12 @@ mod tests {
 
         // 次の削除で障害が解消していれば削除に成功し、その後の呼び出しは何もしない
         store.fail_custom_delete.store(false, Ordering::SeqCst);
-        assert!(delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+        assert!(
+            delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap()
+        );
         assert_eq!(store.get(Provider::Custom).unwrap(), None);
-        assert!(!delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap());
+        assert!(
+            !delete_mismatched_custom_api_key(&store, Some("https://api-b.example.com")).unwrap()
+        );
     }
 }

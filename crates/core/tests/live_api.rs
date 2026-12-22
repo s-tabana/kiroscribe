@@ -18,7 +18,9 @@ use std::sync::atomic::AtomicBool;
 
 use kiroscribe_core::audio::wav::encode_wav_mono_i16;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
-use kiroscribe_core::companion::{candidates::note_location, Assistant, Candidate, JudgeInput, SourceKind};
+use kiroscribe_core::companion::{
+    candidates::note_location, Assistant, Candidate, JudgeInput, SourceKind,
+};
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
 };
@@ -266,8 +268,16 @@ fn segments() -> Vec<Segment> {
         text: text.into(),
     };
     vec![
-        line(1, Speaker::Me, "来週のリリースは 12 月 5 日でいきましょう。"),
-        line(2, Speaker::Them, "了解です。テストは水曜までに終わらせます。"),
+        line(
+            1,
+            Speaker::Me,
+            "来週のリリースは 12 月 5 日でいきましょう。",
+        ),
+        line(
+            2,
+            Speaker::Them,
+            "了解です。テストは水曜までに終わらせます。",
+        ),
         line(3, Speaker::Me, "では、私がリリースノートを書きます。"),
     ]
 }
@@ -277,7 +287,9 @@ fn segments() -> Vec<Segment> {
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn every_selectable_claude_model_answers_a_chat_question() {
-    let Some(credential) = anthropic_credential().await else { return };
+    let Some(credential) = anthropic_credential().await else {
+        return;
+    };
     let segments = segments();
     let context = MeetingContext {
         title: "リリースの打ち合わせ",
@@ -301,7 +313,12 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
         let mut streamed = String::new();
         let result = credential
             .client(&model)
-            .stream(&request, &mut |text: &str| streamed.push_str(text), &AtomicBool::new(false), &RetryPolicy::default())
+            .stream(
+                &request,
+                &mut |text: &str| streamed.push_str(text),
+                &AtomicBool::new(false),
+                &RetryPolicy::default(),
+            )
             .await
             .unwrap_or_else(|err| panic!("{model}: 回答が返りません: {err}"));
         assert!(
@@ -309,9 +326,20 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
             "{model}: 回答が空です（stop_reason: {:?}）",
             result.stop_reason
         );
-        assert_eq!(streamed, result.text, "{model}: 少しずつ届いた文字と、最後の回答が違います");
-        assert!(result.text.contains('5'), "{model}: 会議の内容に沿っていません: {}", result.text);
-        eprintln!("{model}: {}（応答したモデル: {:?}）", result.text.trim(), result.model);
+        assert_eq!(
+            streamed, result.text,
+            "{model}: 少しずつ届いた文字と、最後の回答が違います"
+        );
+        assert!(
+            result.text.contains('5'),
+            "{model}: 会議の内容に沿っていません: {}",
+            result.text
+        );
+        eprintln!(
+            "{model}: {}（応答したモデル: {:?}）",
+            result.text.trim(),
+            result.model
+        );
     }
 }
 
@@ -320,7 +348,9 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn the_default_model_writes_minutes_from_the_app_prompt() {
-    let Some(credential) = anthropic_credential().await else { return };
+    let Some(credential) = anthropic_credential().await else {
+        return;
+    };
     let segments = segments();
     let context = MeetingContext {
         title: "",
@@ -343,12 +373,24 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
     let model = models("CLAUDE_MODELS").remove(0);
     let result = credential
         .client(&model)
-        .stream(&request, &mut |_: &str| {}, &AtomicBool::new(false), &RetryPolicy::default())
+        .stream(
+            &request,
+            &mut |_: &str| {},
+            &AtomicBool::new(false),
+            &RetryPolicy::default(),
+        )
         .await
         .unwrap_or_else(|err| panic!("{model}: 議事録が返りません: {err}"));
     let (title, body) = split_title(&result.text);
-    assert!(title.is_some_and(|t| !t.trim().is_empty()), "題名がありません:\n{}", result.text);
-    assert!(body.contains("12") && body.contains('5'), "議事録が会議の内容に沿っていません:\n{body}");
+    assert!(
+        title.is_some_and(|t| !t.trim().is_empty()),
+        "題名がありません:\n{}",
+        result.text
+    );
+    assert!(
+        body.contains("12") && body.contains('5'),
+        "議事録が会議の内容に沿っていません:\n{body}"
+    );
 }
 
 /// 設定画面で選べる相棒のモデルすべてで、アプリと同じ要求を送り、判定と選択の応答を読み取る。
@@ -356,7 +398,9 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn every_selectable_companion_model_judges_and_selects_material() {
-    let Some(credential) = anthropic_credential().await else { return };
+    let Some(credential) = anthropic_credential().await else {
+        return;
+    };
     let input = JudgeInput {
         note_title: "週次定例".into(),
         speaker: Speaker::Them,
@@ -385,13 +429,19 @@ async fn every_selectable_companion_model_judges_and_selects_material() {
             .judge(&input)
             .await
             .unwrap_or_else(|err| panic!("{model}: 相棒の判定に失敗しました: {err}"));
-        assert!(judgement.requested, "{model}: 資料を求める発言と判定されませんでした");
+        assert!(
+            judgement.requested,
+            "{model}: 資料を求める発言と判定されませんでした"
+        );
 
         let selection = client
             .select(&input.text, &judgement.target, &candidates)
             .await
             .unwrap_or_else(|err| panic!("{model}: 相棒の選択に失敗しました: {err}"));
-        assert_eq!(selection.choice, 1, "{model}: 経費精算の手順が選ばれませんでした");
+        assert_eq!(
+            selection.choice, 1,
+            "{model}: 経費精算の手順が選ばれませんでした"
+        );
         eprintln!("{model}: 相棒の判定と選択を確認しました");
     }
 }
@@ -400,7 +450,10 @@ async fn every_selectable_companion_model_judges_and_selects_material() {
 // [SET-008][TRN-022]
 #[test]
 fn selectable_transcription_models_follow_the_settings_screen() {
-    assert_eq!(models("TRANSCRIPTION_MODELS"), vec!["gpt-transcribe".to_string()]);
+    assert_eq!(
+        models("TRANSCRIPTION_MODELS"),
+        vec!["gpt-transcribe".to_string()]
+    );
 }
 
 /// 設定画面で選べるすべての文字起こしのモデルが、アプリと同じ送り方（16 ビットの WAV）を受け付ける
@@ -408,13 +461,16 @@ fn selectable_transcription_models_follow_the_settings_screen() {
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn every_selectable_transcription_model_accepts_the_app_audio() {
-    let Some(api_key) = openai_credential().await else { return };
+    let Some(api_key) = openai_credential().await else {
+        return;
+    };
     // 2 秒の、声の高さの音（言葉ではないので、文字起こしの結果は問わない。受け付けられて、応答の形が読めればよい）
     let rate = 16_000;
     let samples: Vec<f32> = (0..rate * 2)
         .map(|i| {
             let t = i as f32 / rate as f32;
-            0.3 * (2.0 * std::f32::consts::PI * 170.0 * t).sin() * (0.6 + 0.4 * (2.0 * std::f32::consts::PI * 4.0 * t).sin())
+            0.3 * (2.0 * std::f32::consts::PI * 170.0 * t).sin()
+                * (0.6 + 0.4 * (2.0 * std::f32::consts::PI * 4.0 * t).sin())
         })
         .collect();
     let wav = encode_wav_mono_i16(&samples, rate as u32);
@@ -531,7 +587,10 @@ fn the_mask_reaches_the_actions_log_without_nocapture() {
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
     let expected = format!("::add-mask::{DUMMY_TOKEN}");
-    assert!(stdout.lines().any(|line| line == expected), "伏せ字の指示の行がない:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line == expected),
+        "伏せ字の指示の行がない:\n{stdout}"
+    );
 }
 
 #[test]
@@ -547,8 +606,12 @@ async fn empty_tokens_from_github_or_the_exchange_are_rejected() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    async fn panic_message(task: impl std::future::Future<Output = String> + Send + 'static) -> String {
-        let err = tokio::spawn(task).await.expect_err("空のトークンを受け付けた");
+    async fn panic_message(
+        task: impl std::future::Future<Output = String> + Send + 'static,
+    ) -> String {
+        let err = tokio::spawn(task)
+            .await
+            .expect_err("空のトークンを受け付けた");
         let payload = err.into_panic();
         payload
             .downcast_ref::<String>()
@@ -565,12 +628,17 @@ async fn empty_tokens_from_github_or_the_exchange_are_rejected() {
         .await;
     Mock::given(method("GET"))
         .and(path("/github-id-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": 1, "value": "dummy-jwt" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "count": 1, "value": "dummy-jwt" })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "", "expires_in": 600 })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "access_token": "", "expires_in": 600 })),
+        )
         .mount(&server)
         .await;
 
@@ -578,7 +646,8 @@ async fn empty_tokens_from_github_or_the_exchange_are_rejected() {
         request_url: format!("{}/empty-id-token?api-version=2.0", server.uri()),
         request_token: "dummy-request-token".into(),
     };
-    let message = panic_message(async move { github.issue(federation::OPENAI_AUDIENCE).await }).await;
+    let message =
+        panic_message(async move { github.issue(federation::OPENAI_AUDIENCE).await }).await;
     assert!(message.contains("value がありません"), "{message}");
 
     let github = federation::GitHubIdToken {

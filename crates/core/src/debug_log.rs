@@ -111,9 +111,9 @@ pub fn day_of(name: &str) -> Option<NaiveDate> {
 pub fn valid_event_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 /// ログに書く文字列を整える: API キーの書式をマスク処理してから、[`MAX_TEXT_CHARS`] 文字で切る。
@@ -246,9 +246,9 @@ fn pop_at(value: &mut Value, path: &[Step]) -> bool {
         };
     }
     match (&path[0], value) {
-        (Step::Key(key), Value::Object(map)) => {
-            map.get_mut(key).is_some_and(|child| pop_at(child, &path[1..]))
-        }
+        (Step::Key(key), Value::Object(map)) => map
+            .get_mut(key)
+            .is_some_and(|child| pop_at(child, &path[1..])),
         (Step::Index(index), Value::Array(items)) => items
             .get_mut(*index)
             .is_some_and(|child| pop_at(child, &path[1..])),
@@ -485,7 +485,11 @@ impl DebugLog {
     /// アプリを止めている間に期限が過ぎたときは、起動して期限を読み込んだあとに呼ぶ。
     pub fn expire_verbose_at<Tz: TimeZone>(&self, at: DateTime<Tz>) -> Option<i64> {
         let ms = at.timestamp_millis();
-        self.expire_verbose(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms))
+        self.expire_verbose(
+            &mut self.writer(),
+            at.with_timezone(&Local),
+            Moment::simulated(ms, ms),
+        )
     }
 
     fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment) -> Option<i64> {
@@ -509,10 +513,21 @@ impl DebugLog {
     /// 指定時刻の出来事を書く。
     pub fn record_at<Tz: TimeZone>(&self, at: DateTime<Tz>, event: LogEvent) {
         let ms = at.timestamp_millis();
-        self.write_event(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms), event);
+        self.write_event(
+            &mut self.writer(),
+            at.with_timezone(&Local),
+            Moment::simulated(ms, ms),
+            event,
+        );
     }
 
-    fn write_event(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment, event: LogEvent) -> bool {
+    fn write_event(
+        &self,
+        writer: &mut Writer,
+        at: DateTime<Local>,
+        now: Moment,
+        event: LogEvent,
+    ) -> bool {
         let expired = self.expire_verbose(writer, at, now).is_some();
         if event.level() != Level::Detail || writer.verbose.is_some() {
             let line = event.into_line(format_time(&at));
@@ -663,13 +678,11 @@ impl DebugLog {
                 "app.panic" => {
                     had_panic = true;
                 }
-                "app.session_ending" => {
-                    match probe.fields.get("phase").and_then(Value::as_str) {
-                        Some("query" | "ending") => had_session_ending = true,
-                        Some("cancelled") => had_session_ending = false,
-                        _ => {}
-                    }
-                }
+                "app.session_ending" => match probe.fields.get("phase").and_then(Value::as_str) {
+                    Some("query" | "ending") => had_session_ending = true,
+                    Some("cancelled") => had_session_ending = false,
+                    _ => {}
+                },
                 "log.file.full" => {
                     hit_log_full = true;
                 }
@@ -867,7 +880,10 @@ fn ends_with_full_marker(path: &Path) -> bool {
         return false;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).is_err() {
+    if file
+        .seek(SeekFrom::Start(len.saturating_sub(TAIL)))
+        .is_err()
+    {
         return false;
     }
     let mut tail = Vec::new();
@@ -972,7 +988,11 @@ mod tests {
     fn old_and_oversized_files_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let make = |day: &str, bytes: usize| {
-            fs::write(dir.path().join(format!("kiroscribe-{day}.log")), vec![b'x'; bytes]).unwrap();
+            fs::write(
+                dir.path().join(format!("kiroscribe-{day}.log")),
+                vec![b'x'; bytes],
+            )
+            .unwrap();
         };
         make("20261120", 10); // 7 日前 → 消える
         make("20261121", 8 * 1024 * 1024); // 6 日前 → 合計が 20 MB を超えるので消える
@@ -1012,9 +1032,14 @@ mod tests {
         assert_eq!(log.verbose_until(Moment::simulated(mid, mid)), Some(until));
         let adjusted = until - rollback_ms;
         let displayed = log.verbose_until(Moment::simulated(mid - rollback_ms, mid));
-        assert!(log.verbose_until(Moment::simulated(adjusted - 1, until - 1)).is_some());
+        assert!(log
+            .verbose_until(Moment::simulated(adjusted - 1, until - 1))
+            .is_some());
         let end = Local.timestamp_millis_opt(adjusted).unwrap();
-        assert_eq!(log.expire_verbose(&mut log.writer(), end, Moment::simulated(adjusted, until)), Some(adjusted));
+        assert_eq!(
+            log.expire_verbose(&mut log.writer(), end, Moment::simulated(adjusted, until)),
+            Some(adjusted)
+        );
         assert_eq!(displayed, Some(adjusted));
         assert_eq!(log.verbose_until(Moment::simulated(adjusted, until)), None);
         let events = lines(&dir.path().join(file_name(end.date_naive())));
@@ -1077,7 +1102,13 @@ mod tests {
             },
         );
 
-        assert_eq!(log.verbose_until(Moment::simulated(after_deadline.timestamp_millis(), after_deadline.timestamp_millis())), None);
+        assert_eq!(
+            log.verbose_until(Moment::simulated(
+                after_deadline.timestamp_millis(),
+                after_deadline.timestamp_millis()
+            )),
+            None
+        );
         assert_eq!(log.take_expired(), Some(until));
         assert_eq!(log.take_expired(), None);
         assert_eq!(
@@ -1102,7 +1133,13 @@ mod tests {
         log.set_verbose_until(Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), None);
-        assert_eq!(log.verbose_until(Moment::simulated(today.timestamp_millis(), today.timestamp_millis())), None);
+        assert_eq!(
+            log.verbose_until(Moment::simulated(
+                today.timestamp_millis(),
+                today.timestamp_millis()
+            )),
+            None
+        );
 
         log.record_at(
             today,
@@ -1210,7 +1247,10 @@ mod tests {
         }));
         assert_eq!(fields["micStore"]["changed"].as_array().unwrap().len(), 2);
         assert_eq!(
-            fields["captureSessions"]["sessions"].as_array().unwrap().len(),
+            fields["captureSessions"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -1466,12 +1506,13 @@ mod tests {
         use std::io::{Cursor, Read};
 
         use crate::browser_signals::{BrowserProcessSnap, BrowserView};
-        use crate::debug_bundle::{build_bundle, BundleInput, Environment, LOG_DIR, MEETING_RECORD};
+        use crate::debug_bundle::{
+            build_bundle, BundleInput, Environment, LOG_DIR, MEETING_RECORD,
+        };
         use crate::meeting_record::MeetingRecorder;
         use crate::meetings::{MicUser, Observation, Verdict};
         use crate::mic_store::{
-            capture_report, CaptureSample, ConsentToken, MicChanges, MicConsent, MicEntry,
-            MicStore,
+            capture_report, CaptureSample, ConsentToken, MicChanges, MicConsent, MicEntry, MicStore,
         };
 
         let names = [
@@ -1831,7 +1872,8 @@ mod tests {
             },
         );
         let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
-        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(written.lines().next().unwrap()).unwrap();
         assert_eq!(line["event"], "recording.start_failed");
         assert_eq!(line["fields"]["kind"], "audio");
         assert_eq!(line["fields"]["audioOp"], "openMic");
@@ -1939,7 +1981,10 @@ mod tests {
         assert_eq!(lines[0]["fields"]["osError"], -2004287478);
         assert_eq!(lines[0]["fields"]["noteId"], "invalid");
         assert_eq!(lines[1]["fields"]["reason"], "defaultDeviceChanged");
-        assert!(lines[1]["fields"].get("audioErrorKind").is_none(), "{written}");
+        assert!(
+            lines[1]["fields"].get("audioErrorKind").is_none(),
+            "{written}"
+        );
         assert!(lines[1]["fields"].get("osError").is_none(), "{written}");
         assert!(!written.contains("taro"), "{written}");
         assert!(!written.contains("in use"), "{written}");
@@ -1951,10 +1996,15 @@ mod tests {
     fn tray_save_failure_logs_one_line_without_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let log = DebugLog::open(dir.path()).unwrap();
-        let err = CoreError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "test.db"));
+        let err = CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "test.db",
+        ));
         log.record_at(
             at("2026-12-06T12:00:00+09:00"),
-            LogEvent::TraySaveFailed { diagnostic: ErrorDiagnostic::from_core(&err) },
+            LogEvent::TraySaveFailed {
+                diagnostic: ErrorDiagnostic::from_core(&err),
+            },
         );
         let text = fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
         assert_eq!(text.lines().count(), 1);
@@ -1989,7 +2039,8 @@ mod tests {
             },
         );
         let written = std::fs::read_to_string(dir.path().join("kiroscribe-20261206.log")).unwrap();
-        let line: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(written.lines().next().unwrap()).unwrap();
         assert_eq!(line["event"], "recording.error");
         assert_eq!(line["fields"]["kind"], "transcriptSaveFailed");
         assert_eq!(line["fields"]["cause"], "io");
@@ -2049,7 +2100,10 @@ mod tests {
             line["v"] == LINE_VERSION && line["level"] == "info" && line["source"] == "app"
         }));
         assert_eq!(lines[0]["event"], "meeting.auto_record.deferred");
-        assert_eq!(lines[0]["fields"], serde_json::json!({ "app": "slackHuddle" }));
+        assert_eq!(
+            lines[0]["fields"],
+            serde_json::json!({ "app": "slackHuddle" })
+        );
         let expected_reasons = [
             "autoRecordOff",
             "autoRecordEnabled",
@@ -2086,12 +2140,7 @@ mod tests {
         // 起動直後にアプリ開始 -> 8 時間稼働 -> 再起動 -> 新しい起動から 3 分後にアプリ開始
         // （curr_up > prev_up だが起動時刻が前にずれており OS 再起動あり）
         assert_eq!(
-            detect_os_reboot(
-                t0,
-                Some(120_000),
-                t0 + 8 * 3_600_000,
-                Some(180_000),
-            ),
+            detect_os_reboot(t0, Some(120_000), t0 + 8 * 3_600_000, Some(180_000),),
             Some(true)
         );
         // 同一起動のまま再起動（スリープを挟んでも Windows の GetTickCount64 は壁時計と同様に増える）
@@ -2133,10 +2182,7 @@ mod tests {
 
         // 正常終了したセッション（ローカル時刻で日付またぎを確実に作る）
         let local_at = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| {
-            Local
-                .with_ymd_and_hms(y, m, d, h, min, s)
-                .single()
-                .unwrap()
+            Local.with_ymd_and_hms(y, m, d, h, min, s).single().unwrap()
         };
         log.record_at(
             local_at(2026, 12, 9, 23, 50, 0),
@@ -2211,7 +2257,11 @@ mod tests {
                 active_work: vec![ActiveWorkKind::Enhance],
             },
         );
-        assert_eq!(log.files().len(), 2, "日付をまたいで 2 ファイルに分かれている");
+        assert_eq!(
+            log.files().len(),
+            2,
+            "日付をまたいで 2 ファイルに分かれている"
+        );
         // 書き込み途中で途切れた末尾行があっても、その手前の有効な行を読む
         std::fs::OpenOptions::new()
             .append(true)
@@ -2226,7 +2276,10 @@ mod tests {
         assert_eq!(missing.last_event.as_deref(), Some("app.panic"));
         assert_eq!(missing.active_work, vec![ActiveWorkKind::Enhance]);
         assert!(missing.had_panic);
-        assert!(!missing.had_session_ending, "cancelled された通知は false に戻る");
+        assert!(
+            !missing.had_session_ending,
+            "cancelled された通知は false に戻る"
+        );
 
         // Windows 更新の直前に app.exit を書いたあと、インストーラ起動失敗（update.install_failed）で継続した場合
         log.record_at(

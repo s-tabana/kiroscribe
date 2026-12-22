@@ -53,7 +53,10 @@ impl Moment {
     }
 
     pub fn offset(self, ms: i64) -> Self {
-        Self { wall_ms: self.wall_ms.saturating_add(ms), ticks: self.ticks.saturating_add(ms) }
+        Self {
+            wall_ms: self.wall_ms.saturating_add(ms),
+            ticks: self.ticks.saturating_add(ms),
+        }
     }
 
     /// 現在の PC の時刻を基準に、単調時計の差を反映する。

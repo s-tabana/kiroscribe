@@ -26,7 +26,12 @@ fn role_str(role: Role) -> &'static str {
 }
 
 impl Database {
-    pub fn add_chat_message(&self, note_id: &str, role: Role, content: &str) -> Result<ChatMessage> {
+    pub fn add_chat_message(
+        &self,
+        note_id: &str,
+        role: Role,
+        content: &str,
+    ) -> Result<ChatMessage> {
         let created_at = now_ms();
         self.conn().execute(
             "INSERT INTO chat_messages (note_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -51,7 +56,11 @@ impl Database {
             Ok(ChatMessage {
                 id: row.get(0)?,
                 note_id: row.get(1)?,
-                role: if role == "assistant" { Role::Assistant } else { Role::User },
+                role: if role == "assistant" {
+                    Role::Assistant
+                } else {
+                    Role::User
+                },
                 content: row.get(3)?,
                 created_at: row.get(4)?,
             })
@@ -83,9 +92,12 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let note = db.create_note().unwrap();
         let other = db.create_note().unwrap();
-        db.add_chat_message(&note.id, Role::User, "決まったことは？").unwrap();
-        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です").unwrap();
-        db.add_chat_message(&other.id, Role::User, "別ノート").unwrap();
+        db.add_chat_message(&note.id, Role::User, "決まったことは？")
+            .unwrap();
+        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です")
+            .unwrap();
+        db.add_chat_message(&other.id, Role::User, "別ノート")
+            .unwrap();
 
         let history = db.list_chat_messages(&note.id).unwrap();
         assert_eq!(history.len(), 2);
@@ -102,9 +114,14 @@ mod tests {
     fn a_single_message_can_be_removed() {
         let db = Database::open_in_memory().unwrap();
         let note = db.create_note().unwrap();
-        let first = db.add_chat_message(&note.id, Role::User, "決まったことは？").unwrap();
-        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です").unwrap();
-        let failed = db.add_chat_message(&note.id, Role::User, "担当は？").unwrap();
+        let first = db
+            .add_chat_message(&note.id, Role::User, "決まったことは？")
+            .unwrap();
+        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です")
+            .unwrap();
+        let failed = db
+            .add_chat_message(&note.id, Role::User, "担当は？")
+            .unwrap();
 
         // 回答をもらえなかった質問だけを消す（ほかの発言は残る）
         db.delete_chat_message(failed.id).unwrap();

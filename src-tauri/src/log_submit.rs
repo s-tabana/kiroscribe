@@ -27,9 +27,14 @@ pub struct LogSubmitProgress {
 /// デバッグ用のログを zip にまとめて送り、入口が返した提出の番号を返す。
 /// 送り先は本体に埋め込んだ入口だけで、画面からは変えられない。送り先を使えなければ、まとめずに理由を返す。
 #[tauri::command]
-pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, request_id: String) -> CmdResult<Submission> {
-    let _submission = state.log_submission.try_lock()
-        .map_err(|_| CommandError("デバッグ用のログを提出しています。完了するまでお待ちください".into()))?;
+pub async fn submit_debug_logs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> CmdResult<Submission> {
+    let _submission = state.log_submission.try_lock().map_err(|_| {
+        CommandError("デバッグ用のログを提出しています。完了するまでお待ちください".into())
+    })?;
     let intake = log_submit::intake()?;
     let client = log_submit::client()?;
     let client_id = log_submit::client_id(&state.db())?;
@@ -44,22 +49,19 @@ pub async fn submit_debug_logs(app: AppHandle, state: State<'_, AppState>, reque
 
     let emitter = app.clone();
     let progress: Progress = Arc::new(move |sent, total| {
-        let _ = emitter.emit(EVENT_LOG_SUBMIT_PROGRESS, LogSubmitProgress {
-            request_id: request_id.clone(),
-            sent,
-            total,
-        });
+        let _ = emitter.emit(
+            EVENT_LOG_SUBMIT_PROGRESS,
+            LogSubmitProgress {
+                request_id: request_id.clone(),
+                sent,
+                total,
+            },
+        );
     });
     let version = app.package_info().version.to_string();
-    let result = log_submit::submit_logs_detailed(
-        &client,
-        &intake,
-        &version,
-        &client_id,
-        zip,
-        progress,
-    )
-    .await;
+    let result =
+        log_submit::submit_logs_detailed(&client, &intake, &version, &client_id, zip, progress)
+            .await;
     match result {
         Ok(submission) => {
             debug::record(

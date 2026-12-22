@@ -39,11 +39,16 @@ fn seed_legacy(root: &Path) -> String {
         ..Default::default()
     };
     db.update_note(&note.id, &patch).unwrap();
-    db.add_segment(&note.id, Speaker::Me, 1_000, 2_000, "以前の発話").unwrap();
+    db.add_segment(&note.id, Speaker::Me, 1_000, 2_000, "以前の発話")
+        .unwrap();
     let mut settings = db.load_settings().unwrap();
     settings.my_name = "田中".into();
     db.save_settings(settings).unwrap();
-    std::fs::write(dir.join("secrets.json"), r#"{"openai":"sk-legacy-openai","anthropic":"sk-ant-legacy"}"#).unwrap();
+    std::fs::write(
+        dir.join("secrets.json"),
+        r#"{"openai":"sk-legacy-openai","anthropic":"sk-ant-legacy"}"#,
+    )
+    .unwrap();
     note.id
 }
 
@@ -60,11 +65,23 @@ fn legacy_data_and_keys_are_taken_over_on_the_first_launch_only() {
         let opened = open_data(&data_dir).expect("起動できる");
         assert!(data_dir.join(DB_FILE).is_file());
         let note = opened.db.get_note(&note_id).unwrap();
-        assert_eq!((note.title.as_str(), note.user_notes.as_str()), ("以前のノート", "- 以前のメモ"));
-        assert_eq!(opened.db.list_segments(&note_id).unwrap()[0].text, "以前の発話");
+        assert_eq!(
+            (note.title.as_str(), note.user_notes.as_str()),
+            ("以前のノート", "- 以前のメモ")
+        );
+        assert_eq!(
+            opened.db.list_segments(&note_id).unwrap()[0].text,
+            "以前の発話"
+        );
         assert_eq!(opened.settings.my_name, "田中");
-        assert_eq!(opened.secrets.get(Provider::OpenAi).unwrap().as_deref(), Some("sk-legacy-openai"));
-        assert_eq!(opened.secrets.get(Provider::Anthropic).unwrap().as_deref(), Some("sk-ant-legacy"));
+        assert_eq!(
+            opened.secrets.get(Provider::OpenAi).unwrap().as_deref(),
+            Some("sk-legacy-openai")
+        );
+        assert_eq!(
+            opened.secrets.get(Provider::Anthropic).unwrap().as_deref(),
+            Some("sk-ant-legacy")
+        );
 
         // Kiroscribe でキーを消し、ノートを直す
         set_api_key(opened.secrets.as_ref(), Provider::OpenAi, "").unwrap();
@@ -77,13 +94,25 @@ fn legacy_data_and_keys_are_taken_over_on_the_first_launch_only() {
     // 以前のアプリのファイルは消さず、変えない
     let old = Database::open(&legacy(&root).join("kiroku.db")).unwrap();
     assert_eq!(old.get_note(&note_id).unwrap().title, "以前のノート");
-    assert!(std::fs::read_to_string(legacy(&root).join("secrets.json")).unwrap().contains("sk-legacy-openai"));
+    assert!(std::fs::read_to_string(legacy(&root).join("secrets.json"))
+        .unwrap()
+        .contains("sk-legacy-openai"));
 
     // 2 回目の起動: 引き継ぎはしない（消したキーが戻らず、直したノートが上書きされない）
     let opened = open_data(&data_dir).expect("起動できる");
-    assert_eq!(opened.secrets.get(Provider::OpenAi).unwrap(), None, "Kiroscribe で消したキーが戻っている");
-    assert_eq!(opened.secrets.get(Provider::Anthropic).unwrap().as_deref(), Some("sk-ant-legacy"));
-    assert_eq!(opened.db.get_note(&note_id).unwrap().title, "Kiroscribe で直したノート");
+    assert_eq!(
+        opened.secrets.get(Provider::OpenAi).unwrap(),
+        None,
+        "Kiroscribe で消したキーが戻っている"
+    );
+    assert_eq!(
+        opened.secrets.get(Provider::Anthropic).unwrap().as_deref(),
+        Some("sk-ant-legacy")
+    );
+    assert_eq!(
+        opened.db.get_note(&note_id).unwrap().title,
+        "Kiroscribe で直したノート"
+    );
 }
 
 /// API キーを引き継げなくても、アプリは起動する。以前のアプリがなければ、空の状態で始まる。
@@ -122,11 +151,24 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
         "{}",
         failure.user_message
     );
-    assert_eq!(failure.op, kiroscribe_core::debug_log::StartupOp::LegacyMigrate);
-    assert_eq!(failure.target, kiroscribe_core::debug_log::StartupTarget::Database);
-    assert_eq!(failure.file, Some(kiroscribe_core::debug_log::AppFixedFile::KiroscribeDb));
+    assert_eq!(
+        failure.op,
+        kiroscribe_core::debug_log::StartupOp::LegacyMigrate
+    );
+    assert_eq!(
+        failure.target,
+        kiroscribe_core::debug_log::StartupTarget::Database
+    );
+    assert_eq!(
+        failure.file,
+        Some(kiroscribe_core::debug_log::AppFixedFile::KiroscribeDb)
+    );
     assert!(data_dir.is_file(), "失敗したのに、何かを作り直している");
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "中途半端なファイルを残している");
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        2,
+        "中途半端なファイルを残している"
+    );
 
     // 原因がなくなれば、次の起動でやり直せる
     std::fs::remove_file(&data_dir).unwrap();
@@ -141,9 +183,20 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
     }
     std::fs::write(&db_path, "データベースではない内容").unwrap();
     let failure = open_data(&data_dir).err().expect("起動を止める");
-    assert!(failure.user_message.starts_with("データベース（"), "{}", failure.user_message);
-    assert!(failure.user_message.contains("を開けませんでした: "), "{}", failure.user_message);
-    assert_eq!(std::fs::read(&db_path).unwrap(), "データベースではない内容".as_bytes());
+    assert!(
+        failure.user_message.starts_with("データベース（"),
+        "{}",
+        failure.user_message
+    );
+    assert!(
+        failure.user_message.contains("を開けませんでした: "),
+        "{}",
+        failure.user_message
+    );
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        "データベースではない内容".as_bytes()
+    );
 }
 
 /// 起動時の失敗は、理由と、データを変えていないことを、利用者に知らせる文にする。
@@ -159,8 +212,14 @@ fn a_startup_failure_is_explained_to_the_user() {
 
     // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-007）
     let message = crate::startup::failure_message(&failure.user_message);
-    assert!(message.starts_with("Kiroscribe を起動できませんでした。"), "{message}");
-    assert!(message.contains(&failure.user_message), "理由が入っていない: {message}");
+    assert!(
+        message.starts_with("Kiroscribe を起動できませんでした。"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&failure.user_message),
+        "理由が入っていない: {message}"
+    );
     assert!(
         message.contains(&data_dir.join(DB_FILE).display().to_string()),
         "どのファイルかが分からない: {message}"
@@ -218,12 +277,18 @@ fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {
         "{}",
         failure.user_message
     );
-    assert_eq!(failure.op, kiroscribe_core::debug_log::StartupOp::LegacyMigrate);
+    assert_eq!(
+        failure.op,
+        kiroscribe_core::debug_log::StartupOp::LegacyMigrate
+    );
     assert_eq!(
         failure.target,
         kiroscribe_core::debug_log::StartupTarget::LegacyDatabase
     );
-    assert_eq!(failure.file, Some(kiroscribe_core::debug_log::AppFixedFile::KirokuDb));
+    assert_eq!(
+        failure.file,
+        Some(kiroscribe_core::debug_log::AppFixedFile::KirokuDb)
+    );
 
     let log_dir = root.join("logs");
     let log = kiroscribe_core::debug_log::DebugLog::open(&log_dir).unwrap();

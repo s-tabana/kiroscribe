@@ -15,7 +15,9 @@ impl Verbose {
     fn new(until: i64, remaining: i64, now: Moment) -> Self {
         // 停止中の経過は保存した期限と起動時の時刻で求める。
         let budget = remaining.clamp(0, VERBOSE_MS);
-        Self { end: now.offset(until.saturating_sub(now.wall_ms).min(budget)) }
+        Self {
+            end: now.offset(until.saturating_sub(now.wall_ms).min(budget)),
+        }
     }
 
     pub(super) fn deadline(&self, now: Moment) -> i64 {
@@ -132,7 +134,9 @@ impl DebugLog {
     /// 指定時刻でログを検証するときの期限を設定する。
     pub fn set_verbose_until(&self, until_ms: Option<i64>) {
         let mut writer = self.writer();
-        writer.verbose = until_ms.map(|until| Verbose { end: Moment::simulated(until, until) });
+        writer.verbose = until_ms.map(|until| Verbose {
+            end: Moment::simulated(until, until),
+        });
         writer.expired = None;
     }
 
@@ -180,7 +184,8 @@ mod tests {
         // 先に半日後を観測し、定期保存時に時計が戻るようにする。
         log.verbose_until(at(start + VERBOSE_MS / 2));
         assert!(log.needs_verbose_checkpoint());
-        log.checkpoint_verbose_with(&db, || Moment::simulated(start, start + VERBOSE_MS / 2)).unwrap();
+        log.checkpoint_verbose_with(&db, || Moment::simulated(start, start + VERBOSE_MS / 2))
+            .unwrap();
         let until = db.get_value(UNTIL_KEY).unwrap().unwrap();
         assert_eq!(
             db.get_value(REMAINING_KEY).unwrap().unwrap(),
@@ -268,7 +273,10 @@ mod tests {
             .unwrap();
         assert!(log.set_verbose_at(&db, false, || at(START)).is_err());
         assert_eq!(db.get_value(UNTIL_KEY).unwrap().as_ref(), Some(&deadline));
-        assert_eq!(log.verbose_until(at(START)), Some(deadline.parse().unwrap()));
+        assert_eq!(
+            log.verbose_until(at(START)),
+            Some(deadline.parse().unwrap())
+        );
         db.conn()
             .execute_batch("DROP TRIGGER reject_remaining")
             .unwrap();
@@ -288,7 +296,10 @@ mod tests {
             for elapsed in [3_600_000, 3_660_000, VERBOSE_MS - 1, VERBOSE_MS] {
                 let wall = START + elapsed - if elapsed == 3_600_000 { back } else { 0 };
                 let now = Moment::simulated(wall, START + elapsed);
-                assert_eq!(log.verbose_until(now), (elapsed < VERBOSE_MS).then_some(wall + VERBOSE_MS - elapsed));
+                assert_eq!(
+                    log.verbose_until(now),
+                    (elapsed < VERBOSE_MS).then_some(wall + VERBOSE_MS - elapsed)
+                );
             }
         }
     }

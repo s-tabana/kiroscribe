@@ -1042,7 +1042,11 @@ mod tests {
                 entry(r"C:#Program Files#TeamsNext#teams-next.exe", 10, Some(0)),
                 entry("com.tinyspeck.slackdesktopbeta_8yrtsj140pw4g", 20, Some(0)),
                 entry("DevSample.MeetApp_9x8y7z6w5v4u3", 25, Some(0)),
-                entry(r"C:\Users\山田 太郎\Program Files\spoof-teams.exe", 30, Some(0)),
+                entry(
+                    r"C:\Users\山田 太郎\Program Files\spoof-teams.exe",
+                    30,
+                    Some(0),
+                ),
                 entry(r"C:\Program Files\Vendor\会議 teams.exe", 40, Some(0)),
                 entry(r"D:\Program Files\Vendor\second-teams.exe", 50, Some(0)),
                 entry(r"C:\WindowsApps\x\root-teams.exe", 60, Some(0)),

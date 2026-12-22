@@ -67,10 +67,14 @@ mod registry {
     /// 以前の版が、管理者として動いたときに全ユーザー共通の場所に書いた登録を消す。
     /// このアプリの実行ファイルを指すものだけを消す。権限がなければ（ふつうの起動では）何もしない。
     fn remove_machine_wide(name: &str, exe: &Path) {
-        let Ok(run) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_WRITE) else {
+        let Ok(run) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_WRITE)
+        else {
             return;
         };
-        let Ok(value) = run.get_value::<String, _>(name) else { return };
+        let Ok(value) = run.get_value::<String, _>(name) else {
+            return;
+        };
         let target = exe.to_string_lossy().to_lowercase();
         if value.to_lowercase().contains(&target) {
             let _ = run.delete_value(name);

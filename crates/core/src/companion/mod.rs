@@ -22,7 +22,12 @@ use crate::error::Result;
 /// 判定と選択を行うもの。
 pub trait Assistant {
     fn judge(&self, input: &JudgeInput) -> impl Future<Output = Result<Judgement>> + Send;
-    fn select(&self, utterance: &str, target: &str, candidates: &[Candidate]) -> impl Future<Output = Result<Selection>> + Send;
+    fn select(
+        &self,
+        utterance: &str,
+        target: &str,
+        candidates: &[Candidate],
+    ) -> impl Future<Output = Result<Selection>> + Send;
 }
 
 impl Assistant for ClaudeClient {
@@ -30,7 +35,12 @@ impl Assistant for ClaudeClient {
         ai::judge(self, input)
     }
 
-    fn select(&self, utterance: &str, target: &str, candidates: &[Candidate]) -> impl Future<Output = Result<Selection>> + Send {
+    fn select(
+        &self,
+        utterance: &str,
+        target: &str,
+        candidates: &[Candidate],
+    ) -> impl Future<Output = Result<Selection>> + Send {
         ai::select(self, utterance, target, candidates)
     }
 }

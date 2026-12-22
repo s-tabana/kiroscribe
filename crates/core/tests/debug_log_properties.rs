@@ -13,33 +13,28 @@ use chrono::{TimeZone, Utc};
 use kiroscribe_core::browser_signals::{
     safe_browser_exe, safe_host, BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
 };
+use kiroscribe_core::companion::limits::AiOperation;
 use kiroscribe_core::debug_bundle::{
     build_bundle, BundleInput, Environment, SafeSettings, ENVIRONMENT, MEETING_RECORD, README,
 };
 use kiroscribe_core::debug_log::{
     is_safe_bundle_asset, sanitize_app_source_file, sanitize_os_description, sanitize_text,
-    stable_fields, ActiveWorkKind, AiTaskKind, AppFixedFile,
-    AutoDecisionReason, AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome,
-    CompanionStopReason, CompanionWindowFailureKind, CompanionWindowStateKind,
-    CompanionWindowTrigger, ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus,
-    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
-    LogEvent,
-    MeetingCheckFields, PanicOrigin, PanicThreadKind,
-    RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
-    SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
-    UiCommandErrorKind, UiErrorKind, UiView, UpdateFailureCause, UpdateFailureKind,
-    UpdatePostponeReason, KNOWN_UI_COMMANDS, LINE_VERSION, MAX_TEXT_CHARS,
+    stable_fields, ActiveWorkKind, AiTaskKind, AppFixedFile, AutoDecisionReason,
+    AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome, CompanionStopReason,
+    CompanionWindowFailureKind, CompanionWindowStateKind, CompanionWindowTrigger,
+    ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus, DebugLog,
+    DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
+    LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind, RecordingCheckAction,
+    RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind, SessionEndPhase, SlackLogFields,
+    StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason, UiCommandErrorKind, UiErrorKind,
+    UiView, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason, KNOWN_UI_COMMANDS,
+    LINE_VERSION, MAX_TEXT_CHARS,
 };
-use kiroscribe_core::companion::limits::AiOperation;
 use kiroscribe_core::error::{
     api_error_message, redact_api_keys, AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic,
     ErrorKind, IoErrorKind, ServiceName, REDACTED_API_KEY,
 };
 use kiroscribe_core::log_submit::SubmitFailureKind;
-use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
-use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
-use kiroscribe_core::transcribe::TranscriptDrop;
-use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::meeting_record::{
     MeetingRecord, RecordEntry, RecordedCandidate, RecordedCapture, RecordedCaptureSession,
     RecordedMicUser, RecordedMicrophone, RecordedSignals, RecordedSlack, FORMAT,
@@ -51,8 +46,12 @@ use kiroscribe_core::mic_store::{
     capture_report, location, safe_capture_name, safe_recorded_capture_name, CaptureSample,
     ChangedMic, LocationKind, MicEntry, MicStore,
 };
+use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
 use kiroscribe_core::secrets::ApiKeyStatus;
 use kiroscribe_core::settings::{Settings, TranscriptionProvider};
+use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
+use kiroscribe_core::transcribe::TranscriptDrop;
+use kiroscribe_core::transcript::Speaker;
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use serde_json::{json, Value};

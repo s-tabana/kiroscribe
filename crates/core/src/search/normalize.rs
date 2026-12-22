@@ -5,7 +5,12 @@ const HALFWIDTH_KATAKANA: &str = "ヲァィゥェォャュョッーアイウエ�
 
 fn halfwidth_katakana(c: char) -> Option<char> {
     let code = c as u32;
-    (0xFF66..=0xFF9D).contains(&code).then(|| HALFWIDTH_KATAKANA.chars().nth((code - 0xFF66) as usize).unwrap())
+    (0xFF66..=0xFF9D).contains(&code).then(|| {
+        HALFWIDTH_KATAKANA
+            .chars()
+            .nth((code - 0xFF66) as usize)
+            .unwrap()
+    })
 }
 
 /// 濁点・半濁点を付けた文字（なければ None）。
@@ -15,10 +20,15 @@ fn with_mark(base: char, mark: char) -> Option<char> {
     match base {
         'ウ' if voiced => Some('ヴ'),
         // カ〜ト（濁点）: カ キ ク ケ コ サ シ ス セ ソ タ チ ツ テ ト は、次の文字が濁音
-        'カ' | 'キ' | 'ク' | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ' | 'ツ' | 'テ' | 'ト' if voiced => {
+        'カ' | 'キ' | 'ク' | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ'
+        | 'ツ' | 'テ' | 'ト'
+            if voiced =>
+        {
             char::from_u32(code + 1)
         }
-        'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => char::from_u32(if voiced { code + 1 } else { code + 2 }),
+        'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => {
+            char::from_u32(if voiced { code + 1 } else { code + 2 })
+        }
         _ => None,
     }
 }

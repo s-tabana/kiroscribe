@@ -42,7 +42,11 @@ fn parse_manifest(text: &str) -> Result<Ids, HostError> {
         .get("key")
         .and_then(|key| key.as_str())
         .ok_or_else(|| {
-            HostError::with_codes("buildManifest", "invalidData", "拡張機能の key がありません")
+            HostError::with_codes(
+                "buildManifest",
+                "invalidData",
+                "拡張機能の key がありません",
+            )
         })?;
     let firefox = value
         .pointer("/browser_specific_settings/gecko/id")
@@ -66,7 +70,11 @@ pub fn chromium_id_from_key(key: &str) -> Result<String, HostError> {
     let der = base64::engine::general_purpose::STANDARD
         .decode(key.trim())
         .map_err(|_| {
-            HostError::with_codes("buildManifest", "invalidData", "拡張機能の key を読めません")
+            HostError::with_codes(
+                "buildManifest",
+                "invalidData",
+                "拡張機能の key を読めません",
+            )
         })?;
     let digest = Sha256::digest(der);
     let alphabet = b"abcdefghijklmnop";
@@ -107,8 +115,8 @@ mod tests {
         let not_json = parse_manifest("{").unwrap_err();
         assert_eq!(not_json.log_codes(), ("buildManifest", "invalidData"));
 
-        let missing_key = parse_manifest(r#"{"browser_specific_settings":{"gecko":{"id":"a@b"}}}"#)
-            .unwrap_err();
+        let missing_key =
+            parse_manifest(r#"{"browser_specific_settings":{"gecko":{"id":"a@b"}}}"#).unwrap_err();
         assert_eq!(missing_key.log_codes(), ("buildManifest", "invalidData"));
 
         let missing_firefox = parse_manifest(r#"{"key":"AAAA"}"#).unwrap_err();

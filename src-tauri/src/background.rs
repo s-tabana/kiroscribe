@@ -1,8 +1,8 @@
 //! 常駐まわり: タスクトレイ、閉じてもトレイに残る動作、Windows 起動時の自動起動、会議検出のポップアップ。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(test, feature = "e2e"))]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent};
@@ -10,7 +10,9 @@ use kiroscribe_core::settings::{RevisedSettings, Settings};
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder,
+};
 
 use crate::error::CmdResult;
 use crate::recording::{
@@ -76,10 +78,18 @@ pub enum PopupPayload {
     },
     /// 会議が終わったので録音を止めている（文字起こしの仕上げ中）
     #[serde(rename_all = "camelCase")]
-    Finishing { app: String, note_id: String, title: String },
+    Finishing {
+        app: String,
+        note_id: String,
+        title: String,
+    },
     /// 録音を止めた
     #[serde(rename_all = "camelCase")]
-    Stopped { app: String, note_id: String, title: String },
+    Stopped {
+        app: String,
+        note_id: String,
+        title: String,
+    },
     /// 自動で録音できなかった
     #[serde(rename_all = "camelCase")]
     Error { app: String, message: String },
@@ -88,10 +98,19 @@ pub enum PopupPayload {
     ConfirmStart { app: String, request_id: u64 },
     /// 会議終了の確認。期限 `deadline` は回答の照合にだけ使う。
     #[serde(rename_all = "camelCase")]
-    ConfirmEnd { app: String, note_id: String, title: String, deadline: i64 },
+    ConfirmEnd {
+        app: String,
+        note_id: String,
+        title: String,
+        deadline: i64,
+    },
     /// 会議が終わったかの確認に答えがなかったので、録音を止めた
     #[serde(rename_all = "camelCase")]
-    StoppedUnanswered { app: String, note_id: String, title: String },
+    StoppedUnanswered {
+        app: String,
+        note_id: String,
+        title: String,
+    },
 }
 
 impl BackgroundState {
@@ -196,11 +215,21 @@ impl BackgroundState {
 
 /// Windows の通知を出す（アクション センターにも残る）。E2E テスト用のビルドとテストでは、出さずに記録だけする。
 pub fn notify(app: &AppHandle, body: &str) {
-    app.state::<BackgroundState>().notices.lock().unwrap().push(body.to_string());
+    app.state::<BackgroundState>()
+        .notices
+        .lock()
+        .unwrap()
+        .push(body.to_string());
     #[cfg(not(any(test, feature = "e2e")))]
     {
         use tauri_plugin_notification::NotificationExt;
-        if let Err(err) = app.notification().builder().title("Kiroscribe").body(body).show() {
+        if let Err(err) = app
+            .notification()
+            .builder()
+            .title("Kiroscribe")
+            .body(body)
+            .show()
+        {
             eprintln!("通知を出せませんでした: {err}");
         }
     }
@@ -212,7 +241,9 @@ pub fn recording_changed(app: &AppHandle, state: RecordingState) {
         return;
     };
     let enabled = can_stop_from_tray(state);
-    background.tray_stop_enabled.store(enabled, Ordering::SeqCst);
+    background
+        .tray_stop_enabled
+        .store(enabled, Ordering::SeqCst);
     // メインスレッドが終了処理を待つ間は、同期待ちを伴うメニュー更新を行わない。
     if background.is_exit_waiting() {
         return;
@@ -283,15 +314,19 @@ fn present_popup(app: &AppHandle, payload: PopupPayload, open: bool) {
     };
 
     #[allow(unused_mut)]
-    let mut builder = WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::App("index.html#/popup".into()))
-        .title("Kiroscribe")
-        .inner_size(POPUP_WIDTH, POPUP_HEIGHT)
-        .position(x, y)
-        .resizable(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false);
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        POPUP_LABEL,
+        WebviewUrl::App("index.html#/popup".into()),
+    )
+    .title("Kiroscribe")
+    .inner_size(POPUP_WIDTH, POPUP_HEIGHT)
+    .position(x, y)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false);
     // E2E テスト用のビルドでだけ、メインウィンドウと同じウェブビューの引数を渡す（src/e2e.rs の browser_args）
     #[cfg(feature = "e2e")]
     if let Some(args) = crate::e2e::browser_args() {
@@ -344,7 +379,10 @@ pub(crate) fn set_visible_position(
     if only_if_framed && frame == (0, 0) {
         return;
     }
-    let _ = window.set_position(PhysicalPosition::new(target.x - frame.0, target.y - frame.1));
+    let _ = window.set_position(PhysicalPosition::new(
+        target.x - frame.0,
+        target.y - frame.1,
+    ));
 }
 
 /// 主モニターの右端から `margin_right`、下端から `margin_bottom` 内側に、
@@ -531,7 +569,11 @@ struct OpenNoteEvent {
 /// メインウィンドウを表示し、指定したノートを開く通知を送る。
 pub(crate) fn open_note_in_main(app: &AppHandle, note_id: String, enhance: bool) {
     show_main(app);
-    let _ = app.emit_to(MAIN_LABEL, EVENT_OPEN_NOTE, OpenNoteEvent { note_id, enhance });
+    let _ = app.emit_to(
+        MAIN_LABEL,
+        EVENT_OPEN_NOTE,
+        OpenNoteEvent { note_id, enhance },
+    );
 }
 
 /// ポップアップからノートを開く（`enhance` なら議事録の作成も始める）。
@@ -550,14 +592,20 @@ pub fn open_settings_from_popup(app: AppHandle) {
 
 fn tray_auto_item(app: &AppHandle) -> Option<CheckMenuItem<Runtime>> {
     // メニューの操作はメインスレッドを待つので、先にロックを外す。
-    app.state::<BackgroundState>().tray_auto_item.lock().unwrap().clone()
+    app.state::<BackgroundState>()
+        .tray_auto_item
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 async fn set_tray_checked(app: &AppHandle, checked: bool) {
     let background = app.state::<BackgroundState>();
     background.tray_auto_saved.store(checked, Ordering::SeqCst);
     let Some(item) = tray_auto_item(app) else {
-        background.tray_auto_checked.store(checked, Ordering::SeqCst);
+        background
+            .tray_auto_checked
+            .store(checked, Ordering::SeqCst);
         return;
     };
     dispatch_tray_check(&background, |tx| {
@@ -572,10 +620,14 @@ async fn set_tray_checked(app: &AppHandle, checked: bool) {
             }
             let _ = tx.send(());
         });
-    }).await;
+    })
+    .await;
 }
 
-async fn dispatch_tray_check(background: &BackgroundState, dispatch: impl FnOnce(tokio::sync::oneshot::Sender<()>)) {
+async fn dispatch_tray_check(
+    background: &BackgroundState,
+    dispatch: impl FnOnce(tokio::sync::oneshot::Sender<()>),
+) {
     // 直接終了ではメインスレッドが録音停止を待つので、反映待ちを解除する。
     let exiting = background.exit_started.notified();
     if background.is_exit_waiting() {
@@ -619,13 +671,18 @@ fn set_launch_at_login(app: &AppHandle, enabled: bool) -> Result<(), String> {
     {
         let _ = app;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        kiroscribe_core::autostart::set_enabled(AUTOSTART_NAME, &exe, &[AUTOSTART_ARG], enabled).map_err(|e| e.to_string())
+        kiroscribe_core::autostart::set_enabled(AUTOSTART_NAME, &exe, &[AUTOSTART_ARG], enabled)
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
         use tauri_plugin_autostart::ManagerExt;
         let autolaunch = app.autolaunch();
-        let result = if enabled { autolaunch.enable() } else { autolaunch.disable() };
+        let result = if enabled {
+            autolaunch.enable()
+        } else {
+            autolaunch.disable()
+        };
         result.map_err(|e| e.to_string())
     }
 }
@@ -645,7 +702,11 @@ fn registers_autostart() -> bool {
 }
 
 /// 保存中に届いたクリックは、メインスレッドを止めずにチェックの反映を待つ。
-pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u64) -> CmdResult<()> {
+pub(crate) async fn save_tray_choice(
+    app: &AppHandle,
+    checked: bool,
+    revision: u64,
+) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let save = state.settings_save.lock().await;
     if revision != state.tray_revision() {
@@ -655,7 +716,10 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
     let result = {
         let db = state.db();
         crate::debug::load_settings(app, &db).map(|before| {
-            let saved = db.save_tray_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            let saved = db.save_tray_settings(Settings {
+                auto_record_meetings: checked,
+                ..before.clone()
+            });
             (before, saved, db.auto_record_revision())
         })
     };
@@ -665,12 +729,18 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
             set_tray_checked(app, before.auto_record_meetings).await;
             let _ = app.emit(
                 EVENT_SETTINGS_CHANGED,
-                &RevisedSettings { settings: before, auto_record_revision: revision },
+                &RevisedSettings {
+                    settings: before,
+                    auto_record_revision: revision,
+                },
             );
             return Err(tray_save_failed(app, err));
         }
         Err(err) => {
-            let saved = app.state::<BackgroundState>().tray_auto_saved.load(Ordering::SeqCst);
+            let saved = app
+                .state::<BackgroundState>()
+                .tray_auto_saved
+                .load(Ordering::SeqCst);
             set_tray_checked(app, saved).await;
             return Err(tray_save_failed(app, err));
         }
@@ -678,13 +748,19 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
     apply_settings(app, &saved, &save).await;
     let _ = app.emit(
         EVENT_SETTINGS_CHANGED,
-        &RevisedSettings { settings: saved.clone(), auto_record_revision: revision },
+        &RevisedSettings {
+            settings: saved.clone(),
+            auto_record_revision: revision,
+        },
     );
     crate::meeting_watch::settings_changed(app, before.auto_record_meetings, &saved);
     Ok(())
 }
 
-fn tray_save_failed(app: &AppHandle, err: kiroscribe_core::CoreError) -> crate::error::CommandError {
+fn tray_save_failed(
+    app: &AppHandle,
+    err: kiroscribe_core::CoreError,
+) -> crate::error::CommandError {
     let diagnostic = kiroscribe_core::error::ErrorDiagnostic::from_core(&err);
     crate::debug::record(app, LogEvent::TraySaveFailed { diagnostic });
     err.into()
@@ -798,16 +874,20 @@ pub(crate) fn on_tray_menu(app: &AppHandle, id: &str) {
             let Some(checked) = tray_auto_item(app).and_then(|item| item.is_checked().ok()) else {
                 return;
             };
-            app.state::<BackgroundState>().tray_auto_checked.store(checked, Ordering::SeqCst);
+            app.state::<BackgroundState>()
+                .tray_auto_checked
+                .store(checked, Ordering::SeqCst);
             let revision = app.state::<AppState>().next_tray_revision();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = save_tray_choice(&app, checked, revision).await {
                     eprintln!("設定を保存できませんでした: {}", err.0);
                 }
-                app.state::<BackgroundState>().tray_completed.send_modify(|last| {
-                    *last = (*last).max(revision);
-                });
+                app.state::<BackgroundState>()
+                    .tray_completed
+                    .send_modify(|last| {
+                        *last = (*last).max(revision);
+                    });
             });
         }
         "quit" => quit(app),
@@ -834,7 +914,9 @@ pub fn setup_tray(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     // E2E テスト用のビルドでだけ、トレイを作れない環境のふりができる（src/e2e.rs）
     #[cfg(feature = "e2e")]
     if crate::e2e::tray_unavailable() {
-        return Err(tauri::Error::Io(std::io::Error::other("E2E: タスクトレイは使えないことにしています")));
+        return Err(tauri::Error::Io(std::io::Error::other(
+            "E2E: タスクトレイは使えないことにしています",
+        )));
     }
     let open = MenuItem::with_id(app, "open", "Kiroscribe を開く", true, None::<&str>)?;
     let auto = CheckMenuItem::with_id(
@@ -850,8 +932,12 @@ pub fn setup_tray(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Kiroscribe を終了", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &stop, &auto, &separator, &quit_item])?;
-    app.state::<BackgroundState>().register_auto_item(auto, settings.auto_record_meetings);
-    *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop);
+    app.state::<BackgroundState>()
+        .register_auto_item(auto, settings.auto_record_meetings);
+    *app.state::<BackgroundState>()
+        .tray_stop_item
+        .lock()
+        .unwrap() = Some(stop);
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Kiroscribe（会議の自動検出）")
@@ -897,14 +983,20 @@ mod tests {
         app.manage(BackgroundState::default());
         let app = app.handle();
         let stop = MenuItem::new(app, "録音を停止", false, None::<&str>).unwrap();
-        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+        *app.state::<BackgroundState>()
+            .tray_stop_item
+            .lock()
+            .unwrap() = Some(stop.clone());
 
         recording_changed(app, RecordingState::Recording);
         assert!(stop.is_enabled().unwrap());
 
         mark_quitting(app);
         recording_changed(app, RecordingState::Finishing);
-        assert!(!stop.is_enabled().unwrap(), "トレイ終了の仕上げ中は「録音を停止」を選べない");
+        assert!(
+            !stop.is_enabled().unwrap(),
+            "トレイ終了の仕上げ中は「録音を停止」を選べない"
+        );
     }
 
     /// メインスレッドが終了処理を待つ間は、同期する UI 操作を抑止する。
@@ -915,13 +1007,22 @@ mod tests {
         app.manage(BackgroundState::default());
         let app = app.handle();
         let stop = MenuItem::new(app, "録音を停止", true, None::<&str>).unwrap();
-        *app.state::<BackgroundState>().tray_stop_item.lock().unwrap() = Some(stop.clone());
+        *app.state::<BackgroundState>()
+            .tray_stop_item
+            .lock()
+            .unwrap() = Some(stop.clone());
 
         {
             let _exit_wait = begin_exit_wait(app);
             recording_changed(app, RecordingState::Finishing);
             assert!(stop.is_enabled().unwrap());
-            show_popup(app, PopupPayload::ConfirmStart { app: "Slack".into(), request_id: 1 });
+            show_popup(
+                app,
+                PopupPayload::ConfirmStart {
+                    app: "Slack".into(),
+                    request_id: 1,
+                },
+            );
             assert!(app.get_webview_window(POPUP_LABEL).is_none());
         }
 
@@ -992,12 +1093,20 @@ mod tests {
         let at = popup_position(&origin, &PhysicalSize::new(2880, 1620), 1.5);
         assert_eq!((at.x, at.y), (2880 - 570 - 24, 1620 - 192 - 96));
         let logical = at.to_logical::<f64>(1.5);
-        assert_eq!((logical.x, logical.y), (1920.0 - 380.0 - 16.0, 1080.0 - 128.0 - 64.0), "見た目の位置は 100% のときと同じ");
+        assert_eq!(
+            (logical.x, logical.y),
+            (1920.0 - 380.0 - 16.0, 1080.0 - 128.0 - 64.0),
+            "見た目の位置は 100% のときと同じ"
+        );
         // 125%: 端数は丸める（1px 以内）
         let at = popup_position(&origin, &PhysicalSize::new(1920, 1080), 1.25);
         assert_eq!((at.x, at.y), (1920 - 495, 1080 - 240));
         // 主モニターが原点にないとき（左に別のモニターがある、など）
-        let at = popup_position(&PhysicalPosition::new(-1280, 200), &PhysicalSize::new(1280, 720), 1.0);
+        let at = popup_position(
+            &PhysicalPosition::new(-1280, 200),
+            &PhysicalSize::new(1280, 720),
+            1.0,
+        );
         assert_eq!((at.x, at.y), (-1280 + 1280 - 396, 200 + 720 - 192));
     }
 
@@ -1011,23 +1120,39 @@ mod tests {
         // 録音中でなければ、設定の保存と索引の停止を合わせて最大 2 秒とする。
         for (elapsed, remaining) in [(0, 2000), (10, 1990), (1500, 500), (2000, 0), (2500, 0)] {
             assert_eq!(
-                crate::companion::shutdown_wait_for_exit(false, EXIT_RECORDING_WAIT, Duration::from_millis(elapsed)),
+                crate::companion::shutdown_wait_for_exit(
+                    false,
+                    EXIT_RECORDING_WAIT,
+                    Duration::from_millis(elapsed)
+                ),
                 Duration::from_millis(remaining)
             );
         }
         // 録音停止が上限 4 秒まで達しても、索引待ちは最大 0.5 秒に抑えて合計 4.5 秒以内にする
         assert_eq!(
-            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_secs(4)),
+            crate::companion::shutdown_wait_for_exit(
+                true,
+                EXIT_RECORDING_WAIT,
+                Duration::from_secs(4)
+            ),
             Duration::from_millis(500)
         );
         // 録音停止が速く終わった場合は、既定の 2 秒を超えない範囲で残りの予算を使う
         assert_eq!(
-            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_millis(500)),
+            crate::companion::shutdown_wait_for_exit(
+                true,
+                EXIT_RECORDING_WAIT,
+                Duration::from_millis(500)
+            ),
             Duration::from_secs(2)
         );
         // 予算を使い切った場合は 0 秒
         assert_eq!(
-            crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_secs(5)),
+            crate::companion::shutdown_wait_for_exit(
+                true,
+                EXIT_RECORDING_WAIT,
+                Duration::from_secs(5)
+            ),
             Duration::ZERO
         );
     }

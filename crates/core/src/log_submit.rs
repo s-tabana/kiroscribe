@@ -91,12 +91,16 @@ impl Intake {
     }
 
     fn build(base: &Url, token: &str) -> Result<Self> {
-        let token_ok = (1..=MAX_TOKEN_LEN).contains(&token.len()) && token.chars().all(|c| c.is_ascii_graphic());
+        let token_ok = (1..=MAX_TOKEN_LEN).contains(&token.len())
+            && token.chars().all(|c| c.is_ascii_graphic());
         if !token_ok {
             return Err(CoreError::Other(NOT_CONFIGURED.into()));
         }
         let base = base.as_str().trim_end_matches('/');
-        Ok(Self { url: format!("{base}/v1/logs/{APP_ID}"), token: token.to_string() })
+        Ok(Self {
+            url: format!("{base}/v1/logs/{APP_ID}"),
+            token: token.to_string(),
+        })
     }
 
     /// `POST` する URL（`<入口>/v1/logs/kiroscribe`）
@@ -111,7 +115,10 @@ impl Intake {
 }
 
 fn invalid(base: &str) -> CoreError {
-    CoreError::Other(format!("{NOT_CONFIGURED}（使えない送り先: {}）", base.chars().take(100).collect::<String>()))
+    CoreError::Other(format!(
+        "{NOT_CONFIGURED}（使えない送り先: {}）",
+        base.chars().take(100).collect::<String>()
+    ))
 }
 
 /// 入口の URL を読む。空白・制御文字、ユーザー名・パスワード、クエリ、フラグメントを含むものは断る
@@ -137,7 +144,8 @@ fn parse_base(base: &str) -> Result<Url> {
 pub fn intake() -> Result<Intake> {
     #[cfg(feature = "e2e")]
     {
-        let (base, token) = crate::e2e::log_intake().ok_or_else(|| CoreError::Other(NOT_CONFIGURED.into()))?;
+        let (base, token) =
+            crate::e2e::log_intake().ok_or_else(|| CoreError::Other(NOT_CONFIGURED.into()))?;
         Intake::local(&base, &token)
     }
     #[cfg(not(feature = "e2e"))]
@@ -172,7 +180,10 @@ struct Rejected {
 
 /// アプリの導入ごとの乱数の ID。最初に使うときに作って保存し、以後は同じ値を返す（利用者名や端末名は入れない）
 pub fn client_id(db: &Database) -> Result<String> {
-    if let Some(id) = db.get_value(CLIENT_ID_KEY)?.filter(|id| !id.trim().is_empty()) {
+    if let Some(id) = db
+        .get_value(CLIENT_ID_KEY)?
+        .filter(|id| !id.trim().is_empty())
+    {
         return Ok(id);
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -276,10 +287,14 @@ pub async fn submit_logs_detailed(
                 kind: SubmitFailureKind::InvalidResponse,
                 status: Some(status.as_u16()),
                 os_error: None,
-                error: CoreError::Other("ログは送りましたが、送り先の応答を読めませんでした".into()),
+                error: CoreError::Other(
+                    "ログは送りましたが、送り先の応答を読めませんでした".into(),
+                ),
             });
     }
-    let message = serde_json::from_str::<Rejected>(&body).map(|r| r.message).unwrap_or_default();
+    let message = serde_json::from_str::<Rejected>(&body)
+        .map(|r| r.message)
+        .unwrap_or_default();
     Err(SubmitError {
         kind: SubmitFailureKind::HttpRejected,
         status: Some(status.as_u16()),
@@ -388,7 +403,10 @@ mod tests {
         let failed = send_error_detailed(err);
         assert_eq!(failed.kind, SubmitFailureKind::Dns, "{shown}");
         assert!(
-            failed.error.to_string().starts_with("ログを送れませんでした。"),
+            failed
+                .error
+                .to_string()
+                .starts_with("ログを送れませんでした。"),
             "{}",
             failed.error
         );
@@ -417,7 +435,13 @@ mod tests {
             assert!(rejection_message(status, "").contains("しばらく待ってから"));
         }
         // 長い説明は切り詰める
-        assert_eq!(rejection_message(400, &"あ".repeat(500)).chars().filter(|&c| c == 'あ').count(), 200);
+        assert_eq!(
+            rejection_message(400, &"あ".repeat(500))
+                .chars()
+                .filter(|&c| c == 'あ')
+                .count(),
+            200
+        );
     }
 
     // [SET-017]
@@ -436,10 +460,15 @@ mod tests {
         let intake = Intake::production(LOG_INTAKE_URL, LOG_INTAKE_TOKEN).unwrap();
         #[cfg(not(feature = "e2e"))]
         let intake = intake().unwrap();
-        assert_eq!(intake.url(), "https://log-intake.seita-tabana.workers.dev/v1/logs/kiroscribe");
+        assert_eq!(
+            intake.url(),
+            "https://log-intake.seita-tabana.workers.dev/v1/logs/kiroscribe"
+        );
         assert_eq!(intake.token(), LOG_INTAKE_TOKEN);
         assert_eq!(
-            Intake::production("https://log-intake.seita-tabana.workers.dev/", "t").unwrap().url(),
+            Intake::production("https://log-intake.seita-tabana.workers.dev/", "t")
+                .unwrap()
+                .url(),
             "https://log-intake.seita-tabana.workers.dev/v1/logs/kiroscribe"
         );
     }
@@ -466,10 +495,16 @@ mod tests {
             "".into(),
         ] {
             let err = Intake::production(&base, "t").unwrap_err();
-            assert!(err.to_string().starts_with(NOT_CONFIGURED), "{base:?}: {err}");
+            assert!(
+                err.to_string().starts_with(NOT_CONFIGURED),
+                "{base:?}: {err}"
+            );
         }
         for token in ["", " ", "a b", "改行\n", &"t".repeat(MAX_TOKEN_LEN + 1)] {
-            assert!(Intake::production(&format!("https://{host}"), token).is_err(), "{token:?}");
+            assert!(
+                Intake::production(&format!("https://{host}"), token).is_err(),
+                "{token:?}"
+            );
         }
     }
 
@@ -483,7 +518,9 @@ mod tests {
         assert!(Intake::local("http://localhost:4010", "t").is_ok());
         assert!(Intake::local("http://[::1]:4010", "t").is_ok());
         assert_eq!(
-            Intake::local("http://127.0.0.1:4010/logs/", "t").unwrap().url(),
+            Intake::local("http://127.0.0.1:4010/logs/", "t")
+                .unwrap()
+                .url(),
             "http://127.0.0.1:4010/logs/v1/logs/kiroscribe"
         );
         for base in [
@@ -523,6 +560,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("ログが大きすぎるため送れません（21 MB。上限は 20 MB）"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("ログが大きすぎるため送れません（21 MB。上限は 20 MB）"),
+            "{err}"
+        );
     }
 }
