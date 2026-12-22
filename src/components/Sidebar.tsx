@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { NoteSummary } from "../lib/types";
+import type { NoteSummary, RecordingStatus } from "../lib/types";
 import { groupByDay, timeLabel } from "../lib/dates";
 import { displayTitle, matchesQuery } from "../lib/notes";
 import type { Updater } from "../hooks/useUpdater";
@@ -8,9 +8,9 @@ import { GearIcon, HelpIcon, LogoMark, PlusIcon, SearchIcon } from "./icons";
 
 interface SidebarProps {
   notes: NoteSummary[];
+  loading: boolean;
   selectedId: string | null;
-  /** 録音中（または仕上げ中）のノート */
-  recordingNoteId: string | null;
+  recordingStatus: RecordingStatus;
   query: string;
   /** メモの本文・議事録・文字起こしまで含めた検索で当てはまったノート（結果がまだなければ null） */
   foundIds: ReadonlySet<string> | null;
@@ -78,7 +78,7 @@ export function Sidebar(props: SidebarProps) {
       </label>
 
       <nav className="note-list" aria-label="ノート一覧">
-        {groups.length === 0 && (
+        {groups.length === 0 && (notes.length > 0 || !props.loading) && (
           <p className="note-list-empty">
             {notes.length === 0 ? "まだノートがありません" : "一致するノートがありません"}
           </p>
@@ -99,8 +99,12 @@ export function Sidebar(props: SidebarProps) {
                       <span className={note.title.trim() ? "" : "is-untitled"}>
                         {displayTitle(note.title)}
                       </span>
-                      {note.id === props.recordingNoteId ? (
-                        <span className="rec-dot is-live" title="録音中" aria-label="録音中" />
+                      {props.recordingStatus.state !== "idle" && note.id === props.recordingStatus.noteId ? (
+                        <span
+                          className={props.recordingStatus.state === "recording" ? "rec-dot is-live" : "rec-dot"}
+                          title="録音中"
+                          aria-label="録音中"
+                        />
                       ) : (
                         <time>{timeLabel(note.createdAt)}</time>
                       )}

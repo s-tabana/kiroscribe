@@ -736,11 +736,25 @@ function DebugLogSave() {
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    backend
-      .getDebugLogStatus()
-      .then((status) => setVerboseUntil(status.verboseUntil))
-      .catch(() => setVerboseUntil(null));
-  }, [backend]);
+    if (switching || verboseUntil === null) return;
+    let active = true;
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const status = await backend.getDebugLogStatus();
+        if (active) setVerboseUntil(status.verboseUntil);
+      } catch {
+        if (active && verboseUntil === undefined) setVerboseUntil(null);
+      }
+      if (active && verboseUntil !== undefined) timer = window.setTimeout(refresh, 2000);
+    };
+    if (verboseUntil === undefined) void refresh();
+    else timer = window.setTimeout(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [backend, switching, verboseUntil]);
 
   const toggleVerbose = async (enabled: boolean) => {
     setMessage(null);

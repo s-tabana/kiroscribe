@@ -118,6 +118,25 @@ impl Resampler {
         out
     }
 
+    /// 長い無音の前に、フィルターに残った語尾を取り出す。
+    pub(crate) fn drain_tail(&mut self) -> Vec<f32> {
+        if self.is_passthrough() {
+            return Vec::new();
+        }
+        let pos = self.pos;
+        let pending_len = self.pending.len();
+        for _ in 0..self.taps.len() {
+            let filtered = self.low_pass(0.0);
+            self.pending.push(filtered);
+        }
+        let tail = self.process(&[]);
+        // 語尾を取り出すための無音で変換位置を進めず、確定した音声も残さない。
+        self.pos = pos;
+        self.pending.clear();
+        self.pending.resize(pending_len, 0.0);
+        tail
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0.0;
         self.pending.clear();
@@ -172,6 +191,18 @@ mod tests {
         let out: Vec<f32> = input.chunks(1000).flat_map(|c| r.process(c)).collect();
         assert!((out.len() as i64 - 32_000).abs() <= 2, "len = {}", out.len());
         assert!((rms(&out[200..]) - 0.4 / 2f32.sqrt()).abs() < 0.02);
+    }
+
+    // [TRN-007][TRN-016]
+    #[test]
+    fn draining_the_tail_keeps_the_resampling_position_without_replaying_audio() {
+        let mut actual = Resampler::new(44_100, 16_000);
+        let mut reference = Resampler::new(44_100, 16_000);
+        actual.process(&[0.5; 1_000]);
+        reference.process(&[0.0; 1_000]);
+        assert!(rms(&actual.drain_tail()) > 0.0);
+        let next = sine(300.0, 44_100, 0.02, 0.4);
+        assert_eq!(actual.process(&next), reference.process(&next));
     }
 
     // [TRN-007]

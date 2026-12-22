@@ -495,11 +495,27 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(events_named(&events, "open-settings").len(), 1);
     assert_eq!(s.ok("close_popup", json!({})), Value::Null);
 
-    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
     let meeting_handle = s.window.app_handle().clone();
     let meeting_event = |event: kiroscribe_core::meetings::MeetingEvent| {
         crate::meeting_watch::submit(&meeting_handle, event);
     };
+    // ---- 自動録音を開始できずに消したノートの通知 [MTG-015][IPC-005] ----
+    std::fs::write(fixture.file("mic-error.txt"), "マイクが見つかりません").unwrap();
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::started(
+        kiroscribe_core::meetings::MeetingApp::Teams,
+    ));
+    assert_eq!(s.wait_for_popup("error")["app"], "Teams");
+    let deleted = events_named(&events, "note-deleted");
+    assert_eq!(deleted.len(), 1);
+    assert!(!deleted[0].as_str().unwrap().is_empty());
+    assert_ne!(deleted[0], meeting_note);
+    std::fs::remove_file(fixture.file("mic-error.txt")).unwrap();
+    meeting_event(kiroscribe_core::meetings::MeetingEvent::Ended(
+        kiroscribe_core::meetings::MeetingApp::Teams,
+    ));
+    assert_eq!(s.ok("close_popup", json!({})), Value::Null);
+
+    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
     meeting_event(kiroscribe_core::meetings::MeetingEvent::started_capture_only(
         kiroscribe_core::meetings::MeetingApp::Discord,
     ));

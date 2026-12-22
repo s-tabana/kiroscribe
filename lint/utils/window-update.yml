@@ -1,0 +1,4 @@
+id: window-update
+language: Rust
+rule:
+  regex: '(^\s*\(*\s*|::|\.)(show_popup|show_main|open_note_in_main|open_companion_window|sync_snapshot|sync_window)\s*\)*$'

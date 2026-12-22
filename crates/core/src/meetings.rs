@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
 use crate::slack_log::{SlackFallbackReason, SlackView};
+use crate::time::Moment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1606,7 +1607,24 @@ impl MeetingTracker {
         self.last_tick_ms = now_ms;
     }
 
-    /// PC の時計が戻ったら、各起点を同じだけ戻し、前回までの経過時間を保つ。
+    /// 実行中は単調時計で判定し、記録の再生では記録した時刻を使う。
+    pub fn tick_live(&mut self, detected: Option<Detection>, continuing: bool, now: Moment) -> Option<MeetingEvent> {
+        self.tick(detected, continuing, now.ticks)
+    }
+
+    pub fn observe_live(&mut self, observation: &Observation, own_exe: Option<&str>, now: Moment) -> Option<MeetingEvent> {
+        self.observe(observation, own_exe, now.ticks)
+    }
+
+    pub fn slack_capture_active_live(&mut self, capture: Option<&CaptureSignal>, now: Moment) -> bool {
+        self.slack_capture_active(capture, now.ticks)
+    }
+
+    pub fn confirming_ms(&self, now: Moment) -> Option<i64> {
+        self.confirming_since().map(|since| now.ticks.saturating_sub(since))
+    }
+
+    /// 記録の再生で時刻が戻った場合は、各起点を同じだけ戻す。
     fn update_clock(&mut self, now_ms: i64) {
         if now_ms < self.last_tick_ms {
             let rollback = self.last_tick_ms.abs_diff(now_ms);
@@ -2657,7 +2675,7 @@ mod tests {
 
     // [MTG-008][MTG-040]
     #[test]
-    fn clock_rollback_after_leaving_ends_recording_within_28_seconds() {
+    fn clock_rollback_after_leaving_ends_recording_after_20_seconds() {
         for app in [MeetingApp::SlackHuddle, MeetingApp::Zoom] {
             let mut tracker = MeetingTracker::default();
             let meeting = found(app, false);
@@ -2670,17 +2688,41 @@ mod tests {
 
             // 退出直後に時計が 30 秒戻り、退出の 2 秒後に初めて不在を検出する。
             let ended_after = (2_000..=60_000).step_by(2_000).find(|elapsed| {
-                tracker.tick(None, false, 60_000 - 30_000 + elapsed)
+                tracker.tick_live(None, false, Moment::simulated(60_000 - 30_000 + elapsed, 60_000 + elapsed))
                     == Some(MeetingEvent::Ended(app))
             });
-            assert_eq!(ended_after, Some(22_000), "{app:?}");
+            assert_eq!(ended_after, Some(20_000), "{app:?}");
             assert_eq!(tracker.recording_app(), None);
         }
     }
 
     // [MTG-008][MTG-064]
     #[test]
-    fn clock_advance_counts_toward_end_grace() {
+    fn wall_change_alone_does_not_end_a_meeting() {
+        let mut live = MeetingTracker::default();
+        let zoom = Observation { zoom_meeting_window: true, ..Observation::default() };
+        live.observe_live(&zoom, None, Moment::simulated(0, 0));
+        let changed = Moment::simulated(600_000, 2_000);
+        assert_eq!(live.observe_live(&zoom, None, changed), None);
+        assert_eq!(live.confirming_ms(changed), Some(2_000));
+        assert_eq!(live.observe_live(&zoom, None, changed.offset(2_000)), Some(MeetingEvent::started(MeetingApp::Zoom)));
+        let active = opened(vec![snap("slack.exe", "active")]);
+        let mut sessions = MeetingTracker::default();
+        assert!(sessions.slack_capture_active_live(Some(&active), Moment::simulated(0, 0)));
+        assert!(sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed));
+        assert!(!sessions.slack_capture_active_live(Some(&CaptureSignal::failed()), changed.offset(58_001)));
+
+        let mut tracker = MeetingTracker::default();
+        let meeting = found(MeetingApp::Zoom, false);
+        tracker.tick(meeting, false, 0);
+        tracker.tick(meeting, false, 4_000);
+        let now = Moment::simulated(34_000, 4_000);
+        assert_eq!(tracker.tick_live(None, false, now), None);
+    }
+
+    // [MTG-008][MTG-064]
+    #[test]
+    fn sleep_counts_toward_end_grace() {
         for (meeting, jump) in [
             (Detection::desktop(MeetingApp::SlackHuddle), 30_000),
             (Detection::capture_only(MeetingApp::Discord), 3_600_000),
@@ -2690,7 +2732,7 @@ mod tests {
             tracker.tick(Some(meeting), false, 4_000);
             tracker.set_recording_app(Some(meeting.app));
             assert_eq!(
-                tracker.tick(None, false, 4_000 + jump),
+                tracker.tick_live(None, false, Moment::simulated(4_000 + jump, 4_000 + jump)),
                 Some(MeetingEvent::Ended(meeting.app))
             );
         }

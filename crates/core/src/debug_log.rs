@@ -14,7 +14,6 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
@@ -23,6 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::redact_api_keys;
+use crate::time::{now_ms, Moment};
+
+mod verbose;
+use verbose::{at_ms, Verbose};
 
 pub use crate::debug_log_schema::*;
 
@@ -348,6 +351,9 @@ pub fn format_ms(ms: i64) -> String {
 }
 
 struct Writer {
+    verbose: Option<Verbose>,
+    /// 保存した期限を消すまで保持する。
+    expired: Option<i64>,
     /// いま書いているファイルの日付
     day: Option<NaiveDate>,
     /// その日のファイルの大きさ
@@ -361,16 +367,12 @@ struct Writer {
 #[derive(Clone)]
 pub struct DebugLog {
     inner: Arc<DebugLogInner>,
+    clock: fn() -> Moment,
 }
 
 struct DebugLogInner {
     dir: PathBuf,
     writer: Mutex<Writer>,
-    /// 「詳しい記録」を続ける期限（UNIX ミリ秒）。0 ならオフ
-    verbose_until: AtomicI64,
-    /// 期限が過ぎてオフに戻した「詳しい記録」の期限（UNIX ミリ秒）。0 ならなし。
-    /// 呼び出す側が [`DebugLog::take_expired`] で受け取り、保存してある期限を消す
-    expired: AtomicI64,
 }
 
 /// 既存のログファイルから読み取った、前回起動の要約。
@@ -400,18 +402,23 @@ impl DebugLog {
     /// `dir`（ふつうはアプリのデータ保存先の `logs/`）にログを書く。フォルダを作る。
     /// 古いファイルは、最初の 1 行を書くとき（と、日付が変わったとき）に消す。
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_clock(dir, Moment::now)
+    }
+
+    pub fn open_with_clock(dir: impl Into<PathBuf>, clock: fn() -> Moment) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self {
+            clock,
             inner: Arc::new(DebugLogInner {
                 dir,
                 writer: Mutex::new(Writer {
                     day: None,
+                    verbose: None,
+                    expired: None,
                     size: 0,
                     capped: false,
                 }),
-                verbose_until: AtomicI64::new(0),
-                expired: AtomicI64::new(0),
             }),
         })
     }
@@ -420,29 +427,29 @@ impl DebugLog {
         &self.inner.dir
     }
 
-    /// 「詳しい記録」の期限を決める（`None` ならオフ）。
-    pub fn set_verbose_until(&self, until_ms: Option<i64>) {
+    fn writer(&self) -> std::sync::MutexGuard<'_, Writer> {
         self.inner
-            .verbose_until
-            .store(until_ms.unwrap_or(0), Ordering::SeqCst);
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 「詳しい記録」の期限（`now_ms` の時点でオフなら `None`）。
-    pub fn verbose_until(&self, now_ms: i64) -> Option<i64> {
-        let until = self.inner.verbose_until.load(Ordering::SeqCst);
-        (until > now_ms).then_some(until)
-    }
-
-    /// 型付きの出来事を書く（いまの時刻で）。
     pub fn record(&self, event: LogEvent) {
-        self.record_at(Local::now(), event);
+        self.record_and_check_expiry(event);
+    }
+
+    /// 書き込み順と時計を確認する順をそろえる。今回の書き込みで期限を過ぎた場合は true を返す。
+    pub fn record_and_check_expiry(&self, event: LogEvent) -> bool {
+        let mut writer = self.writer();
+        let now = (self.clock)();
+        self.write_event(&mut writer, at_ms(now.wall_ms), now, event)
     }
 
     /// パニックフックから呼ぶ書き込み。
     /// 同一スレッドが書き込みロックを保持したままパニックした場合にデッドロックしないよう、
     /// 短い待機付きの `try_lock` を使い、毒化されたロックも回復して書き込む。
     pub fn record_panic(&self, event: LogEvent) -> bool {
-        self.record_panic_at(Local::now(), event)
+        self.record_panic_at(at_ms(now_ms()), event)
     }
 
     pub fn record_panic_at<Tz: TimeZone>(&self, at: DateTime<Tz>, event: LogEvent) -> bool {
@@ -477,50 +484,41 @@ impl DebugLog {
     /// `at` の日のファイルに 1 行書く。戻したなら、過ぎた期限を返す（同じ期限について 1 回だけ）。
     /// アプリを止めている間に期限が過ぎたときは、起動して期限を読み込んだあとに呼ぶ。
     pub fn expire_verbose_at<Tz: TimeZone>(&self, at: DateTime<Tz>) -> Option<i64> {
-        let at = at.with_timezone(&Local);
-        let mut writer = self
-            .inner
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.expire_verbose(&mut writer, at)
+        let ms = at.timestamp_millis();
+        self.expire_verbose(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms))
     }
 
-    fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>) -> Option<i64> {
-        let until = self.inner.verbose_until.load(Ordering::SeqCst);
-        if until == 0 || until > at.timestamp_millis() {
+    fn expire_verbose(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment) -> Option<i64> {
+        let timer = writer.verbose.as_ref()?;
+        let until = timer.deadline(now);
+        if now.since(timer.end) < 0 {
             return None;
         }
-        // 書く人は writer のロックを持っているので、ここで戻せるのは 1 回だけ
-        self.inner.verbose_until.store(0, Ordering::SeqCst);
+        writer.verbose = None;
+        writer.expired = Some(until);
         let line = LogEvent::LogVerboseEnded { until_ms: until }.into_line(format_time(&at));
         self.append(writer, at, line);
-        self.inner.expired.store(until, Ordering::SeqCst);
         Some(until)
     }
 
-    /// 期限が過ぎてオフに戻した「詳しい記録」の期限を、1 回だけ返す（保存してある期限を消すため）。
+    /// 自動でオフに戻した期限を 1 回だけ返す。
     pub fn take_expired(&self) -> Option<i64> {
-        let until = self.inner.expired.swap(0, Ordering::SeqCst);
-        (until != 0).then_some(until)
+        self.writer().expired.take()
     }
 
-    /// `at` の時刻の出来事として書く。書けなかったとき（ディスクがいっぱい など）は、何もしない。
-    /// 「詳しい記録」の期限が過ぎていたら、先にオフに戻す（[`DebugLog::expire_verbose_at`]）。
+    /// 指定時刻の出来事を書く。
     pub fn record_at<Tz: TimeZone>(&self, at: DateTime<Tz>, event: LogEvent) {
-        let at = at.with_timezone(&Local);
-        let now_ms = at.timestamp_millis();
-        let mut writer = self
-            .inner
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.expire_verbose(&mut writer, at);
-        if event.level() == Level::Detail && self.verbose_until(now_ms).is_none() {
-            return;
+        let ms = at.timestamp_millis();
+        self.write_event(&mut self.writer(), at.with_timezone(&Local), Moment::simulated(ms, ms), event);
+    }
+
+    fn write_event(&self, writer: &mut Writer, at: DateTime<Local>, now: Moment, event: LogEvent) -> bool {
+        let expired = self.expire_verbose(writer, at, now).is_some();
+        if event.level() != Level::Detail || writer.verbose.is_some() {
+            let line = event.into_line(format_time(&at));
+            self.append(writer, at, line);
         }
-        let line = event.into_line(format_time(&at));
-        self.append(&mut writer, at, line);
+        expired
     }
 
     fn append(&self, writer: &mut Writer, at: DateTime<Local>, line: Line) {
@@ -1004,6 +1002,45 @@ mod tests {
         assert!(dir.path().join("other.txt").exists());
     }
 
+    fn check_verbose_rollback(rollback_ms: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+        let start = at("2026-11-27T10:00:00+09:00").timestamp_millis();
+        let until = start + VERBOSE_MS;
+        log.set_verbose_until(Some(until));
+        let mid = start + VERBOSE_MS / 2;
+        assert_eq!(log.verbose_until(Moment::simulated(mid, mid)), Some(until));
+        let adjusted = until - rollback_ms;
+        let displayed = log.verbose_until(Moment::simulated(mid - rollback_ms, mid));
+        assert!(log.verbose_until(Moment::simulated(adjusted - 1, until - 1)).is_some());
+        let end = Local.timestamp_millis_opt(adjusted).unwrap();
+        assert_eq!(log.expire_verbose(&mut log.writer(), end, Moment::simulated(adjusted, until)), Some(adjusted));
+        assert_eq!(displayed, Some(adjusted));
+        assert_eq!(log.verbose_until(Moment::simulated(adjusted, until)), None);
+        let events = lines(&dir.path().join(file_name(end.date_naive())));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].fields["until"], format_ms(adjusted));
+
+        log.set_verbose_until(Some(adjusted));
+        assert_eq!(
+            log.expire_verbose_at(end - chrono::Duration::milliseconds(1)),
+            None
+        );
+        assert_eq!(log.expire_verbose_at(end), Some(adjusted));
+    }
+
+    // [LOG-010]
+    #[test]
+    fn verbose_rollback_30s() {
+        check_verbose_rollback(30_000);
+    }
+
+    // [LOG-010]
+    #[test]
+    fn verbose_rollback_10m() {
+        check_verbose_rollback(600_000);
+    }
+
     /// 「詳しい記録」がオンの間だけ detail を書き、期限が過ぎたら自動でオフに戻して記録する。
     // [LOG-010]
     #[test]
@@ -1040,7 +1077,7 @@ mod tests {
             },
         );
 
-        assert_eq!(log.verbose_until(after_deadline.timestamp_millis()), None);
+        assert_eq!(log.verbose_until(Moment::simulated(after_deadline.timestamp_millis(), after_deadline.timestamp_millis())), None);
         assert_eq!(log.take_expired(), Some(until));
         assert_eq!(log.take_expired(), None);
         assert_eq!(
@@ -1065,7 +1102,7 @@ mod tests {
         log.set_verbose_until(Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), Some(yesterday));
         assert_eq!(log.expire_verbose_at(today), None);
-        assert_eq!(log.verbose_until(today.timestamp_millis()), None);
+        assert_eq!(log.verbose_until(Moment::simulated(today.timestamp_millis(), today.timestamp_millis())), None);
 
         log.record_at(
             today,

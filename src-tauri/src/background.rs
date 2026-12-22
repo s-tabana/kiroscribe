@@ -86,7 +86,7 @@ pub enum PopupPayload {
     /// 録音セッションだけを根拠に会議を検出したとき、録音を始めるかを聞いている
     #[serde(rename_all = "camelCase")]
     ConfirmStart { app: String, request_id: u64 },
-    /// 長い録音で、会議が終わったかを聞いている（`deadline` は、回答の照合用の期限。UNIX ミリ秒）
+    /// 会議終了の確認。期限 `deadline` は回答の照合にだけ使う。
     #[serde(rename_all = "camelCase")]
     ConfirmEnd { app: String, note_id: String, title: String, deadline: i64 },
     /// 会議が終わったかの確認に答えがなかったので、録音を止めた

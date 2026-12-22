@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use crate::audio::capture;
 use crate::error::{CoreError, Result};
-use crate::recorder::{run_transcription_worker_shared, spawn_source_thread, RecorderSink, SourceProcessor};
+use crate::recorder::{run_transcription_worker_shared, spawn_source_thread, AudioFrame, RecorderSink, SourceProcessor};
 use crate::retry::RetryPolicy;
 use crate::transcribe::Transcribe;
 use crate::transcript::Speaker;
+
+pub(crate) const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
@@ -27,6 +29,14 @@ pub struct RecordingSession {
     sources: Vec<Speaker>,
 }
 
+fn spawn_recording_source(
+    processor: SourceProcessor,
+    frames: std::sync::mpsc::Receiver<AudioFrame>,
+    capture_start: crate::time::Moment,
+) -> JoinHandle<()> {
+    spawn_source_thread(processor, frames, capture_start, IDLE_INTERVAL, crate::time::Moment::now)
+}
+
 impl RecordingSession {
     /// 録音を始める。音声デバイスは専用スレッドで開き、停止までそのスレッドが保持する
     /// （Windows の COM 初期化を UI スレッドや非同期ランタイムと混ぜないため）。
@@ -39,6 +49,7 @@ impl RecordingSession {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let capture_sink = sink.clone();
+        let capture_start = crate::time::Moment::now();
         let capture_thread = std::thread::Builder::new()
             .name("kiroscribe-capture".into())
             .spawn(move || {
@@ -71,7 +82,7 @@ impl RecordingSession {
                 job_tx,
                 sink.clone(),
             );
-            processor_threads.push(spawn_source_thread(processor, source.frames));
+            processor_threads.push(spawn_recording_source(processor, source.frames, capture_start));
             workers.push(runtime.spawn(run_transcription_worker_shared(
                 job_rx,
                 transcriber.clone(),
@@ -192,6 +203,48 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::finish_session_handles;
+
+    // [TRN-006]
+    #[test]
+    fn recording_checks_the_clock_every_quarter_second() {
+        assert_eq!(super::IDLE_INTERVAL, Duration::from_millis(250));
+    }
+
+    // [TRN-006][TRN-016][REC-012]
+    #[test]
+    fn recording_source_uses_the_current_clock_while_waiting() {
+        use super::{spawn_recording_source, AudioFrame, RecorderSink, SourceProcessor, Speaker};
+        use std::sync::mpsc;
+
+        struct Sink(mpsc::Sender<()>);
+        impl RecorderSink for Sink {
+            fn on_transcript(&self, _: Speaker, _: i64, _: i64, _: String) {}
+            fn on_error(&self, message: String) { panic!("{message}"); }
+            fn on_level(&self, _: Speaker, level: f32) {
+                if level == 0.0 {
+                    let _ = self.0.send(());
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (level, zero) = mpsc::channel();
+        let (jobs, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let processor = SourceProcessor::new(
+            Speaker::Them, 16_000, Arc::new(AtomicBool::new(false)), jobs, Arc::new(Sink(level)),
+        );
+        // 最初の受信待ちで空きが 3 秒を超えるように、音声の末尾を 2.9 秒前にする。
+        let end = crate::time::Moment::now().offset(-2_900);
+        let samples = (0..24_000).map(|i| if i % 4_800 < 3_200 { 0.3 } else { 0.001 }).collect();
+        tx.send(AudioFrame { captured_at: end, samples }).unwrap();
+        let thread = spawn_recording_source(processor, rx, end.offset(-1_500));
+        let reset = zero.recv_timeout(Duration::from_millis(950));
+        let first = results.try_recv();
+        drop(tx);
+        thread.join().unwrap();
+        reset.unwrap();
+        assert_eq!(first.unwrap().started_at, end.wall_ms - 1_500);
+    }
 
     /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば true を返し、完了した処理の結果が残る。
     // [TRY-012]

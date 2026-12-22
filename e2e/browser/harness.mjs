@@ -5,10 +5,12 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import https from "node:https";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { freePorts } from "../lib/driver-ports.mjs";
+import { onTestExit } from "../lib/driver-cleanup.mjs";
+import { waitForServer } from "../lib/webdriver.mjs";
 import { chromiumIdFromKey } from "../../scripts/check-browser-extension.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -32,20 +34,6 @@ const PAGE = `<!doctype html>
 <title>${TITLE_MARKER}</title>
 <p>meeting</p>
 `;
-
-const cleanups = new Set();
-
-function syncCleanup() {
-  for (const cleanup of cleanups) {
-    try {
-      cleanup();
-    } catch {
-      // プロセスの終了時は、残ったものだけを止める
-    }
-  }
-}
-
-process.on("exit", syncCleanup);
 
 export function redact(text) {
   return String(text)
@@ -196,17 +184,6 @@ export function encodeFrame(value) {
   return Buffer.concat([header, body]);
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
 function commandOnPath(name) {
   const found = spawnSync("which", [name], { encoding: "utf8" });
   if (found.status !== 0) return null;
@@ -228,11 +205,6 @@ export async function disposeAll(dir, steps) {
     }
   }
   removeWorkDir(dir);
-}
-
-function registerCleanup(fn) {
-  cleanups.add(fn);
-  return () => cleanups.delete(fn);
 }
 
 export async function geckodriverBinary() {
@@ -417,7 +389,7 @@ export async function startMeetServer() {
   });
   const { port } = server.address();
   const url = `https://${MEET_HOST}:${port}/${ROOM_MARKER}`;
-  const unregister = registerCleanup(() => {
+  const unregister = onTestExit(() => {
     server.closeAllConnections?.();
     server.close();
   });
@@ -490,20 +462,6 @@ function firefoxCapabilities(binary) {
   };
 }
 
-async function waitForStatus(port) {
-  const started = Date.now();
-  while (Date.now() - started < 15_000) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/status`);
-      if (response.ok) return;
-    } catch {
-      // まだ待ち受ける前
-    }
-    await sleep(100);
-  }
-  throw new Error("geckodriver が応答しません");
-}
-
 function copySource(dir) {
   const target = path.join(dir, "source");
   fs.mkdirSync(target, { recursive: true });
@@ -529,17 +487,20 @@ export async function startFirefox({ mode, binary, driver = null }) {
     hostManifest(wrapper, ids, "firefox"),
   );
   const extensionPath = mode === "signed" ? path.join(EXTENSION_DIR, "signed", "kiroscribe-meeting-signals.xpi") : copySource(dir);
-  const port = await freePort();
+  const executable = driver ?? (await geckodriverBinary());
+  const [port] = await freePorts(1);
   const stderr = { text: "" };
   const stdout = { text: "" };
-  const child = spawn(driver ?? (await geckodriverBinary()), ["--host", "127.0.0.1", "--port", String(port)], {
+  const child = spawn(executable, ["--host", "127.0.0.1", "--port", String(port)], {
     detached: true,
     env: isolatedEnv(dir, tmp),
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const ready = waitForServer(child, "geckodriver", port);
+  ready.catch(() => {}); // open で失敗を報告する。
   collect(child.stdout, stdout);
   collect(child.stderr, stderr);
-  const unregister = registerCleanup(() => {
+  const stopDriver = () => {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
@@ -549,14 +510,15 @@ export async function startFirefox({ mode, binary, driver = null }) {
         // 終了済み
       }
     }
-  });
+  };
+  const unregister = onTestExit(stopDriver);
 
   let client = null;
   const session = {
     logPath,
     version: ids.version,
     async open() {
-      await waitForStatus(port);
+      await ready;
       const created = await new WebDriver(`http://127.0.0.1:${port}`, "").send("POST", "/session", firefoxCapabilities(binary));
       const id = created?.sessionId;
       if (!id) throw new Error("Firefox のセッションを作れませんでした");
@@ -604,33 +566,22 @@ export async function startFirefox({ mode, binary, driver = null }) {
       await client.send("DELETE", `/session/${client.id}/window`);
     },
     async dispose() {
-      try {
-        await disposeAll(dir, [
-          async () => {
-            if (!client) return;
-            await Promise.race([
-              client.send("DELETE", `/session/${client.id}`).catch(() => {}),
-              sleep(5_000),
-            ]);
-          },
-          async () => {
-            try {
-              process.kill(-child.pid, "SIGKILL");
-            } catch {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // 終了済み
-              }
-            }
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-          },
-          async () => removeWorkDir(tmp),
-        ]);
-      } finally {
-        unregister();
-      }
+      await disposeAll(dir, [
+        async () => {
+          if (!client) return;
+          await Promise.race([
+            client.send("DELETE", `/session/${client.id}`).catch(() => {}),
+            sleep(5_000),
+          ]);
+        },
+        async () => {
+          stopDriver();
+          unregister();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        },
+        async () => removeWorkDir(tmp),
+      ]);
     },
     browserNote() {
       return redact(stderr.text || stdout.text).slice(-2_000);
@@ -655,16 +606,21 @@ export async function startChromium(chromium) {
   writeJson(path.join(userData, "NativeMessagingHosts", `${HOST_NAME}.json`), manifest);
 
   let context = null;
-  let browserPid = null;
+  let closing;
   const notes = [];
-  const unregister = registerCleanup(() => {
-    if (browserPid === null) return;
-    try {
-      process.kill(browserPid, "SIGKILL");
-    } catch {
-      // 終了済み
-    }
-  });
+  function closeContext() {
+    closing ??= context.close().catch(() => {});
+    return closing;
+  }
+  function stopChromium() {
+    const browser = context?.browser();
+    if (!browser?.isConnected()) return;
+    // Playwright の Browser は PID を公開しない。中断時は終了を要求する。
+    const proc = typeof browser.process === "function" ? browser.process() : browser.process;
+    if (proc?.pid) process.kill(proc.pid, "SIGKILL");
+    else return closeContext();
+  }
+  const unregister = onTestExit(stopChromium);
 
   const session = {
     logPath,
@@ -673,6 +629,9 @@ export async function startChromium(chromium) {
       context = await chromium.launchPersistentContext(userData, {
         // 同梱の headless shell は拡張機能を読めない。chromium チャンネルは、通常の Chromium を headless で起動する。
         channel: "chromium",
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
         headless: true,
         acceptDownloads: false,
         ignoreHTTPSErrors: true,
@@ -687,9 +646,6 @@ export async function startChromium(chromium) {
           "--ignore-certificate-errors",
         ],
       });
-      const browser = context.browser();
-      const proc = typeof browser?.process === "function" ? browser.process() : browser?.process;
-      browserPid = proc?.pid ?? null;
       const remember = (text) => {
         notes.push(redact(text));
         if (notes.length > 20) notes.shift();
@@ -731,25 +687,16 @@ export async function startChromium(chromium) {
       await this.page.close();
     },
     async dispose() {
-      try {
-        await disposeAll(dir, [
-          async () => {
-            if (!context) return;
-            await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
-          },
-          async () => {
-            if (browserPid === null) return;
-            try {
-              process.kill(browserPid, "SIGKILL");
-            } catch {
-              // 終了済み
-            }
-          },
-          async () => removeWorkDir(tmp),
-        ]);
-      } finally {
-        unregister();
-      }
+      await disposeAll(dir, [
+        async () => {
+          if (!context) return;
+          await Promise.race([closeContext(), sleep(5_000)]);
+        },
+        () => {
+          if (unregister()) stopChromium();
+        },
+        async () => removeWorkDir(tmp),
+      ]);
     },
     browserNote() {
       return notes.join("\n");

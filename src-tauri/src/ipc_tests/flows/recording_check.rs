@@ -19,6 +19,12 @@ impl Harness {
         tauri::async_runtime::block_on(async move { crate::recording_check::tick(&handle, now).await });
     }
 
+    fn check_clocks(&self, wall: i64, ticks: i64) {
+        tauri::async_runtime::block_on(crate::recording_check::tick_with_clock(self.app.handle(), || {
+            kiroscribe_core::time::Moment::simulated(wall, ticks)
+        }));
+    }
+
     /// 録音を `minutes` 分前に始めたことにする（話した時刻は、いまのまま）。
     fn backdate(&self, minutes: i64) {
         let handle = self.app.handle().clone();
@@ -503,7 +509,7 @@ fn rollback_accepts_both_answers_to_the_original_question() {
         h.check_at(now);
         let deadline = h.deadline();
         h.check_at(now + MIN);
-        h.check_at(now - 9 * MIN);
+        h.check_clocks(now - 9 * MIN, now + MIN);
         assert_eq!(h.answer_to(&note, deadline, keep), Value::Null);
         assert_eq!(h.recording_state(), if keep { "recording" } else { "idle" });
         assert_ne!(h.popup()["kind"], "confirmEnd");
@@ -524,17 +530,19 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     assert!(h.events("recording-status").is_empty());
 
     // 別の窓の取得で、次の判定より先に時計の戻りを検出する。
+    *h.app.state::<RecorderState>().status_time.lock().unwrap() =
+        Some(kiroscribe_core::time::Moment::simulated(start, start + MIN));
     let corrected = h.ok("get_recording_status", json!({}));
     assert_ne!(corrected["runningSince"], initial["runningSince"]);
     assert!(h.events("recording-status").is_empty());
     let poll = now_ms() + 5_000;
-    h.check_at(poll);
+    h.check_clocks(poll, poll + MIN);
     assert_eq!(h.events("recording-status"), vec![corrected.clone()]);
-    h.check_at(poll + 5_000);
+    h.check_clocks(poll + 5_000, poll + 5_000 + MIN);
     assert_eq!(h.events("recording-status").len(), 1);
 
     h.clear_events();
-    h.check_at(poll + 5_000 - 2 * MIN);
+    h.check_clocks(poll + 5_000 - 2 * MIN, poll + 5_000 + MIN);
     let events = h.events("recording-status");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["state"], "recording");
@@ -548,4 +556,67 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     h.clear_events();
     h.check_at(now_ms() + 5_000);
     assert!(h.events("recording-status").is_empty());
+}
+
+// [REC-016]
+#[test]
+fn recording_start_corrections_accumulate_since_the_last_event() {
+    let h = Harness::new();
+    let note = h.note("定例", "");
+    let initial = h.ok("start_recording", json!({ "noteId": note }));
+    let ticks = initial["runningSince"].as_i64().unwrap() + MIN;
+    let wall = ticks + 2 * MIN;
+    h.clear_events();
+    h.check_clocks(wall, ticks);
+    let events = h.events("recording-status");
+    assert_eq!(events.len(), 1);
+    let base = events[0]["runningSince"].as_i64().unwrap();
+    h.clear_events();
+
+    let check = |offset: i64, notify: bool| {
+        h.check_clocks(wall + offset, ticks);
+        let events = h.events("recording-status");
+        assert_eq!(events.len(), usize::from(notify), "補正量 {offset} ミリ秒");
+        if notify {
+            assert_eq!(events[0]["runningSince"], base + offset);
+        }
+        h.clear_events();
+    };
+    check(8, false);
+    check(16, false);
+    check(17, true);
+    for offset in 18..=33 {
+        check(offset, false);
+    }
+
+    // 別の窓が補正後の起点を取得しても、次の通知の基準は変わらない。
+    *h.app.state::<RecorderState>().status_time.lock().unwrap() =
+        Some(kiroscribe_core::time::Moment::simulated(wall + 34, ticks));
+    assert_eq!(
+        h.ok("get_recording_status", json!({}))["runningSince"],
+        base + 34
+    );
+    assert!(h.events("recording-status").is_empty());
+    check(34, true);
+    check(17, true);
+}
+
+// [REC-016]
+#[test]
+fn status_updates_hold_the_recording_lock_until_delivery() {
+    let h = Harness::new();
+    let note = h.note("定例", "");
+    let initial = h.ok("start_recording", json!({ "noteId": note }));
+    let start = initial["runningSince"].as_i64().unwrap();
+
+    // 通知の時点で一時停止や停止が同じロックを取得できないことを確かめる。
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(h.app.manage(crate::recording::StatusLockProbe(tx)));
+    h.check_clocks(start - MIN, start);
+    assert!(rx.try_recv().unwrap(), "時計の補正");
+    tauri::async_runtime::block_on(crate::recording::lose_system_audio_for_test(h.app.handle()));
+    assert!(rx.recv_timeout(super::super::fixture::WAIT).unwrap(), "相手の音声の喪失");
+    assert_eq!(h.ok("get_recording_status", json!({}))["sources"], json!(["me"]));
+    h.ok("pause_recording", json!({}));
+    assert_eq!(h.events("recording-status").last().unwrap()["state"], "paused");
 }

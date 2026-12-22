@@ -336,6 +336,7 @@ impl ClaudeClient {
 
 #[cfg(test)]
 mod tests {
+    use crate::requests;
     use std::sync::atomic::AtomicUsize;
 
     use wiremock::matchers::{body_partial_json, header, method, path};
@@ -397,6 +398,7 @@ mod tests {
     async fn streams_text_and_sends_expected_request() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .and(path("/messages"))
             .and(header("x-api-key", "sk-ant-test"))
             .and(header("anthropic-version", ANTHROPIC_VERSION))
@@ -433,6 +435,7 @@ mod tests {
     async fn access_token_is_sent_as_bearer_instead_of_api_key() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .and(path("/messages"))
             .and(header("authorization", "Bearer sk-ant-oat01-test"))
             .and(header("anthropic-version", ANTHROPIC_VERSION))
@@ -446,7 +449,8 @@ mod tests {
         let client = ClaudeClient::with_access_token("sk-ant-oat01-test", "claude-opus-5-5").with_base_url(&server.uri());
         let result = client.stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast()).await.unwrap();
         assert_eq!(result.text, "了解");
-        let requests = server.received_requests().await.unwrap();
+        let requests = requests::app_requests(&server).await;
+        assert_eq!(requests.len(), 1);
         assert!(requests.iter().all(|r| !r.headers.contains_key("x-api-key")));
     }
 
@@ -475,7 +479,7 @@ mod tests {
             json!({"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "後半"}}),
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
         ]);
-        Mock::given(method("POST")).respond_with(sse_response(body)).mount(&server).await;
+        Mock::given(method("POST")).and(requests::is_app).respond_with(sse_response(body)).mount(&server).await;
         let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&server.uri());
         let result = client
             .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
@@ -491,6 +495,7 @@ mod tests {
     async fn refusal_is_an_error() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(sse_response(text_stream(&[], "refusal")))
             .mount(&server)
             .await;
@@ -522,6 +527,7 @@ mod tests {
     async fn retries_before_any_text() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(OverloadedOnce(AtomicUsize::new(0)))
             .expect(2)
             .mount(&server)
@@ -544,6 +550,7 @@ mod tests {
             json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
         ]);
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(sse_response(body))
             .expect(1)
             .mount(&server)
@@ -561,6 +568,7 @@ mod tests {
     async fn auth_errors_surface_message() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(401).set_body_json(json!({
                 "type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}
             })))
@@ -581,6 +589,7 @@ mod tests {
     async fn cancel_stops_streaming() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(sse_response(text_stream(&["a", "b"], "end_turn")))
             .mount(&server)
             .await;
@@ -618,6 +627,7 @@ mod tests {
     async fn cancel_takes_effect_while_waiting_for_the_response() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(sse_response(text_stream(&["遅れて届く回答"], "end_turn")).set_delay(Duration::from_secs(5)))
             .mount(&server)
             .await;
@@ -632,14 +642,12 @@ mod tests {
     // [MIN-005][CHT-006]
     #[tokio::test]
     async fn cancel_takes_effect_while_the_stream_is_silent() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         // 前半を送ったあと、何も送らずに接続を保ち続けるサーバー
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 16 * 1024];
-            let _ = socket.read(&mut buffer).await;
+            let mut socket = crate::socket::accept_app(listener, "/messages").await;
             let events = sse(&[
                 json!({"type": "message_start", "message": {"model": "claude-opus-5-5"}}),
                 json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
@@ -664,9 +672,11 @@ mod tests {
     async fn cancel_takes_effect_while_waiting_to_retry() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {"type": "api_error", "message": "x"}})))
             .mount(&server)
             .await;
+        crate::probe::send(&server).await;
         let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&server.uri());
         let slow_retry = RetryPolicy {
             max_attempts: 4,
@@ -676,13 +686,14 @@ mod tests {
         let mut received = Vec::new();
         let took = cancelled_within(&client, &slow_retry, Duration::from_millis(300), &mut received).await;
         assert!(took < Duration::from_millis(500), "中止が効くまでに {took:?} かかった");
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "中止したあとに、もう一度送っている");
+        assert_eq!(requests::app_requests(&server).await.len(), 1, "中止したあとに、もう一度送っている");
     }
 
     #[tokio::test]
     async fn shared_http_client_is_reused_across_api_key_and_model_changes() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .and(path("/messages"))
             .and(header("x-api-key", "sk-ant-first"))
             .and(body_partial_json(json!({ "model": "claude-opus-5-5" })))
@@ -691,6 +702,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
+            .and(requests::is_app)
             .and(path("/messages"))
             .and(header("x-api-key", "sk-ant-second"))
             .and(body_partial_json(json!({ "model": "claude-sonnet-5-5" })))
