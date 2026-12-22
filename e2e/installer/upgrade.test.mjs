@@ -19,7 +19,7 @@ import { test } from "../lib/app.mjs";
 import { noteTitles, openNote, openSettings, sel, settingsCheck } from "../lib/ui.mjs";
 import { visibleWindows } from "../lib/uia.mjs";
 import { BUILD_INFO } from "./build.mjs";
-import { fileVersion, install, isAlive, kill, uninstall, waitFor } from "./windows.mjs";
+import { fileVersion, install, isAlive, kill, rememberEntries, uninstall, waitFor } from "./windows.mjs";
 
 const build = JSON.parse(fs.readFileSync(BUILD_INFO, "utf8"));
 const NEW = build.new.version;
@@ -38,13 +38,32 @@ const NOTE = {
   created_at: Date.now(),
   updated_at: Date.now(),
 };
-/** 既定（オン）と違う値にする。ほかの項目は、アプリが既定値で補う */
-const SETTINGS = JSON.stringify({ autoRecordMeetings: false });
+/**
+ * 前の公開版（v0.5.15）が設定を保存したときと同じ形の、全項目の JSON。
+ * 項目がなくなったときに既定値で補われて気づけないことがないよう、値は既定と違うものにする。
+ * 起動しただけで PC や CI の環境を変えないよう、自動の更新はオフ、自動起動もオフにする
+ */
+const SETTINGS = {
+  language: "en",
+  transcriptionProvider: "custom",
+  transcriptionBaseUrl: "https://stt.example.invalid/v1",
+  transcriptionModel: "e2e-transcribe",
+  claudeModel: "claude-sonnet-5-5",
+  inputDeviceId: "e2e-mic",
+  captureSystemAudio: false,
+  myName: "テスト利用者",
+  autoRecordMeetings: false,
+  launchAtLogin: false,
+  autoUpdate: false,
+  companion: false,
+  companionModel: "claude-sonnet-5-5",
+  companionNotes: false,
+};
+const SETTINGS_JSON = JSON.stringify(SETTINGS);
 
 const hasProductData = fs.existsSync(PRODUCT_DATA_DIR);
-const hadLocalDir = fs.existsSync(PRODUCT_LOCAL_DIR);
-/** テストが作り、終わりに消すフォルダ */
-const createdDirs = [];
+/** テストが始まったあとに増えたものを、終わりに消す関数 */
+const cleanups = [];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -54,27 +73,39 @@ before(async () => {
 });
 after(async () => {
   await uninstall().catch((error) => console.warn(`後片付けのアンインストールに失敗しました: ${error.message}`));
-  // WebView2 のプロセスは少し遅れて終わるので、消せるまで試し直す
-  for (const dir of createdDirs) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  for (const cleanup of cleanups) cleanup();
 });
 
-/** 公開のリリースのファイルを取得する。通信の失敗と HTTP 5xx のときだけ、2 秒おいて試し直す（合わせて 3 回まで） */
-async function download(url) {
+/** 公開版の取得（すべてのファイルの合計）にかける時間の上限。テストの上限（10 分）より先に終わらせる */
+const DOWNLOAD_BUDGET = 5 * 60_000;
+
+/**
+ * 公開のリリースのファイルを取得する。通信の失敗と HTTP 408・429・5xx のときだけ、間隔を 2 秒から倍々に延ばして
+ * 試し直す（合わせて 5 回まで）。deadline（時刻、ミリ秒）を過ぎる試行はしない
+ */
+async function download(url, deadline) {
   let failure;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    if (attempt > 1) await sleep(2_000);
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    if (attempt > 1) {
+      const wait = 2_000 * 2 ** (attempt - 2);
+      if (Date.now() + wait >= deadline) break;
+      await sleep(wait);
+    }
+    const timeout = Math.min(120_000, deadline - Date.now());
+    if (timeout <= 0) break;
     let response;
     try {
-      response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+      response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
       if (response.ok) return Buffer.from(await response.arrayBuffer());
     } catch (error) {
       failure = error;
       continue;
     }
     failure = new Error(`HTTP ${response.status}`);
-    if (response.status < 500) break;
+    if (response.status < 500 && response.status !== 408 && response.status !== 429) break;
   }
-  throw new Error(`${url} を取得できません: ${failure.cause?.message ?? failure.message}`, { cause: failure });
+  const reason = failure?.cause?.message ?? failure?.message ?? "取得の時間の上限を過ぎました";
+  throw new Error(`公開版の取得に失敗しました（${url}）: ${reason}`, { cause: failure });
 }
 
 /** 前の公開版（製品のビルド）を起動し、データベースができてメインウィンドウが出たら止める */
@@ -137,15 +168,15 @@ test(
   { timeout: 10 * 60_000, skip: hasProductData && !process.env.CI && `本物のデータに触れないため飛ばします（${PRODUCT_DATA_DIR} があります）` },
   async (ctx) => {
     assert.equal(hasProductData, false, `テストの前から ${PRODUCT_DATA_DIR} があるので、確かめられません`);
-    createdDirs.push(PRODUCT_DATA_DIR);
-    if (!hadLocalDir) createdDirs.push(PRODUCT_LOCAL_DIR);
+    cleanups.push(rememberEntries(PRODUCT_DATA_DIR), rememberEntries(PRODUCT_LOCAL_DIR));
 
-    const latest = JSON.parse((await download(LATEST_JSON)).toString("utf8"));
+    const deadline = Date.now() + DOWNLOAD_BUDGET;
+    const latest = JSON.parse((await download(LATEST_JSON, deadline)).toString("utf8"));
     const url = latest.platforms["windows-x86_64"].url;
     // 失敗したときの材料（作業フォルダの直下のファイル）に含めないよう、下のフォルダに置く
     const setup = path.join(ctx.work.dir, "previous", path.basename(new URL(url).pathname));
     fs.mkdirSync(path.dirname(setup), { recursive: true });
-    fs.writeFileSync(setup, await download(url));
+    fs.writeFileSync(setup, await download(url, deadline));
     const previous = await install(setup);
     assert.equal(previous.displayVersion, latest.version);
     console.log(`前の公開版 ${previous.displayVersion} を入れました`);
@@ -159,7 +190,7 @@ test(
         NOTE.created_at,
         NOTE.updated_at,
       );
-      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app', ?)").run(SETTINGS);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app', ?)").run(SETTINGS_JSON);
     });
 
     // 利用者がダウンロードした新しいインストーラを、アンインストールせずにそのまま実行したのと同じ
@@ -167,7 +198,7 @@ test(
     assert.equal(info.displayVersion, NEW);
     assert.equal(fileVersion(info.exe), NEW);
     assert.equal(info.installLocation, previous.installLocation);
-    assert.deepEqual(await withProductDatabase(readData), { note: NOTE, settings: SETTINGS });
+    assert.deepEqual(await withProductDatabase(readData), { note: NOTE, settings: SETTINGS_JSON });
 
     fs.mkdirSync(ctx.work.dataDir, { recursive: true });
     for (const name of [DB_FILE, `${DB_FILE}-wal`, `${DB_FILE}-shm`]) {
@@ -184,5 +215,8 @@ test(
     await session.waitForText(sel.settingsDialog, `Kiroscribe ${NEW}`);
     const check = await session.$(settingsCheck("会議を検出したら自動で録音・文字起こしする"));
     assert.equal(await check.isSelected(), false, "変えた設定が、既定に戻っている");
+    // 画面が使う読み込み結果で、全項目を確かめる（新しい版で項目が増えてもよいように、入れた項目だけを比べる）
+    const loaded = await session.executeAsync(`() => window.__TAURI_INTERNALS__.invoke("get_settings")`);
+    assert.deepEqual(Object.fromEntries(Object.keys(SETTINGS).map((key) => [key, loaded[key]])), SETTINGS);
   },
 );
