@@ -186,13 +186,26 @@ export function NoteView({
   }, [backend, noteId, recordingHere]);
 
   // 議事録の生成中は、届いた文字を表示に足していく（この画面が生成中の表示をしているときだけ）
-  useEffect(
-    () =>
-      backend.onEnhanceDelta((e) => {
+  useEffect(() => {
+    let cancelled = false;
+    const unsubscribe = backend.onEnhanceDelta(
+      (e) => {
         if (e.noteId === noteId) setStreaming((prev) => (prev === null ? prev : prev + e.delta));
-      }),
-    [backend, noteId],
-  );
+      },
+      // 登録が済む前に届いた文字はこの画面に届かないので、作成中の文章の全体に置き換える
+      () => {
+        const run = currentEnhanceRun(backend, noteId);
+        if (cancelled || !run) return;
+        // ここで読む。あとから届く文字は、この文章に足す
+        const text = run.text;
+        setStreaming((prev) => (prev === null ? prev : text));
+      },
+    );
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [backend, noteId]);
 
   // 議事録の作成中に別のノートへ移って、戻ってきたとき: 作成は裏で続いているので、それまでに届いた文章とともに
   // 作成中の表示に戻し、終わったら結果を反映する（終わってから戻ったときは、上の読み込みで完成した議事録が出る）

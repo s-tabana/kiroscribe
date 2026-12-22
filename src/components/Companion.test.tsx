@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
@@ -249,7 +249,6 @@ describe("会議の相棒の設定", () => {
   });
 
   it("[IDX-008] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {
-    const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
     // 作り直しの戻り値（作っている途中）が届く前に、作り終えた知らせが届く
@@ -258,9 +257,18 @@ describe("会議の相棒の設定", () => {
       backend.setSearchIndexStatus({ state: "ready", files: 7, updatedAt: new Date(2026, 10, 27, 9, 0).getTime(), revision: building.revision + 2 });
       return { ...building, revision: building.revision + 1 };
     });
-    await user.click(within(area).getByRole("button", { name: "索引を作り直す" }));
-    expect(await within(area).findByText("索引に入っています: 7 件（9:00 に更新）")).toBeInTheDocument();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const rebuild = within(area).getByRole("button", { name: "索引を作り直す" });
+    await waitFor(() => expect(rebuild).toBeEnabled());
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(rebuild);
+      // 戻り値が画面に反映される時点より後まで時計を進める
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(within(area).getByText("索引に入っています: 7 件（9:00 に更新）")).toBeInTheDocument();
   });
 

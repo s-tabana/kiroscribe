@@ -2775,6 +2775,114 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
     assert_eq!(h.popup()["kind"], "confirmStart", "20 秒以上途切れたあとの新しい通話では確認を出す");
 }
 
+/// 答えの無い録音前の確認が、60 秒で 1 回だけ取り下げられていることを確かめる。
+fn assert_confirm_timed_out(h: &Harness, request_id: u64) {
+    assert_eq!(h.popup(), Value::Null);
+    let withdrawn = h.debug_log_events("meeting.auto_record.confirm_withdrawn");
+    assert_eq!(withdrawn.len(), 1, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["fields"]["requestId"], request_id);
+    assert_eq!(withdrawn[0]["fields"]["reason"], "timeout");
+}
+
+/// 確認を出して 60 秒の時点で処理キューに積む取り下げが、ポップアップを閉じる。
+// [POP-016][MTG-011][MTG-064][LOG-005]
+#[test]
+fn queued_expiry_withdraws_the_confirmation_after_sixty_seconds() {
+    use crate::meeting_watch::{expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS};
+    use kiroscribe_core::time::Moment;
+
+    let h = Harness::new();
+    let asked_at = 10_000;
+    h.meeting_at(
+        MeetingEvent::started_capture_only(MeetingApp::Discord),
+        asked_at,
+    );
+    let request_id = h.popup()["requestId"].as_u64().unwrap();
+
+    let before = asked_at + CONFIRM_TIMEOUT_MS - 1;
+    expire_pending_confirm_queued(h.app.handle(), Moment::simulated(before, before));
+    flush_meeting_queue(&h);
+    assert_eq!(h.popup()["kind"], "confirmStart");
+
+    let expired = asked_at + CONFIRM_TIMEOUT_MS;
+    expire_pending_confirm_queued(h.app.handle(), Moment::simulated(expired, expired));
+    flush_meeting_queue(&h);
+    assert_confirm_timed_out(&h, request_id);
+}
+
+/// 検出の繰り返しの 1 回分が、60 秒答えの無い確認を取り下げる。
+// [POP-016][MTG-011][MTG-064][LOG-005]
+#[test]
+fn a_detection_poll_withdraws_the_confirmation_after_sixty_seconds() {
+    use crate::meeting_watch::{poll_once, Detector, CONFIRM_TIMEOUT_MS};
+    use kiroscribe_core::time::Moment;
+
+    let h = Harness::new();
+    let asked_at = 10_000;
+    h.meeting_at(
+        MeetingEvent::started_capture_only(MeetingApp::Discord),
+        asked_at,
+    );
+    let request_id = h.popup()["requestId"].as_u64().unwrap();
+
+    // `meeting.txt` が無いので、この回は会議が見えず、新しい判定には進行中の会議も無い。
+    let mut detector = Detector::new(None, String::new());
+    let expired = asked_at + CONFIRM_TIMEOUT_MS;
+    poll_once(
+        h.app.handle(),
+        &mut detector,
+        Moment::simulated(expired, expired),
+    );
+    flush_meeting_queue(&h);
+    assert_confirm_timed_out(&h, request_id);
+}
+
+/// ちょうど 60 秒の回に会議の終了が確定したときは、終了を時間切れより先に処理する。
+// [POP-016][MTG-011][MTG-064][LOG-005]
+#[test]
+fn a_detection_poll_processes_the_meeting_end_before_the_confirmation_timeout() {
+    use crate::meeting_watch::{poll_once, Detector, CONFIRM_TIMEOUT_MS};
+    use kiroscribe_core::time::Moment;
+
+    let h = Harness::new();
+    let asked_at = 10_000;
+    let mut detector = Detector::new(None, String::new());
+    detector.tracker.end_grace_ms = DEFAULT_END_GRACE_MS;
+    let active = discord_capture_observation("active");
+    let confirming_since = asked_at - detector.tracker.start_confirm_ms;
+    assert_eq!(
+        detector.tracker.observe(&active, None, confirming_since),
+        None
+    );
+    let started = detector
+        .tracker
+        .observe(&active, None, asked_at)
+        .expect("会議の開始");
+    assert_eq!(
+        started,
+        MeetingEvent::started_capture_only(MeetingApp::Discord)
+    );
+    h.meeting_at(started, asked_at);
+    let request_id = h.popup()["requestId"].as_u64().unwrap();
+
+    // 最後に会議が見えた時刻を、終了の猶予が 60 秒の回で切れる時刻にする。
+    let expired = asked_at + CONFIRM_TIMEOUT_MS;
+    let last_seen = expired - DEFAULT_END_GRACE_MS;
+    assert_eq!(detector.tracker.observe(&active, None, last_seen), None);
+    poll_once(
+        h.app.handle(),
+        &mut detector,
+        Moment::simulated(expired, expired),
+    );
+    flush_meeting_queue(&h);
+
+    assert_eq!(h.popup(), Value::Null);
+    let withdrawn = h.debug_log_events("meeting.auto_record.confirm_withdrawn");
+    assert_eq!(withdrawn.len(), 1, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["fields"]["requestId"], request_id);
+    assert_eq!(withdrawn[0]["fields"]["reason"], "meetingEnded");
+}
+
 /// 60 秒より前に答えたとき・既存の取り下げ条件が先に起きたとき・仕上げ中に保留して後から確認を出したときは、
 /// 60 秒の取り下げより元の動きが先に効き、確認を出した時点から 60 秒を数える。
 // [POP-016][MTG-011][MTG-013][MTG-064][LOG-005]
