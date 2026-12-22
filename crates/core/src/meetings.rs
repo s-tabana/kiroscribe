@@ -2295,6 +2295,31 @@ mod tests {
         }
     }
 
+    /// ログの `phase` に書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
+    // [LOG-005]
+    #[test]
+    fn phase_name_strings_are_fixed() {
+        // `PhaseName` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
+        let text_and_next = |phase: PhaseName| match phase {
+            PhaseName::Idle => ("idle", Some(PhaseName::Confirming)),
+            PhaseName::Confirming => ("confirming", Some(PhaseName::Active)),
+            PhaseName::Active => ("active", Some(PhaseName::Fading)),
+            PhaseName::Fading => ("fading", None),
+        };
+        for phase in std::iter::successors(Some(PhaseName::Idle), |phase| text_and_next(*phase).1) {
+            let text = text_and_next(phase).0;
+            assert_eq!(
+                serde_json::to_value(phase).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(
+                serde_json::from_value::<PhaseName>(serde_json::json!(text)).unwrap(),
+                phase
+            );
+        }
+        assert!(serde_json::from_value::<PhaseName>(serde_json::json!("Idle")).is_err());
+    }
+
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
     /// フルパス（利用者の名前を含む）とウィンドウのタイトルは入れない。
     // [LOG-005]
