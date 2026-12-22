@@ -32,6 +32,7 @@ import {
   type ReleaseNote,
   type Segment,
   type TranscriptBreak,
+  type RevisedSettings,
   type Settings,
   type Speaker,
   type UpdateStatus,
@@ -325,6 +326,15 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     ...DEFAULT_SETTINGS,
     ...options.settings,
   });
+  /** 自動録音の保存値の通し番号。保存値が変わるたびに 1 つ進める（本体と同じ規則）。 */
+  let autoRecordRevision = 0;
+  /** 設定の保存値を入れ替え、自動録音の値が変わったときは通し番号を進める。 */
+  const store = (next: Settings) => {
+    if (next.autoRecordMeetings !== settings.autoRecordMeetings) autoRecordRevision += 1;
+    settings = next;
+  };
+  /** 保存値と通し番号を、同じ時点の組にして返す。 */
+  const revised = (): RevisedSettings => ({ ...settings, autoRecordRevision });
   const keys: Record<Exclude<Provider, "custom">, boolean> = {
     openai: false,
     openrouter: false,
@@ -387,7 +397,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   /** 自動で更新したあと、次にウィンドウを開いたときに知らせるバージョン */
   let updatedNotice: string | null = null;
   const mainShownEvents = new Emitter<void>();
-  const settingsEvents = new Emitter<Settings>();
+  const settingsEvents = new Emitter<RevisedSettings>();
   /** プレビューで、索引に入っていることにするファイルの件数（フォルダごと） */
   const FOLDER_FILES = 12;
   let searchFolders: SearchFolderStatus[] = [];
@@ -752,7 +762,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       breaks.delete(id);
     },
     async getSettings() {
-      return { ...settings };
+      return revised();
     },
     async saveSettings(next, autoRecordChanged = true) {
       const companionBefore = settings.companion;
@@ -770,7 +780,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
             ? TRANSCRIPTION_MODEL
             : model || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL;
       }
-      settings = {
+      store({
         ...next,
         autoRecordMeetings: autoRecordChanged ? next.autoRecordMeetings : settings.autoRecordMeetings,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
@@ -780,7 +790,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         myName: next.myName.trim(),
         inputDeviceId: next.inputDeviceId?.trim() || null,
         companionModel: next.companionModel.trim() || DEFAULT_SETTINGS.companionModel,
-      };
+      });
       if (settings.companion !== companionBefore) publishSearchIndex();
       // 自動更新の切り替えは、すぐに効く（オフにしたら、待っている自動インストールをやめる）
       if (!settings.autoUpdate && update.ready) setUpdate({ ...update, ready: false });
@@ -791,9 +801,9 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
           throw "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 削除に失敗しました）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください";
         }
         customKeyOrigin = null;
-        return { ...settings, deletedCustomKey: true };
+        return { ...revised(), deletedCustomKey: true };
       }
-      return { ...settings };
+      return revised();
     },
     async getApiKeyStatus() {
       return status();
@@ -1355,8 +1365,8 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
     onSettingsChanged: async (cb) => settingsEvents.on(cb),
     async toggleAutoRecordFromTray() {
-      settings = { ...settings, autoRecordMeetings: !settings.autoRecordMeetings };
-      settingsEvents.emit({ ...settings });
+      store({ ...settings, autoRecordMeetings: !settings.autoRecordMeetings });
+      settingsEvents.emit(revised());
     },
     simulateUpdate(version, { notes, announce } = {}) {
       published = { version, notes: notes ?? null, publishedAt: now() };
