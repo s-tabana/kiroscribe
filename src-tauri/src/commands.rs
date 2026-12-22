@@ -3,7 +3,7 @@
 use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptions};
 use kiroscribe_core::notes::{Note, NotePatch, NoteSummary};
 use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider, MSG_SAVE_CUSTOM_URL_FIRST};
-use kiroscribe_core::settings::{custom_base_url_origin, Settings};
+use kiroscribe_core::settings::{custom_base_url_origin, RevisedSettings, Settings};
 use tauri::{Manager, State};
 
 use crate::error::{CmdResult, CommandError};
@@ -62,15 +62,15 @@ pub async fn delete_note(
 // ---- 設定 ----
 
 #[tauri::command]
-pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Settings> {
-    Ok(crate::debug::load_settings(&app, &state.db())?)
+pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RevisedSettings> {
+    Ok(crate::debug::load_revised_settings(&app, &state.db())?)
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveSettingsResult {
     #[serde(flatten)]
-    pub(crate) settings: Settings,
+    pub(crate) settings: RevisedSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     deleted_custom_key: Option<bool>,
 }
@@ -110,7 +110,7 @@ async fn save_settings_inner(
 ) -> CmdResult<SaveSettingsResult> {
     let save = state.settings_save.lock().await;
     let recorder = app.state::<RecorderState>();
-    let (before, saved, companion_sync) = recorder
+    let (before, revised, companion_sync) = recorder
         .with_companion(|active| {
             crate::companion::live::save_settings(&app, &state, active, settings, tray_revision)
         })
@@ -119,20 +119,22 @@ async fn save_settings_inner(
         crate::companion::window::sync_snapshot(&app, snapshot, cause);
     }
     let was_auto_recording = before.as_ref().is_some_and(|before| before.auto_record_meetings);
+    let saved = &revised.settings;
     let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
-    tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), &saved));
-    crate::background::apply_settings(&app, &saved, &save).await;
-    crate::update::apply_settings(&app, &saved);
-    crate::meeting_watch::settings_changed(&app, was_auto_recording, &saved);
+    tokio::task::block_in_place(|| crate::companion::settings_changed(&app, before.as_ref(), saved));
+    crate::background::apply_settings(&app, saved, &save).await;
+    crate::update::apply_settings(&app, saved);
+    crate::meeting_watch::settings_changed(&app, was_auto_recording, saved);
     let deleted = secrets::delete_mismatched_custom_api_key(state.secrets.as_ref(), after_origin.as_deref())
         .map_err(|err| {
+            // 先頭の「設定は保存しましたが」で、画面は保存済みの失敗と見分ける（`SETTINGS_SAVED_ERROR_PREFIX`）。
             CommandError(format!(
                 "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（{err}）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください"
             ))
         })?;
     Ok(SaveSettingsResult {
-        settings: saved,
+        settings: revised,
         deleted_custom_key: deleted.then_some(true),
     })
 }
