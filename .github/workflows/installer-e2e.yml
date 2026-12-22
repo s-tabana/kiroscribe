@@ -114,7 +114,7 @@ jobs:
             cmdkey /generic:TERMSRV/127.0.0.2 "/user:$env:COMPUTERNAME\$user" "/pass:$password" | Out-Null
             @('full address:s:127.0.0.2', 'authentication level:i:0', 'prompt for credentials:i:0', 'redirectclipboard:i:0') | Set-Content $rdp -Encoding Unicode
             query session
-            $client = Start-Process mstsc.exe $rdp -PassThru
+            $client = Start-Process mstsc.exe /v:127.0.0.2 -PassThru
             for ($i=0; $i -lt 30; $i++) {
               Start-Sleep 2
               $sessions = query session
@@ -127,6 +127,16 @@ jobs:
               logoff $sid
             } else {
               Write-Host "No active session. Client exited: $($client.HasExited)"
+              Add-Type -AssemblyName UIAutomationClient
+              $root = [Windows.Automation.AutomationElement]::RootElement
+              $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $client.Id)
+              $windows = $root.FindAll([Windows.Automation.TreeScope]::Children, $filter)
+              foreach ($window in $windows) {
+                $window.Current.Name
+                foreach ($item in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+                  if ($item.Current.ControlType.ProgrammaticName -in 'ControlType.Text','ControlType.Button') { $item.Current.Name }
+                }
+              }
               Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue | Format-Table
               Get-WinEvent -LogName Microsoft-Windows-TerminalServices-RDPClient/Operational -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List Id, Message
             }
