@@ -4467,6 +4467,7 @@ mod tests {
         let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));
 
         // 残すもの: システムドライブの Program Files / Program Files (x86) / Program Files\WindowsApps の配下で ASCII 英数字と . _ - だけ
+        // Program Files 配下のパスは、結果が実行環境のドライブ文字と NT デバイスパスで変わるため、固定の roots だけで確かめる。
         for (input, expected) in [
             (r"C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (
@@ -4511,6 +4512,12 @@ mod tests {
                 r"#Device#HarddiskVolume3#Program Files#NewMeet#NewMeet.exe",
                 "newmeet.exe",
             ),
+        ] {
+            assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
+        }
+
+        // 既知アプリとストアアプリのパッケージ名は、roots で結果が変わらないため、実機の roots でも確かめる。
+        for (input, expected) in [
             // 既知アプリ・診断用の既知プロセスは利用者のフォルダや別ドライブでも残す
             (
                 r"C:#Users#sample-user#AppData#Local#slack#slack.exe",
@@ -4584,9 +4591,7 @@ mod tests {
             ),
         ] {
             assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
-            if !input.to_ascii_lowercase().contains("harddiskvolume") {
-                assert_eq!(safe_app_name(input), expected, "current roots: {input}");
-            }
+            assert_eq!(safe_app_name(input), expected, "current roots: {input}");
         }
 
         // 自己署名 MSIX の発行元 ID は safe_recorded_app_name でも残らない
@@ -4627,6 +4632,7 @@ mod tests {
 
         // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・
         // 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
+        // 別ドライブの Program Files と別ボリュームのパスは、結果が実行環境の roots で変わるため、固定の roots だけで確かめる。
         for rejected in [
             r"D:\Program Files\AcmeCustomer\custom-tool.exe",
             r"D:/Program Files/AcmeCustomer/custom-tool.exe",
@@ -4636,6 +4642,14 @@ mod tests {
             r"##?#D:#Program Files#AcmeCustomer#custom-tool.exe",
             r"D:\Program Files (x86)\Vendor\custom-tool.exe",
             r"D:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
+            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
+            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
+        ] {
+            assert_eq!(safe_app_name_with(rejected, &roots), "other", "{rejected}");
+        }
+
+        for rejected in [
             r"C:\WindowsApps\x\custom-tool.exe",
             r"C:#WindowsApps#x#custom-tool.exe",
             r"\\?\C:\WindowsApps\x\custom-tool.exe",
@@ -4643,9 +4657,6 @@ mod tests {
             r"D:\WindowsApps\x\custom-tool.exe",
             r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
             r"\Device\HarddiskVolume3\WindowsApps\x\custom-tool.exe",
-            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
-            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
-            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
             r"\\?\GLOBALROOT\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
             r"\\?\\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
             r"\??\C:\Program Files\NewMeet\NewMeet.exe",
@@ -4720,47 +4731,58 @@ mod tests {
         assert_eq!(parse_system_drive(r"E:\"), Some(b'e'));
         assert_eq!(parse_system_drive("invalid"), None);
 
-        // Windows 実環境では既知フォルダと NT デバイスパスが一致するボリュームだけを許可する
+        // 実機の roots では、検出したドライブと NT デバイスパスの配下だけを許可する
+        let detected = current_install_roots();
+        let pf = detected
+            .program_files
+            .as_ref()
+            .expect("FOLDERID_ProgramFiles が解決できる");
+        let pf_x86 = detected
+            .program_files_x86
+            .as_ref()
+            .expect("FOLDERID_ProgramFilesX86 が解決できる");
         #[cfg(windows)]
-        {
-            let detected = current_install_roots();
-            let pf = detected
-                .program_files
-                .as_ref()
-                .expect("FOLDERID_ProgramFiles が解決できる");
-            let drive = (pf.drive as char).to_ascii_uppercase();
-            assert_eq!(
-                safe_app_name(&format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path)),
-                "newmeet.exe"
-            );
-            let vol = pf
-                .device_volume
-                .as_deref()
-                .expect("システムドライブの NT デバイスパスが解決できる");
-            assert_eq!(
-                safe_app_name(&format!(r"{vol}\{}\NewMeet\NewMeet.exe", pf.rel_path)),
-                "newmeet.exe"
-            );
-            assert_eq!(
-                safe_app_name(&format!(
-                    r"{vol}999\{}\NewMeet\NewMeet.exe",
-                    pf.rel_path
-                )),
-                "other"
-            );
+        assert!(
+            pf.device_volume.is_some(),
+            "システムドライブの NT デバイスパスが解決できる"
+        );
+        let drive_of = |root: &InstallRoot| (root.drive as char).to_ascii_uppercase();
+        let other_drive_of = |root: &InstallRoot| if root.drive == b'd' { 'E' } else { 'D' };
+        for root in [pf, pf_x86] {
+            let (drive, other_drive) = (drive_of(root), other_drive_of(root));
+            let tail = format!(r"{}\NewMeet\NewMeet.exe", root.rel_path);
+            assert_eq!(safe_app_name(&format!(r"{drive}:\{tail}")), "newmeet.exe");
+            assert_eq!(safe_app_name(&format!(r"{other_drive}:\{tail}")), "other");
+            if let Some(vol) = root.device_volume.as_deref() {
+                assert_eq!(safe_app_name(&format!(r"{vol}\{tail}")), "newmeet.exe");
+                assert_eq!(safe_app_name(&format!(r"{vol}999\{tail}")), "other");
+            }
         }
 
         // diagnose の mic_in_use にも同じ規則が反映され、フルパス・利用者名・自己署名の発行元 ID は残らない
+        let (drive, other_drive) = (drive_of(pf), other_drive_of(pf));
         let diag = diagnose(
             &Observation {
                 mic_users: vec![
-                    mic(r"C:\Program Files\NewMeet\NewMeet.exe", true),
+                    mic(
+                        &format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path),
+                        true,
+                    ),
                     mic("Vendor.NewMeet_8wekyb3d8bbwe", true),
                     mic("DevSample.MeetApp_9x8y7z6w5v4u3", true),
-                    mic(r"D:\Program Files\AcmeCustomer\custom-tool.exe", true),
+                    mic(
+                        &format!(
+                            r"{other_drive}:\{}\AcmeCustomer\custom-tool.exe",
+                            pf.rel_path
+                        ),
+                        true,
+                    ),
                     mic(r"C:\WindowsApps\x\local-tool.exe", true),
                     mic(r"C:\Users\sample-user\Apps\PrivateTool.exe", true),
-                    mic(r"C:\Program Files\Vendor\会議 アプリ.exe", true),
+                    mic(
+                        &format!(r"{drive}:\{}\Vendor\会議 アプリ.exe", pf.rel_path),
+                        true,
+                    ),
                 ],
                 ..Observation::default()
             },
