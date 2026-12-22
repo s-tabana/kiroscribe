@@ -350,6 +350,36 @@ pub(crate) mod tests {
         assert_eq!(copies_left(&work), 0);
     }
 
+    /// 検査がエラーにならず「ok」以外を返す写しも使わない（ここでは、空の値を許さない列に空の値がある）。
+    // [IDX-021]
+    #[test]
+    fn a_copy_that_does_not_pass_the_check_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (profile, work) = (dir.path().join("Default"), dir.path().join(COPY_DIR));
+        std::fs::create_dir_all(&profile).unwrap();
+        let conn = Connection::open(profile.join("History")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+             CREATE TABLE keyword_search_terms(url_id INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO urls VALUES (1, 'https://a.example/', 'a', NULL, ?1)",
+            [webkit(NOW)],
+        )
+        .unwrap();
+        assert_eq!(read(&profile, &work, NOW).unwrap().len(), 1);
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, 'visit_count INTEGER', 'visit_count INTEGER NOT NULL')
+             WHERE name = 'urls';",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(read(&profile, &work, NOW), Err(ReadFailure::Writing));
+        assert_eq!(copies_left(&work), 0);
+    }
+
     // [IDX-021]
     #[test]
     fn failures_are_classified_and_leave_no_copy() {

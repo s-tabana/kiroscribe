@@ -2232,9 +2232,11 @@ impl Worker {
         let Some(browser) = self.browser.clone() else {
             return;
         };
-        if self
-            .browser_retry_at
-            .is_some_and(|at| at.elapsed() < self.intervals.purge_retry)
+        // 処理待ちの命令があるあいだは反映しない（命令を処理したあとで反映する）
+        if self.handled_generation != self.generation()
+            || self
+                .browser_retry_at
+                .is_some_and(|at| at.elapsed() < self.intervals.purge_retry)
             || !browser.has_pending()
         {
             return;

@@ -313,8 +313,8 @@ fn run(inner: &Inner, notify: impl Fn()) {
                 return;
             }
             let now = Instant::now();
-            if let Some(next) = state.next_periodic.filter(|next| now >= *next) {
-                state.next_periodic = Some(next.max(now - state.period) + state.period);
+            if state.next_periodic.is_some_and(|next| now >= next) {
+                state.next_periodic = Some(now + state.period);
                 state.request_unless_busy();
                 continue;
             }
