@@ -1,16 +1,21 @@
-//! 資料の候補: 探し先（指定したフォルダ・過去のノート）を同時に探して上位 8 件を選び、AI に送る形を作る。
+//! 資料の候補: 探し先（指定したフォルダ・過去のノート・ブラウザの履歴とブックマーク）を同時に探して上位 8 件を選び、
+//! AI に送る形を作る。
 
 use std::path::Path;
 
 use chrono::{Datelike, Duration as Days, Local, NaiveDate, TimeZone};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::search::normalize::normalize;
 use crate::search::store::{Hit, NoteHit};
-use crate::search::{Indexer, SearchFolder};
+use crate::search::{Indexer, PageHit, SearchFolder};
 
 /// 候補の上限。
 pub const MAX_CANDIDATES: usize = 8;
+
+/// 抜粋の上限（文字）。
+const EXCERPT_CHARS: usize = 600;
 
 /// 時期の手がかり（判定が返すもの）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +47,8 @@ pub enum SourceKind {
     Folder,
     /// Kiroscribe の過去のノート
     Note,
+    /// Chrome と Edge の履歴とブックマーク
+    Browser,
 }
 
 /// 資料の候補 1 件。
@@ -49,7 +56,7 @@ pub enum SourceKind {
 pub struct Candidate {
     pub kind: SourceKind,
     pub title: String,
-    /// 保存して、画面の表示・コピー・開くに使う場所（ファイルのパス、またはノートの題名と作成日時）
+    /// 保存して、画面の表示・コピー・開くに使う場所（ファイルのパス、ノートの題名と作成日時、またはページの URL）
     pub location: String,
     /// AI に送る場所（資料を特定できる最小の形）
     pub send_location: String,
@@ -79,8 +86,11 @@ impl Candidate {
             .map(strip_url_queries)
     }
 
-    /// AI に送る題名（中の URL は整える）。
+    /// AI に送る題名（中の URL は整える）。題名のないページは、題名が URL なので、送る場所と同じにする。
     pub fn send_title(&self) -> String {
+        if self.kind == SourceKind::Browser && self.title == self.location {
+            return self.send_place();
+        }
         strip_url_queries(&self.title)
     }
 
@@ -146,6 +156,48 @@ pub fn note_location(title: &str, created_at: i64) -> String {
         title.trim()
     };
     format!("ノート「{title}」 {}", note_date_label(created_at))
+}
+
+/// AI に送るページの URL: クエリとフラグメントを除く。
+fn page_send_location(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => strip_url_queries(url),
+    }
+}
+
+/// 題名と URL（題名が URL なら URL だけ）に、`folder` があればフォルダの名前を足した抜粋。
+fn page_excerpt(title: Option<&str>, url: &str, folder: &str) -> String {
+    let mut lines: Vec<String> = title.into_iter().map(str::to_string).collect();
+    lines.push(url.to_string());
+    if !folder.is_empty() {
+        lines.push(format!("フォルダ: {folder}"));
+    }
+    lines.join("\n").chars().take(EXCERPT_CHARS).collect()
+}
+
+/// ブラウザのページの候補。AI に送る抜粋は、題名と、クエリとフラグメントを除いた URL だけにする
+/// （ブックマークのフォルダの名前は送らない）。
+fn page_candidate(hit: PageHit) -> Candidate {
+    let send_location = page_send_location(&hit.url);
+    let title = (hit.title != hit.url).then_some(hit.title.as_str());
+    let sent_title = title.map(strip_url_queries);
+    Candidate {
+        kind: SourceKind::Browser,
+        excerpt: Some(page_excerpt(title, &hit.url, &hit.folder)),
+        sent_excerpt: Some(page_excerpt(sent_title.as_deref(), &send_location, "")),
+        send_location,
+        location: hit.url,
+        title: hit.title,
+        part: None,
+        no_content: false,
+        path: None,
+        note_id: None,
+    }
 }
 
 /// 記号と空白を除いて正規化した文字列（題名の似かたを比べるため）。
@@ -266,15 +318,17 @@ pub fn search(
     let (hits, note_hits) = indexer.search_by(terms, exclude, MAX_CANDIDATES, |hit| {
         note_key(hit, period, current, now)
     });
-    merge(hits, note_hits, folders, period, current, now)
+    let page_hits = indexer.search_pages(terms, MAX_CANDIDATES);
+    merge(hits, note_hits, page_hits, folders, period, current, now)
 }
 
-/// フォルダと過去のノートの検索結果を合わせ、上位 8 件までの候補にする（並びは [`RankKey`]）。
+/// フォルダ・過去のノート・ブラウザのページの検索結果を合わせ、上位 8 件までの候補にする（並びは [`RankKey`]）。
 /// フォルダの資料は、いまの一覧 `folders` にあるフォルダのものだけを使い、そのフォルダの「中身を送らない」に従う
 /// （外したフォルダの行が索引から消える前に探しても、候補にしない）。
 pub fn merge(
     hits: Vec<Hit>,
     note_hits: Vec<NoteHit>,
+    page_hits: Vec<PageHit>,
     folders: &[SearchFolder],
     period: Option<Period>,
     current: Option<&CurrentNote>,
@@ -332,6 +386,10 @@ pub fn merge(
             },
         });
     }
+    ranked.extend(page_hits.into_iter().map(|hit| Ranked {
+        key: (0, 0, hit.matched_terms, hit.named, hit.last_visit),
+        candidate: page_candidate(hit),
+    }));
     // 並べ替えは安定なので、同じ順位どうしは、探し先ごとの並びのまま
     ranked.sort_by(|a, b| b.key.cmp(&a.key));
     ranked
@@ -402,6 +460,7 @@ mod tests {
         let candidates = merge(
             vec![folder_hit("/home/u/共有資料/経理/経費精算.docx", 1)],
             vec![],
+            vec![],
             &listed(false),
             None,
             None,
@@ -441,6 +500,7 @@ mod tests {
         let candidates = merge(
             vec![folder_hit("/home/u/共有資料/a.docx", 1)],
             vec![],
+            vec![],
             &listed(true),
             None,
             None,
@@ -458,6 +518,7 @@ mod tests {
         let candidates = merge(
             vec![folder_hit("/home/u/共有資料/a.docx", 1)],
             vec![],
+            vec![],
             &[],
             None,
             None,
@@ -471,6 +532,7 @@ mod tests {
         }];
         assert!(merge(
             vec![folder_hit("/home/u/共有資料/a.docx", 1)],
+            vec![],
             vec![],
             &other,
             None,
@@ -490,7 +552,7 @@ mod tests {
             "ken=abc https://x.example.com/y".into(),
         ));
         hit.send_excerpt = Some("https://x.example.com/y".into());
-        let c = &merge(vec![], vec![hit], &[], None, None, 0)[0];
+        let c = &merge(vec![], vec![hit], vec![], &[], None, None, 0)[0];
         assert_eq!(
             c.send_excerpt().as_deref(),
             Some("https://x.example.com/y"),
@@ -513,7 +575,7 @@ mod tests {
         let notes: Vec<NoteHit> = (0..6)
             .map(|i| note_hit(&format!("n{i}"), "定例", i, if i == 5 { 2 } else { 1 }))
             .collect();
-        let candidates = merge(hits, notes, &listed(false), None, None, 0);
+        let candidates = merge(hits, notes, vec![], &listed(false), None, None, 0);
         assert_eq!(candidates.len(), MAX_CANDIDATES);
         assert_eq!(
             candidates[0].note_id.as_deref(),
@@ -553,6 +615,7 @@ mod tests {
         let ids: Vec<String> = merge(
             vec![],
             notes,
+            vec![],
             &[],
             Some(Period::Previous),
             Some(&current),
@@ -573,6 +636,7 @@ mod tests {
         let ids: Vec<String> = merge(
             vec![],
             notes,
+            vec![],
             &[],
             Some(Period::Previous),
             Some(&current),
@@ -605,7 +669,7 @@ mod tests {
             ]
         };
         let first = |period| {
-            merge(vec![], notes(), &[], Some(period), None, now)[0]
+            merge(vec![], notes(), vec![], &[], Some(period), None, now)[0]
                 .note_id
                 .clone()
                 .unwrap()
@@ -613,7 +677,7 @@ mod tests {
         assert_eq!(first(Period::LastWeek), "last-week");
         assert_eq!(first(Period::LastMonth), "last-month");
         assert_eq!(
-            merge(vec![], notes(), &[], None, None, now)[0]
+            merge(vec![], notes(), vec![], &[], None, None, now)[0]
                 .note_id
                 .as_deref(),
             Some("this-week"),
@@ -632,5 +696,108 @@ mod tests {
             note_location("", ms(2026, 11, 20, 15)),
             "ノート「無題」 2026年11月20日（金） 15:00"
         );
+    }
+
+    fn page_hit(url: &str, title: &str, folder: &str, matched: usize, last_visit: i64) -> PageHit {
+        PageHit {
+            url: url.into(),
+            title: title.into(),
+            folder: folder.into(),
+            last_visit,
+            matched_terms: matched,
+            named: false,
+        }
+    }
+
+    // [IDX-024][CMP-012][CMP-043]
+    #[test]
+    fn browser_pages_send_only_the_title_and_the_url_without_query_and_fragment() {
+        let url = "http://wiki.example.com/docs(1)/expense?id=EXAMPLE";
+        let candidates = merge(
+            vec![],
+            vec![],
+            vec![
+                page_hit(
+                    url,
+                    "経費の申請 https://a.example.com/x?y=EXAMPLE",
+                    "経理 / 申請",
+                    1,
+                    2,
+                ),
+                page_hit(
+                    "https://b.example.com/p?q=EXAMPLE",
+                    "https://b.example.com/p?q=EXAMPLE",
+                    "",
+                    1,
+                    1,
+                ),
+            ],
+            &[],
+            None,
+            None,
+            0,
+        );
+        let [page, untitled] = candidates.as_slice() else {
+            panic!("{candidates:?}");
+        };
+        assert_eq!(page.kind, SourceKind::Browser);
+        assert_eq!(
+            page.location, url,
+            "画面の表示・開くには保存した URL を使う"
+        );
+        assert_eq!(page.send_place(), "http://wiki.example.com/docs(1)/expense");
+        assert_eq!(
+            page.excerpt.as_deref(),
+            Some(
+                format!(
+                    "経費の申請 https://a.example.com/x?y=EXAMPLE\n{url}\nフォルダ: 経理 / 申請"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            page.send_excerpt().as_deref(),
+            Some("経費の申請 https://a.example.com/x\nhttp://wiki.example.com/docs(1)/expense")
+        );
+        assert_eq!(
+            untitled.excerpt.as_deref(),
+            Some(untitled.location.as_str())
+        );
+        assert_eq!(untitled.send_title(), "https://b.example.com/p");
+        assert_eq!(
+            untitled.send_excerpt().as_deref(),
+            Some("https://b.example.com/p")
+        );
+
+        let message =
+            crate::companion::ai::select_user_message("経費の申請はどこ？", "申請", &candidates);
+        assert!(
+            message.contains("探し先: ブラウザ（wiki.example.com）"),
+            "{message}"
+        );
+        assert!(!message.contains("EXAMPLE"), "{message}");
+        assert!(!message.contains("経理 / 申請"), "{message}");
+    }
+
+    // [CMP-012][IDX-024]
+    #[test]
+    fn browser_pages_rank_with_the_other_sources_and_keep_excerpts_short() {
+        let long = "長".repeat(700);
+        let candidates = merge(
+            vec![folder_hit("/home/u/共有資料/経費精算.docx", 2)],
+            vec![note_hit("n", "定例", 10, 1)],
+            vec![page_hit("https://c.example.com/", &long, "", 3, 0)],
+            &listed(false),
+            None,
+            None,
+            0,
+        );
+        let kinds: Vec<SourceKind> = candidates.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [SourceKind::Browser, SourceKind::Folder, SourceKind::Note]
+        );
+        assert_eq!(candidates[0].excerpt.as_ref().unwrap().chars().count(), 600);
+        assert_eq!(candidates[0].send_excerpt().unwrap().chars().count(), 600);
     }
 }

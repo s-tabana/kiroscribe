@@ -36,6 +36,7 @@ fn row_to_result(row: &Row<'_>) -> rusqlite::Result<CompanionResult> {
     let source = match row.get_ref(2)?.as_str()? {
         "folder" => SourceKind::Folder,
         "note" => SourceKind::Note,
+        "browser" => SourceKind::Browser,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let clues = serde_json::from_str(&row.get::<_, String>(7)?).map_err(|err| {
@@ -83,6 +84,7 @@ impl Database {
         let source = match result.source {
             SourceKind::Folder => "folder",
             SourceKind::Note => "note",
+            SourceKind::Browser => "browser",
         };
         self.conn().execute(
             "INSERT INTO companion_results
@@ -230,5 +232,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 0, "結果の行もデータベースから削除する");
+    }
+
+    // [CMP-025][CMP-033][IDX-033]
+    #[test]
+    fn a_browser_result_keeps_its_url_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiroscribe.db");
+        let db = Database::open(&path).unwrap();
+        let note = db.create_note().unwrap();
+        let segment = db
+            .add_segment(
+                &note.id,
+                Speaker::Them,
+                1,
+                2,
+                "経費の申請のページはどこですか？",
+            )
+            .unwrap();
+        let url = "http://wiki.example.com/expense?id=1";
+        let found = Found {
+            candidate: Candidate {
+                kind: SourceKind::Browser,
+                title: "経費の申請".into(),
+                location: url.into(),
+                send_location: "http://wiki.example.com/expense".into(),
+                excerpt: Some(format!("経費の申請\n{url}")),
+                sent_excerpt: None,
+                part: None,
+                no_content: false,
+                path: None,
+                note_id: None,
+            },
+            passage: None,
+            clues: vec![],
+        };
+        let saved = db.save_companion_result(&segment, found).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.list_companion_results(&note.id).unwrap(),
+            vec![saved.clone()]
+        );
+        assert_eq!(serde_json::to_value(&saved).unwrap()["source"], "browser");
+        assert_eq!(
+            db.append_companion_result(&note.id, segment.id)
+                .unwrap()
+                .user_notes,
+            format!("- 経費の申請: {url}")
+        );
     }
 }
