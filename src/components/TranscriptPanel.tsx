@@ -146,13 +146,17 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
   const showMicOnlyNotice = live && !sources.includes("them");
 
   // 末尾を見ているときだけ、表示行や下部注記の変化に合わせて自動でスクロールする。
-  // 見出しや注記が消えて末尾付近に戻った場合にも次回に追従できるよう、描画後に距離を測り直す。
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (!el) return;
-    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
-    if (el.clientHeight > 0) stickToBottom.current = isNearBottom(el);
+    if (!el || !stickToBottom.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [displayKey, showMicOnlyNotice]);
+
+  // 描画のたびに末尾までの距離から追従可否を測り直す。
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (el && el.clientHeight > 0) stickToBottom.current = isNearBottom(el);
+  });
 
   useEffect(() => {
     const el = listRef.current;
@@ -167,6 +171,7 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
     window.addEventListener("resize", onResize);
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
     observer?.observe(el);
+    if (el.firstElementChild) observer?.observe(el.firstElementChild);
     return () => {
       el.removeEventListener("scroll", syncStickToBottom);
       window.removeEventListener("resize", onResize);
@@ -177,49 +182,51 @@ export function TranscriptList({ segments, breaks, live, sources, badges, select
   return (
     <>
       <div className="transcript-list" ref={listRef}>
-        {segments.length === 0 ? (
-          <p className="transcript-empty">
-            {live
-              ? "話し始めると、数秒後にここへ表示されます。"
-              : "録音を開始すると、会話の文字起こしがここに表示されます。"}
-          </p>
-        ) : (
-          displayedRounds.map((round) => (
-            <section key={round.key} className="transcript-round">
-              {round.rows.map((row) => {
-                if (row.kind === "heading") {
+        <div className="transcript-content">
+          {segments.length === 0 ? (
+            <p className="transcript-empty">
+              {live
+                ? "話し始めると、数秒後にここへ表示されます。"
+                : "録音を開始すると、会話の文字起こしがここに表示されます。"}
+            </p>
+          ) : (
+            displayedRounds.map((round) => (
+              <section key={round.key} className="transcript-round">
+                {round.rows.map((row) => {
+                  if (row.kind === "heading") {
+                    return (
+                      <h3 key={row.reactKey} className="transcript-break">
+                        {roundLabel(row.break.round, row.break.startedAt)}
+                      </h3>
+                    );
+                  }
+                  if (row.kind === "badge") {
+                    return (
+                      <ResultBadge
+                        key={row.reactKey}
+                        badge={row.badge}
+                        selected={selectedResult === row.badge.segmentId}
+                        onClick={() => onSelectResult(row.badge.segmentId)}
+                      />
+                    );
+                  }
+                  const first = row.group[0];
                   return (
-                    <h3 key={row.reactKey} className="transcript-break">
-                      {roundLabel(row.break.round, row.break.startedAt)}
-                    </h3>
-                  );
-                }
-                if (row.kind === "badge") {
-                  return (
-                    <ResultBadge
-                      key={row.reactKey}
-                      badge={row.badge}
-                      selected={selectedResult === row.badge.segmentId}
-                      onClick={() => onSelectResult(row.badge.segmentId)}
-                    />
-                  );
-                }
-                const first = row.group[0];
-                return (
-                  <div key={row.reactKey} className={`utterance from-${first.speaker}`}>
-                    <div className="utterance-meta">
-                      <span>{SPEAKER_LABEL[first.speaker]}</span>
-                      <time>{timeLabel(first.startedAt)}</time>
+                    <div key={row.reactKey} className={`utterance from-${first.speaker}`}>
+                      <div className="utterance-meta">
+                        <span>{SPEAKER_LABEL[first.speaker]}</span>
+                        <time>{timeLabel(first.startedAt)}</time>
+                      </div>
+                      <div className="utterance-bubble">
+                        {row.group.map((s) => <p key={s.id}>{s.text}</p>)}
+                      </div>
                     </div>
-                    <div className="utterance-bubble">
-                      {row.group.map((s) => <p key={s.id}>{s.text}</p>)}
-                    </div>
-                  </div>
-                );
-              })}
-            </section>
-          ))
-        )}
+                  );
+                })}
+              </section>
+            ))
+          )}
+        </div>
       </div>
       {showMicOnlyNotice && (
         <p className="panel-footnote">相手の声は取り込んでいません（マイクのみ）</p>

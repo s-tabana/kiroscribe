@@ -575,4 +575,293 @@ describe("TranscriptList の自動スクロール", () => {
     expect(list.querySelectorAll(".utterance")).toHaveLength(2);
     expect(list.scrollTop).toBe(1_030);
   });
+
+  it("[TRN-019][TRN-024][CMP-024] 資料を開いて末尾から48pxを超えた後に保存済みの見出しが届いても、スクロール位置を変えない", () => {
+    const segments = [makeSegment(1, 0, "them", "1回目の発言"), makeSegment(2, 180_000, "me", "2回目の発言")];
+    const title = "チーム会議の議題と詳細資料.pdf";
+    const badges = new Map<number, CompanionBadge>([[1, {
+      segmentId: 1,
+      state: "found",
+      result: {
+        segmentId: 1,
+        source: "folder",
+        title,
+        location: title,
+        part: null,
+        excerpt: null,
+        passage: null,
+        clues: [],
+        utterance: "1回目の発言",
+      },
+    }]]);
+    const props = { segments, badges, live: false };
+    const { list, rerenderProps } = renderList(props);
+
+    // 末尾から 40px の位置で資料を開き、折り返しで内容が高くなって距離が 62px になる
+    setListMetrics(list, 773, 2_316);
+    list.scrollTop = 1_503;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_338);
+    rerenderProps({ ...props, selectedResult: 1 });
+    expect(list.scrollTop).toBe(1_503);
+    expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(62);
+
+    // その後に保存済みの見出しが届いても、上の発言を読む位置を維持する
+    setListMetrics(list, 773, 2_374);
+    rerenderProps({ ...props, selectedResult: 1, breaks: [makeBreak(1, 2, 120_000)] });
+    expect(screen.getByRole("heading", { name: roundLabel(2, BASE_TIME + 120_000) })).toBeInTheDocument();
+    expect(list.scrollTop).toBe(1_503);
+  });
+
+  it("[TRN-019][TRN-024][CMP-024] 資料を閉じて末尾から48px以内に戻った後、スクロールせずに録音を再開すると末尾へ追従する", () => {
+    const segments = [makeSegment(1, 0, "them", "1回目の発言"), makeSegment(2, 180_000, "me", "2回目の発言")];
+    const title = "チーム会議の議題と詳細資料.pdf";
+    const badges = new Map<number, CompanionBadge>([[1, {
+      segmentId: 1,
+      state: "found",
+      result: {
+        segmentId: 1,
+        source: "folder",
+        title,
+        location: title,
+        part: null,
+        excerpt: null,
+        passage: null,
+        clues: [],
+        utterance: "1回目の発言",
+      },
+    }]]);
+    const props = { segments, badges, live: false };
+    const { list, rerenderProps } = renderList({ ...props, selectedResult: 1 });
+
+    // 資料を開いた状態で末尾から 60px の位置に合わせ、閉じて距離が 38px になる
+    setListMetrics(list, 773, 2_338);
+    list.scrollTop = 1_505;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_316);
+    rerenderProps({ ...props, selectedResult: null });
+    expect(list.scrollTop).toBe(1_505);
+    expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(38);
+
+    // スクロールせずに録音を再開すると、見出しの追加に合わせて末尾へ追従する
+    const resumedBreak = makeBreak(1, 2, 300_000);
+    setListMetrics(list, 773, 2_352);
+    rerenderProps({ ...props, selectedResult: null, live: true, breaks: [resumedBreak] });
+    expect(screen.getByRole("heading", { name: roundLabel(2, resumedBreak.startedAt) })).toBeInTheDocument();
+    expect(list.scrollTop).toBe(2_352);
+
+    // 資料を閉じても末尾から 49px（48px 超）離れている場合は、再開時に動かさない
+    rerenderProps({ ...props, selectedResult: 1, live: false, breaks: [] });
+    setListMetrics(list, 773, 2_338);
+    list.scrollTop = 1_494;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_316);
+    rerenderProps({ ...props, selectedResult: null, live: false, breaks: [] });
+    expect(list.scrollTop).toBe(1_494);
+    expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(49);
+
+    setListMetrics(list, 773, 2_352);
+    rerenderProps({ ...props, selectedResult: null, live: true, breaks: [makeBreak(2, 2, 360_000)] });
+    expect(list.scrollTop).toBe(1_494);
+  });
+
+  it("[TRN-019][TRN-024] 再描画を伴わず内容要素の高さが変わった場合も、ResizeObserver で追従可否を測り直す", () => {
+    const observers: Array<{ cb: ResizeObserverCallback; targets: Set<Element> }> = [];
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    class StubResizeObserver {
+      private entry: { cb: ResizeObserverCallback; targets: Set<Element> };
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, targets: new Set<Element>() };
+        observers.push(this.entry);
+      }
+      observe = (target: Element) => {
+        this.entry.targets.add(target);
+        observe(target);
+      };
+      unobserve = vi.fn((target: Element) => {
+        this.entry.targets.delete(target);
+      });
+      disconnect = () => {
+        this.entry.targets.clear();
+        disconnect();
+      };
+    }
+    const notifyResize = (target: Element) => {
+      act(() => {
+        for (const item of observers) {
+          if (item.targets.has(target)) item.cb([], {} as ResizeObserver);
+        }
+      });
+    };
+    vi.stubGlobal("ResizeObserver", StubResizeObserver);
+    try {
+      const segments = [makeSegment(1, 0, "them", "1回目の発言"), makeSegment(2, 180_000, "me", "2回目の発言")];
+      const savedBreak = makeBreak(15, 2, 120_000);
+      const resumedBreak = makeBreak(16, 3, 300_000);
+      const { list, rerenderProps, unmount } = renderList({ segments, breaks: [], live: false });
+      const content = list.firstElementChild;
+
+      expect(content).not.toBeNull();
+      expect(observe).toHaveBeenCalledWith(list);
+      expect(observe).toHaveBeenCalledWith(content);
+
+      // 末尾から 40px の位置から内容だけが高くなって距離 62px になると、見出し到着時に移動しない
+      setListMetrics(list, 400, 1_000);
+      list.scrollTop = 560;
+      fireEvent.scroll(list);
+
+      setListMetrics(list, 400, 1_022);
+      notifyResize(content!);
+      expect(list.scrollTop).toBe(560);
+
+      setListMetrics(list, 400, 1_060);
+      rerenderProps({ segments, breaks: [savedBreak], live: false });
+      expect(screen.getByRole("heading", { name: roundLabel(2, savedBreak.startedAt) })).toBeInTheDocument();
+      expect(list.scrollTop).toBe(560);
+
+      // 内容だけが短くなって距離 38px に戻ると、次の再開見出しで末尾へ追従する
+      setListMetrics(list, 400, 998);
+      notifyResize(content!);
+      expect(list.scrollTop).toBe(560);
+
+      setListMetrics(list, 400, 1_040);
+      rerenderProps({ segments, breaks: [savedBreak, resumedBreak], live: true });
+      expect(screen.getByRole("heading", { name: roundLabel(3, resumedBreak.startedAt) })).toBeInTheDocument();
+      expect(list.scrollTop).toBe(1_040);
+
+      unmount();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("[TRN-019][TRN-024][CMP-024] 画面上で資料を開いて末尾から離れた後、遅れて保存済みの区切りが届いても位置を保つ", async () => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({ seed: true, confirm: () => true });
+    const noteId = (await backend.listNotes())[0].id;
+    const savedSegments = Array.from({ length: 30 }, (_, index) => ({
+      ...makeSegment(index + 1, index * 10_000, index % 2 === 0 ? "me" : "them", `会議の発言 ${index}`),
+      noteId,
+    }));
+    const savedBreak = { ...makeBreak(1, 2, 145_000), noteId };
+    const title = "チーム会議の議題と詳細資料.pdf";
+    const target = savedSegments[27];
+    vi.spyOn(backend, "listSegments").mockResolvedValue(savedSegments);
+    vi.spyOn(backend, "getCompanionState").mockResolvedValue({
+      live: null,
+      results: [{
+        segmentId: target.id,
+        source: "folder",
+        title,
+        location: title,
+        part: null,
+        excerpt: null,
+        passage: null,
+        clues: [],
+        utterance: target.text,
+      }],
+    });
+    let resolveBreaks!: (breaks: TranscriptBreak[]) => void;
+    vi.spyOn(backend, "listTranscriptBreaks").mockImplementation(
+      () => new Promise<TranscriptBreak[]>((resolve) => {
+        resolveBreaks = resolve;
+      }),
+    );
+
+    render(
+      <BackendContext.Provider value={backend}>
+        <App />
+      </BackendContext.Provider>,
+    );
+    await screen.findByDisplayValue("プロダクト定例");
+    await user.click(screen.getByTitle("文字起こしを表示"));
+    await screen.findByText("会議の発言 29");
+
+    const panel = screen.getByRole("complementary", { name: "文字起こし" });
+    const list = panel.querySelector(".transcript-list") as HTMLDivElement;
+    const badge = await within(panel).findByRole("button", { name: new RegExp(title) });
+
+    // 末尾から 40px の位置で資料を開き、バッジの折り返しで距離が 62px になる
+    setListMetrics(list, 773, 2_316);
+    list.scrollTop = 1_503;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_338);
+    await user.click(badge);
+    expect(await screen.findByRole("button", { name: "ノートに戻る" })).toBeInTheDocument();
+    expect(list.scrollTop).toBe(1_503);
+
+    // 遅れて保存済みの区切りが届いても、上の発言を読む位置を維持する
+    setListMetrics(list, 773, 2_374);
+    await act(async () => {
+      resolveBreaks([savedBreak]);
+    });
+    expect(await within(panel).findByRole("heading", { name: roundLabel(2, savedBreak.startedAt) })).toBeInTheDocument();
+    expect(list.scrollTop).toBe(1_503);
+  });
+
+  it("[TRN-019][TRN-024][CMP-024] 画面上で資料を閉じて末尾付近に戻った後、スクロールせずに録音を再開すると末尾へ追従する", async () => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({ seed: true, confirm: () => true });
+    await backend.setApiKey("openai", "sk-test");
+    const noteId = (await backend.listNotes())[0].id;
+    const savedSegments = Array.from({ length: 30 }, (_, index) => ({
+      ...backend.emitSegment(noteId, index % 2 === 0 ? "me" : "them", `会議の発言 ${index}`),
+      startedAt: BASE_TIME + index * 10_000,
+      endedAt: BASE_TIME + index * 10_000 + 2_000,
+    }));
+    const title = "チーム会議の議題と詳細資料.pdf";
+    const target = savedSegments[27];
+    vi.spyOn(backend, "listSegments").mockResolvedValue(savedSegments);
+    vi.spyOn(backend, "getCompanionState").mockResolvedValue({
+      live: null,
+      results: [{
+        segmentId: target.id,
+        source: "folder",
+        title,
+        location: title,
+        part: null,
+        excerpt: null,
+        passage: null,
+        clues: [],
+        utterance: target.text,
+      }],
+    });
+
+    render(
+      <BackendContext.Provider value={backend}>
+        <App />
+      </BackendContext.Provider>,
+    );
+    await screen.findByDisplayValue("プロダクト定例");
+    await user.click(screen.getByTitle("文字起こしを表示"));
+    await screen.findByText("会議の発言 29");
+
+    const panel = screen.getByRole("complementary", { name: "文字起こし" });
+    const list = panel.querySelector(".transcript-list") as HTMLDivElement;
+    const badge = await within(panel).findByRole("button", { name: new RegExp(title) });
+
+    // 資料の詳細を開いた状態で末尾から 60px に合わせ、「ノートに戻る」で距離が 38px になる
+    await user.click(badge);
+    const backButton = await screen.findByRole("button", { name: "ノートに戻る" });
+    setListMetrics(list, 773, 2_338);
+    list.scrollTop = 1_505;
+    fireEvent.scroll(list);
+
+    setListMetrics(list, 773, 2_316);
+    await user.click(backButton);
+    expect(screen.queryByRole("button", { name: "ノートに戻る" })).not.toBeInTheDocument();
+    expect(list.scrollTop).toBe(1_505);
+
+    // スクロールせずに録音を再開すると、見出しの追加に合わせて末尾へ追従する
+    setListMetrics(list, 773, 2_352);
+    await user.click(screen.getByRole("button", { name: "録音を再開" }));
+    expect(await within(panel).findByRole("heading", { name: /^2回目の録音（/ })).toBeInTheDocument();
+    expect(list.scrollTop).toBe(2_352);
+  });
 });
