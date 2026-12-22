@@ -16,10 +16,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { appEnvironment, test } from "../lib/app.mjs";
 import { createGate } from "../lib/mock-server.mjs";
 import { createNote, noteTitles, openSettings, saveSettings, closeSettings, sel, settingsCheck } from "../lib/ui.mjs";
-import { chooseMenuItem, clickTrayIcon, openMenu, pressButton, trayIcons, visibleWindows } from "../lib/uia.mjs";
+import { chooseMenuItem, clickTrayIcon, closeMenu, openMenu, pressButton, trayIcons, visibleWindows } from "../lib/uia.mjs";
 import { createSigningKey, publishFile, signFile } from "../lib/update-fixture.mjs";
 import { BUILD_INFO } from "./build.mjs";
 import {
@@ -237,22 +238,17 @@ async function withBlockedInstaller(ctx, body) {
       Object.assign(process.env, { TEMP, TMP });
     }
   };
-  try {
-    await body(launch);
-  } finally {
-    try {
+  await ctx.withCleanup(() => body(launch), [
+    async () => {
       if (ctx.app) await ctx.stop();
-    } finally {
-      try {
-        removeFolder(folder);
-      } finally {
-        if (installed()?.displayVersion !== OLD) {
-          await uninstall();
-          await install(build.old.installer);
-        }
-      }
-    }
-  }
+    },
+    () => removeFolder(folder),
+    async () => {
+      if (installed()?.displayVersion === OLD) return;
+      await uninstall();
+      await install(build.old.installer);
+    },
+  ]);
 }
 
 /** デバッグ用のログの記録（古い順） */
@@ -297,7 +293,14 @@ async function waitForInstallFailure(ctx, { pid, auto }) {
       return false;
     },
     { timeout: 3 * 60_000, message: "インストーラの起動の失敗がログに出る" },
-  );
+  ).catch((error) => {
+    // ログの項目にはパスなどが入るので、出来事の名前と終了の理由だけを付ける
+    const names = debugEvents(ctx).map((event) => (event.event === "app.exit" ? `app.exit(${event.fields.reason})` : event.event));
+    error.message +=
+      `\nデバッグ用のログの出来事（${names.length} 件。最後の 30 件）: ${names.slice(-30).join(", ") || "なし"}` +
+      `\nアプリ（pid ${pid}）: ${isAlive(pid) ? "動いている" : "終了した"}、アクセス拒否のダイアログ: ${dialogShown ? "出た" : "出ない"}`;
+    throw error;
+  });
   console.log(`アクセス拒否のダイアログ: ${dialogShown ? "出た" : "出ない"}`);
 
   const events = debugEvents(ctx);
@@ -311,25 +314,45 @@ async function waitForInstallFailure(ctx, { pid, auto }) {
 
 /**
  * トレイのアイコンの右クリックのメニューから「Kiroscribe を開く」を選び、メインウィンドウが表示されたら true。
- * 強制終了したアプリのアイコンが通知領域に残ることがあり、そのアイコンはメニューを出さないので、メニューが出るまで繰り返す
+ * 強制終了したアプリのアイコンが通知領域に残ることがあり、そのアイコンはメニューを出さない。
+ * また、ほかのアプリのメニューが出ていることもあるので、「Kiroscribe を開く」があるメニューが出るまで繰り返す
  */
 async function openFromTray(ctx, pid) {
   const deadline = Date.now() + 30_000;
-  let menu = null;
-  while (!menu && Date.now() < deadline) {
+  let found = false;
+  while (!found && Date.now() < deadline) {
     try {
-      if (clickTrayIcon(TRAY_TOOLTIP, "right")) menu = openMenu(pid);
+      if (clickTrayIcon(TRAY_TOOLTIP, "right")) {
+        const menu = openMenu(pid);
+        found = menu?.some((item) => item.name === TRAY_OPEN) ?? false;
+        if (menu && !found) {
+          console.warn(`「${TRAY_OPEN}」がないメニューを閉じます（項目は ${menu.length} 件）`);
+          closeMenu();
+        }
+      }
     } catch (error) {
       // 残っていたアイコンは、カーソルを重ねると消えるので、操作の途中で見つからなくなることがある
       console.warn(`トレイのアイコンを操作できませんでした: ${error.message}`);
     }
-    if (!menu) await sleep(1_000);
+    if (!found) await sleep(1_000);
   }
-  if (!menu || !chooseMenuItem(TRAY_OPEN)) return false;
+  if (!found || !chooseMenuItem(TRAY_OPEN)) return false;
   return waitFor(() => ctx.app.isMainVisible(), { timeout: 15_000, message: "メインウィンドウが表示される" }).then(
     () => true,
     () => false,
   );
+}
+
+/** ウィンドウとトレイの結果を比べる。合わないときだけ通知領域を調べて、失敗の文に付ける */
+function assertWindowAndTray(actual, expected) {
+  if (isDeepStrictEqual(actual, expected)) return;
+  let tray;
+  try {
+    tray = JSON.stringify(trayIcons(TRAY_TOOLTIP));
+  } catch (error) {
+    tray = `調べられません（${error.message}）`;
+  }
+  assert.deepEqual(actual, expected, `通知領域: ${tray}`);
 }
 
 /** アプリが動き続けていて、入っている版が古い版のままで、起動し直していないことを確かめる */
@@ -377,11 +400,7 @@ test("[UPD-015] インストーラを起動できないときは、理由を表�
       const openedFromTray = await openFromTray(ctx, pid);
 
       assertStillRunningOldVersion(ctx, { pid, launches });
-      assert.deepEqual(
-        { mainShownAfterFailure, openedFromTray },
-        { mainShownAfterFailure: true, openedFromTray: true },
-        `通知領域: ${JSON.stringify(trayIcons(TRAY_TOOLTIP))}`,
-      );
+      assertWindowAndTray({ mainShownAfterFailure, openedFromTray }, { mainShownAfterFailure: true, openedFromTray: true });
     } finally {
       download.open();
     }
@@ -407,11 +426,7 @@ test("[UPD-030] 自動インストールでインストーラを起動できな�
     const openedFromTray = await openFromTray(ctx, pid);
 
     assertStillRunningOldVersion(ctx, { pid, launches });
-    assert.deepEqual(
-      { mainShownAfterFailure, openedFromTray },
-      { mainShownAfterFailure: false, openedFromTray: true },
-      `通知領域: ${JSON.stringify(trayIcons(TRAY_TOOLTIP))}`,
-    );
+    assertWindowAndTray({ mainShownAfterFailure, openedFromTray }, { mainShownAfterFailure: false, openedFromTray: true });
     await session.waitForText(sel.updateBanner, `新しいバージョン ${NEW} があります`);
     assert.equal(await session.exists(bannerError), false, "自動の更新の失敗を、画面に知らせている");
   });

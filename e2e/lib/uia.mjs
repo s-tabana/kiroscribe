@@ -274,6 +274,24 @@ ConvertTo-Json -Compress -InputObject @($items | Where-Object { -not $_.separato
   return out === "null" ? null : JSON.parse(out);
 }
 
+/** 出ているメニューを Esc キーで閉じる */
+export function closeMenu() {
+  trayScript(
+    closeMenu.name,
+    `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class KiroscribeKey {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+}
+"@
+[KiroscribeKey]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
+[KiroscribeKey]::keybd_event(0x1B, 0, 0x0002, [UIntPtr]::Zero)
+`,
+  );
+}
+
 /** 出ているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
 export function chooseMenuItem(name) {
   const out = trayScript(
