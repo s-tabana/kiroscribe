@@ -33,6 +33,7 @@ import type {
   SearchIndexStatus,
   ReleaseNotes,
   Segment,
+  RevisedSettings,
   Settings,
   TranscriptBreak,
   UpdateStatus,
@@ -58,9 +59,9 @@ export interface Backend {
   getNote(id: string): Promise<Note>;
   updateNote(id: string, patch: NotePatch): Promise<Note>;
   deleteNote(id: string): Promise<void>;
-  getSettings(): Promise<Settings>;
+  getSettings(): Promise<RevisedSettings>;
   /** 前のホスト用のキーを削除したときは deletedCustomKey を返す。 */
-  saveSettings(settings: Settings, autoRecordChanged?: boolean): Promise<Settings & { deletedCustomKey?: true }>;
+  saveSettings(settings: Settings, autoRecordChanged?: boolean): Promise<RevisedSettings & { deletedCustomKey?: true }>;
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
@@ -217,8 +218,8 @@ export interface Backend {
   takeUpdateNotice(): Promise<string | null>;
   /** 閉じていたメインウィンドウが表示された */
   onMainShown(cb: () => void): Unsubscribe;
-  /** 設定が、設定画面の外（タスクトレイのメニュー）で変わった。保存後の設定が渡る */
-  onSettingsChanged(cb: (settings: Settings) => void): Promise<Unsubscribe>;
+  /** 設定が、設定画面の外（タスクトレイのメニュー）で変わった。保存後の設定と、自動録音の通し番号が渡る */
+  onSettingsChanged(cb: (settings: RevisedSettings) => void): Promise<Unsubscribe>;
 }
 
 function subscribeAsync<T>(event: string, cb: (payload: T) => void): Promise<Unsubscribe> {
@@ -558,6 +559,12 @@ export function useBackend(): Backend {
   if (!backend) throw new Error("BackendContext が設定されていません");
   return backend;
 }
+
+/**
+ * 設定は保存できていて、その後の処理（前のホスト用のキーの削除）だけが失敗したときの、エラーの文の先頭。
+ * 本体（`src-tauri/src/commands.rs` の `save_settings_inner`）が付ける。
+ */
+export const SETTINGS_SAVED_ERROR_PREFIX = "設定は保存しましたが";
 
 /** invoke の reject 値（Rust の CommandError は文字列）をメッセージにする */
 export function errorMessage(err: unknown): string {

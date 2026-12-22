@@ -15,7 +15,7 @@ use kiroscribe_core::companion::{
 };
 use kiroscribe_core::debug_log::{CompanionOutcome, CompanionStopReason, LogEvent};
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind, Result};
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::settings::{RevisedSettings, Settings};
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::transcript::Segment;
 use serde::Serialize;
@@ -616,15 +616,18 @@ pub(crate) fn save_settings(
     live: Option<&LiveCompanion>,
     settings: Settings,
     tray_revision: Option<u64>,
-) -> Result<(Option<Settings>, Settings, Option<(LiveSnapshot, SyncCause)>)> {
+) -> Result<(Option<Settings>, RevisedSettings, Option<(LiveSnapshot, SyncCause)>)> {
     let live = live.map(|companion| (companion, companion.state.lock().unwrap()));
-    let (before, saved) = {
+    // 保存した値と自動録音の通し番号は、同じ排他の中で組にして読む。
+    let (before, revised) = {
         let db = state.db();
         let before = crate::debug::load_settings(app, &db);
-        db.save_dialog_settings(settings, before, tray_revision == Some(state.tray_revision()))?
+        let (before, saved) =
+            db.save_dialog_settings(settings, before, tray_revision == Some(state.tray_revision()))?;
+        (before, db.with_auto_record_revision(saved))
     };
-    let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &saved));
-    Ok((before, saved, sync))
+    let sync = live.and_then(|(companion, mut run)| companion.apply_settings(&mut run, &revised.settings));
+    Ok((before, revised, sync))
 }
 
 fn read_context(app: &AppHandle, segment: &Segment) -> Result<(CurrentNote, JudgeInput)> {

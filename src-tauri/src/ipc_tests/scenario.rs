@@ -211,8 +211,12 @@ fn ipc_contract_matches_the_frontend() {
     assert_eq!(list[0]["hasEnhanced"], false);
 
     // ---- 設定・API キー ----
-    let settings = s.ok("get_settings", json!({}));
-    assert_eq!(s.ok("save_settings", json!({ "settings": settings })), settings);
+    let response = s.ok("get_settings", json!({}));
+    assert_eq!(response["autoRecordRevision"], 0, "起動した直後の自動録音の通し番号");
+    // 画面は、通し番号を除いた設定を保存に渡す。
+    let mut settings = response.clone();
+    settings.as_object_mut().unwrap().remove("autoRecordRevision");
+    assert_eq!(s.ok("save_settings", json!({ "settings": settings })), response);
     let status = s.ok("get_api_key_status", json!({}));
     assert_eq!((&status["openai"], &status["anthropic"]), (&json!(false), &json!(false)));
     let status = s.ok("set_api_key", json!({ "provider": "openai", "value": "sk-test-openai" }));
@@ -331,7 +335,9 @@ fn ipc_contract_matches_the_frontend() {
     // ---- トレイのメニューでの切り替え（開いている設定画面に、変わった設定を知らせる）----
     crate::background::toggle_auto_record(app.handle()).unwrap();
     crate::background::toggle_auto_record(app.handle()).unwrap();
-    assert_eq!(events_named(&events, "settings-changed").last(), Some(&settings));
+    let mut toggled = settings.clone();
+    toggled["autoRecordRevision"] = json!(2);
+    assert_eq!(events_named(&events, "settings-changed").last(), Some(&toggled));
 
     // ---- 録音（模擬の音声 → 文字起こし） ----
     let devices = s.ok("list_audio_devices", json!({}));

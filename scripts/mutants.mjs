@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -15,7 +15,8 @@ const notice = [
 
 export function plan(total, selected) {
   if (selected > total) throw new Error("除外後の件数が候補数を超えています");
-  const count = Math.min(4, Math.ceil(selected / 30));
+  // 256 は GitHub Actions の1つの matrix で作れるジョブの上限。
+  const count = Math.min(256, Math.ceil(selected / 30));
   return {
     summary: `候補 ${total} 件、除外 ${total - selected} 件、対象 ${selected} 件（${count} 分割）`,
     shards: Array.from({ length: count }, (_, index) => `${index}/${count}`),
@@ -63,7 +64,7 @@ export function summarize(data, expected) {
     warnings.push(`::warning file=${path},line=${line}::${escapeCommand(name)}`);
     lines.push(`- ${code(name)}`);
   }
-  return { lines, warnings };
+  return { lines, warnings, incomplete: expected - tested };
 }
 
 function baselinePhase(file) {
@@ -226,10 +227,36 @@ async function run(env, executor, args, lines) {
     const report = readReport(file, expected, result.interrupted);
     lines.push(...report.lines);
     for (const warning of report.warnings) console.log(warning);
+    const dir = join(env.RUNNER_TEMP, "incomplete");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `shard-${env.SHARD.split("/")[0]}`), String(report.incomplete));
   } catch (error) {
     lines.push(`対象 ${expected} 件、確認不可 ${expected} 件`);
     throw error;
   }
+}
+
+// 分割ごとの未完了の件数を合計する。件数のファイルが無い分割があれば、合計は下限になる。
+export function collect(env) {
+  const counts = [];
+  const unknown = [];
+  let sum = 0;
+  for (const [index, shard] of JSON.parse(env.SHARDS).entries()) {
+    const file = join(env.RUNNER_TEMP, "incomplete", `shard-${index}`);
+    if (!existsSync(file)) {
+      unknown.push(shard);
+      continue;
+    }
+    const count = JSON.parse(readFileSync(file, "utf8"));
+    sum += count;
+    counts.push(`- 分割 ${shard}: ${count} 件`);
+  }
+  const total = `${sum} 件${unknown.length ? "以上" : ""}`;
+  const lines = ["### Rust の変異の未完了", `合計 ${total}`];
+  if (counts.length) lines.push(counts.join("\n"));
+  if (unknown.length) lines.push(`件数の分からない分割 ${unknown.join("、")}`);
+  appendFileSync(env.GITHUB_OUTPUT, `count=${total}\n`);
+  appendFileSync(env.GITHUB_STEP_SUMMARY, [...lines, ""].join("\n\n"));
 }
 
 export async function main(env, executor = execute) {
@@ -252,5 +279,6 @@ export async function main(env, executor = execute) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = await main(process.env);
+  if (process.env.SHARDS) collect(process.env);
+  else process.exitCode = await main(process.env);
 }

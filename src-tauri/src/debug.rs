@@ -93,6 +93,16 @@ pub fn load_settings(
     Ok(settings)
 }
 
+/// 設定を、自動録音の保存値の通し番号と組にして読む。
+/// 値と番号が食い違わないよう、呼び出し側は `Database` の排他（`AppState::db()` の戻り値）を持ったまま呼ぶ。
+pub fn load_revised_settings(
+    app: &AppHandle,
+    db: &Database,
+) -> kiroscribe_core::error::Result<kiroscribe_core::settings::RevisedSettings> {
+    let settings = load_settings(app, db)?;
+    Ok(db.with_auto_record_revision(settings))
+}
+
 /// 「詳しい記録」がオンか。
 pub fn verbose(app: &AppHandle) -> bool {
     app.try_state::<DebugLog>()
