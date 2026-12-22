@@ -192,6 +192,21 @@ export function processIds(name) {
     .map((match) => Number(match[2]));
 }
 
+/**
+ * dir の直下にいまあるものを覚え、あとから増えたものだけを消す関数を返す（dir がなかったときは dir も消す）。
+ * 前からあったファイルとフォルダ（開発者の本物のデータ）は消さない
+ */
+export function rememberEntries(dir) {
+  const existed = fs.existsSync(dir);
+  const names = new Set(existed ? fs.readdirSync(dir) : []);
+  return () => {
+    if (!fs.existsSync(dir)) return;
+    const added = existed ? fs.readdirSync(dir).filter((name) => !names.has(name)).map((name) => path.join(dir, name)) : [dir];
+    // WebView2 のプロセスは少し遅れて終わるので、消せるまで試し直す
+    for (const target of added) fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  };
+}
+
 export function isAlive(pid) {
   try {
     process.kill(pid, 0);
