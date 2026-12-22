@@ -172,7 +172,7 @@ mod tests {
             conn.execute_batch(migration).unwrap();
         }
         conn.pragma_update(None, "user_version", 2).unwrap();
-        let old = Database { conn };
+        let old = Database::with_connection(conn);
         let note = old.create_note().unwrap();
         let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
         drop(old);
