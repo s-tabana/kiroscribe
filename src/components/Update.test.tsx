@@ -52,11 +52,11 @@ function renderWith(backend: Backend, ui: React.ReactElement) {
 }
 
 /** 購読の登録が `finish` を呼ぶまで済まない購読にする。登録が済む前のイベントは届かない */
-function holdRegistration<T>(subscribe: (cb: (value: T) => void) => () => void) {
+function holdRegistration<A extends unknown[]>(subscribe: (cb: (...args: A) => void) => () => void) {
   let complete = () => undefined as void;
-  const held = (cb: (value: T) => void, onReady?: () => void) => {
+  const held = (cb: (...args: A) => void, onReady?: () => void) => {
     let registered = false;
-    const off = subscribe((value) => registered && cb(value));
+    const off = subscribe((...args) => registered && cb(...args));
     complete = () => {
       registered = true;
       onReady?.();
