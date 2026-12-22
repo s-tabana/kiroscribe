@@ -811,6 +811,13 @@ fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_
         crate::lifecycle::restore_running_state(app, &db);
     }
     log_failure(app, UpdateFailureStage::Install, Some(restart == Restart::Auto), err);
+    #[cfg(windows)]
+    {
+        background::set_tray_visible(app, true);
+        if restart == Restart::Manual {
+            background::show_main(app);
+        }
+    }
 }
 
 /// 更新の直後の起動かどうかを調べる（印は 1 回で消す。古い印では、更新の直後として扱わない）。
