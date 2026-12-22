@@ -34,7 +34,7 @@ jobs:
         run: bash scripts/prepare-mutants.sh
       - name: 対象件数の集計
         id: list
-        run: node scripts/mutants.mjs && cat "$GITHUB_STEP_SUMMARY"
+        run: node scripts/mutants.mjs
 
   test:
     name: Rust の変異テスト（${{ matrix.shard }}）
@@ -50,7 +50,7 @@ jobs:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - name: 再実行を含む計測期限の設定
-        run: echo "DEADLINE=$(( $(date +%s) + 10 * 60 ))" >> "$GITHUB_ENV"
+        run: echo "DEADLINE=$(( $(date +%s) + 55 * 60 ))" >> "$GITHUB_ENV"
       - name: 件数を保存するフォルダの作成
         run: mkdir "$RUNNER_TEMP/incomplete" && touch "$RUNNER_TEMP/incomplete/started-${{ strategy.job-index }}"
       # 再実行で失敗したときに、前の試行の件数が集計に残らないようにする。
@@ -76,7 +76,7 @@ jobs:
       - name: 変異テストと結果の集計
         env:
           SHARD: ${{ matrix.shard }}
-        run: node scripts/mutants.mjs && cat "$GITHUB_STEP_SUMMARY"
+        run: node scripts/mutants.mjs
       - name: 未完了の件数の保存
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,7 +107,7 @@ jobs:
         id: sum
         env:
           SHARDS: ${{ needs.plan.outputs.shards }}
-        run: node scripts/mutants.mjs && cat "$GITHUB_STEP_SUMMARY"
+        run: node scripts/mutants.mjs
 
   # チェックの一覧で件数が分かるように、ジョブの名前に件数を入れる。
   incomplete:
