@@ -1118,7 +1118,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       if (popup?.kind !== "confirmEnd" || popup.noteId !== noteId || popup.deadline !== deadline) return null;
       return Math.max(0, answerUntil - ticks());
     },
-    onPopupUpdate: (cb) => popupEvents.on(cb),
+    onPopupUpdate(cb, onReady) {
+      const off = popupEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     async closePopup() {
       if (popup?.kind === "confirmStart") popup = null;
       popupClosed = true;
@@ -1231,7 +1235,11 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     async cancelAi(noteId, kind) {
       running.get(`${kind}:${noteId}`)?.abort();
     },
-    onEnhanceDelta: (cb) => enhanceEvents.on(cb),
+    onEnhanceDelta(cb, onReady) {
+      const off = enhanceEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     async listChatMessages(noteId) {
       return [...(chats.get(noteId) ?? [])];
     },
@@ -1387,14 +1395,22 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       published = null;
       setUpdate({ ...NO_UPDATE });
     },
-    onUpdateStatus: (cb) => updateEvents.on(cb),
+    onUpdateStatus(cb, onReady) {
+      const off = updateEvents.on(cb);
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     async takeUpdateNotice() {
       if (!windowVisible) return null;
       const version = updatedNotice;
       updatedNotice = null;
       return version;
     },
-    onMainShown: (cb) => mainShownEvents.on(() => cb()),
+    onMainShown(cb, onReady) {
+      const off = mainShownEvents.on(() => cb());
+      if (onReady) queueMicrotask(onReady);
+      return off;
+    },
     onSettingsChanged: async (cb) => settingsEvents.on(cb),
     async toggleAutoRecordFromTray(checked = !(trayChoice ?? settings.autoRecordMeetings)) {
       const click = ++trayClicks;

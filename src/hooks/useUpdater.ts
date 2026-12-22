@@ -51,7 +51,8 @@ export function useUpdater(backend: Backend): Updater {
         .getUpdateStatus()
         .then((next) => active && setStatus(next))
         .catch(() => undefined);
-    const unsubscribe = backend.onUpdateStatus((next) => active && setStatus(next));
+    // 購読の登録が済むまでの変化は通知を受け取れないので、登録が済んだら読み直す（新しい方を revision で選ぶ）
+    const unsubscribe = backend.onUpdateStatus((next) => active && setStatus(next), refresh);
     refresh();
     window.addEventListener("focus", refresh);
     return () => {
@@ -156,7 +157,8 @@ export function useUpdateNotice(backend: Backend): [string | null, () => void] {
         .then((next) => next && setVersion(next))
         .catch(() => undefined);
     take();
-    return backend.onMainShown(take);
+    // 購読の登録が済む前にウィンドウを表示した場合は通知を受け取れないので、登録が済んだら読み直す
+    return backend.onMainShown(take, take);
   }, [backend]);
 
   const dismiss = useCallback(() => setVersion(null), []);

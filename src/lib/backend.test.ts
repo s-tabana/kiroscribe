@@ -615,6 +615,10 @@ it.each([
   ["onRecordingStatus", "recording-status"],
   ["onNoteCreated", "note-created"],
   ["onNoteDeleted", "note-deleted"],
+  ["onPopupUpdate", "meeting-popup"],
+  ["onUpdateStatus", "update-status"],
+  ["onMainShown", "main-shown"],
+  ["onEnhanceDelta", "enhance-delta"],
 ] as const)("[IPC-005] %s は %s の登録後に完了を知らせる", async (method, event) => {
   let finish!: (off: () => void) => void;
   const registered = new Promise<() => void>((resolve) => { finish = resolve; });
