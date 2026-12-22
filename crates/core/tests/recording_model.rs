@@ -328,14 +328,21 @@ impl ReferenceStateMachine for Model {
         let previous_gap = s.joined_in_gap
             && s.hidden_since
                 .is_some_and(|since| s.shared_updated <= Some(since));
+        let stale_shared = !s.joined
+            && s.restarted_in_gap.is_some()
+            && s.shared.readable()
+            && s.shared.has_state();
+        let single_mic = s.search_started.is_some() || stale_shared;
         match op {
             Restore => s.hidden(),
             Hide => !s.hidden(),
             // MTG-049・052。以前の消失中の共有参加を再検索している場合を除く。
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
-            // MTG-049・050・052。候補になる状態では単発のマイク確認にとどめる。
-            TestMic => !s.joined && s.candidate_since.is_none(),
-            RestoreAndTestMic => !s.joined && s.hidden() && s.candidate_since.is_none(),
+            // MTG-049・050・052。再検索中や古い共有参加の制限中にも単発のマイク確認を行う。
+            TestMic => !s.joined && (!single_mic || s.candidate_since.is_none()),
+            RestoreAndTestMic => {
+                !s.joined && s.hidden() && (!single_mic || s.candidate_since.is_none())
+            }
             Leave | LeaveWithCapture => s.can_leave(matches!(op, LeaveWithCapture)),
             Join | RestoreAndJoin | JoinAndRotate => {
                 !s.joined && (!matches!(op, RestoreAndJoin) || s.hidden())
@@ -1981,6 +1988,17 @@ fn stale_shared_join_boundaries_in_recording_model() {
         RestartKiroscribe,
         RestoreAndTestMic,
         Join,
+        Wait,
+    ]);
+    // 専用ログの復帰直後にマイクの確認を続けても、古い共有参加の制限が不要な場合は生成・再生できる。
+    replay_generated(&[
+        Join,
+        Hide,
+        Leave,
+        RestartKiroscribe,
+        RestoreAndTestMic,
+        TestMic,
+        Wait,
         Wait,
     ]);
 }
