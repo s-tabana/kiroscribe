@@ -44,11 +44,23 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # 必須のチェックが runner の空きを待たないように、同時に動かす数を抑える。
+      max-parallel: 4
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - name: 再実行を含む計測期限の設定
         run: echo "DEADLINE=$(( $(date +%s) + 55 * 60 ))" >> "$GITHUB_ENV"
+      - name: 件数を保存するフォルダの作成
+        run: mkdir "$RUNNER_TEMP/incomplete" && touch "$RUNNER_TEMP/incomplete/started-${{ strategy.job-index }}"
+      # 再実行で失敗したときに、前の試行の件数が集計に残らないようにする。
+      - name: 前の試行の件数の上書き
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-incomplete-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/incomplete
+          overwrite: true
+          retention-days: 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -65,3 +77,47 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: node scripts/mutants.mjs
+      - name: 未完了の件数の保存
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-incomplete-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/incomplete
+          overwrite: true
+          retention-days: 1
+
+  collect:
+    name: Rust の変異の未完了の集計
+    needs: [plan, test]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.shards != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      count: ${{ steps.sum.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-incomplete-*
+          path: ${{ runner.temp }}/incomplete
+          merge-multiple: true
+      - name: 未完了の件数の合計
+        id: sum
+        env:
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: node scripts/mutants.mjs
+
+  # チェックの一覧で件数が分かるように、ジョブの名前に件数を入れる。
+  incomplete:
+    name: Rust の変異の未完了 ${{ needs.collect.outputs.count }}
+    needs: collect
+    if: ${{ !cancelled() && needs.collect.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 件数の表示
+        env:
+          COUNT: ${{ needs.collect.outputs.count }}
+        run: echo "未完了 $COUNT"

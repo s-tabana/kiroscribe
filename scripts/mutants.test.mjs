@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { addedLines, changedLines } from "./mutants-diff.mjs";
-import { checkShard, execute, main, plan, readReport, summarize } from "./mutants.mjs";
+import { checkShard, collect, execute, main, plan, readReport, summarize } from "./mutants.mjs";
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), "kiroscribe-mutants-"));
@@ -34,14 +34,19 @@ const sample = {
   ],
 };
 
-test("除外後の件数を30件ごとに最大4組に分ける", () => {
+test("除外後の件数を30件ごとに最大256組に分ける", () => {
   assert.deepEqual(plan(3, 0).shards, []);
   assert.match(plan(3, 0).summary, /除外 3 件、対象 0 件/);
   assert.deepEqual(plan(31, 30).shards, ["0/1"]);
   assert.match(plan(31, 30).summary, /除外 1 件、対象 30 件/);
   assert.deepEqual(plan(31, 31).shards, ["0/2", "1/2"]);
   assert.deepEqual(plan(90, 90).shards, ["0/3", "1/3", "2/3"]);
-  assert.deepEqual(plan(121, 121).shards, ["0/4", "1/4", "2/4", "3/4"]);
+  assert.deepEqual(plan(121, 121).shards, ["0/5", "1/5", "2/5", "3/5", "4/5"]);
+  for (const selected of [7680, 7681]) {
+    const { shards } = plan(selected, selected);
+    assert.equal(shards.length, 256);
+    assert.equal(shards.at(-1), "255/256");
+  }
   assert.throws(() => plan(1, 2));
 });
 
@@ -288,6 +293,48 @@ test("計測の異常終了と再実行の失敗をジョブに反映する", as
     const { status, summary } = await job(t, "0/1").run(candidates(4), ...attempts);
     assert.equal(status, [0, 2, 3].includes(exit) ? 0 : 1);
     if (exit === 4) assert.match(summary, /2回目.*api::check/);
+  }
+});
+
+test("期限で残った未完了の件数を分割の番号を付けたファイルに書き、件数が分からなければ書かない", async (t) => {
+  for (const [responses, expected] of [
+    [[candidates(7), attempt(null, sample, true)], "3"],
+    [[candidates(4), attempt(0, sample)], "0"],
+    [[candidates(7), attempt(null, null, true)], undefined],
+    [[candidates(4), attempt(1, sample)], undefined],
+  ]) {
+    const { env, run } = job(t, "2/5");
+    await run(...responses);
+    const file = join(env.RUNNER_TEMP, "incomplete", "shard-2");
+    if (expected === undefined) assert.equal(existsSync(file), false);
+    else assert.equal(readFileSync(file, "utf8"), expected);
+  }
+});
+
+test("分割ごとの未完了を合計し、件数の無い分割があれば以上を付けて番号を示す", (t) => {
+  const shards = ["0/3", "1/3", "2/3"];
+  for (const [files, count, details] of [
+    [["0", "0", "0"], "0 件", /分割 0\/3: 0 件\n- 分割 1\/3: 0 件\n- 分割 2\/3: 0 件/],
+    [["3", "0", "12"], "15 件", /分割 0\/3: 3 件\n- 分割 1\/3: 0 件\n- 分割 2\/3: 12 件/],
+    [["3", undefined, "12"], "15 件以上", /分割 2\/3: 12 件\n\n件数の分からない分割 1\/3\n/],
+    [[], "0 件以上", /件数の分からない分割 0\/3、1\/3、2\/3/],
+  ]) {
+    const dir = workspace(t);
+    const env = {
+      RUNNER_TEMP: dir, SHARDS: JSON.stringify(shards),
+      GITHUB_OUTPUT: join(dir, "output"), GITHUB_STEP_SUMMARY: join(dir, "summary"),
+    };
+    // 成果物が1件も無いときは、フォルダが作られない。
+    if (files.length) mkdirSync(join(dir, "incomplete"));
+    for (const [index, value] of files.entries()) {
+      if (value !== undefined) writeFileSync(join(dir, "incomplete", `shard-${index}`), value);
+    }
+    collect(env);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, "utf8"), `count=${count}\n`);
+    const summary = readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+    assert.ok(summary.includes(`合計 ${count}\n`));
+    assert.match(summary, details);
+    assert.equal(summary.includes("件数の分からない"), count.endsWith("以上"));
   }
 });
 
