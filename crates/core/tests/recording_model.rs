@@ -44,10 +44,12 @@ fn prop_config() -> ProptestConfig {
     config
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Join,
     JoinAndRotate,
+    RestoreAndJoin,
+    RestoreAndTestMic,
     TestMic,
     CaptureReadFailed,
     Leave,
@@ -74,7 +76,7 @@ use Action::*;
 impl Action {
     fn rows(self, joined: bool) -> &'static [&'static str] {
         match self {
-            Join | JoinAndRotate => &["huddleState STARTED,", "sh_room_join,"],
+            Join | RestoreAndJoin | JoinAndRotate => &["huddleState STARTED,", "sh_room_join,"],
             Leave | LeaveWithCapture => &["sh_room_leave,", "huddleState NOT_STARTED,"],
             PeerJoin if joined => &["huddleState STARTED,", "sh_room_join,"],
             PeerJoin => &["huddleState NOT_STARTED,", "sh_room_join,"],
@@ -92,6 +94,14 @@ struct LogHistory {
     join: Option<u32>,
     started: Option<u32>,
     peer_left: bool,
+    // ディスク上に残る最新の参加・状態・終了の壁時計時刻。
+    disk_join_wall: Option<i64>,
+    disk_started_wall: Option<i64>,
+    disk_exit_wall: Option<i64>,
+    disk_age: u32,
+    started_elapsed: i64,
+    exit_elapsed: i64,
+    exit_age: u32,
 }
 
 impl LogHistory {
@@ -104,9 +114,18 @@ impl LogHistory {
         self.started.is_some_and(|age| age < 2)
     }
 
+    fn has_disk_active(&self) -> bool {
+        self.disk_age < 2 && self.disk_join_wall.is_some() && self.disk_started_wall.is_some()
+    }
+
     fn rotate(&mut self) {
         for age in [&mut self.join, &mut self.started].into_iter().flatten() {
             *age += 1;
+        }
+        self.disk_age = self.disk_age.saturating_add(1);
+        self.exit_age += 1;
+        if self.exit_age >= 2 {
+            self.disk_exit_wall = None;
         }
     }
 }
@@ -117,22 +136,25 @@ struct Model {
     mic: bool,
     hidden_since: Option<i64>,
     elapsed: i64,
-    changed: i64,
     wall_offset: i64,
     restarted_at: Option<i64>,
+    restarted_elapsed: Option<i64>,
     joined_in_gap: bool,
     store: LogHistory,
     shared: LogHistory,
     readable_since: Option<i64>,
-    last_started: Option<i64>,
     restarted_in_gap: Option<i64>,
     removed: bool,
+    store_removed: bool,
     search_started: Option<i64>,
-    first_store_row: Option<i64>,
+    mic_confirmed_since: Option<i64>,
     shared_updated: Option<i64>,
+    shared_wall: Option<i64>,
+    shared_used: bool,
+    candidate_since: Option<i64>,
+    last_detected: i64,
     peer_only: bool,
     unknown_state: bool,
-    started_with_stale_join: bool,
 }
 
 // MTG-050。状態の次の行に参加を書く。
@@ -141,88 +163,8 @@ fn row_time(wall: i64, index: usize) -> i64 {
 }
 
 impl Model {
-    fn hidden(&self) -> bool {
-        self.hidden_since.is_some()
-    }
-
-    fn can_join(&self, wall: i64) -> bool {
-        self.restarted_at.is_none_or(|at| row_time(wall, 1) > at)
-    }
-
-    // MTG-049・052。ログが見つからない間は60秒ごとに探し直す。
-    fn update_search(&mut self, op: Action) {
-        let hidden = self.hidden();
-        let at = row_time(self.wall_offset, 0);
-        if hidden && (!op.rows(self.joined).is_empty() || matches!(op, Rotate)) {
-            self.shared_updated = Some(at);
-            if !matches!(op, PeerJoinWithoutState | PeerLeave) {
-                self.search_started = None;
-            }
-        } else if !hidden && !op.rows(self.joined).is_empty() {
-            self.first_store_row.get_or_insert(at);
-        }
-        if self
-            .search_started
-            .is_some_and(|start| self.wall_offset - start >= 60_000)
-        {
-            self.search_started = hidden.then_some(self.wall_offset);
-        }
-        // MTG-051・052。起動時か20秒以上の消失で、書き込み先を再検索する。
-        if matches!(op, RestartKiroscribe) {
-            self.removed = false;
-            self.search_started =
-                (hidden && self.restarted_at.is_some() && self.shared_updated <= self.restarted_at)
-                    .then_some(self.wall_offset);
-        } else if let Some(since) = self.hidden_since {
-            if (self.restarted_in_gap.is_none() || self.restarted_at.is_some())
-                && self.wall_offset - since >= 20_000
-                && self.shared_updated <= Some(since).max(self.restarted_at)
-            {
-                self.search_started.get_or_insert(self.wall_offset);
-                self.removed |= self.joined && !self.joined_in_gap;
-            }
-        }
-    }
-
-    fn can_leave(&self, capture: bool) -> bool {
-        if !self.joined {
-            return false;
-        }
-        // 既知の不具合。時計を戻すと別のログの終了が参加より前になる。
-        let end = row_time(self.wall_offset + POLL, 1);
-        if self.hidden() != self.joined_in_gap && self.last_started.is_some_and(|at| end <= at) {
-            return false;
-        }
-        // 既知の不具合。再起動時に古い参加を読み、復帰後も退出を認識しない。
-        if self.started_with_stale_join {
-            return false;
-        }
-        if !capture {
-            return true;
-        }
-        // MTG-050。状態のない他者の参加と有効な録音セッションは区別できない。
-        if self.peer_only && self.joined_in_gap && self.hidden() {
-            return false;
-        }
-        // MTG-052。専用ログを外した会議は録音セッションだけでも継続する。
-        if self.removed && !self.joined_in_gap {
-            return false;
-        }
-        // 既知の不具合。消失中に再起動すると復帰後の退出時に録音が始まるか、停止が遅れる。
-        !(self.restarted_in_gap.is_some() && self.shared.started.is_some() && !self.hidden())
-    }
-}
-
-impl ReferenceStateMachine for Model {
-    type State = Self;
-    type Transition = Action;
-
-    fn init_state() -> BoxedStrategy<Self> {
-        Just(Self::default()).boxed()
-    }
-
     // 同じ操作を複数含めて参加・退出と待機の確率を上げる。
-    fn transitions(s: &Self) -> BoxedStrategy<Action> {
+    fn choices(s: &Self) -> Vec<Action> {
         let mut choices = vec![
             Join,
             Join,
@@ -242,6 +184,8 @@ impl ReferenceStateMachine for Model {
             Rotate,
             Hide,
             Restore,
+            RestoreAndJoin,
+            RestoreAndTestMic,
             Back(3_000),
             Forward,
             Wait,
@@ -255,9 +199,129 @@ impl ReferenceStateMachine for Model {
                 choices.extend([LeaveWithCapture, LeaveWithCapture]);
             }
         }
+        choices.extend([Back(30_000), Back(600_000)]);
         choices.retain(|op| Self::preconditions(s, op));
+        choices
+    }
+
+    fn hidden(&self) -> bool {
+        self.hidden_since.is_some()
+    }
+
+    // MTG-050。時計が戻った結果、ディスク上の時刻順が逆転した状態で Kiroscribe を起動し直すと、
+    // 再起動後の監視は過去の時計変更を知らないため、参加中・退出済み・再起動前の参加を区別できない。
+    fn disk_order_inverted(&self) -> bool {
+        let inverted = |log: &LogHistory, other: &LogHistory| {
+            if !log.has_disk_active() {
+                return false;
+            }
+            let reversed = |wall: i64, elapsed: i64| {
+                (log.started_elapsed < elapsed && log.disk_started_wall > Some(wall))
+                    || (log.started_elapsed > elapsed && log.disk_started_wall < Some(wall))
+            };
+            self.restarted_at
+                .zip(self.restarted_elapsed)
+                .is_some_and(|(at, elapsed)| reversed(at, elapsed))
+                || other
+                    .disk_exit_wall
+                    .is_some_and(|at| reversed(at, other.exit_elapsed))
+        };
+        inverted(&self.store, &self.shared) || inverted(&self.shared, &self.store)
+    }
+
+    // MTG-049・052。ログが見つからない間は60秒ごとに探し直す。
+    fn update_search(&mut self, op: Action) {
+        let hidden = self.hidden();
+        if hidden && (!op.rows(self.joined).is_empty() || matches!(op, Rotate)) {
+            self.shared_updated = Some(self.elapsed);
+            self.shared_wall = Some(if matches!(op, Rotate | JoinAndRotate) {
+                self.wall_offset
+            } else {
+                row_time(self.wall_offset, 0)
+            });
+            if !matches!(op, PeerJoinWithoutState | PeerLeave | Rotate)
+                || self.restarted_in_gap.is_some()
+                || self.search_started.is_some()
+            {
+                self.shared_used = true;
+            }
+            if !self.joined || !matches!(op, PeerJoinWithoutState | PeerLeave) {
+                self.search_started = None;
+            }
+        }
+        if self
+            .search_started
+            .is_some_and(|start| self.elapsed - start >= 60_000)
+        {
+            self.search_started = hidden.then_some(self.elapsed);
+        } else if !hidden
+            && self.search_started.is_some()
+            && self
+                .mic_confirmed_since
+                .is_some_and(|at| self.elapsed - at > CONFIRM)
+        {
+            // MTG-049。マイクで開始が確定した会議は 2 秒ごとに専用ログの復帰を調べる。
+            self.search_started = None;
+        }
+        // MTG-051・052。起動時か20秒以上の消失で、書き込み先を再検索する。
+        if matches!(op, RestartKiroscribe) {
+            self.removed = false;
+            // 再起動時にはディスクの更新時刻と Slack の起動時刻だけが残る。
+            let updated = self.shared_wall.unwrap_or(-60_000);
+            let launched = self.restarted_at.unwrap_or(-3_600_000);
+            self.shared_used = hidden && updated >= launched;
+            self.search_started = (hidden && !self.shared_used).then_some(self.elapsed);
+        } else if let Some(since) = self.hidden_since {
+            // 起動直後は、使用実績のある共有ログで次の書き込みを待つ。
+            let launching = self.shared_used
+                && self
+                    .restarted_elapsed
+                    .is_some_and(|at| self.elapsed - at < 20_000);
+            let missing = if let Some(start) = self.restarted_in_gap {
+                // 起動前の共有ログは、次の Slack の起動か更新まで再評価しない。
+                self.restarted_elapsed
+                    .is_some_and(|at| at > start && self.shared_updated < Some(at))
+            } else {
+                self.elapsed - since >= 20_000
+                    && (self.shared_updated <= Some(since)
+                        || self.shared_updated < self.restarted_elapsed)
+            };
+            if !(self.joined && self.joined_in_gap) && missing && !launching {
+                self.search_started.get_or_insert(self.elapsed);
+                self.removed |= self.joined && !self.joined_in_gap;
+            }
+        }
+    }
+
+    fn can_leave(&self, capture: bool) -> bool {
+        if !self.joined {
+            return false;
+        }
+        if !capture {
+            return true;
+        }
+        // MTG-050。状態のない他者の参加と有効な録音セッションは区別できない。
+        if self.peer_only && self.joined_in_gap && self.hidden() {
+            return false;
+        }
+        // MTG-052。専用ログを外した会議は録音セッションだけでも継続する。
+        !(self.removed && !self.joined_in_gap)
+    }
+}
+
+impl ReferenceStateMachine for Model {
+    type State = Self;
+    type Transition = Action;
+
+    fn init_state() -> BoxedStrategy<Self> {
+        Just(Self::default()).boxed()
+    }
+
+    fn transitions(s: &Self) -> BoxedStrategy<Action> {
         // 操作の種類には大小がない。逐次テストの縮小では操作を列から取り除く。
-        proptest::sample::select(choices).no_shrink().boxed()
+        proptest::sample::select(Self::choices(s))
+            .no_shrink()
+            .boxed()
     }
 
     fn preconditions(s: &Self, op: &Action) -> bool {
@@ -273,65 +337,36 @@ impl ReferenceStateMachine for Model {
                 .is_some_and(|at| s.elapsed + POLL - at >= CONFIRM)
             && matches!(
                 op,
-                Wait | Forward | Back(_) | Rotate | TestMic | CaptureReadFailed
+                Wait | Forward | Back(_) | Rotate | TestMic | RestoreAndTestMic | CaptureReadFailed
             )
         {
             return false;
         }
-        // 既知の不具合。再度の消失中に時計を進めると、マイクを使わない参加が途切れる。
-        let previous_gap = s.joined
-            && s.joined_in_gap
+        let previous_gap = s.joined_in_gap
             && s.hidden_since
                 .is_some_and(|since| s.shared_updated <= Some(since));
         match op {
             Restore => s.hidden(),
             Hide => !s.hidden(),
+            // MTG-049・052。以前の消失中の共有参加を再検索している場合を除く。
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
-            Forward => !previous_gap || s.mic,
-            // MTG-049・052。ログの再検索中はマイクのテストも参加と区別できない。
-            TestMic => !s.joined && s.search_started.is_none(),
+            // MTG-049・052。再検索中にも単発のマイク確認を行う。
+            TestMic => !s.joined && (s.search_started.is_none() || s.candidate_since.is_none()),
+            RestoreAndTestMic => {
+                !s.joined
+                    && s.hidden()
+                    && (s.search_started.is_none() || s.candidate_since.is_none())
+            }
             Leave | LeaveWithCapture => s.can_leave(matches!(op, LeaveWithCapture)),
-            Join | JoinAndRotate => {
-                // MTG-050。Slack の起動時刻以前の参加は候補にならない。
-                // 既知の不具合。再検索中に専用ログに行を書き、再び消失すると、
-                // 次の復帰で通常版の場所に記録した参加が無効になる。
-                let missed = s.hidden()
-                    && s.search_started.is_some()
-                    && s.first_store_row > s.search_started;
+            Join | RestoreAndJoin | JoinAndRotate => {
                 // 既知の不具合。古い参加を読み直した直後の再参加は4秒未満で録音が始まる。
-                !s.joined && s.can_join(s.wall_offset + POLL) && !missed && !stale_join
+                !s.joined && !stale_join && (!matches!(op, RestoreAndJoin) || s.hidden())
             }
-            // 既知の不具合。時計を戻すと再起動前の参加が残る。
-            SilentRestart => {
-                !s.joined
-                    || s.last_started
-                        .is_none_or(|at| row_time(s.wall_offset + POLL, 0) >= at)
-            }
-            // 既知の不具合。末尾の復帰が共有の参加時刻以前になると参加が無効になる。
-            Back(ms) => {
-                !s.joined
-                    || !s.joined_in_gap
-                    || !s.hidden()
-                    || s.last_started
-                        .is_none_or(|at| s.wall_offset + 2 * POLL - ms > at)
-            }
-            // 既知の不具合。前の消失中に他者が退出し、次の消失中に
-            // 状態の行なしで他者が参加すると、本人の録音が途切れる。
-            PeerJoinWithoutState => {
-                !(s.joined
-                    && s.shared.peer_left
-                    && s.joined_in_gap
-                    && s.hidden_since
-                        .is_some_and(|since| s.last_started < Some(since)))
-            }
-            // 既知の不具合。別のログに残した再起動時の終了も時計の戻りで無効になる。
-            RestartSlack => {
-                !s.joined
-                    || s.hidden() == s.joined_in_gap
-                    || s.last_started
-                        .is_none_or(|at| row_time(s.wall_offset + POLL, 0) > at)
-            }
-            RestartKiroscribe | PeerJoin | PeerLeave | Rotate | Wait | CaptureReadFailed => true,
+            // MTG-050。時計の戻り後にディスク上の時刻順が逆転した状態での再起動は、
+            // 再起動後の監視が過去の時計変更を知らないため除外する。
+            RestartKiroscribe => !s.disk_order_inverted(),
+            SilentRestart | Back(_) | Forward | PeerJoinWithoutState | RestartSlack | PeerJoin
+            | PeerLeave | Rotate | Wait | CaptureReadFailed => true,
         }
     }
 
@@ -345,51 +380,111 @@ impl ReferenceStateMachine for Model {
             };
         if matches!(op, RestartSlack | SilentRestart) {
             s.restarted_at = Some(row_time(s.wall_offset, 0));
+            s.restarted_elapsed = Some(s.elapsed);
         }
+        if matches!(op, RestoreAndJoin) {
+            s.hidden_since = None;
+        }
+        let was_removed = s.store_removed;
+        let restored_in_return_window = s.restarted_in_gap.is_some()
+            && s.store.has_disk_active()
+            && s.store
+                .disk_started_wall
+                .is_some_and(|at| at > s.wall_offset - POLL && at <= s.wall_offset + POLL);
+        let restored_from_gap = matches!(op, RestoreAndTestMic)
+            && !s.joined
+            && was_removed
+            && ((s.store.join.is_some_and(|age| age < 2)
+                && s.store.has_state()
+                && !s.store.peer_left)
+                || restored_in_return_window);
         let hidden = s.hidden();
+        if matches!(op, RestartKiroscribe) {
+            s.store_removed = hidden;
+        } else if matches!(op, Restore | RestoreAndJoin | RestoreAndTestMic) {
+            s.store_removed = false;
+        } else if s
+            .hidden_since
+            .is_some_and(|since| s.elapsed - since >= GRACE)
+        {
+            s.store_removed = true;
+        }
         s.update_search(*op);
         let at = row_time(s.wall_offset, 0);
+        let join_wall = row_time(s.wall_offset, 1);
         let record = if hidden { &mut s.shared } else { &mut s.store };
         match op {
-            PeerJoin if !s.joined => *record = LogHistory::default(),
-            Join | JoinAndRotate | PeerJoin => {
+            PeerJoin if !s.joined => {
+                *record = LogHistory {
+                    disk_exit_wall: Some(at),
+                    exit_elapsed: s.elapsed,
+                    ..LogHistory::default()
+                };
+            }
+            Join | RestoreAndJoin | JoinAndRotate | PeerJoin => {
                 if !s.joined {
                     if !hidden {
                         s.restarted_in_gap = None;
                     }
                     s.removed = false;
-                    s.started_with_stale_join = false;
-                    s.changed = s.elapsed;
                     s.mic = true;
                     s.joined = true;
                 }
-                if matches!(op, JoinAndRotate) && !hidden {
-                    s.first_store_row = None;
-                }
                 s.joined_in_gap = hidden;
-                s.last_started = Some(at);
-                s.unknown_state = s.restarted_at.is_some_and(|start| at <= start);
-                let age = u32::from(matches!(op, JoinAndRotate));
-                record.join = Some(age);
-                record.started = (!s.unknown_state).then_some(age);
+                s.unknown_state = false;
+                record.join = Some(0);
+                record.started = Some(0);
                 record.peer_left = false;
-                if s.can_join(s.wall_offset) {
-                    s.readable_since.get_or_insert(s.elapsed);
+                record.disk_join_wall = Some(join_wall);
+                record.disk_started_wall = Some(at);
+                record.started_elapsed = s.elapsed;
+                record.disk_age = 0;
+                if matches!(op, JoinAndRotate) {
+                    record.rotate();
                 }
+                s.readable_since.get_or_insert(s.elapsed);
             }
             Leave | LeaveWithCapture | RestartSlack | SilentRestart => {
-                if matches!(op, RestartSlack | SilentRestart) {
-                    s.store = LogHistory::default();
-                    s.shared = LogHistory::default();
+                if matches!(op, SilentRestart) {
+                    s.store.join = None;
+                    s.store.started = None;
+                    s.store.peer_left = false;
+                    s.shared.join = None;
+                    s.shared.started = None;
+                    s.shared.peer_left = false;
+                } else if matches!(op, RestartSlack) {
+                    let exit_wall = row_time(s.wall_offset, 0);
+                    if hidden {
+                        s.shared = LogHistory {
+                            disk_exit_wall: Some(exit_wall),
+                            exit_elapsed: s.elapsed,
+                            ..LogHistory::default()
+                        };
+                        s.store.join = None;
+                        s.store.started = None;
+                        s.store.peer_left = false;
+                    } else {
+                        s.store = LogHistory {
+                            disk_exit_wall: Some(exit_wall),
+                            exit_elapsed: s.elapsed,
+                            ..LogHistory::default()
+                        };
+                        s.shared.join = None;
+                        s.shared.started = None;
+                        s.shared.peer_left = false;
+                    }
                 } else {
-                    *record = LogHistory::default();
+                    let exit_wall = row_time(s.wall_offset, 1);
+                    *record = LogHistory {
+                        disk_exit_wall: Some(exit_wall),
+                        exit_elapsed: s.elapsed,
+                        ..LogHistory::default()
+                    };
                 }
                 if s.joined {
                     s.joined = false;
                     s.mic = false;
                     s.readable_since = None;
-                    // MTG-008。最後に参加中だった確認から終了猶予を数える。
-                    s.changed = s.elapsed - POLL;
                 }
             }
             // MTG-050。状態が未取得で確定前に退出の行を読むと、本人を区別できない。
@@ -404,15 +499,13 @@ impl ReferenceStateMachine for Model {
             PeerJoinWithoutState if s.joined => {
                 record.join = Some(0);
                 record.peer_left = false;
+                record.disk_join_wall = Some(at);
                 // MTG-050。短い消失中は状態の行がないと共有期間にならない。
                 if !hidden {
                     s.readable_since.get_or_insert(s.elapsed);
                 }
             }
             Rotate => {
-                if !hidden {
-                    s.first_store_row = None;
-                }
                 record.rotate();
             }
             ToggleMic => {
@@ -425,11 +518,10 @@ impl ReferenceStateMachine for Model {
                 if !s.joined || !s.shared.has_state() {
                     s.restarted_in_gap = None;
                 }
-                s.hidden_since = Some(s.wall_offset);
+                s.hidden_since = Some(s.elapsed);
             }
-            Restore => {
+            Restore | RestoreAndTestMic => {
                 s.hidden_since = None;
-                s.started_with_stale_join = false;
                 if s.joined && s.store.readable() {
                     s.unknown_state &= !s.store.has_state();
                     s.readable_since.get_or_insert(s.elapsed);
@@ -437,20 +529,20 @@ impl ReferenceStateMachine for Model {
             }
             RestartKiroscribe => {
                 s.restarted_in_gap = hidden.then_some(s.elapsed);
-                s.started_with_stale_join = hidden
-                    && s.joined
-                    && !s.joined_in_gap
-                    && s.mic
-                    && s.shared.readable()
-                    && s.shared.has_state()
-                    && s.store.readable();
                 if s.joined {
+                    // MTG-050。起動時刻と同じ状態は、ディスクから再取得できない。
+                    for log in [&mut s.store, &mut s.shared] {
+                        if log.disk_started_wall <= s.restarted_at {
+                            log.started = None;
+                        }
+                        if log.disk_join_wall <= s.restarted_at {
+                            log.join = None;
+                        }
+                    }
                     // MTG-050・051。初回に共有期間が分からないときは専用ログを使う。
-                    // 参加を読めない間も、退出後の誤開始と参加中の停止は調べる。
                     let log = if hidden { &s.shared } else { &s.store };
                     s.unknown_state = !log.has_state();
                     s.readable_since = log.readable().then_some(s.elapsed);
-                    s.changed = s.elapsed;
                 }
             }
             _ => {}
@@ -462,10 +554,36 @@ impl ReferenceStateMachine for Model {
         if !s.hidden() {
             match op {
                 PeerJoinWithoutState => s.peer_only = s.store.started.is_none(),
-                Join | JoinAndRotate | Leave | LeaveWithCapture | PeerJoin | PeerLeave
-                | RestartSlack | SilentRestart => s.peer_only = false,
+                Join | RestoreAndJoin | JoinAndRotate | Leave | LeaveWithCapture | PeerJoin
+                | PeerLeave | RestartSlack | SilentRestart => s.peer_only = false,
                 _ => {}
             }
+        }
+        // MTG-007・008・040。ログとマイクの候補は同じ会議として数える。
+        if matches!(op, RestartKiroscribe) {
+            s.candidate_since = None;
+            s.mic_confirmed_since = None;
+            s.last_detected = 0;
+        }
+        let search_mic =
+            s.search_started.is_some() && (s.mic || matches!(op, TestMic | RestoreAndTestMic));
+        if search_mic {
+            s.mic_confirmed_since.get_or_insert(s.elapsed);
+        } else if s.search_started.is_none()
+            || s.mic_confirmed_since
+                .is_some_and(|at| s.elapsed - at < CONFIRM)
+        {
+            s.mic_confirmed_since = None;
+        }
+        let mic_candidate = search_mic || restored_from_gap;
+        if s.joined || mic_candidate {
+            let since = *s.candidate_since.get_or_insert(s.elapsed);
+            if matches!(op, Join | JoinAndRotate | RestoreAndJoin) {
+                s.readable_since = Some(since);
+            }
+            s.last_detected = s.elapsed;
+        } else {
+            s.candidate_since = None;
         }
         s
     }
@@ -479,6 +597,7 @@ struct Desktop {
     tracker: MeetingTracker,
     wall: i64,
     recording: bool,
+    read_delay: Option<i64>,
 }
 
 fn stamp(file: &fs::File, ms: i64) {
@@ -519,6 +638,7 @@ impl Desktop {
             tracker: MeetingTracker::default(),
             wall,
             recording: false,
+            read_delay: None,
         };
         pc.poll(&Model::default(), Wait);
         pc
@@ -544,6 +664,9 @@ impl Desktop {
     fn step(&mut self, s: &Model, op: Action) {
         self.wall = BASE + s.wall_offset;
         let hidden = self.log.with_extension("hidden");
+        if op == RestoreAndJoin {
+            fs::rename(&hidden, &self.log).unwrap();
+        }
         let rows = op.rows(s.joined);
         if !rows.is_empty() {
             self.append(s.hidden(), rows);
@@ -555,7 +678,7 @@ impl Desktop {
                 self.recording = false;
             }
             Hide => fs::rename(&self.log, hidden).unwrap(),
-            Restore => fs::rename(hidden, &self.log).unwrap(),
+            Restore | RestoreAndTestMic => fs::rename(hidden, &self.log).unwrap(),
             _ => {}
         }
         // MTG-051。参加の追記と次の読み取りの間にもログを切り替える。
@@ -572,12 +695,13 @@ impl Desktop {
         let process = SlackProcess::from_image_path(
             Some(STORE),
             Some(BASE + s.restarted_at.unwrap_or(-3_600_000)),
-        );
+        )
+        .with_pid(s.restarted_elapsed.unwrap_or_default() as u32);
         let mut obs = Observation {
             at_ms: self.wall,
             mic_users: vec![MicUser {
                 id: "slack.exe".into(),
-                in_use: s.mic || matches!(op, TestMic),
+                in_use: s.mic || matches!(op, TestMic | RestoreAndTestMic),
             }],
             capture: Some(CaptureSignal {
                 opened: !matches!(op, CaptureReadFailed),
@@ -599,25 +723,33 @@ impl Desktop {
         let active = self
             .tracker
             .slack_capture_active_live(obs.capture.as_ref(), now);
-        obs.slack = Some(
+        let mic = slack_mic_in_use(&obs, None);
+        let update = if let Some(delay) = self.read_delay {
             self.watcher
-                .poll_with_processes(self.wall, slack_mic_in_use(&obs, None), &[process], active)
-                .view,
-        );
+                .poll_snapshot(now, mic, Some(&[process]), active, || now.offset(delay))
+        } else {
+            self.watcher
+                .poll_with_processes_live(now, mic, &[process], active)
+        };
+        obs.slack = Some(update.view);
         match self.tracker.observe_live(&obs, None, now) {
             Some(MeetingEvent::Started {
                 app: MeetingApp::SlackHuddle,
                 capture_only: false,
             }) => {
                 assert!(s.joined, "未参加で開始 {s:?}");
-                assert!(s.elapsed - s.changed >= CONFIRM, "開始の確定前に録音 {s:?}");
+                assert!(
+                    s.candidate_since
+                        .is_some_and(|at| s.elapsed - at >= CONFIRM),
+                    "開始の確定前に録音 {s:?}"
+                );
                 assert!(!self.recording, "録音中に再開始 {s:?}");
                 self.recording = true;
             }
             Some(MeetingEvent::Ended(MeetingApp::SlackHuddle)) => {
                 assert!(!s.joined, "参加中に停止 {s:?}");
                 assert!(
-                    self.recording && s.elapsed - s.changed >= GRACE,
+                    self.recording && s.elapsed - s.last_detected >= GRACE,
                     "終了猶予内に停止 {s:?}"
                 );
                 self.recording = false;
@@ -633,8 +765,8 @@ impl Desktop {
         {
             assert!(self.recording, "参加中に録音されていない {s:?}");
         }
-        if !s.joined && s.elapsed - s.changed >= GRACE {
-            assert!(!self.recording, "退出から20秒後も録音中 {s:?}");
+        if !s.joined && s.elapsed - s.last_detected >= GRACE {
+            assert!(!self.recording, "最後の検出から20秒後も録音中 {s:?}");
         }
     }
 }
@@ -671,6 +803,18 @@ prop_state_machine! {
 proptest! {
     #![proptest_config(prop_config())]
     #[test]
+    fn clock_rollback_near_restore(waits in 0..=10usize, offset in 0..1_000i64,
+        end in prop::sample::select(vec![RestartSlack, Leave]),
+        restore in prop::sample::select(vec![Restore, RestoreAndTestMic])) {
+        // 復帰直前の確認間隔に、補正前の参加時刻が重なるようにする。
+        let rollback = 10_000 + POLL * waits as i64 + offset;
+        let mut actions = vec![Join, Hide, end, RestartKiroscribe, Back(rollback)];
+        actions.extend(std::iter::repeat_n(Wait, waits));
+        actions.push(restore);
+        replay(&actions);
+    }
+
+    #[test]
     fn clock_change_during_grace(waits in 0..9usize, change in prop_oneof![
         (3_000..=60_000i64).prop_map(Back), Just(Forward),
     ]) {
@@ -705,7 +849,10 @@ fn leave_in_other_log_with_lingering_capture() {
 fn replay_generated(actions: &[Action]) {
     let mut model = Model::default();
     for op in actions {
-        assert!(Model::preconditions(&model, op), "生成できない操作 {op:?}");
+        assert!(
+            Model::choices(&model).contains(op),
+            "生成できない操作 {op:?}"
+        );
         model = Model::apply(model, op);
     }
     replay(actions);
@@ -721,21 +868,102 @@ fn peer_without_state_or_capture() {
     replay_generated(&[PeerJoinWithoutState]);
 }
 
-// MTG-050。起動と同時の参加は無効で、1ミリ秒後なら録音セッションを使う。
+// MTG-040・050。Slack 起動後に時計が戻っても、その後の参加は単調時計で起動後と判定し録音が始まる。
 #[test]
 fn join_at_slack_start_boundary() {
-    for (rollback, valid) in [(3_001, false), (3_000, true)] {
+    for rollback in [3_001, 3_000] {
         let mut pc = Desktop::new();
         let mut s = Model::default();
         for op in [RestartSlack, Back(3_000), Back(rollback), Join, Wait, Wait] {
             if matches!(op, Join) {
-                assert_eq!(Model::preconditions(&s, &op), valid);
+                assert!(Model::preconditions(&s, &op));
             }
             s = Model::apply(s, &op);
             pc.step(&s, op);
         }
-        assert_eq!(pc.recording, valid);
+        assert!(pc.recording, "rollback={rollback}");
     }
+}
+
+// MTG-050。時計の戻りが無い単一の区間では、起動と同時の参加は無効で、1ミリ秒後なら録音が始まる。
+#[test]
+fn join_at_slack_start_boundary_without_rollback() {
+    for (offset_ms, expected) in [(0i64, false), (1, true)] {
+        let root = TempDir::new().unwrap();
+        let local = root.path().join("local");
+        let roaming = root.path().join("roaming");
+        let store_log = local
+            .join("Packages/91750D7E.Slack_abcd012345678")
+            .join("LocalCache/Roaming/Slack/logs/default/webapp-console.log");
+        let shared_log = roaming.join("Slack/logs/default/webapp-console.log");
+        for path in [&store_log, &shared_log] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            ready(path, BASE - 60_000);
+        }
+        let mut watcher = SlackWatcher::with_roots(local, roaming);
+        let mut tracker = MeetingTracker::default();
+        let started_ms = BASE + 1_000;
+        let processes = [SlackProcess::from_image_path(Some(STORE), Some(started_ms))];
+        let mut recording = false;
+        let mut poll = |elapsed: i64, mic: bool| {
+            let wall = BASE + elapsed;
+            let now = Moment::simulated(wall, elapsed);
+            let mut obs = Observation {
+                at_ms: wall,
+                mic_users: vec![MicUser {
+                    id: "slack.exe".into(),
+                    in_use: mic,
+                }],
+                capture: Some(CaptureSignal {
+                    opened: true,
+                    complete: true,
+                    sessions: if mic {
+                        vec![CaptureSnap {
+                            name: "slack.exe".into(),
+                            state: "active".into(),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                }),
+                ..Observation::default()
+            };
+            let active = tracker.slack_capture_active_live(obs.capture.as_ref(), now);
+            let view = watcher
+                .poll_with_processes_live(now, slack_mic_in_use(&obs, None), &processes, active)
+                .view;
+            obs.slack = Some(view);
+            match tracker.observe_live(&obs, None, now) {
+                Some(MeetingEvent::Started { .. }) => recording = true,
+                Some(MeetingEvent::Ended(_)) => recording = false,
+                _ => {}
+            }
+            tracker.set_recording_app(recording.then_some(MeetingApp::SlackHuddle));
+        };
+        poll(2_000, false);
+        let at = DateTime::from_timestamp_millis(started_ms + offset_ms)
+            .unwrap()
+            .with_timezone(&Local);
+        let mut file = OpenOptions::new().append(true).open(&store_log).unwrap();
+        for row in ["huddleState STARTED,", "sh_room_join,"] {
+            writeln!(
+                file,
+                "[{}] info: [HUDDLES] {row}",
+                at.format("%m/%d/%y, %H:%M:%S:%3f")
+            )
+            .unwrap();
+        }
+        for step in [4_000, 6_000, 8_000] {
+            poll(step, true);
+        }
+        assert_eq!(recording, expected, "offset_ms={offset_ms}");
+    }
+}
+
+// MTG-040・050。Slack 起動後の参加中に時計が30秒戻り他者が参加しても、録音が途切れない。
+#[test]
+fn peer_join_after_restart_and_rollback_keeps_recording() {
+    replay_generated(&[RestartSlack, Join, Wait, Wait, Back(30_000), PeerJoin]);
 }
 
 #[test]
@@ -761,34 +989,28 @@ fn restart_in_gap_without_mic() {
     ]);
 }
 
-// 既知の不具合。時計を戻す前の参加が、新しいプロセスの起動後の参加と判定される。
-// 修正後は should_panic を外し、同じ手順で未参加時の開始を監視する。
+// 時計が戻った後に退出を記録せず Slack を再起動しても、未参加で開始しない。
 #[test]
-#[should_panic(expected = "未参加で開始")]
 fn silent_restart_after_rollback() {
-    replay(&[Join, Back(30_000), SilentRestart]);
+    replay_generated(&[Join, Back(30_000), SilentRestart]);
 }
 
-// 既知の不具合。時計を戻してから別のログに書かれた退出は、参加より前の時刻として扱われる。
-// 修正後は should_panic を外し、同じ手順で終了猶予を監視する。
+// 時計が戻った後に別のログへ退出を記録しても、終了猶予内に停止する。
 #[test]
-#[should_panic(expected = "退出から20秒後も録音中")]
 fn leave_in_other_log_after_rollback() {
-    replay(&[Join, Back(30_000), Hide, Leave]);
+    replay_generated(&[Join, Back(30_000), Hide, Leave]);
 }
 
-// 既知の不具合。時計を戻して Slack を再起動すると録音が続く。
+// 時計が戻った後に Slack を再起動しても、開始済みの録音が止まる。
 #[test]
-#[should_panic(expected = "退出から20秒後も録音中")]
 fn silent_restart_while_recording_after_rollback() {
-    replay(&[Join, Wait, Back(30_000), SilentRestart]);
+    replay_generated(&[Join, Wait, Back(30_000), SilentRestart]);
 }
 
-// 既知の不具合。ログ消失中の再起動と退出の後に録音が始まる。
+// ログ消失中の再起動と退出の後に、復帰した専用ログの古い参加で録音が始まらない。
 #[test]
-#[should_panic(expected = "未参加で開始")]
 fn restore_after_restart_and_leave() {
-    replay(&[
+    replay_generated(&[
         Hide,
         Join,
         Restore,
@@ -800,18 +1022,16 @@ fn restore_after_restart_and_leave() {
     ]);
 }
 
-// 既知の不具合。ログ消失中に再起動すると、復帰後の退出時に録音が始まる。
+// ログ消失中の再起動後に復帰し、録音セッションを残して退出しても開始しない。
 #[test]
-#[should_panic(expected = "未参加で開始")]
 fn leave_with_capture_after_restart_in_gap() {
-    replay(&[Hide, RestartKiroscribe, Join, Restore, LeaveWithCapture]);
+    replay_generated(&[Hide, RestartKiroscribe, Join, Restore, LeaveWithCapture]);
 }
 
-// 既知の不具合。ログ消失中に再起動し、復帰後に退出しても録音が続く。
+// ログ消失中の再起動後に復帰し、録音セッションを残して退出しても終了が遅れない。
 #[test]
-#[should_panic(expected = "退出から20秒後も録音中")]
 fn late_stop_after_restart_in_gap() {
-    replay(&[
+    replay_generated(&[
         Hide,
         Join,
         RestartKiroscribe,
@@ -837,11 +1057,10 @@ fn restart_after_store_exit() {
     ]);
 }
 
-// 既知の不具合。消失中に再起動して録音が始まると、退出後も録音が続く。
+// 消失中の再起動で再開した録音も、退出後に復帰した専用ログの古い参加で延長しない。
 #[test]
-#[should_panic(expected = "退出から20秒後も録音中")]
 fn restore_after_recording_resumes() {
-    replay(&[
+    replay_generated(&[
         Hide,
         Join,
         Restore,
@@ -855,53 +1074,46 @@ fn restore_after_recording_resumes() {
     ]);
 }
 
-// 既知の不具合。共有の参加より前に時計を戻すと、復帰時に参加が無効になる。
+// 共有の参加より前に時計が戻っても、復帰時に参加が有効なままになる。
 #[test]
-#[should_panic(expected = "参加中に録音されていない")]
 fn rollback_before_restore() {
-    replay(&[Hide, Join, Back(30_000)]);
+    replay_generated(&[Hide, Join, Back(30_000)]);
 }
 
-// 既知の不具合。時計を戻してログが復帰すると、参加中でも録音が止まる。
+// 時計が戻ってログが復帰しても、参加中の録音が止まらない。
 #[test]
-#[should_panic(expected = "参加中に停止")]
 fn rollback_before_restore_while_recording() {
-    replay(&[Hide, Join, Wait, Back(30_000)]);
+    replay_generated(&[Hide, Join, Wait, Back(30_000)]);
 }
 
-// 既知の不具合。再検索中に再び専用ログが消えると、復帰後に録音が始まらない。
+// 再検索中に再び専用ログが消えても、復帰後に通常版の場所の参加で録音が始まる。
 #[test]
-#[should_panic(expected = "参加中に録音されていない")]
 fn second_gap_during_search() {
-    replay(&[Hide, Forward, Restore, RestartSlack, Hide, Join]);
+    replay_generated(&[Hide, Forward, Restore, RestartSlack, Hide, Join]);
 }
 
-// 既知の不具合。再検索中に再び専用ログが消えると、復帰後に録音が止まる。
+// 再検索中に再び専用ログが消えても、復帰後に参加中の録音が止まらない。
 #[test]
-#[should_panic(expected = "参加中に停止")]
 fn second_gap_during_search_while_recording() {
-    replay(&[Hide, Forward, Restore, RestartSlack, Hide, Join, Wait, Wait]);
+    replay_generated(&[Hide, Forward, Restore, RestartSlack, Hide, Join, Wait, Wait]);
 }
 
-// 既知の不具合。2回の消失にまたがる他者の出入りで録音が止まる。
+// 2回の消失にまたがる他者の出入りでも録音が止まらない。
 #[test]
-#[should_panic(expected = "参加中に停止")]
 fn peer_rejoins_during_second_gap() {
-    replay(&[Hide, Join, PeerLeave, Restore, Hide, PeerJoinWithoutState]);
+    replay_generated(&[Hide, Join, PeerLeave, Restore, Hide, PeerJoinWithoutState]);
 }
 
-// 既知の不具合。専用ログが再び消え、時計を進めると聞くだけの参加が途切れる。
+// 専用ログが再び消えて時計が進んでも、聞くだけの参加が途切れない。
 #[test]
-#[should_panic(expected = "参加中に停止")]
 fn forward_during_second_gap_without_mic() {
-    replay(&[Hide, Join, Restore, Hide, ToggleMic, Forward]);
+    replay_generated(&[Hide, Join, Restore, Hide, ToggleMic, Forward]);
 }
 
-// 既知の不具合。時計を戻すと別のログに記録した Slack の再起動後も録音が続く。
+// 時計が戻った後に別のログへ Slack の再起動が記録されても録音が止まる。
 #[test]
-#[should_panic(expected = "退出から20秒後も録音中")]
 fn restart_in_other_log_after_rollback() {
-    replay(&[Join, Hide, Back(30_000), RestartSlack]);
+    replay_generated(&[Join, Hide, Back(30_000), RestartSlack]);
 }
 
 // 既知の不具合。退出済みの記録を読んだ直後に再参加すると、開始の確定が早まる。
@@ -909,4 +1121,810 @@ fn restart_in_other_log_after_rollback() {
 #[should_panic(expected = "開始の確定前に録音")]
 fn rejoin_after_stale_start() {
     replay(&[Hide, Join, Restore, Leave, Hide, RestartKiroscribe, Join]);
+}
+
+#[test]
+fn peer_join_without_state_before_rotation() {
+    replay_generated(&[
+        Hide,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+        Restore,
+        JoinAndRotate,
+        PeerJoin,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn peer_join_without_state_before_store_exit() {
+    replay_generated(&[
+        Hide,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Wait,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn mic_resumes_after_peer_leave_in_gap() {
+    replay_generated(&[
+        RestartSlack,
+        Join,
+        ToggleMic,
+        Hide,
+        RestartKiroscribe,
+        PeerLeave,
+        ToggleMic,
+        Wait,
+    ]);
+}
+
+#[test]
+fn clock_correction_after_silent_restart() {
+    replay_generated(&[
+        Join,
+        SilentRestart,
+        Back(30_000),
+        RestartKiroscribe,
+        Forward,
+    ]);
+}
+
+#[test]
+fn ordered_exit_after_slack_restart() {
+    replay_generated(&[RestartSlack, Join, Hide, Leave, RestartKiroscribe]);
+}
+
+#[test]
+fn listen_after_search() {
+    replay_generated(&[
+        RestartSlack,
+        Hide,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Wait,
+        Wait,
+        ToggleMic,
+    ]);
+}
+
+#[test]
+fn listen_in_second_gap_during_search() {
+    replay_generated(&[
+        RestartSlack,
+        Hide,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Wait,
+        Wait,
+        Hide,
+        ToggleMic,
+        Wait,
+    ]);
+}
+
+#[test]
+fn same_launch_time_after_rollback() {
+    replay_generated(&[
+        RestartSlack,
+        Join,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Wait,
+        Back(30_000),
+        SilentRestart,
+    ]);
+}
+
+#[test]
+fn restore_after_two_rollbacks() {
+    replay_generated(&[
+        Join,
+        Hide,
+        RestartSlack,
+        Back(30_000),
+        RestartKiroscribe,
+        Back(30_000),
+        Restore,
+    ]);
+}
+
+#[test]
+fn peer_join_before_switching_to_listen_only() {
+    replay_generated(&[
+        SilentRestart,
+        Join,
+        Hide,
+        RestartKiroscribe,
+        PeerJoinWithoutState,
+        ToggleMic,
+        Restore,
+    ]);
+}
+
+#[test]
+fn rotated_exit_is_missing_when_the_store_log_returns() {
+    replay_generated(&[
+        SilentRestart,
+        Join,
+        Hide,
+        Leave,
+        Rotate,
+        Rotate,
+        RestartKiroscribe,
+        Restore,
+    ]);
+}
+
+#[test]
+fn shared_join_precedes_peer_without_state_at_restart() {
+    replay_generated(&[
+        Join,
+        Leave,
+        PeerJoin,
+        Hide,
+        Join,
+        Restore,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+    ]);
+    replay_generated(&[
+        JoinAndRotate,
+        LeaveWithCapture,
+        Hide,
+        Join,
+        Restore,
+        RestartKiroscribe,
+        PeerJoinWithoutState,
+    ]);
+}
+
+#[test]
+fn clock_correction_preserves_the_exit_during_a_gap() {
+    replay_generated(&[
+        SilentRestart,
+        Back(30_000),
+        RestartKiroscribe,
+        Join,
+        Hide,
+        LeaveWithCapture,
+    ]);
+    replay_generated(&[
+        Join,
+        Wait,
+        Back(30_000),
+        Rotate,
+        Wait,
+        RestartKiroscribe,
+        Hide,
+        Back(600_000),
+        Leave,
+        Back(30_000),
+        Back(30_000),
+        PeerJoin,
+        CaptureReadFailed,
+        PeerLeave,
+        PeerJoinWithoutState,
+        PeerLeave,
+        Back(600_000),
+        TestMic,
+        Restore,
+    ]);
+}
+
+#[test]
+fn only_reversed_records_still_on_disk_block_restart() {
+    let mut model = Model::default();
+    for op in [Join, Hide, Back(30_000), Leave, Rotate] {
+        model = Model::apply(model, &op);
+    }
+    assert!(model.disk_order_inverted());
+    model = Model::apply(model, &Rotate);
+    assert!(!model.disk_order_inverted());
+    let mut model = Model::default();
+    for op in [RestartSlack, Back(3_000), Back(3_000), Join] {
+        model = Model::apply(model, &op);
+    }
+    assert!(Model::preconditions(&model, &RestartKiroscribe));
+}
+
+#[test]
+fn rollback_just_before_restore() {
+    for end in [RestartSlack, Leave] {
+        for (ms, waits) in [(10_500, 0), (30_000, 10)] {
+            let mut actions = vec![Join, Hide, end, RestartKiroscribe, Back(ms)];
+            actions.extend(std::iter::repeat_n(Wait, waits));
+            actions.push(Restore);
+            if ms == 30_000 {
+                replay_generated(&actions);
+            } else {
+                replay(&actions);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_join_before_restart_does_not_resume_after_restore() {
+    replay_generated(&[
+        Wait,
+        JoinAndRotate,
+        Hide,
+        RestartSlack,
+        RestartSlack,
+        RestartKiroscribe,
+        RestartKiroscribe,
+        Wait,
+        Wait,
+        RestartSlack,
+        Wait,
+        PeerLeave,
+        PeerJoinWithoutState,
+        Wait,
+        Back(30_000),
+        PeerLeave,
+        Restore,
+    ]);
+}
+
+#[test]
+fn startup_rows_straddle_future_threshold() {
+    replay(&[Join, SilentRestart, Back(7_300), RestartKiroscribe, Forward]);
+}
+
+#[test]
+fn shared_exit_before_rollback_and_restart() {
+    replay_generated(&[Join, Hide, Leave, Back(30_000), RestartKiroscribe, Restore]);
+    replay_generated(&[Join, Hide, Leave, Back(30_000), Restore, RestartKiroscribe]);
+}
+
+#[test]
+fn listen_after_long_gap() {
+    let mut actions = vec![Hide];
+    actions.extend([Wait; 10]);
+    actions.extend([Restore, Join, Wait, Wait, Hide, ToggleMic, Wait]);
+    replay_generated(&actions);
+}
+
+#[test]
+fn restart_with_delayed_first_read() {
+    for delay in [0, 1] {
+        let mut pc = Desktop::new();
+        pc.read_delay = Some(delay);
+        let mut s = Model::default();
+        for op in [
+            Join,
+            Leave,
+            PeerJoin,
+            Hide,
+            Join,
+            Restore,
+            PeerJoinWithoutState,
+            RestartKiroscribe,
+            Wait,
+            Wait,
+        ] {
+            s = Model::apply(s, &op);
+            pc.step(&s, op);
+        }
+        assert!(pc.recording);
+    }
+}
+
+#[test]
+fn peer_leave_after_state_at_launch() {
+    replay_generated(&[
+        RestartSlack,
+        Back(3_000),
+        Back(3_000),
+        Join,
+        RestartKiroscribe,
+        PeerLeave,
+    ]);
+}
+
+#[test]
+fn listening_after_restart_with_a_future_launch() {
+    replay(&[
+        Rotate,
+        PeerLeave,
+        Join,
+        PeerLeave,
+        Leave,
+        Hide,
+        Back(7_400),
+        RestartSlack,
+        PeerJoin,
+        Join,
+        Leave,
+        Back(30_000),
+        Back(7_400),
+        RestartKiroscribe,
+        Back(4_100),
+        Wait,
+        PeerLeave,
+        Join,
+        Rotate,
+        Wait,
+        PeerLeave,
+        ToggleMic,
+        PeerJoinWithoutState,
+    ]);
+}
+
+#[test]
+fn exit_during_search_after_rollback() {
+    replay_generated(&[
+        RestartSlack,
+        Join,
+        LeaveWithCapture,
+        Join,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        Restore,
+        Join,
+        Back(30_000),
+        PeerLeave,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn exit_after_rejoining_in_a_restored_log() {
+    replay_generated(&[
+        RestartSlack,
+        Hide,
+        RestartKiroscribe,
+        Back(600_000),
+        Restore,
+        Join,
+        PeerLeave,
+        Wait,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn relaunch_before_rotated_file_returns() {
+    replay_generated(&[
+        Join,
+        SilentRestart,
+        CaptureReadFailed,
+        CaptureReadFailed,
+        SilentRestart,
+        Rotate,
+        Hide,
+        CaptureReadFailed,
+        PeerLeave,
+        Back(30_000),
+        RestartKiroscribe,
+        SilentRestart,
+        CaptureReadFailed,
+        Wait,
+        PeerLeave,
+    ]);
+}
+
+#[test]
+fn shared_join_after_store_exit_in_initial_files() {
+    replay_generated(&[
+        JoinAndRotate,
+        Leave,
+        JoinAndRotate,
+        Leave,
+        Wait,
+        Wait,
+        CaptureReadFailed,
+        Forward,
+        RestartKiroscribe,
+        Hide,
+        Join,
+        PeerLeave,
+        Back(30_000),
+        CaptureReadFailed,
+        ToggleMic,
+        Wait,
+        Back(30_000),
+        RestartKiroscribe,
+    ]);
+}
+
+#[test]
+fn mic_confirmation_continues_across_shared_rotation() {
+    let mut pc = Desktop::new();
+    let mut s = Model::default();
+    for op in [
+        PeerJoin,
+        PeerJoin,
+        Hide,
+        SilentRestart,
+        SilentRestart,
+        Back(3_000),
+        Back(5_800),
+        PeerJoinWithoutState,
+        Rotate,
+        Join,
+        Back(5_800),
+        Back(600_000),
+        PeerJoinWithoutState,
+        Back(600_000),
+        PeerLeave,
+        Back(7_400),
+        Wait,
+        RestartKiroscribe,
+        Forward,
+        Rotate,
+        Back(5_800),
+        SilentRestart,
+        Wait,
+        Back(4_100),
+    ] {
+        s = Model::apply(s, &op);
+        pc.step(&s, op);
+        if s.elapsed == 40_000 {
+            assert!(pc.recording);
+        }
+    }
+    Desktop::teardown(pc, s);
+}
+
+#[test]
+fn peer_leave_after_restart_does_not_revive_an_absent_join() {
+    replay(&[
+        RestartKiroscribe,
+        JoinAndRotate,
+        Back(3_000),
+        Wait,
+        Leave,
+        Join,
+        ToggleMic,
+        Hide,
+        SilentRestart,
+        Back(7_400),
+        Back(7_400),
+        RestartKiroscribe,
+        PeerLeave,
+        Wait,
+    ]);
+}
+
+fn replay_with_delay(actions: &[Action], delay: i64) {
+    let mut pc = Desktop::new();
+    pc.read_delay = Some(delay);
+    let mut s = Model::default();
+    for &op in actions {
+        s = Model::apply(s, &op);
+        pc.step(&s, op);
+    }
+    Desktop::teardown(pc, s);
+}
+
+#[test]
+fn restored_rows_keep_their_original_clock() {
+    for prefix in [vec![], vec![Hide, Restore]] {
+        let mut actions = prefix;
+        actions.extend([Join, SilentRestart, Back(3_000), Hide]);
+        actions.extend([Wait; 10]);
+        actions.extend([PeerLeave, Restore]);
+        replay_generated(&actions);
+        actions.remove(actions.len() - 2);
+        actions.extend([Wait; 35]);
+        replay_generated(&actions);
+    }
+}
+
+#[test]
+fn restored_rows_before_launch_during_first_read() {
+    for delay in [80, 1, 10, 11, 12] {
+        replay_with_delay(
+            &[Join, SilentRestart, Back(7_010), RestartKiroscribe],
+            delay,
+        );
+    }
+}
+
+#[test]
+fn restored_rows_after_shared_exit_and_peer_join() {
+    for repeat in [false, true] {
+        let mut actions = vec![Join, Leave, Back(30_000), Join];
+        if repeat {
+            actions.extend([Hide, Restore]);
+        }
+        actions.extend([
+            Hide,
+            Leave,
+            PeerJoinWithoutState,
+            RestartKiroscribe,
+            Restore,
+        ]);
+        replay_generated(&actions);
+    }
+}
+
+#[test]
+fn restored_rows_with_join_after_launch() {
+    for restart in [SilentRestart, RestartSlack] {
+        replay_with_delay(
+            &[
+                Hide,
+                RestartKiroscribe,
+                Back(30_000),
+                restart,
+                RestoreAndJoin,
+            ],
+            80,
+        );
+    }
+}
+
+#[test]
+fn restored_rows_with_rejoin_before_listening() {
+    replay_with_delay(
+        &[
+            Hide,
+            RestartKiroscribe,
+            Back(30_000),
+            Join,
+            Leave,
+            RestoreAndJoin,
+            Wait,
+            Wait,
+            ToggleMic,
+        ],
+        80,
+    );
+}
+
+#[test]
+fn mic_test_before_join_after_restart() {
+    replay_generated(&[
+        RestartSlack,
+        Back(30_000),
+        Join,
+        Leave,
+        Hide,
+        PeerLeave,
+        RestartKiroscribe,
+        TestMic,
+        JoinAndRotate,
+        Rotate,
+    ]);
+    replay_generated(&[
+        SilentRestart,
+        Hide,
+        Back(30_000),
+        PeerJoin,
+        RestartKiroscribe,
+        TestMic,
+        JoinAndRotate,
+        Back(3_000),
+    ]);
+}
+
+#[test]
+fn mic_test_at_the_end_of_the_missing_log_grace() {
+    replay_generated(&[
+        JoinAndRotate,
+        Hide,
+        Wait,
+        Wait,
+        Wait,
+        SilentRestart,
+        Forward,
+        Back(3_000),
+        Forward,
+        Wait,
+        Wait,
+        TestMic,
+    ]);
+}
+
+#[test]
+fn restored_rows_in_first_interval_after_restart() {
+    replay_generated(&[
+        Back(600_000),
+        PeerJoin,
+        SilentRestart,
+        Hide,
+        Back(600_000),
+        RestartKiroscribe,
+        RestoreAndJoin,
+    ]);
+    replay_generated(&[
+        Join,
+        Hide,
+        LeaveWithCapture,
+        Back(30_000),
+        RestartKiroscribe,
+        RestoreAndJoin,
+        ToggleMic,
+    ]);
+}
+
+#[test]
+fn join_written_after_an_older_state_in_the_same_file() {
+    replay_generated(&[
+        PeerJoin,
+        Hide,
+        Join,
+        Back(30_000),
+        Restore,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+        CaptureReadFailed,
+    ]);
+}
+
+#[test]
+fn shared_exit_ends_store_join_without_state_after_rotation() {
+    replay_generated(&[
+        JoinAndRotate,
+        Rotate,
+        PeerJoinWithoutState,
+        RestartKiroscribe,
+        Hide,
+        LeaveWithCapture,
+    ]);
+}
+
+#[test]
+fn restored_exit_does_not_end_a_shared_join_after_peer_leave() {
+    replay_generated(&[
+        RestartSlack,
+        Hide,
+        Join,
+        RestartKiroscribe,
+        CaptureReadFailed,
+        Rotate,
+        Rotate,
+        SilentRestart,
+        Rotate,
+        Join,
+        RestartKiroscribe,
+        ToggleMic,
+        Back(30_000),
+        PeerLeave,
+    ]);
+}
+
+#[test]
+fn restored_join_without_state_after_historical_exit() {
+    replay_generated(&[
+        Join,
+        Hide,
+        LeaveWithCapture,
+        Restore,
+        JoinAndRotate,
+        Back(600_000),
+        PeerJoinWithoutState,
+        Rotate,
+        Hide,
+        RestartKiroscribe,
+        ToggleMic,
+    ]);
+}
+
+#[test]
+fn restore_with_mic_test_after_rollback() {
+    for actions in [
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            Hide,
+            RestartSlack,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            SilentRestart,
+            Hide,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndTestMic,
+        ],
+        vec![
+            Join,
+            Hide,
+            Leave,
+            Back(10_000),
+            RestartKiroscribe,
+            RestoreAndTestMic,
+        ],
+        vec![
+            SilentRestart,
+            Join,
+            Hide,
+            Leave,
+            Rotate,
+            Rotate,
+            RestartKiroscribe,
+            Back(14_500),
+            RestoreAndTestMic,
+        ],
+    ] {
+        replay_with_delay(&actions, 80);
+        replay(&actions);
+    }
+    let mut double_gap = vec![
+        Join,
+        Hide,
+        Leave,
+        Restore,
+        Hide,
+        RestartKiroscribe,
+        Back(30_000),
+    ];
+    double_gap.extend([Wait; 8]);
+    double_gap.push(RestoreAndTestMic);
+    replay_generated(&double_gap);
+    replay_with_delay(&double_gap, 80);
+}
+
+#[test]
+fn restore_and_join_after_rollback_confirms_in_four_seconds() {
+    for actions in [
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndJoin,
+            Wait,
+            Wait,
+        ],
+        vec![
+            Join,
+            Hide,
+            Leave,
+            RestartKiroscribe,
+            Back(10_500),
+            RestoreAndJoin,
+            ToggleMic,
+            Wait,
+        ],
+    ] {
+        replay_with_delay(&actions, 80);
+    }
+}
+
+#[test]
+fn invalid_utf8_prefix_before_initial_rows() {
+    let mut pc = Desktop::new();
+    pc.read_delay = Some(80);
+    let mut file = OpenOptions::new().append(true).open(&pc.log).unwrap();
+    file.write_all(&[0xFF; 40]).unwrap();
+    writeln!(file).unwrap();
+    drop(file);
+    let mut s = Model::default();
+    for op in [Join, SilentRestart, Back(7_010), RestartKiroscribe] {
+        s = Model::apply(s, &op);
+        pc.step(&s, op);
+    }
+    Desktop::teardown(pc, s);
 }
