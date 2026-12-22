@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent};
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::settings::{RevisedSettings, Settings};
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -161,6 +161,18 @@ impl BackgroundState {
 
     pub(crate) fn is_exit_waiting(&self) -> bool {
         self.exit_waiting.load(Ordering::SeqCst)
+    }
+
+    /// 保存が完了した最後のトレイ操作の番号。
+    #[cfg(all(test, feature = "e2e"))]
+    pub fn completed_tray_revision(&self) -> u64 {
+        *self.tray_completed.borrow()
+    }
+
+    /// トレイの保存完了を待つ処理の数。
+    #[cfg(all(test, feature = "e2e"))]
+    pub fn tray_waiter_count(&self) -> usize {
+        self.tray_completed.receiver_count()
     }
 
     /// これまでに出した Windows の通知の文。
@@ -548,23 +560,29 @@ async fn set_tray_checked(app: &AppHandle, checked: bool) {
         background.tray_auto_checked.store(checked, Ordering::SeqCst);
         return;
     };
+    dispatch_tray_check(&background, |tx| {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = handle.state::<BackgroundState>();
+            // 反転済みでまだ通知を処理していないクリックを上書きしない。
+            if item.is_checked().ok() == Some(state.tray_auto_checked.load(Ordering::SeqCst))
+                && item.set_checked(checked).is_ok()
+            {
+                state.tray_auto_checked.store(checked, Ordering::SeqCst);
+            }
+            let _ = tx.send(());
+        });
+    }).await;
+}
+
+async fn dispatch_tray_check(background: &BackgroundState, dispatch: impl FnOnce(tokio::sync::oneshot::Sender<()>)) {
     // 直接終了ではメインスレッドが録音停止を待つので、反映待ちを解除する。
     let exiting = background.exit_started.notified();
     if background.is_exit_waiting() {
         return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let state = handle.state::<BackgroundState>();
-        // 反転済みでまだ通知を処理していないクリックを上書きしない。
-        if item.is_checked().ok() == Some(state.tray_auto_checked.load(Ordering::SeqCst))
-            && item.set_checked(checked).is_ok()
-        {
-            state.tray_auto_checked.store(checked, Ordering::SeqCst);
-        }
-        let _ = tx.send(());
-    });
+    dispatch(tx);
     tokio::select! {
         _ = rx => {}
         _ = exiting => {}
@@ -633,18 +651,22 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
     if revision != state.tray_revision() {
         return Ok(());
     }
+    // 保存した値と自動録音の通し番号は、同じ排他の中で読む。
     let result = {
         let db = state.db();
         crate::debug::load_settings(app, &db).map(|before| {
-            let saved = db.save_settings(Settings { auto_record_meetings: checked, ..before.clone() });
-            (before, saved)
+            let saved = db.save_tray_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            (before, saved, db.auto_record_revision())
         })
     };
-    let (before, saved) = match result {
-        Ok((before, Ok(saved))) => (before, saved),
-        Ok((before, Err(err))) => {
+    let (before, saved, revision) = match result {
+        Ok((before, Ok(saved), revision)) => (before, saved, revision),
+        Ok((before, Err(err), revision)) => {
             set_tray_checked(app, before.auto_record_meetings).await;
-            let _ = app.emit(EVENT_SETTINGS_CHANGED, &before);
+            let _ = app.emit(
+                EVENT_SETTINGS_CHANGED,
+                &RevisedSettings { settings: before, auto_record_revision: revision },
+            );
             return Err(tray_save_failed(app, err));
         }
         Err(err) => {
@@ -654,7 +676,10 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
         }
     };
     apply_settings(app, &saved, &save).await;
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    let _ = app.emit(
+        EVENT_SETTINGS_CHANGED,
+        &RevisedSettings { settings: saved.clone(), auto_record_revision: revision },
+    );
     crate::meeting_watch::settings_changed(app, before.auto_record_meetings, &saved);
     Ok(())
 }
@@ -904,6 +929,49 @@ mod tests {
         assert!(!stop.is_enabled().unwrap());
     }
 
+    // [TRY-012]
+    #[test]
+    fn exit_skips_new_tray_checks() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let state = app.state::<BackgroundState>();
+        let _exit = begin_exit_wait(app.handle()).unwrap();
+        tauri::async_runtime::block_on(async {
+            tokio::select! {
+                biased;
+                _ = dispatch_tray_check(&state, |_| panic!("終了待機中に反映を依頼しました")) => {}
+                _ = std::future::ready(()) => panic!("終了待機中に反映を待っています"),
+            }
+        });
+    }
+
+    // [TRY-012]
+    #[test]
+    fn exit_releases_the_pending_tray_check() {
+        let app = tauri::test::mock_app();
+        app.manage(BackgroundState::default());
+        let state = app.state::<BackgroundState>();
+        // メインスレッドからの応答を保留し、終了の通知だけで待機が解除されることを確かめる。
+        let mut reply = None;
+        tauri::async_runtime::block_on(async {
+            let check = dispatch_tray_check(&state, |tx| reply = Some(tx));
+            tokio::pin!(check);
+            tokio::select! {
+                biased;
+                _ = &mut check => panic!("反映前に待機を終了しました"),
+                _ = std::future::ready(()) => {}
+            }
+            let _exit = begin_exit_wait(app.handle());
+            tokio::select! {
+                biased;
+                _ = &mut check => {}
+                _ = std::future::ready(()) => panic!("終了の通知後も反映を待っています"),
+            }
+        });
+        assert!(reply.unwrap().is_closed());
+        assert!(!state.is_exit_waiting());
+    }
+
     /// ポップアップに出すタイトルは、空白だけなら「無題のノート」にする（一覧の表示と同じ）。
     // [POP-015]
     #[test]
@@ -940,11 +1008,13 @@ mod tests {
         use std::time::Duration;
 
         assert_eq!(EXIT_RECORDING_WAIT, Duration::from_secs(4));
-        // 録音停止待ちを行わなかった通常終了では既定の 2 秒をそのまま使う
-        assert_eq!(
-            crate::companion::shutdown_wait_for_exit(false, EXIT_RECORDING_WAIT, Duration::from_millis(10)),
-            Duration::from_secs(2)
-        );
+        // 録音中でなければ、設定の保存と索引の停止を合わせて最大 2 秒とする。
+        for (elapsed, remaining) in [(0, 2000), (10, 1990), (1500, 500), (2000, 0), (2500, 0)] {
+            assert_eq!(
+                crate::companion::shutdown_wait_for_exit(false, EXIT_RECORDING_WAIT, Duration::from_millis(elapsed)),
+                Duration::from_millis(remaining)
+            );
+        }
         // 録音停止が上限 4 秒まで達しても、索引待ちは最大 0.5 秒に抑えて合計 4.5 秒以内にする
         assert_eq!(
             crate::companion::shutdown_wait_for_exit(true, EXIT_RECORDING_WAIT, Duration::from_secs(4)),

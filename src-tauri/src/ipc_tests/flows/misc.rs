@@ -191,6 +191,42 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
     assert_eq!(h.events("settings-changed")[1]["autoRecordMeetings"], true);
 }
 
+/// 自動録音の保存値が変わったときと、トレイで保存したときに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
+/// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
+// [TRY-004][IPC-002][IPC-005]
+#[test]
+fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
+    let h = Harness::new();
+    let first = h.ok("get_settings", json!({}));
+    assert_eq!((first["autoRecordMeetings"].clone(), first["autoRecordRevision"].clone()), (json!(true), json!(0)));
+
+    // 画面の保存で自動録音を変えないときは、値も番号も進まない。
+    let mut draft = h.settings();
+    draft.my_name = "試験用".into();
+    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": false }));
+    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(0)));
+    assert!(h.events("settings-changed").is_empty());
+
+    // トレイで切り替えると、番号が 1 つ進み、通知と読み取りが同じ組を返す。
+    crate::background::toggle_auto_record(h.app.handle()).unwrap();
+    let told = h.events("settings-changed");
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(false), json!(1)));
+    assert_eq!(told[0], h.ok("get_settings", json!({})));
+
+    // 画面の保存で自動録音を変えると、番号がもう 1 つ進み、応答と読み取りが同じ組を返す。画面の保存は通知を出さない。
+    let mut draft = h.settings();
+    draft.auto_record_meetings = true;
+    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": true }));
+    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(2)));
+    assert_eq!(saved, h.ok("get_settings", json!({})));
+    assert_eq!(h.events("settings-changed").len(), 1);
+
+    // 値が同じ保存では、番号が進まない。
+    let saved = h.ok("save_settings", json!({ "settings": h.settings(), "autoRecordChanged": true }));
+    assert_eq!(saved["autoRecordRevision"], 2);
+}
+
 /// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
 /// 録音中なら録音を止め、話している途中の発話まで文字起こし・保存してから終了を記録する。
 // [TRY-012][LOG-003][LOG-006]
@@ -554,6 +590,11 @@ fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
     assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap(),
+        &h.ok("get_settings", json!({})),
+        "保存に失敗したときも、通知は保存済みの値と番号の組を送る"
+    );
     let events = h.debug_log_events("settings.tray_save_failed");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["fields"]["kind"], "readOnly");
@@ -587,6 +628,18 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
     assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+}
+
+// [TRY-004][IPC-005]
+#[test]
+fn a_tray_save_of_the_stored_value_advances_the_revision() {
+    let h = Harness::new();
+    let revision = h.state().next_tray_revision();
+    tauri::async_runtime::block_on(crate::background::save_tray_choice(h.app.handle(), true, revision)).unwrap();
+    let told = h.events("settings-changed");
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(true), json!(1)));
+    assert_eq!(told[0], h.ok("get_settings", json!({})));
 }
 
 pub(super) fn register_auto_item(h: &Harness) -> tauri::menu::CheckMenuItem<crate::runtime::Runtime> {
@@ -642,4 +695,134 @@ fn two_clicks_then_a_read_error_restore_the_last_saved_check() {
     tauri::async_runtime::block_on(crate::background::wait_for_settings(h.app.handle()));
     assert_eq!(h.debug_log_events("settings.tray_save_failed").len(), 1);
     assert!(item.is_checked().unwrap());
+}
+
+/// 保存を止めたまま仮想時計を進め、保存が終わると期限を待たずに処理が再開することを確かめる。
+pub(super) fn assert_waits_for_tray_save<T>(h: &Harness, action: impl std::future::Future<Output = T>) -> T {
+    use crate::background::{on_tray_menu, BackgroundState};
+    use std::time::Duration;
+    use tauri::Manager;
+
+    let app = h.app.handle();
+    let state = h.state();
+    let background = app.state::<BackgroundState>();
+    let item = register_auto_item(h);
+    let save = state.settings_save.blocking_lock();
+    item.set_checked(false).unwrap();
+    on_tray_menu(app, "auto-record");
+    assert_eq!(state.tray_revision(), 1);
+
+    let clock = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    clock.block_on(async {
+        let started = tokio::time::Instant::now();
+        tokio::pin!(action);
+        tokio::select! {
+            biased;
+            _ = &mut action => panic!("保存前に処理が完了しました"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(background.tray_waiter_count(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::select! {
+            biased;
+            _ = &mut action => panic!("保存の待機を途中で打ち切りました"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(h.settings().auto_record_meetings);
+        drop(save);
+        // 保存は Tauri の別のランタイムで進む。完了の通知まで仮想時計を止めておく。
+        wait_until("トレイの保存完了", || (background.completed_tray_revision() == 1).then_some(()));
+        let result = action.await;
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(!h.settings().auto_record_meetings);
+        assert!(!item.is_checked().unwrap());
+        result
+    })
+}
+
+// [TRY-004][TRY-005]
+#[test]
+fn tray_quit_resumes_when_the_save_completes() {
+    let h = Harness::new();
+    assert_waits_for_tray_save(&h, crate::background::prepare_quit(h.app.handle()));
+}
+
+// [TRY-005][TRY-012][UPD-012][UPD-022]
+#[test]
+fn settings_wait_times_out_after_two_seconds() {
+    use std::time::Duration;
+
+    let h = Harness::new();
+    let state = h.state();
+    let _save = state.settings_save.blocking_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(3), crate::background::wait_for_settings(h.app.handle()))
+                .await
+                .expect("設定の保存待ちが終了しません");
+            // タイマーの分解能による丸めだけを許容する。
+            assert!((Duration::from_secs(2)..=Duration::from_millis(2001)).contains(&started.elapsed()));
+        });
+}
+
+// [TRY-004][TRY-012]
+#[test]
+fn windows_exit_waits_for_the_pending_tray_save() {
+    use crate::background::{on_tray_menu, BackgroundState};
+    use std::time::Instant;
+    use tauri::Manager;
+
+    let h = Harness::new();
+    let app = h.app.handle();
+    let background = app.state::<BackgroundState>();
+    let item = register_auto_item(&h);
+    let state = h.state();
+    let save = state.settings_save.blocking_lock();
+    item.set_checked(false).unwrap();
+    on_tray_menu(app, "auto-record");
+
+    let started = Instant::now();
+    let handle = app.clone();
+    let exit = std::thread::spawn(move || {
+        crate::on_run_event(&handle, &tauri::RunEvent::Exit);
+        started.elapsed()
+    });
+    // 実時間のしきい値を設けず、保存を再開した時点と終了時点の順序を確かめる。
+    wait_until("終了時の保存待ち", || {
+        (background.tray_waiter_count() > 0 || exit.is_finished()).then_some(())
+    });
+    let waiting = background.is_exit_waiting() && background.tray_waiter_count() > 0;
+    let before = h.settings().auto_record_meetings;
+    let held = started.elapsed();
+    drop(save);
+    let elapsed = exit.join().unwrap();
+    assert!(waiting && before);
+    assert!(elapsed >= held);
+    assert_eq!(background.completed_tray_revision(), 1);
+    assert!(!h.settings().auto_record_meetings);
+    assert!(!background.is_exit_waiting());
+}
+
+// [TRY-004]
+#[test]
+fn read_failure_restores_the_check_saved_after_startup() {
+    let h = Harness::new();
+    let item = register_auto_item(&h);
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    assert!(!item.is_checked().unwrap());
+    h.state().db().set_value("app", "{").unwrap();
+    item.set_checked(true).unwrap();
+    crate::background::on_tray_menu(h.app.handle(), "auto-record");
+    tauri::async_runtime::block_on(crate::background::wait_for_settings(h.app.handle()));
+    assert_eq!(h.debug_log_events("settings.tray_save_failed").len(), 1);
+    assert!(!item.is_checked().unwrap());
 }

@@ -6,6 +6,7 @@
 // 3. アプリが終了 → インストーラが入れ替え → 起動し直す、を確かめる（起動し直したアプリは WebDriver の外で動くので、
 //    アプリが作業フォルダに残す起動の記録 launches.log で確かめる）
 // 4. もう一度起動して、データが残っていること・新しい版になっていることを、画面で確かめる
+// インストーラを起動できない場合は、実行を拒否するフォルダをアプリの一時フォルダにして、ウィンドウとトレイの状態を確かめる
 //
 // テストは 1 つのインストール先を順に使うので、この順に 1 件ずつ走らせる（node:test は、同じファイルの中では順に走らせる）。
 
@@ -15,12 +16,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { appEnvironment, test } from "../lib/app.mjs";
+import { createGate } from "../lib/mock-server.mjs";
 import { createNote, noteTitles, openSettings, saveSettings, closeSettings, sel, settingsCheck } from "../lib/ui.mjs";
+import { chooseMenuItem, clickTrayIcon, closeMenu, openMenu, pressButton, trayIcons, visibleWindows } from "../lib/uia.mjs";
 import { createSigningKey, publishFile, signFile } from "../lib/update-fixture.mjs";
 import { BUILD_INFO } from "./build.mjs";
 import {
   autostartCommand,
+  createExecuteDeniedFolder,
   fileVersion,
   install,
   installed,
@@ -28,10 +33,12 @@ import {
   kill,
   machineAutostartCommand,
   removeAutostartCommand,
+  removeFolder,
   setAutostartCommand,
   nativeHostFiles,
   NATIVE_HOST_KEYS,
   registryDefault,
+  rememberEntries,
   shortcuts,
   splitCommand,
   uninstall,
@@ -43,6 +50,11 @@ const OLD = build.old.version;
 const NEW = build.new.version;
 const UPDATE_TIMEOUT = 15 * 60_000;
 const bannerError = `${sel.updateBanner} [role="alert"]`;
+const TRAY_TOOLTIP = "Kiroscribe（会議の自動検出）";
+const TRAY_OPEN = "Kiroscribe を開く";
+// 自動の更新は起動の直後に進むので、WebDriver でつながる前にアプリが終了しないよう、最初の確認を少し遅らせる
+const AUTO_UPDATE_OPTIONS = { timeout: UPDATE_TIMEOUT, config: { timing: { updateFirstCheckMs: 10_000 } } };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** アプリに作業フォルダを伝える引数。インストーラが起動し直したアプリにも引き継がれる（環境変数は引き継がれないことがある） */
 const dirArg = (ctx) => `--kiroscribe-e2e-dir=${ctx.work.dir}`;
@@ -51,15 +63,19 @@ const sameFile = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toL
 
 let keysDir;
 let untrusted;
+/** テストが始まったあとに、アプリのローカルデータの場所に増えたものを消す */
+let cleanLocalData;
 before(async () => {
   keysDir = fs.mkdtempSync(path.join(os.tmpdir(), "kiroscribe-installer-keys-"));
   untrusted = createSigningKey(keysDir, "untrusted");
   // 前の実行の残りがあれば消してから始める
   await uninstall();
+  cleanLocalData = rememberEntries(path.join(process.env.LOCALAPPDATA, "dev.kiroscribe.desktop"));
 });
 after(async () => {
   await uninstall().catch((error) => console.warn(`後片付けのアンインストールに失敗しました: ${error.message}`));
   fs.rmSync(keysDir, { recursive: true, force: true });
+  cleanLocalData?.();
 });
 
 /** インストール済みの古い版を起動する */
@@ -206,6 +222,216 @@ test("[UPD-010][SEC-010] 本物のインストーラでも、信頼していな�
   assert.equal(ctx.work.launches().length, 1, "アプリが起動し直した");
 });
 
+/**
+ * インストーラを起動できない状態を作って body を実行し、後片付けをする。
+ * body に渡す launch でアプリを起動すると、アプリの TEMP・TMP はファイルの実行を拒否するフォルダになる。
+ * 入っている版が古い版でなくなっていたら、後のテストのために入れ直す
+ */
+async function withBlockedInstaller(ctx, body) {
+  const folder = createExecuteDeniedFolder();
+  const launch = async (options) => {
+    const { TEMP, TMP } = process.env;
+    Object.assign(process.env, { TEMP: folder, TMP: folder });
+    try {
+      return await launchInstalled(ctx, options);
+    } finally {
+      Object.assign(process.env, { TEMP, TMP });
+    }
+  };
+  await ctx.withCleanup(() => body(launch), [
+    async () => {
+      if (ctx.app) await ctx.stop();
+    },
+    () => removeFolder(folder),
+    async () => {
+      if (installed()?.displayVersion === OLD) return;
+      await uninstall();
+      await install(build.old.installer);
+    },
+  ]);
+}
+
+/** デバッグ用のログの記録（古い順） */
+function debugEvents(ctx) {
+  const logDir = path.join(ctx.work.dataDir, "logs");
+  if (!fs.existsSync(logDir)) return [];
+  return fs
+    .readdirSync(logDir)
+    .filter((name) => /^kiroscribe-\d{8}\.log$/.test(name))
+    .sort()
+    .map((name) => fs.readFileSync(path.join(logDir, name), "utf8"))
+    .join("")
+    .split("\n")
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return []; // 空の行と、アプリが書いている途中の行
+      }
+    });
+}
+
+/**
+ * インストーラの起動の失敗がログに出るまで待ち、記録の内容と順序を確かめる。
+ * Windows がアクセス拒否のダイアログを出すと、閉じるまで起動の処理が戻らないので、閉じる
+ */
+async function waitForInstallFailure(ctx, { pid, auto }) {
+  let dialogShown = false;
+  await waitFor(
+    () => {
+      const events = debugEvents(ctx);
+      if (events.some((event) => event.event === "update.install_failed")) return true;
+      // インストーラの起動は app.exit を書いた後なので、それまではダイアログを探さない
+      // （画面を調べる間は、このプロセスの模擬サーバーがダウンロードに応答できない）
+      if (!events.some((event) => event.event === "app.exit" && event.fields.reason === "update")) return false;
+      const dialog = visibleWindows(pid).find((window) => window.className === "#32770");
+      if (dialog) {
+        dialogShown = true;
+        console.log(`ダイアログを閉じます: ${JSON.stringify(dialog)}`);
+        pressButton(pid, "OK");
+      }
+      return false;
+    },
+    { timeout: 3 * 60_000, message: "インストーラの起動の失敗がログに出る" },
+  ).catch((error) => {
+    // ログの項目にはパスなどが入るので、出来事の名前と終了の理由だけを付ける
+    const names = debugEvents(ctx).map((event) => (event.event === "app.exit" ? `app.exit(${event.fields.reason})` : event.event));
+    error.message +=
+      `\nデバッグ用のログの出来事（${names.length} 件。最後の 30 件）: ${names.slice(-30).join(", ") || "なし"}` +
+      `\nアプリ（pid ${pid}）: ${isAlive(pid) ? "動いている" : "終了した"}、アクセス拒否のダイアログ: ${dialogShown ? "出た" : "出ない"}`;
+    throw error;
+  });
+  console.log(`アクセス拒否のダイアログ: ${dialogShown ? "出た" : "出ない"}`);
+
+  const events = debugEvents(ctx);
+  const log = events.map((event) => JSON.stringify(event)).join("\n");
+  const exit = events.findIndex((event) => event.event === "app.exit" && event.fields.reason === "update");
+  const failed = events.findIndex((event) => event.event === "update.install_failed");
+  assert.ok(exit !== -1 && exit < failed, `app.exit の後に update.install_failed がありません:\n${log}`);
+  assert.equal(events[failed].fields.auto, auto, log);
+  assert.equal(events[failed].fields.osError, 5, log);
+}
+
+/**
+ * トレイのアイコンの右クリックのメニューから「Kiroscribe を開く」を選び、メインウィンドウが表示されたら true。
+ * 強制終了したアプリのアイコンが通知領域に残ることがあり、そのアイコンはメニューを出さない。
+ * また、ほかのアプリのメニューが出ていることもあるので、「Kiroscribe を開く」があるメニューが出るまで繰り返す
+ */
+async function openFromTray(ctx, pid) {
+  const deadline = Date.now() + 30_000;
+  let found = false;
+  while (!found && Date.now() < deadline) {
+    try {
+      if (clickTrayIcon(TRAY_TOOLTIP, "right")) {
+        const menu = openMenu(pid);
+        found = menu?.some((item) => item.name === TRAY_OPEN) ?? false;
+        if (menu && !found) {
+          console.warn(`「${TRAY_OPEN}」がないメニューを閉じます（項目は ${menu.length} 件）`);
+          closeMenu();
+        }
+      }
+    } catch (error) {
+      // 残っていたアイコンは、カーソルを重ねると消えるので、操作の途中で見つからなくなることがある
+      console.warn(`トレイのアイコンを操作できませんでした: ${error.message}`);
+    }
+    if (!found) await sleep(1_000);
+  }
+  if (!found || !chooseMenuItem(TRAY_OPEN)) return false;
+  return waitFor(() => ctx.app.isMainVisible(), { timeout: 15_000, message: "メインウィンドウが表示される" }).then(
+    () => true,
+    () => false,
+  );
+}
+
+/** ウィンドウとトレイの結果を比べる。合わないときだけ通知領域を調べて、失敗の文に付ける */
+function assertWindowAndTray(actual, expected) {
+  if (isDeepStrictEqual(actual, expected)) return;
+  let tray;
+  try {
+    tray = JSON.stringify(trayIcons(TRAY_TOOLTIP));
+  } catch (error) {
+    tray = `調べられません（${error.message}）`;
+  }
+  assert.deepEqual(actual, expected, `通知領域: ${tray}`);
+}
+
+/** アプリが動き続けていて、入っている版が古い版のままで、起動し直していないことを確かめる */
+function assertStillRunningOldVersion(ctx, { pid, launches }) {
+  assert.equal(ctx.app.isRunning(), true, "アプリが終了した");
+  assert.equal(ctx.work.pid(), pid, "アプリのプロセスが変わった");
+  assert.equal(installed()?.displayVersion, OLD);
+  assert.equal(fileVersion(installed().exe), OLD);
+  assert.equal(ctx.work.launches().length, launches, "アプリが起動し直した");
+}
+
+test("[UPD-015] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT }, async (ctx) => {
+  publishNewVersion(ctx);
+  // メインウィンドウを閉じるまで、ダウンロードの応答を止めておく
+  const download = createGate();
+  let downloadRequested = false;
+  const serve = ctx.server.server.listeners("request")[0];
+  ctx.server.server.off("request", serve).on("request", async (req, res) => {
+    if (req.url.startsWith("/update/files/")) {
+      downloadRequested = true;
+      await download.promise;
+    }
+    serve(req, res);
+  });
+
+  await withBlockedInstaller(ctx, async (launch) => {
+    try {
+      const session = await launch();
+      const pid = ctx.work.pid();
+      const launches = ctx.work.launches().length;
+      await startUpdate(ctx, session);
+      await waitFor(() => downloadRequested, { timeout: 60_000, message: "ダウンロードが始まる" });
+      ctx.work.closeWindow("main");
+      await session.waitUntil(async () => !(await ctx.app.isMainVisible()), { message: "メインウィンドウが隠れる" });
+      download.open();
+
+      await waitForInstallFailure(ctx, { pid, auto: false });
+      // 画面の知らせは、アプリが失敗の後の処理を終えてから出る
+      const reason = await session.waitForText(bannerError, "更新をインストールできませんでした", { timeout: 60_000 });
+      assert.match(reason, /更新をインストールできませんでした: \S/);
+      const mainShownAfterFailure = await ctx.app.isMainVisible();
+
+      ctx.work.closeWindow("main");
+      await session.waitUntil(async () => !(await ctx.app.isMainVisible()), { message: "メインウィンドウが隠れる" });
+      const openedFromTray = await openFromTray(ctx, pid);
+
+      assertStillRunningOldVersion(ctx, { pid, launches });
+      assertWindowAndTray({ mainShownAfterFailure, openedFromTray }, { mainShownAfterFailure: true, openedFromTray: true });
+    } finally {
+      download.open();
+    }
+  });
+});
+
+test("[UPD-030] 自動インストールでインストーラを起動できないときは、ウィンドウを閉じたままにして、タスクトレイから開ける", AUTO_UPDATE_OPTIONS, async (ctx) => {
+  await withBlockedInstaller(ctx, async (launch) => {
+    // 自動インストールをオンにする（設定画面で）
+    let session = await launchInstalled(ctx);
+    await setSettingsCheck(session, "新しいバージョンを自動でインストールする", true);
+    await ctx.stop();
+
+    publishNewVersion(ctx);
+    session = await launch({ args: ["--autostart"] });
+    const pid = ctx.work.pid();
+    const launches = ctx.work.launches().length;
+    assert.equal(await ctx.app.isMainVisible(), false);
+
+    await waitForInstallFailure(ctx, { pid, auto: true });
+    await sleep(2_000);
+    const mainShownAfterFailure = await ctx.app.isMainVisible();
+    const openedFromTray = await openFromTray(ctx, pid);
+
+    assertStillRunningOldVersion(ctx, { pid, launches });
+    assertWindowAndTray({ mainShownAfterFailure, openedFromTray }, { mainShownAfterFailure: false, openedFromTray: true });
+    await session.waitForText(sel.updateBanner, `新しいバージョン ${NEW} があります`);
+    assert.equal(await session.exists(bannerError), false, "自動の更新の失敗を、画面に知らせている");
+  });
+});
+
 test("[UPD-012][UPD-013][UPD-029] ［更新］で、インストーラが新しい版を入れてアプリを起動し直し、ウィンドウを出す。データはそのまま残る", { timeout: UPDATE_TIMEOUT }, async (ctx) => {
   const info = installed();
   // 利用者がデスクトップのショートカットを消していても、更新で作り直さない
@@ -251,9 +477,6 @@ test("[UPD-012][UPD-013][UPD-029] ［更新］で、インストーラが新し�
   await closeSettings(session);
   assert.equal(await session.exists(sel.updateBanner), false, "更新したのに、まだ更新の知らせが出ている");
 });
-
-// 自動の更新は起動の直後に進むので、WebDriver でつながる前にアプリが終了しないよう、最初の確認を少し遅らせる
-const AUTO_UPDATE_OPTIONS = { timeout: UPDATE_TIMEOUT, config: { timing: { updateFirstCheckMs: 10_000 } } };
 
 test("[UPD-024][UPD-025][UPD-029] 自動インストールがオンなら、トレイにいるあいだにインストーラが新しい版を入れ、ウィンドウを出さずに起動し直す", AUTO_UPDATE_OPTIONS, async (ctx) => {
   // 古い版を入れ直す
@@ -316,7 +539,10 @@ test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧�
   setAutostartCommand(`${info.exe} --autostart`);
   const host = nativeHostFiles();
   fs.mkdirSync(path.dirname(host.signals), { recursive: true });
-  fs.writeFileSync(host.signals, "keep\n");
+  // 本物の信号のファイルがある PC では、書き換えずに、そのファイルが残ることを確かめる
+  const hadSignals = fs.existsSync(host.signals);
+  if (!hadSignals) fs.writeFileSync(host.signals, "keep\n");
+  const signals = fs.readFileSync(host.signals, "utf8");
   // 製品のデータの場所（%APPDATA%\<識別子>）に印を置き、アンインストールで消えないことを確かめる。
   // 本物のデータがある PC では、触らずに確かめを省く
   const dataDir = path.join(process.env.APPDATA, "dev.kiroscribe.desktop");
@@ -336,9 +562,9 @@ test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧�
     if (checkData) assert.ok(fs.existsSync(marker), "アンインストールで、アプリのデータが消えた");
     for (const key of NATIVE_HOST_KEYS) assert.equal(registryDefault(key), null, `登録が残っています: ${key}`);
     assert.equal(fs.existsSync(host.root), false, "写したホストが残っています");
-    assert.equal(fs.readFileSync(host.signals, "utf8"), "keep\n");
+    assert.equal(fs.readFileSync(host.signals, "utf8"), signals);
   } finally {
     if (checkData) fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(host.signals, { force: true });
+    if (!hadSignals) fs.rmSync(host.signals, { force: true });
   }
 });

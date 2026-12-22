@@ -79,6 +79,10 @@ CI の Summary に比較先のブランチ名とコミット、除外数、分�
 ビルドごとの時間制限はありません。
 計測ジョブでは準備と再実行を含めて55分で計測を打ち切ります。
 確認不可はビルドできない変異と、ジョブの打ち切りで結果が出なかった変異の合計です。
+チェックの一覧の「Rust の変異の未完了 N 件」は、打ち切りで結果が出なかった変異の件数です。
+失敗などで件数が残らなかった分割がある場合は、その分を含まない「N 件以上」になります。
+対象の変異が無い場合は「Rust の変異の未完了 対象なし」になります。
+対象が多く分割が5以上になる場合、同時に動く分割は4つまでで、残りは順に始まります。
 
 動作が変わらないことを確認した変異は、`.cargo/mutants.toml` の `exclude_re` に理由のコメントと正規表現を1件ずつ追加します。
 ファイル名、変更内容、関数名を指定し、行番号には依存させません。
@@ -266,11 +270,13 @@ Zen があるときは参考として動かし、失敗にはしません。
 利用者と同じインストーラ（NSIS）でアプリを入れ、アプリ内更新で新しい版（本物のインストーラ）に更新するまでを確かめるテストです（`e2e/installer/`。CI では `.github/workflows/installer-e2e.yml`、リリースの前にも走ります）。
 
 ```bash
-npm run build:e2e:installer   # 古い版（0.0.1）と新しい版（0.0.2）のインストーラを作る（target/installer-e2e/。使い捨ての鍵で署名する）
+npm run build:e2e:installer   # 古い版（0.0.1）と新しい版（99.0.0）のインストーラを作る（target/installer-e2e/。使い捨ての鍵で署名する）
 npm run test:e2e:installer    # 入れる → 更新する → 起動し直す → データが残っている → アンインストール、を確かめる
 ```
 
 どちらのインストーラも E2E テスト用のビルドで、バージョンと、アプリに埋め込む公開鍵（使い捨ての鍵のもの）だけが違います。更新は模擬サーバーから配ります。インストーラが起動し直したアプリは WebDriver の外で動くので、アプリが作業フォルダに残す起動の記録（`launches.log`）で確かめます。インストーラは環境変数を引き継がないことがあるため、作業フォルダは起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` でも渡しています。
+
+インストーラの起動の失敗は、ファイルの実行を拒否する ACL を付けたフォルダをアプリの `TEMP`・`TMP` にして起こします。手動と自動の更新のそれぞれで、メインウィンドウとタスクトレイの状態、デバッグ用のログを確かめます。
 
 このテストは、PC の利用者の場所（`%LOCALAPPDATA%\Kiroscribe`）に本当にインストールし、最後にアンインストールします。Kiroscribe が入っている PC では、置き換えないよう、始める前に止まります（使い捨ての環境でだけ `-- --replace-installed` を付けます）。
 
@@ -326,7 +332,7 @@ CI の実行結果の Summary と、テストの出力にその旨が出ます�
 
 GitHub Actions は、ジョブごとに「どのリポジトリの、どのワークフローの、どのブランチの実行か」を書いた ID のトークン（OIDC）を発行します。Anthropic と OpenAI は、このトークンを信頼する設定を作っておくと、短い期限（数分〜1 時間）のアクセストークンと交換してくれます（Workload Identity Federation）。保管する鍵がないので、漏れる鍵もありません。交換は `crates/core/tests/live_api.rs` がします。
 
-**Anthropic**（Claude Console の [Workload identity](https://platform.claude.com/settings/workload-identity-federation) の「Connect workload」→「GitHub Actions」。組織の管理者の権限が要ります）
+**Anthropic**（Claude Console の [Workload identity](https://platform.claude.com/keys/workload-identity) の「Connect workload」→「GitHub Actions」。組織の管理者の権限が要ります）
 
 1. 発行元（federation issuer）: `https://token.actions.githubusercontent.com`（JWKS は discovery）。
 2. サービス アカウントを作り、テスト専用のワークスペース（使える金額の上限を付けたもの）のメンバーにします。
@@ -346,7 +352,7 @@ GitHub Actions は、ジョブごとに「どのリポジトリの、どのワ�
 1. ID プロバイダ（Workload Identity Provider）: 発行元 `https://token.actions.githubusercontent.com`、audience `https://api.openai.com/v1`（ほかの値にしたときは、Secret `KIROSCRIBE_LIVE_OPENAI_AUDIENCE` にも同じ値を登録します）。
 2. テスト専用のプロジェクト（使える金額の上限を付けたもの）のサービス アカウントに、上の Anthropic の 3. と同じ条件（リポジトリ `s-tabana/kiroscribe`、`workflow_ref` がこのワークフロー、ブランチが `main` か `next`）で対応付けます（mapping）。
    - 対応付けの条件は、属性ごとの完全一致です（末尾の `*` による前方一致だけ使えます）。このため、ブランチごとに対応付けを 1 つずつ作り、同じサービス アカウントを選びます。
-   - 各対応付けの属性は、`sub`（`repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/<ブランチ>`）・`repository`・`repository_owner`・`workflow_ref`（`s-tabana/kiroscribe/.github/workflows/live-api.yml@refs/heads/<ブランチ>`）・`ref`（`refs/heads/<ブランチ>`）です。
+   - 各対応付けの属性は、`sub`（`repo:s-tabana@<所有者の数値 ID>/kiroscribe@<リポジトリの数値 ID>:ref:refs/heads/<ブランチ>`）・`repository`（`s-tabana/kiroscribe`）・`repository_owner`（`s-tabana`）・`workflow_ref`（`s-tabana/kiroscribe/.github/workflows/live-api.yml@refs/heads/<ブランチ>`）・`ref`（`refs/heads/<ブランチ>`）です。
    - サービス アカウントは、対応付けの画面の「Create a new service account in this project」で作れます。API キーは作られません。
 3. リポジトリの Secret に、ID プロバイダの ID を `KIROSCRIBE_LIVE_OPENAI_IDENTITY_PROVIDER_ID`、サービス アカウントの ID を `KIROSCRIBE_LIVE_OPENAI_SERVICE_ACCOUNT_ID` として登録します。
    サービス アカウントの ID は、プロジェクトの「Members」→「Service accounts」の詳細に出る「User ID」（`user-…`）です。
@@ -430,9 +436,6 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
    「作り替え後の初回確認」は、作り替えのあと最初のリリースで行います。
    録音の停止処理や Windows の終了処理を変更した場合は、「Windows のセッション終了時の録音保存」を行います。
    初回確認と録音保存の確認には、CI（main ブランチ）が保存したインストーラを使います。
-
-   更新処理やトレイの表示を変更した場合は、「[更新のインストーラを起動できなかった場合の確認](release-checklist.md#更新のインストーラを起動できなかった場合の確認)」を行います。
-   更新の確認には、手元でビルドする E2E 用のインストーラを使います。
    NG があれば、リリースを始める前に修正します。
 
 5. **リリースを始める。**

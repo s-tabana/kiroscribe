@@ -5,6 +5,7 @@
 //! - 失敗時の再現用ファイル（`*.proptest-regressions`）はリポジトリに含めて管理する運用とし、
 //!   テストファイルと同じ場所に書き出す設定（`FileFailurePersistence::WithSource`）を使う。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 
@@ -21,7 +22,8 @@ use kiroscribe_core::debug_log::{
     AutoDecisionReason, AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome,
     CompanionStopReason, CompanionWindowFailureKind, CompanionWindowStateKind,
     CompanionWindowTrigger, ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus,
-    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, Level, LogEvent,
+    DebugLog, DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
+    LogEvent,
     MeetingCheckFields, PanicOrigin, PanicThreadKind,
     RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
     SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
@@ -42,10 +44,12 @@ use kiroscribe_core::meeting_record::{
     MeetingRecord, RecordEntry, RecordedCandidate, RecordedCapture, RecordedCaptureSession,
     RecordedMicUser, RecordedMicrophone, RecordedSignals, RecordedSlack, FORMAT,
 };
-use kiroscribe_core::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
+use kiroscribe_core::meetings::{
+    safe_app_name, safe_recorded_app_name, MeetingApp, PhaseName, Verdict,
+};
 use kiroscribe_core::mic_store::{
     capture_report, location, safe_capture_name, safe_recorded_capture_name, CaptureSample,
-    ChangedMic, MicEntry, MicStore,
+    ChangedMic, LocationKind, MicEntry, MicStore,
 };
 use kiroscribe_core::secrets::ApiKeyStatus;
 use kiroscribe_core::settings::{Settings, TranscriptionProvider};
@@ -389,7 +393,7 @@ proptest! {
         for path in &disallowed_paths {
             let app = safe_app_name(path);
             let cap = safe_capture_name(path);
-            let loc = location(path);
+            let loc = location(path).as_str();
             prop_assert_eq!(&app, "other", "対象外パスが許可された: {} -> {}", path, app);
             prop_assert_eq!(&cap, "other", "対象外パスが録音セッションで許可された: {} -> {}", path, cap);
             prop_assert!(!loc.contains(&username) && !loc.contains('\\') && !loc.contains('/'));
@@ -676,7 +680,8 @@ proptest! {
                 "event": "app.previous_exit_missing",
                 "fields": {
                     "activeWork": ["recording"],
-                    "osRebooted": os_rebooted_non_bool,
+                    "osRebooted": os_rebooted_non_bool.clone(),
+                    "versionChanged": os_rebooted_non_bool,
                     "hadPanic": false,
                     "hadSessionEnding": false,
                     "extraSecret": format!("{api_key} {user_path}"),
@@ -869,6 +874,11 @@ proptest! {
                     "非真偽値の osRebooted が残った: {}",
                     line
                 );
+                prop_assert!(
+                    line.pointer("/fields/versionChanged").is_none(),
+                    "非真偽値の versionChanged が残った: {}",
+                    line
+                );
             }
             if line.get("event").and_then(Value::as_str) == Some("app.panic") {
                 prop_assert_eq!(line.pointer("/fields/origin"), Some(&json!("external")));
@@ -937,7 +947,7 @@ proptest! {
         let changed_mics: Vec<ChangedMic> = (0..changed_count)
             .map(|i| ChangedMic {
                 name: "discord.exe".to_string(),
-                location: "ProgramFiles",
+                location: LocationKind::ProgramFiles,
                 start: format!("{}", 100 + i),
                 stop: Some("0".to_string()),
             })
@@ -976,7 +986,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_a),
             store: Some(&store),
@@ -1032,7 +1042,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_b),
             store: Some(&store),
@@ -1055,7 +1065,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_a),
             store: Some(&store),
@@ -1236,6 +1246,101 @@ proptest! {
 // 7. 記録側が書いた v:2 ログ行の ZIP 検証往復一致（LOG-005・LOG-009・LOG-011・LOG-013）
 // =============================================================================
 
+/// `LogEvent` の種類の名前の配列と、出来事から名前を返す関数を、同じ並びから作る。
+/// `match` はワイルドカードを持たないため、種類を足して並びに足さないとコンパイルが失敗する。
+macro_rules! log_event_names {
+    ($($name:ident),* $(,)?) => {
+        const LOG_EVENT_NAMES: &[&str] = &[$(stringify!($name)),*];
+
+        fn log_event_name(event: &LogEvent) -> &'static str {
+            match event {
+                $(LogEvent::$name { .. } => stringify!($name),)*
+            }
+        }
+    };
+}
+
+log_event_names!(
+    AppStarted,
+    AppStartFailed,
+    AppRestartedAfterUpdate,
+    AppExit,
+    AppSessionEnding,
+    AppPanic,
+    AppPreviousExitMissing,
+    TraySaveFailed,
+    SettingsMigrationFailed,
+    LogFileFull,
+    LogVerboseStarted,
+    LogVerboseStopped,
+    LogVerboseEnded,
+    LogBundleSaving,
+    LogSubmitStart,
+    LogSubmitDone,
+    LogSubmitFailed,
+    UpdateChecked,
+    UpdateAutoDecision,
+    UpdateInstalling,
+    UpdateInstallPostponed,
+    UpdateCheckFailed,
+    UpdateDownloadFailed,
+    UpdateInstallFailed,
+    RecordingDevicesFailed,
+    RecordingStarted,
+    RecordingStartFailed,
+    RecordingPaused,
+    RecordingResumed,
+    RecordingStopping,
+    RecordingStopped,
+    RecordingStreamRebuilt,
+    RecordingError,
+    RecordingCheck,
+    RecordingCheckAnswered,
+    TranscriptionStarted,
+    TranscriptionFinished,
+    TranscriptionRecovered,
+    TranscriptionFailed,
+    TranscriptionResult,
+    AiStarted,
+    AiFinished,
+    AiCancelled,
+    AiFailed,
+    CompanionStarted,
+    CompanionFinished,
+    CompanionFailed,
+    IndexFileWriteFailed,
+    CompanionSuggested,
+    CompanionStopped,
+    CompanionWindowState,
+    CompanionWindowFailed,
+    CompanionWindowProtection,
+    MeetingHostRegisterFailed,
+    MeetingHostCleanupRemoved,
+    MeetingHostCleanupDeferred,
+    MeetingHostCleanupFailed,
+    MeetingCheck,
+    MeetingSlackSwitched,
+    MeetingSlackLogSwitched,
+    MeetingStarted,
+    MeetingCaptureOnlyCleared,
+    MeetingEnded,
+    MeetingAutoRecordEnabled,
+    MeetingAutoRecordDeferred,
+    MeetingAutoRecordDeferCancelled,
+    MeetingAutoRecordConfirming,
+    MeetingAutoRecordConfirmWithdrawn,
+    MeetingAutoRecordConfirmIgnored,
+    MeetingAutoRecordStarted,
+    MeetingAutoRecordSkipped,
+    MeetingAutoStop,
+    MeetingAutoStopSkipped,
+    UiLoaded,
+    UiCommandFailed,
+    UiError,
+    UiUnhandledRejection,
+    UiInvalidEventName,
+);
+
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0207))]
 
@@ -1272,7 +1377,7 @@ proptest! {
             kind: ErrorKind::Api,
             service: Some(ServiceName::Openai),
             status: Some(429),
-            sqlite_code: None,
+            sqlite_code: Some(13),
             io_kind: Some(IoErrorKind::TimedOut),
             os_error: Some(10060),
             audio_op: Some(AudioOp::OpenMic),
@@ -1325,7 +1430,7 @@ proptest! {
             mic_in_use: vec![installed_entry_name.as_str().into()],
             verdict: Verdict::BrowserTab,
             app: Some(app),
-            phase: "active",
+            phase: PhaseName::Active,
             phase_app: Some(app),
             confirming_ms: Some(2_000),
             store: Some(&store),
@@ -1401,7 +1506,9 @@ proptest! {
                 os_rebooted: Some(true),
                 had_panic: false,
                 had_session_ending: false,
+                version_changed: Some(false),
             },
+            LogEvent::TraySaveFailed { diagnostic: diag.clone() },
             LogEvent::SettingsMigrationFailed { diagnostic: diag.clone() },
             LogEvent::LogFileFull,
             LogEvent::LogVerboseStarted {
@@ -1604,6 +1711,14 @@ proptest! {
                 op: AiOperation::Judge,
                 diagnostic: diag.clone(),
             },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Upsert,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Remove,
+                diagnostic: diag.clone(),
+            },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
                 reason: CompanionStopReason::Limit,
@@ -1711,6 +1826,15 @@ proptest! {
             },
             LogEvent::UiInvalidEventName { level: Level::Error },
         ];
+
+        // 一覧は、全種類の出来事を 1 件以上含む。
+        let listed: HashSet<&str> = events.iter().map(log_event_name).collect();
+        let missing: Vec<&str> = LOG_EVENT_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !listed.contains(name))
+            .collect();
+        prop_assert!(missing.is_empty(), "一覧に無い LogEvent の種類: {missing:?}");
 
         let event_count = events.len();
         log.set_verbose_until(Some(at.timestamp_millis() + 60_000));

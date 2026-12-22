@@ -235,13 +235,7 @@ fn on_run_event_with_exit_wait(
             recording_wait,
             exit_started.elapsed(),
         );
-        // 録音がない場合も、設定と索引の待ち時間を合わせて従来の上限内に収める。
-        let remaining = if outcome == recording::StopOutcome::Idle {
-            companion_wait.saturating_sub(exit_started.elapsed())
-        } else {
-            companion_wait
-        };
-        companion::shutdown_within(app, remaining);
+        companion::shutdown_within(app, companion_wait);
         debug::record(app, LogEvent::AppExit { reason: Some(reason) });
         lifecycle::mark_clean_exit_for_app(app, reason);
     }

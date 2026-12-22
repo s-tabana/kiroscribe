@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { BackendContext, type Backend } from "./lib/backend";
@@ -13,6 +13,13 @@ function renderApp(backend: Backend = createMemoryBackend({ confirm: () => true 
     </BackendContext.Provider>,
   );
   return backend;
+}
+
+/** 偽の時計を指定のミリ秒だけ進め、その間に始まった非同期の処理を画面に反映する */
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
 }
 
 describe("App", () => {
@@ -29,13 +36,17 @@ describe("App", () => {
     const title = await screen.findByLabelText("タイトル");
     expect(title).toHaveFocus();
 
-    await user.type(title, "週次定例");
-    await user.type(screen.getByLabelText("自分のメモ"), "- リリース日を確認");
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(title, { target: { value: "週次定例" } });
+      fireEvent.change(screen.getByLabelText("自分のメモ"), { target: { value: "- リリース日を確認" } });
+      await advance(500);
+    } finally {
+      vi.useRealTimers();
+    }
 
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
-    await waitFor(() => expect(within(list).getByText("週次定例")).toBeInTheDocument(), {
-      timeout: 2000,
-    });
+    expect(within(list).getByText("週次定例")).toBeInTheDocument();
     expect(within(list).getByText("リリース日を確認")).toBeInTheDocument();
 
     const [saved] = await backend.listNotes();
@@ -121,8 +132,13 @@ describe("ノートの作成", () => {
     await waitFor(async () => expect(await backend.listNotes()).toHaveLength(5));
 
     // 修飾キーのない N では作らない
-    fireEvent.keyDown(window, { key: "n" });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    vi.useFakeTimers();
+    try {
+      fireEvent.keyDown(window, { key: "n" });
+      await advance(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(await backend.listNotes()).toHaveLength(5);
   });
 
@@ -152,14 +168,22 @@ describe("ノートの編集と自動保存", () => {
   }
 
   it("[NOTE-009] 入力が止まって 0.5 秒たつと 1 回だけ保存し、保存の状態を表示する", async () => {
-    const user = userEvent.setup();
     const { update, title, noteId } = await seeded();
 
-    await user.type(title, "AB");
-    expect(screen.getByRole("status")).toHaveTextContent("保存中…");
-    expect(update).not.toHaveBeenCalled();
-
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("保存しました"), { timeout: 2000 });
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(title, { target: { value: "プロダクト定例A" } });
+      await advance(499);
+      fireEvent.change(title, { target: { value: "プロダクト定例AB" } });
+      expect(screen.getByRole("status")).toHaveTextContent("保存中…");
+      // 入力が止まってから 0.5 秒たつまでは保存しない
+      await advance(499);
+      expect(update).not.toHaveBeenCalled();
+      await advance(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByRole("status")).toHaveTextContent("保存しました");
     expect(update).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith(noteId, { title: "プロダクト定例AB" });
     const list = screen.getByRole("navigation", { name: "ノート一覧" });
@@ -167,13 +191,18 @@ describe("ノートの編集と自動保存", () => {
   });
 
   it("[NOTE-009] 保存できなかったときは、その旨と理由を表示する", async () => {
-    const user = userEvent.setup();
     const { update, title } = await seeded();
     update.mockRejectedValue("データベースエラー: database or disk is full");
 
-    await user.type(title, "A");
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(title, { target: { value: "プロダクト定例A" } });
+      await advance(500);
+    } finally {
+      vi.useRealTimers();
+    }
 
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("保存できませんでした"), { timeout: 2000 });
+    expect(screen.getByRole("status")).toHaveTextContent("保存できませんでした");
     expect(screen.getByText("データベースエラー: database or disk is full")).toBeInTheDocument();
   });
 

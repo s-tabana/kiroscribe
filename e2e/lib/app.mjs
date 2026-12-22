@@ -623,6 +623,41 @@ export class Context {
     fs.writeFileSync(path.join(dir, "mock-server-requests.json"), JSON.stringify(requests, null, 2));
   }
 
+  /** 失敗の材料を 1 回だけ残す。アプリを止めると画面を取れなくなるので、後片付けの前に呼ぶ */
+  async recordFailure(error) {
+    if (this.errorFile) return;
+    try {
+      await this.saveArtifacts(error);
+    } catch (err) {
+      error.message += `\n診断を保存できませんでした（${err.message}）`;
+    }
+  }
+
+  /**
+   * body を実行し、成功と失敗のどちらでも cleanups を順にすべて実行する。
+   * body が失敗したときは、後片付けの前に失敗の材料を残し、後片付けの失敗は body の失敗の文に書き足す
+   */
+  async withCleanup(body, cleanups) {
+    let testError;
+    try {
+      await body();
+    } catch (error) {
+      testError = error;
+      await this.recordFailure(error);
+      throw error;
+    } finally {
+      const errors = [];
+      for (const cleanup of cleanups) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      this.reportCleanupErrors(errors, testError);
+    }
+  }
+
   async dispose(testError) {
     const errors = [];
     for (const stop of [() => this.app && this.stop(), () => this.server.stop()]) {
@@ -638,6 +673,11 @@ export class Context {
       // ウェブビューのプロセスが少し遅れて終わり、ファイルをつかんでいることがある（一時フォルダなので残っても害はない）
       console.warn(`作業フォルダを消せませんでした（${this.work.dir}）: ${err.message}`);
     }
+    this.reportCleanupErrors(errors, testError);
+  }
+
+  /** 後片付けの失敗を伝える。テストが失敗していれば、その失敗の文に書き足し、なければ投げる */
+  reportCleanupErrors(errors, testError) {
     if (!errors.length) return;
     const message = errors.map((error) => error.message).join("\n");
     if (!testError) throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
@@ -671,11 +711,7 @@ export function test(name, options, fn) {
       await fn(context);
     } catch (error) {
       testError = error;
-      try {
-        await context.saveArtifacts(error);
-      } catch (err) {
-        error.message += `\n診断を保存できませんでした（${err.message}）`;
-      }
+      await context.recordFailure(error);
       if (context.errorFile) error.message += `\n調べるための材料: ${path.dirname(context.errorFile)}`;
       // ジョブのログだけでも様子が分かるよう、画面に出ていた文字とログの末尾を出す
       console.error(`\n===== 失敗: ${name} =====\n${error.message}\n${context.failureSummary ?? ""}\n=====`);

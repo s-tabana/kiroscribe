@@ -252,9 +252,21 @@ jobs:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: npm ci
 
+      # ブラウザと依存は外部の配布元から取得するため、一時的な失敗に備えて、合わせて 3 回まで実行する。
+      # テストの失敗を隠さないように、次の手順のテストは再試行しない
       - name: Playwright の Chromium
         working-directory: e2e/browser
-        run: npx playwright install --with-deps chromium
+        run: |
+          for attempt in 1 2 3; do
+            if npx playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "::warning title=Playwright の Chromium のインストールに失敗::3 回のうち ${attempt} 回目の実行が失敗しました。"
+            if [ "$attempt" -lt 3 ]; then
+              sleep 20
+            fi
+          done
+          exit 1
 
       - name: 本物のブラウザの E2E
         run: npm run test:e2e:browser

@@ -137,6 +137,38 @@ export function fileVersion(exe) {
   return result.stdout.trim();
 }
 
+/**
+ * 中に作ったファイルを、今のユーザーが実行できないフォルダを %LOCALAPPDATA% の下に作り、そのパスを返す。
+ * アプリの TEMP・TMP にすると、更新のプラグインはインストーラを書き出せるが、起動はアクセス拒否で失敗する。
+ * 使い終わったら removeFolder で消す
+ */
+export function createExecuteDeniedFolder() {
+  const folder = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, "kiroscribe-upd-"));
+  try {
+    const system32 = path.join(process.env.SystemRoot, "System32");
+    const user = spawnSync(path.join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const sid = /"(S-1-[0-9-]+)"/.exec(user.stdout ?? "")?.[1];
+    if (user.status !== 0 || !sid) throw new Error(`今のユーザーの SID を読めません: ${user.stderr}`);
+    const deny = spawnSync(path.join(system32, "icacls.exe"), [folder, "/deny", `*${sid}:(OI)(IO)(X)`], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (deny.status !== 0) throw new Error(`ファイルの実行拒否を設定できません: ${deny.stdout}${deny.stderr}`);
+    return folder;
+  } catch (error) {
+    removeFolder(folder);
+    throw error;
+  }
+}
+
+/** フォルダを中身ごと消す */
+export function removeFolder(folder) {
+  fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}
+
 /** スタートメニューとデスクトップのショートカット（利用者ごとの場所） */
 export function shortcuts() {
   const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
@@ -158,6 +190,21 @@ export function processIds(name) {
     .map((line) => /^"([^"]+)","(\d+)"/.exec(line))
     .filter((match) => match && match[1].toLowerCase() === name.toLowerCase())
     .map((match) => Number(match[2]));
+}
+
+/**
+ * dir の直下にいまあるものを覚え、あとから増えたものだけを消す関数を返す（dir がなかったときは dir も消す）。
+ * 前からあったファイルとフォルダ（開発者の本物のデータ）は消さない
+ */
+export function rememberEntries(dir) {
+  const existed = fs.existsSync(dir);
+  const names = new Set(existed ? fs.readdirSync(dir) : []);
+  return () => {
+    if (!fs.existsSync(dir)) return;
+    const added = existed ? fs.readdirSync(dir).filter((name) => !names.has(name)).map((name) => path.join(dir, name)) : [dir];
+    // WebView2 のプロセスは少し遅れて終わるので、消せるまで試し直す
+    for (const target of added) fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  };
 }
 
 export function isAlive(pid) {

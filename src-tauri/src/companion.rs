@@ -316,14 +316,14 @@ pub fn shutdown_within(app: &AppHandle, wait: std::time::Duration) {
 const EXIT_COMPANION_EXTRA_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `RunEvent::Exit` で録音停止を待ったあと、索引スレッドの終了を待つ残りの時間。
-/// 録音の停止待ちをしていない通常終了では既定の [`SHUTDOWN_WAIT`] をそのまま使う。
+/// 録音していない場合は、設定の保存に使った時間を [`SHUTDOWN_WAIT`] から引く。
 pub(crate) fn shutdown_wait_for_exit(
     waited_recording: bool,
     recording_wait: std::time::Duration,
     elapsed: std::time::Duration,
 ) -> std::time::Duration {
     if !waited_recording {
-        return SHUTDOWN_WAIT;
+        return SHUTDOWN_WAIT.saturating_sub(elapsed);
     }
     recording_wait
         .saturating_add(EXIT_COMPANION_EXTRA_BUDGET)

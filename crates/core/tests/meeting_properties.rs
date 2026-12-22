@@ -1887,10 +1887,10 @@ proptest! {
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
 
-        // 省いた調査の時刻は復元できず、遅れによっては境界で判定が異なる。
-        // 最初に異なる出来事の前後で、両方の調査時刻と通知期限（75 秒）を比べる。
-        // 開始確定の 4 秒か終了猶予の 20 秒を片方だけが満たしたかを確かめる。
-        // 容量超過による先頭の欠落とホスト名の重複は、製品との比較だけを省く。
+        // 記録の先頭が欠けておらず、ホスト名の重複も無い場合は、再生の出来事と実行中の出来事の一致を確かめる。
+        // 省いた調査の時刻は復元できないため、遅れによっては境界で判定が異なる。
+        // 一致しないときは、最初に異なる出来事の前後で、両方の調査時刻を手作業で調べる。
+        // 調べる境界は、通知の期限（75 秒）、開始確定の 4 秒、終了猶予の 20 秒、録音セッションの維持の 60 秒である。
         if record.entries[0].at == 0 && !collision {
             prop_assert_eq!(&replayed, &live_events);
         }
@@ -1907,5 +1907,85 @@ proptest! {
             load_record(r#"{"format":"kiroscribe-meeting-signals/1","appVersion":"0.5.11","entries":[{"at":0,"signals":{"unknownSource":true}}]}"#),
             Err(ReplayError::UnknownSource)
         );
+    }
+}
+
+/// 通知の時刻だけを指定した、Google Meet のタブ 1 つの通知。
+fn notified_meet_tab(notified_at_ms: i64) -> BrowserView {
+    BrowserView {
+        processes: vec![BrowserProcessSnap {
+            exe: "chrome.exe".into(),
+            pid: 7,
+            started_at: BROWSER_STARTED_AT_1.into(),
+            ended: false,
+            hello_version: None,
+            tabs: vec![BrowserTabSnap {
+                tab_id: 3,
+                frames: vec![BrowserFrameSnap {
+                    frame_id: 0,
+                    host: "meet.google.com".into(),
+                    mic_count: 1,
+                    connection_count: 1,
+                    notified_at_ms,
+                }],
+            }],
+        }],
+    }
+}
+
+proptest! {
+    #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0109))]
+
+    // [MTG-046][MTG-058][MTG-059]
+    #[test]
+    fn meeting_record_replays_notification_refreshes_and_gaps(
+        intervals in proptest::collection::vec(
+            prop_oneof![
+                8 => Just(5_000i64),
+                2 => 5_001i64..=SPEC_STALE_MS,
+                1 => (SPEC_STALE_MS + 1)..=200_000,
+            ],
+            1..=40,
+        ),
+    ) {
+        let mut notices = vec![0i64];
+        for interval in &intervals {
+            notices.push(notices[notices.len() - 1] + interval);
+        }
+        let last_notice = notices[notices.len() - 1];
+
+        let mut live_tracker = MeetingTracker::default();
+        let mut recorder = MeetingRecorder::default();
+        let mut live_events = Vec::new();
+        let mut last_obs = Observation::default();
+        let mut now_ms = 0i64;
+        while now_ms < last_notice + SPEC_POLL_MS {
+            let notified = notices.iter().rev().find(|&&at| at <= now_ms).copied();
+            let obs = Observation {
+                browser: notified.map(notified_meet_tab),
+                at_ms: now_ms,
+                ..Observation::default()
+            };
+            let ev = live_tracker.observe(&obs, None, now_ms);
+            live_events.extend(ev.map(event_name));
+            recorder.record_parts(now_ms, &obs, live_tracker.judged(&obs).as_ref(), ev, None, None);
+            last_obs = obs;
+            now_ms += SPEC_POLL_MS;
+        }
+
+        let record = recorder.export("0.5.11", None);
+        prop_assert_eq!(record.entries[0].at, 0);
+        // 最後の記録から 2 秒刻みで、製品の最終調査より後の時刻を再生とそろえる。
+        let last_at = record.entries.last().unwrap().at;
+        let elapsed = last_obs.at_ms - last_at;
+        now_ms = last_at + (elapsed / SPEC_POLL_MS + 1) * SPEC_POLL_MS;
+        while now_ms <= last_at + live_tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
+            last_obs.at_ms = now_ms;
+            live_events.extend(live_tracker.observe(&last_obs, None, now_ms).map(event_name));
+            now_ms += SPEC_POLL_MS;
+        }
+
+        prop_assert_eq!(&replay(&record).expect("元の記録の再生"), &live_events);
+        prop_assert_eq!(&replay(&record.redacted()).expect("伏せ字後の記録の再生"), &live_events);
     }
 }

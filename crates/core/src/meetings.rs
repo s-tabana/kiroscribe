@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::browser_signals::{active_tabs, BrowserView};
+use crate::mic_store::LocationKind;
 use crate::slack_log::{SlackFallbackReason, SlackView};
 use crate::time::Moment;
 
@@ -743,7 +744,7 @@ fn is_valid_install_rel(rel: &str) -> bool {
 /// 指定したインストール先ルートの配下（`Program Files\WindowsApps`・`Program Files (x86)`・`Program Files`）
 /// にパスがあれば、その区分名を返す。ドライブ直下の `X:\WindowsApps\` や対象外ドライブ、
 /// 相対パス・UNC パス・`..` や `.` を含むパス・末尾が区切り文字のパスは対象にしない。
-fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str> {
+fn install_location_with(id: &str, roots: &InstallRoots) -> Option<LocationKind> {
     let normalized = normalize_path_separators(id);
     if !normalized.contains(['\\', '/']) {
         return None;
@@ -751,7 +752,7 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
     let lower = normalized.replace('/', "\\").to_ascii_lowercase();
     if let Some(pf) = roots.program_files.as_ref() {
         if let Some(rel) = pf.strip_under(&lower, Some("windowsapps")) {
-            return is_valid_install_rel(rel).then_some("WindowsApps");
+            return is_valid_install_rel(rel).then_some(LocationKind::WindowsApps);
         }
     }
     let x86_distinct = match (roots.program_files_x86.as_ref(), roots.program_files.as_ref()) {
@@ -762,13 +763,13 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
     if x86_distinct {
         if let Some(x86) = roots.program_files_x86.as_ref() {
             if let Some(rel) = x86.strip_under(&lower, None) {
-                return is_valid_install_rel(rel).then_some("ProgramFilesX86");
+                return is_valid_install_rel(rel).then_some(LocationKind::ProgramFilesX86);
             }
         }
     }
     if let Some(pf) = roots.program_files.as_ref() {
         if let Some(rel) = pf.strip_under(&lower, None) {
-            return is_valid_install_rel(rel).then_some("ProgramFiles");
+            return is_valid_install_rel(rel).then_some(LocationKind::ProgramFiles);
         }
     }
     None
@@ -777,7 +778,7 @@ fn install_location_with(id: &str, roots: &InstallRoots) -> Option<&'static str>
 /// パスがシステムドライブ（Windows の既知フォルダ `FOLDERID_ProgramFiles`・`FOLDERID_ProgramFilesX86`）の
 /// Program Files・Program Files (x86)・Program Files\WindowsApps 配下にあれば、その区分名を返す。
 /// ドライブ直下の `X:\WindowsApps\` や別ドライブ、相対パス・UNC パス・`..` を含むパス・末尾が区切り文字のパスは対象にしない。
-pub(crate) fn install_location(id: &str) -> Option<&'static str> {
+pub(crate) fn install_location(id: &str) -> Option<LocationKind> {
     install_location_with(id, current_install_roots())
 }
 
@@ -1356,6 +1357,16 @@ pub fn still_active(observation: &Observation, meeting: &Detection, own_exe: Opt
     still_active_in_candidates(&meeting_candidates(observation, own_exe), meeting)
 }
 
+/// 段階の短い名前（ログの `phase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PhaseName {
+    Idle,
+    Confirming,
+    Active,
+    Fading,
+}
+
 /// 会議の開始・終了を確定するまでの段階（[`MeetingTracker::phase`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -1371,12 +1382,12 @@ pub enum Phase {
 
 impl Phase {
     /// 段階の短い名前（ログに書く）。
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> PhaseName {
         match self {
-            Phase::Idle => "idle",
-            Phase::Confirming(_) => "confirming",
-            Phase::Active(_) => "active",
-            Phase::Fading(_) => "fading",
+            Phase::Idle => PhaseName::Idle,
+            Phase::Confirming(_) => PhaseName::Confirming,
+            Phase::Active(_) => PhaseName::Active,
+            Phase::Fading(_) => PhaseName::Fading,
         }
     }
 
@@ -2284,6 +2295,31 @@ mod tests {
         }
     }
 
+    /// ログの `phase` に書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
+    // [LOG-005]
+    #[test]
+    fn phase_name_strings_are_fixed() {
+        // `PhaseName` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
+        let text_and_next = |phase: PhaseName| match phase {
+            PhaseName::Idle => ("idle", Some(PhaseName::Confirming)),
+            PhaseName::Confirming => ("confirming", Some(PhaseName::Active)),
+            PhaseName::Active => ("active", Some(PhaseName::Fading)),
+            PhaseName::Fading => ("fading", None),
+        };
+        for phase in std::iter::successors(Some(PhaseName::Idle), |phase| text_and_next(*phase).1) {
+            let text = text_and_next(phase).0;
+            assert_eq!(
+                serde_json::to_value(phase).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(
+                serde_json::from_value::<PhaseName>(serde_json::json!(text)).unwrap(),
+                phase
+            );
+        }
+        assert!(serde_json::from_value::<PhaseName>(serde_json::json!("Idle")).is_err());
+    }
+
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
     /// フルパス（利用者の名前を含む）とウィンドウのタイトルは入れない。
     // [LOG-005]
@@ -2407,7 +2443,7 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
         tracker.tick(None, false, 6_000);
         assert_eq!(tracker.phase(), Phase::Fading(MeetingApp::Zoom));
-        assert_eq!(tracker.phase().name(), "fading");
+        assert_eq!(serde_json::json!(tracker.phase().name()), "fading");
         tracker.tick(None, true, 8_000);
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
     }
@@ -4467,6 +4503,7 @@ mod tests {
         let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));
 
         // 残すもの: システムドライブの Program Files / Program Files (x86) / Program Files\WindowsApps の配下で ASCII 英数字と . _ - だけ
+        // Program Files 配下のパスは、結果が実行環境のドライブ文字と NT デバイスパスで変わるため、固定の roots だけで確かめる。
         for (input, expected) in [
             (r"C:\Program Files\NewMeet\NewMeet.exe", "newmeet.exe"),
             (
@@ -4511,6 +4548,12 @@ mod tests {
                 r"#Device#HarddiskVolume3#Program Files#NewMeet#NewMeet.exe",
                 "newmeet.exe",
             ),
+        ] {
+            assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
+        }
+
+        // 既知アプリとストアアプリのパッケージ名は、roots で結果が変わらないため、実機の roots でも確かめる。
+        for (input, expected) in [
             // 既知アプリ・診断用の既知プロセスは利用者のフォルダや別ドライブでも残す
             (
                 r"C:#Users#sample-user#AppData#Local#slack#slack.exe",
@@ -4584,9 +4627,7 @@ mod tests {
             ),
         ] {
             assert_eq!(safe_app_name_with(input, &roots), expected, "{input}");
-            if !input.to_ascii_lowercase().contains("harddiskvolume") {
-                assert_eq!(safe_app_name(input), expected, "current roots: {input}");
-            }
+            assert_eq!(safe_app_name(input), expected, "current roots: {input}");
         }
 
         // 自己署名 MSIX の発行元 ID は safe_recorded_app_name でも残らない
@@ -4627,6 +4668,7 @@ mod tests {
 
         // other にまとめるもの: 別ドライブの Program Files・ドライブ直下の WindowsApps・別ボリューム・
         // 利用者フォルダ配下・対象外フォルダ・パス走査・UNC・空白/日本語/記号・単体の未知名
+        // 別ドライブの Program Files と別ボリュームのパスは、結果が実行環境の roots で変わるため、固定の roots だけで確かめる。
         for rejected in [
             r"D:\Program Files\AcmeCustomer\custom-tool.exe",
             r"D:/Program Files/AcmeCustomer/custom-tool.exe",
@@ -4636,6 +4678,14 @@ mod tests {
             r"##?#D:#Program Files#AcmeCustomer#custom-tool.exe",
             r"D:\Program Files (x86)\Vendor\custom-tool.exe",
             r"D:\Program Files\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
+            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
+            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
+            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
+        ] {
+            assert_eq!(safe_app_name_with(rejected, &roots), "other", "{rejected}");
+        }
+
+        for rejected in [
             r"C:\WindowsApps\x\custom-tool.exe",
             r"C:#WindowsApps#x#custom-tool.exe",
             r"\\?\C:\WindowsApps\x\custom-tool.exe",
@@ -4643,9 +4693,6 @@ mod tests {
             r"D:\WindowsApps\x\custom-tool.exe",
             r"D:\WindowsApps\Vendor.NewMeet_1.2.3.0_x64__8wekyb3d8bbwe\MeetProc.exe",
             r"\Device\HarddiskVolume3\WindowsApps\x\custom-tool.exe",
-            r"\Device\HarddiskVolume5\Program Files\NewMeet\NewMeet.exe",
-            r"#Device#HarddiskVolume5#Program Files#NewMeet#NewMeet.exe",
-            r"\Device\HarddiskVolume30\Program Files\NewMeet\NewMeet.exe",
             r"\\?\GLOBALROOT\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
             r"\\?\\Device\HarddiskVolume3\Program Files\NewMeet\NewMeet.exe",
             r"\??\C:\Program Files\NewMeet\NewMeet.exe",
@@ -4720,47 +4767,58 @@ mod tests {
         assert_eq!(parse_system_drive(r"E:\"), Some(b'e'));
         assert_eq!(parse_system_drive("invalid"), None);
 
-        // Windows 実環境では既知フォルダと NT デバイスパスが一致するボリュームだけを許可する
+        // 実機の roots では、検出したドライブと NT デバイスパスの配下だけを許可する
+        let detected = current_install_roots();
+        let pf = detected
+            .program_files
+            .as_ref()
+            .expect("FOLDERID_ProgramFiles が解決できる");
+        let pf_x86 = detected
+            .program_files_x86
+            .as_ref()
+            .expect("FOLDERID_ProgramFilesX86 が解決できる");
         #[cfg(windows)]
-        {
-            let detected = current_install_roots();
-            let pf = detected
-                .program_files
-                .as_ref()
-                .expect("FOLDERID_ProgramFiles が解決できる");
-            let drive = (pf.drive as char).to_ascii_uppercase();
-            assert_eq!(
-                safe_app_name(&format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path)),
-                "newmeet.exe"
-            );
-            let vol = pf
-                .device_volume
-                .as_deref()
-                .expect("システムドライブの NT デバイスパスが解決できる");
-            assert_eq!(
-                safe_app_name(&format!(r"{vol}\{}\NewMeet\NewMeet.exe", pf.rel_path)),
-                "newmeet.exe"
-            );
-            assert_eq!(
-                safe_app_name(&format!(
-                    r"{vol}999\{}\NewMeet\NewMeet.exe",
-                    pf.rel_path
-                )),
-                "other"
-            );
+        assert!(
+            pf.device_volume.is_some(),
+            "システムドライブの NT デバイスパスが解決できる"
+        );
+        let drive_of = |root: &InstallRoot| (root.drive as char).to_ascii_uppercase();
+        let other_drive_of = |root: &InstallRoot| if root.drive == b'd' { 'E' } else { 'D' };
+        for root in [pf, pf_x86] {
+            let (drive, other_drive) = (drive_of(root), other_drive_of(root));
+            let tail = format!(r"{}\NewMeet\NewMeet.exe", root.rel_path);
+            assert_eq!(safe_app_name(&format!(r"{drive}:\{tail}")), "newmeet.exe");
+            assert_eq!(safe_app_name(&format!(r"{other_drive}:\{tail}")), "other");
+            if let Some(vol) = root.device_volume.as_deref() {
+                assert_eq!(safe_app_name(&format!(r"{vol}\{tail}")), "newmeet.exe");
+                assert_eq!(safe_app_name(&format!(r"{vol}999\{tail}")), "other");
+            }
         }
 
         // diagnose の mic_in_use にも同じ規則が反映され、フルパス・利用者名・自己署名の発行元 ID は残らない
+        let (drive, other_drive) = (drive_of(pf), other_drive_of(pf));
         let diag = diagnose(
             &Observation {
                 mic_users: vec![
-                    mic(r"C:\Program Files\NewMeet\NewMeet.exe", true),
+                    mic(
+                        &format!(r"{drive}:\{}\NewMeet\NewMeet.exe", pf.rel_path),
+                        true,
+                    ),
                     mic("Vendor.NewMeet_8wekyb3d8bbwe", true),
                     mic("DevSample.MeetApp_9x8y7z6w5v4u3", true),
-                    mic(r"D:\Program Files\AcmeCustomer\custom-tool.exe", true),
+                    mic(
+                        &format!(
+                            r"{other_drive}:\{}\AcmeCustomer\custom-tool.exe",
+                            pf.rel_path
+                        ),
+                        true,
+                    ),
                     mic(r"C:\WindowsApps\x\local-tool.exe", true),
                     mic(r"C:\Users\sample-user\Apps\PrivateTool.exe", true),
-                    mic(r"C:\Program Files\Vendor\会議 アプリ.exe", true),
+                    mic(
+                        &format!(r"{drive}:\{}\Vendor\会議 アプリ.exe", pf.rel_path),
+                        true,
+                    ),
                 ],
                 ..Observation::default()
             },

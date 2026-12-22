@@ -556,6 +556,74 @@ test("コマンドとして実行し、問題があれば終了コード 1 で�
   assert.match(unknown.stderr, /使い方: node scripts\/check-spec-coverage\.mjs \[--strict\] \[--root <リポジトリのルート>\]/);
 });
 
+// ---- 本物の API のテストを実行するワークフロー ----
+
+const LIVE_API_RS = '#[tokio::test]\n#[ignore = "live-api.yml で流す"]\nasync fn live() {}\n';
+const LIVE_API_PROBLEM = /^\.github\/workflows\/live-api\.yml .*--test live_api と --include-ignored/;
+const BUILD_STEP = "      - run: cargo test -p core --test live_api --locked --no-run";
+
+/** 専用のワークフローで実行するテストがある仮のリポジトリ。steps は live-api.yml の行 */
+function liveApiRepo(steps, newline = "\n") {
+  return coveredRepo({
+    "crates/core/tests/live_api.rs": LIVE_API_RS,
+    ".github/workflows/live-api.yml": ["jobs:", "  live-api:", "    steps:", ...steps, ""].join(newline),
+  });
+}
+
+function assertLiveApiProblem(root, message) {
+  const { problems } = checkRepository({ root });
+  assert.equal(problems.length, 1, message);
+  assert.match(problems[0], LIVE_API_PROBLEM, message);
+}
+
+test("live-api.yml: 専用のワークフローで実行するテストがなければ調べない", () => {
+  const plain = "#[tokio::test]\nasync fn plain() {}\n";
+  assert.deepEqual(checkRepository({ root: coveredRepo() }).problems, []);
+  assert.deepEqual(checkRepository({ root: coveredRepo({ "crates/core/tests/live_api.rs": plain }) }).problems, []);
+});
+
+test("live-api.yml: 1 行の run: に --test live_api と --include-ignored があれば合格する", () => {
+  const run = "cargo test -p core --test live_api --locked -- --include-ignored --nocapture";
+  for (const newline of ["\n", "\r\n"]) {
+    const root = liveApiRepo([BUILD_STEP, "      - name: テスト", `        run: ${run}`], newline);
+    assert.deepEqual(checkRepository({ root }).problems, []);
+  }
+});
+
+test("live-api.yml: --test live_api の行に --include-ignored がなければ不合格。--strict でも同じ", () => {
+  const cases = {
+    ビルドだけ: [BUILD_STEP],
+    指定なし: [BUILD_STEP, "      - run: cargo test -p core --test live_api --locked -- --nocapture"],
+    別の行に指定: [BUILD_STEP, "      - run: cargo test -p core --test other -- --include-ignored"],
+  };
+  for (const [name, steps] of Object.entries(cases)) assertLiveApiProblem(liveApiRepo(steps), name);
+
+  const { problems } = checkRepository({ root: liveApiRepo([BUILD_STEP]), strict: true });
+  assert.equal(problems.filter((problem) => LIVE_API_PROBLEM.test(problem)).length, 1);
+});
+
+test("live-api.yml: --test live_api の run: の行がなければ不合格", () => {
+  const command = "cargo test -p core --test live_api -- --include-ignored";
+  const cases = {
+    コメントの行だけ: [`      # run: ${command}`, "      - run: cargo build"],
+    複数行のrun: ["      - run: |", `          ${command}`],
+    別のテスト対象: ["      - run: cargo test -p core --test live_api_other -- --include-ignored"],
+  };
+  for (const [name, steps] of Object.entries(cases)) assertLiveApiProblem(liveApiRepo(steps), name);
+});
+
+test("live-api.yml: ワークフローがないか読めなければ不合格", () => {
+  const missing = coveredRepo({ "crates/core/tests/live_api.rs": LIVE_API_RS });
+  assertLiveApiProblem(missing, "ファイルがない");
+
+  // 同じ名前のフォルダを置いて、ファイルとして読めない状態にする
+  const unreadable = coveredRepo({
+    "crates/core/tests/live_api.rs": LIVE_API_RS,
+    ".github/workflows/live-api.yml/keep": "",
+  });
+  assertLiveApiProblem(unreadable, "読めない");
+});
+
 test("仕様一覧のフォルダがない・項目がないときは、分かるメッセージで終わる", () => {
   assert.throws(() => checkRepository({ root: makeRepo({ "README.md": "" }) }), /docs[\\/]spec を読めません/);
   assert.throws(

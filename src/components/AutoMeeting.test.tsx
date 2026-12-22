@@ -6,6 +6,7 @@ import { MeetingPopup } from "./MeetingPopup";
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
+import type { PopupPayload } from "../lib/types";
 import { immediateStream } from "../test/memoryBackendControls";
 
 function renderWith(backend: Backend, ui: React.ReactElement) {
@@ -19,7 +20,88 @@ async function meetingBackend(): Promise<MemoryBackend> {
   return backend;
 }
 
+/** ポップアップの購読の登録が `finish` を呼ぶまで済まない backend にする。登録が済む前のイベントは届かない */
+function holdPopupRegistration(backend: Backend) {
+  const subscribe = backend.onPopupUpdate.bind(backend);
+  let complete = () => undefined as void;
+  vi.spyOn(backend, "onPopupUpdate").mockImplementation((cb, onReady) => {
+    let registered = false;
+    const off = subscribe((payload) => registered && cb(payload));
+    complete = () => {
+      registered = true;
+      onReady?.();
+    };
+    return off;
+  });
+  return { finish: () => act(async () => complete()) };
+}
+
+const RECORDING = { kind: "recording", app: "Zoom", noteId: "n1", title: "定例" } as const;
+const STOPPED = { kind: "stopped", app: "Zoom", noteId: "n1", title: "定例" } as const;
+const STOPPED_TEXT = "録音を停止しました。「定例」に保存しています。";
+
 describe("会議検出のポップアップ", () => {
+  it("[POP-002] 購読の登録が済むまでに内容が入れ替わっても、登録が済んだら最新の内容を表示する", async () => {
+    const backend = createMemoryBackend();
+    backend.setPopup(RECORDING);
+    const registration = holdPopupRegistration(backend);
+    renderWith(backend, <MeetingPopup />);
+    await screen.findByText(/自動で録音・文字起こしを始めました/);
+    act(() => backend.setPopup(STOPPED));
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+
+    await registration.finish();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+  });
+
+  it("[POP-002] 登録が済んでからの読み直しの応答より先に届いた内容を、古い内容で上書きしない", async () => {
+    const backend = createMemoryBackend();
+    let respond!: (payload: PopupPayload) => void;
+    const read = vi.spyOn(backend, "getPopupState")
+      .mockResolvedValueOnce(RECORDING)
+      .mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }));
+    const registration = holdPopupRegistration(backend);
+    renderWith(backend, <MeetingPopup />);
+    await screen.findByText(/自動で録音・文字起こしを始めました/);
+
+    await registration.finish();
+    expect(read).toHaveBeenCalledTimes(2);
+    act(() => backend.setPopup(STOPPED));
+    await act(async () => respond(RECORDING));
+    expect(screen.getByText(STOPPED_TEXT)).toBeInTheDocument();
+  });
+
+  it("[POP-002] 読み直しが失敗したときは、先に始めた取得の応答を表示する", async () => {
+    const backend = createMemoryBackend();
+    let respond!: (payload: PopupPayload) => void;
+    const read = vi.spyOn(backend, "getPopupState")
+      .mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }))
+      .mockRejectedValueOnce("取得に失敗しました");
+    const registration = holdPopupRegistration(backend);
+    renderWith(backend, <MeetingPopup />);
+
+    await registration.finish();
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => respond(RECORDING));
+    expect(screen.getByText(/自動で録音・文字起こしを始めました/)).toBeInTheDocument();
+  });
+
+  it("[POP-002] 最初の取得の応答が、読み直しの応答より後に届いても使わない", async () => {
+    const backend = createMemoryBackend();
+    let respond!: (payload: PopupPayload) => void;
+    vi.spyOn(backend, "getPopupState")
+      .mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }))
+      .mockResolvedValueOnce(STOPPED);
+    const registration = holdPopupRegistration(backend);
+    renderWith(backend, <MeetingPopup />);
+
+    await registration.finish();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    await act(async () => respond(RECORDING));
+    expect(screen.getByText(STOPPED_TEXT)).toBeInTheDocument();
+  });
+
+
   it("[POP-014] 確認の通知を優先し、残り時間は取得後に表示する", async () => {
     const backend = await meetingBackend();
     let initial!: (value: Awaited<ReturnType<Backend["getPopupState"]>>) => void;
@@ -111,23 +193,30 @@ describe("会議検出のポップアップ", () => {
   });
 
   it("[POP-014][REC-025] 会議が終わったかを聞き、「止める」で止めて保存する。止めるまでの残り時間を表示する", async () => {
-    const user = userEvent.setup();
-    const backend = await meetingBackend();
-    const note = backend.simulateMeetingNote("対面の打ち合わせ");
-    await backend.startRecording(note.id);
-    const deadline = Date.now() + 118_000;
-    backend.setPopup({ kind: "confirmEnd", app: "Kiroscribe", noteId: note.id, title: note.title, deadline });
-    renderWith(backend, <MeetingPopup />);
-    const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
-    expect(within(popup).getByText("会議は終わりましたか？")).toBeInTheDocument();
-    expect(within(popup).getByText("Kiroscribe")).toBeInTheDocument();
-    expect(await within(popup).findByRole("timer")).toHaveTextContent(/^1:5[78]$/);
-    expect(within(popup).getByText(/後に止めて保存します/)).toBeInTheDocument();
+    vi.useFakeTimers();
+    try {
+      const backend = await meetingBackend();
+      const note = backend.simulateMeetingNote("対面の打ち合わせ");
+      await backend.startRecording(note.id);
+      const deadline = Date.now() + 118_000;
+      backend.setPopup({ kind: "confirmEnd", app: "Kiroscribe", noteId: note.id, title: note.title, deadline });
+      await act(async () => renderWith(backend, <MeetingPopup />));
+      const popup = screen.getByRole("alertdialog", { name: "会議の自動録音" });
+      expect(within(popup).getByText("会議は終わりましたか？")).toBeInTheDocument();
+      expect(within(popup).getByText("Kiroscribe")).toBeInTheDocument();
+      expect(within(popup).getByRole("timer")).toHaveTextContent("1:58");
+      expect(within(popup).getByText(/後に止めて保存します/)).toBeInTheDocument();
 
-    await user.click(within(popup).getByRole("button", { name: "止める" }));
-    expect(await within(popup).findByText(/録音を停止しました。「対面の打ち合わせ」に保存しています。/)).toBeInTheDocument();
-    expect(backend.recordingCheckAnswers).toEqual([{ noteId: note.id, deadline, keep: false }]);
-    expect((await backend.getRecordingStatus()).state).toBe("idle");
+      await act(async () => {
+        within(popup).getByRole("button", { name: "止める" }).click();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(within(popup).getByText(/録音を停止しました。「対面の打ち合わせ」に保存しています。/)).toBeInTheDocument();
+      expect(backend.recordingCheckAnswers).toEqual([{ noteId: note.id, deadline, keep: false }]);
+      expect((await backend.getRecordingStatus()).state).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("[POP-014][REC-025] 「続ける」と答えたら、録音を止めない", async () => {
@@ -583,15 +672,23 @@ describe("メイン画面との連携: ポップアップからの操作", () =>
       note = backend.simulateMeetingNote("Zoom 11/20 10:00");
     });
 
-    await act(async () => {
-      await backend.openNoteFromPopup(note.id, false);
-    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await backend.openNoteFromPopup(note.id, false);
+      });
+      // ノートの読み込みと、そのあとに始まる処理が終わるところまで時計を進める
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
 
-    expect(await screen.findByDisplayValue("Zoom 11/20 10:00")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("Zoom 11/20 10:00")).toBeInTheDocument();
     expect(search).toHaveValue("");
     expect(backend.popupClosed).toBe(true);
     // 「ノートを開く」だけでは、議事録の作成は始めない
-    await new Promise((resolve) => setTimeout(resolve, 50));
     expect(enhance).not.toHaveBeenCalled();
   });
 

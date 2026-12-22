@@ -72,7 +72,9 @@ fn recording_lifecycle_through_the_commands() {
     assert_eq!((&paused_again["state"], &paused_again["elapsedMs"]), (&json!("paused"), &json!(elapsed)));
     std::thread::sleep(Duration::from_millis(1500)); // 一時停止した時点までの発話が送られ終わるまで
     let sent_before = h.transcriptions().len();
-    std::thread::sleep(Duration::from_millis(3500)); // 模擬の音声の発話 1 回ぶんより長い
+    // 模擬の音声は実時間で届き、一時停止中の音声は捨てるだけで知らせが無いため、処理の完了を知る手段がない。
+    // そのため、模擬の音声の発話 1 回ぶんより長い固定の時間を待つ
+    std::thread::sleep(Duration::from_millis(3500));
     assert_eq!(h.transcriptions().len(), sent_before, "一時停止中の音声を送っている");
 
     // 再開: 経過時間は一時停止していた時間を除いて続きから。再開後の発話には、再開後の時刻が付く
@@ -272,8 +274,21 @@ fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
         let states: Vec<Value> = h.events("recording-status").iter().map(|status| status["state"].clone()).collect();
         assert_eq!(states, [json!("recording"), json!("finishing"), json!("idle")]);
 
-        // 自分と相手の両方の発話が拒否されても、知らせは 1 回だけ。止まったあとは、何も送らない
+        // 自分と相手の両方の発話が拒否されても、知らせは 1 回だけ。止まったあとは、何も送らない。
+        // recording.stopped は、取り込みと処理のスレッドと文字起こしのワーカーがすべて終わってから書く
+        let stopped = h.debug_log_events("recording.stopped");
+        assert_eq!(
+            stopped.len(),
+            1,
+            "取り込みと文字起こしが終わっていない: {stopped:?}"
+        );
         let sent = h.transcriptions().len();
+        assert_eq!(
+            stopped[0]["fields"]["transcriptionFailed"], sent,
+            "結果の出ていない送信がある"
+        );
+        // 停止の記録の後にも製品の処理が動き、起きないことの完了を知る手段がない。
+        // そのため、模擬の音声の発話 1 回ぶんより長い固定の時間を待つ
         std::thread::sleep(Duration::from_millis(3500));
         assert_eq!(h.events("recording-error").len(), 1, "{:?}", h.events("recording-error"));
         assert_eq!(h.transcriptions().len(), sent, "録音を止めたあとも、音声を送っている");

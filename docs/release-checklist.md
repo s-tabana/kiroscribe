@@ -2,15 +2,13 @@
 
 自動テストでは確かめられない項目（[仕様一覧](spec/README.md)で種類に「手動」がある項目）を、実機で確かめるための手順です。A 節は、リリースのたびに、配布のあとで行います。作り替え後の初回確認は、リリースの前に 1 回行います。各手順の末尾に、対応する仕様の ID を書いています。種類に「手動」がある項目がすべてここに載っていることは、`scripts/check-spec-coverage.mjs` が確かめます。
 
-- 所要時間は準備を含めて約 50 分です。
-  本物のサービスでの会議の自動検出（A-4）が 15 分で、操作に最も時間がかかります。
+- 所要時間は準備を含めて約 70 分です。
+  本物のサービスでの会議の自動検出（A-4）が 17 分で、操作に最も時間がかかります。
   長い録音の確認（A-5）では別に約 65 分待ちます。
   待つ間は、録音を使わない作業をしてかまいません。
   会議の検出か録音の停止の判定を変えたリリースでは、Discord のミュートの確認に約 8 分（うち待ち時間 約 6 分）かかります。
 - 録音の停止処理や Windows の終了処理を変更したリリースは、公開前に録音の保存を確認します。
   所要時間は約 10 分です。
-- 更新処理やトレイの表示を変更したリリースは、公開前に「更新のインストーラを起動できなかった場合の確認」を行います。
-  所要時間は約 15 分（ビルド時間を除く）です。
 - 結果は、手順ごとに「OK／NG（起きたこと）」を残します。
 - A 節で NG があったときは、配った版はそのままにします。次の版で直し、自動更新で配ります。
 - 「作り替えのあと最初のリリースの前に 1 回」と書いた項目は、NG があればリリースの前に直します。
@@ -21,7 +19,7 @@
 
 - Windows 10 または 11 の PC。Kiroscribe を入れたことがない Windows のユーザー（新しく作る）を用意する。
 - ヘッドホンとマイク（PC の内蔵でよい）。
-- 通話の相手（2 台目の PC か、スマートフォン）。Google Meet と、Slack のハドルと、今回確かめるもう 1 つのサービス（Zoom・Teams・Discord のどれか）のアカウント。拡張機能を入れた Zen か Brave。
+- 通話の相手（2 台目の PC か、スマートフォン）。Google Meet と、Slack のハドルと、今回確かめるもう 1 つのサービス（Zoom・Teams・Discord のどれか）のアカウント。Slack は、相手用に別のアカウントも用意する。拡張機能を入れた Zen か Brave。
 - 会議の検出か、録音の停止の判定を変えたリリースでは、Discord のデスクトップ版のアカウントと、通話の相手も用意する。
 - テスト用の OpenAI・OpenRouter・Anthropic の API キー（料金がかかる。全体で数十円ほど）。
   「その他（OpenAI 互換）」を確かめる場合は、使用する接続先の URL・モデル名・API キーも用意する。
@@ -67,7 +65,7 @@
 
 対応: MIN-020、CHT-013
 
-### A-4. 本物のサービスでの会議の自動検出（15 分）
+### A-4. 本物のサービスでの会議の自動検出（17 分）
 
 検出の仕組み（拡張機能の信号、Slack のログ、Zoom の会議の窓、マイクの使用から検出して、録音を始め・止めること）と、ポップアップの表示・ドラッグは、CI が確かめています（会議アプリの名前のプログラムと、ホストへ渡す Google Meet の通知で再現する）。ここでは、本物のサービスで録音が始まり・止まることを確かめます。リリースのたびに、次の 3 つを確かめます。
 
@@ -79,9 +77,10 @@
 
 1. 相手と会議・通話に入る。Google Meet は、参加前の画面を開いた時点から数える。数秒（4〜6 秒）後に、画面の右下にポップアップが出て、サービスの名前と「自動で録音・文字起こしを始めました」が表示されることを確かめる（録音セッションだけを根拠に検出した Discord では「録音を始めますか？」の確認が出て、「録音する」を押すと録音が始まる）。ポップアップが出ても、会議のウィンドウの入力（フォーカス）が奪われないことを確かめる（1 つのサービスでは、Windows の「拡大/縮小」を 125% か 150% にして、ポップアップがタスクバーにかからないことも確かめる）。
 2. 「ノートを開く」を押し、自分と相手の文字起こしが増えていくことを確かめる。
-3. 会議・通話を抜ける。約 20 秒後（録音セッションだけを根拠に検出した Discord は約 5 分後）に「録音を停止しました」に変わることを確かめる。
-4. Slack のハドルでは、2 台目の PC やスマートフォンで相手または別端末の自分が同じチャンネルのハドルを開始・参加した状態で、確認対象の PC はハドルに参加しないまま 10 秒以上待ち、ポップアップが出ず自動録音が始まらないことを確かめる。
-5. 検出しなかった・止まらなかった・未参加で録音が始まったときは、設定の「このアプリについて」の「デバッグ用のログを保存…」で zip を保存する。zip のログ（`logs/`）の `meeting.check` の行で判定の理由を確かめ、`meeting-detection.json` を回帰テストに加える（`crates/core/tests/fixtures/meetings/README.md`）。判定は次の版で直し、自動更新で配る。
+3. Slack のハドルでは、抜ける前に、相手（別のアカウント）にいったんハドルから抜けてもらい、約 30 秒後に入り直してもらって、さらに約 30 秒待つ。確認対象の PC は、マイクをオンにしたまま行う。その間、「録音を停止しました」が出ずに録音が続くことと、このハドルのノートが 1 件のままであることを確かめる。対応する仕様は MTG-050。
+4. 会議・通話を抜ける。約 20 秒後（録音セッションだけを根拠に検出した Discord は約 5 分後）に「録音を停止しました」に変わることを確かめる。
+5. Slack のハドルでは、2 台目の PC やスマートフォンで相手または別端末の自分が同じチャンネルのハドルを開始・参加した状態で、確認対象の PC はハドルに参加しないまま 10 秒以上待ち、ポップアップが出ず自動録音が始まらないことを確かめる。
+6. 検出しなかった・途中で止まった・止まらなかった・未参加で録音が始まったときは、設定の「このアプリについて」の「デバッグ用のログを保存…」で zip を保存する。zip のログ（`logs/`）の `meeting.check` の行で判定の理由を確かめ、`meeting-detection.json` を回帰テストに加える（`crates/core/tests/fixtures/meetings/README.md`）。判定は次の版で直し、自動更新で配る。
 
 対応: MTG-061、POP-001
 
@@ -91,7 +90,7 @@
 
 1. 通話に入っていない状態で、Discord の音声設定の入力の確認（マイクテスト）を 5 秒以上動かす。確認のポップアップが出るが、答えなければ録音が始まらないことを確かめる（60 秒答えないとポップアップが閉じ、録音もノートも作られない）。
 2. 入力の確認を止め、確認のポップアップが閉じていなければ「録音しない」または × で閉じる。20 秒以上（約 30 秒）待つ。
-3. Discord の通話に入り、あらためて確認のポップアップが出ることを確かめ、「録音する」を押して録音が始まることを確かめる（A-4 で Discord を選んだ回は、その通話を使い、A-4 の手順 3 で通話を抜ける前に、この節の手順 4 を行う）。
+3. Discord の通話に入り、あらためて確認のポップアップが出ることを確かめ、「録音する」を押して録音が始まることを確かめる（A-4 で Discord を選んだ回は、その通話を使い、A-4 の手順 4 で通話を抜ける前に、この節の手順 4 を行う）。
 4. 通話の途中で、マイクを 30 秒ミュートする。5 分未満のミュートで録音が止まらないことを確かめる。
 5. 通話を抜け、約 5 分後に録音が自動で止まることを確かめる。
 6. 結果をリリースの記録に残す。
@@ -118,7 +117,7 @@
 
 対応: SET-020
 
-### A-7. 実際の会議での相棒（5 分）
+### A-7. 実際の会議での相棒（8 分）
 
 Anthropic のテスト用の資格情報を登録した状態で、Actions の `live-api` を `main` で手動実行する。
 実行結果の Summary で Anthropic が確認対象になっていることを確かめる。
@@ -139,6 +138,17 @@ Anthropic のテスト用の資格情報を登録した状態で、Actions の `
    測った時間を結果に残す。
 
 対応する仕様は CMP-020、CMP-039。
+
+#### 索引の作り直し
+
+「会議の相棒」と「Kiroscribe の過去のノート」をオンにし、資料のフォルダを追加して「設定を保存」を押した状態で行います。
+資料にだけ書いた話題と、過去のノートにだけ書いた話題を、1 つずつ用意します。
+
+1. 設定の「会議の相棒」の欄で、索引の状態の更新の時刻（「（<時刻> に更新）」）の分が過ぎてから「索引を作り直す」を押し、索引の状態が「索引に入っています: <件数> 件」の表示に戻るまで待つ。更新の時刻が、ボタンを押した時刻に変わることを確かめる。
+2. 新しいノートで録音を始め、用意した 2 つの話題を「有給休暇の申請のマニュアルはどこにありますか」「前回決めた日程はどこにありますか」のように話す。
+3. 資料の話題では探し先が「ローカルのフォルダ」の資料が、過去のノートの話題では「Kiroscribe の過去のノート」のノートが表示されることを確かめる。
+
+対応する仕様は IDX-011。
 
 #### 相棒のウィンドウの表示・画面共有除外・入力先
 
@@ -200,107 +210,6 @@ Anthropic のテスト用の資格情報を登録した状態で、Actions の `
 3. Discord の通話でも、1 と 2 と同じことを確かめる。
 4. 結果（ミュートのまま録音が始まったか、解除してから始まったか）を、リリースの記録に残す。
 
-## 更新のインストーラを起動できなかった場合の確認
-
-更新処理やトレイの表示を変更したリリースの公開前に、Windows の確認用ユーザーで行います。
-
-### テスト用の更新の準備
-
-確認する版のソースで `npm ci` と `npm run build:e2e:installer` を実行します。
-`target\installer-e2e\Kiroscribe_0.0.1_x64-setup.exe` を既定の場所に入れます。
-インストールの完了画面では、Kiroscribe を起動せずに終了します。
-[インストールと更新の通しのテスト](development.md#インストールと更新の通しのテストwindows)
-
-リポジトリのルートで Windows PowerShell を開き、署名済みの 0.0.2 を模擬サーバーで配ります。
-手動の更新中にメインウィンドウを閉じられるよう、Enter を押すまでファイルの応答を保留します。
-設定ファイル（`config.json`）の `nativeStartupDialog: true` は、E2E 用のビルドでも更新の確認ダイアログを本物で出して手順 1 を進めるために指定します。
-
-```powershell
-@'
-import fs from "node:fs";
-import path from "node:path";
-import { createGate, startMockServer } from "../../e2e/lib/mock-server.mjs";
-import { publishFile } from "../../e2e/lib/update-fixture.mjs";
-
-const folder = "target/installer-e2e";
-const { new: update } = JSON.parse(fs.readFileSync(`${folder}/build.json`, "utf8"));
-const server = await startMockServer();
-const download = createGate();
-const serve = server.server.listeners("request")[0];
-server.server.off("request", serve).on("request", async (req, res) => {
-  if (req.url.startsWith("/update/files/")) await download.promise;
-  serve(req, res);
-});
-publishFile(server, {
-  version: update.version,
-  fileName: path.basename(update.installer),
-  bytes: fs.readFileSync(update.installer),
-  signature: fs.readFileSync(update.signature, "utf8").trim(),
-});
-fs.writeFileSync(`${folder}/config.json`, JSON.stringify({
-  ...server.endpoints,
-  nativeStartupDialog: true,
-}));
-process.stdin.once("data", download.open);
-console.log(server.endpoints.updateEndpoint);
-'@ | Set-Content -Encoding UTF8 target\installer-e2e\serve.mjs
-node target\installer-e2e\serve.mjs
-```
-
-### 起動失敗の再現
-
-別の Windows PowerShell をリポジトリのルートで開き、次を実行します。
-Kiroscribe 専用の NTFS の一時フォルダで、ファイルの実行権限だけを拒否します。
-更新プラグインは、署名検証と書き出しが済んだインストーラを `ShellExecuteW` で起動します。
-[tauri-plugin-updater 2.14.1 の起動処理](https://github.com/tauri-apps/plugins-workspace/blob/128190689dbe59b59d344e01bf07b00862aa3791/plugins/updater/src/updater.rs#L1009-L1048)・[icacls の実行権限](https://learn.microsoft.com/ja-jp/windows-server/administration/windows-commands/icacls)・[Windows の権限の継承](https://learn.microsoft.com/ja-jp/windows/win32/secauthz/ace-inheritance-rules)
-
-```powershell
-$work = (Resolve-Path 'target\installer-e2e' -ErrorAction Stop).Path
-$installerTemp = Join-Path $env:LOCALAPPDATA "kiroscribe-upd-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory -Path $installerTemp -ErrorAction Stop | Out-Null
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-icacls.exe $installerTemp /deny "*${sid}:(OI)(IO)(X)"
-if ($LASTEXITCODE -ne 0) { throw 'ファイルの実行拒否を設定できませんでした' }
-
-$start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = "$env:LOCALAPPDATA\Kiroscribe\kiroscribe.exe"
-$start.Arguments = ('"--kiroscribe-e2e-dir={0}"' -f $work)
-$start.UseShellExecute = $false
-$start.EnvironmentVariables['TEMP'] = $installerTemp
-$start.EnvironmentVariables['TMP'] = $installerTemp
-[System.Diagnostics.Process]::Start($start) | Out-Null
-```
-
-1. 自動インストールをオフにした状態で「更新を確認」を押す。
-   0.0.2 の知らせが出たら設定を閉じ、サイドバーの「更新」を押す。
-   確認に同意し、メインウィンドウを × で閉じてから、模擬サーバーの PowerShell で Enter を押す。
-2. メインウィンドウが表示され、「更新をインストールできませんでした」と理由が出ることを確かめる。
-   トレイのアイコンが表示されていることを確かめる（隠れているアイコンの一覧も見る）。
-   メインウィンドウを閉じ、トレイのメニューの「Kiroscribe を開く」で開き直せることを確かめる。
-3. 「新しいバージョンを自動でインストールする」をオンにして保存する。
-   更新の準備ができたという表示を確認し、メインウィンドウを閉じる。
-   自動の起動失敗がログに出たら、メインウィンドウが閉じたままであることを確かめる。
-   トレイのアイコンが表示され、「Kiroscribe を開く」で開けることを確かめる。
-
-Windows がアクセス拒否のダイアログを表示した場合は、そのダイアログを閉じてから確かめます。
-`target\installer-e2e\data\logs\` で、各試行の `app.exit`（`reason` が `update`）に続く `update.install_failed` を確認します。
-その `osError` は `5`（アクセス拒否）、`auto` は手動で `false`、自動で `true` です。
-自動インストールの判定は 1 分ごとに行われます。
-
-### 確認後の後片付け
-
-テスト用の Kiroscribe を終了し、アンインストールします。
-トレイから終了できない場合は、タスク マネージャーで終了します。
-模擬サーバーを Ctrl+C で止めます。
-リポジトリのルートで開いた PowerShell で、次のコマンドを実行します。
-
-```powershell
-Remove-Item -LiteralPath 'target\installer-e2e' -Recurse -Force
-Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'kiroscribe-upd-*' | Remove-Item -Recurse -Force
-```
-
-対応する仕様は UPD-015、UPD-030。
-
 ## Windows のセッション終了時の録音保存（約 10 分）
 
 録音の停止処理や Windows の終了処理を変更したリリースの公開前に行います。
@@ -324,7 +233,7 @@ Windows の確認用ユーザーに、CI（main ブランチ）が保存した�
 
 公開の直後の確認は、リリースのワークフローが行います（利用者のアプリが見る latest.json が新しいバージョンを指し、そこから取得したインストーラが、ビルドしたものと同じで、署名をアプリの公開鍵と 1 つ前のリリースの公開鍵で検証できること。ビルドの来歴の証明も確かめます）。確かめられなければ、ワークフローがリリースをプレリリースに戻して、利用者のアプリに配られないようにします。
 
-アプリ内の更新（ボタンを押した場合と自動の場合、署名の合わない更新を入れないこと）・古い版の上へのインストール・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が、本物のインストーラで確かめています。リリースのワークフローは、このテストが通らなければ公開しません。
+アプリ内の更新（ボタンを押した場合と自動の場合、署名の合わない更新を入れないこと）・更新のインストーラを起動できなかったとき（手動と自動）にトレイとウィンドウが戻ること・古い版の上へのインストール・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が、本物のインストーラで確かめています。リリースのワークフローは、このテストが通らなければ公開しません。
 
 ## 対応する仕様の一覧
 
@@ -333,11 +242,12 @@ Windows の確認用ユーザーに、CI（main ブランチ）が保存した�
 | A-1 インストール | 5 分 | REL-001、REL-002 |
 | A-2 本物の文字起こし | 5 分 | TRN-022 |
 | A-3 議事録と AI チャット | 5 分 | MIN-020、CHT-013 |
-| A-4 本物のサービスでの会議の自動検出 | 15 分 | MTG-061、POP-001 |
+| A-4 本物のサービスでの会議の自動検出 | 17 分 | MTG-061、POP-001 |
 | Discord の通話の途中のミュート | 約 8 分（うち待ち時間 約 6 分） | MTG-064 |
 | A-5 長い録音の確認 | 3 分（待ち時間 約 65 分） | REC-026 |
 | A-6 デバッグ用のログの提出 | 3 分 | SET-020 |
-| A-7 実際の会議での相棒 | 5 分（CI の待ち時間を除く） | CMP-020、CMP-039 |
+| A-7 実際の会議での相棒 | 8 分（CI の待ち時間を除く） | CMP-020、CMP-039 |
+| 相棒のウィンドウの表示・画面共有除外・入力先 | 4 分 | CMP-047、CMP-053 |
+| 登録した資料フォルダの改名と作り直し | 4 分 | IDX-010、IDX-027、CMP-032 |
 | A-8 拡張機能とホストの登録 | 5 分 | MTG-045 |
-| 更新のインストーラを起動できなかった場合の確認 | 約 15 分（ビルド時間を除く） | UPD-015、UPD-030 |
 | Windows のセッション終了時の録音保存 | 約 10 分 | TRY-012 |

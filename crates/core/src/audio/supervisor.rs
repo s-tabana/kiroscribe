@@ -1026,7 +1026,7 @@ mod tests {
             StreamFault {
                 reason: RebuildReason::StreamError,
                 audio_error_kind: Some(AudioErrorKind::DeviceBusy),
-                os_error: Some(-2004885494),
+                os_error: Some(-2004287478),
             },
         );
         let sink = Arc::clone(&running.sink);
@@ -1040,7 +1040,77 @@ mod tests {
                 "streamError".into(),
                 true,
                 Some(AudioErrorKind::DeviceBusy),
-                Some(-2004885494),
+                Some(-2004287478),
+            )]
+        );
+        running.stop();
+    }
+
+    // [REC-021][LOG-006]
+    #[test]
+    fn a_microphone_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
+        let running = Running::start(Fake::new(), false, None);
+        let _ = running.ready();
+        running.shared.state.lock().unwrap().mic_failures = 10;
+        Fake {
+            shared: Arc::clone(&running.shared),
+        }
+        .send_fault(
+            Speaker::Me,
+            StreamFault {
+                reason: RebuildReason::StreamError,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004287478),
+            },
+        );
+        // on_capture_failed が最後に届く。その前の作り直しも、ここから先で読める。
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("マイクを失った知らせ", || {
+            !sink.failed.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            running.sink.rebuilt.lock().unwrap().as_slice(),
+            &[(
+                Speaker::Me,
+                "streamError".into(),
+                false,
+                Some(AudioErrorKind::DeviceBusy),
+                Some(-2004287478),
+            )]
+        );
+        running.stop();
+    }
+
+    // [REC-018][REC-021][LOG-006]
+    #[test]
+    fn a_loopback_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
+        let running = Running::start(Fake::new(), true, None);
+        let _ = running.ready();
+        running.shared.state.lock().unwrap().loop_failures = 10;
+        Fake {
+            shared: Arc::clone(&running.shared),
+        }
+        .send_fault(
+            Speaker::Them,
+            StreamFault {
+                reason: RebuildReason::StreamError,
+                audio_error_kind: Some(AudioErrorKind::DeviceBusy),
+                os_error: Some(-2004287478),
+            },
+        );
+        // on_source_lost が最後に届く。その前の作り直しも、ここから先で読める。
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("相手の音源を外した知らせ", || {
+            !sink.lost.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            running.sink.rebuilt.lock().unwrap().as_slice(),
+            &[(
+                Speaker::Them,
+                "streamError".into(),
+                false,
+                Some(AudioErrorKind::DeviceBusy),
+                Some(-2004287478),
             )]
         );
         running.stop();

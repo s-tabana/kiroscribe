@@ -26,7 +26,7 @@ export const BUILD_INFO = path.join(OUT_DIR, "build.json");
 
 /** テストに使うバージョン。製品のバージョンとは関係なく、新しい版のほうが大きければよい */
 export const OLD_VERSION = "0.0.1";
-export const NEW_VERSION = "0.0.2";
+export const NEW_VERSION = "99.0.0";
 
 function fail(message) {
   console.error(`\nテスト用のインストーラを作れません: ${message}\n`);

@@ -2,7 +2,7 @@
 // 本物のインストーラを使う、インストールと更新の通しのテストを走らせる: npm run test:e2e:installer
 //
 // 先に、テスト用のインストーラ（npm run build:e2e:installer）・tauri-driver・msedgedriver が要る
-// （E2E テストと同じ。docs/development.md）。Windows でだけ動く。
+// （E2E テストと同じ。docs/development.md）。Windows でだけ動く。前の公開版のインストーラは、テストの中で GitHub から取得する。
 //
 // このテストは、この PC の利用者の場所（%LOCALAPPDATA%\Kiroscribe）に本当にインストールし、最後にアンインストールする。
 // 製品の Kiroscribe が入っている PC で走らせると、それを E2E テスト用のビルドで置き換えてしまうので、
@@ -43,7 +43,7 @@ console.log(describeTools());
 fs.rmSync(ARTIFACTS_DIR, { recursive: true, force: true });
 const result = spawnSync(
   process.execPath,
-  ["--test", "--test-concurrency=1", "--test-force-exit", "--test-reporter=spec", path.join(HERE, "update.test.mjs")],
+  ["--test", "--test-concurrency=1", "--test-force-exit", "--test-reporter=spec", path.join(HERE, "update.test.mjs"), path.join(HERE, "upgrade.test.mjs")],
   { cwd: ROOT, stdio: "inherit" },
 );
 if (result.status !== 0 && fs.existsSync(ARTIFACTS_DIR)) {

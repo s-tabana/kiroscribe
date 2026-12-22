@@ -30,6 +30,11 @@ fn start_auto_check(h: &Harness) {
     crate::update::spawn_auto_check(h.app.handle().clone());
 }
 
+/// 自動更新の処理（定期処理が呼ぶものと同じ）を 1 回呼び、終わるまで待つ。
+fn run_auto_update_step(h: &Harness) {
+    tauri::async_runtime::block_on(crate::update::auto_update_step(h.app.handle()));
+}
+
 /// 手動の確認: 見つかれば状態に出し、確認できなければ理由を返す。
 // [UPD-006][UPD-020]
 #[test]
@@ -42,9 +47,15 @@ fn checking_by_hand_reports_the_result_or_the_reason() {
     assert_eq!((&status["phase"], &status["ready"]), (&json!("idle"), &json!(false)));
     assert!(status["checkedAt"].as_i64().unwrap() <= now_ms());
     assert_eq!(h.ok("get_update_status", json!({})), status);
-    // 自動インストールがオフ（最初の値）なら、見つけても知らせるだけで、ダウンロードしない
-    std::thread::sleep(Duration::from_millis(300));
+    // 自動インストールがオフ（最初の値）なら、見つけても知らせるだけで、ダウンロードしない。
+    // 定期処理を始めていないので、確認のあとに定期処理が行う自動更新の処理を、ここで呼ぶ
+    run_auto_update_step(&h);
     assert!(h.requests("/update/package").is_empty());
+    assert_eq!(
+        h.ok("get_update_status", json!({})),
+        status,
+        "ダウンロードを始めている"
+    );
     drop(h);
 
     let h = Harness::with_endpoint("/update-none/latest.json");
@@ -63,6 +74,9 @@ fn a_failed_automatic_check_stays_silent() {
     let h = Harness::with_endpoint("/update-none/latest.json");
     start_auto_check(&h);
     wait_until("自動の確認", || (!h.requests("/update-none/latest.json").is_empty()).then_some(()));
+    h.wait_debug_log_event("update.check_failed", |_| true);
+    // 確認の失敗を記録したあとの定期処理は、知らせもログも出さないため、処理の完了を知る手段がない。
+    // そのため、固定の時間を待つ
     std::thread::sleep(Duration::from_millis(300));
     assert!(h.events("update-status").is_empty(), "失敗を画面に知らせている");
     let status = h.ok("get_update_status", json!({}));
@@ -154,12 +168,21 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     let h = Harness::with_endpoint("/update-signed/latest.json");
     assert!(!h.settings().auto_update, "最初はオフ");
     start_auto_check(&h);
-    wait_until("自動の確認で見つかる", || {
+    let found = wait_until("自動の確認で見つかる", || {
         h.events("update-status").into_iter().find(|status| status["available"]["version"] == "99.0.0")
     });
-    std::thread::sleep(Duration::from_millis(300));
+    // 定期処理が、確認のあとの自動更新の判断を書くまで待つ。同じ処理をもう一度呼んで、終わるのを待っても変わらない
+    h.wait_debug_log_event("update.auto_decision", |line| {
+        line["fields"]["reason"] == "autoOff"
+    });
+    run_auto_update_step(&h);
     assert!(h.requests("/update-signed/package").is_empty(), "オフなのにダウンロードしている");
-    assert_eq!(h.ok("get_update_status", json!({}))["ready"], false);
+    let status = h.ok("get_update_status", json!({}));
+    assert_eq!(status["ready"], false);
+    assert_eq!(
+        status["revision"], found["revision"],
+        "オフなのにダウンロードを始めている"
+    );
 
     // オンにして保存すると、利用者の操作なしでダウンロードし、署名を確かめておく
     h.clear_events();
@@ -168,14 +191,28 @@ fn automatic_download_follows_the_setting_without_a_restart() {
     wait_until("ダウンロードと署名の確認", || (h.ok("get_update_status", json!({}))["ready"] == true).then_some(()));
     assert_eq!(h.requests("/update-signed/package").len(), 1);
     assert!(phases(&h).contains(&json!("downloading")), "ダウンロードの間の進み具合を知らせる: {:?}", phases(&h));
-    // メインウィンドウを表示している間は、インストールへ進まない
-    std::thread::sleep(Duration::from_millis(300));
+    // メインウィンドウを表示している間は、インストールへ進まない。
+    // 定期処理がダウンロードのあとの判断を書くまで待ち、同じ処理をもう一度呼んで、終わるのを待つ
+    let decision = h.wait_debug_log_event("update.auto_decision", |line| {
+        line["fields"]["downloaded"] == true
+    });
+    assert_eq!(decision["fields"]["reason"], "windowVisible");
+    run_auto_update_step(&h);
     let status = h.ok("get_update_status", json!({}));
     assert_eq!((&status["phase"], &status["ready"]), (&json!("idle"), &json!(true)));
     assert!(!phases(&h).contains(&json!("installing")));
     // 「更新を確認」をもう一度押しても、同じバージョンならダウンロードし直さない
-    h.ok("check_for_update", json!({}));
-    std::thread::sleep(Duration::from_millis(300));
+    let checked = h.ok("check_for_update", json!({}));
+    assert_eq!(
+        checked["ready"], true,
+        "ダウンロード済みのファイルを捨てている"
+    );
+    run_auto_update_step(&h);
+    assert_eq!(
+        h.ok("get_update_status", json!({})),
+        checked,
+        "ダウンロードし直している"
+    );
     assert_eq!(h.requests("/update-signed/package").len(), 1);
 
     // オフに戻すと、待つのをやめて、知らせるだけに戻る
@@ -259,7 +296,13 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
     // 失敗は、更新の状態のほかには何も知らせない。次に確認できるまで、自動では試し直さない
     assert!(h.events("recording-error").is_empty());
     h.save_settings(|settings| settings.my_name = "田中".into());
-    std::thread::sleep(Duration::from_millis(400));
+    // 定期処理の次の回にあたる処理を呼んで、終わるのを待っても、試し直さない
+    run_auto_update_step(&h);
+    assert_eq!(
+        h.ok("get_update_status", json!({}))["phase"],
+        "idle",
+        "ダウンロードを始めている"
+    );
     assert_eq!(h.requests("/update/package").len(), 1);
     // 利用者がボタンを押して更新することはできる（署名が合わないので、理由を知らせて止まる）
     assert!(h.call("install_update", json!({})).unwrap_err().contains("署名を確認できなかった"));
@@ -285,4 +328,34 @@ fn the_notice_after_an_automatic_update_is_handed_over_once() {
     assert!(h.events("main-shown").is_empty());
     h.ok("open_settings_from_popup", json!({}));
     assert_eq!(h.events("main-shown"), [Value::Null]);
+}
+
+fn ready_update() -> Harness {
+    let h = Harness::with_endpoint("/update-signed/latest.json");
+    h.save_settings(|settings| settings.auto_update = true);
+    h.ok("check_for_update", json!({}));
+    tauri::async_runtime::block_on(crate::update::auto_update_step(h.app.handle()));
+    assert_eq!(h.ok("get_update_status", json!({}))["ready"], true);
+    h.clear_events();
+    h
+}
+
+// [UPD-012][TRY-004]
+#[test]
+fn manual_install_waits_for_the_tray_save() {
+    let h = ready_update();
+    let install = crate::update::install_update(h.app.handle().clone());
+    let err = super::misc::assert_waits_for_tray_save(&h, install).unwrap_err();
+    assert!(err.0.starts_with("更新をインストールできませんでした"));
+    assert!(phases(&h).contains(&json!("installing")));
+}
+
+// [UPD-022][TRY-004]
+#[test]
+fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
+    let h = ready_update();
+    super::misc::assert_waits_for_tray_save(&h, crate::update::auto_update_step(h.app.handle()));
+    // 模擬のウィンドウは表示中なので、保存後もインストールは見送る。
+    assert!(!phases(&h).contains(&json!("installing")));
+    assert_eq!(h.ok("get_update_status", json!({}))["ready"], true);
 }
