@@ -270,7 +270,7 @@ Zen があるときは参考として動かし、失敗にはしません。
 利用者と同じインストーラ（NSIS）でアプリを入れ、アプリ内更新で新しい版（本物のインストーラ）に更新するまでを確かめるテストです（`e2e/installer/`。CI では `.github/workflows/installer-e2e.yml`、リリースの前にも走ります）。
 
 ```bash
-npm run build:e2e:installer   # 古い版（0.0.1）と新しい版（0.0.2）のインストーラを作る（target/installer-e2e/。使い捨ての鍵で署名する）
+npm run build:e2e:installer   # 古い版（0.0.1）と新しい版（99.0.0）のインストーラを作る（target/installer-e2e/。使い捨ての鍵で署名する）
 npm run test:e2e:installer    # 入れる → 更新する → 起動し直す → データが残っている → アンインストール、を確かめる
 ```
 
