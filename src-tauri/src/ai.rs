@@ -372,7 +372,7 @@ async fn answer_question(
         max_tokens: CHAT_MAX_TOKENS,
         effort: Effort::Low,
     };
-    let client = ClaudeClient::new(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_CHAT_DELTA, note_id);
     let result = client
         .stream(&request, &mut on_text, &guard.cancel, &RetryPolicy::default())
