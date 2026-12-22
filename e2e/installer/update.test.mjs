@@ -32,6 +32,7 @@ import {
   nativeHostFiles,
   NATIVE_HOST_KEYS,
   registryDefault,
+  rememberEntries,
   shortcuts,
   splitCommand,
   uninstall,
@@ -51,15 +52,19 @@ const sameFile = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toL
 
 let keysDir;
 let untrusted;
+/** テストが始まったあとに、アプリのローカルデータの場所に増えたものを消す */
+let cleanLocalData;
 before(async () => {
   keysDir = fs.mkdtempSync(path.join(os.tmpdir(), "kiroscribe-installer-keys-"));
   untrusted = createSigningKey(keysDir, "untrusted");
   // 前の実行の残りがあれば消してから始める
   await uninstall();
+  cleanLocalData = rememberEntries(path.join(process.env.LOCALAPPDATA, "dev.kiroscribe.desktop"));
 });
 after(async () => {
   await uninstall().catch((error) => console.warn(`後片付けのアンインストールに失敗しました: ${error.message}`));
   fs.rmSync(keysDir, { recursive: true, force: true });
+  cleanLocalData?.();
 });
 
 /** インストール済みの古い版を起動する */
@@ -316,7 +321,10 @@ test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧�
   setAutostartCommand(`${info.exe} --autostart`);
   const host = nativeHostFiles();
   fs.mkdirSync(path.dirname(host.signals), { recursive: true });
-  fs.writeFileSync(host.signals, "keep\n");
+  // 本物の信号のファイルがある PC では、書き換えずに、そのファイルが残ることを確かめる
+  const hadSignals = fs.existsSync(host.signals);
+  if (!hadSignals) fs.writeFileSync(host.signals, "keep\n");
+  const signals = fs.readFileSync(host.signals, "utf8");
   // 製品のデータの場所（%APPDATA%\<識別子>）に印を置き、アンインストールで消えないことを確かめる。
   // 本物のデータがある PC では、触らずに確かめを省く
   const dataDir = path.join(process.env.APPDATA, "dev.kiroscribe.desktop");
@@ -336,9 +344,9 @@ test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧�
     if (checkData) assert.ok(fs.existsSync(marker), "アンインストールで、アプリのデータが消えた");
     for (const key of NATIVE_HOST_KEYS) assert.equal(registryDefault(key), null, `登録が残っています: ${key}`);
     assert.equal(fs.existsSync(host.root), false, "写したホストが残っています");
-    assert.equal(fs.readFileSync(host.signals, "utf8"), "keep\n");
+    assert.equal(fs.readFileSync(host.signals, "utf8"), signals);
   } finally {
     if (checkData) fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(host.signals, { force: true });
+    if (!hadSignals) fs.rmSync(host.signals, { force: true });
   }
 });

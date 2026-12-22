@@ -32,6 +32,7 @@ import {
   type ReleaseNote,
   type Segment,
   type TranscriptBreak,
+  type RevisedSettings,
   type Settings,
   type Speaker,
   type UpdateStatus,
@@ -120,6 +121,11 @@ interface MemoryOptions {
   submitLogs?: (progress: (value: Omit<LogSubmitProgress, "requestId">) => void) => Promise<LogSubmission>;
   /** テスト用: 前のホスト用の「その他（OpenAI 互換）」キー削除を失敗させるか返す */
   failCustomKeyDelete?: () => boolean;
+  /**
+   * テスト用: 画面の保存を受け付けてから書き込むまで待たせる Promise を返す（本体がロックを待つ状態の再現）。
+   * 返さなければ、すぐに書き込む。
+   */
+  beforeSettingsWrite?: () => Promise<void> | undefined;
 }
 
 /** テストから文字起こしやエラーを発生させるための追加機能 */
@@ -132,8 +138,11 @@ export interface MemoryBackend extends Backend {
   /** 会議の自動検出を再現する（テスト・プレビュー用） */
   simulateMeetingNote(title: string): Note;
   simulateMeetingNoteDeletion(id: string): Promise<void>;
-  /** タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする */
-  toggleAutoRecordFromTray(): Promise<void>;
+  /**
+   * タスクトレイのメニューの「会議を検出したら自動で録音」を選んだことにする。`checked` は選んだ後のチェック。
+   * 本体はチェックを保存の後で更新するため、保存中は、保存値と同じ値を選ぶことがある。省略すると切り替える。
+   */
+  toggleAutoRecordFromTray(checked?: boolean): Promise<void>;
   requestOpenNote(request: OpenNoteRequest): void;
   requestOpenCompanionDetail(request: OpenCompanionDetailRequest): void;
   setCompanionWindow(payload: CompanionWindowPayload | null): void;
@@ -325,6 +334,21 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     ...DEFAULT_SETTINGS,
     ...options.settings,
   });
+  /** 自動録音の保存値の通し番号。保存値が変わるたびと、トレイで保存するたびに 1 つ進める（本体と同じ規則）。 */
+  let autoRecordRevision = 0;
+  /** 設定の保存値を入れ替え、自動録音の値が変わったときは通し番号を進める。 */
+  const store = (next: Settings) => {
+    if (next.autoRecordMeetings !== settings.autoRecordMeetings) autoRecordRevision += 1;
+    settings = next;
+  };
+  /** トレイの操作の回数。画面の保存の受付後に操作があれば、画面で変えた自動録音は適用しない（本体と同じ規則）。 */
+  let trayClicks = 0;
+  /** 保存を待っているトレイの操作で選んだ値（トレイのメニューのチェック） */
+  let trayChoice: boolean | null = null;
+  /** 受け付けた画面の保存が、書き込みを待っている間の Promise。終わるまで、トレイの保存は待つ。 */
+  let dialogWrite: Promise<void> | null = null;
+  /** 保存値と通し番号を、同じ時点の組にして返す。 */
+  const revised = (): RevisedSettings => ({ ...settings, autoRecordRevision });
   const keys: Record<Exclude<Provider, "custom">, boolean> = {
     openai: false,
     openrouter: false,
@@ -387,7 +411,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   /** 自動で更新したあと、次にウィンドウを開いたときに知らせるバージョン */
   let updatedNotice: string | null = null;
   const mainShownEvents = new Emitter<void>();
-  const settingsEvents = new Emitter<Settings>();
+  const settingsEvents = new Emitter<RevisedSettings>();
   /** プレビューで、索引に入っていることにするファイルの件数（フォルダごと） */
   const FOLDER_FILES = 12;
   let searchFolders: SearchFolderStatus[] = [];
@@ -758,9 +782,20 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
       breaks.delete(id);
     },
     async getSettings() {
-      return { ...settings };
+      return revised();
     },
     async saveSettings(next, autoRecordChanged = true) {
+      const accepted = trayClicks;
+      const waiting = options.beforeSettingsWrite?.();
+      if (waiting) {
+        dialogWrite = waiting.catch(() => undefined);
+        try {
+          await waiting;
+        } finally {
+          dialogWrite = null;
+        }
+      }
+      const applyAutoRecord = autoRecordChanged && accepted === trayClicks;
       const companionBefore = settings.companion;
       let normalizedUrl = "";
       let model = next.transcriptionModel.trim();
@@ -776,9 +811,9 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
             ? TRANSCRIPTION_MODEL
             : model || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL;
       }
-      settings = {
+      store({
         ...next,
-        autoRecordMeetings: autoRecordChanged ? next.autoRecordMeetings : settings.autoRecordMeetings,
+        autoRecordMeetings: applyAutoRecord ? next.autoRecordMeetings : settings.autoRecordMeetings,
         language: next.language.trim() || DEFAULT_SETTINGS.language,
         transcriptionBaseUrl: normalizedUrl,
         transcriptionModel: model,
@@ -786,7 +821,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         myName: next.myName.trim(),
         inputDeviceId: next.inputDeviceId?.trim() || null,
         companionModel: next.companionModel.trim() || DEFAULT_SETTINGS.companionModel,
-      };
+      });
       if (settings.companion !== companionBefore) publishSearchIndex();
       // 自動更新の切り替えは、すぐに効く（オフにしたら、待っている自動インストールをやめる）
       if (!settings.autoUpdate && update.ready) setUpdate({ ...update, ready: false });
@@ -797,9 +832,9 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
           throw "設定は保存しましたが、前のホスト用の OpenAI 互換 API のキーを削除できませんでした（資格情報ストアのエラー: 削除に失敗しました）。前のキーは新しいホストには送られません。もう一度「設定を保存」を押してください";
         }
         customKeyOrigin = null;
-        return { ...settings, deletedCustomKey: true };
+        return { ...revised(), deletedCustomKey: true };
       }
-      return { ...settings };
+      return revised();
     },
     async getApiKeyStatus() {
       return status();
@@ -1361,9 +1396,16 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
     },
     onMainShown: (cb) => mainShownEvents.on(() => cb()),
     onSettingsChanged: async (cb) => settingsEvents.on(cb),
-    async toggleAutoRecordFromTray() {
-      settings = { ...settings, autoRecordMeetings: !settings.autoRecordMeetings };
-      settingsEvents.emit({ ...settings });
+    async toggleAutoRecordFromTray(checked = !(trayChoice ?? settings.autoRecordMeetings)) {
+      const click = ++trayClicks;
+      trayChoice = checked;
+      if (dialogWrite) await dialogWrite;
+      // 後の操作があれば、この操作は保存しない。
+      if (click !== trayClicks) return;
+      trayChoice = null;
+      settings = { ...settings, autoRecordMeetings: checked };
+      autoRecordRevision += 1;
+      settingsEvents.emit(revised());
     },
     simulateUpdate(version, { notes, announce } = {}) {
       published = { version, notes: notes ?? null, publishedAt: now() };
