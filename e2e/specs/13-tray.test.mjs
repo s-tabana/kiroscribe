@@ -34,10 +34,14 @@ async function until(fn, { timeout = 15_000, message }) {
   }
 }
 
-/** 右クリックのメニューが出るまで待って、項目を返す。出なければ、画面のウィンドウの一覧を付けて失敗にする */
+/**
+ * 右クリックのメニューが出るまで待って、項目を返す。ほかのアプリのメニューが出たときは、閉じて右クリックし直す。
+ * 出なければ、画面のウィンドウの一覧を付けて失敗にする
+ */
 async function menuItems(pid) {
+  const onOtherMenu = () => clickTrayIcon(TOOLTIP, "right");
   try {
-    return await until(() => openMenu(pid), { timeout: 10_000, message: "右クリックのメニューが出る" });
+    return await until(() => openMenu(pid, { onOtherMenu }), { timeout: 10_000, message: "右クリックのメニューが出る" });
   } catch (error) {
     error.message += `\n--- 画面のウィンドウ ---\n${describeTopWindows()}`;
     throw error;
@@ -98,7 +102,7 @@ test(
     if (checkedAtFirst !== null) assert.equal(checkedAtFirst, true, "最初からチェックが外れている");
 
     // 「会議を検出したら自動で録音」を選ぶと、設定の「会議の自動検出」がオフになって保存される
-    assert.ok(chooseMenuItem(AUTO_RECORD), "メニューの項目を選べません");
+    assert.ok(chooseMenuItem(pid, AUTO_RECORD), "メニューの項目を選べません");
     await sleep(500);
     await openSettings(session);
     const check = await session.$(settingsCheck("会議を検出したら自動で録音・文字起こしする"));
@@ -111,7 +115,7 @@ test(
     if (checkedAfter !== null) assert.equal(checkedAfter, false, "メニューのチェックが外れていない");
 
     // 「Kiroscribe を終了」で終了し、通知領域のアイコンも消える
-    assert.ok(chooseMenuItem(QUIT));
+    assert.ok(chooseMenuItem(pid, QUIT));
     await until(() => !isAlive(pid), { timeout: 30_000, message: "アプリが終了する" });
     let remaining;
     try {

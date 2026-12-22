@@ -147,10 +147,13 @@ public static class KiroscribeMenu {
 }
 "@
 # 見えているポップアップのメニュー（#32768）を、Windows の API で直接読む（UI オートメーションでは項目が見えないことがある）。
-# 項目ごとに 名前・チェック・区切り線か・画面の位置 を返す。メニューが出ていなければ $null
+# 対象のプロセス（$targetPid）のメニューの項目ごとに 名前・チェック・区切り線か・画面の位置 を返す。出ていなければ $null。
+# ほかのプロセスのメニューは読まず、見つけたら $script:otherMenu を $true にする
 function Read-OpenMenu {
+  $script:otherMenu = $false
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $True_)) {
     if ($w.Current.ClassName -ne '#32768' -or -not (Is-Shown $w)) { continue }
+    if ($w.Current.ProcessId -ne $targetPid) { $script:otherMenu = $true; continue }
     $hwnd = [IntPtr]$w.Current.NativeWindowHandle
     $menu = [KiroscribeMenu]::SendMessage($hwnd, 0x01E1, [IntPtr]::Zero, [IntPtr]::Zero)  # MN_GETHMENU
     if ($menu -eq [IntPtr]::Zero) { continue }
@@ -280,18 +283,25 @@ Click-Element $icon ($env:KIROSCRIBE_TRAY_BUTTON -eq 'right')
 
 /**
  * プロセスが出しているメニュー（右クリックのメニュー）の項目。1 件は { name, checked }（checked は分からなければ null）。
- * メニューが出ていなければ null
+ * そのプロセスのメニューが出ていなければ null。
+ * ほかのプロセスのメニューだけが出ているときは、そのメニューを閉じて onOtherMenu を呼び、null を返す
  */
-export function openMenu(pid) {
+export function openMenu(pid, { onOtherMenu } = {}) {
   const out = trayScript(
     openMenu.name,
     `
 $items = Read-OpenMenu
-if ($null -eq $items) { 'null'; exit 0 }
+if ($null -eq $items) { if ($script:otherMenu) { 'other' } else { 'null' }; exit 0 }
 ConvertTo-Json -Compress -InputObject @($items | Where-Object { -not $_.separator } | ForEach-Object { [pscustomobject]@{ name = $_.name; checked = $_.checked } })
 `,
     { KIROSCRIBE_UIA_PID: String(pid) },
   );
+  if (out === "other") {
+    console.warn("ほかのプロセスのメニューを閉じます");
+    closeMenu();
+    onOtherMenu?.();
+    return null;
+  }
   return out === "null" ? null : JSON.parse(out);
 }
 
@@ -313,8 +323,8 @@ public static class KiroscribeKey {
   );
 }
 
-/** 出ているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
-export function chooseMenuItem(name) {
+/** プロセスが出しているメニューの項目 name を選ぶ（利用者と同じく、マウスでクリックする）。選べたら true */
+export function chooseMenuItem(pid, name) {
   const out = trayScript(
     chooseMenuItem.name,
     `
@@ -325,7 +335,7 @@ if ($null -eq $item) { 'missing'; exit 0 }
 [KiroscribeMouse]::Click($item.x, $item.y, $false)
 'chosen'
 `,
-    { KIROSCRIBE_MENU_ITEM: name },
+    { KIROSCRIBE_UIA_PID: String(pid), KIROSCRIBE_MENU_ITEM: name },
   );
   return out === "chosen";
 }
