@@ -1987,6 +1987,30 @@ mod tests {
         }
     }
 
+    /// 通知が続くフレームがあって会議の候補が変わらなくても、
+    /// 別のフレームの新しい時刻が期限を過ぎていれば、行を足す。
+    // [MTG-046][MTG-058]
+    #[test]
+    fn a_stale_new_notification_time_adds_a_row_while_the_candidate_stays() {
+        let two_frames = |first: i64, second: i64| {
+            let mut obs = meet_tab(first);
+            let mut frame = frames(&mut obs)[0].clone();
+            frame.frame_id = 1;
+            frame.notified_at_ms = second;
+            frames(&mut obs).push(frame);
+            obs
+        };
+        let at = 70_000;
+        let mut recorder = MeetingRecorder::default();
+        record_at(&mut recorder, at - POLL_MS, two_frames(at - POLL_MS, 0));
+        record_at(&mut recorder, at, two_frames(at, at - STALE_MS - 1));
+        let record = recorder.export("0.5.11", None);
+        assert_eq!(record.entries.len(), 2);
+        assert_eq!(record.entries[0].candidates.len(), 1);
+        assert_eq!(record.entries[1].candidates, record.entries[0].candidates);
+        assert_eq!(notified_times(&record.entries[0]), vec![at - POLL_MS, 0]);
+    }
+
     /// 調査間隔が 2,500 ミリ秒を超えた回は、通知の時刻だけの変化でも行を足して直前の調査時刻を残す。
     // [MTG-046][MTG-058]
     #[test]
