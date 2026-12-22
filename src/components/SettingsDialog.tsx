@@ -119,7 +119,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     setSavedSettings(stored);
   }, []);
   /** 接続先を切り替えても、編集中のモデル名を接続先ごとに保つ */
-  const modelDrafts = useRef<Partial<Record<TranscriptionProvider, string>>>({});
+  const modelDrafts = useRef<Partial<Record<TranscriptionProvider, { value: string; edited: boolean }>>>({});
 
   useEffect(() => {
     mounted.current = true;
@@ -163,15 +163,14 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
         rememberSavedSettings(next);
         const provider = next.transcriptionProvider;
         const draft = modelDrafts.current[provider];
-        const keepDraft = draft !== undefined &&
-          (before?.transcriptionProvider !== provider || draft !== before.transcriptionModel);
-        if (!keepDraft) modelDrafts.current[provider] = next.transcriptionModel;
+        const model = draft?.edited ? draft : { value: next.transcriptionModel, edited: false };
+        modelDrafts.current[provider] = model;
         const keepAuto = editedAuto.current;
         setSettings((shown) => {
           if (!shown || !before) return next;
           const merged = mergeSavedSettings(before, next, shown, keepAuto);
           if (!keepAuto) merged.autoRecordMeetings = next.autoRecordMeetings;
-          if (keepDraft && merged.transcriptionProvider === provider) merged.transcriptionModel = draft;
+          if (merged.transcriptionProvider === provider) merged.transcriptionModel = model.value;
           return merged;
         });
         setKeys((current) => refresh ? status : current ?? status);
@@ -233,11 +232,10 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const changeTranscriptionProvider = (next: TranscriptionProvider) => {
     setSettings((prev) => {
       if (!prev) return prev;
-      modelDrafts.current[prev.transcriptionProvider] = prev.transcriptionModel;
       return {
         ...prev,
         transcriptionProvider: next,
-        transcriptionModel: modelDrafts.current[next] ?? (
+        transcriptionModel: modelDrafts.current[next]?.value ?? (
           next === "openai" ? TRANSCRIPTION_MODEL : next === "openrouter" ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL : ""
         ),
       };
@@ -245,11 +243,9 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   };
 
   const updateTranscriptionModel = (value: string) => {
-    setSettings((prev) => {
-      if (!prev) return prev;
-      modelDrafts.current[prev.transcriptionProvider] = value;
-      return { ...prev, transcriptionModel: value };
-    });
+    if (!settings) return;
+    modelDrafts.current[settings.transcriptionProvider] = { value, edited: true };
+    update("transcriptionModel", value);
   };
 
   const reloadSavedState = async (applyAuto = false) => {
@@ -282,8 +278,8 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       const trayChanged = saved.current !== before;
       rememberSavedSettings(stored);
       const provider = settings.transcriptionProvider;
-      if ((modelDrafts.current[provider] ?? settings.transcriptionModel) === settings.transcriptionModel) {
-        modelDrafts.current[provider] = stored.transcriptionModel;
+      if ((modelDrafts.current[provider]?.value ?? settings.transcriptionModel) === settings.transcriptionModel) {
+        modelDrafts.current[provider] = { value: stored.transcriptionModel, edited: false };
       }
       setSettings((shown) => shown && mergeSavedSettings(settings, stored, shown, trayChanged));
       if (deletedCustomKey) setKeys((status) => (status ? { ...status, custom: false } : status));
