@@ -148,7 +148,7 @@ export interface Backend {
   getPopupState(): Promise<PopupPayload | null>;
   /** 回答を待つ残りミリ秒。確認が終了していれば null */
   getRecordingCheckRemaining(noteId: string, deadline: number): Promise<number | null>;
-  onPopupUpdate(cb: (payload: PopupPayload) => void): Unsubscribe;
+  onPopupUpdate(cb: (payload: PopupPayload) => void, onReady?: () => void): Unsubscribe;
   closePopup(): Promise<void>;
   openNoteFromPopup(noteId: string, enhance: boolean): Promise<void>;
   openSettingsFromPopup(): Promise<void>;
@@ -210,14 +210,14 @@ export interface Backend {
   checkForUpdate(): Promise<UpdateStatus>;
   /** インストールする（まだならダウンロードしてから）。成功するとアプリが終了して起動し直される。進み具合は onUpdateStatus */
   installUpdate(): Promise<void>;
-  onUpdateStatus(cb: (status: UpdateStatus) => void): Unsubscribe;
+  onUpdateStatus(cb: (status: UpdateStatus) => void, onReady?: () => void): Unsubscribe;
   /**
    * 自動で更新したあと、ウィンドウを表示しているときに 1 回だけ、更新後のバージョンを返す。
    * 知らせるものがない・ウィンドウを閉じている間は null
    */
   takeUpdateNotice(): Promise<string | null>;
   /** 閉じていたメインウィンドウが表示された */
-  onMainShown(cb: () => void): Unsubscribe;
+  onMainShown(cb: () => void, onReady?: () => void): Unsubscribe;
   /** 設定が、設定画面の外（タスクトレイのメニュー）で変わった。保存後の設定と、自動録音の通し番号が渡る */
   onSettingsChanged(cb: (settings: RevisedSettings) => void): Promise<Unsubscribe>;
 }
@@ -507,7 +507,7 @@ export function createTauriBackend(): Backend {
     onOpenSettings: (cb) => subscribe("open-settings", () => cb()),
     getPopupState: () => invoke("get_popup_state"),
     getRecordingCheckRemaining: (noteId, deadline) => invoke("get_recording_check_remaining", { noteId, deadline }),
-    onPopupUpdate: (cb) => subscribe("meeting-popup", cb),
+    onPopupUpdate: (cb, onReady) => subscribe("meeting-popup", cb, onReady),
     closePopup: () => invoke("close_popup"),
     openNoteFromPopup: (noteId, enhance) => invoke("open_note_from_popup", { noteId, enhance }),
     openSettingsFromPopup: () => invoke("open_settings_from_popup"),
@@ -537,9 +537,9 @@ export function createTauriBackend(): Backend {
     getUpdateStatus: () => invoke("get_update_status"),
     checkForUpdate: () => invoke("check_for_update"),
     installUpdate: () => invoke("install_update"),
-    onUpdateStatus: (cb) => subscribe("update-status", cb),
+    onUpdateStatus: (cb, onReady) => subscribe("update-status", cb, onReady),
     takeUpdateNotice: () => invoke("take_update_notice"),
-    onMainShown: (cb) => subscribe("main-shown", () => cb()),
+    onMainShown: (cb, onReady) => subscribe("main-shown", () => cb(), onReady),
     onSettingsChanged: (cb) => subscribeAsync("settings-changed", cb),
   };
 }

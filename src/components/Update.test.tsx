@@ -6,6 +6,7 @@ import { MeetingPopup } from "./MeetingPopup";
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext, type Backend } from "../lib/backend";
 import { createMemoryBackend, type UpdateDownloadContext } from "../lib/memoryBackend";
+import type { UpdateStatus } from "../lib/types";
 import {
   createStreamController,
   createUpdateDownloadController,
@@ -48,6 +49,21 @@ const UPDATE_TEXT = /^新しいバージョン\s/;
 
 function renderWith(backend: Backend, ui: React.ReactElement) {
   render(<BackendContext.Provider value={backend}>{ui}</BackendContext.Provider>);
+}
+
+/** 購読の登録が `finish` を呼ぶまで済まない購読にする。登録が済む前のイベントは届かない */
+function holdRegistration<T>(subscribe: (cb: (value: T) => void) => () => void) {
+  let complete = () => undefined as void;
+  const held = (cb: (value: T) => void, onReady?: () => void) => {
+    let registered = false;
+    const off = subscribe((value) => registered && cb(value));
+    complete = () => {
+      registered = true;
+      onReady?.();
+    };
+    return off;
+  };
+  return { held, finish: () => act(async () => complete()) };
 }
 
 async function about() {
@@ -271,6 +287,39 @@ describe("サイドバーの更新の知らせ（自動更新がオフ＝既定�
     );
   });
 
+  it("[UPD-004][UPD-031] 購読の登録が済むまでに状態が変わっても、登録が済んだら最新の状態を表示する", async () => {
+    const backend = updateBackend();
+    const registration = holdRegistration(backend.onUpdateStatus.bind(backend));
+    vi.spyOn(backend, "onUpdateStatus").mockImplementation(registration.held);
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    act(() => backend.simulateUpdate("0.3.0", { announce: true }));
+    expect(screen.queryByRole("region", { name: "アプリの更新" })).not.toBeInTheDocument();
+
+    await registration.finish();
+    expect(await screen.findByRole("region", { name: "アプリの更新" })).toHaveTextContent(
+      "新しいバージョン 0.3.0 があります",
+    );
+  });
+
+  it("[UPD-031] 登録が済んでからの読み直しの応答より先に届いた通知を、古い状態で上書きしない", async () => {
+    const backend = updateBackend();
+    const registration = holdRegistration(backend.onUpdateStatus.bind(backend));
+    vi.spyOn(backend, "onUpdateStatus").mockImplementation(registration.held);
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    const old = await backend.getUpdateStatus();
+    let respond!: (status: UpdateStatus) => void;
+    const pending = new Promise<UpdateStatus>((resolve) => (respond = resolve));
+    const read = vi.spyOn(backend, "getUpdateStatus").mockReturnValueOnce(pending);
+
+    await registration.finish();
+    expect(read).toHaveBeenCalledOnce();
+    act(() => backend.simulateUpdate("0.3.0", { announce: true }));
+    await act(async () => respond(old));
+    expect(screen.getByRole("region", { name: "アプリの更新" })).toHaveTextContent("新しいバージョン 0.3.0 があります");
+  });
+
   it("[POP-013] 会議検出のポップアップには出さない", async () => {
     const backend = updateBackend();
     backend.simulateUpdate("0.3.0", { announce: true });
@@ -433,6 +482,52 @@ describe("自動更新がオンのとき", () => {
     first.unmount();
     renderWith(backend, <App />);
     await screen.findByDisplayValue("プロダクト定例");
+    expect(screen.queryByRole("status", { name: "更新の完了" })).not.toBeInTheDocument();
+  });
+
+  it("[UPD-025] 購読の登録が済む前にウィンドウを表示しても、更新の知らせを 1 回だけ出す", async () => {
+    const user = userEvent.setup();
+    const backend = autoUpdateBackend();
+    backend.simulateUpdate("0.3.0", { announce: true });
+    await waitFor(async () => expect((await backend.getUpdateStatus()).ready).toBe(true));
+    backend.setWindowVisible(false);
+    const registration = holdRegistration(backend.onMainShown.bind(backend));
+    vi.spyOn(backend, "onMainShown").mockImplementation(registration.held);
+    const take = vi.spyOn(backend, "takeUpdateNotice");
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    expect(take).toHaveBeenCalledOnce();
+
+    act(() => backend.setWindowVisible(true));
+    expect(screen.queryByRole("status", { name: "更新の完了" })).not.toBeInTheDocument();
+    await registration.finish();
+    const notice = await screen.findByRole("status", { name: "更新の完了" });
+    expect(notice).toHaveTextContent("バージョン 0.3.0 に更新しました");
+
+    await user.click(within(notice).getByRole("button", { name: "更新の知らせを閉じる" }));
+    act(() => backend.setWindowVisible(false));
+    await act(async () => backend.setWindowVisible(true));
+    expect(screen.queryByRole("status", { name: "更新の完了" })).not.toBeInTheDocument();
+  });
+
+  it("[UPD-025] 出ている更新の知らせは、登録が済んでから読み直しても残り、閉じた後は出ない", async () => {
+    const user = userEvent.setup();
+    const backend = autoUpdateBackend();
+    backend.simulateUpdate("0.3.0", { announce: true });
+    await waitFor(async () => expect((await backend.getUpdateStatus()).ready).toBe(true));
+    backend.setWindowVisible(false);
+    backend.setWindowVisible(true);
+    const registration = holdRegistration(backend.onMainShown.bind(backend));
+    vi.spyOn(backend, "onMainShown").mockImplementation(registration.held);
+    const take = vi.spyOn(backend, "takeUpdateNotice");
+    renderWith(backend, <App />);
+    const notice = await screen.findByRole("status", { name: "更新の完了" });
+
+    await registration.finish();
+    expect(take).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("status", { name: "更新の完了" })).toBe(notice);
+
+    await user.click(within(notice).getByRole("button", { name: "更新の知らせを閉じる" }));
     expect(screen.queryByRole("status", { name: "更新の完了" })).not.toBeInTheDocument();
   });
 
