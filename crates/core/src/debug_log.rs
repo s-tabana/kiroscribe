@@ -1780,6 +1780,34 @@ mod tests {
         assert_eq!(after["captureSessions"]["sessions"][0]["name"], "other");
     }
 
+    /// 通知の時刻を除いても、同じフレームのほかの欄の変化は、残った形の変化になる。
+    // [LOG-005][LOG-009]
+    #[test]
+    fn stable_fields_keep_browser_frame_fields() {
+        let fields = json!({
+            "browser": {
+                "processes": [{
+                    "tabs": [{ "frames": [{
+                        "host": "meet.google.com",
+                        "micCount": 1,
+                        "connectionCount": 1,
+                        "notifiedAtMs": 1
+                    }] }]
+                }]
+            }
+        });
+        let before = stable_fields(&fields);
+        for (key, value) in [
+            ("host", json!("teams.microsoft.com")),
+            ("micCount", json!(2)),
+            ("connectionCount", json!(0)),
+        ] {
+            let mut changed = fields.clone();
+            changed["browser"]["processes"][0]["tabs"][0]["frames"][0][key] = value;
+            assert_ne!(stable_fields(&changed), before, "{key}");
+        }
+    }
+
     /// 録音開始の失敗は、操作と OS の番号だけを残し、装置のパスは残さない。
     // [LOG-006][LOG-009]
     #[test]
@@ -2308,6 +2336,34 @@ mod tests {
         assert!(log.record_panic_at(now, event));
         let text = std::fs::read_to_string(dir.path().join("kiroscribe-20261210.log")).unwrap();
         assert_eq!(text.lines().count(), 2);
+    }
+
+    // [LOG-013]
+    #[test]
+    fn record_panic_writes_the_panic_line_at_the_current_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DebugLog::open(dir.path()).unwrap();
+
+        let before = now_ms();
+        assert!(log.record_panic(LogEvent::AppPanic {
+            origin: PanicOrigin::App,
+            file: None,
+            line: None,
+            col: None,
+            thread: PanicThreadKind::Main,
+            active_work: Vec::new(),
+        }));
+        let after = now_ms();
+
+        let files = log.files();
+        assert_eq!(files.len(), 1);
+        let entries = lines(&files[0]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event, "app.panic");
+        let written = DateTime::parse_from_rfc3339(&entries[0].at)
+            .unwrap()
+            .timestamp_millis();
+        assert!((before..=after).contains(&written), "{written}");
     }
 
     // [SEC-014][LOG-009]

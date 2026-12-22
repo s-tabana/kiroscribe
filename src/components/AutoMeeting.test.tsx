@@ -111,23 +111,30 @@ describe("会議検出のポップアップ", () => {
   });
 
   it("[POP-014][REC-025] 会議が終わったかを聞き、「止める」で止めて保存する。止めるまでの残り時間を表示する", async () => {
-    const user = userEvent.setup();
-    const backend = await meetingBackend();
-    const note = backend.simulateMeetingNote("対面の打ち合わせ");
-    await backend.startRecording(note.id);
-    const deadline = Date.now() + 118_000;
-    backend.setPopup({ kind: "confirmEnd", app: "Kiroscribe", noteId: note.id, title: note.title, deadline });
-    renderWith(backend, <MeetingPopup />);
-    const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
-    expect(within(popup).getByText("会議は終わりましたか？")).toBeInTheDocument();
-    expect(within(popup).getByText("Kiroscribe")).toBeInTheDocument();
-    expect(await within(popup).findByRole("timer")).toHaveTextContent(/^1:5[78]$/);
-    expect(within(popup).getByText(/後に止めて保存します/)).toBeInTheDocument();
+    vi.useFakeTimers();
+    try {
+      const backend = await meetingBackend();
+      const note = backend.simulateMeetingNote("対面の打ち合わせ");
+      await backend.startRecording(note.id);
+      const deadline = Date.now() + 118_000;
+      backend.setPopup({ kind: "confirmEnd", app: "Kiroscribe", noteId: note.id, title: note.title, deadline });
+      await act(async () => renderWith(backend, <MeetingPopup />));
+      const popup = screen.getByRole("alertdialog", { name: "会議の自動録音" });
+      expect(within(popup).getByText("会議は終わりましたか？")).toBeInTheDocument();
+      expect(within(popup).getByText("Kiroscribe")).toBeInTheDocument();
+      expect(within(popup).getByRole("timer")).toHaveTextContent("1:58");
+      expect(within(popup).getByText(/後に止めて保存します/)).toBeInTheDocument();
 
-    await user.click(within(popup).getByRole("button", { name: "止める" }));
-    expect(await within(popup).findByText(/録音を停止しました。「対面の打ち合わせ」に保存しています。/)).toBeInTheDocument();
-    expect(backend.recordingCheckAnswers).toEqual([{ noteId: note.id, deadline, keep: false }]);
-    expect((await backend.getRecordingStatus()).state).toBe("idle");
+      await act(async () => {
+        within(popup).getByRole("button", { name: "止める" }).click();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(within(popup).getByText(/録音を停止しました。「対面の打ち合わせ」に保存しています。/)).toBeInTheDocument();
+      expect(backend.recordingCheckAnswers).toEqual([{ noteId: note.id, deadline, keep: false }]);
+      expect((await backend.getRecordingStatus()).state).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("[POP-014][REC-025] 「続ける」と答えたら、録音を止めない", async () => {
