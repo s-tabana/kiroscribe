@@ -1377,7 +1377,7 @@ proptest! {
             kind: ErrorKind::Api,
             service: Some(ServiceName::Openai),
             status: Some(429),
-            sqlite_code: None,
+            sqlite_code: Some(13),
             io_kind: Some(IoErrorKind::TimedOut),
             os_error: Some(10060),
             audio_op: Some(AudioOp::OpenMic),
