@@ -238,6 +238,7 @@ export function trayIcons(name) {
 $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME
 if ($icons.Count -eq 0) { Open-Overflow; $icons = Find-TrayIcons $env:KIROSCRIBE_TRAY_NAME }
 $tray = @(); if ($icons.Count -eq 0) { $tray = Describe-Tray }
+$icons = @($icons) + @($icons)
 $found = @()
 if ($icons.Count -ge 2) {
   foreach ($e in $icons) {
