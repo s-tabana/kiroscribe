@@ -44,6 +44,14 @@ async function menuItems(pid) {
   }
 }
 
+/** アイコンの数が 1 でないときに、調べるための内訳 */
+function describeIcons({ count, tray, found = [] }) {
+  const details = count === 0
+    ? ["通知領域にあるもの:", ...tray]
+    : ["見つかった要素:", ...found.map((icon) => `種類 ${icon.type} / クラス名 ${icon.className} / 位置 ${icon.position}`)];
+  return [`見つかった数: ${count}`, ...details].join("\n");
+}
+
 const isMinimized = (session) =>
   session.executeAsync(`() => window.__TAURI_INTERNALS__.invoke("plugin:window|is_minimized", { label: "main" })`);
 
@@ -58,7 +66,7 @@ test(
     ctx.work.closeWindow("main");
     await session.waitUntil(async () => !(await ctx.app.isMainVisible()), { message: "メインウィンドウが隠れる" });
     const tray = trayIcons(TOOLTIP);
-    assert.equal(tray.count, 1, `通知領域にアイコンが見つかりません。通知領域にあるもの:\n${tray.tray.join("\n")}`);
+    assert.equal(tray.count, 1, `通知領域のアイコンが 1 つではありません。\n${describeIcons(tray)}`);
 
     // 左クリックで、メインウィンドウが出る
     assert.ok(clickTrayIcon(TOOLTIP, "left"), "アイコンをクリックできません");
@@ -75,7 +83,8 @@ test(
     await session.waitUntil(async () => !(await ctx.app.isMainVisible()), { message: "メインウィンドウが隠れる" });
     await ctx.launchSecondInstance();
     await session.waitUntil(() => ctx.app.isMainVisible(), { message: "もう一度起動すると、メインウィンドウが出る" });
-    assert.equal(trayIcons(TOOLTIP).count, 1, "もう一度起動したら、アイコンが 2 つになった");
+    const relaunched = trayIcons(TOOLTIP);
+    assert.equal(relaunched.count, 1, `もう一度起動したら、アイコンが 1 つではなくなった。\n${describeIcons(relaunched)}`);
 
     // 右クリックで、メニューが出る（「会議を検出したら自動で録音」はチェック付き）
     assert.ok(clickTrayIcon(TOOLTIP, "right"));
