@@ -1566,7 +1566,7 @@ mod tests {
             mic_in_use: vec![],
             verdict: Verdict::NoMicUse,
             app: None,
-            phase: "idle",
+            phase: crate::meetings::PhaseName::Idle,
             phase_app: None,
             confirming_ms: None,
             store: Some(&current),

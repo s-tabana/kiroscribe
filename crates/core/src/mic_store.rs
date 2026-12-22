@@ -541,12 +541,7 @@ pub fn location(id: &str) -> LocationKind {
         };
     }
     if let Some(installed) = install_location(id) {
-        return match installed {
-            "WindowsApps" => LocationKind::WindowsApps,
-            "ProgramFilesX86" => LocationKind::ProgramFilesX86,
-            "ProgramFiles" => LocationKind::ProgramFiles,
-            _ => LocationKind::Other,
-        };
+        return installed;
     }
     if lower.contains("\\appdata\\local\\") {
         LocationKind::AppDataLocal

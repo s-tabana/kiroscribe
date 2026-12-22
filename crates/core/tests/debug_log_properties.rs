@@ -44,7 +44,9 @@ use kiroscribe_core::meeting_record::{
     MeetingRecord, RecordEntry, RecordedCandidate, RecordedCapture, RecordedCaptureSession,
     RecordedMicUser, RecordedMicrophone, RecordedSignals, RecordedSlack, FORMAT,
 };
-use kiroscribe_core::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, Verdict};
+use kiroscribe_core::meetings::{
+    safe_app_name, safe_recorded_app_name, MeetingApp, PhaseName, Verdict,
+};
 use kiroscribe_core::mic_store::{
     capture_report, location, safe_capture_name, safe_recorded_capture_name, CaptureSample,
     ChangedMic, LocationKind, MicEntry, MicStore,
@@ -984,7 +986,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_a),
             store: Some(&store),
@@ -1040,7 +1042,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_b),
             store: Some(&store),
@@ -1063,7 +1065,7 @@ proptest! {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
             app: Some(MeetingApp::Zoom),
-            phase: "confirming",
+            phase: PhaseName::Confirming,
             phase_app: Some(MeetingApp::Zoom),
             confirming_ms: Some(confirming_a),
             store: Some(&store),
@@ -1428,7 +1430,7 @@ proptest! {
             mic_in_use: vec![installed_entry_name.as_str().into()],
             verdict: Verdict::BrowserTab,
             app: Some(app),
-            phase: "active",
+            phase: PhaseName::Active,
             phase_app: Some(app),
             confirming_ms: Some(2_000),
             store: Some(&store),

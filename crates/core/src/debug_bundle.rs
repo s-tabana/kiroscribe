@@ -1038,7 +1038,7 @@ mod tests {
     #[test]
     fn installed_app_names_survive_v2_log_and_bundle_without_leaking_user_paths() {
         use crate::debug_log::{DebugLog, LogEvent, MeetingCheckFields};
-        use crate::meetings::{diagnose, CaptureSignal};
+        use crate::meetings::{diagnose, CaptureSignal, PhaseName};
         use crate::mic_store::{capture_report, CaptureSample, MicChanges, MicEntry, MicStore};
 
         let store = MicStore {
@@ -1134,7 +1134,7 @@ mod tests {
             mic_in_use: diag.mic_in_use,
             verdict: diag.verdict,
             app: diag.app,
-            phase: "idle",
+            phase: PhaseName::Idle,
             phase_app: None,
             confirming_ms: None,
             store: Some(&store),

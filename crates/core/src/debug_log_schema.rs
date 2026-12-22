@@ -15,7 +15,9 @@ use crate::debug_log::{
 };
 use crate::error::{AudioErrorKind, AudioOp, ErrorDiagnostic, ErrorKind, IoErrorKind, ServiceName};
 use crate::log_submit::{is_submission_id, SubmitFailureKind};
-use crate::meetings::{safe_app_name, safe_recorded_app_name, MeetingApp, SafeAppName, Verdict};
+use crate::meetings::{
+    safe_app_name, safe_recorded_app_name, MeetingApp, PhaseName, SafeAppName, Verdict,
+};
 use crate::mic_store::{
     safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, LocationKind,
     MicConsent, MicStore, NameKind, UsageLog,
@@ -941,7 +943,7 @@ pub struct MeetingCheckFields<'a> {
     pub mic_in_use: Vec<SafeAppName>,
     pub verdict: Verdict,
     pub app: Option<MeetingApp>,
-    pub phase: &'static str,
+    pub phase: PhaseName,
     pub phase_app: Option<MeetingApp>,
     pub confirming_ms: Option<i64>,
     pub store: Option<&'a MicStore>,
@@ -1001,17 +1003,12 @@ impl MeetingCheckFields<'_> {
             capture: self.capture,
         });
         let browser = self.browser.map(sanitize_browser_view);
-        let phase = if matches!(self.phase, "idle" | "confirming" | "active" | "fading") {
-            self.phase
-        } else {
-            "idle"
-        };
         let mut fields = json!({
             "micInUse": mic_in_use,
             "verdict": self.verdict,
             "why": self.verdict.describe(),
             "app": self.app,
-            "phase": phase,
+            "phase": self.phase,
             "phaseApp": self.phase_app,
             "changed": self.changed,
         });
@@ -3153,11 +3150,7 @@ fn validate_meeting_check_fields(
         }
     }
     copy_opt_typed::<MeetingApp>(raw, out, "app");
-    if let Some(phase) = raw.get("phase").and_then(Value::as_str) {
-        if matches!(phase, "idle" | "confirming" | "active" | "fading") {
-            out.insert("phase".into(), Value::String(phase.to_string()));
-        }
-    }
+    copy_typed::<PhaseName>(raw, out, "phase");
     copy_opt_typed::<MeetingApp>(raw, out, "phaseApp");
     copy_i64(raw, out, "confirmingMs");
     copy_bool(raw, out, "changed");
@@ -4193,7 +4186,7 @@ mod tests {
             ],
             verdict: Verdict::NoMeetingApp,
             app: None,
-            phase: "idle",
+            phase: PhaseName::Idle,
             phase_app: None,
             confirming_ms: None,
             store: None,
@@ -4323,7 +4316,7 @@ mod tests {
             mic_in_use: vec![SafeAppName::from_raw("discord.exe")],
             verdict: Verdict::CaptureSession,
             app: Some(MeetingApp::Discord),
-            phase: "active",
+            phase: PhaseName::Active,
             phase_app: Some(MeetingApp::Discord),
             confirming_ms: Some(2_000),
             store: Some(&store),
@@ -4819,7 +4812,7 @@ mod tests {
             meeting_check.phase = phase.name();
             meeting_check.phase_app = phase.app();
             let payload = meeting_check.prepare();
-            assert_eq!(payload.fields()["phase"], phase.name());
+            assert_eq!(payload.fields()["phase"], json!(phase.name()));
             samples.push(LogEvent::MeetingCheck(payload));
         }
 
@@ -4873,7 +4866,7 @@ mod tests {
                 mic_in_use: vec![],
                 verdict: Verdict::NoMicUse,
                 app: None,
-                phase: "idle",
+                phase: PhaseName::Idle,
                 phase_app: None,
                 confirming_ms: None,
                 store: None,
