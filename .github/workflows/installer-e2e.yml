@@ -91,3 +91,49 @@ jobs:
           path: e2e/artifacts/
           if-no-files-found: ignore
           retention-days: 14
+
+  session-probe:
+    name: Windows の別ユーザーのセッション確認
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: 同じ端末へのリモート デスクトップ接続
+        shell: pwsh
+        run: |
+          $user = 'KiroProbe'
+          $password = 'Aa1!' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+          Write-Host "::add-mask::$password"
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $deny = Get-ItemPropertyValue $key fDenyTSConnections
+          $rdp = Join-Path $env:RUNNER_TEMP probe.rdp
+          New-LocalUser $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          try {
+            Add-LocalGroupMember 'Remote Desktop Users' $user
+            Set-ItemProperty $key fDenyTSConnections 0
+            Start-Service TermService
+            cmdkey /generic:TERMSRV/127.0.0.2 "/user:$env:COMPUTERNAME\$user" "/pass:$password" | Out-Null
+            @('full address:s:127.0.0.2', 'authentication level:i:0', 'prompt for credentials:i:0', 'redirectclipboard:i:0') | Set-Content $rdp -Encoding Unicode
+            query session
+            $client = Start-Process mstsc.exe $rdp -PassThru
+            for ($i=0; $i -lt 30; $i++) {
+              Start-Sleep 2
+              $sessions = query session
+              if ($sessions -match 'KiroProbe\s+(\d+)\s+Active') { break }
+            }
+            $sessions
+            if ("$sessions" -match 'KiroProbe\s+(\d+)\s+Active') {
+              $sid = $Matches[1]
+              Write-Host "Active session $sid"
+              logoff $sid
+            } else {
+              Write-Host "No active session. Client exited: $($client.HasExited)"
+              Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue | Format-Table
+              Get-WinEvent -LogName Microsoft-Windows-TerminalServices-RDPClient/Operational -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List Id, Message
+            }
+          } finally {
+            if ($client -and !$client.HasExited) { $client.Kill() }
+            cmdkey /delete:TERMSRV/127.0.0.2
+            Set-ItemProperty $key fDenyTSConnections $deny
+            Remove-LocalUser $user
+            Remove-Item $rdp -ErrorAction SilentlyContinue
+          }
