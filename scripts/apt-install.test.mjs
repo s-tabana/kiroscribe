@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,19 +12,18 @@ const options = {
 };
 
 function run(t, scenario, ...args) {
-  const root = join(process.cwd(), ".orca-tmp");
-  mkdirSync(root, { recursive: true });
-  const dir = mkdtempSync(join(root, "apt-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "kiroscribe-apt-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   function mock(name, body) {
     writeFileSync(join(dir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
   }
   mock("sudo", 'exec "$@"');
-  mock("dpkg", 'echo "dpkg $*" >> calls');
+  mock("dpkg", 'echo "dpkg $*" >> calls\n[[ $scenario != unmet ]]');
   mock("apt-get", `
 echo "$*" >> calls
+if [[ $1 == -o ]]; then shift 2; fi
 case "$scenario:$1" in
-  once:install) if [[ ! -f stopped ]]; then touch stopped; exec sleep 10; fi ;;
+  once:install|unmet:install) if [[ ! -f stopped ]]; then touch stopped; exec sleep 10; fi ;;
   always:install) exec sleep 10 ;;
   error:install) exit 100 ;;
   legacy:install) if [[ $4 == webkitgtk-webdriver ]]; then exit 100; fi ;;
@@ -41,7 +41,7 @@ esac`);
   return { ...result, calls };
 }
 
-const install = "install -y --no-install-recommends";
+const install = "-o Dpkg::Use-Pty=0 install -y --no-install-recommends";
 const first = ["update", `${install} libssl-dev`];
 const retry = ["dpkg --configure -a", ...first];
 
@@ -49,6 +49,13 @@ test("初回の時間切れ後に dpkg の設定を完了して再試行する",
   const result = run(t, "once");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.calls, [...first, ...retry]);
+});
+
+test("dpkg の設定が失敗した場合は依存関係を補ってから再試行する", options, (t) => {
+  const result = run(t, "unmet");
+  assert.equal(result.status, 0, result.stderr);
+  const fix = "-o Dpkg::Use-Pty=0 install -f -y --no-install-recommends";
+  assert.deepEqual(result.calls, [...first, "dpkg --configure -a", fix, ...first]);
 });
 
 test("3 回とも時間切れなら対象を表示して失敗する", options, (t) => {

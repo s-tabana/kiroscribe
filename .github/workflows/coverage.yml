@@ -101,6 +101,11 @@ jobs:
         timeout-minutes: 1
         run: npm run lint
 
+      # Linux の GNU timeout と Bash を使うため、このジョブで実行する（ci.yml の Windows のジョブでは省かれる）
+      - name: パッケージ導入の再試行のテスト
+        timeout-minutes: 1
+        run: node --test scripts/apt-install.test.mjs
+
       # 対象は src/ のうち、テストのファイルを除いたもの（指定は package.json の test:web:coverage）
       # （shell: bash と明示しているのは、テストが失敗したときに、tee へのパイプで失敗が隠れないようにするため）
       - name: 網羅率の計測
