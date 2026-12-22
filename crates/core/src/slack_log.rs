@@ -7233,6 +7233,31 @@ mod tests {
     }
 
     // [MTG-050]
+    /// 起動より後の参加の行があれば、ログの分割の前に会議を開始する。
+    /// 起動と同じ時刻か前の参加の行では開始せず、分割の後の参加の行で開始する。
+    #[test]
+    fn a_join_after_the_split_is_used_when_the_first_join_is_not_after_the_launch() {
+        for (launch, started) in [(3, 8), (4, 26), (5, 26)] {
+            let mut s = Installs::running(&[]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.running = [REGULAR_EXE, STORE_EXE]
+                .map(|exe| (Some(exe), Some(launch)))
+                .to_vec();
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 4), ("huddleState STARTED,", 6)],
+            );
+            s.to(12);
+            s.write(STORE, &[]);
+            s.to(20);
+            s.write(REGULAR, &[("sh_room_join,", 20)]);
+            s.to(60);
+            assert_eq!(s.events, [(started, true)], "launch={launch}");
+        }
+    }
+
+    // [MTG-050]
     /// ほかの人の退出の後に Kiroscribe を再起動し、マイクを使って参加しても、次の参加の行を使う。
     #[test]
     fn a_join_after_a_leave_is_used_while_the_mic_is_on() {
@@ -7744,6 +7769,32 @@ mod tests {
             s.write(REGULAR, &[("sh_room_leave,", 40)]);
             s.to(100);
             assert_eq!(s.events, [(4, true), (60, false)], "unused={unused}");
+        }
+    }
+
+    // [MTG-049]
+    /// パスを読めないプロセスの動作中に使っていない古い Store 版のログは、Slack の終了後に、ログがある根拠にしない。
+    #[test]
+    fn an_old_log_unused_while_the_path_is_unreadable_is_not_evidence_after_slack_exits() {
+        for unused in [false, true] {
+            let mut s = Installs::running(&[]);
+            s.running = vec![(None, Some(-100))];
+            if unused {
+                s.write(STORE, &[("huddleState NOT_STARTED,", -90)]);
+                make_old(&s, STORE);
+            }
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", -80)]);
+            s.to(10);
+            assert_eq!(regular_state(&s).used, Some(true), "unused={unused}");
+            s.running.clear();
+            let path = s.path(REGULAR);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(100);
+            s.mic = true;
+            s.to(120);
+            s.mic = false;
+            s.to(200);
+            assert_eq!(s.events, [(106, true), (140, false)], "unused={unused}");
         }
     }
 
