@@ -504,6 +504,11 @@ impl ReferenceStateMachine for Model {
                     s.readable_since.get_or_insert(s.elapsed);
                 }
             }
+            // MTG-050。本人が未参加でも、追記先のログに参加と状態が残っていれば、
+            // 他者の参加が最後の退出より後の行になる。
+            PeerJoinWithoutState if record.join.is_some() && record.has_state() => {
+                record.peer_left = false;
+            }
             Rotate => {
                 record.rotate();
             }
@@ -2091,6 +2096,61 @@ fn restore_and_retest_mic_with_stale_shared_join() {
         RestartKiroscribe,
         PeerLeave,
         TestMic,
+        Join,
+        Wait,
+    ]);
+}
+
+// MTG-050。他者の退出の後に状態の行の無い参加が追記されたら、古い共有参加はマイクの確認から
+// 4秒で開始が確定する。
+#[test]
+fn peer_join_without_state_after_peer_leave_confirms_stale_shared_join() {
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        PeerLeave,
+        PeerJoinWithoutState,
+        TestMic,
+        Join,
+        Wait,
+    ]);
+}
+
+// 同じ状況でも、4秒の確定前までは連続したマイク確認を生成・再生できる。
+#[test]
+fn retest_mic_after_peer_join_without_state_following_peer_leave() {
+    replay_generated(&[
+        Hide,
+        Join,
+        Restore,
+        Leave,
+        Hide,
+        RestartKiroscribe,
+        PeerLeave,
+        PeerJoinWithoutState,
+        TestMic,
+        TestMic,
+    ]);
+}
+
+// MTG-050。専用ログに他者の退出と状態の行の無い他者の参加が残る場合は、
+// 復帰直後のマイクの確認から4秒で開始が確定する。
+#[test]
+fn restored_store_log_with_peer_join_after_peer_leave_confirms_from_mic_test() {
+    replay_generated(&[
+        Join,
+        Hide,
+        Leave,
+        Restore,
+        PeerLeave,
+        PeerJoinWithoutState,
+        Hide,
+        RestartKiroscribe,
+        RestoreAndTestMic,
         Join,
         Wait,
     ]);

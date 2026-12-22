@@ -3,6 +3,7 @@
 //! スキーマのバージョンは `PRAGMA user_version` で管理し、起動時に未適用のマイグレーションを順に流す。
 
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use rusqlite::Connection;
 
@@ -76,6 +77,9 @@ const MIGRATIONS: &[&str] = &[
 /// アプリのデータベース。`rusqlite::Connection` は `Sync` ではないため、呼び出し側で `Mutex` に包む。
 pub struct Database {
     conn: Connection,
+    /// 自動録音の保存値の通し番号。保存値が変わるたびと、トレイで保存するたびに 1 つ進める。起動の間だけ有効で、保存しない。
+    /// 値と同じ排他（呼び出し側の `Mutex`）の中で読み書きする（`settings.rs`）。
+    pub(crate) auto_record_revision: AtomicU64,
 }
 
 impl Database {
@@ -94,7 +98,7 @@ impl Database {
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(Self { conn })
+        Ok(Self::with_connection(conn))
     }
 
     /// テスト用のインメモリデータベース。
@@ -104,9 +108,13 @@ impl Database {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let mut db = Self { conn };
+        let mut db = Self::with_connection(conn);
         db.migrate()?;
         Ok(db)
+    }
+
+    fn with_connection(conn: Connection) -> Self {
+        Self { conn, auto_record_revision: AtomicU64::new(0) }
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -164,7 +172,7 @@ mod tests {
             conn.execute_batch(migration).unwrap();
         }
         conn.pragma_update(None, "user_version", 2).unwrap();
-        let old = Database { conn };
+        let old = Database::with_connection(conn);
         let note = old.create_note().unwrap();
         let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
         drop(old);

@@ -673,16 +673,16 @@ mod tests {
         // AUDCLNT_E_DEVICE_IN_USE（0x8889000A）を、符号付きの番号で書いた文末。
         let busy = cpal::Error::with_message(
             cpal::ErrorKind::DeviceBusy,
-            r"C:\Users\taro\mic is in use. (os error -2004885494)",
+            r"C:\Users\taro\mic is in use. (os error -2004287478)",
         );
         match device_error(Speaker::Me, AudioOp::OpenMic, &busy) {
             CoreError::Audio(failure) => {
-                assert_eq!(failure.os_error, Some(-2004885494));
+                assert_eq!(failure.os_error, Some(-2004287478));
                 assert_eq!(failure.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
                 assert_eq!(failure.op, Some(AudioOp::OpenMic));
                 let diag = CoreError::Audio(failure).diagnostic();
                 assert_eq!(diag.kind, crate::error::ErrorKind::Audio);
-                assert_eq!(diag.os_error, Some(-2004885494));
+                assert_eq!(diag.os_error, Some(-2004287478));
                 assert_eq!(diag.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
                 assert!(!format!("{diag:?}").contains("taro"));
                 assert!(!format!("{diag:?}").contains("mic"));
@@ -728,12 +728,12 @@ mod tests {
     fn a_classified_stream_error_keeps_its_kind_and_a_trailing_os_error() {
         let busy = cpal::Error::with_message(
             cpal::ErrorKind::DeviceBusy,
-            r"C:\Users\taro\mic is in use. (os error -2004885494)",
+            r"C:\Users\taro\mic is in use. (os error -2004287478)",
         );
         let fault = stream_fault(&busy).expect("DeviceBusy は作り直す");
         assert_eq!(fault.reason, supervisor::RebuildReason::StreamError);
         assert_eq!(fault.audio_error_kind, Some(AudioErrorKind::DeviceBusy));
-        assert_eq!(fault.os_error, Some(-2004885494));
+        assert_eq!(fault.os_error, Some(-2004287478));
         assert!(!format!("{fault:?}").contains("taro"));
 
         let bare = cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable);

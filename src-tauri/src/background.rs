@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 use kiroscribe_core::debug_log::{ConfirmWithdrawReason, ExitReason, LogEvent};
-use kiroscribe_core::settings::Settings;
+use kiroscribe_core::settings::{RevisedSettings, Settings};
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -651,18 +651,22 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
     if revision != state.tray_revision() {
         return Ok(());
     }
+    // 保存した値と自動録音の通し番号は、同じ排他の中で読む。
     let result = {
         let db = state.db();
         crate::debug::load_settings(app, &db).map(|before| {
-            let saved = db.save_settings(Settings { auto_record_meetings: checked, ..before.clone() });
-            (before, saved)
+            let saved = db.save_tray_settings(Settings { auto_record_meetings: checked, ..before.clone() });
+            (before, saved, db.auto_record_revision())
         })
     };
-    let (before, saved) = match result {
-        Ok((before, Ok(saved))) => (before, saved),
-        Ok((before, Err(err))) => {
+    let (before, saved, revision) = match result {
+        Ok((before, Ok(saved), revision)) => (before, saved, revision),
+        Ok((before, Err(err), revision)) => {
             set_tray_checked(app, before.auto_record_meetings).await;
-            let _ = app.emit(EVENT_SETTINGS_CHANGED, &before);
+            let _ = app.emit(
+                EVENT_SETTINGS_CHANGED,
+                &RevisedSettings { settings: before, auto_record_revision: revision },
+            );
             return Err(tray_save_failed(app, err));
         }
         Err(err) => {
@@ -672,7 +676,10 @@ pub(crate) async fn save_tray_choice(app: &AppHandle, checked: bool, revision: u
         }
     };
     apply_settings(app, &saved, &save).await;
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    let _ = app.emit(
+        EVENT_SETTINGS_CHANGED,
+        &RevisedSettings { settings: saved.clone(), auto_record_revision: revision },
+    );
     crate::meeting_watch::settings_changed(app, before.auto_record_meetings, &saved);
     Ok(())
 }
