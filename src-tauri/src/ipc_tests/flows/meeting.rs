@@ -292,7 +292,7 @@ fn turning_automatic_recording_on_during_a_meeting_starts_recording() {
     let manual = h.note("手動の録音", "");
     h.ok("start_recording", json!({ "noteId": manual }));
     h.ok("stop_recording", json!({}));
-    std::thread::sleep(Duration::from_millis(400));
+    flush_meeting_queue(&h);
     assert_eq!(h.recording_state(), "idle", "手動の録音を止めた直後に、会議の録音を始めている");
     assert_eq!(note_ids(&h).len(), 2);
 

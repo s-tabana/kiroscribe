@@ -170,7 +170,7 @@ test("Messages: refusal と、ストリームの途中のエラー", async () =>
   assert.equal(broken.some((event) => event.type === "message_stop"), false, "正常終了のイベントは送らない");
 });
 
-test("Messages: 応答を途中で止めておき、合図のあとに残りを返せる", async () => {
+test("Messages: 応答を途中で止めておき、合図のあとに残りを返せる", { timeout: 5_000 }, async () => {
   const gate = createGate();
   server.anthropic.reply = () => ({ chunks: ["書きかけ"], hold: gate.promise, tail: ["の続き"] });
   const response = await message(messageBody);
@@ -195,7 +195,7 @@ test("Messages: 応答を途中で止めておき、合図のあとに残りを�
   assert.equal(events.at(-1).type, "message_stop");
 });
 
-test("Messages: 全文を送ったあと、合図まで message_stop を送らずに ping を送る", async () => {
+test("Messages: 全文を送ったあと、合図まで message_stop を送らずに ping を送る", { timeout: 5_000 }, async () => {
   const gate = createGate();
   server.anthropic.reply = () => ({ chunks: ["全文"], beforeFinish: gate.promise });
   const response = await message(messageBody);
@@ -206,7 +206,7 @@ test("Messages: 全文を送ったあと、合図まで message_stop を送ら�
     const at = received.indexOf("全文");
     return at < 0 ? 0 : received.slice(at).split("event: ping").length - 1;
   };
-  while (pingsAfterText() < 1) {
+  while (pingsAfterText() < 2) {
     const { value, done } = await reader.read();
     assert.equal(done, false, "合図の前に応答が終わっている");
     received += decoder.decode(value, { stream: true });
