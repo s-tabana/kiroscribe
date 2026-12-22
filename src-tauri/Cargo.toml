@@ -38,6 +38,8 @@ tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 
 [dev-dependencies]
+# 終了と更新の待機時間を仮想時計で検証する。
+tokio = { workspace = true, features = ["test-util"] }
 # コマンドを模擬のランタイムで呼ぶテスト（src/ipc_tests.rs）用: tauri::test と、外部の API の模擬サーバー
 tauri = { version = "2", features = ["test"] }
 wiremock = "0.6"

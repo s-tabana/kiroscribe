@@ -286,3 +286,33 @@ fn the_notice_after_an_automatic_update_is_handed_over_once() {
     h.ok("open_settings_from_popup", json!({}));
     assert_eq!(h.events("main-shown"), [Value::Null]);
 }
+
+fn ready_update() -> Harness {
+    let h = Harness::with_endpoint("/update-signed/latest.json");
+    h.save_settings(|settings| settings.auto_update = true);
+    h.ok("check_for_update", json!({}));
+    tauri::async_runtime::block_on(crate::update::auto_update_step(h.app.handle()));
+    assert_eq!(h.ok("get_update_status", json!({}))["ready"], true);
+    h.clear_events();
+    h
+}
+
+// [UPD-012][TRY-004]
+#[test]
+fn manual_install_waits_for_the_tray_save() {
+    let h = ready_update();
+    let install = crate::update::install_update(h.app.handle().clone());
+    let err = super::misc::assert_waits_for_tray_save(&h, install).unwrap_err();
+    assert!(err.0.starts_with("更新をインストールできませんでした"));
+    assert!(phases(&h).contains(&json!("installing")));
+}
+
+// [UPD-022][TRY-004]
+#[test]
+fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
+    let h = ready_update();
+    super::misc::assert_waits_for_tray_save(&h, crate::update::auto_update_step(h.app.handle()));
+    // 模擬のウィンドウは表示中なので、保存後もインストールは見送る。
+    assert!(!phases(&h).contains(&json!("installing")));
+    assert_eq!(h.ok("get_update_status", json!({}))["ready"], true);
+}
