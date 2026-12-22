@@ -7233,6 +7233,31 @@ mod tests {
     }
 
     // [MTG-050]
+    /// 起動より後の参加の行があれば、ログの分割の前に会議を開始する。
+    /// 起動と同じ時刻か前の参加の行では開始せず、分割の後の参加の行で開始する。
+    #[test]
+    fn a_join_after_the_split_is_used_when_the_first_join_is_not_after_the_launch() {
+        for (launch, started) in [(3, 8), (4, 26), (5, 26)] {
+            let mut s = Installs::running(&[]);
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.running = [REGULAR_EXE, STORE_EXE]
+                .map(|exe| (Some(exe), Some(launch)))
+                .to_vec();
+            s.write(
+                REGULAR,
+                &[("sh_room_join,", 4), ("huddleState STARTED,", 6)],
+            );
+            s.to(12);
+            s.write(STORE, &[]);
+            s.to(20);
+            s.write(REGULAR, &[("sh_room_join,", 20)]);
+            s.to(60);
+            assert_eq!(s.events, [(started, true)], "launch={launch}");
+        }
+    }
+
+    // [MTG-050]
     /// ほかの人の退出の後に Kiroscribe を再起動し、マイクを使って参加しても、次の参加の行を使う。
     #[test]
     fn a_join_after_a_leave_is_used_while_the_mic_is_on() {
