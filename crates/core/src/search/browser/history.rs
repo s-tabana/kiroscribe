@@ -259,6 +259,8 @@ fn query(database: &Path, now_ms: i64) -> Result<Vec<PageEntry>, ReadFailure> {
 pub(crate) mod tests {
     use super::*;
 
+    mod changes;
+
     pub(crate) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
     pub(crate) const NOW: i64 = 1_800_000_000_000;
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use kiroscribe_core::error::ErrorKind;
 use kiroscribe_core::search::store::{index_files, SearchIndex};
 use kiroscribe_core::search::walk::Limits;
 use kiroscribe_core::search::{
@@ -170,9 +171,27 @@ fn wait_ready(f: &Fixture, files: usize) -> IndexStatus {
     })
 }
 
+/// 作業用のスレッドが書き込んでいる間にも使える接続を開く。ディスクの同期が遅いと、ロックが 1 回の待ち時間を超えて続くため、
+/// ロック中のエラーのときだけ開き直す。
+fn open_index(index_path: &Path) -> SearchIndex {
+    let start = Instant::now();
+    loop {
+        match SearchIndex::open(index_path) {
+            Ok(index) => return index,
+            Err(err)
+                if err.diagnostic().kind == ErrorKind::DatabaseBusy
+                    && start.elapsed() < INDEX_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("索引を開けません: {err:?}"),
+        }
+    }
+}
+
 /// 別の接続で索引を開いて検索する（作業用のスレッドが書いた内容が、ファイルに残っていることも確かめる）。
 fn search(f: &Fixture, term: &str) -> Vec<String> {
-    let index = SearchIndex::open(&f.index_path).unwrap();
+    let index = open_index(&f.index_path);
     index
         .search(&[term.to_string()], 8)
         .unwrap()
@@ -821,7 +840,7 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
         status.state == IndexState::Ready && status.files == 1
     });
     let search = |term: &str| -> Vec<String> {
-        let index = SearchIndex::open(&index_path).unwrap();
+        let index = open_index(&index_path);
         index
             .search(&[term.to_string()], 10)
             .unwrap()
@@ -878,7 +897,7 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
         },
     );
     assert!(search("社外秘").is_empty());
-    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    stop(indexer, &index_path);
 }
 
 /// 前回の索引が残ったまま、相棒がオフで起動し、索引のファイルを消すことも、中身を空にすることもできないとき:
@@ -900,7 +919,7 @@ fn erasing_is_reported_until_a_retry_erases_the_index() {
         wait_until(&indexer, "前回の索引", INDEX_WAIT, |status| {
             status.state == IndexState::Ready && status.files == 1
         });
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer, &index_path);
     }
     assert!(left_on_disk(&index_path));
 
@@ -1055,7 +1074,7 @@ fn redirect_parent(parent: &Path, outside: &Path) -> PathBuf {
 }
 
 fn search_at(index_path: &Path, term: &str) -> Vec<String> {
-    let index = SearchIndex::open(index_path).unwrap();
+    let index = open_index(index_path);
     index
         .search(&[term.to_string()], 10)
         .unwrap()
@@ -1112,7 +1131,7 @@ fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
         },
     );
     assert_eq!(search_at(&index_path, "経費"), ["a.txt"]);
-    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    stop(indexer, &index_path);
 }
 
 /// アプリを起動し直したあとも、設定に保存した、足したときの実体を基準にする。起動していないあいだに上のフォルダが替わり、
@@ -1141,8 +1160,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
     let first = Indexer::spawn(index_path.clone(), |_| {});
     first.enable(db.load_search_folders().unwrap());
     ready(&first, false);
-    assert!(first.shutdown_and_wait(Duration::from_secs(5)));
-    drop(first);
+    stop(first, &index_path);
 
     // 起動していないあいだに、上のフォルダが替わった
     let moved = redirect_parent(&parent, outside.path());
@@ -1168,8 +1186,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
         search_at(&index_path, "社外秘").is_empty(),
         "作り直しても入れない"
     );
-    assert!(second.shutdown_and_wait(Duration::from_secs(5)));
-    drop(second);
+    stop(second, &index_path);
 
     // 足したフォルダが戻れば、また読む。同じ場所で作り直したフォルダも読む（IDX-010）
     std::fs::remove_file(&parent).unwrap();
@@ -1184,7 +1201,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
         search_at(&index_path, "経費").is_empty(),
         "作り直す前のフォルダのファイルは消す"
     );
-    assert!(third.shutdown_and_wait(Duration::from_secs(5)));
+    stop(third, &index_path);
 }
 
 /// 足したときの実体を記録する前の設定のフォルダは、どこを読んだか確かめられないので、それまでの索引を消し、
@@ -1254,10 +1271,7 @@ fn overwrite_keeping_stamp(path: &Path, text: &str) {
 }
 
 fn stored_rows(index_path: &Path, root: &Path) -> usize {
-    SearchIndex::open(index_path)
-        .unwrap()
-        .stored_rows(root)
-        .unwrap()
+    open_index(index_path).stored_rows(root).unwrap()
 }
 
 /// 作業用のスレッドを止めて、終わるのを確かめてから破棄する。
@@ -1491,7 +1505,7 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
         !kiroscribe_core::search::store::erase_marker(&index_path).exists(),
         "消し終えたら、消去待ちを解く"
     );
-    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    stop(indexer, &index_path);
 }
 
 /// 前回の起動で消し終えられなかった索引（消去待ちの記録が残っている）は、起動し直したあとも、消し終えるまで検索しない。
@@ -1515,7 +1529,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
             Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
         first.enable(vec![registered.clone()]);
         wait_until(&first, "索引", INDEX_WAIT, |status| status.files == 1);
-        assert!(first.shutdown_and_wait(Duration::from_secs(5)));
+        stop(first, &index_path);
     }
     // 前回の起動が、索引を検索から外せないまま終わった（消去待ちの記録だけが残っている）
     std::fs::write(
@@ -1561,7 +1575,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
         "前の中身を残さない"
     );
     assert!(!kiroscribe_core::search::store::erase_marker(&index_path).exists());
-    assert!(second.shutdown_and_wait(Duration::from_secs(5)));
+    stop(second, &index_path);
 }
 
 /// 索引の行を消せずにファイルを消して作り直したときは、作り直す前から開いていた接続（消したファイルを読み続ける）からは、
@@ -1619,7 +1633,7 @@ fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_conten
         "開き直した接続で検索する"
     );
     assert!(search_at(&index_path, "経費").is_empty());
-    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    stop(indexer, &index_path);
 }
 
 /// 相棒をオフにしたときに索引を空にも消しもできなければ、すぐに検索を止める（開いていた接続からも検索しない）。
@@ -1699,5 +1713,5 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
         !kiroscribe_core::search::store::erase_marker(&index_path).exists(),
         "消し終えたら、消去待ちを解く"
     );
-    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    stop(indexer, &index_path);
 }
