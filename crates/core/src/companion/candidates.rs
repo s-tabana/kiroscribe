@@ -1,6 +1,7 @@
 //! 資料の候補: 探し先（指定したフォルダ・過去のノート・ブラウザの履歴とブックマーク）を同時に探して上位 8 件を選び、
 //! AI に送る形を作る。
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::path::Path;
 
 use chrono::{Datelike, Duration as Days, Local, NaiveDate, TimeZone};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::search::normalize::normalize;
 use crate::search::store::{Hit, NoteHit};
+use crate::search::url::{is_display_url, strip_display_queries};
 use crate::search::{Indexer, PageHit, SearchFolder};
 
 /// 候補の上限。
@@ -88,8 +90,9 @@ impl Candidate {
 
     /// AI に送る題名（中の URL は整える）。題名のないページは、題名が URL なので、送る場所と同じにする。
     pub fn send_title(&self) -> String {
-        if self.kind == SourceKind::Browser && self.title == self.location {
-            return self.send_place();
+        if self.kind == SourceKind::Browser {
+            return page_sent_title(&self.title, &self.location)
+                .unwrap_or_else(|| self.send_place());
         }
         strip_url_queries(&self.title)
     }
@@ -170,6 +173,12 @@ fn page_send_location(url: &str) -> String {
     }
 }
 
+/// AI に送るページの題名（中の URL は整える）。題名が URL か、URL の表示の形のページは None。
+fn page_sent_title(title: &str, url: &str) -> Option<String> {
+    (title != url && !is_display_url(title, url))
+        .then(|| strip_display_queries(&strip_url_queries(title), url))
+}
+
 /// 題名と URL（題名が URL なら URL だけ）に、`folder` があればフォルダの名前を足した抜粋。
 fn page_excerpt(title: Option<&str>, url: &str, folder: &str) -> String {
     let mut lines: Vec<String> = title.into_iter().map(str::to_string).collect();
@@ -185,7 +194,7 @@ fn page_excerpt(title: Option<&str>, url: &str, folder: &str) -> String {
 fn page_candidate(hit: PageHit) -> Candidate {
     let send_location = page_send_location(&hit.url);
     let title = (hit.title != hit.url).then_some(hit.title.as_str());
-    let sent_title = title.map(strip_url_queries);
+    let sent_title = page_sent_title(&hit.title, &hit.url);
     Candidate {
         kind: SourceKind::Browser,
         excerpt: Some(page_excerpt(title, &hit.url, &hit.folder)),
@@ -318,7 +327,8 @@ pub fn search(
     let (hits, note_hits) = indexer.search_by(terms, exclude, MAX_CANDIDATES, |hit| {
         note_key(hit, period, current, now)
     });
-    let page_hits = indexer.search_pages(terms, MAX_CANDIDATES);
+    // ページは、まとめた後に件数を絞るので、一致したものをすべて取り出す
+    let page_hits = indexer.search_pages(terms, usize::MAX);
     merge(hits, note_hits, page_hits, folders, period, current, now)
 }
 
@@ -386,10 +396,27 @@ pub fn merge(
             },
         });
     }
-    ranked.extend(page_hits.into_iter().map(|hit| Ranked {
-        key: (0, 0, hit.matched_terms, hit.named, hit.last_visit),
-        candidate: page_candidate(hit),
-    }));
+    // 送る題名と送る URL が同じページは、最後に見た日時が最も新しい 1 件にまとめる
+    let mut pages: Vec<Ranked> = Vec::new();
+    let mut sent: HashMap<(String, String), usize> = HashMap::new();
+    for hit in page_hits {
+        let last_visit = hit.last_visit;
+        let key = (0, 0, hit.matched_terms, hit.named, last_visit);
+        let candidate = page_candidate(hit);
+        match sent.entry((candidate.send_title(), candidate.send_place())) {
+            Entry::Occupied(at) => {
+                let page = &mut pages[*at.get()];
+                if last_visit > page.key.4 {
+                    *page = Ranked { key, candidate };
+                }
+            }
+            Entry::Vacant(at) => {
+                at.insert(pages.len());
+                pages.push(Ranked { key, candidate });
+            }
+        }
+    }
+    ranked.extend(pages);
     // 並べ替えは安定なので、同じ順位どうしは、探し先ごとの並びのまま
     ranked.sort_by(|a, b| b.key.cmp(&a.key));
     ranked
@@ -799,5 +826,203 @@ mod tests {
         );
         assert_eq!(candidates[0].excerpt.as_ref().unwrap().chars().count(), 600);
         assert_eq!(candidates[0].send_excerpt().unwrap().chars().count(), 600);
+    }
+
+    /// ブラウザは、題名のないページの題名を、スキームや `www.` を省いた URL にする。
+    // [IDX-024][CMP-043]
+    #[test]
+    fn page_titles_shaped_like_the_url_are_not_sent() {
+        for (url, title) in [
+            (
+                "https://wiki.example.com/expense?id=EXAMPLE#top",
+                "wiki.example.com/expense?id=EXAMPLE#top",
+            ),
+            (
+                "https://www.example.com/find?q=%E6%9D%B1%E4%BA%AC%20EXAMPLE",
+                "example.com/find?q=東京 EXAMPLE",
+            ),
+            (
+                "https://b.example.com/find?q=x%20EXAMPLE",
+                "https://b.example.com/find?q=x EXAMPLE",
+            ),
+            (
+                "https://c.example.com/find?q=EXAMPLE",
+                "https://c.example.com/find/?q=EXAMPLE",
+            ),
+            (
+                "https://xn--wgv71a119e.jp/find?q=a%20EXAMPLE",
+                "日本語.jp/find?q=a EXAMPLE",
+            ),
+            (
+                "https://xn--wgv71a119e.jp/find?q=a%20EXAMPLE",
+                "xn--wgv71a119e.jp/find?q=a EXAMPLE",
+            ),
+            (
+                "http://intranet.example.com:8080/find?q=a%20EXAMPLE",
+                "intranet.example.com:8080/find?q=a EXAMPLE",
+            ),
+            (
+                "http://intranet.example.com:8080/?q=EXAMPLE",
+                "Intranet.Example.com:8080?q=EXAMPLE",
+            ),
+            // リダイレクトの転送先の URL が、ホスト名の違う転送元の題名になる
+            (
+                "https://sso.example.net/start",
+                "wiki.example.com/expense?id=a EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "https://wiki.example.com/expense?q=a EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "wiki.example.com/expense#id=EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "intranet/expense?id=EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "localhost:3000/x?id=a EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "wiki.example.com:8443/x?id=a EXAMPLE",
+            ),
+            (
+                "https://sso.example.net/start",
+                "日本語.jp/find?q=a EXAMPLE",
+            ),
+            ("https://sso.example.net/start", "社内/検索?q=a EXAMPLE"),
+            // URL の形の題名は、「#」だけでも URL を送る
+            ("https://sso.example.net/start", "github.com/org/repo#1"),
+        ] {
+            let candidates = merge(
+                vec![],
+                vec![],
+                vec![page_hit(url, title, "", 1, 0)],
+                &[],
+                None,
+                None,
+                0,
+            );
+            let page = &candidates[0];
+            assert_eq!(page.title, title, "画面の表示は、保存した題名のまま");
+            assert_eq!(
+                page.excerpt.as_deref(),
+                Some(format!("{title}\n{url}").as_str())
+            );
+            assert_eq!(page.send_title(), page.send_place(), "{title}");
+            assert_eq!(page.send_excerpt(), Some(page.send_place()), "{title}");
+            let message = crate::companion::ai::select_user_message("どこ？", "資料", &candidates);
+            assert!(!message.contains("EXAMPLE"), "{message}");
+        }
+    }
+
+    // [IDX-024][CMP-043]
+    #[test]
+    fn page_titles_keep_their_words_and_drop_queries_of_the_same_host() {
+        let sent = |url: &str, title: &str| {
+            let candidates = merge(
+                vec![],
+                vec![],
+                vec![page_hit(url, title, "", 1, 0)],
+                &[],
+                None,
+                None,
+                0,
+            );
+            let title = candidates[0].send_title();
+            assert_eq!(
+                candidates[0].send_excerpt(),
+                Some(format!("{title}\n{}", candidates[0].send_place())),
+                "抜粋の題名も同じ形にする"
+            );
+            title
+        };
+        let url = "https://example.com/help";
+        for title in [
+            "example.com の使い方",
+            "example.com（社内）の使い方",
+            "example.com: 使い方は?",
+            "user@example.com",
+            "経費の申請は? #1",
+            "検索 - myexample.com/find?q=1",
+            "検索 - sub.example.com/find?q=1",
+        ] {
+            assert_eq!(sent(url, title), title);
+        }
+        for title in [
+            "Yes/No?",
+            "A/B テストの結果",
+            "example.com の使い方",
+            "3/4 の確認 #2",
+            "other.example.org/docs の使い方",
+            "検索 - other.example.org/find?q=1",
+        ] {
+            assert_eq!(sent("https://sso.example.net/start", title), title);
+        }
+        for (url, title, expected) in [
+            (
+                url,
+                "検索 - example.com/find?q=値",
+                "検索 - example.com/find",
+            ),
+            (
+                url,
+                "詳細はwww.Example.com:8080/find?q=EXAMPLE を参照",
+                "詳細はwww.Example.com:8080/find を参照",
+            ),
+            (url, "「example.com#EXAMPLE」", "「example.com」"),
+            (
+                "https://xn--wgv71a119e.jp/",
+                "検索 - 日本語.jp/資料/find?q=EXAMPLE",
+                "検索 - 日本語.jp/資料/find",
+            ),
+        ] {
+            assert_eq!(sent(url, title), expected);
+        }
+    }
+
+    // [CMP-012][IDX-024]
+    #[test]
+    fn pages_sent_alike_are_merged_into_the_newest_one() {
+        let mut pages: Vec<PageHit> = (0..8)
+            .map(|i| {
+                let url = format!("https://wiki.example.com/expense?tab={i}");
+                page_hit(&url, "経費の一覧", "", 2, 100 + i)
+            })
+            .collect();
+        pages.push(page_hit(
+            "https://wiki.example.com/expense?pageId=9",
+            "経費の規程",
+            "",
+            2,
+            1,
+        ));
+        let candidates = merge(
+            vec![folder_hit("/home/u/共有資料/経費精算.docx", 2)],
+            vec![],
+            pages,
+            &listed(false),
+            None,
+            None,
+            0,
+        );
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert!(candidates.iter().any(|c| c.kind == SourceKind::Folder));
+        let shown: Vec<&str> = candidates
+            .iter()
+            .filter(|c| c.kind == SourceKind::Browser)
+            .map(|c| c.location.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "https://wiki.example.com/expense?tab=7",
+                "https://wiki.example.com/expense?pageId=9"
+            ]
+        );
     }
 }

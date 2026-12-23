@@ -2,10 +2,11 @@
 //!
 //! 抜粋は、本文から切り出す前に範囲を求める（抜粋の端で URL が切れても、残りの部分を見落とさないように）。
 //! 英字の大文字と小文字、全角と半角は区別しない（`HTTPS://`・`ｈｔｔｐｓ：／／` も URL として扱う）。
+//! ブラウザのページの題名は、スキームのない URL の表示の形（「ホスト名/パス?値」）も扱う。
+
+use reqwest::Url;
 
 use super::normalize::fold;
-
-const SCHEMES: [&str; 2] = ["https://", "http://"];
 
 /// URL の終わりとみなす文字（空白・ASCII の二重引用符と山括弧・全角の括弧と鉤括弧）。
 /// 日本語などの ASCII でない文字とアポストロフィは、URL のパスやクエリの値にも現れるため、URL の一部として扱う。
@@ -38,38 +39,156 @@ fn ends_url(c: char) -> bool {
     c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>')
 }
 
-/// `chars[at..]` が URL の始まりなら、スキームの文字数。
-fn scheme_at(chars: &[char], at: usize) -> Option<usize> {
-    SCHEMES.iter().find_map(|scheme| {
-        let len = scheme.chars().count();
-        let head = chars.get(at..at + len)?;
-        head.iter()
-            .zip(scheme.chars())
-            .all(|(&c, s)| fold(c) == s)
-            .then_some(len)
-    })
+/// URL のスキームの区切り。
+const SEPARATOR: &str = "://";
+
+/// `chars[at..]` が、スキームの区切り（`://`）で始まるか。
+fn separator_at(chars: &[char], at: usize) -> bool {
+    chars
+        .get(at..at + SEPARATOR.len())
+        .is_some_and(|head| head.iter().map(|&c| fold(c)).eq(SEPARATOR.chars()))
 }
 
 /// 送らない範囲（URL のクエリとフラグメント）。文字の位置で、始まりと終わり（終わりは含まない）。
 pub fn query_spans(chars: &[char]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
-    let mut i = 0;
+    let mut i = 1;
     while i < chars.len() {
-        let Some(scheme) = scheme_at(chars, i) else {
+        // スキームの名前は問わない（`https`・`http`・`ftp` など）
+        if !fold(chars[i - 1]).is_ascii_alphanumeric() || !separator_at(chars, i) {
             i += 1;
             continue;
-        };
-        let start = i;
-        let mut end = start + scheme;
-        while end < chars.len() && !ends_url(chars[end]) {
-            end += 1;
         }
-        if let Some(cut) = (start + scheme..end).find(|&j| matches!(fold(chars[j]), '?' | '#')) {
+        let start = i + SEPARATOR.len();
+        let end = url_end(chars, start);
+        if let Some(cut) = (start..end).find(|&j| starts_query(chars[j])) {
             spans.push((cut, end));
         }
-        i = end.max(start + 1);
+        i = end;
     }
     spans
+}
+
+/// `from` から始まる URL の終わりの位置（含まない）。
+fn url_end(chars: &[char], from: usize) -> usize {
+    (from..chars.len())
+        .find(|&i| ends_url(chars[i]))
+        .unwrap_or(chars.len())
+}
+
+/// クエリかフラグメントの始まりの文字か。
+fn starts_query(c: char) -> bool {
+    matches!(fold(c), '?' | '#')
+}
+
+fn without_www(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+/// `authority`（ホスト名と、あればポート番号）のホスト名（Punycode の形）。ホスト名の形でなければ None。
+fn authority_host(authority: &[char]) -> Option<String> {
+    if authority.iter().any(|&c| matches!(c, '@' | '\\' | '%')) {
+        return None;
+    }
+    let authority: String = authority.iter().collect();
+    let url = Url::parse(&format!("http://{authority}")).ok()?;
+    url.host_str().map(str::to_string)
+}
+
+/// `authority` が、ホスト名 `host` を指すか。
+/// Punycode と Unicode のどちらの形でもよく、大文字と小文字、先頭の `www.` の有無は区別しない。
+fn names_host(authority: &[char], host: &str) -> bool {
+    authority_host(authority).is_some_and(|named| without_www(&named) == without_www(host))
+}
+
+/// ホスト名の後ろの `path` が、クエリかフラグメントの値を持つ URL の形か。
+/// ドットのないホスト名は、文（「Yes/No?」）と区別するため、「?」の後に「=」がある形に限る。
+fn has_values(authority: &[char], path: &[char]) -> bool {
+    if path.first().is_none_or(|&c| fold(c) != '/') || authority_host(authority).is_none() {
+        return false;
+    }
+    if authority.iter().any(|&c| fold(c) == '.') {
+        return path.iter().any(|&c| starts_query(c));
+    }
+    path.iter()
+        .position(|&c| fold(c) == '?')
+        .is_some_and(|at| path[at..].iter().any(|&c| fold(c) == '='))
+}
+
+fn host_of(url: &str) -> Option<String> {
+    Url::parse(url).ok()?.host_str().map(str::to_string)
+}
+
+/// `title` の全体が、URL の表示の形（スキームや `www.` を省いた形を含む）か。
+/// Chrome は、題名のないページの題名をこの形にする。リダイレクトを経たページでは転送元にも同じ題名が付くため、
+/// ホスト名が `page_url` と違っても、値を持つ URL の形は対象にする。
+pub fn is_display_url(title: &str, page_url: &str) -> bool {
+    let Some(host) = host_of(page_url) else {
+        return false;
+    };
+    let chars: Vec<char> = title.trim().chars().collect();
+    let scheme = chars
+        .iter()
+        .take_while(|&&c| {
+            let c = fold(c);
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+        })
+        .count();
+    let start = if scheme > 0 && separator_at(&chars, scheme) {
+        scheme + SEPARATOR.len()
+    } else {
+        0
+    };
+    let end = (start..chars.len())
+        .find(|&i| ends_url(chars[i]) || starts_query(chars[i]) || fold(chars[i]) == '/')
+        .unwrap_or(chars.len());
+    // ホスト名の後ろに文が続く題名（「example.com の使い方」）は、URL の表示の形ではない
+    if chars.get(end).is_some_and(|&c| ends_url(c)) {
+        return false;
+    }
+    let authority = &chars[start..end];
+    // 文に続けてページのホスト名を書いた題名（「詳細はexample.com/…」）は、題名の途中の形として扱う
+    names_host(authority, &host)
+        || (!ends_with_address(authority, &host) && has_values(authority, &chars[end..]))
+}
+
+/// `head`（空白などで区切った語の、「?」か「#」の手前まで）が、ホスト名 `host` とそのパスで終わるか。
+fn ends_with_address(head: &[char], host: &str) -> bool {
+    (0..head.len()).any(|start| {
+        // 別のホスト名の一部（`myexample.com`・`sub.example.com`）は対象にしない
+        let inside_name = start > 0 && {
+            let before = fold(head[start - 1]);
+            before.is_ascii_alphanumeric() || matches!(before, '-' | '.')
+        };
+        let end = (start..head.len())
+            .find(|&i| fold(head[i]) == '/')
+            .unwrap_or(head.len());
+        !inside_name && names_host(&head[start..end], host)
+    })
+}
+
+/// 文の中の、スキームのない「ホスト名/パス?値」の形のうち、ホスト名が `page_url` と同じものから、
+/// クエリとフラグメントを除く。
+pub fn strip_display_queries(text: &str, page_url: &str) -> String {
+    let Some(host) = host_of(page_url).filter(|_| text.chars().any(starts_query)) else {
+        return text.to_string();
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans = Vec::new();
+    let mut word = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if ends_url(chars[i]) {
+            word = i + 1;
+        } else if starts_query(chars[i]) && ends_with_address(&chars[word..i], &host) {
+            let end = url_end(&chars, i);
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    without_spans(&chars, 0, chars.len(), &spans)
 }
 
 /// `chars[from..to]` から、送らない範囲を除いた文字列。
@@ -119,6 +238,16 @@ mod tests {
             "「https://a.jp/x」を開く"
         );
         assert_eq!(strip_queries("<https://a.jp/x#y>"), "<https://a.jp/x>");
+    }
+
+    // [CMP-043]
+    #[test]
+    fn queries_are_removed_from_urls_of_every_scheme() {
+        assert_eq!(
+            strip_queries("ftp://a.example.com/x?k=EXAMPLE と ws://b/c#EXAMPLE"),
+            "ftp://a.example.com/x と ws://b/c"
+        );
+        assert_eq!(strip_queries("://?残す"), "://?残す");
     }
 
     /// 日本語のパス・クエリの値、アポストロフィを含む URL も、クエリとフラグメントを残さない。

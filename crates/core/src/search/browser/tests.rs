@@ -391,3 +391,68 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
         assert!(!raw.contains(secret), "{secret} を書かない: {raw}");
     }
 }
+
+// [CMP-012][IDX-024]
+#[test]
+fn pages_sent_alike_do_not_crowd_out_other_pages() {
+    let fixture = Fixture::new();
+    let mut urls: Vec<String> = (0..9)
+        .map(|i| format!("https://a.example/expense?tab={i}"))
+        .collect();
+    urls.push("https://z.example/expense".into());
+    let pages: Vec<(&str, &str)> = urls.iter().map(|u| (u.as_str(), "経費のページ")).collect();
+    fixture.history(&chrome(), &pages);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_until("履歴の反映", || found(&indexer).len() == urls.len());
+    let mut places: Vec<String> = crate::companion::candidates::search(
+        &indexer,
+        &["経費".to_string()],
+        None,
+        &[],
+        None,
+        now_ms(),
+    )
+    .iter()
+    .map(|c| c.send_place())
+    .collect();
+    places.sort();
+    assert_eq!(
+        places,
+        ["https://a.example/expense", "https://z.example/expense"]
+    );
+}
+
+/// 画面は、読めなかった理由を、項目の名前と値で読み分ける。
+// [IDX-025][IPC-003][IPC-004]
+#[test]
+fn browser_failures_are_serialized_with_the_names_the_screen_reads() {
+    for (browser, browser_name) in [(BrowserKind::Chrome, "chrome"), (BrowserKind::Edge, "edge")] {
+        for (kind, kind_name) in [
+            (PageKind::History, "history"),
+            (PageKind::Bookmark, "bookmark"),
+        ] {
+            for (reason, reason_name) in [
+                (ReadFailure::Missing, "missing"),
+                (ReadFailure::Unopenable, "unopenable"),
+                (ReadFailure::Writing, "writing"),
+                (ReadFailure::Unsupported, "unsupported"),
+            ] {
+                let failure = BrowserFailure {
+                    browser,
+                    dir: "Profile 1".into(),
+                    kind,
+                    reason,
+                };
+                assert_eq!(
+                    serde_json::to_value(failure).unwrap(),
+                    serde_json::json!({
+                        "browser": browser_name,
+                        "dir": "Profile 1",
+                        "kind": kind_name,
+                        "reason": reason_name,
+                    })
+                );
+            }
+        }
+    }
+}

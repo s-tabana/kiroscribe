@@ -221,6 +221,8 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let n = terms.len();
+        // 上限なし（`usize::MAX`）は、SQLite の整数の範囲にする
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let matched = (1..=n)
             .map(|i| {
                 format!("MAX(instr(pages.norm_title, ?{i}) > 0 OR instr(pages.norm_url, ?{i}) > 0 OR instr(pages.norm_folder, ?{i}) > 0)")
