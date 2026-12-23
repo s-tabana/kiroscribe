@@ -1,10 +1,10 @@
 //! 履歴とブックマークを読み直すスレッド（IDX-023・IDX-030）。
 //!
 //! 読み直しは 1 本のスレッドで行い、同時に 2 つ始めない。読んだ内容は、索引の作業用のスレッドが反映する。
-//! 反映し終えるまでを 1 回の読み直しとする。
+//! 反映し終えるまでを 1 回の読み直しとする。消せなかった履歴の写しは、このスレッドが時間をおいて消し直す。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +33,10 @@ pub(crate) struct Batch {
     pub results: Vec<ProfileRead>,
 }
 
+/// 写した直後に呼ぶ処理。
+#[cfg(test)]
+type CopiedHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 struct State {
     roots: BrowserRoots,
     selected: Vec<ProfileRef>,
@@ -53,8 +57,13 @@ struct State {
     failures: BTreeMap<(ProfileRef, PageKind), ReadFailure>,
     /// 前の内容を消せていない行（検索に出さない）
     hidden: HashSet<(ProfileRef, PageKind)>,
+    /// 消せなかった写しを、消し直す時刻
+    cleanup_at: Option<Instant>,
     log: Option<DebugLog>,
     shutdown: bool,
+    /// 写した直後に呼ぶ（テストで、読んでいる途中の状態を作る）
+    #[cfg(test)]
+    on_copied: Option<CopiedHook>,
 }
 
 impl State {
@@ -76,11 +85,34 @@ struct Inner {
     wake: Condvar,
     /// 履歴の写しを置くフォルダ
     work_dir: PathBuf,
+    /// 消せなかった写しを、消し直すまでの時間
+    cleanup_retry: Duration,
 }
 
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 残っている写しを消す。消せなければ、あとで消し直す。
+    fn remove_copies(&self) {
+        let removed = history::remove_copies(&self.work_dir);
+        if let Err(err) = &removed {
+            eprintln!("履歴の写しを消せません（あとで消し直します）: {err}");
+        }
+        self.state().cleanup_at = removed
+            .is_err()
+            .then(|| Instant::now() + self.cleanup_retry);
+    }
+
+    fn copied(&self, _snapshot: &Path) {
+        #[cfg(test)]
+        {
+            let hook = self.state().on_copied.clone();
+            if let Some(hook) = hook {
+                hook(_snapshot);
+            }
+        }
     }
 }
 
@@ -91,11 +123,13 @@ pub(crate) struct BrowserSync {
 }
 
 impl BrowserSync {
-    /// 前回の起動で残った写しを消してから、スレッドを起こす。`notify` は、反映する内容ができたら呼ぶ。
-    pub fn spawn(work_dir: PathBuf, notify: impl Fn() + Send + 'static) -> Self {
-        if let Err(err) = history::remove_copies(&work_dir) {
-            eprintln!("前回の履歴の写しを消せません: {err}");
-        }
+    /// 前回の起動で残った写しを消してから、スレッドを起こす。消せなかった写しは、`cleanup_retry` の後に消し直す。
+    /// `notify` は、反映する内容ができたら呼ぶ。
+    pub fn spawn(
+        work_dir: PathBuf,
+        cleanup_retry: Duration,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 roots: BrowserRoots::default(),
@@ -111,12 +145,17 @@ impl BrowserSync {
                 prune: false,
                 failures: BTreeMap::new(),
                 hidden: HashSet::new(),
+                cleanup_at: None,
                 log: None,
                 shutdown: false,
+                #[cfg(test)]
+                on_copied: None,
             }),
             wake: Condvar::new(),
             work_dir,
+            cleanup_retry,
         });
+        inner.remove_copies();
         let reader = inner.clone();
         let thread = std::thread::Builder::new()
             .name("browser-history".into())
@@ -139,6 +178,11 @@ impl BrowserSync {
 
     pub fn set_log(&self, log: DebugLog) {
         self.update(|state| state.log = Some(log));
+    }
+
+    #[cfg(test)]
+    pub fn on_copied(&self, hook: impl Fn(&Path) + Send + Sync + 'static) {
+        self.update(|state| state.on_copied = Some(Arc::new(hook)));
     }
 
     #[doc(hidden)]
@@ -202,6 +246,13 @@ impl BrowserSync {
             .iter()
             .map(|((profile, kind), failure)| (profile.clone(), *kind, *failure))
             .collect()
+    }
+
+    /// 読み直しを終えているか（テストで、次の読み直しの時点を作る前に確かめる）。
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        let state = self.inner.state();
+        !state.busy && !state.requested
     }
 
     /// 反映する内容があるか。
@@ -310,9 +361,21 @@ fn run(inner: &Inner, notify: impl Fn()) {
         let mut state = inner.state();
         loop {
             if state.shutdown {
+                // 消し直しを待っている写しがあれば、終わる前にもう一度消す
+                let leftover = state.cleanup_at.is_some();
+                drop(state);
+                if leftover {
+                    inner.remove_copies();
+                }
                 return;
             }
             let now = Instant::now();
+            if state.cleanup_at.is_some_and(|at| now >= at) {
+                drop(state);
+                inner.remove_copies();
+                state = inner.state();
+                continue;
+            }
             if state.next_periodic.is_some_and(|next| now >= next) {
                 state.next_periodic = Some(now + state.period);
                 state.request_unless_busy();
@@ -321,11 +384,15 @@ fn run(inner: &Inner, notify: impl Fn()) {
             if state.requested && !state.busy {
                 break;
             }
-            state = match state.next_periodic {
+            let deadline = [state.next_periodic, state.cleanup_at]
+                .into_iter()
+                .flatten()
+                .min();
+            state = match deadline {
                 Some(next) => {
                     inner
                         .wake
-                        .wait_timeout(state, next - now)
+                        .wait_timeout(state, next.saturating_duration_since(now))
                         .unwrap_or_else(|e| e.into_inner())
                         .0
                 }
@@ -382,7 +449,13 @@ fn read_profiles(
             .filter(|dir| !is_link(dir));
         let (history, bookmarks) = match dir {
             Some(dir) => (
-                history::read(&dir, &inner.work_dir, now_ms()),
+                history::read_with(
+                    &dir,
+                    &inner.work_dir,
+                    now_ms(),
+                    || {},
+                    |snapshot| inner.copied(snapshot),
+                ),
                 bookmarks::read(&dir),
             ),
             None => (Err(ReadFailure::Missing), Err(ReadFailure::Missing)),
@@ -393,6 +466,9 @@ fn read_profiles(
             bookmarks,
         });
     }
+    // ここまでで写しは手放したので、残っていれば消せなかったもの
+    let leftover = history::has_copies(&inner.work_dir);
+    inner.state().cleanup_at = leftover.then(|| Instant::now() + inner.cleanup_retry);
     results
 }
 
@@ -428,6 +504,7 @@ fn finished_event(results: &[ProfileRead]) -> LogEvent {
         missing: count(ReadFailure::Missing),
         unopenable: count(ReadFailure::Unopenable),
         writing: count(ReadFailure::Writing),
+        copy_failed: count(ReadFailure::CopyFailed),
         unsupported: count(ReadFailure::Unsupported),
     }
 }
@@ -458,7 +535,7 @@ mod tests {
             );
         }
         let (tx, rx) = channel();
-        let sync = BrowserSync::spawn(dir.join("copy"), move || {
+        let sync = BrowserSync::spawn(dir.join("copy"), Duration::from_secs(3600), move || {
             let _ = tx.send(());
         });
         sync.set_roots(roots);
@@ -534,5 +611,120 @@ mod tests {
         assert_eq!(sync.failures().len(), 2);
         sync.select(Vec::new());
         assert!(sync.failures().is_empty());
+    }
+
+    // [IDX-021]
+    #[test]
+    fn a_leftover_copy_is_removed_before_the_next_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sync, ready) = spawn(dir.path());
+        sync.select(vec![profile("Default")]);
+        ready.recv_timeout(WAIT).unwrap();
+        let batch = sync.take_batch().unwrap();
+        sync.finished(&batch);
+        let leftover = dir.path().join("copy").join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("History"), b"leftover").unwrap();
+        sync.reload();
+        ready.recv_timeout(WAIT).unwrap();
+        assert!(!leftover.exists());
+    }
+
+    /// `dir` の中のファイルを消せなくする。手放すと、消せるようになる。
+    struct Undeletable {
+        #[cfg(unix)]
+        dir: PathBuf,
+        #[cfg(windows)]
+        _held: std::fs::File,
+    }
+
+    impl Undeletable {
+        fn new(dir: &Path) -> Self {
+            let path = dir.join("held");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(path, b"x").unwrap();
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+                Self { dir: dir.into() }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let held = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .share_mode(0)
+                    .open(path)
+                    .unwrap();
+                Self { _held: held }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Undeletable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[track_caller]
+    fn wait_removed(work: &Path) {
+        let start = Instant::now();
+        while history::has_copies(work) {
+            assert!(start.elapsed() < WAIT, "写しの消し直しを待てませんでした");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 読み終えたときに消せなかった写しは、ブラウザをオフにした後も、消せるまで消し直す。
+    // [IDX-021]
+    #[test]
+    fn a_copy_that_could_not_be_removed_is_removed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, ready) = channel();
+        let work = dir.path().join("copy");
+        let sync = BrowserSync::spawn(work.clone(), Duration::from_millis(50), move || {
+            let _ = tx.send(());
+        });
+        let roots = BrowserRoots::from_local_app_data(dir.path());
+        write_history(
+            &roots.chrome.clone().unwrap().join("Default"),
+            &[("https://a.example/", "a", now_ms(), 1)],
+        );
+        sync.set_roots(roots);
+        let held = Arc::new(Mutex::new(None));
+        let holding = held.clone();
+        sync.on_copied(move |snapshot| {
+            *holding.lock().unwrap() = Some(Undeletable::new(snapshot));
+        });
+        sync.select(vec![profile("Default")]);
+        ready.recv_timeout(WAIT).unwrap();
+        let batch = sync.take_batch().unwrap();
+        sync.finished(&batch);
+        sync.select(Vec::new());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(history::has_copies(&work), "消せないあいだは残る");
+        held.lock().unwrap().take();
+        wait_removed(&work);
+    }
+
+    /// 起動時に消せなかった写しも、消せるまで消し直す。
+    // [IDX-021]
+    #[test]
+    fn a_copy_that_could_not_be_removed_at_startup_is_removed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("copy");
+        let leftover = work.join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        let held = Undeletable::new(&leftover);
+        let _sync = BrowserSync::spawn(work.clone(), Duration::from_millis(50), || {});
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(history::has_copies(&work), "消せないあいだは残る");
+        drop(held);
+        wait_removed(&work);
     }
 }

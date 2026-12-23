@@ -1,6 +1,7 @@
 // Chrome か Edge をテスト用のプロファイルで起動し、架空のページの履歴とブックマークを作る。
 // 使い方: node browser_profile.mjs <ブラウザの実行ファイル> <ユーザーデータのフォルダ>
 // 作り終えたら {"origin": "..."} を 1 行で出力し、標準入力が閉じるまでブラウザを起動したままにする。
+// 標準入力が閉じる前にブラウザが終了したら、エラーで終了する。
 // ネットワークの外への接続はしない（ページは、このプログラムが 127.0.0.1 で返す）。
 
 import { spawn } from "node:child_process";
@@ -128,9 +129,10 @@ try {
   );
 
   console.log(JSON.stringify({ origin }));
-  await new Promise((resolve) => {
+  await new Promise((resolve, reject) => {
     process.stdin.on("end", resolve);
     process.stdin.resume();
+    exited.then(() => reject(new Error("ブラウザが先に終了しました")));
   });
   await devtools.send("Browser.close").catch(() => {});
   await Promise.race([exited, sleep(20_000)]);

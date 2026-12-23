@@ -501,13 +501,15 @@ impl SearchIndex {
                         tx.execute_batch(SCHEMA_NOTES)?;
                     }
                 }
+                // 前の版に戻して開いた索引には、ページの表と部分一致の索引が残っている。
+                substring::drop_index(&tx, "pages")?;
+                tx.execute_batch("DROP TABLE IF EXISTS pages;")?;
                 tx.execute_batch(pages::SCHEMA)?;
                 // 取り外したドライブの資料も検索できるように、保存済みの行から部分一致の索引を作る。
                 substring::drop_index(&tx, "docs")?;
                 substring::create(&tx, "docs", DOCS_FTS_COLUMNS)?;
                 substring::drop_index(&tx, "notes")?;
                 substring::create(&tx, "notes", NOTES_FTS_COLUMNS)?;
-                substring::drop_index(&tx, "pages")?;
                 substring::create(&tx, "pages", PAGES_FTS_COLUMNS)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -648,33 +650,49 @@ impl SearchIndex {
     }
 
     fn delete_docs(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<usize> {
-        // 消す資料の正規化済みテキストが 256 KiB 以上かつ全体の 1% 以上のとき、FTS5 のセグメントを統合する。
+        const BYTES: &str =
+            "octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body)";
+        Self::delete_rows(tx, "docs", BYTES, 256 * 1024, filter, value)
+    }
+
+    /// `table` の `filter` に当てはまる行を消し、その語を `{table}_fts` から取り除く。`bytes` は、行の正規化済みテキストの大きさの式で、
+    /// 消す行の合計が `merge_bytes` 以上かつ全体の 1% 以上のときは、FTS5 のセグメントを統合する。
+    /// 呼び出し側が書き込みを確定しなければ（失敗や終了）、行と `secure-delete` の設定は元のまま残る。
+    fn delete_rows(
+        tx: &Transaction<'_>,
+        table: &str,
+        bytes: &str,
+        merge_bytes: usize,
+        filter: &str,
+        value: &str,
+    ) -> Result<usize> {
         let merge: bool = tx.query_row(
-            &format!("WITH sizes AS NOT MATERIALIZED (
-                 SELECT folder, path, octet_length(norm_title) + octet_length(norm_name) + octet_length(norm_body) AS bytes
-                 FROM docs
+            &format!(
+                "WITH sizes AS NOT MATERIALIZED (
+                 SELECT *, {bytes} AS bytes FROM {table}
              ), removed AS (
                  SELECT coalesce(sum(bytes), 0) AS bytes FROM sizes WHERE {filter}
              )
              SELECT CASE WHEN bytes >= ?2 THEN bytes * 100 >= (SELECT sum(bytes) FROM sizes)
-                         ELSE 0 END FROM removed"),
-            params![value, 256 * 1024],
+                         ELSE 0 END FROM removed"
+            ),
+            params![value, merge_bytes as i64],
             |row| row.get(0),
         )?;
         if merge {
             // 削除する語を記録し、行ごとの葉ページの書き換えを省く。
             tx.execute(
-                "INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)",
+                &format!("INSERT INTO {table}_fts({table}_fts, rank) VALUES ('secure-delete', 0)"),
                 [],
             )?;
         }
-        let removed = tx.execute(&format!("DELETE FROM docs WHERE {filter}"), [value])?;
+        let removed = tx.execute(&format!("DELETE FROM {table} WHERE {filter}"), [value])?;
         if merge {
             // 全セグメントを統合して削除した語を取り除き、設定を戻してからコミットする。
-            tx.execute_batch(
-                "INSERT INTO docs_fts(docs_fts) VALUES ('optimize');
-                 INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 1);",
-            )?;
+            tx.execute_batch(&format!(
+                "INSERT INTO {table}_fts({table}_fts) VALUES ('optimize');
+                 INSERT INTO {table}_fts({table}_fts, rank) VALUES ('secure-delete', 1);"
+            ))?;
         }
         Ok(removed)
     }
@@ -718,6 +736,12 @@ impl SearchIndex {
         tx.commit()?;
         // 空き領域を詰めてから、書き込みの途中の内容（-wal）を本体に反映して空にする
         self.conn.execute_batch("VACUUM;")?;
+        self.truncate_wal()
+    }
+
+    /// 書き込みの途中の内容（-wal）を本体に反映して空にし、消した内容を残さない。
+    /// ほかの接続が読み書きしていて済ませられなければ、エラーにする。
+    fn truncate_wal(&self) -> Result<()> {
         let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;

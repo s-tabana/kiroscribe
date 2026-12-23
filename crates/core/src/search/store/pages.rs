@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{params, params_from_iter};
+use rusqlite::{params, params_from_iter, Transaction, TransactionBehavior};
 
 use super::{epoch_in, epoch_key, is_search_suspended, SearchIndex, EPOCHS};
 use crate::error::Result;
@@ -30,6 +30,9 @@ CREATE TABLE pages (
 );
 CREATE INDEX pages_url ON pages(url);
 "#;
+
+/// 保存してある行の内容（題名・フォルダ・最後に見た日時・見た回数）。
+type StoredPage = (String, String, i64, i64);
 
 /// ページの行の出どころ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -95,20 +98,24 @@ fn in_scope(profiles: usize, hidden: usize) -> String {
 
 impl SearchIndex {
     /// プロファイルの履歴かブックマークの行を、読んだ内容に置き換える（変わった行だけを書き換える）。
+    /// 消した内容を `-wal` から取り除けなければ、エラーにする（同じ呼び出しを繰り返すと、取り除き直す）。
     pub fn replace_pages(&self, profile: &str, kind: PageKind, pages: &[PageEntry]) -> Result<()> {
         #[cfg(test)]
         super::super::fault::write("replace_pages")?;
         let tx = self.conn.unchecked_transaction()?;
         {
-            let mut stored: HashMap<String, (String, String, i64, i64)> = tx
+            let mut stored: HashMap<String, (i64, StoredPage)> = tx
                 .prepare(
-                    "SELECT url, title, folder, last_visit, visits FROM pages
+                    "SELECT url, id, title, folder, last_visit, visits FROM pages
                      WHERE profile = ?1 AND kind = ?2",
                 )?
                 .query_map(params![profile, kind.as_str()], |row| {
                     Ok((
                         row.get(0)?,
-                        (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?),
+                        (
+                            row.get(1)?,
+                            (row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?),
+                        ),
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
@@ -120,7 +127,7 @@ impl SearchIndex {
                    norm_url = excluded.norm_url, norm_folder = excluded.norm_folder",
             )?;
             for page in pages {
-                let same = stored.remove(&page.url).is_some_and(|row| {
+                let same = stored.remove(&page.url).is_some_and(|(_, row)| {
                     row == (
                         page.title.clone(),
                         page.folder.clone(),
@@ -144,30 +151,40 @@ impl SearchIndex {
                     normalize(&page.folder),
                 ])?;
             }
-            let mut delete =
-                tx.prepare("DELETE FROM pages WHERE profile = ?1 AND kind = ?2 AND url = ?3")?;
-            for url in stored.keys() {
-                delete.execute(params![profile, kind.as_str(), url])?;
+            let removed: Vec<i64> = stored.values().map(|(id, _)| *id).collect();
+            if !removed.is_empty() {
+                Self::delete_pages(
+                    &tx,
+                    "id IN (SELECT value FROM json_each(?1))",
+                    &serde_json::to_string(&removed)?,
+                )?;
             }
         }
         tx.commit()?;
-        Ok(())
+        // 前の呼び出しで取り除けなかった内容も残さないように、消した行がなくても行う
+        self.truncate_wal()
+    }
+
+    fn delete_pages(tx: &Transaction<'_>, filter: &str, value: &str) -> Result<usize> {
+        const BYTES: &str =
+            "octet_length(norm_title) + octet_length(norm_url) + octet_length(norm_folder)";
+        // ページの行は短く、同じ大きさでも行が多い。1 行ずつ消す時間は行の数で増えるので、資料より小さい大きさで統合する
+        Self::delete_rows(tx, "pages", BYTES, 16 * 1024, filter, value)
     }
 
     /// `profiles` にないプロファイルの行をすべて消す。
+    /// 消した内容を `-wal` から取り除けなければ、エラーにする（同じ呼び出しを繰り返すと、取り除き直す）。
     pub fn retain_pages(&self, profiles: &[String]) -> Result<()> {
         #[cfg(test)]
         super::super::fault::write("retain_pages")?;
-        let removed = self.conn.execute(
-            "DELETE FROM pages WHERE profile NOT IN (SELECT value FROM json_each(?1))",
-            [serde_json::to_string(profiles)?],
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::delete_pages(
+            &tx,
+            "profile NOT IN (SELECT value FROM json_each(?1))",
+            &serde_json::to_string(profiles)?,
         )?;
-        if removed > 0 {
-            // 消した内容を、書き込みの途中の内容を持つファイルにも残さない
-            self.conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        }
-        Ok(())
+        tx.commit()?;
+        self.truncate_wal()
     }
 
     /// プロファイルの行の数。
@@ -495,5 +512,185 @@ mod tests {
             )
             .unwrap();
         assert_eq!(search(&index, &["経費"], &["chrome:Default"]).len(), 1);
+    }
+
+    /// 前の版（版 5）は、版 6 の索引を開くと、ページの表を残したまま版を 5 に戻す。
+    // [IDX-012]
+    #[test]
+    fn version_five_index_with_a_leftover_page_table_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        {
+            let index = SearchIndex::open(&path).unwrap();
+            index
+                .replace_pages(
+                    "chrome:Default",
+                    PageKind::History,
+                    &[page("https://a.example/", "鸞のページ", "", 1, 1)],
+                )
+                .unwrap();
+            index
+                .conn
+                .execute_batch(
+                    "INSERT INTO bindings VALUES ('/r', 'p', 'r'); PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+        let index = SearchIndex::open(&path).unwrap();
+        assert!(index.binding(std::path::Path::new("/r")).unwrap().is_some());
+        assert!(search(&index, &["鸞"], &["chrome:Default"]).is_empty());
+        index.retain_pages(&terms(&["chrome:Default"])).unwrap();
+        assert_not_in_files(&path, "鸞");
+        index
+            .replace_pages(
+                "chrome:Default",
+                PageKind::History,
+                &[page("https://b.example/", "経費", "", 1, 1)],
+            )
+            .unwrap();
+        assert_eq!(search(&index, &["経費"], &["chrome:Default"]).len(), 1);
+    }
+
+    #[track_caller]
+    fn assert_not_in_files(path: &std::path::Path, marker: &str) {
+        for file in index_files(path) {
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            assert!(
+                !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                "消した内容を、ファイルに残さない: {file:?}"
+            );
+        }
+    }
+
+    // [IDX-023]
+    #[test]
+    fn replacing_pages_leaves_no_removed_contents_in_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        let index = SearchIndex::open(&path).unwrap();
+        let kept = page("https://a.example/", "ふつうの題名", "", 1, 1);
+        let removed = page("https://secret.example/x", "鸞の病院の予約", "", 1, 1);
+        index
+            .replace_pages(
+                "chrome:Default",
+                PageKind::History,
+                &[kept.clone(), removed],
+            )
+            .unwrap();
+        index
+            .replace_pages("chrome:Default", PageKind::History, &[kept])
+            .unwrap();
+        assert_not_in_files(&path, "鸞");
+        assert_not_in_files(&path, "secret.example");
+    }
+
+    /// 検索の接続が読んでいて `-wal` を空にできない消去は、エラーにする。やり直すと、消し終える。
+    // [IDX-023][IDX-030]
+    #[test]
+    fn removal_that_cannot_truncate_the_wal_fails_until_it_is_retried() {
+        type Removal = fn(&SearchIndex) -> Result<()>;
+        let removals: [Removal; 2] = [
+            |index| index.retain_pages(&[]),
+            |index| index.replace_pages("chrome:Default", PageKind::History, &[]),
+        ];
+        for remove in removals {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            index
+                .replace_pages(
+                    "chrome:Default",
+                    PageKind::History,
+                    &[page("https://secret.example/x", "鸞の病院の予約", "", 1, 1)],
+                )
+                .unwrap();
+            let reader = SearchIndex::open_existing(&path).unwrap();
+            reader.conn.execute_batch("BEGIN").unwrap();
+            reader
+                .count_pages("chrome:Default", PageKind::History)
+                .unwrap();
+            assert!(remove(&index).is_err(), "読み終えるまで、消し終えない");
+            reader.conn.execute_batch("COMMIT").unwrap();
+            remove(&index).unwrap();
+            assert_not_in_files(&path, "鸞");
+        }
+    }
+
+    /// 合わせて 256 KiB を超える題名のページ。`鸞` は、消す行の目印。
+    fn many_pages() -> Vec<PageEntry> {
+        (0..300)
+            .map(|i| {
+                let title = format!("鸞{i} {}", "あ".repeat(400));
+                page(&format!("https://many.example/{i}"), &title, "", 1, 1)
+            })
+            .collect()
+    }
+
+    fn secure_delete(index: &SearchIndex) -> i64 {
+        index
+            .conn
+            .query_row(
+                "SELECT v FROM pages_fts_config WHERE k = 'secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// 多くのページの消去は、`secure-delete` を 0 にして消してから統合する。途中で失敗したら、行も設定も元のまま。
+    // [IDX-030]
+    #[test]
+    fn many_pages_are_removed_by_merging_segments_and_restore_secure_delete() {
+        type Removal = fn(&SearchIndex) -> Result<()>;
+        let removals: [Removal; 2] = [
+            |index| index.retain_pages(&["edge:Default".to_string()]),
+            |index| index.replace_pages("chrome:Default", PageKind::History, &[]),
+        ];
+        for remove in removals {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(INDEX_FILE);
+            let index = SearchIndex::open(&path).unwrap();
+            index
+                .replace_pages("chrome:Default", PageKind::History, &many_pages())
+                .unwrap();
+            index
+                .replace_pages(
+                    "edge:Default",
+                    PageKind::History,
+                    &[page("https://kept.example/", "残るページ", "", 1, 1)],
+                )
+                .unwrap();
+            index
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_delete AFTER DELETE ON pages
+                     WHEN old.url = 'https://many.example/299'
+                       AND (SELECT v FROM pages_fts_config WHERE k = 'secure-delete') = 0 BEGIN
+                         SELECT RAISE(ABORT, 'injected');
+                     END;",
+                )
+                .unwrap();
+            let error = remove(&index).unwrap_err();
+            assert!(error.to_string().contains("injected"), "{error}");
+            assert_eq!(secure_delete(&index), 1);
+            assert_eq!(
+                index
+                    .count_pages("chrome:Default", PageKind::History)
+                    .unwrap(),
+                300
+            );
+            index
+                .conn
+                .execute_batch("DROP TRIGGER fail_delete;")
+                .unwrap();
+            remove(&index).unwrap();
+            assert_eq!(secure_delete(&index), 1);
+            assert_not_in_files(&path, "鸞");
+            assert_eq!(
+                search(&index, &["残る"], &["edge:Default", "chrome:Default"]).len(),
+                1
+            );
+            assert!(search(&index, &["鸞"], &["chrome:Default"]).is_empty());
+        }
     }
 }

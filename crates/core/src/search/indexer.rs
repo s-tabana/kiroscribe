@@ -457,9 +457,13 @@ impl Indexer {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(COPY_DIR);
-        let browser = Arc::new(BrowserSync::spawn(work_dir, move || {
-            let _ = notify.send(Message::Browser);
-        }));
+        let browser = Arc::new(BrowserSync::spawn(
+            work_dir,
+            intervals.purge_retry,
+            move || {
+                let _ = notify.send(Message::Browser);
+            },
+        ));
         worker.browser = Some(browser.clone());
         #[cfg(windows)]
         {
@@ -734,6 +738,16 @@ impl Indexer {
     #[doc(hidden)]
     pub fn set_browser_period(&self, period: Duration) {
         self.inner.browser.set_period(period);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_browser_idle(&self) -> bool {
+        self.inner.browser.is_idle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_browser_copy(&self, hook: impl Fn(&Path) + Send + Sync + 'static) {
+        self.inner.browser.on_copied(hook);
     }
 
     /// 読めなかったプロファイルの履歴かブックマークと、その理由。
@@ -5166,7 +5180,11 @@ mod tests {
                 note_source: worker.note_source.clone(),
                 #[cfg(windows)]
                 folder_settings: None,
-                browser: Arc::new(BrowserSync::spawn(path.with_extension("copy"), || {})),
+                browser: Arc::new(BrowserSync::spawn(
+                    path.with_extension("copy"),
+                    PURGE_RETRY,
+                    || {},
+                )),
             }),
         };
         (indexer, worker, rx)

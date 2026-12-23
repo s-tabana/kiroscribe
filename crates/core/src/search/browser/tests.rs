@@ -118,6 +118,12 @@ fn wait_found(indexer: &Indexer, expected: &[&str]) {
     }
 }
 
+/// 読み直しを反映し終えるまで待つ。終える前に録音を始めても、読み直さない。
+#[track_caller]
+fn wait_read(indexer: &Indexer) {
+    wait_until("読み直しの終了", || indexer.is_browser_idle());
+}
+
 /// 読み直しが終わって何も残っていないことを、少し待って確かめる。
 fn settle() {
     std::thread::sleep(Duration::from_millis(300));
@@ -186,6 +192,7 @@ fn pages_are_read_again_when_recording_starts_while_recording_and_on_rebuild() {
         ["https://a.example/"],
         "時点のないときは読まない"
     );
+    wait_read(&indexer);
     indexer.set_recording_note(Some("note"));
     wait_found(&indexer, &["https://b.example/"]);
     indexer.set_recording_note(None);
@@ -284,6 +291,7 @@ fn a_profile_being_written_keeps_its_previous_pages() {
     let indexer = fixture.start(&[&chrome(), &edge()]);
     wait_found(&indexer, &["https://a.example/", "https://e.example/"]);
 
+    wait_read(&indexer);
     let history = fixture.profile_dir(&chrome()).join("History");
     std::fs::write(&history, b"").unwrap();
     indexer.set_recording_note(Some("note"));
@@ -299,6 +307,7 @@ fn a_profile_being_written_keeps_its_previous_pages() {
     std::fs::remove_file(&history).unwrap();
     indexer.set_recording_note(Some("note"));
     wait_found(&indexer, &["https://e.example/"]);
+    wait_read(&indexer);
     assert_eq!(
         indexer.browser_failures(),
         [(chrome(), PageKind::History, ReadFailure::Missing)]
@@ -318,6 +327,7 @@ fn pages_are_stored_after_the_index_becomes_writable() {
     fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
     let indexer = fixture.start(&[&chrome()]);
     wait_found(&indexer, &["https://a.example/"]);
+    wait_read(&indexer);
     let lock = rusqlite::Connection::open(fixture.data().join(INDEX_FILE)).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     fixture.history(&chrome(), &[("https://b.example/", "ページ B")]);
@@ -378,4 +388,79 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
     ] {
         assert!(!raw.contains(secret), "{secret} を書かない: {raw}");
     }
+}
+
+/// 写しのフォルダに残っているものの数。
+fn copies_left(fixture: &Fixture) -> usize {
+    std::fs::read_dir(fixture.data().join(COPY_DIR)).map_or(0, |entries| entries.count())
+}
+
+// [IDX-021]
+#[test]
+fn shutting_down_while_reading_waits_until_the_copy_is_removed() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.spawn(Intervals::default());
+    let (copied, waiting) = std::sync::mpsc::channel();
+    indexer.on_browser_copy(move |_| {
+        let _ = copied.send(());
+        std::thread::sleep(Duration::from_secs(1));
+    });
+    indexer.enable(Vec::new());
+    select(&indexer, &[&chrome()]);
+    waiting.recv_timeout(WAIT).unwrap();
+    assert_eq!(copies_left(&fixture), 1);
+    assert!(indexer.shutdown_and_wait(WAIT));
+    assert_eq!(copies_left(&fixture), 0);
+}
+
+/// 写しを作れないときは、前に読めた内容を残す。
+// [IDX-023]
+#[test]
+fn a_profile_that_cannot_be_copied_keeps_its_previous_pages() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_found(&indexer, &["https://a.example/"]);
+    // 写し先のフォルダと同じ名前のファイルがあると、写しを作れない
+    let work = fixture.data().join(COPY_DIR);
+    wait_read(&indexer);
+    let _ = std::fs::remove_dir(&work);
+    std::fs::write(&work, b"").unwrap();
+    indexer.set_recording_note(Some("note"));
+    let failed = (chrome(), PageKind::History, ReadFailure::CopyFailed);
+    wait_until("写しを作れない理由", || {
+        indexer.browser_failures().contains(&failed)
+    });
+    assert_eq!(found(&indexer), ["https://a.example/"]);
+}
+
+/// 検索が索引を読んでいて消し終えられないときは、読み終えた後に消し直す。
+// [IDX-030]
+#[test]
+fn removal_is_retried_until_the_removed_pages_leave_the_files() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://secret.example/", "鸞のページ")]);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_found(&indexer, &["https://secret.example/"]);
+    let index_path = fixture.data().join(INDEX_FILE);
+    let reader = rusqlite::Connection::open(&index_path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM pages", [], |row| row.get(0))
+        .unwrap();
+    let left = || {
+        crate::search::store::index_files(&index_path)
+            .iter()
+            .any(|file| {
+                let bytes = std::fs::read(file).unwrap_or_default();
+                bytes.windows("鸞".len()).any(|w| w == "鸞".as_bytes())
+            })
+    };
+    select(&indexer, &[]);
+    // 検索の接続を待つ時間（2 秒）を過ぎるまで
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(left(), "読んでいる間は、書き込みの途中の内容に残る");
+    reader.execute_batch("COMMIT").unwrap();
+    wait_until("消し直し", || !left());
 }
