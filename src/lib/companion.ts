@@ -57,9 +57,31 @@ export function indexStatusText(status: SearchIndexStatus): string {
       return "会議の相棒がオフのため、索引は作っていません";
   }
 }
-export const COMPANION_SOURCE_LABEL = {
-  folder: "ローカルのフォルダ",
-  note: "Kiroscribe の過去のノート",
+function hostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+/** 探し先の名前。ブラウザの資料は、ページのホスト名を添える */
+export function companionSourceLabel({ source, location }: CompanionResult): string {
+  switch (source) {
+    case "folder":
+      return "ローカルのフォルダ";
+    case "note":
+      return "Kiroscribe の過去のノート";
+    case "browser":
+      return `ブラウザ（${hostname(location)}）`;
+  }
+}
+
+/** 探し先ごとの、コピーと開くのボタンの名前と、コピーしたときの表示 */
+export const COMPANION_ACTIONS = {
+  folder: { copy: "パスをコピー", copied: "パスをコピーしました", open: "ファイルを開く" },
+  note: { copy: "要点をコピー", copied: "要点をコピーしました", open: "ノートを開く" },
+  browser: { copy: "URL をコピー", copied: "URL をコピーしました", open: "ブラウザで開く" },
 } as const;
 
 export function companionCopyText(result: CompanionResult): string {

@@ -8,7 +8,7 @@ use super::history::tests::write_history;
 use super::history::COPY_DIR;
 use super::{BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use crate::debug_log::DebugLog;
-use crate::search::{IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
+use crate::search::{BrowserFailure, IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
 use crate::time::now_ms;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -282,6 +282,7 @@ fn removing_a_profile_or_turning_off_removes_its_pages() {
 }
 
 /// 書き込み中で読めないときは前の内容を残し、ほかの理由では消す。ほかのプロファイルは読む。
+/// 理由は、索引の状態にも添える。
 // [IDX-023]
 #[test]
 fn a_profile_being_written_keeps_its_previous_pages() {
@@ -312,11 +313,22 @@ fn a_profile_being_written_keeps_its_previous_pages() {
         indexer.browser_failures(),
         [(chrome(), PageKind::History, ReadFailure::Missing)]
     );
+    wait_until("状態の理由", || {
+        indexer.status().browser
+            == [BrowserFailure {
+                browser: BrowserKind::Chrome,
+                dir: "Default".into(),
+                kind: PageKind::History,
+                reason: ReadFailure::Missing,
+            }]
+    });
     // 読めるようになったら、理由を消す
     fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
     indexer.set_recording_note(Some("note"));
     wait_found(&indexer, &["https://a.example/", "https://e.example/"]);
-    wait_until("理由の消去", || indexer.browser_failures().is_empty());
+    wait_until("理由の消去", || {
+        indexer.browser_failures().is_empty() && indexer.status().browser.is_empty()
+    });
 }
 
 /// 索引に書けないあいだは反映せず、書けるようになったら反映する。
@@ -387,6 +399,72 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
         data.to_str().unwrap(),
     ] {
         assert!(!raw.contains(secret), "{secret} を書かない: {raw}");
+    }
+}
+
+// [CMP-012][IDX-024]
+#[test]
+fn pages_sent_alike_do_not_crowd_out_other_pages() {
+    let fixture = Fixture::new();
+    let mut urls: Vec<String> = (0..9)
+        .map(|i| format!("https://a.example/expense?tab={i}"))
+        .collect();
+    urls.push("https://z.example/expense".into());
+    let pages: Vec<(&str, &str)> = urls.iter().map(|u| (u.as_str(), "経費のページ")).collect();
+    fixture.history(&chrome(), &pages);
+    let indexer = fixture.start(&[&chrome()]);
+    wait_until("履歴の反映", || found(&indexer).len() == urls.len());
+    let mut places: Vec<String> = crate::companion::candidates::search(
+        &indexer,
+        &["経費".to_string()],
+        None,
+        &[],
+        None,
+        now_ms(),
+    )
+    .iter()
+    .map(|c| c.send_place())
+    .collect();
+    places.sort();
+    assert_eq!(
+        places,
+        ["https://a.example/expense", "https://z.example/expense"]
+    );
+}
+
+/// 画面は、読めなかった理由を、項目の名前と値で読み分ける。
+// [IDX-025][IPC-003][IPC-004]
+#[test]
+fn browser_failures_are_serialized_with_the_names_the_screen_reads() {
+    for (browser, browser_name) in [(BrowserKind::Chrome, "chrome"), (BrowserKind::Edge, "edge")] {
+        for (kind, kind_name) in [
+            (PageKind::History, "history"),
+            (PageKind::Bookmark, "bookmark"),
+        ] {
+            for (reason, reason_name) in [
+                (ReadFailure::Missing, "missing"),
+                (ReadFailure::Unopenable, "unopenable"),
+                (ReadFailure::Writing, "writing"),
+                (ReadFailure::CopyFailed, "copyFailed"),
+                (ReadFailure::Unsupported, "unsupported"),
+            ] {
+                let failure = BrowserFailure {
+                    browser,
+                    dir: "Profile 1".into(),
+                    kind,
+                    reason,
+                };
+                assert_eq!(
+                    serde_json::to_value(failure).unwrap(),
+                    serde_json::json!({
+                        "browser": browser_name,
+                        "dir": "Profile 1",
+                        "kind": kind_name,
+                        "reason": reason_name,
+                    })
+                );
+            }
+        }
     }
 }
 

@@ -52,6 +52,8 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "get_companion_state",
     "open_companion_file",
     "open_companion_note",
+    "open_companion_page",
+    "get_browser_profiles",
     "append_companion_result",
     "get_companion_window_state",
     "expand_companion_window",

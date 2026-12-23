@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { COMPANION_SOURCE_LABEL } from "../lib/companion";
+import { companionSourceLabel } from "../lib/companion";
 import { SPEAKER_LABEL, type CompanionBadge, type Segment, type Speaker, type TranscriptBreak } from "../lib/types";
 import { timeLabel } from "../lib/dates";
 
@@ -102,7 +102,7 @@ function ResultBadge({ badge, selected, onClick }: { badge: CompanionBadge; sele
     return (
       <button type="button" className="companion-badge companion-found" aria-pressed={selected} onClick={onClick}>
         <strong>{badge.result.title}</strong>
-        <small>{COMPANION_SOURCE_LABEL[badge.result.source]}{selected && " · 中央に表示中"}</small>
+        <small>{companionSourceLabel(badge.result)}{selected && " · 中央に表示中"}</small>
       </button>
     );
   }

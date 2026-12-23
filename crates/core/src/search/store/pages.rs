@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use rusqlite::{params, params_from_iter, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
 use super::{epoch_in, epoch_key, is_search_suspended, SearchIndex, EPOCHS};
 use crate::error::Result;
@@ -35,7 +36,8 @@ CREATE INDEX pages_url ON pages(url);
 type StoredPage = (String, String, i64, i64);
 
 /// ページの行の出どころ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PageKind {
     History,
     Bookmark,
@@ -236,6 +238,8 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let n = terms.len();
+        // 上限なし（`usize::MAX`）は、SQLite の整数の範囲にする
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let matched = (1..=n)
             .map(|i| {
                 format!("MAX(instr(pages.norm_title, ?{i}) > 0 OR instr(pages.norm_url, ?{i}) > 0 OR instr(pages.norm_folder, ?{i}) > 0)")

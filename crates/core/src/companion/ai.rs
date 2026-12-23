@@ -199,8 +199,9 @@ pub fn select_user_message(utterance: &str, target: &str, candidates: &[Candidat
     );
     for (i, c) in candidates.iter().enumerate() {
         let source = match c.kind {
-            super::candidates::SourceKind::Folder => "ローカルのフォルダ",
-            super::candidates::SourceKind::Note => "Kiroscribe の過去のノート",
+            super::candidates::SourceKind::Folder => "ローカルのフォルダ".to_string(),
+            super::candidates::SourceKind::Note => "Kiroscribe の過去のノート".to_string(),
+            super::candidates::SourceKind::Browser => browser_source(&c.send_location),
         };
         out.push_str(&format!(
             "[{}] 題名: {}\n探し先: {source}\n場所: {}\n",
@@ -217,6 +218,15 @@ pub fn select_user_message(utterance: &str, target: &str, candidates: &[Candidat
         }
     }
     strip_queries(&out)
+}
+
+/// ブラウザの資料の探し先の名前（「ブラウザ（<ホスト名>）」）。
+fn browser_source(url: &str) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
+    format!("ブラウザ（{host}）")
 }
 
 /// 決まった形の出力を求める `POST /messages` の本文（モデルは送るときに入れる）。

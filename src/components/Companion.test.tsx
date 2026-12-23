@@ -5,7 +5,7 @@ import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
 import { createMemoryBackend } from "../lib/memoryBackend";
 import { COMPANION_PRICES, hourlyCostText, hourlyCostUsd, indexStatusText } from "../lib/companion";
-import type { Settings } from "../lib/types";
+import type { BrowserListing, Settings } from "../lib/types";
 
 const FOLDER = "C:\\Users\\tabana\\Documents\\共有資料";
 
@@ -207,7 +207,7 @@ describe("会議の相棒の設定", () => {
   });
 
   it("[IDX-008] 索引の状態の文", () => {
-    const base = { done: 0, total: 0, files: 0, updatedAt: null, folders: [], revision: 0 };
+    const base = { done: 0, total: 0, files: 0, updatedAt: null, folders: [], browser: [], revision: 0 };
     expect(indexStatusText({ ...base, state: "building", done: 1234, total: 5000 })).toBe("索引を作っています（1,234 / 5,000 件）");
     expect(indexStatusText({ ...base, state: "ready", files: 5000, updatedAt: new Date(2026, 0, 1, 9, 5).getTime() })).toBe(
       "索引に入っています: 5,000 件（9:05 に更新）",
@@ -296,5 +296,118 @@ describe("会議の相棒の設定", () => {
     const list = within(area).getByLabelText("会議の相棒が PC の外に送るもの");
     expect(list).toHaveTextContent("このモデルの料金は、Anthropic の料金表で確かめてください");
     expect(list).not.toHaveTextContent("多めに見積もった額");
+  });
+});
+
+describe("ブラウザの履歴とブックマークの設定", () => {
+  const browserCheck = () => screen.getByLabelText(/^ブラウザの履歴とブックマーク（Chrome・Edge）/);
+  const sends = () => screen.getByLabelText("会議の相棒が PC の外に送るもの");
+  const profiles = () => screen.queryByRole("group", { name: "探すプロファイル" });
+  const LISTINGS: BrowserListing[] = [
+    {
+      browser: "chrome",
+      profiles: [
+        { browser: "chrome", dir: "Default", name: "仕事用" },
+        { browser: "chrome", dir: "Profile 1", name: "個人用" },
+      ],
+      failure: null,
+    },
+    { browser: "edge", profiles: [], failure: "missing" },
+  ];
+
+  function setupBrowser(settings: Partial<Settings> = {}) {
+    const rendered = setup(settings);
+    const list = vi.spyOn(rendered.backend, "getBrowserProfiles").mockResolvedValue(LISTINGS);
+    return { ...rendered, list };
+  }
+
+  it("[IDX-020][IDX-029] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
+    const user = userEvent.setup();
+    const { backend, list } = setupBrowser();
+    await section();
+    expect(browserCheck()).not.toBeChecked();
+    expect(profiles()).not.toBeInTheDocument();
+    expect(list).not.toHaveBeenCalled();
+    expect(sends()).not.toHaveTextContent("ブラウザ");
+    const description = browserCheck().closest("label") as HTMLElement;
+    expect(description).toHaveTextContent("クエリとフラグメントを除いた URL は、相棒が資料を選ぶときに Anthropic へ送られます");
+    expect(description).toHaveTextContent("ブックマークのフォルダの名前は送られません");
+    expect(description).toHaveTextContent("ほかの端末から同期された履歴と、アカウントに保存したブックマークも含まれることがあります");
+
+    await user.click(browserCheck());
+    const work = await screen.findByRole("checkbox", { name: "Chrome: 仕事用" });
+    expect(work).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Chrome: 個人用" })).not.toBeChecked();
+    expect(profiles()).toHaveTextContent("Edge: 見つかりません");
+    expect(profiles()).toHaveTextContent("探すプロファイルを選んでください。");
+    expect(sends()).toHaveTextContent("クエリとフラグメントを除いた URL");
+    expect(sends()).toHaveTextContent("ブラウザの履歴の全体・ブックマークのフォルダの名前は送りません");
+
+    await user.click(work);
+    expect(profiles()).not.toHaveTextContent("探すプロファイルを選んでください。");
+    // 保存するまでは、オフのまま
+    expect((await backend.getSettings()).companionBrowser).toBe(false);
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(async () => expect((await backend.getSettings()).companionBrowser).toBe(true));
+    expect((await backend.getSettings()).browserProfiles).toEqual([{ browser: "chrome", dir: "Default" }]);
+  });
+
+  it("[IDX-029] オフにすると一覧を閉じ、もう一度オンにすると同じ選択で表示する", async () => {
+    const user = userEvent.setup();
+    const { backend } = setupBrowser({
+      companionBrowser: true,
+      browserProfiles: [{ browser: "chrome", dir: "Profile 1" }],
+    });
+    expect(await screen.findByRole("checkbox", { name: "Chrome: 個人用" })).toBeChecked();
+
+    await user.click(browserCheck());
+    expect(profiles()).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(async () => expect((await backend.getSettings()).companionBrowser).toBe(false));
+    expect((await backend.getSettings()).browserProfiles).toEqual([{ browser: "chrome", dir: "Profile 1" }]);
+
+    await user.click(browserCheck());
+    expect(await screen.findByRole("checkbox", { name: "Chrome: 個人用" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Chrome: 仕事用" })).not.toBeChecked();
+  });
+
+  it("[IDX-025] 読めなかった履歴とブックマークの理由を表示し、一覧にないプロファイルは選択を外せる", async () => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({
+      settings: {
+        companionBrowser: true,
+        browserProfiles: [
+          { browser: "chrome", dir: "Default" },
+          { browser: "chrome", dir: "Profile 1" },
+          { browser: "edge", dir: "Profile 9" },
+        ],
+      },
+    });
+    vi.spyOn(backend, "getBrowserProfiles").mockResolvedValue(LISTINGS);
+    const status = await backend.getSearchIndexStatus();
+    vi.spyOn(backend, "getSearchIndexStatus").mockResolvedValue({
+      ...status,
+      browser: [
+        { browser: "chrome", dir: "Default", kind: "history", reason: "writing" },
+        { browser: "chrome", dir: "Default", kind: "bookmark", reason: "unsupported" },
+        { browser: "edge", dir: "Profile 9", kind: "history", reason: "unopenable" },
+        { browser: "chrome", dir: "Profile 1", kind: "history", reason: "copyFailed" },
+      ],
+    });
+    render(
+      <BackendContext.Provider value={backend}>
+        <SettingsDialogWithUpdater onClose={() => undefined} />
+      </BackendContext.Provider>,
+    );
+
+    const work = await screen.findByRole("checkbox", { name: /^Chrome: 仕事用/ });
+    await waitFor(() => expect(work.closest("label")).toHaveTextContent("履歴: 書き込み中"));
+    expect(work.closest("label")).toHaveTextContent("ブックマーク: 対応していない形式");
+    const personal = screen.getByRole("checkbox", { name: /^Chrome: 個人用/ });
+    expect(personal.closest("label")).toHaveTextContent("履歴: 写しを作れない");
+    const gone = screen.getByRole("checkbox", { name: /^Edge: Profile 9/ });
+    expect(gone.closest("label")).toHaveTextContent("履歴: 開けません");
+    await user.click(gone);
+    expect(screen.queryByRole("checkbox", { name: /^Edge: Profile 9/ })).not.toBeInTheDocument();
   });
 });

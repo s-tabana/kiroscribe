@@ -83,6 +83,28 @@ pub fn admit(raw: &str) -> Option<String> {
     Some(url.into())
 }
 
+/// 開く URL の上限（バイト）。
+const MAX_OPEN_URL_LEN: usize = 2048;
+
+/// ブラウザの資料の URL を、既定のブラウザに渡してよいか確かめる。よければ、渡す URL を返す。
+/// ヘルプのリンクと同じ条件（SEC-008）のうち、`https://` に限る条件だけを外し、`http://` も開く。
+pub fn openable_page_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.len() > MAX_OPEN_URL_LEN || url.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = url.get(..8)?.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return None;
+    }
+    let parsed = Url::parse(url).ok()?;
+    let has_host = parsed.host_str().is_some_and(|host| !host.is_empty());
+    // `https://github.com@example.com/` のように、見た目と行き先が違う URL は開かない
+    let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+    (matches!(parsed.scheme(), "http" | "https") && has_host && !has_credentials)
+        .then(|| parsed.into())
+}
+
 fn is_secret_name(name: &str) -> bool {
     SECRET_NAMES
         .iter()
@@ -284,6 +306,35 @@ mod tests {
             "https://wiki.example.com/search?q=a",
         ] {
             assert!(admit(url).is_some(), "{url}");
+        }
+    }
+
+    // [IDX-026][SEC-008]
+    #[test]
+    fn only_web_urls_without_credentials_can_be_opened() {
+        for url in [
+            "https://wiki.example.com/page?id=1",
+            "http://intranet/expense",
+            "HTTP://intranet/",
+        ] {
+            assert!(openable_page_url(url).is_some(), "{url}");
+        }
+        let long = format!("https://a.example.com/{}", "a".repeat(2048));
+        for url in [
+            long.as_str(),
+            "https://a.example.com/a\nb",
+            "https://a.example.com/\u{7}b",
+            "https://user@a.example.com/",
+            "http://user:pass@a.example.com/",
+            "file:///C:/a.txt",
+            "javascript:alert(1)",
+            "mailto:a@example.com",
+            "ftp://a.example.com/",
+            "http://",
+            "https:a.example.com",
+            "",
+        ] {
+            assert_eq!(openable_page_url(url), None, "{url:?}");
         }
     }
 }

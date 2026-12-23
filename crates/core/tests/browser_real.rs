@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -65,7 +65,12 @@ fn columns(profile: &Path) -> Vec<String> {
 
 fn read_running_browser(kind: BrowserKind) {
     if std::env::var_os("KIROSCRIBE_BROWSER_TESTS").is_none() {
-        eprintln!("KIROSCRIBE_BROWSER_TESTS があるときだけ、本物の Chrome と Edge で確かめます");
+        // `eprintln!` の出力は、成功したテストでは表示されないので、標準エラーに直接書く
+        writeln!(
+            std::io::stderr(),
+            "KIROSCRIBE_BROWSER_TESTS があるときだけ、本物の Chrome と Edge で確かめます"
+        )
+        .unwrap();
         return;
     }
     let local_app_data = tempfile::tempdir().unwrap();

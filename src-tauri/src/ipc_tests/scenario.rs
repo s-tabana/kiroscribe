@@ -871,6 +871,19 @@ fn ipc_contract_matches_the_frontend() {
         .unwrap_err();
     assert!(refused.contains("このリンクは開けません"), "{refused}");
 
+    // ---- ブラウザのプロファイル ----
+    let user_data = fixture.dir.join("browser/Google/Chrome/User Data");
+    std::fs::create_dir_all(user_data.join("Default")).unwrap();
+    std::fs::write(
+        user_data.join("Local State"),
+        json!({ "profile": { "info_cache": { "Default": { "name": "架空のプロファイル" } } } })
+            .to_string(),
+    )
+    .unwrap();
+    let browsers = s.ok("get_browser_profiles", json!({}));
+    assert_eq!(browsers[0]["profiles"][0]["name"], "架空のプロファイル");
+    assert_eq!(browsers[1]["failure"], "missing");
+
     // ---- 更新 ----
     assert_eq!(
         s.ok("take_update_notice", json!({})),
@@ -980,6 +993,9 @@ fn ipc_contract_matches_the_frontend() {
                 Value::Null
             );
             assert_eq!(s.ok("open_companion_file", args.clone()), Value::Null);
+            // 成功する呼び出しは、flows/companion.rs のブラウザの資料のテストで確かめる
+            let refused = s.call("open_companion_page", args.clone()).unwrap_err();
+            assert!(refused.contains("索引にありません"), "{refused}");
             assert_eq!(s.ok("open_companion_detail", args.clone()), Value::Null);
             assert_eq!(s.ok("collapse_companion_window", json!({}))["mode"], "pill");
             assert_eq!(

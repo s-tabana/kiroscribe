@@ -275,7 +275,7 @@ fn folders_and_past_notes_are_searched_together() {
                 title: "録音中".into(),
                 created_at: 2,
             };
-            let merged = candidates::merge(hits, notes, &folders, None, Some(&current), 3);
+            let merged = candidates::merge(hits, notes, vec![], &folders, None, Some(&current), 3);
             let kinds: Vec<SourceKind> = merged.iter().map(|c| c.kind).collect();
             assert!(
                 kinds.contains(&SourceKind::Folder) && kinds.contains(&SourceKind::Note),
