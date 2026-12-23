@@ -1414,8 +1414,11 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     wait_page("https://first.example/");
 
     write("https://recording.example/");
-    // 前の読み直しを反映し終える前に録音を始めると読み直さないので、終わるのを待つ
-    std::thread::sleep(Duration::from_millis(500));
+    // 前の読み直しを反映し終える前に録音を始めると読み直さないので、終わるのを待つ。
+    // このプロファイルには履歴がないので、読み直しを終えると、読めなかった理由が入る
+    wait_until("読み直しの終了", || {
+        (!indexer.browser_failures().is_empty()).then_some(())
+    });
     let note = h.note("録音中の会議", "");
     h.ok("start_recording", json!({ "noteId": note }));
     wait_page("https://recording.example/");
