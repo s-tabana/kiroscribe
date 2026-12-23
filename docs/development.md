@@ -49,6 +49,7 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ## Rust の変異テスト
 
 `mutants` ワークフローは、プルリクエストで変更した `crates/core` の Rust コードを一部書き換え、テストが失敗するかを調べます。
+base が `main` のプルリクエストでは流しません。変更は `next` へのプルリクエストで調べ終えているためです。
 追加・変更した行と変異の行範囲が重なる場合だけ計測します。
 削除だけの変更は対象外です。
 

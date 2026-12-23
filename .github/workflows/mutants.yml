@@ -2,6 +2,9 @@ name: mutants
 
 on:
   pull_request:
+    # base が main の PR は配布の PR で、差分の変更は next への PR で調べ終えているため、流さない。
+    branches-ignore:
+      - main
 
 permissions:
   contents: read
