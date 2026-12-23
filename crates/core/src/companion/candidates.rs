@@ -895,6 +895,10 @@ mod tests {
                 "日本語.jp/find?q=a EXAMPLE",
             ),
             ("https://sso.example.net/start", "社内/検索?q=a EXAMPLE"),
+            (
+                "https://a.jp/find#x%20EXAMPLE",
+                "https://a.jp/find#x EXAMPLE",
+            ),
             // URL の形の題名は、「#」だけでも URL を送る
             ("https://sso.example.net/start", "github.com/org/repo#1"),
         ] {
@@ -958,6 +962,9 @@ mod tests {
             "A/B テストの結果",
             "example.com の使い方",
             "3/4 の確認 #2",
+            "A/B=1 の比較",
+            "Node.js?",
+            "user@example.org/x#1",
             "other.example.org/docs の使い方",
             "検索 - other.example.org/find?q=1",
         ] {
@@ -994,6 +1001,14 @@ mod tests {
                 page_hit(&url, "経費の一覧", "", 2, 100 + i)
             })
             .collect();
+        // 最後に見た日時が同じなら、並びが先のページを残す
+        pages.push(page_hit(
+            "https://wiki.example.com/expense?tab=8",
+            "経費の一覧",
+            "",
+            2,
+            107,
+        ));
         pages.push(page_hit(
             "https://wiki.example.com/expense?pageId=9",
             "経費の規程",

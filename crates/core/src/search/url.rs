@@ -134,19 +134,19 @@ pub fn is_display_url(title: &str, page_url: &str) -> bool {
             c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
         })
         .count();
-    let start = if scheme > 0 && separator_at(&chars, scheme) {
+    let start = if separator_at(&chars, scheme) {
         scheme + SEPARATOR.len()
     } else {
         0
     };
     let end = (start..chars.len())
-        .find(|&i| ends_url(chars[i]) || starts_query(chars[i]) || fold(chars[i]) == '/')
+        .find(|&i| starts_query(chars[i]) || fold(chars[i]) == '/')
         .unwrap_or(chars.len());
+    let authority = &chars[start..end];
     // ホスト名の後ろに文が続く題名（「example.com の使い方」）は、URL の表示の形ではない
-    if chars.get(end).is_some_and(|&c| ends_url(c)) {
+    if authority.iter().any(|&c| ends_url(c)) {
         return false;
     }
-    let authority = &chars[start..end];
     // 文に続けてページのホスト名を書いた題名（「詳細はexample.com/…」）は、題名の途中の形として扱う
     names_host(authority, &host)
         || (!ends_with_address(authority, &host) && has_values(authority, &chars[end..]))
