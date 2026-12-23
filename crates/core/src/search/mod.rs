@@ -5,7 +5,9 @@
 //! - [`store`]: 索引の保存先（`search-index.db`）と検索
 //! - [`url`]: 文の中の URL の、送らない部分（クエリとフラグメント）
 //! - [`indexer`]: 索引を裏で作り、フォルダの変更を見張る
+//! - [`browser`]: Chrome と Edge の履歴とブックマーク
 
+pub mod browser;
 pub mod extract;
 #[cfg(test)]
 mod fault;
@@ -19,7 +21,7 @@ pub mod walk;
 pub use indexer::{
     FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource, SearchFolder,
 };
-pub use store::{Hit, SearchIndex, INDEX_FILE};
+pub use store::{Hit, PageHit, PageKind, SearchIndex, INDEX_FILE};
 
 use std::ffi::OsStr;
 use std::path::{Component, Path};

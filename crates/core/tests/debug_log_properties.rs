@@ -1308,6 +1308,8 @@ log_event_names!(
     CompanionFinished,
     CompanionFailed,
     IndexFileWriteFailed,
+    BrowserReadStarted,
+    BrowserReadFinished,
     CompanionSuggested,
     CompanionStopped,
     CompanionWindowState,
@@ -1717,6 +1719,16 @@ proptest! {
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Remove,
                 diagnostic: diag.clone(),
+            },
+            LogEvent::BrowserReadStarted { profiles: 2 },
+            LogEvent::BrowserReadFinished {
+                history: 120,
+                bookmarks: 34,
+                missing: 1,
+                unopenable: 2,
+                writing: 3,
+                copy_failed: 5,
+                unsupported: 4,
             },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
