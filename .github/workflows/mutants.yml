@@ -2,9 +2,6 @@ name: mutants
 
 on:
   pull_request:
-    # base が main の PR は配布の PR で、差分の変更は next への PR で調べ終えているため、流さない。
-    branches-ignore:
-      - main
 
 permissions:
   contents: read
@@ -23,6 +20,9 @@ env:
 jobs:
   plan:
     name: Rust の変異数と除外数
+    # 配布の PR の変更は next への PR で調べ終えているため、流さない（後ろのジョブも needs によりスキップされる）。
+    # main に直接出す修正の変更は調べ終えていないため、流す。
+    if: ${{ !(github.base_ref == 'main' && startsWith(github.head_ref, 's-tabana/kiro-release-')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
