@@ -407,8 +407,12 @@ pub fn merge(
             Entry::Occupied(at) => {
                 let page = &mut pages[*at.get()];
                 if last_visit > page.key.4 {
-                    *page = Ranked { key, candidate };
+                    page.candidate = candidate;
                 }
+                // 並びは、まとめたページの中で最もよい一致を使う
+                page.key.2 = page.key.2.max(key.2);
+                page.key.3 = page.key.3.max(key.3);
+                page.key.4 = page.key.4.max(key.4);
             }
             Entry::Vacant(at) => {
                 at.insert(pages.len());
@@ -967,6 +971,17 @@ mod tests {
             "user@example.org/x#1",
             "other.example.org/docs の使い方",
             "検索 - other.example.org/find?q=1",
+            // ホスト名のように読める語で始まり、後ろに「?」か「#」がある題名
+            "Node.js/Express + PostgreSQLでCORS・SQLインジェクション・XSS対策を実装した話【元NWエンジニア視点】 #個人開発 - Qiita",
+            "Node.js/Vue.js/Nuxt.jsとは #JavaScript - Qiita",
+            "claude.ai/design が閉じる（2026年12月速報） #AI - Qiita",
+            "Node.js/Express の比較 #2",
+            "ASP.NET/C# 入門",
+            "Vue.js/Nuxt.js どっちを使う？",
+            "package.json/tsconfig.json の違いは？",
+            "2.4/5GHz の違いは？",
+            "12.24/25 クリスマス会 #1",
+            "I/O とは？ x=1",
         ] {
             assert_eq!(sent("https://sso.example.net/start", title), title);
         }
@@ -982,6 +997,11 @@ mod tests {
                 "詳細はwww.Example.com:8080/find を参照",
             ),
             (url, "「example.com#EXAMPLE」", "「example.com」"),
+            (
+                url,
+                "なぜ？example.com/find?q=EXAMPLE",
+                "なぜ？example.com/find",
+            ),
             (
                 "https://xn--wgv71a119e.jp/",
                 "検索 - 日本語.jp/資料/find?q=EXAMPLE",
@@ -1039,5 +1059,49 @@ mod tests {
                 "https://wiki.example.com/expense?pageId=9"
             ]
         );
+    }
+
+    // [CMP-012][IDX-024]
+    #[test]
+    fn merged_pages_are_ranked_by_their_best_match() {
+        // フォルダ「経費精算」のブックマーク（?view=1）は 2 語に一致し、同じページの履歴（?view=2）は 1 語に一致する
+        let mut pages = vec![
+            page_hit(
+                "https://wiki.example.com/list?view=1",
+                "一覧",
+                "経費精算",
+                2,
+                0,
+            ),
+            page_hit("https://wiki.example.com/list?view=2", "一覧", "", 1, 100),
+        ];
+        pages.extend((0..8).map(|i| {
+            let url = format!("https://wiki.example.com/list{i}");
+            page_hit(&url, "一覧", "", 1, 200 + i)
+        }));
+        let candidates = merge(vec![], vec![], pages, &[], None, None, 0);
+        assert_eq!(
+            candidates[0].location,
+            "https://wiki.example.com/list?view=2"
+        );
+    }
+
+    /// 題名は、開いたページの作者が決める。「?」が続く長い題名でも、時間制限（30 秒）より十分に早く終える。
+    // [CMP-040]
+    #[test]
+    fn a_long_title_of_question_marks_is_handled_quickly() {
+        let title = "？".repeat(4096);
+        let start = std::time::Instant::now();
+        let candidates = merge(
+            vec![],
+            vec![],
+            vec![page_hit("https://wiki.example.com/", &title, "", 1, 0)],
+            &[],
+            None,
+            None,
+            0,
+        );
+        assert_eq!(candidates[0].send_title(), title);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

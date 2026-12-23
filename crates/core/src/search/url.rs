@@ -102,17 +102,25 @@ fn names_host(authority: &[char], host: &str) -> bool {
 }
 
 /// ホスト名の後ろの `path` が、クエリかフラグメントの値を持つ URL の形か。
-/// ドットのないホスト名は、文（「Yes/No?」）と区別するため、「?」の後に「=」がある形に限る。
+/// 文の題名（「Node.js/Express の比較 #2」）と区別するため、次のどちらかの形に限る。
+/// 「?」の直後の語に「=」がある。ホスト名にドットがあり、最初の「?」か「#」の手前に空白がなく、直後が空白でも終わりでもない。
 fn has_values(authority: &[char], path: &[char]) -> bool {
     if path.first().is_none_or(|&c| fold(c) != '/') || authority_host(authority).is_none() {
         return false;
     }
-    if authority.iter().any(|&c| fold(c) == '.') {
-        return path.iter().any(|&c| starts_query(c));
-    }
-    path.iter()
-        .position(|&c| fold(c) == '?')
-        .is_some_and(|at| path[at..].iter().any(|&c| fold(c) == '='))
+    let space = |&c: &char| fold(c).is_whitespace();
+    let assigns = path.iter().position(|&c| fold(c) == '?').is_some_and(|at| {
+        let mut word = path[at + 1..].iter().take_while(|&&c| !ends_url(c));
+        word.any(|&c| fold(c) == '=')
+    });
+    assigns
+        || (authority.iter().any(|&c| fold(c) == '.')
+            && path
+                .iter()
+                .position(|&c| starts_query(c))
+                .is_some_and(|at| {
+                    !path[..at].iter().any(space) && path.get(at + 1).is_some_and(|c| !space(c))
+                }))
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -180,11 +188,15 @@ pub fn strip_display_queries(text: &str, page_url: &str) -> String {
     while i < chars.len() {
         if ends_url(chars[i]) {
             word = i + 1;
-        } else if starts_query(chars[i]) && ends_with_address(&chars[word..i], &host) {
-            let end = url_end(&chars, i);
-            spans.push((i, end));
-            i = end;
-            continue;
+        } else if starts_query(chars[i]) {
+            if ends_with_address(&chars[word..i], &host) {
+                let end = url_end(&chars, i);
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+            // 同じ部分を繰り返し調べないように、次の「?」「#」では、この後ろだけを調べる
+            word = i + 1;
         }
         i += 1;
     }
