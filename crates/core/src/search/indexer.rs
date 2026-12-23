@@ -3774,6 +3774,7 @@ fn list_folders(shared: &mut Shared) {
 mod tests {
     use super::*;
 
+    mod browser_apply;
     mod changes;
     mod recovery;
 

@@ -320,6 +320,8 @@ mod tests {
     use super::*;
     use crate::search::store::{index_files, INDEX_FILE};
 
+    mod guards;
+
     fn page(url: &str, title: &str, folder: &str, last_visit: i64, visits: i64) -> PageEntry {
         PageEntry {
             url: url.into(),
