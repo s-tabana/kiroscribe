@@ -378,6 +378,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
         companionBrowser: true,
         browserProfiles: [
           { browser: "chrome", dir: "Default" },
+          { browser: "chrome", dir: "Profile 1" },
           { browser: "edge", dir: "Profile 9" },
         ],
       },
@@ -390,6 +391,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
         { browser: "chrome", dir: "Default", kind: "history", reason: "writing" },
         { browser: "chrome", dir: "Default", kind: "bookmark", reason: "unsupported" },
         { browser: "edge", dir: "Profile 9", kind: "history", reason: "unopenable" },
+        { browser: "chrome", dir: "Profile 1", kind: "history", reason: "copyFailed" },
       ],
     });
     render(
@@ -401,6 +403,8 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     const work = await screen.findByRole("checkbox", { name: /^Chrome: 仕事用/ });
     await waitFor(() => expect(work.closest("label")).toHaveTextContent("履歴: 書き込み中"));
     expect(work.closest("label")).toHaveTextContent("ブックマーク: 対応していない形式");
+    const personal = screen.getByRole("checkbox", { name: /^Chrome: 個人用/ });
+    expect(personal.closest("label")).toHaveTextContent("履歴: 写しを作れない");
     const gone = screen.getByRole("checkbox", { name: /^Edge: Profile 9/ });
     expect(gone.closest("label")).toHaveTextContent("履歴: 開けません");
     await user.click(gone);

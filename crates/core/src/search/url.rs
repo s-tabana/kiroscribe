@@ -103,15 +103,20 @@ fn names_host(authority: &[char], host: &str) -> bool {
 
 /// ホスト名の後ろの `path` が、クエリかフラグメントの値を持つ URL の形か。
 /// 文の題名（「Node.js/Express の比較 #2」）と区別するため、次のどちらかの形に限る。
-/// 「?」の直後の語に「=」がある。ホスト名にドットがあり、最初の「?」か「#」の手前に空白がなく、直後が空白でも終わりでもない。
+/// 最初の「?」か、最初の「#」の、どちらかの直後の語に「=」がある。ホスト名にドットがあり、最初の「?」か「#」の手前に空白がなく、直後が空白でも終わりでもない。
 fn has_values(authority: &[char], path: &[char]) -> bool {
     if path.first().is_none_or(|&c| fold(c) != '/') || authority_host(authority).is_none() {
         return false;
     }
     let space = |&c: &char| fold(c).is_whitespace();
-    let assigns = path.iter().position(|&c| fold(c) == '?').is_some_and(|at| {
-        let mut word = path[at + 1..].iter().take_while(|&&c| !ends_url(c));
-        word.any(|&c| fold(c) == '=')
+    // 長い題名でも時間が長さにほぼ比例するように、「?」と「#」はそれぞれ最初の 1 つだけを調べる
+    let assigns = ['?', '#'].into_iter().any(|mark| {
+        path.iter()
+            .position(|&c| fold(c) == mark)
+            .is_some_and(|at| {
+                let mut word = path[at + 1..].iter().take_while(|&&c| !ends_url(c));
+                word.any(|&c| fold(c) == '=')
+            })
     });
     assigns
         || (authority.iter().any(|&c| fold(c) == '.')

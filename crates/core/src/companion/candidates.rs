@@ -903,6 +903,10 @@ mod tests {
                 "https://a.jp/find#x%20EXAMPLE",
                 "https://a.jp/find#x EXAMPLE",
             ),
+            (
+                "https://sso.example.net/start",
+                "other.example.org/My App/cb#access_token=EXAMPLE",
+            ),
             // URL の形の題名は、「#」だけでも URL を送る
             ("https://sso.example.net/start", "github.com/org/repo#1"),
         ] {
@@ -982,6 +986,7 @@ mod tests {
             "2.4/5GHz の違いは？",
             "12.24/25 クリスマス会 #1",
             "I/O とは？ x=1",
+            "A/B テスト #1: p=0.05",
         ] {
             assert_eq!(sent("https://sso.example.net/start", title), title);
         }
@@ -1086,22 +1091,28 @@ mod tests {
         );
     }
 
-    /// 題名は、開いたページの作者が決める。「?」が続く長い題名でも、時間制限（30 秒）より十分に早く終える。
+    /// 題名は、開いたページの作者が決める。「?」や「#」が続く長い題名でも、時間制限（30 秒）より十分に早く終える。
     // [CMP-040]
     #[test]
     fn a_long_title_of_question_marks_is_handled_quickly() {
-        let title = "？".repeat(4096);
-        let start = std::time::Instant::now();
-        let candidates = merge(
-            vec![],
-            vec![],
-            vec![page_hit("https://wiki.example.com/", &title, "", 1, 0)],
-            &[],
-            None,
-            None,
-            0,
-        );
-        assert_eq!(candidates[0].send_title(), title);
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        // 「#」が続く題名は、ホスト名がページと違う URL の形の判定まで進む形にする
+        let head = "a.example.org/a b";
+        for title in [
+            "？".repeat(4096),
+            format!("{head}{}", "#".repeat(4096 - head.len())),
+        ] {
+            let start = std::time::Instant::now();
+            let candidates = merge(
+                vec![],
+                vec![],
+                vec![page_hit("https://wiki.example.com/", &title, "", 1, 0)],
+                &[],
+                None,
+                None,
+                0,
+            );
+            assert_eq!(candidates[0].send_title(), title);
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
     }
 }
