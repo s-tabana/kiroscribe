@@ -2617,6 +2617,69 @@ mod tests {
         assert_eq!(index.count_notes().unwrap(), 0);
     }
 
+    /// 版 5 の索引の移行が最後の手順で失敗したら、版 5 のまま表と資料の行を残し、原因を除いて開き直すと版 6 に移る。
+    // [IDX-009][IDX-012]
+    #[test]
+    fn a_version_five_index_whose_last_migration_step_fails_is_kept_and_migrated_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        {
+            let index = SearchIndex::open(&path).unwrap();
+            index
+                .upsert(
+                    Path::new("/d"),
+                    &entry("/d/a.txt", 1),
+                    &content(None, "予算"),
+                )
+                .unwrap();
+            // 版 5 の索引にはページの表がない。最後に作る `pages_fts` は、内部の表と同じ名前の表があると作れない
+            index
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER pages_fts_insert; DROP TRIGGER pages_fts_update;
+                     DROP TRIGGER pages_fts_delete; DROP TABLE pages_fts; DROP TABLE pages;
+                     CREATE TABLE pages_fts_data (x);
+                     PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version = || -> i64 {
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        let schema = || -> Vec<(String, Option<String>)> {
+            conn.prepare("SELECT name, sql FROM sqlite_schema ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = schema();
+
+        let err = SearchIndex::open(&path).err().expect("移行できない");
+        assert!(err.to_string().contains("pages_fts_data"), "{err}");
+        assert_eq!(version(), SCHEMA_VERSION_WITHOUT_PAGES);
+        assert_eq!(schema(), before, "表を変えない");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "資料の行を残す");
+
+        conn.execute_batch("DROP TABLE pages_fts_data").unwrap();
+        let index = SearchIndex::open(&path).unwrap();
+        assert_eq!(version(), SCHEMA_VERSION);
+        assert_eq!(index.count().unwrap(), 1);
+        assert!(matches_substring(&index, "docs_fts", "予算"));
+        assert_eq!(
+            index
+                .count_pages("chrome:Default", PageKind::History)
+                .unwrap(),
+            0
+        );
+    }
+
     /// ほかの接続が書き込みのロックを持ち続けて開けない索引は、壊れているとみなさず、ファイルを残してエラーにする。
     /// ロックが外れたら、中身を残したまま開ける。
     // [IDX-012]
