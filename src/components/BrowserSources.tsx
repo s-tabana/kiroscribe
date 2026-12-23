@@ -14,6 +14,7 @@ const REASONS: Record<BrowserReadReason, string> = {
   missing: "見つかりません",
   unopenable: "開けません",
   writing: "書き込み中",
+  copyFailed: "写しを作れない",
   unsupported: "対応していない形式",
 };
 const KINDS: Record<BrowserFailure["kind"], string> = { history: "履歴", bookmark: "ブックマーク" };

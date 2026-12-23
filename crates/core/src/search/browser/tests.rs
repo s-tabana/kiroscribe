@@ -445,6 +445,7 @@ fn browser_failures_are_serialized_with_the_names_the_screen_reads() {
                 (ReadFailure::Missing, "missing"),
                 (ReadFailure::Unopenable, "unopenable"),
                 (ReadFailure::Writing, "writing"),
+                (ReadFailure::CopyFailed, "copyFailed"),
                 (ReadFailure::Unsupported, "unsupported"),
             ] {
                 let failure = BrowserFailure {

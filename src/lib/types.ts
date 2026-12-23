@@ -113,7 +113,7 @@ export const DEFAULT_SETTINGS: Settings = {
 // ---- 会議の相棒の資料の索引 ----
 
 /** ブラウザの履歴やブックマークを読めなかった理由 */
-export type BrowserReadReason = "missing" | "unopenable" | "writing" | "unsupported";
+export type BrowserReadReason = "missing" | "unopenable" | "writing" | "copyFailed" | "unsupported";
 
 /** 読めなかったプロファイルの履歴かブックマーク 1 件 */
 export interface BrowserFailure {
