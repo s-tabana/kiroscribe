@@ -36,7 +36,9 @@ impl AppState {
 
     /// DB をロックして返す。別スレッドがパニックしてもデータ自体は使えるため、毒化は無視する。
     pub fn db(&self) -> MutexGuard<'_, Database> {
-        self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[cfg(windows)]

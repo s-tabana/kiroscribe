@@ -59,10 +59,17 @@ async fn main() -> Result<()> {
 
     println!("== マイク ==");
     for device in list_input_devices()? {
-        println!("{} {}  ({})", if device.is_default { "*" } else { " " }, device.name, device.id);
+        println!(
+            "{} {}  ({})",
+            if device.is_default { "*" } else { " " },
+            device.name,
+            device.id
+        );
     }
 
-    let sink = Arc::new(PrintSink { peak: Mutex::new([0.0; 2]) });
+    let sink = Arc::new(PrintSink {
+        peak: Mutex::new([0.0; 2]),
+    });
     let session = RecordingSession::start(
         SessionOptions {
             mic_device_id: None,
@@ -72,7 +79,10 @@ async fn main() -> Result<()> {
         sink.clone(),
         &tokio::runtime::Handle::current(),
     )?;
-    println!("== {seconds} 秒録音します（取り込み: {:?}）==", session.sources());
+    println!(
+        "== {seconds} 秒録音します（取り込み: {:?}）==",
+        session.sources()
+    );
     for _ in 0..seconds {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let mut peak = sink.peak.lock().unwrap();

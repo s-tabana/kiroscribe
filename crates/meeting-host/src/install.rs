@@ -252,8 +252,8 @@ fn copy_exe(src: &Path, dest: &Path) -> Result<(), HostError> {
 fn same_bytes(left: &Path, right: &Path) -> Result<bool, HostError> {
     let left = fs::read(left)
         .map_err(|err| failed_op("readBundledHost", "同梱のホストを読めませんでした", err))?;
-    let right = fs::read(right)
-        .map_err(|err| failed_op("readHost", "ホストを読めませんでした", err))?;
+    let right =
+        fs::read(right).map_err(|err| failed_op("readHost", "ホストを読めませんでした", err))?;
     Ok(left == right)
 }
 
@@ -309,7 +309,11 @@ fn manifest_bytes(kind: ManifestKind, exe: &Path) -> Result<Vec<u8>, HostError> 
         }),
     }
     .map_err(|_| {
-        HostError::with_codes("buildManifest", "invalidData", "マニフェストを作れませんでした")
+        HostError::with_codes(
+            "buildManifest",
+            "invalidData",
+            "マニフェストを作れませんでした",
+        )
     })?;
     let mut bytes = body;
     bytes.push(b'\n');
@@ -357,9 +361,8 @@ fn remove_old_versions_with(
     };
     let mut cleanup = HostCleanup::default();
     for entry in entries {
-        let entry = entry.map_err(|err| {
-            failed_op("readHostDir", "ホストのフォルダを読めませんでした", err)
-        })?;
+        let entry = entry
+            .map_err(|err| failed_op("readHostDir", "ホストのフォルダを読めませんでした", err))?;
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -371,14 +374,24 @@ fn remove_old_versions_with(
             Ok(()) => cleanup.removed.push(label),
             Err(err) => match classify_remove_error(&err) {
                 RemoveClass::Removed => cleanup.removed.push(label),
-                RemoveClass::Deferred(kind) => cleanup.deferred.push(DeferredHost { version: label, kind }),
-                RemoveClass::Failed(kind) => cleanup.failed.push(FailedHost { version: label, kind }),
+                RemoveClass::Deferred(kind) => cleanup.deferred.push(DeferredHost {
+                    version: label,
+                    kind,
+                }),
+                RemoveClass::Failed(kind) => cleanup.failed.push(FailedHost {
+                    version: label,
+                    kind,
+                }),
             },
         }
     }
     cleanup.removed.sort();
-    cleanup.deferred.sort_by(|left, right| left.version.cmp(&right.version));
-    cleanup.failed.sort_by(|left, right| left.version.cmp(&right.version));
+    cleanup
+        .deferred
+        .sort_by(|left, right| left.version.cmp(&right.version));
+    cleanup
+        .failed
+        .sort_by(|left, right| left.version.cmp(&right.version));
     Ok(cleanup)
 }
 
@@ -564,17 +577,36 @@ mod tests {
         fs::write(current.join(HOST_EXE_NAME), b"new").unwrap();
 
         let first = remove_old_versions_with(&host, "0.5.1", |_path| {
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
         })
         .unwrap();
-        assert_eq!(first.deferred, vec![DeferredHost { version: "0.5.0".into(), kind: "permissionDenied" }]);
+        assert_eq!(
+            first.deferred,
+            vec![DeferredHost {
+                version: "0.5.0".into(),
+                kind: "permissionDenied"
+            }]
+        );
         assert!(old.exists(), "消せなかった実行ファイルを消している");
-        assert!(current.join(HOST_EXE_NAME).is_file(), "いまの版まで消している");
-        assert!(!cleanup_should_log(&HostCleanup::default(), &HostCleanup::default()));
+        assert!(
+            current.join(HOST_EXE_NAME).is_file(),
+            "いまの版まで消している"
+        );
+        assert!(!cleanup_should_log(
+            &HostCleanup::default(),
+            &HostCleanup::default()
+        ));
         assert!(cleanup_should_log(&HostCleanup::default(), &first));
-        assert!(!cleanup_should_log(&first, &first), "同じ消し残しを繰り返して書いている");
+        assert!(
+            !cleanup_should_log(&first, &first),
+            "同じ消し残しを繰り返して書いている"
+        );
 
-        let second = remove_old_versions_with(&host, "0.5.1", |path| fs::remove_dir_all(path)).unwrap();
+        let second =
+            remove_old_versions_with(&host, "0.5.1", |path| fs::remove_dir_all(path)).unwrap();
         assert_eq!(second.removed, vec!["0.5.0".to_string()]);
         assert!(second.deferred.is_empty());
         assert!(cleanup_should_log(&first, &second));
@@ -582,12 +614,18 @@ mod tests {
         assert!(current.exists());
 
         // 実行中の共有違反（32）と、アクセス拒否の OS エラー（5）も、あとで消し直す
-        assert!(matches!(classify_remove_error(&std::io::Error::from_raw_os_error(32)), RemoveClass::Deferred("busy")));
+        assert!(matches!(
+            classify_remove_error(&std::io::Error::from_raw_os_error(32)),
+            RemoveClass::Deferred("busy")
+        ));
         assert!(matches!(
             classify_remove_error(&std::io::Error::from_raw_os_error(5)),
             RemoveClass::Deferred("permissionDenied")
         ));
-        assert!(matches!(classify_remove_error(&std::io::Error::from_raw_os_error(33)), RemoveClass::Deferred("busy")));
+        assert!(matches!(
+            classify_remove_error(&std::io::Error::from_raw_os_error(33)),
+            RemoveClass::Deferred("busy")
+        ));
         assert!(matches!(
             classify_remove_error(&std::io::Error::new(std::io::ErrorKind::Other, "x")),
             RemoveClass::Failed("other")
@@ -665,8 +703,8 @@ mod tests {
         assert_eq!(err.log_codes().0, "writeManifest");
 
         // ホストのフォルダ読み取り失敗（ファイルに対して read_dir）
-        let err = remove_old_versions_with(&blocked_manifest_parent, "0.5.1", |_| Ok(()))
-            .unwrap_err();
+        let err =
+            remove_old_versions_with(&blocked_manifest_parent, "0.5.1", |_| Ok(())).unwrap_err();
         assert_eq!(err.log_codes().0, "readHostDir");
 
         // 一時ファイルの削除失敗（ファイルに対して read_dir）

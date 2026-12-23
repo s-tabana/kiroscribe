@@ -12,7 +12,9 @@
 use std::io::Write;
 use std::time::Duration;
 
-use kiroscribe_core::help::{allowed_external_url, HelpClient, ReleaseNote, API_BASE_URL, RAW_BASE_URL};
+use kiroscribe_core::help::{
+    allowed_external_url, HelpClient, ReleaseNote, API_BASE_URL, RAW_BASE_URL,
+};
 
 const RELEASE_PAGE: &str = "https://github.com/s-tabana/kiroscribe/releases/tag/";
 
@@ -77,7 +79,9 @@ async fn fetch_releases_unless_rate_limited(
         Err(err) => err.to_string(),
     };
     if !(message.contains("HTTP 403") || message.contains("HTTP 429")) {
-        return Err(format!("リリースノートを GitHub から取得できません: {message}"));
+        return Err(format!(
+            "リリースノートを GitHub から取得できません: {message}"
+        ));
     }
     match api_rate_limit_remaining(api_base_url, timeout).await {
         Ok(0) => Ok(Releases::RateLimited(message)),
@@ -96,7 +100,9 @@ const RATE_LIMIT_WARNING: &str =
 /// 利用回数の上限で確かめられなかったことを、GitHub Actions の警告と標準エラーで知らせる
 fn report_rate_limited(message: &str) {
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        annotate(&format!("::warning title=GitHub の API の利用回数の上限::{RATE_LIMIT_WARNING}"));
+        annotate(&format!(
+            "::warning title=GitHub の API の利用回数の上限::{RATE_LIMIT_WARNING}"
+        ));
     }
     eprintln!("{RATE_LIMIT_WARNING}: {message}");
 }
@@ -129,10 +135,17 @@ async fn the_guide_on_github_is_the_published_guide() {
         return;
     }
     let client = HelpClient::new().with_base_urls(RAW_BASE_URL, API_BASE_URL);
-    let guide = client.fetch_guide().await.expect("使い方を GitHub から取得できません");
+    let guide = client
+        .fetch_guide()
+        .await
+        .expect("使い方を GitHub から取得できません");
     // アプリに同梱した使い方と同じ文書（題名の行が同じ）
     let bundled = include_str!("../../../docs/guide.md");
-    assert_eq!(guide.lines().next(), bundled.lines().next(), "取得した使い方の題名が、同梱のものと違う");
+    assert_eq!(
+        guide.lines().next(),
+        bundled.lines().next(),
+        "取得した使い方の題名が、同梱のものと違う"
+    );
     assert!(guide.lines().count() > 10, "使い方が短すぎる:\n{guide}");
 }
 
@@ -143,61 +156,100 @@ async fn the_release_notes_on_github_are_readable() {
         return;
     }
     let client = HelpClient::new().with_base_urls(RAW_BASE_URL, API_BASE_URL);
-    let releases = match fetch_releases_unless_rate_limited(&client, API_BASE_URL, RATE_LIMIT_TIMEOUT).await {
-        Ok(Releases::Fetched(releases)) => releases,
-        Ok(Releases::RateLimited(message)) => {
-            report_rate_limited(&message);
-            return;
-        }
-        Err(message) => panic!("{message}"),
-    };
+    let releases =
+        match fetch_releases_unless_rate_limited(&client, API_BASE_URL, RATE_LIMIT_TIMEOUT).await {
+            Ok(Releases::Fetched(releases)) => releases,
+            Ok(Releases::RateLimited(message)) => {
+                report_rate_limited(&message);
+                return;
+            }
+            Err(message) => panic!("{message}"),
+        };
     assert!(!releases.is_empty());
     for release in &releases {
-        assert!(!release.version.is_empty() && !release.name.is_empty(), "{release:?}");
+        assert!(
+            !release.version.is_empty() && !release.name.is_empty(),
+            "{release:?}"
+        );
         // 公開済みのリリースは「v1.2.3」のタグで、プレリリース（ハイフンの付くもの）は入らない
-        assert!(version_numbers(&release.version).is_some(), "バージョンの形が違う: {release:?}");
-        assert_eq!(release.tag_name, format!("v{}", release.version), "{release:?}");
+        assert!(
+            version_numbers(&release.version).is_some(),
+            "バージョンの形が違う: {release:?}"
+        );
+        assert_eq!(
+            release.tag_name,
+            format!("v{}", release.version),
+            "{release:?}"
+        );
         assert!(release.published_at.is_some(), "公開日がない: {release:?}");
         // 「GitHub」のリンクは、このリポジトリのリリースのページで、アプリが外部ブラウザで開いてよい URL
-        let url = release.html_url.as_deref().expect("リリースのページの URL がない");
+        let url = release
+            .html_url
+            .as_deref()
+            .expect("リリースのページの URL がない");
         assert!(url.starts_with(RELEASE_PAGE), "{url}");
         assert_eq!(allowed_external_url(url).as_deref(), Some(url));
     }
     // 新しい順
-    let dates: Vec<&str> = releases.iter().filter_map(|r| r.published_at.as_deref()).collect();
+    let dates: Vec<&str> = releases
+        .iter()
+        .filter_map(|r| r.published_at.as_deref())
+        .collect();
     let mut sorted = dates.clone();
     sorted.sort_by(|a, b| b.cmp(a));
     assert_eq!(dates, sorted, "新しい順に並んでいない");
     // 最新のリリースが先頭で、バージョンも大きい順
-    let versions: Vec<(u64, u64, u64)> = releases.iter().filter_map(|r| version_numbers(&r.version)).collect();
+    let versions: Vec<(u64, u64, u64)> = releases
+        .iter()
+        .filter_map(|r| version_numbers(&r.version))
+        .collect();
     let mut descending = versions.clone();
     descending.sort_by(|a, b| b.cmp(a));
     assert_eq!(versions, descending, "バージョンが大きい順に並んでいない");
 }
 
 /// 模擬の GitHub（リリース一覧と `/rate_limit`）
-async fn mock_github(releases_status: u16, rate_limit: Option<wiremock::ResponseTemplate>) -> wiremock::MockServer {
+async fn mock_github(
+    releases_status: u16,
+    rate_limit: Option<wiremock::ResponseTemplate>,
+) -> wiremock::MockServer {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/s-tabana/kiroscribe/releases"))
-        .respond_with(ResponseTemplate::new(releases_status).set_body_json(serde_json::json!({ "message": "refused" })))
+        .respond_with(
+            ResponseTemplate::new(releases_status)
+                .set_body_json(serde_json::json!({ "message": "refused" })),
+        )
         .mount(&server)
         .await;
     let rate_limit_mock = Mock::given(method("GET")).and(path("/rate_limit"));
     match rate_limit {
-        Some(response) => rate_limit_mock.respond_with(response).expect(1).mount(&server).await,
+        Some(response) => {
+            rate_limit_mock
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await
+        }
         // 403・429 でなければ、利用回数は確かめない
-        None => rate_limit_mock.respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await,
+        None => {
+            rate_limit_mock
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await
+        }
     }
     server
 }
 
 fn remaining(count: u64) -> wiremock::ResponseTemplate {
-    wiremock::ResponseTemplate::new(200)
-        .set_body_json(serde_json::json!({ "resources": { "core": { "limit": 60, "remaining": count } } }))
+    wiremock::ResponseTemplate::new(200).set_body_json(
+        serde_json::json!({ "resources": { "core": { "limit": 60, "remaining": count } } }),
+    )
 }
 
 async fn fetch_from(server: &wiremock::MockServer) -> Result<Releases, String> {
@@ -211,7 +263,10 @@ async fn only_a_refusal_with_no_remaining_api_calls_is_treated_as_the_rate_limit
     for status in [403, 429] {
         let server = mock_github(status, Some(remaining(0))).await;
         let result = fetch_from(&server).await;
-        assert!(matches!(result, Ok(Releases::RateLimited(_))), "HTTP {status}: {result:?}");
+        assert!(
+            matches!(result, Ok(Releases::RateLimited(_))),
+            "HTTP {status}: {result:?}"
+        );
     }
 }
 
@@ -226,12 +281,18 @@ async fn other_refusals_and_failures_fail_the_check() {
     // 利用回数を確かめられない（エラー・形の違う応答・応答の遅れ）
     for (response, reason) in [
         (wiremock::ResponseTemplate::new(500), "HTTP 500"),
-        (wiremock::ResponseTemplate::new(200).set_body_string("{}"), "resources.core.remaining"),
+        (
+            wiremock::ResponseTemplate::new(200).set_body_string("{}"),
+            "resources.core.remaining",
+        ),
         (remaining(0).set_delay(Duration::from_secs(5)), ""),
     ] {
         let server = mock_github(429, Some(response)).await;
         let err = fetch_from(&server).await.unwrap_err();
-        assert!(err.contains("確かめられません") && err.contains(reason), "{err}");
+        assert!(
+            err.contains("確かめられません") && err.contains(reason),
+            "{err}"
+        );
     }
 
     // 403・429 でない（利用回数は確かめずに失敗にする）
@@ -257,7 +318,11 @@ fn emits_the_rate_limit_warning_when_asked() {
 #[test]
 fn the_rate_limit_warning_reaches_the_actions_log_without_nocapture() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["emits_the_rate_limit_warning_when_asked", "--exact", "--test-threads=1"])
+        .args([
+            "emits_the_rate_limit_warning_when_asked",
+            "--exact",
+            "--test-threads=1",
+        ])
         .env(EMIT_WARNING_ENV, "1")
         .env("GITHUB_ACTIONS", "true")
         .output()
@@ -266,5 +331,8 @@ fn the_rate_limit_warning_reaches_the_actions_log_without_nocapture() {
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
     let expected = format!("::warning title=GitHub の API の利用回数の上限::{RATE_LIMIT_WARNING}");
-    assert!(stdout.lines().any(|line| line == expected), "注釈の行がない:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line == expected),
+        "注釈の行がない:\n{stdout}"
+    );
 }

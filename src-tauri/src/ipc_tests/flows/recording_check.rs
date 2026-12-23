@@ -16,23 +16,34 @@ impl Harness {
     /// 確かめる処理を 1 回進める（`now` は、その回の時刻）。
     pub(super) fn check_at(&self, now: i64) {
         let handle = self.app.handle().clone();
-        tauri::async_runtime::block_on(async move { crate::recording_check::tick(&handle, now).await });
+        tauri::async_runtime::block_on(
+            async move { crate::recording_check::tick(&handle, now).await },
+        );
     }
 
     fn check_clocks(&self, wall: i64, ticks: i64) {
-        tauri::async_runtime::block_on(crate::recording_check::tick_with_clock(self.app.handle(), || {
-            kiroscribe_core::time::Moment::simulated(wall, ticks)
-        }));
+        tauri::async_runtime::block_on(crate::recording_check::tick_with_clock(
+            self.app.handle(),
+            || kiroscribe_core::time::Moment::simulated(wall, ticks),
+        ));
     }
 
     /// 録音を `minutes` 分前に始めたことにする（話した時刻は、いまのまま）。
     fn backdate(&self, minutes: i64) {
         let handle = self.app.handle().clone();
-        tauri::async_runtime::block_on(async move { handle.state::<RecorderState>().backdate(minutes * MIN).await });
+        tauri::async_runtime::block_on(async move {
+            handle
+                .state::<RecorderState>()
+                .backdate(minutes * MIN)
+                .await
+        });
     }
 
     fn popup_kinds(&self) -> Vec<Value> {
-        self.events("meeting-popup").iter().map(|popup| popup["kind"].clone()).collect()
+        self.events("meeting-popup")
+            .iter()
+            .map(|popup| popup["kind"].clone())
+            .collect()
     }
 
     fn notices(&self) -> Vec<String> {
@@ -42,7 +53,9 @@ impl Harness {
     /// 最後に話した時刻を `at` にする（先の時刻なら、その時刻まで話し声が続いたことになる）。
     fn spoke_at(&self, at: i64) {
         let handle = self.app.handle().clone();
-        tauri::async_runtime::block_on(async move { handle.state::<RecorderState>().set_last_speech(at).await });
+        tauri::async_runtime::block_on(async move {
+            handle.state::<RecorderState>().set_last_speech(at).await
+        });
     }
 
     /// いま出している確認の、止める時刻。
@@ -60,7 +73,10 @@ impl Harness {
 
     /// 止める時刻が `deadline` の確認に答える（もう出していない確認への、遅れた答えも送れる）。
     fn answer_to(&self, note: &str, deadline: i64, keep: bool) -> Value {
-        self.ok("answer_recording_check", json!({ "noteId": note, "deadline": deadline, "keep": keep }))
+        self.ok(
+            "answer_recording_check",
+            json!({ "noteId": note, "deadline": deadline, "keep": keep }),
+        )
     }
 
     fn tray_stop_enabled(&self) -> bool {
@@ -99,7 +115,11 @@ fn a_long_silent_recording_asks_whether_the_meeting_has_ended() {
     assert_eq!(h.recording_state(), "recording");
     let kept_at = now_ms();
     h.check_at(kept_at + 29 * MIN);
-    assert_eq!(h.popup(), Value::Null, "「続ける」のあと 30 分たたないうちに聞いている");
+    assert_eq!(
+        h.popup(),
+        Value::Null,
+        "「続ける」のあと 30 分たたないうちに聞いている"
+    );
     h.check_at(kept_at + 31 * MIN);
     assert_eq!(h.popup()["kind"], "confirmEnd");
 
@@ -110,7 +130,10 @@ fn a_long_silent_recording_asks_whether_the_meeting_has_ended() {
         h.popup(),
         json!({ "kind": "stopped", "app": "Kiroscribe", "noteId": note, "title": "対面の打ち合わせ" })
     );
-    assert!(h.notices().is_empty(), "利用者が止めたのに、通知を出している");
+    assert!(
+        h.notices().is_empty(),
+        "利用者が止めたのに、通知を出している"
+    );
 }
 
 /// 確認に 2 分答えがなければ、録音を止めて保存し、ポップアップと Windows の通知で知らせる。
@@ -120,25 +143,42 @@ fn an_unanswered_question_stops_and_saves_the_recording() {
     let h = Harness::new();
     let note = h.note("週次の定例", "");
     h.ok("start_recording", json!({ "noteId": note }));
-    wait_until("文字起こし", || (!h.segments(&note).is_empty()).then_some(()));
+    wait_until("文字起こし", || {
+        (!h.segments(&note).is_empty()).then_some(())
+    });
     let start = now_ms();
 
     h.check_at(start + 61 * MIN);
     assert_eq!(h.popup()["kind"], "confirmEnd");
     // 答えを待っている間に、タイトルを直した（知らせには、止めたときのタイトルを出す）
-    h.ok("update_note", json!({ "id": note, "patch": { "title": "週次の定例（11 月）" } }));
+    h.ok(
+        "update_note",
+        json!({ "id": note, "patch": { "title": "週次の定例（11 月）" } }),
+    );
     h.check_at(start + 62 * MIN);
-    assert_eq!(h.recording_state(), "recording", "2 分たたないうちに止めている");
+    assert_eq!(
+        h.recording_state(),
+        "recording",
+        "2 分たたないうちに止めている"
+    );
 
     h.check_at(start + 63 * MIN);
     assert_eq!(h.recording_state(), "idle");
-    let message = "答えがなかったため、録音を停止しました。「週次の定例（11 月）」に保存しています。";
+    let message =
+        "答えがなかったため、録音を停止しました。「週次の定例（11 月）」に保存しています。";
     assert_eq!(h.notices(), [message]);
     assert_eq!(
         h.popup(),
         json!({ "kind": "stoppedUnanswered", "app": "Kiroscribe", "noteId": note, "title": "週次の定例（11 月）" })
     );
-    assert_eq!(h.popup_kinds(), [json!("confirmEnd"), json!("finishing"), json!("stoppedUnanswered")]);
+    assert_eq!(
+        h.popup_kinds(),
+        [
+            json!("confirmEnd"),
+            json!("finishing"),
+            json!("stoppedUnanswered")
+        ]
+    );
     // 止めるまでの発話は保存されている
     assert!(!h.segments(&note).is_empty());
 
@@ -184,7 +224,10 @@ fn keeping_an_automatic_recording_returns_the_popup_to_recording() {
 
     h.check_at(now_ms() + 61 * MIN);
     let asked = h.popup();
-    assert_eq!((&asked["kind"], &asked["app"], &asked["noteId"]), (&json!("confirmEnd"), &json!("Zoom"), &json!(note)));
+    assert_eq!(
+        (&asked["kind"], &asked["app"], &asked["noteId"]),
+        (&json!("confirmEnd"), &json!("Zoom"), &json!(note))
+    );
 
     h.answer(&note, true);
     assert_eq!(h.popup(), recording);
@@ -211,8 +254,12 @@ fn stopping_elsewhere_turns_the_question_to_stopped() {
     assert_eq!(h.popup()["noteId"], second.as_str());
     let deadline = h.deadline();
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
-    wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
-    wait_until("停止の表示", || (h.popup()["kind"] == "stopped").then_some(()));
+    wait_until("トレイからの停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
+    wait_until("停止の表示", || {
+        (h.popup()["kind"] == "stopped").then_some(())
+    });
     assert_eq!(h.popup()["noteId"], second.as_str());
 
     // 答える前に止まっていた録音
@@ -231,14 +278,24 @@ fn the_tray_stops_any_recording() {
     let note = h.note("手動の録音", "");
     h.ok("start_recording", json!({ "noteId": note }));
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
-    wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
-    assert_eq!(h.popup(), Value::Null, "手動の録音なのに、ポップアップを出している");
+    wait_until("トレイからの停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
+    assert_eq!(
+        h.popup(),
+        Value::Null,
+        "手動の録音なのに、ポップアップを出している"
+    );
 
     h.meeting(MeetingEvent::started(MeetingApp::Teams));
     assert_eq!(h.recording_state(), "recording");
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
-    wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
-    wait_until("停止の表示", || (h.popup()["kind"] == "stopped").then_some(()));
+    wait_until("トレイからの停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
+    wait_until("停止の表示", || {
+        (h.popup()["kind"] == "stopped").then_some(())
+    });
 
     // 録音していないときに選んでも、何も起きない
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
@@ -260,16 +317,27 @@ fn keeping_on_cancels_the_pending_stop() {
     // 前の確認の期限が来ても止めない（この確かめでは、30 分を過ぎた時刻なので、新しく聞き直す）
     h.check_at(deadline);
     h.check_at(deadline + MIN);
-    assert_eq!(h.recording_state(), "recording", "「続ける」と答えたのに止めた");
+    assert_eq!(
+        h.recording_state(),
+        "recording",
+        "「続ける」と答えたのに止めた"
+    );
     assert!(h.notices().is_empty());
-    assert!(!h.popup_kinds().contains(&json!("finishing")), "止めないのに、仕上げ中の表示を出した");
+    assert!(
+        !h.popup_kinds().contains(&json!("finishing")),
+        "止めないのに、仕上げ中の表示を出した"
+    );
     let asked_again = h.deadline();
     assert_ne!(asked_again, deadline);
 
     // 前の確認に、遅れて「止める」が届いても止めない（いま出している確認への答えではない）
     h.answer_to(&note, deadline, false);
     assert_eq!(h.recording_state(), "recording");
-    assert_eq!(h.deadline(), asked_again, "前の確認への答えで、いまの確認の表示を変えた");
+    assert_eq!(
+        h.deadline(),
+        asked_again,
+        "前の確認への答えで、いまの確認の表示を変えた"
+    );
 }
 
 /// 確認を出していないときの「続ける」では、次に確かめる時刻を延ばさない。
@@ -285,7 +353,11 @@ fn keeping_on_without_a_question_does_not_postpone_the_check() {
     assert_eq!(h.popup(), Value::Null);
 
     h.check_at(now_ms());
-    assert_eq!(h.popup()["kind"], "confirmEnd", "確認を出していないのに、「続ける」で 30 分延ばした");
+    assert_eq!(
+        h.popup()["kind"],
+        "confirmEnd",
+        "確認を出していないのに、「続ける」で 30 分延ばした"
+    );
 }
 
 /// 確認のあとに同じノートで録音し直したら、前の確認への答えが届いても、新しい録音は止めない。
@@ -303,8 +375,16 @@ fn a_new_recording_of_the_same_note_is_not_stopped_by_the_old_question() {
     h.ok("start_recording", json!({ "noteId": note }));
     h.answer_to(&note, old, false);
     h.answer_to(&note, old, true);
-    assert_eq!(h.recording_state(), "recording", "前の確認で、録音し直したノートを止めた");
-    assert_eq!(h.popup()["kind"], "stopped", "録音中のノートの表示を、前の確認への答えで変えた");
+    assert_eq!(
+        h.recording_state(),
+        "recording",
+        "前の確認で、録音し直したノートを止めた"
+    );
+    assert_eq!(
+        h.popup()["kind"],
+        "stopped",
+        "録音中のノートの表示を、前の確認への答えで変えた"
+    );
     assert!(h.notices().is_empty());
 
     // 前の確認への「続ける」では、新しい録音の確かめを延ばさない
@@ -359,11 +439,18 @@ fn pausing_and_resuming_are_taken_into_account() {
     h.ok("pause_recording", json!({}));
     h.check_at(now_ms());
     assert_eq!(h.popup(), Value::Null, "一時停止中に確かめた");
-    assert!(h.tray_stop_enabled(), "一時停止中は、トレイの「録音を停止」を選べる");
+    assert!(
+        h.tray_stop_enabled(),
+        "一時停止中は、トレイの「録音を停止」を選べる"
+    );
 
     h.ok("resume_recording", json!({}));
     h.check_at(now_ms());
-    assert_eq!(h.popup(), Value::Null, "再開した時点を、話したものとして数えていない");
+    assert_eq!(
+        h.popup(),
+        Value::Null,
+        "再開した時点を、話したものとして数えていない"
+    );
     h.check_at(now_ms() + 11 * MIN);
     assert_eq!(h.popup()["kind"], "confirmEnd");
 }
@@ -418,8 +505,12 @@ fn an_auth_error_turns_the_question_to_stopped() {
     h.check_at(now_ms() + 61 * MIN);
     assert_eq!(h.popup()["kind"], "confirmEnd");
     *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
-    wait_until("キーの誤りで止まる", || (h.recording_state() == "idle").then_some(()));
-    wait_until("停止の表示", || (h.popup()["kind"] == "stopped").then_some(()));
+    wait_until("キーの誤りで止まる", || {
+        (h.recording_state() == "idle").then_some(())
+    });
+    wait_until("停止の表示", || {
+        (h.popup()["kind"] == "stopped").then_some(())
+    });
 }
 
 /// 長い録音の確認による停止の仕上げ中に HTTP 401・403 が返ったときは、
@@ -546,7 +637,10 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     let events = h.events("recording-status");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["state"], "recording");
-    assert_eq!(events[0]["runningSince"], corrected["runningSince"].as_i64().unwrap() - 2 * MIN);
+    assert_eq!(
+        events[0]["runningSince"],
+        corrected["runningSince"].as_i64().unwrap() - 2 * MIN
+    );
 
     h.ok("pause_recording", json!({}));
     h.clear_events();
@@ -615,8 +709,17 @@ fn status_updates_hold_the_recording_lock_until_delivery() {
     h.check_clocks(start - MIN, start);
     assert!(rx.try_recv().unwrap(), "時計の補正");
     tauri::async_runtime::block_on(crate::recording::lose_system_audio_for_test(h.app.handle()));
-    assert!(rx.recv_timeout(super::super::fixture::WAIT).unwrap(), "相手の音声の喪失");
-    assert_eq!(h.ok("get_recording_status", json!({}))["sources"], json!(["me"]));
+    assert!(
+        rx.recv_timeout(super::super::fixture::WAIT).unwrap(),
+        "相手の音声の喪失"
+    );
+    assert_eq!(
+        h.ok("get_recording_status", json!({}))["sources"],
+        json!(["me"])
+    );
     h.ok("pause_recording", json!({}));
-    assert_eq!(h.events("recording-status").last().unwrap()["state"], "paused");
+    assert_eq!(
+        h.events("recording-status").last().unwrap()["state"],
+        "paused"
+    );
 }

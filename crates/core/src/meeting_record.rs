@@ -123,7 +123,9 @@ fn sanitize_slack_timestamp(text: &str) -> Option<String> {
 fn sanitize_slack_huddle_state(state: &str) -> Option<String> {
     let valid = !state.is_empty()
         && state.len() <= 64
-        && state.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
     valid.then(|| state.to_string())
 }
 
@@ -358,12 +360,16 @@ impl RecordedSignals {
                     start: user
                         .start
                         .as_deref()
-                        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+                        .filter(|s| {
+                            !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+                        })
                         .map(str::to_string),
                     stop: user
                         .stop
                         .as_deref()
-                        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+                        .filter(|s| {
+                            !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+                        })
                         .map(str::to_string),
                 };
                 if !users.contains(&item) {
@@ -377,7 +383,10 @@ impl RecordedSignals {
             browser: self.browser.as_ref().map(sanitize_browser_view),
             slack: self.slack.as_ref().map(RecordedSlack::redacted),
             zoom_meeting_window: self.zoom_meeting_window,
-            capture_sessions: self.capture_sessions.as_ref().map(RecordedCapture::redacted),
+            capture_sessions: self
+                .capture_sessions
+                .as_ref()
+                .map(RecordedCapture::redacted),
         }
     }
 
@@ -566,7 +575,11 @@ impl MeetingRecord {
         Self {
             format: FORMAT.to_string(),
             app_version,
-            own_exe: self.own_exe.as_deref().map(safe_own_exe).map(str::to_string),
+            own_exe: self
+                .own_exe
+                .as_deref()
+                .map(safe_own_exe)
+                .map(str::to_string),
             entries: self
                 .entries
                 .iter()
@@ -1051,7 +1064,10 @@ mod tests {
         let recorded = RecordedSignals::from_observation(&seen);
         let json = serde_json::to_string(&recorded).unwrap();
         assert!(json.contains("discord.exe"), "{json}");
-        assert!(!json.contains("secret-tool.exe"), "未検査の単体名は other になる: {json}");
+        assert!(
+            !json.contains("secret-tool.exe"),
+            "未検査の単体名は other になる: {json}"
+        );
         assert!(!json.contains('\\'), "{json}");
         assert!(
             !json.contains("complete"),
@@ -1441,7 +1457,14 @@ mod tests {
         for at in poll_times(0..6_000) {
             recorded.record_parts(at, &active, &active, None, None, None);
         }
-        recorded.record_parts(6_000, &active, &active, None, None, Some(MeetingApp::Discord));
+        recorded.record_parts(
+            6_000,
+            &active,
+            &active,
+            None,
+            None,
+            Some(MeetingApp::Discord),
+        );
         for at in poll_times(10_000..250_000) {
             recorded.record_parts(
                 at,
@@ -1677,7 +1700,10 @@ mod tests {
         recorder.record(0, &obs, None);
         let record = recorder.export("0.5.7", Some(r"C:\Program Files\Kiroscribe\kiroscribe.exe"));
         let redacted = record.redacted();
-        assert_eq!(redacted, record, "redacted() で許可済みのアプリ名が失われない");
+        assert_eq!(
+            redacted, record,
+            "redacted() で許可済みのアプリ名が失われない"
+        );
 
         let users: Vec<&str> = redacted.entries[0]
             .signals
@@ -1727,7 +1753,10 @@ mod tests {
             "C:\\",
             "C:#",
         ] {
-            assert!(!json.contains(forbidden), "{forbidden} が記録に残っています: {json}");
+            assert!(
+                !json.contains(forbidden),
+                "{forbidden} が記録に残っています: {json}"
+            );
         }
     }
 
@@ -1740,8 +1769,14 @@ mod tests {
         let own = Some(r"C:\Users\SampleUser\AppData\Local\Kiroscribe\kiroscribe.exe");
         let both = observation(
             &[
-                (r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe", true),
-                (r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\CptHost.exe", true),
+                (
+                    r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe",
+                    true,
+                ),
+                (
+                    r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\CptHost.exe",
+                    true,
+                ),
                 ("ms-teams.exe", true),
             ],
             &[],
@@ -2440,7 +2475,11 @@ mod tests {
             (72_000, zoom),
         ]);
         // 直前の調査時刻を記録しない形式では、戻った行の 2 秒前から猶予を測る。
-        let row = record.entries.iter_mut().find(|row| row.at == 70_000).unwrap();
+        let row = record
+            .entries
+            .iter_mut()
+            .find(|row| row.at == 70_000)
+            .unwrap();
         row.previous_at = None;
         assert_eq!(replay(&record).unwrap(), ["started:zoom"]);
     }

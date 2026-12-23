@@ -252,9 +252,7 @@ pub enum CoreError {
     },
 
     #[error("{}", invalid_response_display(*service))]
-    InvalidResponse {
-        service: ServiceName,
-    },
+    InvalidResponse { service: ServiceName },
 
     #[error("音声デバイスのエラー: {0}")]
     Audio(AudioFailure),
@@ -657,7 +655,10 @@ mod tests {
         // 応答の JSON から取り出すとき
         let body = r#"{"error":{"message":"Incorrect API key provided: sk-proj-****abcd.","type":"invalid_request_error"}}"#;
         let message = api_error_message(body);
-        assert_eq!(message, "Incorrect API key provided: （キーは表示しません）.");
+        assert_eq!(
+            message,
+            "Incorrect API key provided: （キーは表示しません）."
+        );
         // JSON でない本文をそのまま使うとき（300 文字で切る前に取り除く）
         let raw = format!("{} sk-live-{}", "x".repeat(290), "A".repeat(40));
         let message = api_error_message(&raw);
@@ -683,7 +684,10 @@ mod tests {
         let long = "あ".repeat(400);
         assert_eq!(api_error_message(&long).chars().count(), 300);
         // JSON でも、error.message がなければ本文の先頭を使う
-        assert_eq!(api_error_message(r#"{"detail":"not found"}"#), r#"{"detail":"not found"}"#);
+        assert_eq!(
+            api_error_message(r#"{"detail":"not found"}"#),
+            r#"{"detail":"not found"}"#
+        );
         // error.message は切らずに使う
         let body = serde_json::json!({ "error": { "message": "い".repeat(400) } }).to_string();
         assert_eq!(api_error_message(&body).chars().count(), 400);
@@ -718,8 +722,13 @@ mod tests {
             err(401).to_string(),
             "OpenAI の API キーが正しくないか、権限がありません（HTTP 401: msg）。設定画面でキーを確認してください"
         );
-        assert!(err(429).to_string().starts_with("OpenAI の利用上限に達しました"));
-        assert_eq!(err(500).to_string(), "OpenAI がエラーを返しました（HTTP 500）: msg");
+        assert!(err(429)
+            .to_string()
+            .starts_with("OpenAI の利用上限に達しました"));
+        assert_eq!(
+            err(500).to_string(),
+            "OpenAI がエラーを返しました（HTTP 500）: msg"
+        );
     }
 
     /// HTTP の状態コードは、画面の文を変えずに診断へ残す。
@@ -732,7 +741,10 @@ mod tests {
             None,
             Some(404),
         );
-        assert_eq!(err.to_string(), "GitHub から取得できませんでした（HTTP 404）");
+        assert_eq!(
+            err.to_string(),
+            "GitHub から取得できませんでした（HTTP 404）"
+        );
         let diag = err.diagnostic();
         assert_eq!(diag.kind, ErrorKind::Network);
         assert_eq!(diag.status, Some(404));
@@ -760,7 +772,9 @@ mod tests {
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(
-            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            shown.starts_with(
+                "接続できませんでした。インターネット接続やプロキシの設定を確認してください（"
+            ),
             "{shown}"
         );
         let diag = core.diagnostic();
@@ -811,7 +825,9 @@ mod tests {
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(
-            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            shown.starts_with(
+                "接続できませんでした。インターネット接続やプロキシの設定を確認してください（"
+            ),
             "{shown}"
         );
         assert_eq!(core.diagnostic().kind, ErrorKind::Tls, "{shown}");
@@ -844,7 +860,9 @@ mod tests {
         let core = CoreError::from(err);
         let shown = core.to_string();
         assert!(
-            shown.starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+            shown.starts_with(
+                "接続できませんでした。インターネット接続やプロキシの設定を確認してください（"
+            ),
             "{shown}"
         );
         assert_eq!(core.diagnostic().kind, ErrorKind::Dns, "{shown}");

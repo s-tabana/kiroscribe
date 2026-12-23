@@ -78,7 +78,10 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// `future` を、中止の指示が出るまで進める。中止されたら、その場で `Err(CoreError::Cancelled)` を返す
 /// （AI からの次のデータや、再試行の待ち時間の終わりを待たない）。
-async fn until_cancelled<T>(cancel: &AtomicBool, future: impl std::future::Future<Output = T>) -> Result<T> {
+async fn until_cancelled<T>(
+    cancel: &AtomicBool,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
     tokio::pin!(future);
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -95,7 +98,11 @@ async fn until_cancelled<T>(cancel: &AtomicBool, future: impl std::future::Futur
 pub fn supports_server_fallback(model: &str) -> bool {
     matches!(
         model,
-        "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5"
+        "claude-fable-5-2"
+            | "claude-fable-5-1"
+            | "claude-opus-5-5"
+            | "claude-opus-5"
+            | "claude-sonnet-5-5"
     )
 }
 
@@ -296,11 +303,19 @@ impl ClaudeClient {
         let status = response.status();
         // 認証で拒否されたら、応答本文を待たず、録音中の相棒を停止できるようにする。
         if matches!(status.as_u16(), 401 | 403) {
-            return Err(CoreError::Api { service: "Anthropic", status: status.as_u16(), message: String::new() });
+            return Err(CoreError::Api {
+                service: "Anthropic",
+                status: status.as_u16(),
+                message: String::new(),
+            });
         }
         let text = response.text().await?;
         if !status.is_success() {
-            return Err(CoreError::Api { service: "Anthropic", status: status.as_u16(), message: api_error_message(&text) });
+            return Err(CoreError::Api {
+                service: "Anthropic",
+                status: status.as_u16(),
+                message: api_error_message(&text),
+            });
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -325,7 +340,8 @@ impl ClaudeClient {
             };
             match result {
                 Err(err) if !emitted && attempt + 1 < policy.max_attempts && is_retryable(&err) => {
-                    until_cancelled(cancel, tokio::time::sleep(policy.delay_after(attempt))).await?;
+                    until_cancelled(cancel, tokio::time::sleep(policy.delay_after(attempt)))
+                        .await?;
                     attempt += 1;
                 }
                 other => return other,
@@ -416,10 +432,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
+        let client =
+            ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
         let mut received = Vec::new();
         let result = client
-            .stream(&request(), &mut |t| received.push(t.to_string()), &AtomicBool::new(false), &fast())
+            .stream(
+                &request(),
+                &mut |t| received.push(t.to_string()),
+                &AtomicBool::new(false),
+                &fast(),
+            )
             .await
             .unwrap();
         assert_eq!(received, ["## 決定", "事項\n- 12/5"]);
@@ -440,18 +462,26 @@ mod tests {
             .and(header("authorization", "Bearer sk-ant-oat01-test"))
             .and(header("anthropic-version", ANTHROPIC_VERSION))
             .and(header("anthropic-beta", FALLBACK_BETA))
-            .and(body_partial_json(json!({"model": "claude-opus-5-5", "stream": true})))
+            .and(body_partial_json(
+                json!({"model": "claude-opus-5-5", "stream": true}),
+            ))
             .respond_with(sse_response(text_stream(&["了解"], "end_turn")))
             .expect(1)
             .mount(&server)
             .await;
 
-        let client = ClaudeClient::with_access_token("sk-ant-oat01-test", "claude-opus-5-5").with_base_url(&server.uri());
-        let result = client.stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast()).await.unwrap();
+        let client = ClaudeClient::with_access_token("sk-ant-oat01-test", "claude-opus-5-5")
+            .with_base_url(&server.uri());
+        let result = client
+            .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
+            .await
+            .unwrap();
         assert_eq!(result.text, "了解");
         let requests = requests::app_requests(&server).await;
         assert_eq!(requests.len(), 1);
-        assert!(requests.iter().all(|r| !r.headers.contains_key("x-api-key")));
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-api-key")));
     }
 
     // [MIN-015]
@@ -479,7 +509,11 @@ mod tests {
             json!({"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "後半"}}),
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
         ]);
-        Mock::given(method("POST")).and(requests::is_app).respond_with(sse_response(body)).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(requests::is_app)
+            .respond_with(sse_response(body))
+            .mount(&server)
+            .await;
         let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&server.uri());
         let result = client
             .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
@@ -580,7 +614,9 @@ mod tests {
             .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Anthropic の API キーが正しくない"));
+        assert!(err
+            .to_string()
+            .contains("Anthropic の API キーが正しくない"));
         assert!(err.to_string().contains("invalid x-api-key"));
     }
 
@@ -615,7 +651,9 @@ mod tests {
             std::time::Instant::now()
         });
         let mut on_text = |text: &str| received.push(text.to_string());
-        let result = client.stream(&request(), &mut on_text, &cancel, policy).await;
+        let result = client
+            .stream(&request(), &mut on_text, &cancel, policy)
+            .await;
         let returned_at = std::time::Instant::now();
         assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
         returned_at.duration_since(canceller.await.unwrap())
@@ -628,13 +666,20 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(requests::is_app)
-            .respond_with(sse_response(text_stream(&["遅れて届く回答"], "end_turn")).set_delay(Duration::from_secs(5)))
+            .respond_with(
+                sse_response(text_stream(&["遅れて届く回答"], "end_turn"))
+                    .set_delay(Duration::from_secs(5)),
+            )
             .mount(&server)
             .await;
         let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&server.uri());
         let mut received = Vec::new();
-        let took = cancelled_within(&client, &fast(), Duration::from_millis(200), &mut received).await;
-        assert!(took < Duration::from_millis(500), "中止が効くまでに {took:?} かかった");
+        let took =
+            cancelled_within(&client, &fast(), Duration::from_millis(200), &mut received).await;
+        assert!(
+            took < Duration::from_millis(500),
+            "中止が効くまでに {took:?} かかった"
+        );
         assert!(received.is_empty());
     }
 
@@ -655,15 +700,27 @@ mod tests {
             ]);
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
             let chunk = format!("{:x}\r\n{events}\r\n", events.len());
-            socket.write_all(format!("{head}{chunk}").as_bytes()).await.unwrap();
+            socket
+                .write_all(format!("{head}{chunk}").as_bytes())
+                .await
+                .unwrap();
             socket.flush().await.unwrap();
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
-        let client = ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&format!("http://{address}"));
+        let client =
+            ClaudeClient::new("k", "claude-opus-5-5").with_base_url(&format!("http://{address}"));
         let mut received = Vec::new();
-        let took = cancelled_within(&client, &fast(), Duration::from_millis(300), &mut received).await;
-        assert!(took < Duration::from_millis(500), "中止が効くまでに {took:?} かかった");
-        assert_eq!(received, ["書きかけ"], "止まる前に届いた分は、画面に渡っている");
+        let took =
+            cancelled_within(&client, &fast(), Duration::from_millis(300), &mut received).await;
+        assert!(
+            took < Duration::from_millis(500),
+            "中止が効くまでに {took:?} かかった"
+        );
+        assert_eq!(
+            received,
+            ["書きかけ"],
+            "止まる前に届いた分は、画面に渡っている"
+        );
     }
 
     /// 一時的な失敗のあと、再試行を待っているあいだでも、中止はすぐ効く。
@@ -673,7 +730,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(requests::is_app)
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {"type": "api_error", "message": "x"}})))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({"error": {"type": "api_error", "message": "x"}})),
+            )
             .mount(&server)
             .await;
         crate::probe::send(&server).await;
@@ -684,9 +744,22 @@ mod tests {
             max_delay: Duration::from_secs(5),
         };
         let mut received = Vec::new();
-        let took = cancelled_within(&client, &slow_retry, Duration::from_millis(300), &mut received).await;
-        assert!(took < Duration::from_millis(500), "中止が効くまでに {took:?} かかった");
-        assert_eq!(requests::app_requests(&server).await.len(), 1, "中止したあとに、もう一度送っている");
+        let took = cancelled_within(
+            &client,
+            &slow_retry,
+            Duration::from_millis(300),
+            &mut received,
+        )
+        .await;
+        assert!(
+            took < Duration::from_millis(500),
+            "中止が効くまでに {took:?} かかった"
+        );
+        assert_eq!(
+            requests::app_requests(&server).await.len(),
+            1,
+            "中止したあとに、もう一度送っている"
+        );
     }
 
     #[tokio::test]

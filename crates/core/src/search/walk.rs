@@ -29,7 +29,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_files: MAX_FILES_PER_FOLDER, max_bytes: MAX_FILE_BYTES }
+        Self {
+            max_files: MAX_FILES_PER_FOLDER,
+            max_bytes: MAX_FILE_BYTES,
+        }
     }
 }
 
@@ -77,7 +80,11 @@ fn traits(name_surrogate: bool, attributes: u32) -> Traits {
     Traits {
         link: name_surrogate,
         hidden_or_system: attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
-        online_only: attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0,
+        online_only: attributes
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+            != 0,
     }
 }
 
@@ -129,7 +136,13 @@ pub struct Info {
 
 impl Info {
     fn of(meta: &Metadata) -> Info {
-        Info { dir: meta.is_dir(), file: meta.is_file(), len: meta.len(), modified: modified_ms(meta), traits: traits_of(meta) }
+        Info {
+            dir: meta.is_dir(),
+            file: meta.is_file(),
+            len: meta.len(),
+            modified: modified_ms(meta),
+            traits: traits_of(meta),
+        }
     }
 
     pub fn is_dir(&self) -> bool {
@@ -148,10 +161,17 @@ fn entry_of(path: &Path, info: &Info, limits: Limits) -> Option<FileEntry> {
         return None;
     }
     let kind = kind_of(path)?;
-    if !info.file || info.traits.link || info.traits.hidden_or_system || info.len > limits.max_bytes {
+    if !info.file || info.traits.link || info.traits.hidden_or_system || info.len > limits.max_bytes
+    {
         return None;
     }
-    Some(FileEntry { path: path.to_path_buf(), kind, modified: info.modified, size: info.len, online_only: info.traits.online_only })
+    Some(FileEntry {
+        path: path.to_path_buf(),
+        kind,
+        modified: info.modified,
+        size: info.len,
+        online_only: info.traits.online_only,
+    })
 }
 
 /// クラウドにだけあるファイルか（読む直前に確かめる。読むとダウンロードが始まるため）。
@@ -211,7 +231,9 @@ impl Place {
 
     pub(super) fn admits_place(&self, opened: &Place) -> bool {
         let opened = opened.current();
-        let Some(opened_real) = &opened.real else { return false };
+        let Some(opened_real) = &opened.real else {
+            return false;
+        };
         if self.registered.real.as_ref() == Some(opened_real) {
             return true;
         }
@@ -243,12 +265,16 @@ impl Place {
     pub(super) fn refreshed(&self, opened: &Self) -> Option<Self> {
         let current = self.current();
         let opened = opened.current();
-        (current.real != opened.real || current.id != opened.id).then(|| self.with_confirmed(opened.clone()))
+        (current.real != opened.real || current.id != opened.id)
+            .then(|| self.with_confirmed(opened.clone()))
     }
 
     #[cfg(windows)]
     fn with_confirmed(&self, confirmed: Location) -> Self {
-        Self { registered: self.registered.clone(), confirmed: (confirmed != self.registered).then_some(confirmed) }
+        Self {
+            registered: self.registered.clone(),
+            confirmed: (confirmed != self.registered).then_some(confirmed),
+        }
     }
 
     pub(super) fn same_registration(&self, other: &Self) -> bool {
@@ -276,9 +302,15 @@ impl Location {
         if self.id != other.id {
             return false;
         }
-        self.real.as_deref().zip(other.real.as_deref()).is_some_and(|(left, right)| {
-            left != right && decode_wide(left).zip(decode_wide(right)).is_some_and(|(a, b)| windows_eq_ignore_case(&a, &b))
-        })
+        self.real
+            .as_deref()
+            .zip(other.real.as_deref())
+            .is_some_and(|(left, right)| {
+                left != right
+                    && decode_wide(left)
+                        .zip(decode_wide(right))
+                        .is_some_and(|(a, b)| windows_eq_ignore_case(&a, &b))
+            })
     }
 }
 
@@ -329,13 +361,26 @@ impl TryFrom<StoredLocation> for Location {
     type Error = String;
 
     fn try_from(stored: StoredLocation) -> Result<Self, Self::Error> {
-        let volume = stored.volume.parse().map_err(|_| "識別子を読めません".to_string())?;
-        let file = stored.file.parse().map_err(|_| "識別子を読めません".to_string())?;
-        let born = stored.born.map(|born| born.parse().map_err(|_| "作成日時を読めません".to_string())).transpose()?;
+        let volume = stored
+            .volume
+            .parse()
+            .map_err(|_| "識別子を読めません".to_string())?;
+        let file = stored
+            .file
+            .parse()
+            .map_err(|_| "識別子を読めません".to_string())?;
+        let born = stored
+            .born
+            .map(|born| born.parse().map_err(|_| "作成日時を読めません".to_string()))
+            .transpose()?;
         if !stored.real.as_deref().is_some_and(is_encoded_os) {
             return Err("実際の場所を読めません".into());
         }
-        Ok(Location { real: stored.real, id: (volume, file), born })
+        Ok(Location {
+            real: stored.real,
+            id: (volume, file),
+            born,
+        })
     }
 }
 
@@ -353,8 +398,9 @@ impl From<Location> for StoredLocation {
 /// [`encode_os`] で、この OS のパスを文字にしたものか（空のパス・別の OS の表し方・16 進でない値は、認めない）。
 fn is_encoded_os(text: &str) -> bool {
     let (prefix, width) = if cfg!(windows) { ("w:", 4) } else { ("b:", 2) };
-    text.strip_prefix(prefix)
-        .is_some_and(|hex| !hex.is_empty() && hex.len() % width == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    text.strip_prefix(prefix).is_some_and(|hex| {
+        !hex.is_empty() && hex.len() % width == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// OS のパスを、文字に直さずに（損なわずに）比べられる文字にする。
@@ -384,15 +430,23 @@ fn encode_os(text: &OsStr) -> String {
 #[cfg(windows)]
 fn decode_wide(encoded: &str) -> Option<Vec<u16>> {
     let bytes = encoded.strip_prefix("w:")?.as_bytes();
-    bytes.chunks(4).map(|unit| u16::from_str_radix(std::str::from_utf8(unit).ok()?, 16).ok()).collect()
+    bytes
+        .chunks(4)
+        .map(|unit| u16::from_str_radix(std::str::from_utf8(unit).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(windows)]
 pub(super) fn windows_eq_ignore_case(left: &[u16], right: &[u16]) -> bool {
     use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len())) else { return false };
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
     // 長さは UTF-16 のコード単位数。比較には Windows の大文字変換表を使う。
-    unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL }
+    unsafe {
+        CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL
+    }
 }
 
 /// 開いたフォルダの実際の場所を OS に問い合わせた結果を、場所が取れたかどうかに直す。
@@ -400,7 +454,11 @@ pub(super) fn windows_eq_ignore_case(left: &[u16], right: &[u16]) -> bool {
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn real_or_none(path: &Path, lookup: io::Result<PathBuf>) -> Option<PathBuf> {
     #[cfg(test)]
-    let lookup = if test_hooks::hides_real(path) { Err(io::Error::other("テスト用: 実際の場所を取れない")) } else { lookup };
+    let lookup = if test_hooks::hides_real(path) {
+        Err(io::Error::other("テスト用: 実際の場所を取れない"))
+    } else {
+        lookup
+    };
     #[cfg(not(test))]
     let _ = path;
     lookup.ok()
@@ -482,7 +540,13 @@ impl Root {
             .ok()
             .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|since| since.as_nanos());
-        Ok(Root { path: path.to_path_buf(), dir, id, real, born })
+        Ok(Root {
+            path: path.to_path_buf(),
+            dir,
+            id,
+            real,
+            born,
+        })
     }
 
     /// 足したときのパス（索引の行のパスは、これを基準にする）。
@@ -501,7 +565,11 @@ impl Root {
 
     /// 開いたフォルダの実体（足したときに設定へ保存する）。
     pub fn place(&self) -> Place {
-        Place::new(Location { real: self.real.as_deref().map(|real| encode_os(real.as_os_str())), id: self.id, born: self.born })
+        Place::new(Location {
+            real: self.real.as_deref().map(|real| encode_os(real.as_os_str())),
+            id: self.id,
+            born: self.born,
+        })
     }
 
     /// `path` の、このフォルダからの名前の並び。中を指さない・除くフォルダを通るときは None。
@@ -509,20 +577,27 @@ impl Root {
         let rest = path.strip_prefix(&self.path).ok()?;
         let mut parts = Vec::new();
         for part in rest.components() {
-            let std::path::Component::Normal(name) = part else { return None };
+            let std::path::Component::Normal(name) = part else {
+                return None;
+            };
             parts.push(name.to_os_string());
         }
         let (_, dirs) = parts.split_last()?;
-        dirs.iter().all(|dir| dir.to_str().is_some_and(|name| !is_skipped_dir_name(name))).then_some(parts)
+        dirs.iter()
+            .all(|dir| dir.to_str().is_some_and(|name| !is_skipped_dir_name(name)))
+            .then_some(parts)
     }
 
     /// `path` が、途中に除くフォルダ（隠し・システム・「.」で始まるなど）を通らずに届く、このフォルダの中のパスか。
     /// 途中のフォルダの属性は、このフォルダのハンドルを基準に、リンクをたどらずに調べる。
     pub fn allows(&self, path: &Path) -> bool {
-        let Some(parts) = self.parts(path) else { return false };
+        let Some(parts) = self.parts(path) else {
+            return false;
+        };
         let dirs = &parts[..parts.len() - 1];
         (0..dirs.len()).all(|i| {
-            sys::stat_child(self, &dirs[..i], &dirs[i]).is_ok_and(|info| info.dir && !info.traits.link && !info.traits.hidden_or_system)
+            sys::stat_child(self, &dirs[..i], &dirs[i])
+                .is_ok_and(|info| info.dir && !info.traits.link && !info.traits.hidden_or_system)
         })
     }
 
@@ -542,8 +617,12 @@ impl Root {
         #[cfg(windows)]
         if !info.traits.link {
             let real = sys::final_path(&file).ok();
-            let relative = real.as_deref().and_then(|real| real.strip_prefix(self.real()?).ok());
-            if !relative.is_some_and(|relative| relative.iter().eq(parts.iter().map(OsString::as_os_str))) {
+            let relative = real
+                .as_deref()
+                .and_then(|real| real.strip_prefix(self.real()?).ok());
+            if !relative
+                .is_some_and(|relative| relative.iter().eq(parts.iter().map(OsString::as_os_str)))
+            {
                 return Ok(None);
             }
         }
@@ -560,7 +639,8 @@ impl Root {
 
     /// このフォルダの中にある、ふつうのファイルか（中身は読まない。名前だけで索引に入れるときに使う）。
     pub fn contains_file(&self, path: &Path) -> bool {
-        self.stat(path).is_ok_and(|info| info.file && !info.traits.link)
+        self.stat(path)
+            .is_ok_and(|info| info.file && !info.traits.link)
     }
 
     /// 索引に入れられるファイルをリンクをたどらずに調べ、開いたハンドルから実際の場所を取得する。
@@ -581,7 +661,9 @@ impl Root {
     /// 開いたファイルが、このフォルダの中にリンクをたどらずに届く、ふつうのファイルだと確かめてから読む。
     pub fn read(&self, path: &Path, max_bytes: u64) -> Content {
         use std::io::Read;
-        let Some(parts) = self.parts(path) else { return Content::Outside };
+        let Some(parts) = self.parts(path) else {
+            return Content::Outside;
+        };
         let file = match sys::open_file(self, &parts) {
             Ok(file) => file,
             Err(err) if is_outside(&err) => return Content::Outside,
@@ -598,11 +680,17 @@ impl Root {
             return Content::OnlineOnly;
         }
         let mut bytes = Vec::new();
-        if let Err(err) = file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes) {
+        if let Err(err) = file
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
             return Content::Failed(err);
         }
         if bytes.len() as u64 > max_bytes {
-            return Content::Failed(io::Error::new(io::ErrorKind::FileTooLarge, "ファイルが大きすぎます"));
+            return Content::Failed(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "ファイルが大きすぎます",
+            ));
         }
         Content::Bytes(bytes)
     }
@@ -612,7 +700,9 @@ impl Root {
         let mut walked = Walked::default();
         let mut stack: Vec<Vec<OsString>> = vec![Vec::new()];
         while let Some(parts) = stack.pop() {
-            let dir_path = parts.iter().fold(self.path.clone(), |path, part| path.join(part));
+            let dir_path = parts
+                .iter()
+                .fold(self.path.clone(), |path, part| path.join(part));
             let Ok(mut entries) = sys::list(self, &parts) else {
                 walked.unreadable.push(dir_path);
                 continue;
@@ -663,7 +753,10 @@ fn listed(name: OsString, info: io::Result<Info>) -> io::Result<Option<(OsString
 /// 探すフォルダの中にあると確かめられないため、開かなかった（中身を読まない）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unverifiable() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "この環境では、探すフォルダの中にあると確かめられないため、読みません")
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "この環境では、探すフォルダの中にあると確かめられないため、読みません",
+    )
 }
 
 /// Linux: 探すフォルダのハンドルを基準に、中のパス全体を `openat2` で 1 回で開く。
@@ -699,8 +792,13 @@ mod sys {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map_err(|err| match err.raw_os_error() {
-                Some(libc::ELOOP) => io::Error::new(io::ErrorKind::InvalidInput, "リンクのフォルダはたどりません"),
-                Some(libc::ENOTDIR) => io::Error::new(io::ErrorKind::NotADirectory, "フォルダではありません"),
+                Some(libc::ELOOP) => io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "リンクのフォルダはたどりません",
+                ),
+                Some(libc::ENOTDIR) => {
+                    io::Error::new(io::ErrorKind::NotADirectory, "フォルダではありません")
+                }
                 _ => err,
             })?;
         let id = id_of(&dir)?;
@@ -750,7 +848,8 @@ mod sys {
         let relative = CString::new(relative).map_err(|_| outside())?;
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
-        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+        how.resolve =
+            libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
         for _ in 0..RETRIES {
             let fd = openat2(&root.dir, &relative, &how);
             if fd >= 0 {
@@ -760,9 +859,13 @@ mod sys {
             match err.raw_os_error() {
                 Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
                 // リンクを通る（ELOOP）・探すフォルダの下から出る（EXDEV）・途中がフォルダでない（ENOTDIR）
-                Some(libc::ELOOP) | Some(libc::EXDEV) | Some(libc::ENOTDIR) => return Err(outside()),
+                Some(libc::ELOOP) | Some(libc::EXDEV) | Some(libc::ENOTDIR) => {
+                    return Err(outside())
+                }
                 // openat2 がない・解決の指定に対応していない
-                Some(libc::ENOSYS) | Some(libc::E2BIG) | Some(libc::EINVAL) => return Err(unverifiable()),
+                Some(libc::ENOSYS) | Some(libc::E2BIG) | Some(libc::EINVAL) => {
+                    return Err(unverifiable())
+                }
                 _ => return Err(err),
             }
         }
@@ -785,7 +888,11 @@ mod sys {
         if parts.is_empty() {
             return Err(outside());
         }
-        open_beneath(root, parts, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)
+        open_beneath(
+            root,
+            parts,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )
     }
 
     pub(super) fn open_file_attributes(root: &Root, parts: &[OsString]) -> io::Result<File> {
@@ -798,7 +905,10 @@ mod sys {
         for entry in std::fs::read_dir(handle_path(&dir))? {
             let entry = entry?;
             // 列挙したハンドルを基準に、リンクをたどらずに調べる
-            entries.extend(listed(entry.file_name(), entry.metadata().map(|meta| Info::of(&meta)))?);
+            entries.extend(listed(
+                entry.file_name(),
+                entry.metadata().map(|meta| Info::of(&meta)),
+            )?);
         }
         // 列挙したあとも、同じフォルダが探すフォルダの下の同じ名前の並びにある（列挙のあいだに外へ移されていない）
         if id_of(&open_dirs(root, dirs)?)? != id_of(&dir)? {
@@ -820,17 +930,21 @@ mod sys {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+        RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
-        FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE, VOLUME_NAME_DOS,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+        FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        SYNCHRONIZE, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -850,21 +964,32 @@ mod sys {
             )
         };
         if ok != 0 {
-            return Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)));
+            return Ok((
+                info.VolumeSerialNumber,
+                u128::from_le_bytes(info.FileId.Identifier),
+            ));
         }
         // 128 ビットのファイル ID を返さないファイルシステム
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((u64::from(info.dwVolumeSerialNumber), (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow)))
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
+        ))
     }
 
     pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
         let mut buf = vec![0u16; 512];
         loop {
             let len = unsafe {
-                GetFinalPathNameByHandleW(file.as_raw_handle() as HANDLE, buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle() as HANDLE,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
             } as usize;
             if len == 0 {
                 return Err(io::Error::last_os_error());
@@ -882,22 +1007,36 @@ mod sys {
     }
 
     pub(super) fn open_root(path: &Path) -> io::Result<(File, FileId, Option<PathBuf>)> {
-        let open = |flags: u32| std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags).open(path);
+        let open = |flags: u32| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+                .open(path)
+        };
         // フォルダそのものを開く（リンクなら、リンクの先ではなくリンクそのものを開く）
         let dir = open(FILE_FLAG_OPEN_REPARSE_POINT)?;
         let meta = dir.metadata()?;
         if traits_of(&meta).link {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "リンクのフォルダはたどりません"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "リンクのフォルダはたどりません",
+            ));
         }
         if !meta.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotADirectory, "フォルダではありません"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "フォルダではありません",
+            ));
         }
         // 別の場所を指さない再解析ポイント（OneDrive のフォルダなど）は、中身を列挙できるよう、ふつうに開き直す。
         // 開き直すあいだにリンクに替わっていないことを、識別子で確かめる
         let dir = if is_reparse_point(&meta) {
             let again = open(0)?;
             if file_id(&again)? != file_id(&dir)? {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "開いているあいだに、フォルダが替わりました"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "開いているあいだに、フォルダが替わりました",
+                ));
             }
             again
         } else {
@@ -910,13 +1049,27 @@ mod sys {
     }
 
     /// 親のフォルダのハンドルを基準に、名前 `name`（区切りを含まない 1 つの名前）を開く。
-    fn nt_open(parent: &File, name: &OsStr, access: u32, share: u32, options: u32) -> io::Result<File> {
+    fn nt_open(
+        parent: &File,
+        name: &OsStr,
+        access: u32,
+        share: u32,
+        options: u32,
+    ) -> io::Result<File> {
         let wide: Vec<u16> = name.encode_wide().collect();
-        if wide.is_empty() || wide.contains(&u16::from(b'\\')) || wide.contains(&u16::from(b'/')) || wide.len() * 2 > usize::from(u16::MAX) {
+        if wide.is_empty()
+            || wide.contains(&u16::from(b'\\'))
+            || wide.contains(&u16::from(b'/'))
+            || wide.len() * 2 > usize::from(u16::MAX)
+        {
             return Err(outside());
         }
         let bytes = (wide.len() * 2) as u16;
-        let object_name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_ptr() as *mut u16 };
+        let object_name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_ptr() as *mut u16,
+        };
         let attributes = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent.as_raw_handle() as HANDLE,
@@ -946,7 +1099,11 @@ mod sys {
         };
         if status < 0 {
             let code = unsafe { RtlNtStatusToDosError(status) };
-            return Err(if code == ERROR_DIRECTORY { outside() } else { io::Error::from_raw_os_error(code as i32) });
+            return Err(if code == ERROR_DIRECTORY {
+                outside()
+            } else {
+                io::Error::from_raw_os_error(code as i32)
+            });
         }
         Ok(unsafe { File::from_raw_handle(handle as _) })
     }
@@ -963,12 +1120,30 @@ mod sys {
 
     fn open_child(parent: &File, name: &OsStr, want: Want) -> io::Result<File> {
         let (access, share, options) = match want {
-            Want::Dir => (FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE),
-            Want::Data => (FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0),
-            Want::Attributes => (FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0),
+            Want::Dir => (
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_DIRECTORY_FILE,
+            ),
+            Want::Data => (
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            ),
+            Want::Attributes => (
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            ),
         };
         // リンクをたどらずに開く（リンクなら、リンクそのものが開く）
-        let first = nt_open(parent, name, access, share, options | FILE_OPEN_REPARSE_POINT)?;
+        let first = nt_open(
+            parent,
+            name,
+            access,
+            share,
+            options | FILE_OPEN_REPARSE_POINT,
+        )?;
         if want == Want::Attributes {
             return Ok(first);
         }
@@ -1022,10 +1197,17 @@ mod sys {
     fn info_of_entry(entry: &FILE_ID_BOTH_DIR_INFO) -> Info {
         let attributes = entry.FileAttributes;
         // 再解析ポイントの種類は、列挙では EaSize の場所に入る
-        let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && entry.EaSize & NAME_SURROGATE != 0;
+        let link =
+            attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && entry.EaSize & NAME_SURROGATE != 0;
         let dir = !link && attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let modified = (entry.LastWriteTime / 10_000 - EPOCH_DIFFERENCE_MS).max(0);
-        Info { dir, file: !link && !dir, len: entry.EndOfFile.max(0) as u64, modified, traits: traits(link, attributes) }
+        Info {
+            dir,
+            file: !link && !dir,
+            len: entry.EndOfFile.max(0) as u64,
+            modified,
+            traits: traits(link, attributes),
+        }
     }
 
     pub(super) fn list(root: &Root, dirs: &[OsString]) -> io::Result<Vec<(OsString, Info)>> {
@@ -1036,7 +1218,12 @@ mod sys {
         let mut entries = Vec::new();
         loop {
             let ok = unsafe {
-                GetFileInformationByHandleEx(dir.as_raw_handle() as HANDLE, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32)
+                GetFileInformationByHandleEx(
+                    dir.as_raw_handle() as HANDLE,
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                )
             };
             if ok == 0 {
                 let err = io::Error::last_os_error();
@@ -1049,7 +1236,9 @@ mod sys {
             let base = buf.as_ptr().cast::<u8>();
             let mut offset = 0usize;
             loop {
-                let entry = unsafe { std::ptr::read_unaligned(base.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>()) };
+                let entry = unsafe {
+                    std::ptr::read_unaligned(base.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>())
+                };
                 let len = entry.FileNameLength as usize / 2;
                 let mut name = vec![0u16; len];
                 unsafe {
@@ -1079,7 +1268,10 @@ mod sys {
     use super::*;
 
     fn unsupported() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "この OS では資料の索引を作れません")
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "この OS では資料の索引を作れません",
+        )
     }
 
     pub(super) fn open_root(_: &Path) -> io::Result<(File, FileId, Option<PathBuf>)> {
@@ -1113,7 +1305,6 @@ pub fn walk(root: &Path, limits: Limits) -> io::Result<Walked> {
     Ok(Root::open(root)?.walk(limits))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1313,13 @@ mod tests {
         walked
             .files
             .iter()
-            .map(|f| f.path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|f| {
+                f.path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect()
     }
 
@@ -1158,7 +1355,10 @@ mod tests {
             touch(&root.join(name));
         }
         let walked = walk(root, Limits::default()).unwrap();
-        assert_eq!(names(&walked, root), ["a.txt", "photo.png", "sub/b.docx", "sub/deeper/c.pdf"]);
+        assert_eq!(
+            names(&walked, root),
+            ["a.txt", "photo.png", "sub/b.docx", "sub/deeper/c.pdf"]
+        );
         assert!(!walked.truncated);
     }
 
@@ -1173,7 +1373,11 @@ mod tests {
         touch(&root.join("システム.txt"));
         touch(&root.join("隠しフォルダ/中.txt"));
         let attrib = |flag: &str, path: &Path| {
-            let status = std::process::Command::new("attrib").arg(flag).arg(path).status().unwrap();
+            let status = std::process::Command::new("attrib")
+                .arg(flag)
+                .arg(path)
+                .status()
+                .unwrap();
             assert!(status.success());
         };
         attrib("+h", &root.join("隠し.txt"));
@@ -1222,9 +1426,18 @@ mod tests {
         assert!(!opened.contains_file(&root.join("リンク").join("外.txt")));
         assert!(!opened.contains_file(&root.join("外へ.txt")));
         assert!(opened.contains_file(&root.join("中.txt")));
-        assert!(!opened.contains_file(&outside.path().join("外.txt")), "フォルダの外");
-        assert!(opened.inspect(&root.join("リンク").join("外.txt"), Limits::default()).is_none());
-        assert!(is_outside(&opened.stat(&root.join("リンク").join("外.txt")).unwrap_err()));
+        assert!(
+            !opened.contains_file(&outside.path().join("外.txt")),
+            "フォルダの外"
+        );
+        assert!(opened
+            .inspect(&root.join("リンク").join("外.txt"), Limits::default())
+            .is_none());
+        assert!(is_outside(
+            &opened
+                .stat(&root.join("リンク").join("外.txt"))
+                .unwrap_err()
+        ));
 
         // 追加したフォルダそのものがリンクなら、開かない（リンクの先はたどらない）
         let linked = dir.path().join("リンクのフォルダ");
@@ -1233,9 +1446,18 @@ mod tests {
         assert!(!is_link(root));
         assert!(walk(&linked, Limits::default()).is_err());
         assert!(Root::open(&linked).is_err());
-        assert_eq!(bytes(opened.read(&root.join("中.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
-        assert!(matches!(opened.read(&root.join("外へ.txt"), MAX_FILE_BYTES), Content::Outside));
-        assert!(matches!(opened.read(&root.join("リンク").join("外.txt"), MAX_FILE_BYTES), Content::Outside));
+        assert_eq!(
+            bytes(opened.read(&root.join("中.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
+        assert!(matches!(
+            opened.read(&root.join("外へ.txt"), MAX_FILE_BYTES),
+            Content::Outside
+        ));
+        assert!(matches!(
+            opened.read(&root.join("リンク").join("外.txt"), MAX_FILE_BYTES),
+            Content::Outside
+        ));
     }
 
     /// 開いたあとで、ファイルや途中のフォルダがリンクに替わっても、リンクの先を読まない（読む直前の差し替え）。
@@ -1261,7 +1483,11 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.join("下")).unwrap();
         for file in &walked.files {
             let content = opened.read(&file.path, MAX_FILE_BYTES);
-            assert!(matches!(content, Content::Outside), "{}: {content:?}", file.path.display());
+            assert!(
+                matches!(content, Content::Outside),
+                "{}: {content:?}",
+                file.path.display()
+            );
             assert!(!opened.contains_file(&file.path));
         }
     }
@@ -1283,14 +1509,29 @@ mod tests {
 
         std::fs::rename(dir.path().join("上"), dir.path().join("退避")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("上")).unwrap();
-        assert_eq!(bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes(), "開いたフォルダの中身");
-        assert!(!opened.contains_file(&root.join("外.txt")), "別の場所のファイルは、開いたフォルダの中にない");
+        assert_eq!(
+            bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes(),
+            "開いたフォルダの中身"
+        );
+        assert!(
+            !opened.contains_file(&root.join("外.txt")),
+            "別の場所のファイルは、開いたフォルダの中にない"
+        );
         assert!(bytes(opened.read(&root.join("外.txt"), MAX_FILE_BYTES)).is_none());
-        let names: Vec<_> = opened.walk(Limits::default()).files.iter().map(|f| f.path.file_name().unwrap().to_owned()).collect();
+        let names: Vec<_> = opened
+            .walk(Limits::default())
+            .files
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_owned())
+            .collect();
         assert_eq!(names, ["a.txt"]);
 
         let reopened = Root::open(&root).unwrap();
-        assert!(!place.admits(&reopened), "開き直すと、足したときと別のフォルダだと分かる");
+        assert!(
+            !place.admits(&reopened),
+            "開き直すと、足したときと別のフォルダだと分かる"
+        );
         assert!(place.admits(&opened));
         assert_ne!(reopened.id(), opened.id());
     }
@@ -1303,8 +1544,14 @@ mod tests {
         let root = dir.path();
         std::fs::write(root.join("a.txt"), "12345").unwrap();
         let opened = Root::open(root).unwrap();
-        assert_eq!(bytes(opened.read(&root.join("a.txt"), 5)).unwrap(), b"12345");
-        assert!(matches!(opened.read(&root.join("a.txt"), 4), Content::Failed(_)));
+        assert_eq!(
+            bytes(opened.read(&root.join("a.txt"), 5)).unwrap(),
+            b"12345"
+        );
+        assert!(matches!(
+            opened.read(&root.join("a.txt"), 4),
+            Content::Failed(_)
+        ));
     }
 
     // [IDX-010]
@@ -1351,8 +1598,14 @@ mod tests {
         let opened = Root::open(root).unwrap();
         let through = root.join("ジャンクション").join("外.txt");
         assert!(!opened.contains_file(&through));
-        assert!(matches!(opened.read(&through, MAX_FILE_BYTES), Content::Outside));
-        assert_eq!(bytes(opened.read(&root.join("中.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
+        assert!(matches!(
+            opened.read(&through, MAX_FILE_BYTES),
+            Content::Outside
+        ));
+        assert_eq!(
+            bytes(opened.read(&root.join("中.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
         // 追加したフォルダそのものがジャンクションなら、開かない
         assert!(Root::open(&root.join("ジャンクション")).is_err());
     }
@@ -1372,7 +1625,10 @@ mod tests {
         touch(&root.join("a.txt"));
         let opened = Root::open(&root).unwrap();
         let place = opened.place();
-        assert_eq!(bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
+        assert_eq!(
+            bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
 
         let renamed = std::fs::rename(dir.path().join("上"), dir.path().join("退避")).is_ok();
         let opened = if renamed {
@@ -1396,7 +1652,10 @@ mod tests {
             assert!(opened.walk(Limits::default()).files.is_empty());
         }
         let reopened = Root::open(&root).unwrap();
-        assert!(!place.admits(&reopened), "開き直すと、足したときと別のフォルダだと分かる");
+        assert!(
+            !place.admits(&reopened),
+            "開き直すと、足したときと別のフォルダだと分かる"
+        );
     }
 
     // [IDX-027]
@@ -1406,16 +1665,37 @@ mod tests {
         const PINNED: u32 = 0x8_0000;
         // OneDrive の同期済みのファイル・フォルダ（クラウドの再解析ポイント。別の場所は指さない）
         let synced = traits(false, REPARSE_POINT | PINNED);
-        assert_eq!(synced, Traits { link: false, hidden_or_system: false, online_only: false });
+        assert_eq!(
+            synced,
+            Traits {
+                link: false,
+                hidden_or_system: false,
+                online_only: false
+            }
+        );
         // OneDrive の「オンライン時のみ」のファイル（中身を読むとダウンロードが始まる）
         let online = traits(false, REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
-        assert_eq!(online, Traits { link: false, hidden_or_system: false, online_only: true });
+        assert_eq!(
+            online,
+            Traits {
+                link: false,
+                hidden_or_system: false,
+                online_only: true
+            }
+        );
         assert!(traits(false, FILE_ATTRIBUTE_OFFLINE).online_only);
         // シンボリックリンク・ジャンクション
         assert!(traits(true, REPARSE_POINT).link);
         assert!(traits(false, FILE_ATTRIBUTE_HIDDEN).hidden_or_system);
         assert!(traits(false, FILE_ATTRIBUTE_SYSTEM).hidden_or_system);
-        assert_eq!(traits(false, 0), Traits { link: false, hidden_or_system: false, online_only: false });
+        assert_eq!(
+            traits(false, 0),
+            Traits {
+                link: false,
+                hidden_or_system: false,
+                online_only: false
+            }
+        );
     }
 
     // [IDX-003]
@@ -1426,10 +1706,24 @@ mod tests {
         for i in 0..3 {
             touch(&root.join(format!("{i}.txt")));
         }
-        let exact = walk(root, Limits { max_files: 3, ..Limits::default() }).unwrap();
+        let exact = walk(
+            root,
+            Limits {
+                max_files: 3,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
         assert_eq!(exact.files.len(), 3);
         assert!(!exact.truncated, "上限ちょうどなら、一部だけではない");
-        let over = walk(root, Limits { max_files: 2, ..Limits::default() }).unwrap();
+        let over = walk(
+            root,
+            Limits {
+                max_files: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
         assert!(over.truncated);
     }
 
@@ -1449,10 +1743,21 @@ mod tests {
         exact.set_len(MAX_FILE_BYTES).unwrap();
 
         let all = walk(root, Limits::default()).unwrap();
-        assert_eq!(all.files.len(), 6, "50MB ちょうどまでは入れ、超えたものは入れない");
+        assert_eq!(
+            all.files.len(),
+            6,
+            "50MB ちょうどまでは入れ、超えたものは入れない"
+        );
         assert!(!all.files.iter().any(|f| f.path.ends_with("big.pdf")));
 
-        let limited = walk(root, Limits { max_files: 3, ..Limits::default() }).unwrap();
+        let limited = walk(
+            root,
+            Limits {
+                max_files: 3,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
         assert_eq!(limited.files.len(), 3);
         assert!(limited.truncated);
     }
@@ -1471,13 +1776,31 @@ mod tests {
         let stored = serde_json::to_string(&place).unwrap();
         let loaded: Place = serde_json::from_str(&stored).unwrap();
         assert_eq!(loaded, place, "保存して読み直しても同じ");
-        assert_eq!(place.binding_key(), stored, "登録時と索引の実体の記録は同じ");
-        let big = Place::new(Location { real: Some(encoded("/r")), id: (u64::MAX, u128::MAX), born: Some(u128::MAX) });
-        assert_eq!(serde_json::from_str::<Place>(&serde_json::to_string(&big).unwrap()).unwrap(), big);
+        assert_eq!(
+            place.binding_key(),
+            stored,
+            "登録時と索引の実体の記録は同じ"
+        );
+        let big = Place::new(Location {
+            real: Some(encoded("/r")),
+            id: (u64::MAX, u128::MAX),
+            born: Some(u128::MAX),
+        });
+        assert_eq!(
+            serde_json::from_str::<Place>(&serde_json::to_string(&big).unwrap()).unwrap(),
+            big
+        );
         // 実際の場所のない値は、同じ場所のフォルダかを確かめられないので読まない（選び直してもらう）
         for born in [None, Some(3)] {
-            let unverifiable = Place::new(Location { real: None, id: (1, 2), born });
-            assert!(serde_json::from_str::<Place>(&serde_json::to_string(&unverifiable).unwrap()).is_err());
+            let unverifiable = Place::new(Location {
+                real: None,
+                id: (1, 2),
+                born,
+            });
+            assert!(
+                serde_json::from_str::<Place>(&serde_json::to_string(&unverifiable).unwrap())
+                    .is_err()
+            );
         }
         // 実際の場所の書き方が、この OS のものでない・壊れている値も読まない
         let other_os = if cfg!(windows) { "b:2f72" } else { "w:002f" };
@@ -1488,8 +1811,15 @@ mod tests {
         // 作成日時を記録する前の値も読める
         let real = encoded("/r");
         assert_eq!(
-            serde_json::from_str::<Place>(&format!(r#"{{"real":"{real}","volume":"1","file":"2"}}"#)).unwrap(),
-            Place::new(Location { real: Some(real), id: (1, 2), born: None })
+            serde_json::from_str::<Place>(&format!(
+                r#"{{"real":"{real}","volume":"1","file":"2"}}"#
+            ))
+            .unwrap(),
+            Place::new(Location {
+                real: Some(real),
+                id: (1, 2),
+                born: None
+            })
         );
 
         // 別の場所の、同じ名前のフォルダは認めない
@@ -1520,19 +1850,31 @@ mod tests {
         // 足したときの実体の識別子が、いまは別の場所のフォルダに使われている
         let mut registered = Root::open(&root).unwrap().place();
         registered.registered.id = at_other.id();
-        assert!(!registered.admits(&at_other), "実際の場所が違えば、識別子が同じでも認めない");
-        assert!(registered.admits(&Root::open(&root).unwrap()), "足した場所のフォルダは認める");
+        assert!(
+            !registered.admits(&at_other),
+            "実際の場所が違えば、識別子が同じでも認めない"
+        );
+        assert!(
+            registered.admits(&Root::open(&root).unwrap()),
+            "足した場所のフォルダは認める"
+        );
 
         // 開いたときに実際の場所が取れなければ、識別子と作成日時が一致しても認めない
         // （同じ実体を別の場所へ移したもの・識別子が使い回されたものと区別できない）
         let mut opened = Root::open(&root).unwrap();
         let same = opened.place();
         opened.real = None;
-        assert!(!same.admits(&opened), "足した場所のフォルダでも、いま実際の場所が取れなければ認めない");
+        assert!(
+            !same.admits(&opened),
+            "足した場所のフォルダでも、いま実際の場所が取れなければ認めない"
+        );
         let mut moved = Root::open(&other).unwrap();
         let mut by_id = moved.place();
         by_id.registered.real = None;
-        assert!(!by_id.admits(&moved), "足したときに実際の場所が取れていなければ認めない");
+        assert!(
+            !by_id.admits(&moved),
+            "足したときに実際の場所が取れていなければ認めない"
+        );
         moved.real = None;
         assert!(!by_id.admits(&moved), "どちらでも取れなければ認めない");
     }
@@ -1554,18 +1896,30 @@ mod tests {
 
         std::fs::rename(root.join("下"), outside.join("下")).unwrap();
         for file in &walked.files {
-            assert!(bytes(opened.read(&file.path, MAX_FILE_BYTES)).is_none(), "外へ移したフォルダの中身は読まない");
+            assert!(
+                bytes(opened.read(&file.path, MAX_FILE_BYTES)).is_none(),
+                "外へ移したフォルダの中身は読まない"
+            );
             assert!(!opened.contains_file(&file.path));
         }
         // 途中の名前が探すフォルダの中を指すリンクでも、たどらない
         std::os::unix::fs::symlink("../外/下", root.join("下")).unwrap();
-        assert!(matches!(opened.read(&root.join("下").join("b.txt"), MAX_FILE_BYTES), Content::Outside));
+        assert!(matches!(
+            opened.read(&root.join("下").join("b.txt"), MAX_FILE_BYTES),
+            Content::Outside
+        ));
         std::fs::remove_file(root.join("下")).unwrap();
         std::fs::create_dir(root.join("内")).unwrap();
         std::fs::write(root.join("内").join("c.txt"), "経費").unwrap();
         std::os::unix::fs::symlink("内", root.join("別名")).unwrap();
-        assert!(matches!(opened.read(&root.join("別名").join("c.txt"), MAX_FILE_BYTES), Content::Outside));
-        assert_eq!(bytes(opened.read(&root.join("内").join("c.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
+        assert!(matches!(
+            opened.read(&root.join("別名").join("c.txt"), MAX_FILE_BYTES),
+            Content::Outside
+        ));
+        assert_eq!(
+            bytes(opened.read(&root.join("内").join("c.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
     }
 
     /// 探すフォルダの中にあると OS で確かめられない環境（openat2 がない）では、中身を読まず、列挙もしない。
@@ -1587,9 +1941,20 @@ mod tests {
         assert!(bytes(read).is_none(), "中身を読まない");
         assert!(bytes(nested).is_none());
         assert!(!contains);
-        assert_eq!(names(&walked, root), ["a.txt"], "探すフォルダそのものの列挙だけ（開いたハンドルなので確かめられる）");
-        assert_eq!(walked.unreadable, [root.join("下")], "中のフォルダは読めなかったことにする（索引の行は消さない）");
-        assert_eq!(bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
+        assert_eq!(
+            names(&walked, root),
+            ["a.txt"],
+            "探すフォルダそのものの列挙だけ（開いたハンドルなので確かめられる）"
+        );
+        assert_eq!(
+            walked.unreadable,
+            [root.join("下")],
+            "中のフォルダは読めなかったことにする（索引の行は消さない）"
+        );
+        assert_eq!(
+            bytes(opened.read(&root.join("a.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
     }
 
     /// 大文字と小文字を区別するフォルダでは、名前が大文字と小文字だけ違うフォルダとファイルを、別のものとして扱う
@@ -1623,10 +1988,22 @@ mod tests {
         std::fs::write(upper.join("sub").join("b.txt"), "予算").unwrap();
 
         let opened = Root::open(&upper).unwrap();
-        assert!(!opened.place().admits(&Root::open(&lower).unwrap()), "大文字と小文字だけ違うフォルダは、別の場所");
-        assert_eq!(bytes(opened.read(&upper.join("a.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
-        assert_eq!(bytes(opened.read(&upper.join("Sub").join("b.txt"), MAX_FILE_BYTES)).unwrap(), "経費".as_bytes());
-        assert_eq!(bytes(opened.read(&upper.join("sub").join("b.txt"), MAX_FILE_BYTES)).unwrap(), "予算".as_bytes());
+        assert!(
+            !opened.place().admits(&Root::open(&lower).unwrap()),
+            "大文字と小文字だけ違うフォルダは、別の場所"
+        );
+        assert_eq!(
+            bytes(opened.read(&upper.join("a.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
+        assert_eq!(
+            bytes(opened.read(&upper.join("Sub").join("b.txt"), MAX_FILE_BYTES)).unwrap(),
+            "経費".as_bytes()
+        );
+        assert_eq!(
+            bytes(opened.read(&upper.join("sub").join("b.txt"), MAX_FILE_BYTES)).unwrap(),
+            "予算".as_bytes()
+        );
         let walked = opened.walk(Limits::default());
         assert_eq!(names(&walked, &upper), ["a.txt", "Sub/b.txt", "sub/b.txt"]);
     }
@@ -1646,8 +2023,14 @@ mod tests {
         test_hooks::hide_real(&root, false);
         let opened = opened.expect("開けたフォルダは、実際の場所が取れなくてもエラーにしない");
         assert_eq!(opened.real(), None);
-        assert!(opened.place().is_unverifiable(), "足すときは、確かめられないフォルダとして断る");
-        assert!(!registered.admits(&opened), "足したときと同じ場所かを確かめられない");
+        assert!(
+            opened.place().is_unverifiable(),
+            "足すときは、確かめられないフォルダとして断る"
+        );
+        assert!(
+            !registered.admits(&opened),
+            "足したときと同じ場所かを確かめられない"
+        );
     }
 
     // [IDX-010]

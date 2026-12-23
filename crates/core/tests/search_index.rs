@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use kiroscribe_core::search::store::{index_files, SearchIndex};
 use kiroscribe_core::search::walk::Limits;
-use kiroscribe_core::search::{IndexState, IndexStatus, Indexer, Intervals, SearchFolder, INDEX_FILE};
+use kiroscribe_core::search::{
+    IndexState, IndexStatus, Indexer, Intervals, SearchFolder, INDEX_FILE,
+};
 
 const INDEX_WAIT: Duration = Duration::from_secs(20);
 // 低速環境での走査（301 件で約 45 秒）に余裕を持たせ、CI の待機を 5 分で打ち切る。
@@ -50,27 +52,44 @@ fn fixture_with_disk_check(intervals: Intervals, check_erasure: bool) -> Fixture
     let events = Arc::new(Events::default());
     let sink = events.clone();
     let path = index_path.clone();
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, move |status| {
-        let left = check_erasure && status.state == IndexState::Off && left_on_disk(&path);
-        sink.statuses.lock().unwrap().push((status.clone(), left));
-        sink.changed.notify_one();
-    });
-    Fixture { indexer, root, index_path, events, _dir: dir }
+    let indexer = Indexer::spawn_with_intervals(
+        index_path.clone(),
+        Limits::default(),
+        intervals,
+        move |status| {
+            let left = check_erasure && status.state == IndexState::Off && left_on_disk(&path);
+            sink.statuses.lock().unwrap().push((status.clone(), left));
+            sink.changed.notify_one();
+        },
+    );
+    Fixture {
+        indexer,
+        root,
+        index_path,
+        events,
+        _dir: dir,
+    }
 }
 
 /// 索引のファイル（本体・-wal・-shm）のどこかに、資料の中身が残っているか。
 fn left_on_disk(index_path: &Path) -> bool {
     index_files(index_path).iter().any(|file| {
         std::fs::read(file).is_ok_and(|bytes| {
-            [MARKER, FTS_MARKER].iter().any(|marker| {
-                bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
-            })
+            [MARKER, FTS_MARKER]
+                .iter()
+                .any(|marker| bytes.windows(marker.len()).any(|w| w == marker.as_bytes()))
         })
     })
 }
 
 fn events(f: &Fixture) -> Vec<IndexStatus> {
-    f.events.statuses.lock().unwrap().iter().map(|(status, _)| status.clone()).collect()
+    f.events
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(status, _)| status.clone())
+        .collect()
 }
 
 impl Fixture {
@@ -88,12 +107,17 @@ impl Fixture {
                     return status.clone();
                 }
                 // 対象の走査で調べ終えた件数が増えた場合に限り、進捗の待機時間を更新する。
-                if status.revision > started.revision && status.state == IndexState::Building && status.done > done {
+                if status.revision > started.revision
+                    && status.state == IndexState::Building
+                    && status.done > done
+                {
                     done = status.done;
                     progress_deadline = Instant::now() + INDEX_WAIT;
                 }
             }
-            let remaining = progress_deadline.min(overall_deadline).saturating_duration_since(Instant::now());
+            let remaining = progress_deadline
+                .min(overall_deadline)
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -118,14 +142,22 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-fn wait_until(indexer: &Indexer, what: &str, timeout: Duration, mut check: impl FnMut(&IndexStatus) -> bool) -> IndexStatus {
+fn wait_until(
+    indexer: &Indexer,
+    what: &str,
+    timeout: Duration,
+    mut check: impl FnMut(&IndexStatus) -> bool,
+) -> IndexStatus {
     let start = Instant::now();
     loop {
         let status = indexer.status();
         if check(&status) {
             return status;
         }
-        assert!(start.elapsed() < timeout, "{what} になりませんでした（最後の索引の状態 {status:?}）");
+        assert!(
+            start.elapsed() < timeout,
+            "{what} になりませんでした（最後の索引の状態 {status:?}）"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -158,15 +190,23 @@ fn builds_in_the_background_only_when_enabled() {
     }
     // 相棒がオフのあいだは作らない
     let requested = f.indexer.set_folders(vec![folder(&f.root)]);
-    f.wait_for_event("フォルダを登録したあとのオフ", |s| s.state == IndexState::Off && s.revision > requested.revision);
+    f.wait_for_event("フォルダを登録したあとのオフ", |s| {
+        s.state == IndexState::Off && s.revision > requested.revision
+    });
     assert_eq!(f.indexer.status().state, IndexState::Off);
-    assert!(!f.index_path.exists(), "オフのあいだは索引のファイルも作らない");
+    assert!(
+        !f.index_path.exists(),
+        "オフのあいだは索引のファイルも作らない"
+    );
 
     f.indexer.enable(vec![folder(&f.root)]);
     let status = wait_ready(&f, 30);
     assert!(status.updated_at.is_some(), "更新した時刻");
     assert_eq!(status.folders[0].files, 30);
-    assert!(events(&f).iter().any(|s| s.state == IndexState::Building), "作っている途中の状態を知らせる");
+    assert!(
+        events(&f).iter().any(|s| s.state == IndexState::Building),
+        "作っている途中の状態を知らせる"
+    );
     assert_eq!(search(&f, "経費").len(), 8);
 }
 
@@ -179,18 +219,41 @@ fn watches_the_folder_and_reflects_changes() {
     let before = std::fs::metadata(&manual).unwrap().modified().unwrap();
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
-    assert_eq!(std::fs::read_to_string(&manual).unwrap(), "申請は月末まで", "ファイルは書き換えない");
-    assert_eq!(std::fs::metadata(&manual).unwrap().modified().unwrap(), before, "更新日時も変えない");
+    assert_eq!(
+        std::fs::read_to_string(&manual).unwrap(),
+        "申請は月末まで",
+        "ファイルは書き換えない"
+    );
+    assert_eq!(
+        std::fs::metadata(&manual).unwrap().modified().unwrap(),
+        before,
+        "更新日時も変えない"
+    );
 
     // 足された
     write(&f.root.join("出張.txt"), "宿泊の上限");
-    wait_until(&f.indexer, "足したファイルの反映", Duration::from_secs(60), |_| search(&f, "宿泊") == ["出張.txt"]);
+    wait_until(
+        &f.indexer,
+        "足したファイルの反映",
+        Duration::from_secs(60),
+        |_| search(&f, "宿泊") == ["出張.txt"],
+    );
     // 変わった
     write(&manual, "申請は翌月 5 日まで");
-    wait_until(&f.indexer, "変えたファイルの反映", Duration::from_secs(60), |_| search(&f, "翌月") == ["経費精算.txt"]);
+    wait_until(
+        &f.indexer,
+        "変えたファイルの反映",
+        Duration::from_secs(60),
+        |_| search(&f, "翌月") == ["経費精算.txt"],
+    );
     // 消えた（下のフォルダごと）
     std::fs::remove_dir_all(f.root.join("手順")).unwrap();
-    wait_until(&f.indexer, "消したファイルの反映", Duration::from_secs(60), |_| search(&f, "申請").is_empty());
+    wait_until(
+        &f.indexer,
+        "消したファイルの反映",
+        Duration::from_secs(60),
+        |_| search(&f, "申請").is_empty(),
+    );
     wait_ready(&f, 1);
 }
 
@@ -202,21 +265,33 @@ fn unchanged_files_are_not_reread_until_rebuild() {
     let file = f.root.join("議事録.txt");
     write(&file, "予算はＡ案");
     let stamp = SystemTime::now() - Duration::from_secs(3600);
-    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     assert_eq!(search(&f, "a案"), ["議事録.txt"]);
 
     // 同じ大きさで中身を変え、更新日時を戻す（見張りの知らせが届いても、読み直さない）
     write(&file, "予算はＢ案");
-    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     std::thread::sleep(Duration::from_secs(4));
     f.indexer.set_folders(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     assert_eq!(search(&f, "a案"), ["議事録.txt"], "変わっていないとみなす");
 
     assert!(f.indexer.rebuild().is_some());
-    wait_until(&f.indexer, "作り直し", INDEX_WAIT, |_| search(&f, "b案") == ["議事録.txt"]);
+    wait_until(&f.indexer, "作り直し", INDEX_WAIT, |_| {
+        search(&f, "b案") == ["議事録.txt"]
+    });
     assert!(search(&f, "a案").is_empty());
 }
 
@@ -233,7 +308,11 @@ fn removing_a_folder_drops_its_files_but_a_missing_folder_keeps_them() {
 
     f.indexer.set_folders(vec![registered.clone()]);
     wait_ready(&f, 1);
-    assert_eq!(search(&f, "経費"), ["a.txt"], "外したフォルダのファイルは消す");
+    assert_eq!(
+        search(&f, "経費"),
+        ["a.txt"],
+        "外したフォルダのファイルは消す"
+    );
 
     // 見つからない（ドライブが外れたなど）
     let moved = f.root.parent().unwrap().join("退避");
@@ -254,12 +333,20 @@ fn partly_indexed_folder_is_marked() {
     for i in 0..5 {
         write(&root.join(format!("{i}.txt")), "x");
     }
-    let limits = kiroscribe_core::search::walk::Limits { max_files: 3, ..Default::default() };
+    let limits = kiroscribe_core::search::walk::Limits {
+        max_files: 3,
+        ..Default::default()
+    };
     let indexer = Indexer::spawn_with(dir.path().join(INDEX_FILE), limits, |_| {});
     indexer.enable(vec![folder(&root)]);
-    wait_until(&indexer, "一部だけ索引に入れた表示", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.folders[0].truncated && status.files == 3
-    });
+    wait_until(
+        &indexer,
+        "一部だけ索引に入れた表示",
+        INDEX_WAIT,
+        |status| {
+            status.state == IndexState::Ready && status.folders[0].truncated && status.files == 3
+        },
+    );
 }
 
 // [IDX-028][IDX-011]
@@ -271,7 +358,9 @@ fn turning_off_clears_the_index_and_keeps_the_folders() {
     wait_ready(&f, 1);
 
     let erasing = f.indexer.disable();
-    f.wait_for_event("オフ", |s| s.state == IndexState::Off && s.revision > erasing.revision);
+    f.wait_for_event("オフ", |s| {
+        s.state == IndexState::Off && s.revision > erasing.revision
+    });
     assert!(search(&f, "経費").is_empty(), "索引の中身を消す");
     let status = f.indexer.status();
     assert_eq!(status.folders.len(), 1, "探すフォルダの一覧は残す");
@@ -294,7 +383,10 @@ fn turning_off_clears_the_index_and_keeps_the_folders() {
 fn turning_off_erases_the_files_before_reporting_off() {
     let f = fixture_with_disk_check(Intervals::default(), true);
     for i in 0..20 {
-        write(&f.root.join(format!("{i}.txt")), &format!("{MARKER} {FTS_MARKER} 経費 {i} {}", "x".repeat(3_000)));
+        write(
+            &f.root.join(format!("{i}.txt")),
+            &format!("{MARKER} {FTS_MARKER} 経費 {i} {}", "x".repeat(3_000)),
+        );
     }
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 20);
@@ -304,14 +396,23 @@ fn turning_off_erases_the_files_before_reporting_off() {
     let before = f.events.statuses.lock().unwrap().len();
     f.indexer.disable();
     let requested = f.indexer.set_folders(vec![folder(&f.root)]);
-    f.wait_for_event("オフ", |s| s.state == IndexState::Off && s.revision > requested.revision);
+    f.wait_for_event("オフ", |s| {
+        s.state == IndexState::Off && s.revision > requested.revision
+    });
     let after: Vec<(IndexStatus, bool)> = f.events.statuses.lock().unwrap()[before..].to_vec();
     assert!(!after.is_empty());
     for (status, left) in &after {
-        assert_eq!(status.state, IndexState::Off, "オフにしたあとに、ほかの状態を知らせない: {after:?}");
+        assert_eq!(
+            status.state,
+            IndexState::Off,
+            "オフにしたあとに、ほかの状態を知らせない: {after:?}"
+        );
         assert!(!left, "「オフ」を知らせた時点で、中身は消えている");
     }
-    assert!(!left_on_disk(&f.index_path), "資料の中身がファイルに残らない");
+    assert!(
+        !left_on_disk(&f.index_path),
+        "資料の中身がファイルに残らない"
+    );
     assert!(!f.index_path.exists(), "索引のファイルも消す");
     assert_eq!(f.indexer.status().updated_at, None);
 }
@@ -323,14 +424,19 @@ fn turning_off_erases_the_files_before_reporting_off() {
 fn turning_off_empties_the_index_even_when_the_files_cannot_be_removed() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
-    write(&f.root.join("a.txt"), &format!("{MARKER} {FTS_MARKER} 経費"));
+    write(
+        &f.root.join("a.txt"),
+        &format!("{MARKER} {FTS_MARKER} 経費"),
+    );
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     let data = f.index_path.parent().unwrap().to_path_buf();
     // フォルダを読み取りだけにすると、中のファイルを消せない（管理者で動かしているときは消せてしまう）
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
     f.indexer.disable();
-    wait_until(&f.indexer, "オフ", INDEX_WAIT, |status| status.state == IndexState::Off);
+    wait_until(&f.indexer, "オフ", INDEX_WAIT, |status| {
+        status.state == IndexState::Off
+    });
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!left_on_disk(&f.index_path), "消せなくても、中身は残さない");
 }
@@ -352,9 +458,16 @@ fn no_content_option_does_not_rescan() {
     assert!(after.folders[0].no_content);
     assert_eq!(after.state, IndexState::Ready);
     assert_eq!(after.updated_at, before.updated_at);
-    assert!(after.revision > before.revision, "画面が新しい状態として受け取れる");
+    assert!(
+        after.revision > before.revision,
+        "画面が新しい状態として受け取れる"
+    );
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(f.events.statuses.lock().unwrap().len(), emitted, "調べ直さない");
+    assert_eq!(
+        f.events.statuses.lock().unwrap().len(),
+        emitted,
+        "調べ直さない"
+    );
 
     // 作っている途中に切り替えても、作り終える
     for i in 0..300 {
@@ -364,8 +477,13 @@ fn no_content_option_does_not_rescan() {
     let mut back = folder(&f.root);
     back.no_content = false;
     f.indexer.set_folder_options(vec![back]);
-    f.wait_for_event("作り直した索引に 301 件", |s| s.state == IndexState::Ready && s.files == 301 && s.revision > rebuilding.revision);
-    assert!(!f.indexer.status().folders[0].no_content, "作り終えたあとも、切り替えたあとの値");
+    f.wait_for_event("作り直した索引に 301 件", |s| {
+        s.state == IndexState::Ready && s.files == 301 && s.revision > rebuilding.revision
+    });
+    assert!(
+        !f.indexer.status().folders[0].no_content,
+        "作り終えたあとも、切り替えたあとの値"
+    );
 }
 
 /// 命令の戻り値は、命令を出した時点の状態（作業用のスレッドの進み方によらない）。
@@ -379,19 +497,31 @@ fn commands_return_the_status_at_the_time_of_the_command() {
     for _ in 0..50 {
         let before = f.indexer.status().revision;
         let returned = f.indexer.set_folders(vec![folder(&f.root)]);
-        assert_eq!((returned.state, returned.revision), (IndexState::Building, before + 1), "フォルダの一覧を変えた直後");
+        assert_eq!(
+            (returned.state, returned.revision),
+            (IndexState::Building, before + 1),
+            "フォルダの一覧を変えた直後"
+        );
         wait_ready(&f, 0);
 
         let before = f.indexer.status().revision;
         let returned = f.indexer.rebuild().unwrap();
-        assert_eq!((returned.state, returned.revision), (IndexState::Building, before + 1), "作り直しを始めた直後");
+        assert_eq!(
+            (returned.state, returned.revision),
+            (IndexState::Building, before + 1),
+            "作り直しを始めた直後"
+        );
         wait_ready(&f, 0);
 
         let before = f.indexer.status().revision;
         let mut changed = folder(&f.root);
         changed.no_content = !f.indexer.status().folders[0].no_content;
         let returned = f.indexer.set_folder_options(vec![changed.clone()]);
-        assert_eq!((returned.state, returned.revision), (IndexState::Ready, before + 1), "「中身を送らない」を変えた直後");
+        assert_eq!(
+            (returned.state, returned.revision),
+            (IndexState::Ready, before + 1),
+            "「中身を送らない」を変えた直後"
+        );
         assert_eq!(returned.folders[0].no_content, changed.no_content);
     }
 }
@@ -425,17 +555,27 @@ fn changes_are_reflected_while_other_files_keep_changing() {
             loop {
                 i += 1;
                 std::fs::write(&log, i.to_string()).unwrap();
-                if stopped.recv_timeout(Duration::from_millis(200)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if stopped.recv_timeout(Duration::from_millis(200))
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
                     break;
                 }
             }
         });
         write(&f.root.join("出張.txt"), "宿泊の上限");
         let started = Instant::now();
-        let status = wait_until(&f.indexer, "書き込みが続くあいだの反映", Duration::from_secs(25), |_| search(&f, "宿泊") == ["出張.txt"]);
+        let status = wait_until(
+            &f.indexer,
+            "書き込みが続くあいだの反映",
+            Duration::from_secs(25),
+            |_| search(&f, "宿泊") == ["出張.txt"],
+        );
         let elapsed = started.elapsed();
         drop(stop);
-        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}。索引の状態: {status:?}");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "{elapsed:?}。索引の状態: {status:?}"
+        );
     });
 }
 
@@ -445,26 +585,45 @@ fn changes_are_reflected_while_other_files_keep_changing() {
 #[test]
 fn a_watched_folder_that_disappears_keeps_its_index() {
     // 見張れないフォルダの見直し（30 分）を待たずに、フォルダそのものを確かめる間隔で、戻ったことに気づく
-    let f = fixture_with(Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_millis(200), ..Intervals::default() });
+    let f = fixture_with(Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_millis(200),
+        ..Intervals::default()
+    });
     write(&f.root.join("a.txt"), "経費");
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     let moved = f.root.parent().unwrap().join("退避");
     std::fs::rename(&f.root, &moved).unwrap();
-    wait_until(&f.indexer, "見つからない表示", Duration::from_secs(30), |status| status.folders[0].missing);
+    wait_until(
+        &f.indexer,
+        "見つからない表示",
+        Duration::from_secs(30),
+        |status| status.folders[0].missing,
+    );
     assert_eq!(search(&f, "経費"), ["a.txt"], "索引は消さずに残す");
     assert_eq!(f.indexer.status().files, 1);
 
     // 見つからないあいだに増えたファイルも、戻ったら索引に入れる
     write(&moved.join("b.txt"), "経費");
     std::fs::rename(&moved, &f.root).unwrap();
-    wait_until(&f.indexer, "戻ったフォルダの反映", Duration::from_secs(30), |status| {
-        status.state == IndexState::Ready && !status.folders[0].missing && status.files == 2
-    });
+    wait_until(
+        &f.indexer,
+        "戻ったフォルダの反映",
+        Duration::from_secs(30),
+        |status| {
+            status.state == IndexState::Ready && !status.folders[0].missing && status.files == 2
+        },
+    );
 
     // 戻ったフォルダを、また見張る
     write(&f.root.join("c.txt"), "経費");
-    wait_until(&f.indexer, "戻ったフォルダの変更の反映", Duration::from_secs(30), |status| status.files == 3);
+    wait_until(
+        &f.indexer,
+        "戻ったフォルダの変更の反映",
+        Duration::from_secs(30),
+        |status| status.files == 3,
+    );
     let mut found = search(&f, "経費");
     found.sort();
     assert_eq!(found, ["a.txt", "b.txt", "c.txt"]);
@@ -475,18 +634,32 @@ fn a_watched_folder_that_disappears_keeps_its_index() {
 // [IDX-010]
 #[test]
 fn a_watched_folder_replaced_by_one_of_the_same_name_is_watched_again() {
-    let f = fixture_with(Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_millis(500), ..Intervals::default() });
+    let f = fixture_with(Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_millis(500),
+        ..Intervals::default()
+    });
     write(&f.root.join("a.txt"), "経費");
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     let moved = f.root.parent().unwrap().join("退避");
     std::fs::rename(&f.root, &moved).unwrap();
     write(&f.root.join("b.txt"), "経費");
-    wait_until(&f.indexer, "新しいフォルダの反映", Duration::from_secs(30), |_| search(&f, "経費") == ["b.txt"]);
+    wait_until(
+        &f.indexer,
+        "新しいフォルダの反映",
+        Duration::from_secs(30),
+        |_| search(&f, "経費") == ["b.txt"],
+    );
 
     write(&f.root.join("c.txt"), "経費");
     write(&moved.join("d.txt"), "経費");
-    wait_until(&f.indexer, "新しいフォルダの変更の反映", Duration::from_secs(30), |status| status.files == 2);
+    wait_until(
+        &f.indexer,
+        "新しいフォルダの変更の反映",
+        Duration::from_secs(30),
+        |status| status.files == 2,
+    );
     std::thread::sleep(Duration::from_secs(3));
     let mut found = search(&f, "経費");
     found.sort();
@@ -497,24 +670,43 @@ fn a_watched_folder_replaced_by_one_of_the_same_name_is_watched_again() {
 // [IDX-008]
 #[test]
 fn updated_at_moves_only_when_the_index_changes() {
-    let f = fixture_with(Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_millis(200), ..Intervals::default() });
+    let f = fixture_with(Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_millis(200),
+        ..Intervals::default()
+    });
     write(&f.root.join("a.txt"), "経費");
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
     let before = f.indexer.status().updated_at;
     let moved = f.root.parent().unwrap().join("退避");
     std::fs::rename(&f.root, &moved).unwrap();
-    wait_until(&f.indexer, "見つからない表示", Duration::from_secs(30), |status| status.folders[0].missing);
+    wait_until(
+        &f.indexer,
+        "見つからない表示",
+        Duration::from_secs(30),
+        |status| status.folders[0].missing,
+    );
     std::fs::rename(&moved, &f.root).unwrap();
-    wait_until(&f.indexer, "戻ったフォルダの見直し", Duration::from_secs(30), |status| {
-        status.state == IndexState::Ready && !status.folders[0].missing
-    });
-    assert_eq!(f.indexer.status().updated_at, before, "変わったファイルがなければ、前の時刻のまま");
+    wait_until(
+        &f.indexer,
+        "戻ったフォルダの見直し",
+        Duration::from_secs(30),
+        |status| status.state == IndexState::Ready && !status.folders[0].missing,
+    );
+    assert_eq!(
+        f.indexer.status().updated_at,
+        before,
+        "変わったファイルがなければ、前の時刻のまま"
+    );
 
     std::thread::sleep(Duration::from_millis(20));
     write(&f.root.join("b.txt"), "経費");
     wait_ready(&f, 2);
-    assert!(f.indexer.status().updated_at > before, "ファイルが増えたら、時刻を進める");
+    assert!(
+        f.indexer.status().updated_at > before,
+        "ファイルが増えたら、時刻を進める"
+    );
 }
 
 /// アプリを終えるときは、窓口が残っていても作業用のスレッドを止めて、終わるのを待てる。
@@ -529,7 +721,11 @@ fn shutdown_and_wait_stops_the_worker_while_handles_remain() {
     let emitted = f.events.statuses.lock().unwrap().len();
     write(&f.root.join("b.txt"), "経費");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(f.events.statuses.lock().unwrap().len(), emitted, "止めたあとは、変更を反映しない");
+    assert_eq!(
+        f.events.statuses.lock().unwrap().len(),
+        emitted,
+        "止めたあとは、変更を反映しない"
+    );
 }
 
 /// 作業用のスレッドは、最後の窓口がなくなったら止まり、一時フォルダを作り直さない。
@@ -544,7 +740,9 @@ fn dropping_the_indexer_stops_the_worker() {
     let copy = indexer.clone();
     indexer.enable(vec![folder(&root)]);
     drop(indexer);
-    wait_until(&copy, "索引", INDEX_WAIT, |status| status.state == IndexState::Ready);
+    wait_until(&copy, "索引", INDEX_WAIT, |status| {
+        status.state == IndexState::Ready
+    });
     drop(copy);
     let path = dir.path().to_path_buf();
     drop(dir);
@@ -559,7 +757,11 @@ fn dropping_the_indexer_stops_the_worker() {
 #[test]
 fn a_folder_replaced_by_a_link_does_not_bring_in_files_outside_it() {
     // フォルダそのものを確かめる間隔を長くし、見張りの知らせから反映する経路を通す
-    let f = fixture_with(Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_secs(3600), ..Intervals::default() });
+    let f = fixture_with(Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_secs(3600),
+        ..Intervals::default()
+    });
     write(&f.root.join("a.txt"), "経費");
     f.indexer.enable(vec![folder(&f.root)]);
     wait_ready(&f, 1);
@@ -573,9 +775,17 @@ fn a_folder_replaced_by_a_link_does_not_bring_in_files_outside_it() {
     std::os::unix::fs::symlink(outside.path(), &f.root).unwrap();
     // 移したフォルダへの書き込みは、見張りから、もとのパス（いまはリンク）の下のファイルの変更として届く
     write(&moved.join("leak.txt"), "経費");
-    wait_until(&f.indexer, "見つからない表示", Duration::from_secs(30), |status| status.folders[0].missing);
+    wait_until(
+        &f.indexer,
+        "見つからない表示",
+        Duration::from_secs(30),
+        |status| status.folders[0].missing,
+    );
     std::thread::sleep(Duration::from_secs(3));
-    assert!(search(&f, "社外秘").is_empty(), "リンクの先の中身を入れない");
+    assert!(
+        search(&f, "社外秘").is_empty(),
+        "リンクの先の中身を入れない"
+    );
     assert_eq!(search(&f, "経費"), ["a.txt"], "それまでの索引は残す");
 
     // 作り直しても、リンクの先は入れない
@@ -598,8 +808,13 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
     let root = parent.join("共有資料");
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
-    let intervals = Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_millis(200), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let intervals = Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_millis(200),
+        ..Intervals::default()
+    };
+    let indexer =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     let registered = folder(&root);
     indexer.enable(vec![registered.clone()]);
     wait_until(&indexer, "索引", INDEX_WAIT, |status| {
@@ -607,7 +822,12 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
     });
     let search = |term: &str| -> Vec<String> {
         let index = SearchIndex::open(&index_path).unwrap();
-        index.search(&[term.to_string()], 10).unwrap().into_iter().map(|hit| hit.file_name).collect()
+        index
+            .search(&[term.to_string()], 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.file_name)
+            .collect()
     };
 
     // 範囲の外の、同じ名前のフォルダ
@@ -620,7 +840,12 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
     // もとのフォルダへの書き込みと、もとのパスの下の変更の知らせ
     write(&moved.join("共有資料").join("b.txt"), "経費");
     write(&outside.path().join("共有資料").join("leak2.txt"), "社外秘");
-    wait_until(&indexer, "見つからない表示", Duration::from_secs(30), |status| status.folders[0].missing);
+    wait_until(
+        &indexer,
+        "見つからない表示",
+        Duration::from_secs(30),
+        |status| status.folders[0].missing,
+    );
     std::thread::sleep(Duration::from_secs(3));
     assert!(search("社外秘").is_empty(), "別の場所の中身を入れない");
     assert_eq!(search("経費"), ["a.txt"], "それまでの索引は残す");
@@ -628,21 +853,30 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
     // 一覧を変えて調べ直しても、作り直しても、別の場所の中身を入れない
     let returned = indexer.set_folders(vec![registered]);
     wait_until(&indexer, "調べ直し", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.folders[0].missing
+        status.state == IndexState::Ready
+            && status.revision > returned.revision
+            && status.folders[0].missing
     });
     assert!(search("社外秘").is_empty());
     let returned = indexer.rebuild().unwrap();
     wait_until(&indexer, "作り直し", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.folders[0].missing
+        status.state == IndexState::Ready
+            && status.revision > returned.revision
+            && status.folders[0].missing
     });
     assert!(search("社外秘").is_empty());
 
     // 上のフォルダが戻ったら、もとのフォルダとして調べ直す
     std::fs::remove_file(&parent).unwrap();
     std::fs::rename(&moved, &parent).unwrap();
-    wait_until(&indexer, "戻ったフォルダの索引", Duration::from_secs(30), |status| {
-        status.state == IndexState::Ready && !status.folders[0].missing && status.files == 2
-    });
+    wait_until(
+        &indexer,
+        "戻ったフォルダの索引",
+        Duration::from_secs(30),
+        |status| {
+            status.state == IndexState::Ready && !status.folders[0].missing && status.files == 2
+        },
+    );
     assert!(search("社外秘").is_empty());
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
 }
@@ -671,7 +905,10 @@ fn erasing_is_reported_until_a_retry_erases_the_index() {
     assert!(left_on_disk(&index_path));
 
     // 索引のファイルとフォルダを、書き込めないようにする（管理者で動かしているときは確かめられない）
-    let files: Vec<PathBuf> = kiroscribe_core::search::store::index_files(&index_path).into_iter().filter(|p| p.exists()).collect();
+    let files: Vec<PathBuf> = kiroscribe_core::search::store::index_files(&index_path)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
     for file in &files {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
@@ -692,34 +929,84 @@ fn erasing_is_reported_until_a_retry_erases_the_index() {
     let events: Arc<Mutex<Vec<(IndexState, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let path = index_path.clone();
-    let intervals = Intervals { purge_retry: Duration::from_millis(300), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, move |status| {
-        sink.lock().unwrap().push((status.state, path.exists(), left_on_disk(&path)));
-    });
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(300),
+        ..Intervals::default()
+    };
+    let indexer = Indexer::spawn_with_intervals(
+        index_path.clone(),
+        Limits::default(),
+        intervals,
+        move |status| {
+            sink.lock()
+                .unwrap()
+                .push((status.state, path.exists(), left_on_disk(&path)));
+        },
+    );
     // 起動時（相棒がオフ）と同じ順に命令する
     indexer.set_folders(vec![folder(&root)]);
     let returned = indexer.disable();
     assert_eq!(returned.state, IndexState::Erasing, "命令の戻り値");
-    assert_eq!(indexer.status().state, IndexState::Erasing, "状態の読み取り");
-    wait_until(&indexer, "「消している」の知らせ", Duration::from_secs(10), |_| !events.lock().unwrap().is_empty());
+    assert_eq!(
+        indexer.status().state,
+        IndexState::Erasing,
+        "状態の読み取り"
+    );
+    wait_until(
+        &indexer,
+        "「消している」の知らせ",
+        Duration::from_secs(10),
+        |_| !events.lock().unwrap().is_empty(),
+    );
     // 何度か消し直しても消せないあいだは、「消している」のまま
     std::thread::sleep(Duration::from_millis(1_500));
     assert_eq!(indexer.status().state, IndexState::Erasing);
-    assert!(events.lock().unwrap().iter().all(|(state, ..)| *state == IndexState::Erasing), "{:?}", events.lock().unwrap());
-    assert!(left_on_disk(&index_path), "消せないあいだは、中身が残っている（だから「オフ」にしない）");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(state, ..)| *state == IndexState::Erasing),
+        "{:?}",
+        events.lock().unwrap()
+    );
+    assert!(
+        left_on_disk(&index_path),
+        "消せないあいだは、中身が残っている（だから「オフ」にしない）"
+    );
 
     // 書き込めるようになったら、消し直して「オフ」にする
     restore();
     // 状態を更新してから知らせるので、知らせが届くまで待つ
     wait_until(&indexer, "オフ", Duration::from_secs(10), |status| {
-        status.state == IndexState::Off && events.lock().unwrap().iter().any(|(state, ..)| *state == IndexState::Off)
+        status.state == IndexState::Off
+            && events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(state, ..)| *state == IndexState::Off)
     });
     let events = events.lock().unwrap().clone();
-    let first_off = events.iter().position(|(state, ..)| *state == IndexState::Off).expect("「オフ」の知らせ");
-    assert!(events[..first_off].iter().all(|(state, ..)| *state == IndexState::Erasing), "{events:?}");
+    let first_off = events
+        .iter()
+        .position(|(state, ..)| *state == IndexState::Off)
+        .expect("「オフ」の知らせ");
+    assert!(
+        events[..first_off]
+            .iter()
+            .all(|(state, ..)| *state == IndexState::Erasing),
+        "{events:?}"
+    );
     for (state, exists, left) in &events[first_off..] {
-        assert_eq!(*state, IndexState::Off, "「オフ」のあとに、ほかの状態を知らせない: {events:?}");
-        assert!(!exists && !left, "「オフ」を知らせた時点で、索引のファイルは消えている: {events:?}");
+        assert_eq!(
+            *state,
+            IndexState::Off,
+            "「オフ」のあとに、ほかの状態を知らせない: {events:?}"
+        );
+        assert!(
+            !exists && !left,
+            "「オフ」を知らせた時点で、索引のファイルは消えている: {events:?}"
+        );
     }
     assert!(!index_path.exists());
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
@@ -751,7 +1038,11 @@ fn files_in_a_folder_that_cannot_be_read_are_kept() {
     let mut found = search(&f, "経費");
     found.sort();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(found, ["a.txt", "b.txt"], "読めないフォルダのファイルを消さない");
+    assert_eq!(
+        found,
+        ["a.txt", "b.txt"],
+        "読めないフォルダのファイルを消さない"
+    );
 }
 
 /// 上のフォルダを、範囲の外の同じ名前のフォルダを含む場所へのリンクに替える（無害な一時フォルダ）。戻すときに使うパスを返す。
@@ -765,7 +1056,12 @@ fn redirect_parent(parent: &Path, outside: &Path) -> PathBuf {
 
 fn search_at(index_path: &Path, term: &str) -> Vec<String> {
     let index = SearchIndex::open(index_path).unwrap();
-    index.search(&[term.to_string()], 10).unwrap().into_iter().map(|hit| hit.file_name).collect()
+    index
+        .search(&[term.to_string()], 10)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.file_name)
+        .collect()
 }
 
 /// オフのあいだに足したフォルダは、足したときの実体を基準にする。オンにする前に上のフォルダが替わり、
@@ -781,8 +1077,13 @@ fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
     let outside = tempfile::tempdir().unwrap();
     write(&outside.path().join("共有資料").join("leak.txt"), "社外秘");
     let index_path = dir.path().join("data").join(INDEX_FILE);
-    let intervals = Intervals { poll: Duration::from_secs(3600), root_check: Duration::from_millis(200), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let intervals = Intervals {
+        poll: Duration::from_secs(3600),
+        root_check: Duration::from_millis(200),
+        ..Intervals::default()
+    };
+    let indexer =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
 
     // オフのあいだに足す（起動したときと同じ命令の順）
     let registered = folder(&root);
@@ -794,14 +1095,22 @@ fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
     wait_until(&indexer, "見つからない表示", INDEX_WAIT, |status| {
         status.state == IndexState::Ready && status.folders[0].missing
     });
-    assert!(search_at(&index_path, "社外秘").is_empty(), "別の場所の中身を入れない");
+    assert!(
+        search_at(&index_path, "社外秘").is_empty(),
+        "別の場所の中身を入れない"
+    );
     assert!(search_at(&index_path, "経費").is_empty());
 
     std::fs::remove_file(&parent).unwrap();
     std::fs::rename(&moved, &parent).unwrap();
-    wait_until(&indexer, "戻ったフォルダの索引", Duration::from_secs(30), |status| {
-        status.state == IndexState::Ready && !status.folders[0].missing && status.files == 1
-    });
+    wait_until(
+        &indexer,
+        "戻ったフォルダの索引",
+        Duration::from_secs(30),
+        |status| {
+            status.state == IndexState::Ready && !status.folders[0].missing && status.files == 1
+        },
+    );
     assert_eq!(search_at(&index_path, "経費"), ["a.txt"]);
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
 }
@@ -823,7 +1132,9 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
     db.save_search_folders(&[folder(&root)]).unwrap();
     let ready = |indexer: &Indexer, missing: bool| {
         wait_until(indexer, "索引", INDEX_WAIT, |status| {
-            status.state == IndexState::Ready && status.folders[0].missing == missing && status.files == 1
+            status.state == IndexState::Ready
+                && status.folders[0].missing == missing
+                && status.files == 1
         });
     };
 
@@ -838,13 +1149,25 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
     let second = Indexer::spawn(index_path.clone(), |_| {});
     second.enable(db.load_search_folders().unwrap());
     ready(&second, true);
-    assert!(search_at(&index_path, "社外秘").is_empty(), "別の場所の中身を入れない");
-    assert_eq!(search_at(&index_path, "経費"), ["a.txt"], "それまでの索引は残す");
+    assert!(
+        search_at(&index_path, "社外秘").is_empty(),
+        "別の場所の中身を入れない"
+    );
+    assert_eq!(
+        search_at(&index_path, "経費"),
+        ["a.txt"],
+        "それまでの索引は残す"
+    );
     let returned = second.rebuild().unwrap();
     wait_until(&second, "作り直し", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.folders[0].missing
+        status.state == IndexState::Ready
+            && status.revision > returned.revision
+            && status.folders[0].missing
     });
-    assert!(search_at(&index_path, "社外秘").is_empty(), "作り直しても入れない");
+    assert!(
+        search_at(&index_path, "社外秘").is_empty(),
+        "作り直しても入れない"
+    );
     assert!(second.shutdown_and_wait(Duration::from_secs(5)));
     drop(second);
 
@@ -857,7 +1180,10 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
     third.enable(db.load_search_folders().unwrap());
     ready(&third, false);
     assert_eq!(search_at(&index_path, "予算"), ["b.txt"]);
-    assert!(search_at(&index_path, "経費").is_empty(), "作り直す前のフォルダのファイルは消す");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "作り直す前のフォルダのファイルは消す"
+    );
     assert!(third.shutdown_and_wait(Duration::from_secs(5)));
 }
 
@@ -872,12 +1198,22 @@ fn a_folder_saved_without_its_place_is_not_read_until_chosen_again() {
     f.indexer.enable(vec![registered.clone()]);
     wait_ready(&f, 1);
 
-    let legacy = SearchFolder { place: None, ..registered.clone() };
+    let legacy = SearchFolder {
+        place: None,
+        ..registered.clone()
+    };
     let returned = f.indexer.set_folders(vec![legacy]);
     assert!(returned.folders[0].unconfirmed, "戻り値にすぐ表れる");
-    wait_until(&f.indexer, "確認が必要な表示", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.files == 0
-    });
+    wait_until(
+        &f.indexer,
+        "確認が必要な表示",
+        INDEX_WAIT,
+        |status| {
+            status.state == IndexState::Ready
+                && status.revision > returned.revision
+                && status.files == 0
+        },
+    );
     let status = f.indexer.status();
     assert!(status.folders[0].unconfirmed && !status.folders[0].missing);
     assert!(search(&f, "経費").is_empty(), "それまでの索引も消す");
@@ -909,11 +1245,31 @@ fn overwrite_keeping_stamp(path: &Path, text: &str) {
     let modified = std::fs::metadata(path).unwrap().modified().unwrap();
     assert_eq!(std::fs::metadata(path).unwrap().len(), text.len() as u64);
     std::fs::write(path, text).unwrap();
-    std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
 }
 
 fn stored_rows(index_path: &Path, root: &Path) -> usize {
-    SearchIndex::open(index_path).unwrap().stored_rows(root).unwrap()
+    SearchIndex::open(index_path)
+        .unwrap()
+        .stored_rows(root)
+        .unwrap()
+}
+
+/// 作業用のスレッドを止めて、終わるのを確かめてから破棄する。
+///
+/// SQLite は、索引の最後の接続を閉じるときに、書き込みの内容を本体に反映してディスクと同期する。
+/// その時間はディスクの混み具合で変わるので、別の接続を開いておき、終了を待つ時間に含めない
+/// （反映は、作業用のスレッドが終わったあと、この接続を閉じるときに行われる）。
+fn stop(indexer: Indexer, index_path: &Path) {
+    let connection = SearchIndex::open_existing(index_path).unwrap();
+    assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+    drop(indexer);
+    drop(connection);
 }
 
 /// 出どころを確かめられない行（実体を記録していない設定のときの行）は、消せないあいだも検索に出さない。
@@ -925,7 +1281,10 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     let root = dir.path().join("共有資料");
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
-    let intervals = Intervals { purge_retry: Duration::from_millis(200), ..Intervals::default() };
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(200),
+        ..Intervals::default()
+    };
     let registered = folder(&root);
     let settled = |indexer: &Indexer, after: u64, files: usize| {
         wait_until(indexer, "索引", INDEX_WAIT, |status| {
@@ -933,17 +1292,24 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
         });
     };
 
-    let first = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let first =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     first.enable(vec![registered.clone()]);
     settled(&first, 0, 1);
     block_deletes(&index_path, "docs", true);
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
 
     // 実体を記録していない設定になった。行を消せなくても、検索に出さない
-    let returned = first.set_folders(vec![SearchFolder { place: None, ..registered.clone() }]);
+    let returned = first.set_folders(vec![SearchFolder {
+        place: None,
+        ..registered.clone()
+    }]);
     settled(&first, returned.revision, 0);
     assert_eq!(stored_rows(&index_path, &root), 1, "削除に失敗している");
-    assert!(search_at(&index_path, "経費").is_empty(), "消せない行も検索に出さない");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "消せない行も検索に出さない"
+    );
 
     // 消す前に選び直しても、前の行を使い回さない（読まずに、消し直す）
     let returned = first.set_folders(vec![registered.clone()]);
@@ -952,11 +1318,11 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     assert_eq!(stored_rows(&index_path, &root), 1);
     assert!(search_at(&index_path, "経費").is_empty());
     assert!(search_at(&index_path, "予算").is_empty());
-    assert!(first.shutdown_and_wait(Duration::from_secs(5)));
-    drop(first);
+    stop(first, &index_path);
 
     // 起動し直しても、消すまでは検索に出さない
-    let second = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let second =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     second.enable(vec![registered]);
     settled(&second, 0, 0);
     std::thread::sleep(Duration::from_millis(600));
@@ -967,8 +1333,11 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     block_deletes(&index_path, "docs", false);
     settled(&second, 0, 1);
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
-    assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
-    assert!(second.shutdown_and_wait(Duration::from_secs(5)));
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "前の中身を残さない"
+    );
+    stop(second, &index_path);
 }
 
 /// 出どころを確かめられない行を、検索から外すこともできないときは、索引のファイルを消して作り直す。
@@ -983,11 +1352,20 @@ fn when_rows_cannot_even_be_hidden_the_index_is_recreated() {
     block_deletes(&f.index_path, "docs", true);
     block_deletes(&f.index_path, "bindings", true);
 
-    let returned = f.indexer.set_folders(vec![SearchFolder { place: None, ..registered }]);
+    let returned = f.indexer.set_folders(vec![SearchFolder {
+        place: None,
+        ..registered
+    }]);
     wait_until(&f.indexer, "作り直した索引", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.files == 0
+        status.state == IndexState::Ready
+            && status.revision > returned.revision
+            && status.files == 0
     });
-    assert_eq!(stored_rows(&f.index_path, &f.root), 0, "索引のファイルを作り直した");
+    assert_eq!(
+        stored_rows(&f.index_path, &f.root),
+        0,
+        "索引のファイルを作り直した"
+    );
     assert!(search(&f, "経費").is_empty());
 }
 
@@ -998,7 +1376,10 @@ fn readable_hit(index_path: &Path, term: &str) -> bool {
     if kiroscribe_core::search::store::is_search_suspended(index_path) {
         return false;
     }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        index_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
         return false;
     };
     conn.query_row(
@@ -1026,7 +1407,10 @@ impl Drop for LockedFolder<'_> {
 #[cfg(unix)]
 fn lock_data_folder(data: &Path) -> Option<LockedFolder<'_>> {
     use std::os::unix::fs::PermissionsExt;
-    let lock = LockedFolder { path: data, permissions: data.metadata().unwrap().permissions() };
+    let lock = LockedFolder {
+        path: data,
+        permissions: data.metadata().unwrap().permissions(),
+    };
     std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(data.join("probe"), "").is_ok() {
         let _ = std::fs::remove_file(data.join("probe"));
@@ -1048,8 +1432,12 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
     let data = index_path.parent().unwrap().to_path_buf();
-    let intervals = Intervals { purge_retry: Duration::from_millis(200), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(200),
+        ..Intervals::default()
+    };
+    let indexer =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     let registered = folder(&root);
     let settled = |after: u64| {
         wait_until(&indexer, "索引", INDEX_WAIT, |status| {
@@ -1061,14 +1449,25 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
     block_deletes(&index_path, "docs", true);
     block_deletes(&index_path, "bindings", true);
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
-    let Some(lock) = lock_data_folder(&data) else { return };
+    let Some(lock) = lock_data_folder(&data) else {
+        return;
+    };
 
-    let returned = indexer.set_folders(vec![SearchFolder { place: None, ..registered.clone() }]);
+    let returned = indexer.set_folders(vec![SearchFolder {
+        place: None,
+        ..registered.clone()
+    }]);
     settled(returned.revision);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(stored_rows(&index_path, &root), 1, "行を消せていない");
-    assert!(search_at(&index_path, "経費").is_empty(), "外せない行は、検索を止めて出さない");
-    assert!(!kiroscribe_core::search::store::erase_marker(&index_path).exists(), "消去待ちを記録できない状態");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "外せない行は、検索を止めて出さない"
+    );
+    assert!(
+        !kiroscribe_core::search::store::erase_marker(&index_path).exists(),
+        "消去待ちを記録できない状態"
+    );
 
     // 選び直しても、消し終えるまでは検索しない
     let returned = indexer.set_folders(vec![registered.clone()]);
@@ -1077,10 +1476,21 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
     assert!(search_at(&index_path, "経費").is_empty());
 
     drop(lock);
-    wait_until(&indexer, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
+    wait_until(
+        &indexer,
+        "消し直したあとの読み直し",
+        INDEX_WAIT,
+        |_| readable_hit(&index_path, "予算"),
+    );
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
-    assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
-    assert!(!kiroscribe_core::search::store::erase_marker(&index_path).exists(), "消し終えたら、消去待ちを解く");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "前の中身を残さない"
+    );
+    assert!(
+        !kiroscribe_core::search::store::erase_marker(&index_path).exists(),
+        "消し終えたら、消去待ちを解く"
+    );
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
 }
 
@@ -1095,37 +1505,61 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
     let data = index_path.parent().unwrap().to_path_buf();
-    let intervals = Intervals { purge_retry: Duration::from_millis(200), ..Intervals::default() };
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(200),
+        ..Intervals::default()
+    };
     let registered = folder(&root);
     {
-        let first = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+        let first =
+            Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
         first.enable(vec![registered.clone()]);
         wait_until(&first, "索引", INDEX_WAIT, |status| status.files == 1);
         assert!(first.shutdown_and_wait(Duration::from_secs(5)));
     }
     // 前回の起動が、索引を検索から外せないまま終わった（消去待ちの記録だけが残っている）
-    std::fs::write(kiroscribe_core::search::store::erase_marker(&index_path), "").unwrap();
+    std::fs::write(
+        kiroscribe_core::search::store::erase_marker(&index_path),
+        "",
+    )
+    .unwrap();
     block_deletes(&index_path, "docs", true);
     block_deletes(&index_path, "bindings", true);
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
     // 読み取りだけのフォルダでも索引を開けるように、接続を開いたままにする（書き込みの途中の内容のファイルを残す）
     let held = SearchIndex::open(&index_path).unwrap();
-    let Some(lock) = lock_data_folder(&data) else { return };
+    let Some(lock) = lock_data_folder(&data) else {
+        return;
+    };
 
-    let second = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let second =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     second.enable(vec![registered]);
-    wait_until(&second, "索引", INDEX_WAIT, |status| status.state == IndexState::Ready);
+    wait_until(&second, "索引", INDEX_WAIT, |status| {
+        status.state == IndexState::Ready
+    });
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "行を消せていない");
-    assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "消去待ちのあいだは検索しない");
+    assert!(
+        held.search(&["経費".to_string()], 8).unwrap().is_empty(),
+        "消去待ちのあいだは検索しない"
+    );
     assert!(search_at(&index_path, "経費").is_empty());
     assert!(kiroscribe_core::search::store::erase_marker(&index_path).exists());
 
     drop(held);
     drop(lock);
-    wait_until(&second, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
+    wait_until(
+        &second,
+        "消し直したあとの読み直し",
+        INDEX_WAIT,
+        |_| readable_hit(&index_path, "予算"),
+    );
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
-    assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "前の中身を残さない"
+    );
     assert!(!kiroscribe_core::search::store::erase_marker(&index_path).exists());
     assert!(second.shutdown_and_wait(Duration::from_secs(5)));
 }
@@ -1140,8 +1574,12 @@ fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_conten
     let root = dir.path().join("共有資料");
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
-    let intervals = Intervals { purge_retry: Duration::from_millis(200), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(200),
+        ..Intervals::default()
+    };
+    let indexer =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     indexer.enable(vec![folder(&root)]);
     wait_until(&indexer, "索引", INDEX_WAIT, |status| status.files == 1);
     let held = SearchIndex::open(&index_path).unwrap();
@@ -1152,13 +1590,34 @@ fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_conten
 
     // 行を消せないので、索引のファイルを消して作り直す
     let returned = indexer.rebuild().unwrap();
-    wait_until(&indexer, "作り直したあとの読み直し", INDEX_WAIT, |status| {
-        status.state == IndexState::Ready && status.revision > returned.revision && status.files == 1
-    });
-    assert_eq!(held.stored_rows(&root).unwrap(), 1, "開いていた接続からは、消したファイルの行が見える");
-    assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "作り直す前に開いた接続からは、前の中身を出さない");
-    assert!(held.search(&["予算".to_string()], 8).unwrap().is_empty(), "古い接続は検索に使わない");
-    assert_eq!(search_at(&index_path, "予算"), ["a.txt"], "開き直した接続で検索する");
+    wait_until(
+        &indexer,
+        "作り直したあとの読み直し",
+        INDEX_WAIT,
+        |status| {
+            status.state == IndexState::Ready
+                && status.revision > returned.revision
+                && status.files == 1
+        },
+    );
+    assert_eq!(
+        held.stored_rows(&root).unwrap(),
+        1,
+        "開いていた接続からは、消したファイルの行が見える"
+    );
+    assert!(
+        held.search(&["経費".to_string()], 8).unwrap().is_empty(),
+        "作り直す前に開いた接続からは、前の中身を出さない"
+    );
+    assert!(
+        held.search(&["予算".to_string()], 8).unwrap().is_empty(),
+        "古い接続は検索に使わない"
+    );
+    assert_eq!(
+        search_at(&index_path, "予算"),
+        ["a.txt"],
+        "開き直した接続で検索する"
+    );
     assert!(search_at(&index_path, "経費").is_empty());
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
 }
@@ -1174,8 +1633,12 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
     write(&root.join("a.txt"), "経費");
     let index_path = dir.path().join("data").join(INDEX_FILE);
     let data = index_path.parent().unwrap().to_path_buf();
-    let intervals = Intervals { purge_retry: Duration::from_millis(200), ..Intervals::default() };
-    let indexer = Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
+    let intervals = Intervals {
+        purge_retry: Duration::from_millis(200),
+        ..Intervals::default()
+    };
+    let indexer =
+        Indexer::spawn_with_intervals(index_path.clone(), Limits::default(), intervals, |_| {});
     let registered = folder(&root);
     indexer.enable(vec![registered.clone()]);
     wait_until(&indexer, "索引", INDEX_WAIT, |status| status.files == 1);
@@ -1184,24 +1647,36 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
     overwrite_keeping_stamp(&root.join("a.txt"), "予算");
     // 読み取りだけのフォルダでも索引を開けるように、接続を開いたままにする（書き込みの途中の内容のファイルを残す）
     let held = SearchIndex::open(&index_path).unwrap();
-    let Some(lock) = lock_data_folder(&data) else { return };
+    let Some(lock) = lock_data_folder(&data) else {
+        return;
+    };
 
     let erasing = indexer.disable();
     assert_eq!(erasing.state, IndexState::Erasing);
     // 読み取り専用のフォルダには記録を作れないので、メモリ上の消去待ちも確認する。
     wait_until(&indexer, "消去待ちの記録", INDEX_WAIT, |status| {
-        status.revision > erasing.revision && kiroscribe_core::search::store::is_search_suspended(&index_path)
+        status.revision > erasing.revision
+            && kiroscribe_core::search::store::is_search_suspended(&index_path)
     });
     // オフのまま消し直しに失敗した後も、検索が停止していることを確かめる。
     std::thread::sleep(Duration::from_millis(600));
-    assert_eq!(indexer.status().state, IndexState::Erasing, "消し終えていない");
+    assert_eq!(
+        indexer.status().state,
+        IndexState::Erasing,
+        "消し終えていない"
+    );
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "行を消せていない");
-    assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty(), "消せなければ、開いていた接続からも検索しない");
+    assert!(
+        held.search(&["経費".to_string()], 8).unwrap().is_empty(),
+        "消せなければ、開いていた接続からも検索しない"
+    );
     assert!(search_at(&index_path, "経費").is_empty());
 
     // 消し終える前にオンに戻しても、消し終えるまでは検索しない
     indexer.enable(vec![registered]);
-    wait_until(&indexer, "索引", INDEX_WAIT, |status| status.state == IndexState::Ready);
+    wait_until(&indexer, "索引", INDEX_WAIT, |status| {
+        status.state == IndexState::Ready
+    });
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(held.stored_rows(&root).unwrap(), 1, "行を消せていない");
     assert!(held.search(&["経費".to_string()], 8).unwrap().is_empty());
@@ -1209,9 +1684,20 @@ fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is
 
     drop(held);
     drop(lock);
-    wait_until(&indexer, "消し直したあとの読み直し", INDEX_WAIT, |_| readable_hit(&index_path, "予算"));
+    wait_until(
+        &indexer,
+        "消し直したあとの読み直し",
+        INDEX_WAIT,
+        |_| readable_hit(&index_path, "予算"),
+    );
     assert_eq!(search_at(&index_path, "予算"), ["a.txt"]);
-    assert!(search_at(&index_path, "経費").is_empty(), "前の中身を残さない");
-    assert!(!kiroscribe_core::search::store::erase_marker(&index_path).exists(), "消し終えたら、消去待ちを解く");
+    assert!(
+        search_at(&index_path, "経費").is_empty(),
+        "前の中身を残さない"
+    );
+    assert!(
+        !kiroscribe_core::search::store::erase_marker(&index_path).exists(),
+        "消し終えたら、消去待ちを解く"
+    );
     assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
 }

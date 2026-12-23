@@ -97,7 +97,10 @@ fn merge_browser_args(defaults: &str, extra: &str) -> String {
     for arg in defaults.split_whitespace().chain(extra.split_whitespace()) {
         match LISTS.iter().position(|prefix| arg.starts_with(prefix)) {
             Some(list) => {
-                for feature in arg[LISTS[list].len()..].split(',').filter(|feature| !feature.is_empty()) {
+                for feature in arg[LISTS[list].len()..]
+                    .split(',')
+                    .filter(|feature| !feature.is_empty())
+                {
                     if !features[list].contains(&feature) {
                         features[list].push(feature);
                     }
@@ -147,7 +150,12 @@ fn exit_with(message: &str) -> ! {
     std::process::exit(2);
 }
 
-fn apply(config: &mut tauri::Config, dir: &Path, update_endpoint: Option<String>, update_pubkey: Option<&str>) {
+fn apply(
+    config: &mut tauri::Config,
+    dir: &Path,
+    update_endpoint: Option<String>,
+    update_pubkey: Option<&str>,
+) {
     // データベース・API キー・ウェブビューのデータを、すべて作業フォルダの中に置く
     config.app.app_directories_override = Some(AppDirectoriesOverride::Root(core::data_dir(dir)));
     // 多重起動の防止は識別子ごとに働く。作業フォルダごとに変えて、同じ作業フォルダを使う 2 つ目の起動だけを止める
@@ -232,11 +240,15 @@ fn button_labels(buttons: Option<&Value>) -> (String, String) {
             _ => pair("Ok", "Ok"),
         },
         Some(custom) => {
-            let label = |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or("Ok").to_string();
+            let label =
+                |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or("Ok").to_string();
             if let Some(ok) = custom.get("OkCustom") {
                 let ok = label(Some(ok));
                 (ok.clone(), ok)
-            } else if let Some(labels) = custom.get("OkCancelCustom").or_else(|| custom.get("YesNoCancelCustom")) {
+            } else if let Some(labels) = custom
+                .get("OkCancelCustom")
+                .or_else(|| custom.get("YesNoCancelCustom"))
+            {
                 (label(labels.get(0)), label(labels.get(1)))
             } else {
                 pair("Ok", "Ok")
@@ -247,7 +259,12 @@ fn button_labels(buttons: Option<&Value>) -> (String, String) {
 
 /// `plugin:dialog|message`（確認ダイアログ）の代わり。OS のダイアログは出さず、`dialogs.json` の答えを返す。
 #[tauri::command]
-fn message(message: String, title: Option<String>, kind: Option<String>, buttons: Option<Value>) -> String {
+fn message(
+    message: String,
+    title: Option<String>,
+    kind: Option<String>,
+    buttons: Option<Value>,
+) -> String {
     let (yes, no) = button_labels(buttons.as_ref());
     let answer = if dialog_answers().confirm { yes } else { no };
     append_line(
@@ -279,7 +296,10 @@ fn save(options: Value) -> Option<String> {
 /// フォルダを選ぶダイアログ（本体が出す。会議の相棒の「フォルダを追加…」）の代わり。`dialogs.json` のフォルダを返す。
 pub fn pick_folder() -> Option<String> {
     let answer = dialog_answers().folder_path;
-    append_line(DIALOG_LOG_FILE, &json!({ "type": "folder", "answer": answer }).to_string());
+    append_line(
+        DIALOG_LOG_FILE,
+        &json!({ "type": "folder", "answer": answer }).to_string(),
+    );
     answer
 }
 
@@ -339,7 +359,12 @@ fn control_plugin<R: Runtime>() -> TauriPlugin<R> {
     PluginBuilder::new("e2e-control")
         // 起動に失敗したときに、どこまで進んだかをログから追えるようにする
         .on_page_load(|webview, payload| {
-            eprintln!("[e2e] ページの読み込み（{}）: {:?} {}", webview.label(), payload.event(), payload.url());
+            eprintln!(
+                "[e2e] ページの読み込み（{}）: {:?} {}",
+                webview.label(),
+                payload.event(),
+                payload.url()
+            );
         })
         .setup(|app, _api| {
             eprintln!("[e2e] 起動しました（pid {}）", std::process::id());
@@ -353,25 +378,34 @@ fn control_plugin<R: Runtime>() -> TauriPlugin<R> {
                     std::thread::sleep(Duration::from_millis(100));
                     // テストは、書きかけが見えないように書く（一時ファイルから名前を変える）。
                     // それでも空なら書いている途中とみなし、消さずに次の回で読み直す
-                    let Some(path) = core::file(CLOSE_WINDOW_FILE) else { return };
+                    let Some(path) = core::file(CLOSE_WINDOW_FILE) else {
+                        return;
+                    };
                     if let Some(label) = read_request(&path) {
                         match app.get_webview_window(label.trim()) {
                             Some(window) => {
                                 if let Err(err) = window.close() {
-                                    eprintln!("[e2e] ウィンドウ {} を閉じられません: {err}", label.trim());
+                                    eprintln!(
+                                        "[e2e] ウィンドウ {} を閉じられません: {err}",
+                                        label.trim()
+                                    );
                                 }
                             }
                             None => eprintln!("[e2e] ウィンドウ {} がありません", label.trim()),
                         }
                     }
-                    let Some(path) = core::file(RESIZE_WINDOW_FILE) else { return };
+                    let Some(path) = core::file(RESIZE_WINDOW_FILE) else {
+                        return;
+                    };
                     if let Some(request) = read_request(&path) {
                         match parse_resize(&request) {
                             Some((label, width, height)) => match app.get_webview_window(label) {
                                 Some(window) => resize_and_report(&window, label, width, height),
                                 None => eprintln!("[e2e] ウィンドウ {label} がありません"),
                             },
-                            None => eprintln!("[e2e] {RESIZE_WINDOW_FILE} の内容が正しくありません: {request}"),
+                            None => eprintln!(
+                                "[e2e] {RESIZE_WINDOW_FILE} の内容が正しくありません: {request}"
+                            ),
                         }
                     }
                 })?;
@@ -392,7 +426,12 @@ fn read_request(path: &Path) -> Option<String> {
 
 /// ウィンドウの大きさを変えて、変えたあとの大きさを `window-size.json` と、ログに残す。
 /// 大きさは、ウェブビューではなく、ウィンドウそのものに問い合わせる（最小の大きさは、OS とウィンドウが守る）。
-fn resize_and_report<R: Runtime>(window: &tauri::WebviewWindow<R>, label: &str, width: f64, height: f64) {
+fn resize_and_report<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    label: &str,
+    width: f64,
+    height: f64,
+) {
     let mut problems: Vec<String> = Vec::new();
     // 最大化されていると、大きさを変えられない
     let was_maximized = window.is_maximized().unwrap_or(false);
@@ -440,7 +479,10 @@ fn resize_and_report<R: Runtime>(window: &tauri::WebviewWindow<R>, label: &str, 
 fn measure<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Value {
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = |size: tauri::Result<tauri::PhysicalSize<u32>>| match size {
-        Ok(size) => json!([(f64::from(size.width) / scale).round(), (f64::from(size.height) / scale).round()]),
+        Ok(size) => json!([
+            (f64::from(size.width) / scale).round(),
+            (f64::from(size.height) / scale).round()
+        ]),
         Err(err) => json!(err.to_string()),
     };
     json!({
@@ -497,7 +539,10 @@ fn min_inner_size(track: (i32, i32), inner: (u32, u32), outer: (u32, u32), scale
         let frame = f64::from(outer) - f64::from(inner);
         ((f64::from(track) - frame) / scale).round()
     };
-    [logical(track.0, inner.0, outer.0), logical(track.1, inner.1, outer.1)]
+    [
+        logical(track.0, inner.0, outer.0),
+        logical(track.1, inner.1, outer.1),
+    ]
 }
 
 /// `resize-window.txt` の内容（「ラベル 幅 高さ」）を読む。
@@ -526,8 +571,14 @@ pub fn plugins<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
 /// 起動時の処理（`lib.rs` の setup）が終わったことを、ログと起動の記録（`launches.log`）に残す。
 /// 起動の記録は、アプリ内更新でインストーラが起動し直したアプリ（WebDriver の外で動く）の様子を、テストから確かめるために使う。
 pub fn log_setup_done(version: &str, main_shown: bool) {
-    eprintln!("[e2e] 起動時の処理が終わりました（メインウィンドウ: {}）", if main_shown { "表示" } else { "非表示" });
-    append_line(LAUNCHES_FILE, &launch_record(version, main_shown).to_string());
+    eprintln!(
+        "[e2e] 起動時の処理が終わりました（メインウィンドウ: {}）",
+        if main_shown { "表示" } else { "非表示" }
+    );
+    append_line(
+        LAUNCHES_FILE,
+        &launch_record(version, main_shown).to_string(),
+    );
 }
 
 fn launch_record(version: &str, main_shown: bool) -> Value {
@@ -555,7 +606,10 @@ pub fn record_opened_path(path: &std::path::Path) {
 
 /// 会議の検出を調べる間隔。指定がなければ `None`（本来の値を使う）。
 pub fn meeting_poll_interval() -> Option<Duration> {
-    core::config().timing.meeting_poll_ms.map(Duration::from_millis)
+    core::config()
+        .timing
+        .meeting_poll_ms
+        .map(Duration::from_millis)
 }
 
 /// 会議の開始・終了を確定するまでの時間を、指定があれば縮める。
@@ -582,7 +636,10 @@ pub fn simulated_detection(active: Option<Detection>) -> Option<(Option<Detectio
     Some(simulated_tick(meeting, active))
 }
 
-fn simulated_tick(meeting: Option<kiroscribe_core::meetings::MeetingApp>, active: Option<Detection>) -> (Option<Detection>, bool) {
+fn simulated_tick(
+    meeting: Option<kiroscribe_core::meetings::MeetingApp>,
+    active: Option<Detection>,
+) -> (Option<Detection>, bool) {
     let continuing = active.is_some_and(|active| Some(active.app) == meeting);
     (meeting.map(Detection::desktop), continuing)
 }
@@ -609,7 +666,10 @@ pub fn tray_unavailable() -> bool {
 
 /// 起動してから最初に更新を確認するまでの時間。指定がなければ `None`（本来の値を使う）。
 pub fn update_first_check_delay() -> Option<Duration> {
-    core::config().timing.update_first_check_ms.map(Duration::from_millis)
+    core::config()
+        .timing
+        .update_first_check_ms
+        .map(Duration::from_millis)
 }
 
 #[cfg(test)]
@@ -632,12 +692,17 @@ mod tests {
 
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
-            let (path, first, second, done) = (path.clone(), first.clone(), second.clone(), done.clone());
+            let (path, first, second, done) =
+                (path.clone(), first.clone(), second.clone(), done.clone());
             std::thread::spawn(move || {
                 let mut reads = 0_u32;
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
                     let seen = std::fs::read_to_string(&path).unwrap();
-                    assert!(seen == first || seen == second, "途中の内容が見えた（{} バイト）", seen.len());
+                    assert!(
+                        seen == first || seen == second,
+                        "途中の内容が見えた（{} バイト）",
+                        seen.len()
+                    );
                     reads += 1;
                 }
                 reads
@@ -649,7 +714,10 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(reader.join().expect("読む側が失敗した") > 0);
         // 書くときに使った一時ファイルは残さない
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
         assert_eq!(left, ["clipboard.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -658,13 +726,25 @@ mod tests {
     #[test]
     fn the_minimum_inner_size_is_derived_from_the_track_size() {
         // 拡大率 100%: 枠は 幅 16・高さ 39（外側 916x639・内側 900x600）。答えが 876x599 なら、内側は 860x560
-        assert_eq!(min_inner_size((876, 599), (900, 600), (916, 639), 1.0), [860.0, 560.0]);
+        assert_eq!(
+            min_inner_size((876, 599), (900, 600), (916, 639), 1.0),
+            [860.0, 560.0]
+        );
         // 拡大率 150%: 内側 1290x840 に、枠 幅 24・高さ 58 が付く
-        assert_eq!(min_inner_size((1314, 898), (1350, 900), (1374, 958), 1.5), [860.0, 560.0]);
+        assert_eq!(
+            min_inner_size((1314, 898), (1350, 900), (1374, 958), 1.5),
+            [860.0, 560.0]
+        );
         // 枠のないウィンドウ（外側と内側が同じ）
-        assert_eq!(min_inner_size((860, 560), (900, 600), (900, 600), 1.0), [860.0, 560.0]);
+        assert_eq!(
+            min_inner_size((860, 560), (900, 600), (900, 600), 1.0),
+            [860.0, 560.0]
+        );
         // 最小の大きさを決めていないウィンドウは、OS に (0, 0) を答える。860x560 にはならない
-        assert_ne!(min_inner_size((0, 0), (900, 600), (916, 639), 1.0), [860.0, 560.0]);
+        assert_ne!(
+            min_inner_size((0, 0), (900, 600), (916, 639), 1.0),
+            [860.0, 560.0]
+        );
     }
 
     /// ドライバーが環境変数で渡す引数は、Tauri の既定の引数と合わせて 1 つにする。
@@ -682,7 +762,12 @@ mod tests {
         );
         // --disable-features は 1 つだけ（複数あると、最後の 1 つしか効かない）
         assert_eq!(merged.matches("--disable-features=").count(), 1);
-        for kept in ["msSmartScreenProtection", "Prewarm", "--remote-debugging-port=0", "--autoplay-policy=no-user-gesture-required"] {
+        for kept in [
+            "msSmartScreenProtection",
+            "Prewarm",
+            "--remote-debugging-port=0",
+            "--autoplay-policy=no-user-gesture-required",
+        ] {
             assert!(merged.contains(kept), "{kept} がなくなっている: {merged}");
         }
 
@@ -695,9 +780,18 @@ mod tests {
             "--disable-features=A,B,C --enable-features=X,Y --flag --other=1"
         );
         // 片方にしかないときは、そのまま
-        assert_eq!(merge_browser_args(DEFAULT_BROWSER_ARGS, ""), DEFAULT_BROWSER_ARGS);
-        assert_eq!(merge_browser_args("", "  --remote-debugging-port=0  "), "--remote-debugging-port=0");
-        assert_eq!(merge_browser_args("--a", "--enable-features=X"), "--a --enable-features=X");
+        assert_eq!(
+            merge_browser_args(DEFAULT_BROWSER_ARGS, ""),
+            DEFAULT_BROWSER_ARGS
+        );
+        assert_eq!(
+            merge_browser_args("", "  --remote-debugging-port=0  "),
+            "--remote-debugging-port=0"
+        );
+        assert_eq!(
+            merge_browser_args("--a", "--enable-features=X"),
+            "--a --enable-features=X"
+        );
     }
 
     #[test]
@@ -705,11 +799,16 @@ mod tests {
         let a = identifier_for(Path::new("/tmp/e2e/a"));
         let b = identifier_for(Path::new("/tmp/e2e/b"));
         assert_ne!(a, b);
-        assert_eq!(a, identifier_for(Path::new("/tmp/e2e/a")), "同じ作業フォルダなら同じ（2 つ目の起動を止めるため）");
+        assert_eq!(
+            a,
+            identifier_for(Path::new("/tmp/e2e/a")),
+            "同じ作業フォルダなら同じ（2 つ目の起動を止めるため）"
+        );
         // D-Bus の名前としても使われる: 各部分は英字で始まり、英数字だけ
         assert!(a.starts_with("dev.kiroscribe.e2e.d"));
         assert!(a.split('.').all(|part| {
-            part.starts_with(|c: char| c.is_ascii_alphabetic()) && part.chars().all(|c| c.is_ascii_alphanumeric())
+            part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && part.chars().all(|c| c.is_ascii_alphanumeric())
         }));
     }
 
@@ -722,7 +821,12 @@ mod tests {
         }))
         .unwrap();
         let dir = Path::new("/tmp/e2e/work");
-        apply(&mut config, dir, Some("http://127.0.0.1:4010/update/latest.json".into()), Some("TEST"));
+        apply(
+            &mut config,
+            dir,
+            Some("http://127.0.0.1:4010/update/latest.json".into()),
+            Some("TEST"),
+        );
 
         assert_eq!(
             config.app.app_directories_override,
@@ -730,7 +834,10 @@ mod tests {
         );
         assert_eq!(config.identifier, identifier_for(dir));
         let updater = &config.plugins.0["updater"];
-        assert_eq!(updater["endpoints"], json!(["http://127.0.0.1:4010/update/latest.json"]));
+        assert_eq!(
+            updater["endpoints"],
+            json!(["http://127.0.0.1:4010/update/latest.json"])
+        );
         assert_eq!(updater["pubkey"], "TEST");
         assert_eq!(updater["dangerousInsecureTransportProtocol"], true);
 
@@ -740,7 +847,12 @@ mod tests {
             "plugins": { "updater": { "pubkey": "REAL" } }
         }))
         .unwrap();
-        apply(&mut config, dir, Some("http://127.0.0.1:9/latest.json".into()), None);
+        apply(
+            &mut config,
+            dir,
+            Some("http://127.0.0.1:9/latest.json".into()),
+            None,
+        );
         assert_eq!(config.plugins.0["updater"]["pubkey"], "REAL");
     }
 
@@ -750,18 +862,42 @@ mod tests {
         let meet = Detection::desktop(MeetingApp::GoogleMeet);
         let zoom = Detection::desktop(MeetingApp::Zoom);
         assert_eq!(simulated_tick(None, None), (None, false));
-        assert_eq!(simulated_tick(Some(MeetingApp::GoogleMeet), None), (Some(meet), false), "まだ始まっていない");
-        assert_eq!(simulated_tick(Some(MeetingApp::GoogleMeet), Some(meet)), (Some(meet), true));
-        assert_eq!(simulated_tick(None, Some(meet)), (None, false), "会議が終わった");
+        assert_eq!(
+            simulated_tick(Some(MeetingApp::GoogleMeet), None),
+            (Some(meet), false),
+            "まだ始まっていない"
+        );
+        assert_eq!(
+            simulated_tick(Some(MeetingApp::GoogleMeet), Some(meet)),
+            (Some(meet), true)
+        );
+        assert_eq!(
+            simulated_tick(None, Some(meet)),
+            (None, false),
+            "会議が終わった"
+        );
         // 別の会議アプリに書き換えたら、前の会議は続いていない（別の会議が始まろうとしている）
-        assert_eq!(simulated_tick(Some(MeetingApp::Zoom), Some(meet)), (Some(zoom), false));
+        assert_eq!(
+            simulated_tick(Some(MeetingApp::Zoom), Some(meet)),
+            (Some(zoom), false)
+        );
     }
 
     #[test]
     fn resize_requests_name_a_window_and_a_size() {
         assert_eq!(parse_resize("main 400 300\n"), Some(("main", 400.0, 300.0)));
-        assert_eq!(parse_resize("  meeting-popup  380.5 128 "), Some(("meeting-popup", 380.5, 128.0)));
-        for broken in ["", "main", "main 400", "main 400 x", "main 0 300", "main 400 300 extra"] {
+        assert_eq!(
+            parse_resize("  meeting-popup  380.5 128 "),
+            Some(("meeting-popup", 380.5, 128.0))
+        );
+        for broken in [
+            "",
+            "main",
+            "main 400",
+            "main 400 x",
+            "main 0 300",
+            "main 400 300 extra",
+        ] {
             assert_eq!(parse_resize(broken), None, "{broken:?}");
         }
     }
@@ -772,8 +908,14 @@ mod tests {
         // ask() は YesNo を送り、戻り値が "Yes" かどうかで判定する
         assert_eq!(labels(json!("YesNo")), ("Yes".into(), "No".into()));
         assert_eq!(labels(json!("OkCancel")), ("Ok".into(), "Cancel".into()));
-        assert_eq!(labels(json!({ "OkCancelCustom": ["更新する", "あとで"] })), ("更新する".into(), "あとで".into()));
-        assert_eq!(labels(json!({ "OkCustom": "閉じる" })), ("閉じる".into(), "閉じる".into()));
+        assert_eq!(
+            labels(json!({ "OkCancelCustom": ["更新する", "あとで"] })),
+            ("更新する".into(), "あとで".into())
+        );
+        assert_eq!(
+            labels(json!({ "OkCustom": "閉じる" })),
+            ("閉じる".into(), "閉じる".into())
+        );
         assert_eq!(button_labels(None), ("Ok".into(), "Ok".into()));
     }
 }

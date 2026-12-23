@@ -16,7 +16,9 @@ use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::Database;
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
-use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
 use tauri::webview::InvokeRequest;
 use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
 
@@ -27,11 +29,15 @@ use crate::state::AppState;
 use crate::update::UpdateState;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{} を読めません: {err}", path.display()))
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("{} を読めません: {err}", path.display()))
 }
 
 // ---- 画面側のソース（backend.ts）から、コマンドとイベントの対応を取り出す ----
@@ -74,7 +80,13 @@ fn quoted_after<'a>(text: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
 /// `a, b: x, c = 1` の形から名前（`a`・`b`・`c`）を取り出す。
 fn names(list: &str) -> Vec<String> {
     list.split(',')
-        .map(|item| item.split([':', '=']).next().unwrap_or_default().trim().to_string())
+        .map(|item| {
+            item.split([':', '='])
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
         .filter(|name| !name.is_empty())
         .collect()
 }
@@ -87,7 +99,8 @@ fn method_start(line: &str) -> Option<&str> {
     }
     let body = body.strip_prefix("async ").unwrap_or(body);
     let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    (end > 0 && (body[end..].starts_with(':') || body[end..].starts_with('('))).then(|| &body[..end])
+    (end > 0 && (body[end..].starts_with(':') || body[end..].starts_with('(')))
+        .then(|| &body[..end])
 }
 
 fn parse_frontend(source: &str) -> Frontend {
@@ -95,7 +108,9 @@ fn parse_frontend(source: &str) -> Frontend {
         .find("export function createTauriBackend")
         .expect("backend.ts に createTauriBackend がありません");
     let body = &source[start..];
-    let body = &body[..body[1..].find("\nexport ").map_or(body.len(), |end| end + 1)];
+    let body = &body[..body[1..]
+        .find("\nexport ")
+        .map_or(body.len(), |end| end + 1)];
 
     let mut frontend = Frontend::default();
     let mut method = String::new();
@@ -116,7 +131,8 @@ fn parse_frontend(source: &str) -> Frontend {
                 .and_then(|after| after.split_once(") => invoke("))
                 .map(|(params, _)| names(params))
                 .filter(|params| {
-                    params.len() == arg_keys.len() && params.iter().all(|param| arg_keys.contains(param))
+                    params.len() == arg_keys.len()
+                        && params.iter().all(|param| arg_keys.contains(param))
                 });
             frontend.commands.push(CommandBinding {
                 method: method.clone(),
@@ -125,14 +141,17 @@ fn parse_frontend(source: &str) -> Frontend {
                 direct_params,
             });
         }
-        if let Some((event, rest)) = quoted_after(line, "subscribe(")
-            .or_else(|| quoted_after(line, "subscribeAsync("))
+        if let Some((event, rest)) =
+            quoted_after(line, "subscribe(").or_else(|| quoted_after(line, "subscribeAsync("))
         {
             frontend.events.push(EventBinding {
                 method: method.clone(),
                 event: event.to_string(),
                 // 登録が済んだときのコールバック（`onReady`）を続けて渡すものも、内容をそのまま渡す
-                passes_payload: matches!(rest.trim_end().trim_end_matches(','), ", cb)" | ", cb, onReady)"),
+                passes_payload: matches!(
+                    rest.trim_end().trim_end_matches(','),
+                    ", cb)" | ", cb, onReady)"
+                ),
             });
         }
     }
@@ -163,11 +182,19 @@ fn frontend_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// `generate_handler![...]` に並んでいるコマンドの名前。
 fn registered_commands(lib_rs: &str) -> Vec<String> {
-    let start = lib_rs.find("generate_handler![").expect("lib.rs に generate_handler! がありません");
+    let start = lib_rs
+        .find("generate_handler![")
+        .expect("lib.rs に generate_handler! がありません");
     let list = &lib_rs[start + "generate_handler![".len()..];
     let list = &list[..list.find(']').expect("generate_handler! が閉じていません")];
     list.split(',')
-        .map(|item| item.trim().rsplit("::").next().unwrap_or_default().to_string())
+        .map(|item| {
+            item.trim()
+                .rsplit("::")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
         .filter(|name| !name.is_empty())
         .collect()
 }
@@ -219,18 +246,29 @@ export function createDefaultBackend(): Backend {
 }
 "#,
     );
-    let command = |method: &str, command: &str, keys: &[&str], direct: Option<&[&str]>| CommandBinding {
-        method: method.into(),
-        command: command.into(),
-        arg_keys: keys.iter().map(|k| k.to_string()).collect(),
-        direct_params: direct.map(|params| params.iter().map(|p| p.to_string()).collect()),
-    };
+    let command =
+        |method: &str, command: &str, keys: &[&str], direct: Option<&[&str]>| CommandBinding {
+            method: method.into(),
+            command: command.into(),
+            arg_keys: keys.iter().map(|k| k.to_string()).collect(),
+            direct_params: direct.map(|params| params.iter().map(|p| p.to_string()).collect()),
+        };
     assert_eq!(
         parsed.commands,
         vec![
             command("listNotes", "list_notes", &[], Some(&[])),
-            command("updateNote", "update_note", &["id", "patch"], Some(&["id", "patch"])),
-            command("saveMarkdown", "save_markdown", &["noteId", "options", "path"], None),
+            command(
+                "updateNote",
+                "update_note",
+                &["id", "patch"],
+                Some(&["id", "patch"])
+            ),
+            command(
+                "saveMarkdown",
+                "save_markdown",
+                &["noteId", "options", "path"],
+                None
+            ),
         ]
     );
     assert_eq!(
@@ -266,11 +304,22 @@ export function createDefaultBackend(): Backend {
 #[test]
 fn frontend_and_rust_agree_on_command_names() {
     let frontend = frontend();
-    let called: BTreeSet<String> = frontend.commands.iter().map(|b| b.command.clone()).collect();
+    let called: BTreeSet<String> = frontend
+        .commands
+        .iter()
+        .map(|b| b.command.clone())
+        .collect();
     let registered = registered_commands(include_str!("lib.rs"));
     let registered_set: BTreeSet<String> = registered.iter().cloned().collect();
-    assert_eq!(registered.len(), registered_set.len(), "lib.rs に同じコマンドが 2 回登録されています");
-    assert!(called.len() >= 30, "backend.ts からコマンドを取り出せていません: {called:?}");
+    assert_eq!(
+        registered.len(),
+        registered_set.len(),
+        "lib.rs に同じコマンドが 2 回登録されています"
+    );
+    assert!(
+        called.len() >= 30,
+        "backend.ts からコマンドを取り出せていません: {called:?}"
+    );
 
     let only_frontend: Vec<_> = called.difference(&registered_set).collect();
     let only_rust: Vec<_> = registered_set.difference(&called).collect();
@@ -301,7 +350,10 @@ fn frontend_and_rust_agree_on_command_names() {
 fn frontend_and_rust_agree_on_event_names() {
     let subscribed: BTreeSet<String> = frontend().events.iter().map(|b| b.event.clone()).collect();
     let declared = declared_events();
-    assert!(subscribed.len() >= 10, "backend.ts からイベントを取り出せていません: {subscribed:?}");
+    assert!(
+        subscribed.len() >= 10,
+        "backend.ts からイベントを取り出せていません: {subscribed:?}"
+    );
     let only_frontend: Vec<_> = subscribed.difference(&declared).collect();
     let only_rust: Vec<_> = declared.difference(&subscribed).collect();
     assert!(
@@ -323,11 +375,18 @@ fn window_labels_match_the_config_and_the_frontend() {
 
     let tauri_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let conf: Value = serde_json::from_str(&read(&tauri_dir.join("tauri.conf.json"))).unwrap();
-    let windows = conf["app"]["windows"].as_array().expect("tauri.conf.json の app.windows");
-    assert_eq!(windows.len(), 1, "起動時に作るのはメインウィンドウだけ（ポップアップと相棒は本体が作る）");
+    let windows = conf["app"]["windows"]
+        .as_array()
+        .expect("tauri.conf.json の app.windows");
+    assert_eq!(
+        windows.len(),
+        1,
+        "起動時に作るのはメインウィンドウだけ（ポップアップと相棒は本体が作る）"
+    );
     assert_eq!(windows[0]["label"], MAIN_LABEL);
 
-    let capability: Value = serde_json::from_str(&read(&tauri_dir.join("capabilities/default.json"))).unwrap();
+    let capability: Value =
+        serde_json::from_str(&read(&tauri_dir.join("capabilities/default.json"))).unwrap();
     assert_eq!(capability["windows"], json!([MAIN_LABEL, POPUP_LABEL]));
 
     let companion_cap: Value =
@@ -343,12 +402,18 @@ fn window_labels_match_the_config_and_the_frontend() {
     );
 
     // ポップアップと相棒のウィンドウは、メインウィンドウと同じ画面のコードをハッシュで分けて開く
-    assert!(include_str!("background.rs").contains(r#"WebviewUrl::App("index.html#/popup".into())"#));
-    assert!(include_str!("companion/window.rs").contains(r#"WebviewUrl::App("index.html#/companion".into())"#));
+    assert!(
+        include_str!("background.rs").contains(r#"WebviewUrl::App("index.html#/popup".into())"#)
+    );
+    assert!(include_str!("companion/window.rs")
+        .contains(r#"WebviewUrl::App("index.html#/companion".into())"#));
     assert!(include_str!("companion/window.rs").contains(".content_protected(true)"));
     assert!(include_str!("companion/window.rs").contains(".focused(false)"));
     let main_tsx = read(&repo_root().join("src/main.tsx"));
-    assert!(main_tsx.contains(r##"window.location.hash.startsWith("#/popup")"##), "src/main.tsx がポップアップを見分けていません");
+    assert!(
+        main_tsx.contains(r##"window.location.hash.startsWith("#/popup")"##),
+        "src/main.tsx がポップアップを見分けていません"
+    );
     assert!(
         main_tsx.contains(r##"window.location.hash.startsWith("#/companion")"##),
         "src/main.tsx が相棒のウィンドウを見分けていません"
@@ -382,7 +447,10 @@ fn mock_app_with_index_dir(
     );
     // 模擬サーバーで、更新の確認とダウンロードもアプリの要求として数える。
     let updater = tauri_plugin_updater::Builder::new()
-        .header("user-agent", concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "user-agent",
+            concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")),
+        )
         .expect("更新テスト用の User-Agent が不正です");
     let builder = mock_builder().plugin(updater.build());
     let app = crate::register_commands(builder)
@@ -399,7 +467,15 @@ fn mock_app_with_index_dir(
             .expect("デバッグ用のログを用意できません"),
     );
     // 資料の索引は、テストごとのフォルダに作る（相棒がオフのまま始める）
-    crate::companion::setup(app.handle(), index_dir, &kiroscribe_core::settings::Settings { companion: false, ..Default::default() }, Vec::new());
+    crate::companion::setup(
+        app.handle(),
+        index_dir,
+        &kiroscribe_core::settings::Settings {
+            companion: false,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
     let window = WebviewWindowBuilder::new(&app, MAIN_LABEL, Default::default())
         .build()
         .expect("模擬のウィンドウを作れません");
@@ -419,7 +495,10 @@ fn index_root() -> &'static std::path::Path {
             .join("ipc-search-index");
         let stale = std::time::Duration::from_secs(24 * 60 * 60);
         for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
-            let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > stale));
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > stale));
             if old {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
@@ -434,7 +513,12 @@ fn index_root() -> &'static std::path::Path {
 fn uuid_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!("{}-{}-{}", std::process::id(), kiroscribe_core::time::now_ms(), NEXT.fetch_add(1, Ordering::SeqCst))
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        kiroscribe_core::time::now_ms(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )
 }
 
 // 期限をミリ秒単位で照合するため、両方の時計を同じ量だけ進める。
@@ -482,7 +566,10 @@ fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Re
             invoke_key: INVOKE_KEY.to_string(),
         },
     )
-    .map(|body| body.deserialize::<Value>().expect("戻り値が JSON ではありません"))
+    .map(|body| {
+        body.deserialize::<Value>()
+            .expect("戻り値が JSON ではありません")
+    })
 }
 
 /// 画面側が呼ぶすべてのコマンドが、実際に登録されていること（引数なしで呼び、「見つからない」以外の結果になる）。
@@ -508,9 +595,15 @@ fn every_frontend_command_reaches_a_handler() {
         // 引数のあるコマンドは実行されずに断られる: 引数が足りないか、その前に AppState がないことが理由になる
         // （画面側の引数の名前を Rust 側が受け付けることは、scenario で確かめる）
         if !binding.arg_keys.is_empty() {
-            let message = result.expect_err("引数がないのに受け付けました").to_string();
+            let message = result
+                .expect_err("引数がないのに受け付けました")
+                .to_string();
             assert!(
-                message.contains("state not managed") || binding.arg_keys.iter().any(|key| message.contains(key.as_str())),
+                message.contains("state not managed")
+                    || binding
+                        .arg_keys
+                        .iter()
+                        .any(|key| message.contains(key.as_str())),
                 "{}: 引数が足りないというエラーになるはずです: {message}",
                 binding.command
             );
@@ -530,10 +623,17 @@ fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
     let (fixture, _serial) = fixture::exclusive();
     let dir = tempfile::tempdir_in(&fixture.dir).unwrap();
     let index_dir = dir.path().join("index");
-    let (app, window) = mock_app_with_index_dir(&format!("{}/update/latest.json", fixture.server_uri), &index_dir);
+    let (app, window) = mock_app_with_index_dir(
+        &format!("{}/update/latest.json", fixture.server_uri),
+        &index_dir,
+    );
     let db = Database::open_in_memory().unwrap();
     let settings = db
-        .save_settings(Settings { companion: false, companion_notes: false, ..Default::default() })
+        .save_settings(Settings {
+            companion: false,
+            companion_notes: false,
+            ..Default::default()
+        })
         .unwrap();
     // 確認した実体の保存を選び直しに限定するため、索引の起動後にデータベースを登録する。
     app.manage(AppState::new(db, Box::new(MemorySecretStore::default())));
@@ -549,14 +649,23 @@ fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
         status.unwrap()
     };
     select(&root);
-    let settings = Settings { companion: true, ..settings };
+    let settings = Settings {
+        companion: true,
+        ..settings
+    };
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
     let ready = fixture::wait_until("選び直す前の索引", || {
         let status = invoke(&window, "get_search_index_status", json!({})).unwrap();
         (status["state"] == "ready" && status["files"] == 1).then_some(status)
     });
     let index_path = index_dir.join(INDEX_FILE);
-    let binding = || SearchIndex::open_existing(&index_path).unwrap().binding(&root).unwrap().unwrap();
+    let binding = || {
+        SearchIndex::open_existing(&index_path)
+            .unwrap()
+            .binding(&root)
+            .unwrap()
+            .unwrap()
+    };
     let original_binding = binding();
 
     let renamed = dir.path().join("docs");
@@ -566,7 +675,10 @@ fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
     let folders = app.state::<AppState>().db().load_search_folders().unwrap();
     assert_eq!(folders.len(), 1);
     let saved = serde_json::to_value(&folders[0]).unwrap();
-    assert_eq!(saved["place"]["confirmed"], serde_json::to_value(chosen.place.unwrap()).unwrap());
+    assert_eq!(
+        saved["place"]["confirmed"],
+        serde_json::to_value(chosen.place.unwrap()).unwrap()
+    );
     assert_eq!(saved["path"], root.to_str().unwrap());
     assert_eq!(status["folders"], ready["folders"]);
     assert_eq!(status["state"], "ready");
@@ -588,7 +700,10 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
         Box::new(MemorySecretStore::default()),
     ));
     let create = |title: &str, user_notes: &str| {
-        let id = invoke(&window, "create_note", json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let id = invoke(&window, "create_note", json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let patch = json!({ "title": title, "userNotes": user_notes });
         invoke(&window, "update_note", json!({ "id": id, "patch": patch })).unwrap();
         id
@@ -601,18 +716,41 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
     {
         let state = app.state::<AppState>();
         let db = state.db();
-        db.save_enhanced_notes(&by_minutes, "## 決定事項\n- 一次面接は通過\n- OFFSITE は箱根", None).unwrap();
-        db.add_segment(&by_transcript, Speaker::Them, 1_000, 2_000, "オフサイト、つまり Offsite ですね").unwrap();
+        db.save_enhanced_notes(
+            &by_minutes,
+            "## 決定事項\n- 一次面接は通過\n- OFFSITE は箱根",
+            None,
+        )
+        .unwrap();
+        db.add_segment(
+            &by_transcript,
+            Speaker::Them,
+            1_000,
+            2_000,
+            "オフサイト、つまり Offsite ですね",
+        )
+        .unwrap();
     }
 
     let search = |query: &str| invoke(&window, "search_notes", json!({ "query": query })).unwrap();
     // 大文字と小文字は区別しない。新しいノートが先
-    assert_eq!(search("offsite"), json!([by_transcript, by_minutes, by_body, by_title]));
-    assert_eq!(search("来月"), json!([by_body]), "メモの本文（プレビューに出ない行）");
+    assert_eq!(
+        search("offsite"),
+        json!([by_transcript, by_minutes, by_body, by_title])
+    );
+    assert_eq!(
+        search("来月"),
+        json!([by_body]),
+        "メモの本文（プレビューに出ない行）"
+    );
     assert_eq!(search("箱根"), json!([by_minutes]), "議事録");
     assert_eq!(search("オフサイト"), json!([by_transcript]), "文字起こし");
     assert_eq!(search("どこにもない言葉"), json!([]));
-    assert_eq!(search("   "), json!([]), "空の検索では何も返さない（絞り込まないのは画面の役目）");
+    assert_eq!(
+        search("   "),
+        json!([]),
+        "空の検索では何も返さない（絞り込まないのは画面の役目）"
+    );
 
     // 検索の文字は query の名前で渡す（ほかの名前では受け付けない）
     let refused = invoke(&window, "search_notes", json!({ "text": "offsite" })).unwrap_err();
@@ -627,19 +765,35 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
     #[cfg(feature = "e2e")]
     fixture::fixture();
     let (app, window) = mock_app("http://127.0.0.1:9/latest.json");
-    app.manage(AppState::new(Database::open_in_memory().unwrap(), Box::new(MemorySecretStore::default())));
+    app.manage(AppState::new(
+        Database::open_in_memory().unwrap(),
+        Box::new(MemorySecretStore::default()),
+    ));
     let search = |term: &str| {
         let companion = app.state::<crate::companion::CompanionState>();
-        companion.indexer.search(&[term.to_string()], None, 8).1.into_iter().map(|hit| hit.note_id).collect::<Vec<_>>()
+        companion
+            .indexer
+            .search(&[term.to_string()], None, 8)
+            .1
+            .into_iter()
+            .map(|hit| hit.note_id)
+            .collect::<Vec<_>>()
     };
     let wait_for = |term: &str, expected: Vec<String>| {
         let start = std::time::Instant::now();
         while search(term) != expected {
-            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{term} の検索結果が {expected:?} になりません: {:?}", search(term));
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "{term} の検索結果が {expected:?} になりません: {:?}",
+                search(term)
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     };
-    let id = invoke(&window, "create_note", json!({})).unwrap()["id"].as_str().unwrap().to_string();
+    let id = invoke(&window, "create_note", json!({})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let patch = json!({ "title": "経理の定例", "userNotes": "- 経費精算は新システムへ" });
     invoke(&window, "update_note", json!({ "id": id, "patch": patch })).unwrap();
 
@@ -679,23 +833,44 @@ fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     #[cfg(feature = "e2e")]
     fixture::fixture();
     let (app, window) = mock_app("http://127.0.0.1:9/latest.json");
-    app.manage(AppState::new(Database::open_in_memory().unwrap(), Box::new(MemorySecretStore::default())));
+    app.manage(AppState::new(
+        Database::open_in_memory().unwrap(),
+        Box::new(MemorySecretStore::default()),
+    ));
     let search = |term: &str| {
         let companion = app.state::<crate::companion::CompanionState>();
-        let mut ids: Vec<String> = companion.indexer.search(&[term.to_string()], None, 8).1.into_iter().map(|hit| hit.note_id).collect();
+        let mut ids: Vec<String> = companion
+            .indexer
+            .search(&[term.to_string()], None, 8)
+            .1
+            .into_iter()
+            .map(|hit| hit.note_id)
+            .collect();
         ids.sort();
         ids
     };
     let wait_for = |term: &str, expected: Vec<String>| {
         let start = std::time::Instant::now();
         while search(term) != expected {
-            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{term} の検索結果が {expected:?} になりません: {:?}", search(term));
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "{term} の検索結果が {expected:?} になりません: {:?}",
+                search(term)
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     };
     let note = |memo: &str| {
-        let id = invoke(&window, "create_note", json!({})).unwrap()["id"].as_str().unwrap().to_string();
-        invoke(&window, "update_note", json!({ "id": id, "patch": { "userNotes": memo } })).unwrap();
+        let id = invoke(&window, "create_note", json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        invoke(
+            &window,
+            "update_note",
+            json!({ "id": id, "patch": { "userNotes": memo } }),
+        )
+        .unwrap();
         id
     };
     let a = note("予算の確認");
@@ -712,7 +887,12 @@ fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     // A の録音を始めると、索引にある A は出さない。録音中の保存は、止めるまで入れない
     crate::companion::recording_started(app.handle(), &a);
     assert_eq!(search("予算"), vec![b.clone()]);
-    invoke(&window, "update_note", json!({ "id": a, "patch": { "userNotes": "予算と交通費" } })).unwrap();
+    invoke(
+        &window,
+        "update_note",
+        json!({ "id": a, "patch": { "userNotes": "予算と交通費" } }),
+    )
+    .unwrap();
     assert!(search("交通費").is_empty());
 
     // A を止め終えてから B の録音が始まり、そのあとに A を止める処理の古い知らせ（録音なし）が届いた
@@ -721,7 +901,11 @@ fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     crate::recording::emit_status_for_test(app.handle());
     wait_for("交通費", vec![a.clone()]);
     std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(search("予算"), vec![a.clone()], "B は録音中なので、古い知らせが届いても出さない");
+    assert_eq!(
+        search("予算"),
+        vec![a.clone()],
+        "B は録音中なので、古い知らせが届いても出さない"
+    );
     crate::companion::recording_stopped(app.handle(), &b);
     wait_for("予算", both);
 }
@@ -751,7 +935,9 @@ fn normalize(value: &Value) -> Value {
                 .collect();
             Value::Array(kinds.into_values().collect())
         }
-        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), normalize(v))).collect()),
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), normalize(v))).collect())
+        }
         other => other.clone(),
     }
 }
@@ -777,7 +963,10 @@ impl MethodSamples {
         let mut lines = self.values.clone();
         lines.sort();
         if let Some(items) = &self.array_items {
-            lines.push(format!("[{}]", items.iter().cloned().collect::<Vec<_>>().join(",")));
+            lines.push(format!(
+                "[{}]",
+                items.iter().cloned().collect::<Vec<_>>().join(",")
+            ));
         }
         lines
     }
@@ -803,7 +992,10 @@ impl Samples {
     /// 引数の並びを足す（並びなので、順番と個数はそのまま残す）。
     fn add_arguments(&mut self, method: &str, arguments: &[Value]) {
         let tuple = Value::Array(arguments.iter().map(normalize).collect());
-        self.0.entry(method.to_string()).or_default().add_value(tuple.to_string());
+        self.0
+            .entry(method.to_string())
+            .or_default()
+            .add_value(tuple.to_string());
     }
 }
 
@@ -828,7 +1020,9 @@ fn samples_keep_only_what_the_type_check_needs() {
         })
     );
     assert_eq!(
-        normalize(&json!([{ "speaker": "them", "id": 3 }, { "speaker": "me", "id": 1 }, { "speaker": "me", "id": 2 }])),
+        normalize(
+            &json!([{ "speaker": "them", "id": 3 }, { "speaker": "me", "id": 1 }, { "speaker": "me", "id": 2 }])
+        ),
         json!([{ "speaker": "me", "id": 0 }, { "speaker": "them", "id": 0 }]),
         "配列は要素の形の種類だけ（件数と順番によらない）"
     );
@@ -837,11 +1031,18 @@ fn samples_keep_only_what_the_type_check_needs() {
     samples.add("getNote", &json!({ "id": "あ", "n": 1 }));
     samples.add("getNote", &json!({ "id": "い", "n": 2 }));
     samples.add("getNote", &json!({ "id": null, "n": 2 }));
-    assert_eq!(samples.0["getNote"].lines().len(), 2, "同じ形の見本は 1 つにまとめる");
+    assert_eq!(
+        samples.0["getNote"].lines().len(),
+        2,
+        "同じ形の見本は 1 つにまとめる"
+    );
 
     samples.add("listSegments", &json!([]));
     samples.add("listSegments", &json!([{ "speaker": "me" }]));
-    samples.add("listSegments", &json!([{ "speaker": "them" }, { "speaker": "me" }]));
+    samples.add(
+        "listSegments",
+        &json!([{ "speaker": "them" }, { "speaker": "me" }]),
+    );
     assert_eq!(
         samples.0["listSegments"].lines(),
         [r#"[{"speaker":"me"},{"speaker":"them"}]"#],

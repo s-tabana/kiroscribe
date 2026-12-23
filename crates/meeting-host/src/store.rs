@@ -215,11 +215,17 @@ pub(crate) fn remove_marked_temps(dir: &Path) -> Result<(), HostError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(failed_op("removeTemp", "一時ファイルを消せませんでした", err)),
+        Err(err) => {
+            return Err(failed_op(
+                "removeTemp",
+                "一時ファイルを消せませんでした",
+                err,
+            ))
+        }
     };
     for entry in entries {
-        let entry = entry
-            .map_err(|err| failed_op("removeTemp", "一時ファイルを消せませんでした", err))?;
+        let entry =
+            entry.map_err(|err| failed_op("removeTemp", "一時ファイルを消せませんでした", err))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(".kiroscribe-") {

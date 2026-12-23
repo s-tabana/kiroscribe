@@ -635,6 +635,8 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                   settings={settings}
                   onCompanionChange={(value) => update("companion", value)}
                   onNotesChange={(value) => update("companionNotes", value)}
+                  onBrowserChange={(value) => update("companionBrowser", value)}
+                  onBrowserProfilesChange={(value) => update("browserProfiles", value)}
                   onError={(text) => setMessage({ kind: "error", text })}
                   modelSelect={
                     <ModelSelect
@@ -894,7 +896,7 @@ function DebugLogSave() {
           "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）です。" +
           DEBUG_LOG_EXIT_DETAILS +
           "ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-          "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
+          "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
           "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。" +
           "録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。" +
           "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"}
@@ -915,7 +917,7 @@ export const DEBUG_LOG_SUBMIT_CONFIRM =
   "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n" +
   DEBUG_LOG_EXIT_DETAILS + "\n" +
   "ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-  "システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
+  "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
   "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other\n" +
   "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ\n" +
   "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n\n" +

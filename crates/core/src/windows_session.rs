@@ -257,7 +257,12 @@ mod win {
             let mut prev_data: usize = 0;
             // SAFETY: 既存の登録がある場合だけ `prev_data` に古いエントリのポインタを受け取る。
             let had_prev = unsafe {
-                GetWindowSubclass(hwnd_ptr, Some(session_end_proc), SUBCLASS_ID, &mut prev_data)
+                GetWindowSubclass(
+                    hwnd_ptr,
+                    Some(session_end_proc),
+                    SUBCLASS_ID,
+                    &mut prev_data,
+                )
             } != 0;
 
             let raw = Box::into_raw(Box::new(SubclassEntry(Arc::clone(&watcher))));
@@ -300,7 +305,10 @@ mod win {
     /// メインスレッド上の `tao` イベントループ用隠しウィンドウおよびメインウィンドウに
     /// セッション終了通知の監視サブクラスをまとめて登録する。
     /// 登録に成功したウィンドウの件数を返す。
-    pub fn install_session_end_watchers_for_thread<F>(main_hwnd: Option<isize>, on_event: F) -> usize
+    pub fn install_session_end_watchers_for_thread<F>(
+        main_hwnd: Option<isize>,
+        on_event: F,
+    ) -> usize
     where
         F: Fn(SessionEndPhase, SessionEndFlags) + Send + Sync + 'static,
     {
@@ -490,7 +498,10 @@ mod tests {
     // [LOG-013]
     #[test]
     fn normalize_target_hwnds_removes_zero_and_duplicates() {
-        assert_eq!(normalize_target_hwnds([0, 10, 20, 10, 0, 30]), vec![10, 20, 30]);
+        assert_eq!(
+            normalize_target_hwnds([0, 10, 20, 10, 0, 30]),
+            vec![10, 20, 30]
+        );
         assert!(normalize_target_hwnds([0, 0]).is_empty());
     }
 
@@ -507,4 +518,3 @@ mod tests {
         );
     }
 }
-

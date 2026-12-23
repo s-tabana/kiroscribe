@@ -166,7 +166,11 @@ pub fn active_tabs(view: &BrowserView, at_ms: i64) -> Vec<ActiveTab> {
             continue;
         };
         for tab in &process.tabs {
-            let mic_count: u64 = tab.frames.iter().map(|frame| effective_mic(frame, at_ms)).sum();
+            let mic_count: u64 = tab
+                .frames
+                .iter()
+                .map(|frame| effective_mic(frame, at_ms))
+                .sum();
             if mic_count < 1 {
                 continue;
             }
@@ -184,18 +188,12 @@ pub fn active_tabs(view: &BrowserView, at_ms: i64) -> Vec<ActiveTab> {
         }
     }
     tabs.sort_by(|left, right| {
-        (
-            left.exe.as_str(),
-            left.pid,
-            left.started_ms,
-            left.tab_id,
-        )
-            .cmp(&(
-                right.exe.as_str(),
-                right.pid,
-                right.started_ms,
-                right.tab_id,
-            ))
+        (left.exe.as_str(), left.pid, left.started_ms, left.tab_id).cmp(&(
+            right.exe.as_str(),
+            right.pid,
+            right.started_ms,
+            right.tab_id,
+        ))
     });
     tabs
 }
@@ -421,8 +419,14 @@ struct ParsedLine {
 }
 
 enum ParsedMessage {
-    Hello { version: String },
-    PageStart { tab_id: u64, frame_id: u64, host: String },
+    Hello {
+        version: String,
+    },
+    PageStart {
+        tab_id: u64,
+        frame_id: u64,
+        host: String,
+    },
     Mics {
         tab_id: u64,
         frame_id: u64,
@@ -430,8 +434,12 @@ enum ParsedMessage {
         mic_count: u64,
         connection_count: u64,
     },
-    TabLeft { tab_id: u64 },
-    TabClosed { tab_id: u64 },
+    TabLeft {
+        tab_id: u64,
+    },
+    TabClosed {
+        tab_id: u64,
+    },
 }
 
 impl BrowserSignals {
@@ -665,7 +673,14 @@ fn parse_message(value: &Value) -> Option<ParsedMessage> {
         "mics" => {
             exact_keys(
                 object,
-                &["kind", "tabId", "frameId", "host", "micCount", "connectionCount"],
+                &[
+                    "kind",
+                    "tabId",
+                    "frameId",
+                    "host",
+                    "micCount",
+                    "connectionCount",
+                ],
             )?;
             Some(ParsedMessage::Mics {
                 tab_id: id(object, "tabId")?,
@@ -835,7 +850,9 @@ impl BrowserSignalWatcher {
             self.apply_chunk(&chunk.text, time(), running, false);
             return Ok(());
         }
-        let rotated = self.identity.is_some_and(|old| old != id || len < self.offset);
+        let rotated = self
+            .identity
+            .is_some_and(|old| old != id || len < self.offset);
         if rotated {
             if let Some(old) = self.identity {
                 let previous = self.dir.join(ROTATED_FILE);
@@ -980,7 +997,8 @@ mod windows_processes {
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1018,7 +1036,11 @@ mod windows_processes {
             let Some(started_ms) = started_ms(pid) else {
                 continue;
             };
-            found.push(RunningProcess { exe, pid, started_ms });
+            found.push(RunningProcess {
+                exe,
+                pid,
+                started_ms,
+            });
         }
         found
     }
@@ -1064,7 +1086,14 @@ mod windows_processes {
             let mut exit_time = FILETIME::default();
             let mut kernel = FILETIME::default();
             let mut user = FILETIME::default();
-            if GetProcessTimes(opened.0, &mut created, &mut exit_time, &mut kernel, &mut user) == 0 {
+            if GetProcessTimes(
+                opened.0,
+                &mut created,
+                &mut exit_time,
+                &mut kernel,
+                &mut user,
+            ) == 0
+            {
                 return None;
             }
             let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
@@ -1147,7 +1176,10 @@ mod tests {
             r#"{"kind":"page-start","tabId":3,"frameId":0,"host":"meet.google.com"}"#,
         );
         apply(&mut signals, &reload, now, false);
-        assert!(meet(&signals, now).is_empty(), "最上位のフレームの再読み込みで消す");
+        assert!(
+            meet(&signals, now).is_empty(),
+            "最上位のフレームの再読み込みで消す"
+        );
 
         apply(&mut signals, &preview, now, false);
         let left = line(
@@ -1155,7 +1187,10 @@ mod tests {
             r#"{"kind":"tab-left","tabId":3,"host":"meet.google.com"}"#,
         );
         apply(&mut signals, &left, now, false);
-        assert!(meet(&signals, now).is_empty(), "タブが対象のサイトから移ったら消す");
+        assert!(
+            meet(&signals, now).is_empty(),
+            "タブが対象のサイトから移ったら消す"
+        );
 
         apply(&mut signals, &preview, now, false);
         let closed = line(
@@ -1178,7 +1213,10 @@ mod tests {
             r#"{"kind":"mics","tabId":3,"frameId":0,"host":"meet.google.com","micCount":0,"connectionCount":0}"#,
         );
         apply(&mut signals, &zero, now, false);
-        assert!(meet(&signals, now).is_empty(), "マイクの合計が 0 なら候補にしない");
+        assert!(
+            meet(&signals, now).is_empty(),
+            "マイクの合計が 0 なら候補にしない"
+        );
     }
 
     // [MTG-047][LOG-005]
@@ -1248,9 +1286,7 @@ mod tests {
             "古い hello も戻す"
         );
         assert!(
-            from_startup
-                .view(&[])
-                .processes[0]
+            from_startup.view(&[]).processes[0]
                 .tabs
                 .iter()
                 .all(|tab| tab.tab_id != 1),
@@ -1259,7 +1295,10 @@ mod tests {
 
         let mut dead = BrowserSignals::default();
         dead.apply_line(body.lines().next().unwrap(), now, &[], true);
-        assert!(dead.view(&[]).processes.is_empty(), "動いていないプロセスは捨てる");
+        assert!(
+            dead.view(&[]).processes.is_empty(),
+            "動いていないプロセスは捨てる"
+        );
     }
 
     /// ファイルは続きから読み、回したファイルの残りを読んでから新しいファイルに移る。
@@ -1294,8 +1333,14 @@ mod tests {
         );
         std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
         let view = watcher.poll(now, &running);
-        let hosts: Vec<_> = active_tabs(&view, now).into_iter().map(|tab| tab.host).collect();
-        assert_eq!(hosts, vec!["meet.google.com".to_string(), "app.slack.com".to_string()]);
+        let hosts: Vec<_> = active_tabs(&view, now)
+            .into_iter()
+            .map(|tab| tab.host)
+            .collect();
+        assert_eq!(
+            hosts,
+            vec!["meet.google.com".to_string(), "app.slack.com".to_string()]
+        );
 
         let rotated = dir.join(ROTATED_FILE);
         std::fs::rename(&path, &rotated).unwrap();
@@ -1305,8 +1350,15 @@ mod tests {
         );
         std::fs::write(&path, format!("{third}\n")).unwrap();
         let view = watcher.poll(now, &running);
-        let hosts: Vec<_> = active_tabs(&view, now).into_iter().map(|tab| tab.tab_id).collect();
-        assert_eq!(hosts, vec![4, 5, 6], "回したファイルの残りと、新しいファイルの両方");
+        let hosts: Vec<_> = active_tabs(&view, now)
+            .into_iter()
+            .map(|tab| tab.tab_id)
+            .collect();
+        assert_eq!(
+            hosts,
+            vec![4, 5, 6],
+            "回したファイルの残りと、新しいファイルの両方"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1354,7 +1406,10 @@ mod tests {
             first.message,
             "Chrome の会議を検出するには、Kiroscribe の拡張機能を入れてください"
         );
-        assert!(notices.next(&["chrome.exe"], &empty, || true).is_none(), "1 回だけ");
+        assert!(
+            notices.next(&["chrome.exe"], &empty, || true).is_none(),
+            "1 回だけ"
+        );
         let zen = notices.next(&["ZEN.EXE"], &empty, || true).unwrap();
         assert_eq!(
             zen.message,

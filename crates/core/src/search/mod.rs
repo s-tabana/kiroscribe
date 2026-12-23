@@ -5,7 +5,9 @@
 //! - [`store`]: 索引の保存先（`search-index.db`）と検索
 //! - [`url`]: 文の中の URL の、送らない部分（クエリとフラグメント）
 //! - [`indexer`]: 索引を裏で作り、フォルダの変更を見張る
+//! - [`browser`]: Chrome と Edge の履歴とブックマーク
 
+pub mod browser;
 pub mod extract;
 #[cfg(test)]
 mod fault;
@@ -16,8 +18,11 @@ mod substring;
 pub mod url;
 pub mod walk;
 
-pub use indexer::{FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource, SearchFolder};
-pub use store::{Hit, SearchIndex, INDEX_FILE};
+pub use indexer::{
+    BrowserFailure, FolderStatus, IndexState, IndexStatus, Indexer, Intervals, NoteSource,
+    SearchFolder,
+};
+pub use store::{Hit, PageHit, PageKind, SearchIndex, INDEX_FILE};
 
 use std::ffi::OsStr;
 use std::path::{Component, Path};
@@ -30,7 +35,11 @@ const FOLDERS_KEY: &str = "companion.folders";
 
 /// フォルダのパスを比較するため、区切りを除いて要素に分ける。
 fn folder_parts(path: &str) -> Vec<&OsStr> {
-    Path::new(path).components().filter(|part| !matches!(part, Component::CurDir)).map(Component::as_os_str).collect()
+    Path::new(path)
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .map(Component::as_os_str)
+        .collect()
 }
 
 fn same_part(left: &OsStr, right: &OsStr) -> bool {
@@ -61,7 +70,11 @@ pub fn overlap<'a>(folders: &'a [SearchFolder], path: &str) -> Option<Overlap<'a
     let key = folder_parts(path);
     folders.iter().find_map(|folder| {
         let other = folder_parts(&folder.path);
-        if !key.iter().zip(&other).all(|(left, right)| same_part(left, right)) {
+        if !key
+            .iter()
+            .zip(&other)
+            .all(|(left, right)| same_part(left, right))
+        {
             None
         } else if other.len() == key.len() {
             Some(Overlap::Same(folder))
@@ -95,8 +108,16 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         assert!(db.load_search_folders().unwrap().is_empty(), "初期値は空");
         let folders = vec![
-            SearchFolder { path: "C:\\共有資料".into(), no_content: false, place: None },
-            SearchFolder { path: "D:\\人事".into(), no_content: true, place: None },
+            SearchFolder {
+                path: "C:\\共有資料".into(),
+                no_content: false,
+                place: None,
+            },
+            SearchFolder {
+                path: "D:\\人事".into(),
+                no_content: true,
+                place: None,
+            },
         ];
         db.save_search_folders(&folders).unwrap();
         assert_eq!(db.load_search_folders().unwrap(), folders);
@@ -104,7 +125,10 @@ mod tests {
         db.set_value(FOLDERS_KEY, r#"[{"path":"C:\\x"}]"#).unwrap();
         assert!(!db.load_search_folders().unwrap()[0].no_content);
         // 設定（「設定を保存」で保存するもの）とは別に保存する
-        assert_eq!(db.load_settings().unwrap(), crate::settings::Settings::default());
+        assert_eq!(
+            db.load_settings().unwrap(),
+            crate::settings::Settings::default()
+        );
     }
 
     /// 足したときのフォルダの実体を保存し、読み直しても同じ。実体を記録する前の設定や、読めない値は、
@@ -120,16 +144,38 @@ mod tests {
         assert!(place.admits(&crate::search::walk::Root::open(&root).unwrap()));
 
         let db = Database::open_in_memory().unwrap();
-        db.save_search_folders(std::slice::from_ref(&registered)).unwrap();
+        db.save_search_folders(std::slice::from_ref(&registered))
+            .unwrap();
         assert_eq!(db.load_search_folders().unwrap(), [registered]);
 
-        db.set_value(FOLDERS_KEY, r#"[{"path":"/x","noContent":true}]"#).unwrap();
-        assert_eq!(db.load_search_folders().unwrap()[0].place, None, "実体を記録する前の設定");
-        db.set_value(FOLDERS_KEY, r#"[{"path":"/x","place":{"real":null,"volume":"x","file":"1"}}]"#).unwrap();
+        db.set_value(FOLDERS_KEY, r#"[{"path":"/x","noContent":true}]"#)
+            .unwrap();
+        assert_eq!(
+            db.load_search_folders().unwrap()[0].place,
+            None,
+            "実体を記録する前の設定"
+        );
+        db.set_value(
+            FOLDERS_KEY,
+            r#"[{"path":"/x","place":{"real":null,"volume":"x","file":"1"}}]"#,
+        )
+        .unwrap();
         let loaded = db.load_search_folders().unwrap();
-        assert_eq!((loaded[0].place.clone(), loaded[0].path.as_str()), (None, "/x"), "読めない値は、記録していないものとして読む");
-        db.set_value(FOLDERS_KEY, r#"[{"path":"/x","place":{"real":null,"volume":"1","file":"1","born":"5"}}]"#).unwrap();
-        assert_eq!(db.load_search_folders().unwrap()[0].place, None, "実際の場所を記録していない値は、選び直すまで読まない");
+        assert_eq!(
+            (loaded[0].place.clone(), loaded[0].path.as_str()),
+            (None, "/x"),
+            "読めない値は、記録していないものとして読む"
+        );
+        db.set_value(
+            FOLDERS_KEY,
+            r#"[{"path":"/x","place":{"real":null,"volume":"1","file":"1","born":"5"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            db.load_search_folders().unwrap()[0].place,
+            None,
+            "実際の場所を記録していない値は、選び直すまで読まない"
+        );
     }
 
     /// リンクのフォルダ・フォルダでないものは、足せない。
@@ -150,12 +196,35 @@ mod tests {
     // [IDX-001]
     #[test]
     fn overlapping_folders_are_detected() {
-        let folders = vec![SearchFolder { path: "/home/a/資料".into(), no_content: false, place: None }];
-        assert_eq!(overlap(&folders, "/home/a/資料"), Some(Overlap::Same(&folders[0])));
-        assert_eq!(overlap(&folders, "/home/a/資料/"), Some(Overlap::Same(&folders[0])), "末尾の区切り");
-        assert_eq!(overlap(&folders, "/home/a/資料/人事"), Some(Overlap::Nested(&folders[0])), "中のフォルダ");
-        assert_eq!(overlap(&folders, "/home/a"), Some(Overlap::Nested(&folders[0])), "含むフォルダ");
-        assert_eq!(overlap(&folders, "/home/a/資料2"), None, "名前の先頭が同じだけのフォルダ");
+        let folders = vec![SearchFolder {
+            path: "/home/a/資料".into(),
+            no_content: false,
+            place: None,
+        }];
+        assert_eq!(
+            overlap(&folders, "/home/a/資料"),
+            Some(Overlap::Same(&folders[0]))
+        );
+        assert_eq!(
+            overlap(&folders, "/home/a/資料/"),
+            Some(Overlap::Same(&folders[0])),
+            "末尾の区切り"
+        );
+        assert_eq!(
+            overlap(&folders, "/home/a/資料/人事"),
+            Some(Overlap::Nested(&folders[0])),
+            "中のフォルダ"
+        );
+        assert_eq!(
+            overlap(&folders, "/home/a"),
+            Some(Overlap::Nested(&folders[0])),
+            "含むフォルダ"
+        );
+        assert_eq!(
+            overlap(&folders, "/home/a/資料2"),
+            None,
+            "名前の先頭が同じだけのフォルダ"
+        );
         assert_eq!(overlap(&folders, "/home/b"), None);
         assert_eq!(overlap(&[], "/home/b"), None);
     }

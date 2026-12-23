@@ -72,10 +72,8 @@ jobs:
       - name: 変更行の抽出と計測の準備
         run: bash scripts/prepare-mutants.sh
       - name: ビルドに必要なパッケージのインストール
-        timeout-minutes: 5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev pkg-config
+        timeout-minutes: 20
+        run: bash scripts/apt-install.sh libasound2-dev libssl-dev pkg-config
       - name: 変異テストと結果の集計
         env:
           SHARD: ${{ matrix.shard }}

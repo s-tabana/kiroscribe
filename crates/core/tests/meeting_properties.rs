@@ -5,7 +5,7 @@
 //! - 失敗時の再現用ファイル（`*.proptest-regressions`）はリポジトリに含めて管理する運用とし、
 //!   テストファイルと同じ場所に書き出す設定（`FileFailurePersistence::WithSource`）を使う。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,18 +13,19 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use kiroscribe_core::browser_signals::{
-    active_tabs, extension_connected, is_target_host, safe_host, BrowserFrameSnap, BrowserProcessSnap,
-    BrowserSignalWatcher, BrowserSignals, BrowserTabSnap, BrowserView, ExtensionNotices,
-    RunningProcess, NOTICE_BROWSERS, STALE_MS,
+    active_tabs, extension_connected, is_target_host, safe_host, BrowserFrameSnap,
+    BrowserProcessSnap, BrowserSignalWatcher, BrowserSignals, BrowserTabSnap, BrowserView,
+    ExtensionNotices, RunningProcess, NOTICE_BROWSERS, STALE_MS,
 };
 use kiroscribe_core::meeting_record::{
-    event_name, load_record, replay, MeetingRecorder, ReplayError, CAPACITY, POLL_MS,
+    event_name, load_record, replay, MeetingRecord, MeetingRecorder, RecordedSignals, ReplayError,
+    CAPACITY, POLL_MS,
 };
 use kiroscribe_core::meetings::{
     choose_candidate, detect, diagnose, meeting_candidates, same_service_continues,
-    slack_exe_capture_active, still_active, CaptureSignal, CaptureSnap, MeetingApp,
-    MeetingEvent, MeetingTracker, MicUser, Observation, Phase, SignalSource, CAPTURE_HOLD_MS,
-    CAPTURE_ONLY_END_GRACE_MS, DEFAULT_END_GRACE_MS,
+    slack_exe_capture_active, still_active, CaptureSignal, CaptureSnap, Detection, MeetingApp,
+    MeetingCandidate, MeetingEvent, MeetingIdentity, MeetingTracker, MicUser, Observation, Phase,
+    SignalSource, CAPTURE_HOLD_MS, CAPTURE_ONLY_END_GRACE_MS, DEFAULT_END_GRACE_MS,
 };
 use kiroscribe_core::mic_store::{capture_report, CaptureSample};
 use kiroscribe_core::slack_log::{
@@ -107,7 +108,10 @@ fn arb_mic_id() -> impl Strategy<Value = String> {
         Just("com.tinyspeck.slackdesktop_8yrtsj140pw4g".to_string()),
         Just(r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\Zoom.exe".to_string()),
         Just(r"C:\Users\SampleUser\AppData\Roaming\Zoom\bin\CptHost.exe".to_string()),
-        Just(r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe".to_string()),
+        Just(
+            r"C:\Program Files\WindowsApps\MSTeams_25000.1.0.0_x64__8wekyb3d8bbwe\ms-teams.exe"
+                .to_string()
+        ),
         Just("ms-teams_modulehost.exe".to_string()),
         Just("MSTeams_8wekyb3d8bbwe".to_string()),
         Just("MicrosoftTeams_8wekyb3d8bbwe".to_string()),
@@ -119,7 +123,10 @@ fn arb_mic_id() -> impl Strategy<Value = String> {
         Just(r"C:\Program Files\Zen Browser\zen.exe".to_string()),
         Just(OWN_EXE_PATH.to_string()),
         Just(r"C:\Users\SampleUser\AppData\Local\slack\Update.exe".to_string()),
-        Just(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe".to_string()),
+        Just(
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"
+                .to_string()
+        ),
         Just(r"C:\Users\SampleUser\Apps\SampleRecorder\recorder.exe".to_string()),
     ]
 }
@@ -424,9 +431,8 @@ fn arb_step_blueprint() -> impl Strategy<Value = StepBlueprint> {
 /// 現実的な会議シナリオ（開始・継続・途切れ・切替・終了）を多く含む入力列を作る。
 fn arb_step_sequence() -> impl Strategy<Value = Vec<StepBlueprint>> {
     // 同じ観測を数回繰り返す塊を混ぜ、開始確定（4 秒以上）と終了猶予を十分に踏ませる。
-    let burst = (arb_step_blueprint(), 1usize..5).prop_map(|(step, repeat)| {
-        std::iter::repeat_n(step, repeat).collect::<Vec<_>>()
-    });
+    let burst = (arb_step_blueprint(), 1usize..5)
+        .prop_map(|(step, repeat)| std::iter::repeat_n(step, repeat).collect::<Vec<_>>());
     proptest::collection::vec(burst, 1..15)
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
@@ -448,6 +454,50 @@ fn format_rfc3339(unix_ms: i64) -> String {
 // =============================================================================
 // 1. 会議ライフサイクル不変条件と決定性
 // =============================================================================
+
+/// MTG-006: デスクトップの会議アプリ、ブラウザの会議、録音セッションだけのデスクトップの順に選ぶ。
+/// 同じ順位の中は、候補の並びの先頭を選ぶ。
+fn spec_chosen(candidates: &[MeetingCandidate]) -> Option<MeetingCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|c| match (c.identity, c.source) {
+            (MeetingIdentity::Desktop(_), SignalSource::Capture) => 2,
+            (MeetingIdentity::Desktop(_), _) => 0,
+            (MeetingIdentity::Tab(_), _) => 1,
+        })
+}
+
+/// MTG-006・MTG-064: 候補から、いま検出している会議を決める。
+/// 同じサービスに録音セッション以外の候補が無いときだけ、録音セッションだけを根拠にした会議とする。
+fn spec_detection(candidates: &[MeetingCandidate]) -> Option<Detection> {
+    let chosen = spec_chosen(candidates)?;
+    let tab = match chosen.identity {
+        MeetingIdentity::Tab(tab) => Some(tab),
+        MeetingIdentity::Desktop(_) => None,
+    };
+    let capture_only = chosen.source == SignalSource::Capture
+        && !candidates
+            .iter()
+            .any(|c| c.service == chosen.service && c.source != SignalSource::Capture);
+    Some(Detection {
+        app: chosen.service,
+        via_browser: tab.is_some(),
+        tab,
+        capture_only,
+    })
+}
+
+/// MTG-041: 始まった会議自身の候補。
+/// ブラウザの会議はそのタブの候補、デスクトップの会議はそのアプリの候補とする。
+/// 識別が同じでも、サービスが違う候補は含めない。
+fn spec_is_own_candidate(meeting: &Detection, candidate: &MeetingCandidate) -> bool {
+    let same_identity = match candidate.identity {
+        MeetingIdentity::Tab(tab) => meeting.tab == Some(tab),
+        MeetingIdentity::Desktop(app) => meeting.tab.is_none() && app == meeting.app,
+    };
+    same_identity && candidate.service == meeting.app
+}
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0101))]
@@ -495,7 +545,27 @@ proptest! {
 
             let judged = tracker.judged(&obs);
             let candidates = meeting_candidates(judged.as_ref(), own);
-            let detected = detect(judged.as_ref(), own);
+            let detected = spec_detection(&candidates);
+            prop_assert_eq!(detect(judged.as_ref(), own), detected);
+
+            // MTG-041: 進行中の会議は、自身の候補がある間と、
+            // MTG-006 で選んだ候補が同じサービスである間、続いているとみなす。
+            let continuing = prev_active.is_some_and(|prev| {
+                let own_candidate = candidates.iter().any(|c| spec_is_own_candidate(&prev, c));
+                let chosen_same_service =
+                    spec_chosen(&candidates).is_some_and(|c| c.service == prev.app);
+                own_candidate || chosen_same_service
+            });
+            if let Some(prev) = prev_active {
+                let own_candidate = candidates.iter().any(|c| spec_is_own_candidate(&prev, c));
+                prop_assert_eq!(still_active(judged.as_ref(), &prev, own), own_candidate);
+                // ブラウザの会議を自身のタブの候補で続ける判定は、still_active が受け持つ。
+                prop_assert_eq!(
+                    same_service_continues(&prev, &candidates),
+                    (!prev.via_browser && own_candidate)
+                        || spec_chosen(&candidates).is_some_and(|c| c.service == prev.app)
+                );
+            }
 
             match event {
                 Some(MeetingEvent::Started { app, capture_only }) => {
@@ -539,10 +609,6 @@ proptest! {
                     let prev = prev_active.expect("開始前に Ended が出た");
                     prop_assert_eq!(prev.app, app);
                     prop_assert!(tracker.active().is_none(), "Ended 後に active が残っている");
-
-                    let continuing = still_active(judged.as_ref(), &prev, own)
-                        || same_service_continues(&prev, &candidates)
-                        || detected.is_some_and(|d| d.app == prev.app);
 
                     if continuing {
                         // 継続根拠がある間に終了してよいのは、未録音の capture_only 会議が
@@ -593,9 +659,13 @@ proptest! {
                 None => {
                     prop_assert_eq!(tracker.active(), prev_active);
                     if let Some(prev) = prev_active {
-                        let continuing = still_active(judged.as_ref(), &prev, own)
-                            || same_service_continues(&prev, &candidates)
-                            || detected.is_some_and(|d| d.app == prev.app);
+                        // MTG-008・MTG-041: 続いている回は進行中、続きでない回は終了の猶予の間になる。
+                        let expected_phase = if continuing {
+                            Phase::Active(prev.app)
+                        } else {
+                            Phase::Fading(prev.app)
+                        };
+                        prop_assert_eq!(tracker.phase(), expected_phase);
                         if continuing {
                             if let Some((_, co, last_seen)) = &mut active_state {
                                 *last_seen = now_ms;
@@ -620,6 +690,20 @@ proptest! {
                                 },
                                 _ => preempt_candidate_since = None,
                             }
+                            // MTG-008・MTG-010: 猶予か切替の条件に達した回は、終了していなければならない。
+                            let (_, co, last_seen) = active_state.expect("進行中状態がある");
+                            let grace = if co && prev_rec == Some(prev.app) {
+                                SPEC_CAPTURE_ONLY_END_GRACE_MS
+                            } else {
+                                SPEC_DEFAULT_END_GRACE_MS
+                            };
+                            prop_assert!(
+                                now_ms - last_seen < grace,
+                                "猶予({grace}ms)を過ぎても終了しない: elapsed={}ms",
+                                now_ms - last_seen
+                            );
+                            prop_assert!(!preempt_candidate_since
+                                .is_some_and(|(_, since)| now_ms - since >= SPEC_START_CONFIRM_MS));
                         }
                     } else {
                         match detected {
@@ -1146,7 +1230,12 @@ enum SlackLogAction {
     Leave,
     HuddleState(&'static str),
     Noise,
-    Rotate,
+    Rotate {
+        /// ファイルが無い間の調査の回数（0〜3）。
+        missing_polls: usize,
+        /// 2 回目と 3 回目の調査の、1 回目からの経過時間（20 秒未満）。
+        later_ms: [i64; 2],
+    },
     Poll {
         dt_ms: i64,
         slack_capture_active: bool,
@@ -1171,13 +1260,24 @@ fn arb_slack_poll(
         any::<bool>(),
         timing,
     )
-        .prop_map(|(dt_ms, slack_capture_active, slack_start_timing)| {
-            SlackLogAction::Poll {
+        .prop_map(
+            |(dt_ms, slack_capture_active, slack_start_timing)| SlackLogAction::Poll {
                 dt_ms,
                 slack_capture_active,
                 slack_start_timing,
-            }
-        })
+            },
+        )
+}
+
+fn arb_slack_rotate() -> impl Strategy<Value = SlackLogAction> {
+    let later = || prop_oneof![4 => 0i64..20_000, 1 => Just(19_999i64)];
+    (0usize..=3, [later(), later()]).prop_map(|(missing_polls, mut later_ms)| {
+        later_ms.sort_unstable();
+        SlackLogAction::Rotate {
+            missing_polls,
+            later_ms,
+        }
+    })
 }
 
 fn arb_slack_action() -> impl Strategy<Value = SlackLogAction> {
@@ -1194,7 +1294,7 @@ fn arb_slack_action() -> impl Strategy<Value = SlackLogAction> {
         ]
         .prop_map(SlackLogAction::HuddleState),
         1 => Just(SlackLogAction::Noise),
-        2 => Just(SlackLogAction::Rotate),
+        2 => arb_slack_rotate(),
         4 => arb_slack_poll(arb_slack_start_timing()),
     ]
 }
@@ -1217,11 +1317,21 @@ fn arb_slack_actions() -> impl Strategy<Value = Vec<SlackLogAction>> {
                 poll,
             ]
         }),
-        1 => arb_slack_poll(Just(SlackStartTiming::BeforeJoin)).prop_map(|poll| {
+        1 => (arb_slack_poll(Just(SlackStartTiming::BeforeJoin)), arb_slack_rotate()).prop_map(|(poll, rotate)| {
             vec![
                 SlackLogAction::Join,
                 SlackLogAction::HuddleState("STARTED"),
-                SlackLogAction::Rotate,
+                rotate,
+                poll,
+            ]
+        }),
+        // 参加中を読んだ後に、ログが回る場合。
+        1 => (arb_slack_poll(Just(SlackStartTiming::BeforeJoin)), arb_slack_rotate()).prop_map(|(poll, rotate)| {
+            vec![
+                SlackLogAction::Join,
+                SlackLogAction::HuddleState("STARTED"),
+                poll.clone(),
+                rotate,
                 poll,
             ]
         }),
@@ -1233,9 +1343,95 @@ fn arb_slack_actions() -> impl Strategy<Value = Vec<SlackLogAction>> {
                 poll,
             ]
         }),
+        // 参加中が開始の確定まで続いた後に、録音セッションが Active のまま退出する場合。
+        2 => Just({
+            let poll = |dt_ms| SlackLogAction::Poll {
+                dt_ms,
+                slack_capture_active: true,
+                slack_start_timing: SlackStartTiming::BeforeJoin,
+            };
+            vec![
+                SlackLogAction::Join,
+                poll(2_000),
+                poll(5_000),
+                SlackLogAction::Leave,
+                poll(2_000),
+            ]
+        }),
     ];
     proptest::collection::vec(chunk, 1..14)
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
+}
+
+/// MTG-050 の退出の行の扱いを決めるための、テスト側の参加中の履歴。
+struct SpecParticipation {
+    /// 参加中が続き始めた調査の時刻。
+    since_ms: Option<i64>,
+    /// 参加中が開始の確定（4 秒。MTG-007）まで続いた。
+    confirmed: bool,
+    /// 退出の行の後も、参加の行の候補を残している。
+    retained: bool,
+    /// 前の調査の後に、まだ読まれていない退出の行がある。
+    unread_leave: bool,
+    /// 前の調査で `huddleState` が未取得だった。
+    state_was_unknown: bool,
+}
+
+impl SpecParticipation {
+    fn new() -> Self {
+        Self {
+            since_ms: None,
+            confirmed: false,
+            retained: false,
+            unread_leave: false,
+            state_was_unknown: true,
+        }
+    }
+
+    /// 参加の行と `STARTED` 以外の状態の行の後は、退出の行の後に候補を残さない。
+    fn end_retention(&mut self) {
+        self.retained = false;
+        self.unread_leave = false;
+    }
+
+    /// ログを読んだ調査。MTG-050: `huddleState` が未取得で、参加中が 4 秒続いていた場合に限り、
+    /// 退出の行の後も、録音セッションが Active の間は候補を残す。
+    /// 状態を取得できた場合、録音セッションが Active でない場合、Slack が終了した場合は残さない。
+    fn read(&mut self, state_unknown: bool, capture_active: bool, running: bool) {
+        if std::mem::take(&mut self.unread_leave) {
+            self.retained = self.confirmed && self.state_was_unknown;
+        }
+        self.retained &= state_unknown && capture_active && running;
+        self.state_was_unknown = state_unknown;
+    }
+
+    /// 調査の結果の参加中かどうかを、続いた時間に反映する。
+    fn observe(&mut self, now_ms: i64, in_huddle: bool) {
+        if in_huddle {
+            let since = *self.since_ms.get_or_insert(now_ms);
+            self.confirmed |= now_ms - since >= SPEC_START_CONFIRM_MS;
+        } else {
+            self.since_ms = None;
+            self.confirmed = false;
+        }
+    }
+}
+
+/// MTG-050: 参加中かどうか。参加の行より前から slack.exe が動いていない場合は参加中にしない。
+/// 参加の行は `huddleState` が `STARTED`、未取得なら録音セッションが Active の場合、
+/// 退出の行は両方がそろう場合に参加中とする。
+fn spec_in_huddle(
+    room: Option<SlackLineKind>,
+    state: Option<&str>,
+    running: bool,
+    capture_active: bool,
+) -> bool {
+    running
+        && match room {
+            Some(SlackLineKind::Join) => state.map_or(capture_active, |s| s == "STARTED"),
+            Some(SlackLineKind::Leave) => state == Some("STARTED") && capture_active,
+            _ => false,
+        }
 }
 
 fn roaming_slack_log_dir(app_data: &Path) -> PathBuf {
@@ -1293,9 +1489,13 @@ proptest! {
         let mut watcher = SlackWatcher::with_roots(&local, &roaming);
         let mut now_ms = BASE_UNIX_MS;
         // 起動直後の初期キャッチアップを済ませた状態から、稼働中の追記・ローテーションを流す。
-        let _ = watcher.poll_with_processes(
+        let initial = watcher.poll_with_processes(
             now_ms, false, &both_installs(Some(BASE_UNIX_MS - 60_000), other_started_ms), false,
         );
+        // 直近の調査の、slack.exe の起動時刻・録音セッションの状態・結果。
+        let mut held = (Some(BASE_UNIX_MS - 60_000), false, initial.view);
+        let mut participation = SpecParticipation::new();
+        let mut held_in_huddle = false;
         let mut last_join_ms: Option<i64> = None;
         let mut last_room: Option<SlackLineKind> = None;
         let mut last_huddle_state: Option<(&'static str, i64)> = None;
@@ -1323,6 +1523,7 @@ proptest! {
                     );
                     last_join_ms = Some(now_ms);
                     last_room = Some(SlackLineKind::Join);
+                    participation.end_retention();
                 }
                 SlackLogAction::Leave => {
                     now_ms += 1_000;
@@ -1332,6 +1533,7 @@ proptest! {
                         &format!("{stamp} info: [HUDDLES] ({SYNTH_TEAM_ID}) sh_room_leave, channelId: {SYNTH_CHANNEL_ID}, participants: 0"),
                     );
                     last_room = Some(SlackLineKind::Leave);
+                    participation.unread_leave = true;
                 }
                 SlackLogAction::HuddleState(state) => {
                     now_ms += 1_000;
@@ -1341,16 +1543,33 @@ proptest! {
                         &format!("{stamp} info: [HUDDLES] updateActiveHuddleReference huddleState {state}, substate {SYNTH_SECRET_TEXT}"),
                     );
                     last_huddle_state = Some((state, now_ms));
+                    if state != "STARTED" {
+                        participation.end_retention();
+                    }
                 }
                 SlackLogAction::Noise => {
                     now_ms += 500;
                     let stamp = format_slack_stamp(now_ms);
                     append_line(&log_path, &format!("{stamp} info: [OTHER] {SYNTH_SECRET_TEXT} {SYNTH_TEAM_ID}"));
                 }
-                SlackLogAction::Rotate => {
+                SlackLogAction::Rotate { missing_polls, later_ms } => {
                     if rotations == 0 {
                         let _ = fs::remove_file(&rotated_path);
                         fs::rename(&log_path, &rotated_path).unwrap();
+                        // MTG-051: ファイルが無い間が 20 秒未満なら、直前の参加状態を保ち、
+                        // マイクの使用での判定へ切り替えない。
+                        let first_missing_ms = now_ms + SPEC_POLL_MS;
+                        let elapsed_ms = [0, later_ms[0], later_ms[1]];
+                        for elapsed in elapsed_ms.into_iter().take(missing_polls) {
+                            now_ms = first_missing_ms + elapsed;
+                            let (started_ms, capture_active, ref view) = held;
+                            let update = watcher.poll_with_processes(
+                                now_ms, false, &both_installs(started_ms, other_started_ms), capture_active,
+                            );
+                            prop_assert_eq!(&update.view, view);
+                            prop_assert_eq!(update.switched_to_microphone, None);
+                            participation.observe(now_ms, held_in_huddle);
+                        }
                         fs::write(&log_path, "").unwrap();
                         rotations += 1;
                     }
@@ -1393,6 +1612,7 @@ proptest! {
                         now_ms, false, &both_installs(started_ms, other_started_ms), slack_capture_active,
                     );
                     prop_assert_eq!(&other_restarted.view, view);
+                    held = (started_ms, slack_capture_active, view.clone());
 
                     // MTG-053: チーム ID・チャンネル ID・本文は SlackView に残らない。
                     let debug_text = format!("{view:?}");
@@ -1412,62 +1632,85 @@ proptest! {
                     // MTG-050: 参加の行が無い、または参加より前から動く slack.exe が無ければ参加中にしない。
                     let running_before = last_join_ms
                         .is_some_and(|join_ms| started_ms.is_some_and(|s| s < join_ms));
+                    participation.read(
+                        effective_huddle_state.is_none(),
+                        slack_capture_active,
+                        running_before,
+                    );
+                    // MTG-050: 退出の行の後も候補を残す間は、参加の行と同じに判定する。
+                    let shown_room = if participation.retained {
+                        Some(SlackLineKind::Join)
+                    } else {
+                        last_room
+                    };
+                    let expected = spec_in_huddle(
+                        shown_room,
+                        effective_huddle_state,
+                        running_before,
+                        slack_capture_active,
+                    );
+                    participation.observe(now_ms, expected);
+                    held_in_huddle = expected;
                     if last_join_ms.is_none() || !running_before {
                         prop_assert!(!view.in_huddle_with_capture(true));
                         prop_assert!(!view.in_huddle_with_capture(false));
                     } else {
-                        match last_room {
-                            Some(SlackLineKind::Leave) => {
-                                // 退出の行の扱い（MTG-050）: huddleState が STARTED かつ録音セッションが Active の間だけ残す。
-                                let expected =
-                                    effective_huddle_state == Some("STARTED") && slack_capture_active;
-                                prop_assert_eq!(view.in_huddle_with_capture(slack_capture_active), expected);
+                        prop_assert_eq!(view.in_huddle_with_capture(slack_capture_active), expected);
+                        if shown_room == Some(SlackLineKind::Join) {
+                            // Slack の信号だけを 4 秒間観測し、会議の開始も確かめる。
+                            let mut tracker = MeetingTracker::default();
+                            let mut obs = Observation {
+                                slack: Some(view.clone()),
+                                capture: Some(CaptureSignal {
+                                    opened: true,
+                                    complete: true,
+                                    sessions: vec![CaptureSnap {
+                                        name: "slack.exe".into(),
+                                        state: if slack_capture_active { "active" } else { "inactive" }.into(),
+                                    }],
+                                }),
+                                ..Observation::default()
+                            };
+                            for elapsed in [0, SPEC_POLL_MS, SPEC_START_CONFIRM_MS] {
+                                obs.at_ms = now_ms + elapsed;
+                                let event = tracker.observe(&obs, None, obs.at_ms);
+                                let starts = expected && elapsed == SPEC_START_CONFIRM_MS;
+                                prop_assert_eq!(event, starts.then(|| MeetingEvent::started(MeetingApp::SlackHuddle)));
                             }
-                            Some(SlackLineKind::Join) => {
-                                let expected = match effective_huddle_state {
-                                    Some(state) => state == "STARTED",
-                                    None => slack_capture_active,
-                                };
-                                prop_assert_eq!(view.in_huddle_with_capture(slack_capture_active), expected);
-
-                                // Slack の信号だけを 4 秒間観測し、会議の開始も確かめる。
-                                let mut tracker = MeetingTracker::default();
-                                let mut obs = Observation {
-                                    slack: Some(view.clone()),
-                                    capture: Some(CaptureSignal {
-                                        opened: true,
-                                        complete: true,
-                                        sessions: vec![CaptureSnap {
-                                            name: "slack.exe".into(),
-                                            state: if slack_capture_active { "active" } else { "inactive" }.into(),
-                                        }],
-                                    }),
-                                    ..Observation::default()
-                                };
-                                for elapsed in [0, SPEC_POLL_MS, SPEC_START_CONFIRM_MS] {
-                                    obs.at_ms = now_ms + elapsed;
-                                    let event = tracker.observe(&obs, None, obs.at_ms);
-                                    let starts = expected && elapsed == SPEC_START_CONFIRM_MS;
-                                    prop_assert_eq!(event, starts.then(|| MeetingEvent::started(MeetingApp::SlackHuddle)));
-                                }
-                            }
-                            _ => prop_assert!(!view.in_huddle_with_capture(slack_capture_active)),
                         }
                     }
                 }
             }
         }
 
-        // 最終状態を同期してから再起動（新しい SlackWatcher）と常に一致することを確かめる（MTG-051）。
+        // 最終状態を同期してから、再起動（新しい SlackWatcher）した場合と比べる（MTG-050・MTG-051）。
         let processes = both_installs(last_poll_started, other_started_ms);
         let final_update = watcher.poll_with_processes(now_ms, false, &processes, last_poll_capture);
         let mut restarted = SlackWatcher::with_roots(local, roaming);
         let restarted_update =
             restarted.poll_with_processes(now_ms, false, &processes, last_poll_capture);
+        let final_state = match (last_huddle_state, last_poll_started) {
+            (Some((state, state_at)), Some(started)) if started < state_at => Some(state),
+            _ => None,
+        };
+        let running_before = last_join_ms
+            .is_some_and(|join_ms| last_poll_started.is_some_and(|s| s < join_ms));
+        participation.read(final_state.is_none(), last_poll_capture, running_before);
+        // MTG-050: 起動し直した場合は、最後の行が退出なら候補を残さない。
+        let expected_restarted =
+            spec_in_huddle(last_room, final_state, running_before, last_poll_capture);
+        // MTG-050: 読み続けた場合は、退出の行の後も候補を残すことがある。
+        let expected_live = participation.retained || expected_restarted;
+        prop_assert_eq!(
+            final_update.view.in_huddle_with_capture(last_poll_capture),
+            expected_live,
+            "継続読み取りのハドル判定が仕様と食い違った: live={:?}",
+            final_update.view
+        );
         prop_assert_eq!(
             restarted_update.view.in_huddle_with_capture(last_poll_capture),
-            final_update.view.in_huddle_with_capture(last_poll_capture),
-            "再起動後のハドル判定が継続読み取りと食い違った: restarted={:?}, live={:?}",
+            expected_restarted,
+            "再起動後のハドル判定が仕様と食い違った: restarted={:?}, live={:?}",
             restarted_update.view,
             final_update.view
         );
@@ -1579,11 +1822,28 @@ proptest! {
 
 #[derive(Debug, Clone)]
 enum BrowserEventOp {
-    Hello { version: &'static str },
-    PageStart { tab_id: u64, frame_id: u64, host: String },
-    Mics { tab_id: u64, frame_id: u64, host: String, mic_count: u64 },
-    TabLeft { tab_id: u64, host: String },
-    TabClosed { tab_id: u64, host: String },
+    Hello {
+        version: &'static str,
+    },
+    PageStart {
+        tab_id: u64,
+        frame_id: u64,
+        host: String,
+    },
+    Mics {
+        tab_id: u64,
+        frame_id: u64,
+        host: String,
+        mic_count: u64,
+    },
+    TabLeft {
+        tab_id: u64,
+        host: String,
+    },
+    TabClosed {
+        tab_id: u64,
+        host: String,
+    },
     Malformed,
 }
 
@@ -1614,7 +1874,11 @@ fn format_signal_line(
     let received_at = format_rfc3339(received_at_ms);
     let message = match op {
         BrowserEventOp::Hello { version } => json!({ "kind": "hello", "version": version }),
-        BrowserEventOp::PageStart { tab_id, frame_id, host } => json!({
+        BrowserEventOp::PageStart {
+            tab_id,
+            frame_id,
+            host,
+        } => json!({
             "kind": "page-start",
             "tabId": tab_id,
             "frameId": frame_id,
@@ -1657,6 +1921,105 @@ fn format_signal_line(
     .to_string()
 }
 
+/// MTG-046 の文から候補があるタブを決めるための、テスト側の通知の記録。
+#[derive(Default)]
+struct SpecBrowserTabs {
+    /// (実行ファイル名, プロセス ID, 起動時刻, タブ番号) ごとの、サイトとフレームごとの最後の通知。
+    tabs: BTreeMap<(String, u32, i64, u64), SpecTab>,
+}
+
+struct SpecTab {
+    host: String,
+    /// フレーム番号ごとの、マイクの数と通知を受け取った時刻。
+    frames: BTreeMap<u64, (u64, i64)>,
+}
+
+/// 候補があるタブの、実行ファイル名・プロセス ID・起動時刻・タブ番号・サイト・マイクの数。
+type TabRow = (String, u32, i64, u64, String, u64);
+
+impl SpecBrowserTabs {
+    fn apply(&mut self, at_ms: i64, exe: &str, pid: u32, started_ms: i64, op: &BrowserEventOp) {
+        let key = |tab_id: u64| (exe.to_string(), pid, started_ms, tab_id);
+        let new_tab = |host: &str| SpecTab {
+            host: host.to_string(),
+            frames: BTreeMap::new(),
+        };
+        match op {
+            // MTG-043・MTG-046: ページが始まったフレームのマイクの数は 0。
+            // 最上位のフレーム（番号 0）で始まり直したら、そのタブの候補を消す。
+            BrowserEventOp::PageStart {
+                tab_id,
+                frame_id,
+                host,
+            } => {
+                let tab = self
+                    .tabs
+                    .entry(key(*tab_id))
+                    .or_insert_with(|| new_tab(host));
+                if *frame_id == 0 {
+                    tab.frames.clear();
+                }
+                tab.frames.insert(*frame_id, (0, at_ms));
+            }
+            BrowserEventOp::Mics {
+                tab_id,
+                frame_id,
+                host,
+                mic_count,
+            } => {
+                let tab = self
+                    .tabs
+                    .entry(key(*tab_id))
+                    .or_insert_with(|| new_tab(host));
+                tab.frames.insert(*frame_id, (*mic_count, at_ms));
+            }
+            // MTG-046: 対象のサイトから移ったタブと、閉じたタブの候補を消す。
+            BrowserEventOp::TabLeft { tab_id, .. } | BrowserEventOp::TabClosed { tab_id, .. } => {
+                self.tabs.remove(&key(*tab_id));
+            }
+            BrowserEventOp::Hello { .. } | BrowserEventOp::Malformed => {}
+        }
+    }
+
+    /// MTG-046: 動いているプロセスのタブのうち、マイクの数の合計が 1 以上のもの。
+    /// 通知が 75 秒届かないフレームのマイクの数は 0 とする。
+    fn active(&self, at_ms: i64, running: &[RunningProcess]) -> Vec<TabRow> {
+        self.tabs
+            .iter()
+            .filter(|((_, pid, started_ms, _), _)| {
+                running
+                    .iter()
+                    .any(|p| p.pid == *pid && p.started_ms == *started_ms)
+            })
+            .filter_map(|((exe, pid, started_ms, tab_id), tab)| {
+                let mic_count: u64 = tab
+                    .frames
+                    .values()
+                    .filter(|(_, notified_at_ms)| at_ms - notified_at_ms <= SPEC_STALE_MS)
+                    .map(|(mic_count, _)| mic_count)
+                    .sum();
+                (mic_count >= 1).then(|| {
+                    (
+                        exe.clone(),
+                        *pid,
+                        *started_ms,
+                        *tab_id,
+                        tab.host.clone(),
+                        mic_count,
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+fn tab_rows(view: &BrowserView, at_ms: i64) -> Vec<TabRow> {
+    active_tabs(view, at_ms)
+        .into_iter()
+        .map(|t| (t.exe, t.pid, t.started_ms, t.tab_id, t.host, t.mic_count))
+        .collect()
+}
+
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0106))]
 
@@ -1685,6 +2048,7 @@ proptest! {
         let rotated_path = dir.path().join("signals.1.jsonl");
         let mut live_watcher = BrowserSignalWatcher::with_dir(dir.path());
         let mut direct_signals = BrowserSignals::default();
+        let mut spec_tabs = SpecBrowserTabs::default();
 
         let started_1_ms = kiroscribe_core::browser_signals::parse_time(BROWSER_STARTED_AT_1).unwrap();
         let started_2_ms = kiroscribe_core::browser_signals::parse_time(BROWSER_STARTED_AT_2).unwrap();
@@ -1718,6 +2082,9 @@ proptest! {
             let view = live_watcher.poll(now_ms, &both_running);
             let direct_view = direct_signals.view(&[]);
             prop_assert_eq!(active_tabs(&view, now_ms), active_tabs(&direct_view, now_ms));
+            let started_ms = kiroscribe_core::browser_signals::parse_time(started_at).unwrap();
+            spec_tabs.apply(now_ms, exe, *pid, started_ms, op);
+            prop_assert_eq!(tab_rows(&view, now_ms), spec_tabs.active(now_ms, &both_running));
         }
 
         // プロセス終了の反映と起動時復元（MTG-046・MTG-047）。
@@ -1731,6 +2098,10 @@ proptest! {
         let live_final = live_watcher.poll(now_ms, &final_running);
         let mut restarted_watcher = BrowserSignalWatcher::with_dir(dir.path());
         let restarted_final = restarted_watcher.poll(now_ms, &final_running);
+
+        // MTG-046: 終わったプロセスのタブは、候補から消える。
+        let expected_final = spec_tabs.active(now_ms, &final_running);
+        prop_assert_eq!(tab_rows(&live_final, now_ms), expected_final);
 
         // 起動復元は、直近 75 秒のアクティブタブと、時刻によらない hello 接続状態を復元する。
         prop_assert_eq!(
@@ -1812,6 +2183,195 @@ fn has_masked_host_collision(tab: &BrowserBlueprint) -> bool {
     false
 }
 
+/// 同じ観測を繰り返す区間。観測、調査の遅れ、区間の途中の停止時間、通知の更新の有無、回数。
+type RecordStep = (StepBlueprint, i64, Option<i64>, bool, usize);
+
+struct RecordedRun {
+    record: MeetingRecord,
+    /// 記録に残った件数。
+    recorded: usize,
+    /// 実行中の判定の出来事。
+    events: Vec<String>,
+    /// 記録に渡した調査。
+    polls: Vec<RecordedPoll>,
+}
+
+/// 記録と照合するための、実行中の調査 1 回分。
+struct RecordedPoll {
+    at: i64,
+    /// 調べた様子（通知の時刻は 0）。
+    signals: RecordedSignals,
+    recording: Option<MeetingApp>,
+    event: Option<String>,
+}
+
+/// 通知の時刻を除いて様子を比べるために、時刻を 0 にする。
+fn without_notification_times(mut signals: RecordedSignals) -> RecordedSignals {
+    let frames = signals
+        .browser
+        .iter_mut()
+        .flat_map(|view| &mut view.processes)
+        .flat_map(|process| &mut process.tabs)
+        .flat_map(|tab| &mut tab.frames);
+    for frame in frames {
+        frame.notified_at_ms = 0;
+    }
+    signals
+}
+
+/// MTG-058: 記録が、実行中に調べた様子を表すことを確かめる。
+///
+/// - 各行の時刻は、調査した時刻である。
+/// - 各調査の時刻で有効な行（その時刻以前の最後の行）は、その調査の様子（通知の時刻を除く）と
+///   `recording` を持つ。
+/// - 確定した出来事は、その調査の時刻の行にある。
+///
+/// 記録が上限の件数に達した場合は古い行が消えるため、先頭の行より前の調査は確かめない。
+fn check_record_follows_polls(
+    record: &MeetingRecord,
+    polls: &[RecordedPoll],
+) -> Result<(), TestCaseError> {
+    for entry in &record.entries {
+        prop_assert!(
+            polls.iter().any(|poll| poll.at == entry.at),
+            "調査していない時刻の行がある: {}",
+            entry.at
+        );
+    }
+    for poll in polls {
+        let Some(row) = record.entries.iter().rfind(|entry| entry.at <= poll.at) else {
+            prop_assert_eq!(
+                record.entries.len(),
+                SPEC_RECORD_CAPACITY,
+                "調査の時刻 {} の行が無い",
+                poll.at
+            );
+            continue;
+        };
+        prop_assert_eq!(
+            &without_notification_times(row.signals.clone()),
+            &poll.signals,
+            "調査の時刻 {} の様子が、行 {} と異なる",
+            poll.at,
+            row.at
+        );
+        prop_assert_eq!(row.recording, poll.recording, "調査の時刻 {}", poll.at);
+        if poll.event.is_some() {
+            prop_assert_eq!(row.at, poll.at, "出来事の時刻の行が無い");
+            prop_assert_eq!(&row.event, &poll.event, "調査の時刻 {}", poll.at);
+        }
+    }
+    Ok(())
+}
+
+/// MTG-058 の文から作る、記録の再生の期待値。
+///
+/// - 各行の様子が次の行まで続くものとして、前の行から 2 秒ごとに補って調べる。
+/// - 次の行に直前の調査時刻（`previousAt`）があれば、その時刻まで調べる。
+/// - 次の実測時刻まで 2 秒を確保できない調査は補わない。次の行の時刻では、その行の様子だけを調べる。
+/// - 最後の行の後は、会議の終了猶予を超えるまで調べる。
+///
+/// MTG-058 は 20 分を超える区間の中間を飛ばすが、様子が同じ区間では出来事が変わらないため、全区間を調べる。
+fn spec_replay(record: &MeetingRecord) -> Vec<String> {
+    let mut tracker = MeetingTracker::default();
+    let mut events = Vec::new();
+    for (index, entry) in record.entries.iter().enumerate() {
+        let mut obs = entry.signals.to_observation(entry.at).expect("記録の様子");
+        tracker.set_recording_app(entry.recording);
+        let mut observe = |tracker: &mut MeetingTracker, at: i64| {
+            obs.at_ms = at;
+            events.extend(
+                tracker
+                    .observe(&obs, record.own_exe.as_deref(), at)
+                    .map(event_name),
+            );
+        };
+        let mut at = entry.at;
+        observe(&mut tracker, at);
+        match record.entries.get(index + 1) {
+            Some(next) => {
+                let until = next.previous_at.unwrap_or(next.at);
+                while at < until {
+                    at = if until - at < SPEC_POLL_MS * 2 {
+                        until
+                    } else {
+                        at + SPEC_POLL_MS
+                    };
+                    if at < next.at {
+                        observe(&mut tracker, at);
+                    }
+                }
+            }
+            None => {
+                while at - entry.at < tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
+                    at += SPEC_POLL_MS;
+                    observe(&mut tracker, at);
+                }
+            }
+        }
+    }
+    events
+}
+
+/// 区間の列を実行中の判定に流して記録する。`with_delay` が偽なら、調査の遅れだけを 0 にする。
+fn run_recorded(steps: &[RecordStep], with_delay: bool) -> RecordedRun {
+    let mut live_tracker = MeetingTracker::default();
+    let mut recorder = MeetingRecorder::default();
+    let own = Some(OWN_EXE_PATH);
+    let mut now_ms = 0i64;
+
+    let mut events = Vec::new();
+    let mut polls = Vec::new();
+    let mut last_obs = Observation::default();
+    for (step, delay, pause, refresh_browser, repeat) in steps {
+        // 通知時刻を固定したまま 75 秒の有効期間と 20 秒の終了猶予を超える場合も含める。
+        let mut obs = step.to_observation(now_ms);
+        for poll in 0..*repeat {
+            obs.at_ms = now_ms;
+            if *refresh_browser {
+                obs.browser = step.browser.as_ref().map(|b| b.materialize(now_ms));
+            }
+            live_tracker.set_recording_app(step.recording_app);
+            let ev = live_tracker.observe(&obs, own, now_ms);
+            events.extend(ev.map(event_name));
+            let shown = live_tracker.judged(&obs);
+            recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording_app);
+            polls.push(RecordedPoll {
+                at: now_ms,
+                signals: without_notification_times(RecordedSignals::from_observation(&obs)),
+                recording: step.recording_app,
+                event: ev.map(event_name),
+            });
+            // 同じ信号が続く区間の途中で、調査が止まる場合も試す。
+            let interval = SPEC_POLL_MS + if with_delay { *delay } else { 0 };
+            now_ms += if poll + 1 == repeat / 2 {
+                pause.unwrap_or(interval)
+            } else {
+                interval
+            };
+        }
+        last_obs = obs;
+    }
+
+    let recorded = recorder.len();
+    let record = recorder.export("0.5.11", own);
+    // 最後の記録から 2 秒刻みで、製品の最終調査より後の時刻を再生とそろえる。
+    let last_at = record.entries.last().unwrap().at;
+    let elapsed = last_obs.at_ms - last_at;
+    now_ms = last_at + (elapsed / SPEC_POLL_MS + 1) * SPEC_POLL_MS;
+    while now_ms <= last_at + live_tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
+        last_obs.at_ms = now_ms;
+        events.extend(live_tracker.observe(&last_obs, own, now_ms).map(event_name));
+        now_ms += SPEC_POLL_MS;
+    }
+    RecordedRun {
+        record,
+        recorded,
+        events,
+        polls,
+    }
+}
+
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0107))]
 
@@ -1833,50 +2393,12 @@ proptest! {
         prop_assert_eq!(POLL_MS, SPEC_POLL_MS);
         prop_assert_eq!(CAPACITY, SPEC_RECORD_CAPACITY);
 
-        let mut live_tracker = MeetingTracker::default();
-        let mut recorder = MeetingRecorder::default();
-        let own = Some(OWN_EXE_PATH);
-        let mut now_ms = 0i64;
-
-        let mut live_events = Vec::new();
-        let mut last_obs = Observation::default();
-        let mut collision = false;
-        for (step, delay, pause, refresh_browser, repeat) in &steps {
-            collision |= step.browser.as_ref().is_some_and(has_masked_host_collision);
-            // 通知時刻を固定したまま 75 秒の有効期間と 20 秒の終了猶予を超える場合も含める。
-            let mut obs = step.to_observation(now_ms);
-            for poll in 0..*repeat {
-                obs.at_ms = now_ms;
-                if *refresh_browser {
-                    obs.browser = step.browser.as_ref().map(|b| b.materialize(now_ms));
-                }
-                live_tracker.set_recording_app(step.recording_app);
-                let ev = live_tracker.observe(&obs, own, now_ms);
-                live_events.extend(ev.map(event_name));
-                let shown = live_tracker.judged(&obs);
-                recorder.record_parts(now_ms, &obs, shown.as_ref(), ev, None, step.recording_app);
-                // 同じ信号が続く区間の途中で、調査が止まる場合も試す。
-                let interval = SPEC_POLL_MS + delay;
-                now_ms += if poll + 1 == repeat / 2 {
-                    pause.unwrap_or(interval)
-                } else {
-                    interval
-                };
-            }
-            last_obs = obs;
-        }
-
-        prop_assert!(recorder.len() <= SPEC_RECORD_CAPACITY);
-        let record = recorder.export("0.5.11", own);
-        // 最後の記録から 2 秒刻みで、製品の最終調査より後の時刻を再生とそろえる。
-        let last_at = record.entries.last().unwrap().at;
-        let elapsed = last_obs.at_ms - last_at;
-        now_ms = last_at + (elapsed / SPEC_POLL_MS + 1) * SPEC_POLL_MS;
-        while now_ms <= last_at + live_tracker.active_end_grace_ms() + SPEC_POLL_MS * 2 {
-            last_obs.at_ms = now_ms;
-            live_events.extend(live_tracker.observe(&last_obs, own, now_ms).map(event_name));
-            now_ms += SPEC_POLL_MS;
-        }
+        let collision = steps
+            .iter()
+            .any(|(step, ..)| step.browser.as_ref().is_some_and(has_masked_host_collision));
+        let run = run_recorded(&steps, true);
+        prop_assert!(run.recorded <= SPEC_RECORD_CAPACITY);
+        let record = run.record;
         let redacted = record.redacted();
 
         // JSON 往復でも形式が保たれ、不正な形式や未知の源は拒否される（MTG-058）。
@@ -1887,12 +2409,23 @@ proptest! {
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
 
-        // 記録の先頭が欠けておらず、ホスト名の重複も無い場合は、再生の出来事と実行中の出来事の一致を確かめる。
-        // 省いた調査の時刻は復元できないため、遅れによっては境界で判定が異なる。
+        // MTG-058: 再生は、記録の行の間の調査を 2 秒ごとに補う。
+        // 再生の出来事は、テスト側で同じ規則のとおりに補って判定した出来事と一致する。
+        prop_assert_eq!(&replayed, &spec_replay(&record));
+        // ホスト名の重複が無ければ、記録の行が各調査の様子と出来事を表すことを確かめる。
+        if !collision {
+            check_record_follows_polls(&record, &run.polls)?;
+        }
+
+        // 調査の遅れを 0 にした実行では、記録の先頭が欠けておらず、ホスト名の重複も無い場合に、
+        // 再生の出来事と実行中の出来事が一致する。
+        // 変化の無い回は調査の間隔が 10 秒以下なら記録に残らず、変化のある行も間隔が 2,500ms 以下なら
+        // 直前の調査時刻を残さないため、遅れのある実行は実行中の出来事と比べない。
         // 一致しないときは、最初に異なる出来事の前後で、両方の調査時刻を手作業で調べる。
         // 調べる境界は、通知の期限（75 秒）、開始確定の 4 秒、終了猶予の 20 秒、録音セッションの維持の 60 秒である。
-        if record.entries[0].at == 0 && !collision {
-            prop_assert_eq!(&replayed, &live_events);
+        let undelayed = run_recorded(&steps, false);
+        if undelayed.record.entries[0].at == 0 && !collision {
+            prop_assert_eq!(&replay(&undelayed.record).expect("遅れの無い記録の再生"), &undelayed.events);
         }
 
         // MTG-059: ZIP 用に伏せ字化した記録を再生しても結果が変わらない。

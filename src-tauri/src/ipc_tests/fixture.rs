@@ -132,7 +132,10 @@ impl Api {
         *self.log_intake_delay.lock().unwrap() = Duration::ZERO;
     }
 
-    pub fn companion_reply(&self, reply: impl Fn(&Value) -> ResponseTemplate + Send + Sync + 'static) {
+    pub fn companion_reply(
+        &self,
+        reply: impl Fn(&Value) -> ResponseTemplate + Send + Sync + 'static,
+    ) {
         *self.companion_reply.lock().unwrap() = Some(Box::new(reply));
     }
 }
@@ -152,7 +155,10 @@ struct Transcription(Arc<Api>);
 
 impl Respond for Transcription {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        assert!(String::from_utf8_lossy(&request.body).contains("RIFF"), "WAV が送られていません");
+        assert!(
+            String::from_utf8_lossy(&request.body).contains("RIFF"),
+            "WAV が送られていません"
+        );
         let delay = *self.0.transcription_delay.lock().unwrap();
         let status = self
             .0
@@ -164,9 +170,8 @@ impl Respond for Transcription {
         let response = match status {
             Some(status @ (401 | 403)) => ResponseTemplate::new(status)
                 .set_body_json(json!({ "error": { "message": "Incorrect API key provided" } })),
-            Some(status) => {
-                ResponseTemplate::new(status).set_body_json(json!({ "error": { "message": "模擬サーバーのエラー" } }))
-            }
+            Some(status) => ResponseTemplate::new(status)
+                .set_body_json(json!({ "error": { "message": "模擬サーバーのエラー" } })),
             None => {
                 let n = self.0.transcription_n.fetch_add(1, Ordering::SeqCst) + 1;
                 let text = self.0.transcription_text.lock().unwrap();
@@ -208,8 +213,10 @@ impl Respond for Claude {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         if body["stream"] != true {
-            return self.0.companion_reply.lock().unwrap().as_ref()
-                .map_or_else(|| companion_response(json!({ "requested": false })), |reply| reply(&body));
+            return self.0.companion_reply.lock().unwrap().as_ref().map_or_else(
+                || companion_response(json!({ "requested": false })),
+                |reply| reply(&body),
+            );
         }
         let reply = self.0.claude.lock().unwrap().clone();
         let response = match reply.status {
@@ -292,7 +299,10 @@ async fn start_server(api: Arc<Api>) -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path("/raw/s-tabana/kiroscribe/main/docs/guide.md"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("# Kiroscribe の使い方\n\n模擬サーバーの内容です。\n"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("# Kiroscribe の使い方\n\n模擬サーバーの内容です。\n"),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -315,7 +325,10 @@ async fn start_server(api: Arc<Api>) -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/redirected/v1/logs/kiroscribe"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "KS-REDIRECTED", "receivedAt": "" })))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({ "id": "KS-REDIRECTED", "receivedAt": "" })),
+        )
         .mount(&server)
         .await;
     // 更新の配布元。配るファイルは、インストーラではないただのバイト列（署名が正しくても、インストールの段階で止まる）
@@ -326,7 +339,11 @@ async fn start_server(api: Arc<Api>) -> MockServer {
     for (name, signature, delay) in [
         ("update", "bm90IGEgc2lnbmF0dXJl", Duration::ZERO),
         ("update-signed", PACKAGE_SIGNATURE, Duration::ZERO),
-        ("update-signed-slow", PACKAGE_SIGNATURE, Duration::from_millis(1500)),
+        (
+            "update-signed-slow",
+            PACKAGE_SIGNATURE,
+            Duration::from_millis(1500),
+        ),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/{name}/latest.json")))
@@ -338,7 +355,11 @@ async fn start_server(api: Arc<Api>) -> MockServer {
             .await;
         Mock::given(method("GET"))
             .and(path(format!("/{name}/package")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(update_package()).set_delay(delay))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(update_package())
+                    .set_delay(delay),
+            )
             .mount(&server)
             .await;
     }
@@ -382,7 +403,8 @@ impl Fixture {
     }
 
     fn all_requests(&self) -> Vec<Request> {
-        self.runtime.block_on(app_requests::app_requests(&self.server))
+        self.runtime
+            .block_on(app_requests::app_requests(&self.server))
     }
 
     /// `skip` 件目より後に受け取ったリクエストのうち、パスが `suffix` で終わるもの。
@@ -407,7 +429,12 @@ fn request_count_ignores_other_clients_and_counts_all_app_routes() {
     let client = kiroscribe_core::http::client().unwrap();
     let uri = &fixture.server_uri;
     fixture.runtime.block_on(async {
-        client.get(format!("{uri}/")).header("user-agent", "probe/1").send().await.unwrap();
+        client
+            .get(format!("{uri}/"))
+            .header("user-agent", "probe/1")
+            .send()
+            .await
+            .unwrap();
     });
     assert_eq!(fixture.request_count(), before);
     fixture.runtime.block_on(async {
@@ -519,7 +546,8 @@ pub(super) fn record_events(app: &tauri::App<MockRuntime>) -> Events {
     for binding in frontend().events {
         let (name, events) = (binding.event.clone(), events.clone());
         app.listen_any(binding.event.clone(), move |event| {
-            let payload = serde_json::from_str(event.payload()).expect("イベントの内容が JSON ではありません");
+            let payload = serde_json::from_str(event.payload())
+                .expect("イベントの内容が JSON ではありません");
             events.lock().unwrap().push((name.clone(), payload));
         });
     }
@@ -657,7 +685,11 @@ impl Harness {
     }
 
     /// 別のスレッドでコマンドを呼ぶ（終わるまで時間のかかるコマンドの途中で、ほかの操作をするため）。
-    pub fn spawn(&self, command: &'static str, args: Value) -> std::thread::JoinHandle<Result<Value, String>> {
+    pub fn spawn(
+        &self,
+        command: &'static str,
+        args: Value,
+    ) -> std::thread::JoinHandle<Result<Value, String>> {
         let window = self.window.clone();
         std::thread::spawn(move || {
             invoke(&window, command, args).map_err(|err| match err {
@@ -669,7 +701,10 @@ impl Harness {
 
     /// タイトルとメモを付けたノートを作って、ID を返す。
     pub fn note(&self, title: &str, user_notes: &str) -> String {
-        let id = self.ok("create_note", json!({}))["id"].as_str().unwrap().to_string();
+        let id = self.ok("create_note", json!({}))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let patch = json!({ "title": title, "userNotes": user_notes });
         self.ok("update_note", json!({ "id": id, "patch": patch }));
         id
@@ -720,7 +755,10 @@ impl Harness {
     }
 
     pub fn segments(&self, note_id: &str) -> Vec<Value> {
-        self.ok("list_segments", json!({ "noteId": note_id })).as_array().unwrap().clone()
+        self.ok("list_segments", json!({ "noteId": note_id }))
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     /// このテストが始まってから、模擬サーバーが受け取ったリクエストの数（宛先を問わない）。
@@ -735,7 +773,8 @@ impl Harness {
 
     /// このテストが始まってから、模擬サーバーが受け取った文字起こしのリクエスト。
     pub fn transcriptions(&self) -> Vec<Request> {
-        self.fixture.requests_after(self.first_request, "/audio/transcriptions")
+        self.fixture
+            .requests_after(self.first_request, "/audio/transcriptions")
     }
 
     /// このテストが始まってから、模擬サーバーが受け取った Claude へのリクエスト（本文の JSON）。
@@ -743,27 +782,41 @@ impl Harness {
         self.fixture
             .requests_after(self.first_request, "/anthropic/v1/messages")
             .iter()
-            .map(|request| serde_json::from_slice(&request.body).expect("Claude へのリクエストが JSON ではありません"))
+            .map(|request| {
+                serde_json::from_slice(&request.body)
+                    .expect("Claude へのリクエストが JSON ではありません")
+            })
             .collect()
     }
 
     /// 録音を始めて、発話が 1 つ以上文字起こしされるまで待つ。
     pub fn record_until_transcribed(&self, note_id: &str) {
         self.ok("start_recording", json!({ "noteId": note_id }));
-        wait_until("最初の発話の文字起こし", || (!self.segments(note_id).is_empty()).then_some(()));
+        wait_until("最初の発話の文字起こし", || {
+            (!self.segments(note_id).is_empty()).then_some(())
+        });
     }
 
     /// 会議の検出の結果（開始・終了）を、処理キューを通らずに直接処理し、処理が終わるまで待つ。
     /// 設定の変更や確認への答えと順序をそろえるときは、`submit_meeting` を使う。
     pub fn meeting(&self, event: MeetingEvent) {
         let handle = self.app.handle().clone();
-        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle(&handle, event).await });
+        tauri::async_runtime::block_on(async move {
+            crate::meeting_watch::handle(&handle, event).await
+        });
     }
 
     /// 時刻を指定して、会議の検出の結果を処理する（確認の 60 秒の経過をテストから進めるために使う）。
     pub fn meeting_at(&self, event: MeetingEvent, now: i64) {
         let handle = self.app.handle().clone();
-        tauri::async_runtime::block_on(async move { crate::meeting_watch::handle_at(&handle, event, kiroscribe_core::time::Moment::simulated(now, now)).await });
+        tauri::async_runtime::block_on(async move {
+            crate::meeting_watch::handle_at(
+                &handle,
+                event,
+                kiroscribe_core::time::Moment::simulated(now, now),
+            )
+            .await
+        });
     }
 }
 
@@ -786,7 +839,9 @@ impl Harness {
     pub fn debug_log_events(&self, event: &str) -> Vec<Value> {
         self.debug_log_text()
             .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("ログの行が JSON ではありません"))
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("ログの行が JSON ではありません")
+            })
             .filter(|line| line["event"] == event)
             .collect()
     }

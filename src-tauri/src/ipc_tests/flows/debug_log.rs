@@ -29,17 +29,28 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     h.ok("resume_recording", json!({}));
     h.ok("stop_recording", json!({}));
     h.ok("enhance_note", json!({ "noteId": note }));
-    h.ok("send_chat_message", json!({ "noteId": note, "content": QUESTION }));
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": QUESTION }),
+    );
     // 失敗した AI の処理は、理由と一緒に書く
     *h.fixture.api.claude.lock().unwrap() = super::super::fixture::ClaudeReply::status(500);
-    assert!(h.call("send_chat_message", json!({ "noteId": note, "content": QUESTION })).is_err());
+    assert!(h
+        .call(
+            "send_chat_message",
+            json!({ "noteId": note, "content": QUESTION })
+        )
+        .is_err());
 
     let started = h.debug_log_events("recording.started");
     assert_eq!(started.len(), 1);
     assert_eq!(started[0]["fields"]["noteId"], note.as_str());
     assert_eq!(started[0]["fields"]["auto"], Value::Null);
     assert_eq!(started[0]["fields"]["transcriptionProvider"], "openai");
-    assert_eq!(started[0]["fields"]["transcriptionModel"], h.settings().transcription_model.as_str());
+    assert_eq!(
+        started[0]["fields"]["transcriptionModel"],
+        h.settings().transcription_model.as_str()
+    );
     assert_eq!(started[0]["level"], "info");
     assert_eq!(started[0]["source"], "app");
     assert_eq!(h.debug_log_events("recording.paused").len(), 1);
@@ -47,14 +58,19 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     let stopping = h.debug_log_events("recording.stopping");
     assert_eq!(stopping.len(), 1);
     assert_eq!(stopping[0]["fields"]["reason"], "userMain");
-    assert!(stopping[0]["fields"]["elapsedMs"].as_i64().is_some(), "{stopping:?}");
+    assert!(
+        stopping[0]["fields"]["elapsedMs"].as_i64().is_some(),
+        "{stopping:?}"
+    );
     let stopped = h.debug_log_events("recording.stopped");
     assert_eq!(stopped.len(), 1);
     let fields = &stopped[0]["fields"];
     assert!(fields["transcribed"].as_i64().unwrap() >= 1, "{fields}");
     assert_eq!(fields["transcriptionFailed"], 0);
     assert_eq!(fields["transcriptionRetried"], 0);
-    assert!(fields["transcriptionTotalMs"].as_i64().is_some() && fields["finishMs"].as_i64().is_some());
+    assert!(
+        fields["transcriptionTotalMs"].as_i64().is_some() && fields["finishMs"].as_i64().is_some()
+    );
     // 文字起こしの 1 回ごとの結果は、「詳しい記録」のときだけ
     assert!(h.debug_log_events("transcription.finished").is_empty());
     assert!(h.debug_log_events("transcription.result").is_empty());
@@ -67,7 +83,9 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     assert_eq!(ai_started, vec!["enhance", "chat", "chat"]);
     let finished = h.debug_log_events("ai.finished");
     assert_eq!(finished.len(), 2);
-    assert!(finished.iter().all(|line| line["fields"]["ms"].as_i64().is_some()));
+    assert!(finished
+        .iter()
+        .all(|line| line["fields"]["ms"].as_i64().is_some()));
     let failed = h.debug_log_events("ai.failed");
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["v"], 2);
@@ -140,7 +158,9 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     assert_eq!(h.debug_log_events("recording.stopping").len(), stopped);
     assert_eq!(h.recording_state(), "idle");
     assert_eq!(
-        h.debug_log_events("meeting.auto_stop.skipped").last().unwrap()["fields"]["reason"],
+        h.debug_log_events("meeting.auto_stop.skipped")
+            .last()
+            .unwrap()["fields"]["reason"],
         "noAutoRecording"
     );
 
@@ -157,7 +177,9 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     let tray_note = h.note("トレイで止める", "");
     h.ok("start_recording", json!({ "noteId": tray_note }));
     crate::background::on_tray_menu(h.app.handle(), "stop-recording");
-    wait_until("トレイからの停止", || (h.recording_state() == "idle").then_some(()));
+    wait_until("トレイからの停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
     expect_stop(&h, "userTray", &tray_note, None, &mut seen);
 
     let other_note = h.note("別の画面で止める", "");
@@ -188,7 +210,9 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
     let rejected = h.note("キーの誤り", "");
     h.ok("start_recording", json!({ "noteId": rejected }));
-    wait_until("キーの誤りで停止", || (h.recording_state() == "idle").then_some(()));
+    wait_until("キーの誤りで停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
     expect_stop(&h, "authError", &rejected, None, &mut seen);
     assert!(!h.debug_log_events("recording.error").is_empty());
     *h.fixture.api.transcription_status.lock().unwrap() = None;
@@ -196,7 +220,9 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     *h.fixture.api.transcription_status.lock().unwrap() = Some(403);
     let forbidden = h.note("権限が無い", "");
     h.ok("start_recording", json!({ "noteId": forbidden }));
-    wait_until("403 で停止", || (h.recording_state() == "idle").then_some(()));
+    wait_until("403 で停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
     expect_stop(&h, "authError", &forbidden, None, &mut seen);
     *h.fixture.api.transcription_status.lock().unwrap() = None;
 
@@ -206,7 +232,9 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     tauri::async_runtime::block_on(async move {
         crate::recording::lose_microphone_for_test(&handle).await;
     });
-    wait_until("マイクを失って停止", || (h.recording_state() == "idle").then_some(()));
+    wait_until("マイクを失って停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
     expect_stop(&h, "deviceLost", &lost, None, &mut seen);
 
     let quitting = h.note("終了で止める", "");
@@ -234,7 +262,10 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
         .map(|line| line["fields"]["reason"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(submitted, seen);
-    assert!(!logs.contains(TRANSCRIPT), "提出する zip に文字起こしの本文が入っている");
+    assert!(
+        !logs.contains(TRANSCRIPT),
+        "提出する zip に文字起こしの本文が入っている"
+    );
 }
 
 /// 「詳しい記録」がオンの間は、文字起こしの 1 回ごとの成否と時間も書く（文字起こしの本文は書かない）。
@@ -250,7 +281,9 @@ fn verbose_logging_adds_each_transcription() {
     let each = h.debug_log_events("transcription.finished");
     assert!(!each.is_empty());
     assert_eq!(each[0]["level"], "detail");
-    assert!(each[0]["fields"]["ms"].as_i64().is_some() && each[0]["fields"]["chars"].as_i64().is_some());
+    assert!(
+        each[0]["fields"]["ms"].as_i64().is_some() && each[0]["fields"]["chars"].as_i64().is_some()
+    );
     let results = h.debug_log_events("transcription.result");
     assert!(!results.is_empty());
     for line in &results {
@@ -263,7 +296,11 @@ fn verbose_logging_adds_each_transcription() {
         assert!(fields["dropped"].is_null());
     }
     assert!(!h.debug_log_text().contains(TRANSCRIPT));
-    assert_eq!(h.settings_value("debugVerboseUntil").is_some(), true, "期限は、起動し直しても残るよう保存する");
+    assert_eq!(
+        h.settings_value("debugVerboseUntil").is_some(),
+        true,
+        "期限は、起動し直しても残るよう保存する"
+    );
 
     h.ok("set_debug_verbose", json!({ "enabled": false }));
     assert_eq!(h.debug_log_events("log.verbose.stopped").len(), 1);
@@ -278,7 +315,11 @@ fn a_failed_transcription_is_logged_with_the_reason() {
     *h.fixture.api.transcription_status.lock().unwrap() = Some(500);
     let note = h.note("", "");
     h.ok("start_recording", json!({ "noteId": note }));
-    let failed = wait_until("文字起こしの失敗のログ", || h.debug_log_events("transcription.failed").into_iter().next());
+    let failed = wait_until("文字起こしの失敗のログ", || {
+        h.debug_log_events("transcription.failed")
+            .into_iter()
+            .next()
+    });
     assert_eq!(failed["v"], 2);
     assert_eq!(failed["level"], "error");
     assert_eq!(failed["fields"]["kind"], "api");
@@ -303,7 +344,11 @@ fn meeting_events_and_why_recording_did_not_start_are_logged() {
     h.meeting(MeetingEvent::started(MeetingApp::GoogleMeet));
     h.meeting(MeetingEvent::Ended(MeetingApp::GoogleMeet));
 
-    let started: Vec<Value> = h.debug_log_events("meeting.started").iter().map(|l| l["fields"]["app"].clone()).collect();
+    let started: Vec<Value> = h
+        .debug_log_events("meeting.started")
+        .iter()
+        .map(|l| l["fields"]["app"].clone())
+        .collect();
     assert_eq!(started, vec![json!("slackHuddle"), json!("googleMeet")]);
     assert_eq!(h.debug_log_events("meeting.ended").len(), 2);
     let skipped: Vec<(Value, Value)> = h
@@ -313,7 +358,10 @@ fn meeting_events_and_why_recording_did_not_start_are_logged() {
         .collect();
     assert_eq!(
         skipped,
-        vec![(json!("slackHuddle"), json!("noApiKey")), (json!("googleMeet"), json!("autoRecordOff"))]
+        vec![
+            (json!("slackHuddle"), json!("noApiKey")),
+            (json!("googleMeet"), json!("autoRecordOff"))
+        ]
     );
     assert_eq!(
         h.debug_log_events("meeting.auto_record.skipped")[0]["fields"]["service"],
@@ -341,8 +389,16 @@ fn update_checks_are_logged() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
-    assert!(failed[0]["fields"]["kind"].as_str().is_some(), "{}", failed[0]);
-    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert!(
+        failed[0]["fields"]["kind"].as_str().is_some(),
+        "{}",
+        failed[0]
+    );
+    assert!(
+        failed[0]["fields"]["cause"].as_str().is_some(),
+        "{}",
+        failed[0]
+    );
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
 }
 
@@ -375,14 +431,30 @@ fn ui_events_are_logged_with_their_source() {
     let failed = h.debug_log_events("ui.command_failed");
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["v"], 2);
-    assert_eq!((&failed[0]["level"], &failed[0]["source"]), (&json!("error"), &json!("ui")));
+    assert_eq!(
+        (&failed[0]["level"], &failed[0]["source"]),
+        (&json!("error"), &json!("ui"))
+    );
     assert_eq!(failed[0]["fields"]["command"], "set_api_key");
     assert_eq!(failed[0]["fields"]["kind"], "authError");
-    assert!(failed[0]["fields"].get("message").is_none(), "{}", failed[0]);
+    assert!(
+        failed[0]["fields"].get("message").is_none(),
+        "{}",
+        failed[0]
+    );
     assert!(failed[0]["fields"].get("extra").is_none(), "{}", failed[0]);
     let text = h.debug_log_text();
-    for forbidden in ["ABCDEF123456", "taro", "secret.db", "drop-unknown-field", "drop-me"] {
-        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    for forbidden in [
+        "ABCDEF123456",
+        "taro",
+        "secret.db",
+        "drop-unknown-field",
+        "drop-me",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} がログに残っています: {text}"
+        );
     }
     let loaded = h.debug_log_events("ui.loaded");
     assert_eq!(loaded[0]["source"], "ui");
@@ -404,11 +476,18 @@ fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
     let files = h.ok("save_debug_bundle", json!({ "path": out }));
     let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
     assert_eq!(files.as_u64().unwrap() as usize, zip.len());
-    let names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().to_string()).collect();
+    let names: Vec<String> = (0..zip.len())
+        .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
+        .collect();
     for name in ["README.txt", "environment.json", "meeting-detection.json"] {
         assert!(names.contains(&name.to_string()), "{names:?}");
     }
-    assert!(names.iter().any(|n| n.starts_with("logs/kiroscribe-") && n.ends_with(".log")), "{names:?}");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("logs/kiroscribe-") && n.ends_with(".log")),
+        "{names:?}"
+    );
 
     let mut all = String::new();
     for i in 0..zip.len() {
@@ -425,13 +504,22 @@ fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
         assert!(!all.contains(secret), "zip に{label}が入っている");
     }
     let mut env = String::new();
-    zip.by_name("environment.json").unwrap().read_to_string(&mut env).unwrap();
+    zip.by_name("environment.json")
+        .unwrap()
+        .read_to_string(&mut env)
+        .unwrap();
     let env: Value = serde_json::from_str(&env).unwrap();
     assert_eq!(env["appVersion"], h.ok("get_app_version", json!({})));
     assert_eq!(env["settings"]["openaiKeyConfigured"], true);
     assert_eq!(env["settings"]["myNameSet"], true);
-    assert!(all.contains("recording.started"), "ログのファイルが入っていない");
-    assert!(all.contains("\"reason\":\"userMain\""), "保存する zip に停止の理由が入っていない");
+    assert!(
+        all.contains("recording.started"),
+        "ログのファイルが入っていない"
+    );
+    assert!(
+        all.contains("\"reason\":\"userMain\""),
+        "保存する zip に停止の理由が入っていない"
+    );
     // 書き出しを始めたことも書く
     assert_eq!(h.debug_log_events("log.bundle.saving").len(), 1);
 }
@@ -445,10 +533,18 @@ fn start_and_exit_are_logged() {
     crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
     let started = h.debug_log_events("app.started");
     assert_eq!(started.len(), 1);
-    assert_eq!(started[0]["fields"]["appVersion"], h.ok("get_app_version", json!({})));
+    assert_eq!(
+        started[0]["fields"]["appVersion"],
+        h.ok("get_app_version", json!({}))
+    );
     assert!(!started[0]["fields"]["os"].as_str().unwrap().is_empty());
     // Windows のビルド番号（Windows 以外では null）
-    assert_eq!(started[0]["fields"]["osBuild"].is_string(), cfg!(windows), "{}", started[0]);
+    assert_eq!(
+        started[0]["fields"]["osBuild"].is_string(),
+        cfg!(windows),
+        "{}",
+        started[0]
+    );
     assert_eq!(started[0]["fields"]["autostart"], true);
     let exits = h.debug_log_events("app.exit");
     assert_eq!(exits.len(), 1);
@@ -463,7 +559,10 @@ impl Harness {
     }
 
     fn save_verbose_until(&self, until: i64) {
-        self.state().db().set_value(VERBOSE_KEY, &until.to_string()).unwrap();
+        self.state()
+            .db()
+            .set_value(VERBOSE_KEY, &until.to_string())
+            .unwrap();
     }
 }
 
@@ -483,22 +582,40 @@ fn verbose_logging_that_expires_while_running_is_ended_once() {
     let until = super::super::log_time().wall_ms + 600;
     h.save_verbose_until(until);
     h.restart_debug_log();
-    assert_eq!(h.ok("get_debug_log_status", json!({}))["verboseUntil"], until, "期限内の再起動では続ける");
+    assert_eq!(
+        h.ok("get_debug_log_status", json!({}))["verboseUntil"],
+        until,
+        "期限内の再起動では続ける"
+    );
     assert!(h.debug_log_events("log.verbose.ended").is_empty());
     assert_eq!(h.settings_value(VERBOSE_KEY), Some(until.to_string()));
 
     std::thread::sleep(Duration::from_millis(700));
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.loaded", "fields": { "view": "main" } }));
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.loaded", "fields": { "view": "main" } }));
-    wait_until("保存した期限を消す", || h.settings_value(VERBOSE_KEY).is_none().then_some(()));
-    assert_eq!(h.ok("get_debug_log_status", json!({}))["verboseUntil"], Value::Null);
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "info", "event": "ui.loaded", "fields": { "view": "main" } }),
+    );
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "info", "event": "ui.loaded", "fields": { "view": "main" } }),
+    );
+    wait_until("保存した期限を消す", || {
+        h.settings_value(VERBOSE_KEY).is_none().then_some(())
+    });
+    assert_eq!(
+        h.ok("get_debug_log_status", json!({}))["verboseUntil"],
+        Value::Null
+    );
     let ended = h.debug_log_events("log.verbose.ended");
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_ended_today(&ended[0], until);
 
     // 期限が過ぎたあとに起動し直しても、もう一度は書かない
     h.restart_debug_log();
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.loaded" }));
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "info", "event": "ui.loaded" }),
+    );
     assert_eq!(h.debug_log_events("log.verbose.ended").len(), 1);
 }
 
@@ -512,20 +629,33 @@ fn verbose_logging_that_expired_while_stopped_is_ended_once_at_the_next_start() 
     h.save_verbose_until(until);
     h.restart_debug_log();
     assert_eq!(h.settings_value(VERBOSE_KEY), None, "保存した期限を消す");
-    assert_eq!(h.ok("get_debug_log_status", json!({}))["verboseUntil"], Value::Null);
+    assert_eq!(
+        h.ok("get_debug_log_status", json!({}))["verboseUntil"],
+        Value::Null
+    );
     let ended = h.debug_log_events("log.verbose.ended");
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_ended_today(&ended[0], until);
 
     h.restart_debug_log();
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.loaded" }));
-    assert_eq!(h.debug_log_events("log.verbose.ended").len(), 1, "起動し直しても書き直さない");
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "info", "event": "ui.loaded" }),
+    );
+    assert_eq!(
+        h.debug_log_events("log.verbose.ended").len(),
+        1,
+        "起動し直しても書き直さない"
+    );
 
     // 動いている間にオンにし直せば、また期限まで続く
     let on = h.ok("set_debug_verbose", json!({ "enabled": true }));
     assert!(on["verboseUntil"].as_i64().unwrap() > now_ms());
     h.restart_debug_log();
-    assert_eq!(h.ok("get_debug_log_status", json!({}))["verboseUntil"], on["verboseUntil"]);
+    assert_eq!(
+        h.ok("get_debug_log_status", json!({}))["verboseUntil"],
+        on["verboseUntil"]
+    );
 }
 
 /// 画面から渡された出来事の名前が使えない形でも、画面のものと分かる名前（ui.invalid-event-name）で書く。
@@ -533,11 +663,20 @@ fn verbose_logging_that_expired_while_stopped_is_ended_once_at_the_next_start() 
 #[test]
 fn an_invalid_ui_event_name_keeps_the_ui_prefix() {
     let h = Harness::new();
-    h.ok("write_debug_log", json!({ "level": "error", "event": "Bad Name!", "fields": { "x": 1 } }));
-    h.ok("write_debug_log", json!({ "level": "info", "event": "ui.Bad" }));
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "error", "event": "Bad Name!", "fields": { "x": 1 } }),
+    );
+    h.ok(
+        "write_debug_log",
+        json!({ "level": "info", "event": "ui.Bad" }),
+    );
     let invalid = h.debug_log_events("ui.invalid-event-name");
     assert_eq!(invalid.len(), 2, "{}", h.debug_log_text());
-    assert_eq!((&invalid[0]["level"], &invalid[0]["source"]), (&json!("error"), &json!("ui")));
+    assert_eq!(
+        (&invalid[0]["level"], &invalid[0]["source"]),
+        (&json!("error"), &json!("ui"))
+    );
     assert!(h.debug_log_events("invalid-event-name").is_empty());
 }
 
@@ -553,10 +692,20 @@ fn manual_update_failures_are_logged_by_stage() {
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
     assert_eq!(failed[0]["v"], 2);
     assert_eq!(failed[0]["level"], "error");
-    assert_eq!((&failed[0]["fields"]["auto"], &failed[0]["fields"]["kind"]), (&json!(false), &json!("signature")));
-    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert_eq!(
+        (&failed[0]["fields"]["auto"], &failed[0]["fields"]["kind"]),
+        (&json!(false), &json!("signature"))
+    );
+    assert!(
+        failed[0]["fields"]["cause"].as_str().is_some(),
+        "{}",
+        failed[0]
+    );
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
-    assert!(h.debug_log_events("update.install_failed").is_empty(), "インストールの段階には進んでいない");
+    assert!(
+        h.debug_log_events("update.install_failed").is_empty(),
+        "インストールの段階には進んでいない"
+    );
     assert!(
         h.debug_log_events("update.installing").is_empty(),
         "ダウンロード失敗時は update.installing を書かない"
@@ -569,7 +718,10 @@ fn manual_update_failures_are_logged_by_stage() {
     h.ok("check_for_update", json!({}));
     let installing = h.spawn("install_update", json!({}));
     wait_until("ダウンロードの開始", || {
-        h.events("update-status").iter().any(|s| s["phase"] == "downloading").then_some(())
+        h.events("update-status")
+            .iter()
+            .any(|s| s["phase"] == "downloading")
+            .then_some(())
     });
     h.ok("start_recording", json!({ "noteId": note }));
     assert!(installing.join().unwrap().is_err());
@@ -584,13 +736,24 @@ fn manual_update_failures_are_logged_by_stage() {
 
     assert!(h.call("install_update", json!({})).is_err());
     let installing_logs = h.debug_log_events("update.installing");
-    assert_eq!(installing_logs.len(), 1, "インストーラ起動直前に 1 回だけ書く");
+    assert_eq!(
+        installing_logs.len(),
+        1,
+        "インストーラ起動直前に 1 回だけ書く"
+    );
     assert_eq!(installing_logs[0]["fields"]["auto"], false);
     let failed = h.debug_log_events("update.install_failed");
     assert_eq!(failed.len(), 1, "{}", h.debug_log_text());
     assert_eq!(failed[0]["fields"]["auto"], false);
-    assert_ne!(failed[0]["fields"]["kind"], "signature", "署名の確認は通っている");
-    assert!(failed[0]["fields"]["cause"].as_str().is_some(), "{}", failed[0]);
+    assert_ne!(
+        failed[0]["fields"]["kind"], "signature",
+        "署名の確認は通っている"
+    );
+    assert!(
+        failed[0]["fields"]["cause"].as_str().is_some(),
+        "{}",
+        failed[0]
+    );
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
     assert!(h.debug_log_events("update.download_failed").is_empty());
 }
@@ -635,12 +798,19 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
     assert_eq!(failed.len(), 2, "{}", h.debug_log_text());
     assert_eq!(failed[0]["fields"]["kind"], "other");
     assert_eq!(failed[0]["fields"]["cause"], "io");
-    assert!(failed[0]["fields"]["ioKind"].as_str().is_some(), "{}", failed[0]);
+    assert!(
+        failed[0]["fields"]["ioKind"].as_str().is_some(),
+        "{}",
+        failed[0]
+    );
     assert_eq!(failed[1]["fields"]["kind"], "other");
     assert_eq!(failed[1]["fields"]["cause"], "previousAppNotRestored");
     let text = h.debug_log_text();
     for forbidden in ["山田", "さくら商事", "OneDrive", "AppData", "old.exe"] {
-        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} がログに残っています: {text}"
+        );
     }
 }
 
@@ -650,7 +820,9 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
 fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
     let h = Harness::new();
     let bad_id = r"C:\Users\山田 太郎\OneDrive - さくら商事\secret.db";
-    let err = h.call("start_recording", json!({ "noteId": bad_id })).unwrap_err();
+    let err = h
+        .call("start_recording", json!({ "noteId": bad_id }))
+        .unwrap_err();
     assert!(!err.is_empty());
     h.ok(
         "answer_recording_check",
@@ -690,7 +862,10 @@ fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
 
     let text = h.debug_log_text();
     for forbidden in ["山田", "さくら商事", "OneDrive", "secret.db", "main.tsx"] {
-        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} がログに残っています: {text}"
+        );
     }
 }
 
@@ -739,7 +914,10 @@ fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutatin
     for bytes in [saved_bytes, submitted_bytes] {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut readme = String::new();
-        zip.by_name("README.txt").unwrap().read_to_string(&mut readme).unwrap();
+        zip.by_name("README.txt")
+            .unwrap()
+            .read_to_string(&mut readme)
+            .unwrap();
         assert!(readme.contains("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"), "{readme}");
 
         let mut mixed_out = String::new();
@@ -756,7 +934,10 @@ fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutatin
             "drop-me",
             "broken-json",
         ] {
-            assert!(!mixed_out.contains(forbidden), "{forbidden} が ZIP に残っています: {mixed_out}");
+            assert!(
+                !mixed_out.contains(forbidden),
+                "{forbidden} が ZIP に残っています: {mixed_out}"
+            );
         }
         let parsed: Vec<Value> = mixed_out
             .lines()
@@ -769,7 +950,10 @@ fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutatin
         assert_eq!(parsed[1]["event"], "meeting.check");
         assert_eq!(parsed[1]["fields"]["verdict"], "noMeetingTab");
         assert_eq!(parsed[2]["v"], 2);
-        assert_eq!(parsed[2]["fields"]["micInUse"].as_array().unwrap().len(), 1020);
+        assert_eq!(
+            parsed[2]["fields"]["micInUse"].as_array().unwrap().len(),
+            1020
+        );
     }
 
     // 画面（SettingsDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
@@ -794,7 +978,9 @@ fn known_ui_commands_matches_registered_tauri_commands() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
     .unwrap();
-    let start = lib_rs.find("tauri::generate_handler![").expect("generate_handler");
+    let start = lib_rs
+        .find("tauri::generate_handler![")
+        .expect("generate_handler");
     let body = &lib_rs[start..];
     let end = body.find(']').expect("generate_handler end");
     let registered: std::collections::BTreeSet<&str> = body[..end]
@@ -805,9 +991,14 @@ fn known_ui_commands_matches_registered_tauri_commands() {
             trimmed.rsplit_once("::").map(|(_, name)| name)
         })
         .collect();
-    let allowed: std::collections::BTreeSet<&str> =
-        kiroscribe_core::debug_log::KNOWN_UI_COMMANDS.iter().copied().collect();
-    assert_eq!(allowed, registered, "KNOWN_UI_COMMANDS と generate_handler! の差分があります");
+    let allowed: std::collections::BTreeSet<&str> = kiroscribe_core::debug_log::KNOWN_UI_COMMANDS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        allowed, registered,
+        "KNOWN_UI_COMMANDS と generate_handler! の差分があります"
+    );
 }
 
 /// 外部 API のエラー応答にローカルパスや API キー断片が含まれていても、
@@ -821,8 +1012,13 @@ fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
         400,
         r"invalid request for C:\Users\山田 太郎\OneDrive - さくら商事\secret.db with sk-ant-secret999999",
     );
-    let err = h.call("enhance_note", json!({ "noteId": note })).unwrap_err();
-    assert!(!err.contains("sk-ant-secret999999"), "画面のエラーでも API キーはマスク処理する: {err}");
+    let err = h
+        .call("enhance_note", json!({ "noteId": note }))
+        .unwrap_err();
+    assert!(
+        !err.contains("sk-ant-secret999999"),
+        "画面のエラーでも API キーはマスク処理する: {err}"
+    );
 
     let failed = h.debug_log_events("ai.failed");
     assert_eq!(failed.len(), 1);
@@ -833,8 +1029,17 @@ fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
     assert!(failed[0]["fields"].get("reason").is_none(), "{}", failed[0]);
 
     let text = h.debug_log_text();
-    for forbidden in ["山田", "さくら商事", "OneDrive", "secret.db", "sk-ant-secret"] {
-        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+    for forbidden in [
+        "山田",
+        "さくら商事",
+        "OneDrive",
+        "secret.db",
+        "sk-ant-secret",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} がログに残っています: {text}"
+        );
     }
 }
 
@@ -918,7 +1123,12 @@ fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
             .debug_log_text()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .filter(|line| {
+                matches!(
+                    line["event"].as_str(),
+                    Some("app.session_ending" | "app.exit")
+                )
+            })
             .collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["event"], "app.session_ending");
@@ -949,7 +1159,12 @@ fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
             .debug_log_text()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .filter(|line| {
+                matches!(
+                    line["event"].as_str(),
+                    Some("app.session_ending" | "app.exit")
+                )
+            })
             .collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["event"], "app.session_ending");
@@ -974,7 +1189,12 @@ fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
             .debug_log_text()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|line| matches!(line["event"].as_str(), Some("app.session_ending" | "app.exit")))
+            .filter(|line| {
+                matches!(
+                    line["event"].as_str(),
+                    Some("app.session_ending" | "app.exit")
+                )
+            })
             .collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["event"], "app.session_ending");
@@ -1058,10 +1278,18 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
 
     // 更新インストール前の正常終了マーク後、失敗したら実行中状態へ戻す
     crate::lifecycle::mark_clean_exit_for_app(h.app.handle(), ExitReason::Update);
-    assert!(crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+    assert!(
+        crate::lifecycle::load_run_state(&h.state().db())
+            .unwrap()
+            .clean_exit
+    );
     assert_eq!(saved_version().as_deref(), Some(app_version.as_str()));
     crate::lifecycle::restore_running_state(h.app.handle(), &h.state().db());
-    assert!(!crate::lifecycle::load_run_state(&h.state().db()).unwrap().clean_exit);
+    assert!(
+        !crate::lifecycle::load_run_state(&h.state().db())
+            .unwrap()
+            .clean_exit
+    );
     assert_eq!(saved_version().as_deref(), Some(app_version.as_str()));
 
     // 正常終了後の次回起動では app.previous_exit_missing を出さない
@@ -1121,7 +1349,10 @@ fn panic_hook_records_app_location_and_active_work_without_message() {
 
     let text = h.debug_log_text();
     for forbidden in ["secret-payload", "sk-ant-secret", "taro", "memo.txt"] {
-        assert!(!text.contains(forbidden), "{forbidden} がログに残っています: {text}");
+        assert!(
+            !text.contains(forbidden),
+            "{forbidden} がログに残っています: {text}"
+        );
     }
 }
 
@@ -1134,7 +1365,12 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
     {
         let h = Harness::new();
         h.save_settings(|s| s.capture_system_audio = false);
-        h.fixture.api.transcription_statuses.lock().unwrap().push_back(503);
+        h.fixture
+            .api
+            .transcription_statuses
+            .lock()
+            .unwrap()
+            .push_back(503);
         let note = h.note("503 から回復", "");
         h.record_until_transcribed(&note);
         h.ok("stop_recording", json!({}));
@@ -1186,13 +1422,22 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
-        let zipped_failed = rows.iter().find(|r| r["event"] == "transcription.failed").unwrap();
+        let zipped_failed = rows
+            .iter()
+            .find(|r| r["event"] == "transcription.failed")
+            .unwrap();
         assert_eq!(zipped_failed["fields"]["attempt"], 1);
         assert_eq!(zipped_failed["fields"]["maxAttempts"], 4);
         assert_eq!(zipped_failed["fields"]["willRetry"], true);
-        let zipped_recovered = rows.iter().find(|r| r["event"] == "transcription.recovered").unwrap();
+        let zipped_recovered = rows
+            .iter()
+            .find(|r| r["event"] == "transcription.recovered")
+            .unwrap();
         assert_eq!(zipped_recovered["fields"]["attempt"], 2);
-        let zipped_stopped = rows.iter().find(|r| r["event"] == "recording.stopped").unwrap();
+        let zipped_stopped = rows
+            .iter()
+            .find(|r| r["event"] == "recording.stopped")
+            .unwrap();
         assert_eq!(zipped_stopped["fields"]["transcriptionFailed"], 0);
         assert_eq!(zipped_stopped["fields"]["transcriptionRetried"], 1);
         assert!(!bundled_logs.contains(OPENAI_KEY));
@@ -1259,7 +1504,9 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
         *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
         let note = h.note("401 再試行なし", "");
         h.ok("start_recording", json!({ "noteId": note }));
-        wait_until("401 で録音が止まる", || (h.recording_state() == "idle").then_some(()));
+        wait_until("401 で録音が止まる", || {
+            (h.recording_state() == "idle").then_some(())
+        });
 
         assert_eq!(h.transcriptions().len(), 1, "401 は再試行しない");
         let failed = h.debug_log_events("transcription.failed");
@@ -1335,7 +1582,10 @@ fn settings_migration_write_failure_is_logged_without_stored_values() {
             file.read_to_string(&mut bundled).unwrap();
         }
     }
-    assert!(bundled.contains("\"settings.migration_failed\""), "{bundled}");
+    assert!(
+        bundled.contains("\"settings.migration_failed\""),
+        "{bundled}"
+    );
     assert!(!bundled.contains("whisper-1"), "{bundled}");
     assert!(!bundled.contains("テスト呼び名"), "{bundled}");
 }

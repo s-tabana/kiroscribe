@@ -34,9 +34,7 @@ impl RetryPolicy {
     /// n 回目（0 始まり）の失敗後に待つ時間: 1s, 2s, 4s, 8s, 8s …
     pub fn delay_after(&self, failure_index: u32) -> Duration {
         let factor = 2u32.saturating_pow(failure_index);
-        self.base_delay
-            .saturating_mul(factor)
-            .min(self.max_delay)
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
 }
 
@@ -224,10 +222,16 @@ mod tests {
                 async move {
                     if info.attempt == 1 {
                         let err = api(503);
-                        seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                        seen.lock().unwrap().push((
+                            info.attempt,
+                            info.max_attempts,
+                            info.will_retry(&err),
+                        ));
                         Err(err)
                     } else {
-                        seen.lock().unwrap().push((info.attempt, info.max_attempts, false));
+                        seen.lock()
+                            .unwrap()
+                            .push((info.attempt, info.max_attempts, false));
                         Ok("recovered")
                     }
                 }
@@ -247,7 +251,11 @@ mod tests {
                 let seen = &seen;
                 async move {
                     let err = api(503);
-                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    seen.lock().unwrap().push((
+                        info.attempt,
+                        info.max_attempts,
+                        info.will_retry(&err),
+                    ));
                     Err(err)
                 }
             },
@@ -255,7 +263,10 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(CoreError::Api { status: 503, .. })));
-        assert_eq!(*seen.lock().unwrap(), vec![(1, 3, true), (2, 3, true), (3, 3, false)]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(1, 3, true), (2, 3, true), (3, 3, false)]
+        );
 
         // 401 は 1 回目で will_retry が false になり再試行しない
         let seen = std::sync::Mutex::new(Vec::new());
@@ -265,7 +276,11 @@ mod tests {
                 let seen = &seen;
                 async move {
                     let err = api(401);
-                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    seen.lock().unwrap().push((
+                        info.attempt,
+                        info.max_attempts,
+                        info.will_retry(&err),
+                    ));
                     Err(err)
                 }
             },
@@ -287,7 +302,11 @@ mod tests {
                 let seen = &seen;
                 async move {
                     let err = api(503);
-                    seen.lock().unwrap().push((info.attempt, info.max_attempts, info.will_retry(&err)));
+                    seen.lock().unwrap().push((
+                        info.attempt,
+                        info.max_attempts,
+                        info.will_retry(&err),
+                    ));
                     Err(err)
                 }
             },

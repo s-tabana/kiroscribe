@@ -15,43 +15,81 @@ fn markdown_is_saved_as_utf8_only_to_markdown_or_text_files() {
     {
         let state = h.state();
         let db = state.db();
-        db.save_enhanced_notes(&note, "## 決定事項\n- リリースは 12/5", None).unwrap();
-        db.add_segment(&note, Speaker::Them, 1_000, 2_000, "来週の火曜はどうですか").unwrap();
+        db.save_enhanced_notes(&note, "## 決定事項\n- リリースは 12/5", None)
+            .unwrap();
+        db.add_segment(&note, Speaker::Them, 1_000, 2_000, "来週の火曜はどうですか")
+            .unwrap();
     }
     let options = json!({ "minutes": true, "notes": true, "transcript": true });
-    let exported = h.ok("export_markdown", json!({ "noteId": note, "options": options }));
+    let exported = h.ok(
+        "export_markdown",
+        json!({ "noteId": note, "options": options }),
+    );
     let markdown = exported["markdown"].as_str().unwrap();
-    for part in ["# 週次定例", "リリースは 12/5", "- リリース日を決める", "来週の火曜はどうですか"] {
-        assert!(markdown.contains(part), "書き出しに「{part}」がない: {markdown}");
+    for part in [
+        "# 週次定例",
+        "リリースは 12/5",
+        "- リリース日を決める",
+        "来週の火曜はどうですか",
+    ] {
+        assert!(
+            markdown.contains(part),
+            "書き出しに「{part}」がない: {markdown}"
+        );
     }
     let dir = h.fixture.file("save-markdown");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
     // 受け付ける拡張子（大文字小文字は問わない）
-    for name in ["議事録.md", "議事録.MD", "議事録.markdown", "議事録.txt", "議事録.Txt"] {
+    for name in [
+        "議事録.md",
+        "議事録.MD",
+        "議事録.markdown",
+        "議事録.txt",
+        "議事録.Txt",
+    ] {
         let path = dir.join(name);
-        let saved = h.ok("save_markdown", json!({ "noteId": note, "options": options, "path": path }));
+        let saved = h.ok(
+            "save_markdown",
+            json!({ "noteId": note, "options": options, "path": path }),
+        );
         assert_eq!(saved, Value::Null);
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes, markdown.as_bytes(), "{name}: 「Markdown をコピー」と同じ内容を UTF-8 で書く");
-        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "{name}: BOM を付けている");
+        assert_eq!(
+            bytes,
+            markdown.as_bytes(),
+            "{name}: 「Markdown をコピー」と同じ内容を UTF-8 で書く"
+        );
+        assert!(
+            !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "{name}: BOM を付けている"
+        );
     }
 
     // ほかの拡張子・拡張子なしには書かない
     for name in ["議事録.exe", "議事録.docx", "議事録", "md", "議事録.md.bak"] {
         let path = dir.join(name);
         let err = h
-            .call("save_markdown", json!({ "noteId": note, "options": options, "path": path }))
+            .call(
+                "save_markdown",
+                json!({ "noteId": note, "options": options, "path": path }),
+            )
             .unwrap_err();
-        assert_eq!(err, "保存できるのは .md / .markdown / .txt ファイルだけです", "{name}");
+        assert_eq!(
+            err, "保存できるのは .md / .markdown / .txt ファイルだけです",
+            "{name}"
+        );
         assert!(!path.exists(), "{name}: 断ったのにファイルを書いている");
     }
 
     // 書けなかったときは、理由を返す
     let path = dir.join("ないフォルダ").join("議事録.md");
     let err = h
-        .call("save_markdown", json!({ "noteId": note, "options": options, "path": path }))
+        .call(
+            "save_markdown",
+            json!({ "noteId": note, "options": options, "path": path }),
+        )
         .unwrap_err();
     assert!(err.starts_with("ファイルを保存できませんでした: "), "{err}");
     assert!(!path.exists());
@@ -79,7 +117,8 @@ fn only_https_links_are_opened_in_the_browser() {
         long.as_str(),
     ] {
         // 画面の invoke の reject の値が、そのまま 1 つの文字列（JSON の文字列）になっている
-        let rejected = super::super::invoke(&h.window, "open_external", json!({ "url": url })).unwrap_err();
+        let rejected =
+            super::super::invoke(&h.window, "open_external", json!({ "url": url })).unwrap_err();
         assert_eq!(
             rejected,
             Value::String("このリンクは開けません（https:// で始まるリンクだけを開けます）".into()),
@@ -88,8 +127,17 @@ fn only_https_links_are_opened_in_the_browser() {
     }
     assert!(!log.exists(), "断った URL を開こうとしている");
 
-    assert_eq!(h.ok("open_external", json!({ "url": "https://example.com/docs?x=1#top" })), Value::Null);
-    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "https://example.com/docs?x=1#top");
+    assert_eq!(
+        h.ok(
+            "open_external",
+            json!({ "url": "https://example.com/docs?x=1#top" })
+        ),
+        Value::Null
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "https://example.com/docs?x=1#top"
+    );
 }
 
 /// 終了の前に、録音を止めて、最後の発話の文字起こしが終わるのを待つ。
@@ -102,7 +150,10 @@ fn quitting_stops_the_recording_and_waits_for_the_last_transcript() {
     // 自分の発話が区切られた直後から 1.2 秒後は、次の発話の途中にあたる
     let known = h.segments(&note).len();
     wait_until("次の自分の発話", || {
-        h.segments(&note).into_iter().skip(known).find(|segment| segment["speaker"] == "me")
+        h.segments(&note)
+            .into_iter()
+            .skip(known)
+            .find(|segment| segment["speaker"] == "me")
     });
     std::thread::sleep(std::time::Duration::from_millis(1200));
     *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(800);
@@ -113,14 +164,20 @@ fn quitting_stops_the_recording_and_waits_for_the_last_transcript() {
 
     // 片づけが済んだ時点で、録音は止まり、話している途中だった発話まで保存されている
     assert_eq!(h.recording_state(), "idle");
-    assert!(h.transcriptions().len() > sent, "話している途中だった発話を、文字起こしに回していない");
+    assert!(
+        h.transcriptions().len() > sent,
+        "話している途中だった発話を、文字起こしに回していない"
+    );
     assert_eq!(
         h.segments(&note).len(),
         h.transcriptions().len(),
         "送った発話の文字起こしが保存される前に、終了へ進んでいる"
     );
     use tauri::Manager;
-    assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
+    assert!(h
+        .app
+        .state::<crate::background::BackgroundState>()
+        .is_quitting());
 }
 
 /// 録音を止めた直後の文字起こしの仕上げ中に終了しても、仕上げが終わって発話が保存されるまで待つ。
@@ -133,9 +190,13 @@ fn quitting_during_finishing_waits_for_the_last_transcript() {
 
     *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(1200);
     let sent = h.transcriptions().len();
-    wait_until("仕上げ待ち用の発話", || (h.transcriptions().len() > sent).then_some(()));
+    wait_until("仕上げ待ち用の発話", || {
+        (h.transcriptions().len() > sent).then_some(())
+    });
     let stopping = h.spawn("stop_recording", json!({}));
-    wait_until("仕上げ中の状態", || (h.recording_state() == "finishing").then_some(()));
+    wait_until("仕上げ中の状態", || {
+        (h.recording_state() == "finishing").then_some(())
+    });
 
     let segments_while_finishing = h.segments(&note).len();
     assert!(
@@ -162,7 +223,10 @@ fn quitting_during_finishing_waits_for_the_last_transcript() {
         "送った発話の文字起こしが保存される前に終了へ進んでいる"
     );
     use tauri::Manager;
-    assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
+    assert!(h
+        .app
+        .state::<crate::background::BackgroundState>()
+        .is_quitting());
 
     stopping.join().unwrap().unwrap();
     *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::ZERO;
@@ -181,7 +245,11 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
     assert_eq!(h.ok("get_settings", json!({}))["autoRecordMeetings"], false);
     // 開いている設定画面が追従できるよう、保存した設定をそのまま知らせる
     let told = h.events("settings-changed");
-    assert_eq!(told.len(), 1, "設定画面の「設定を保存」では知らせない（知らせるのは、画面の外で変わったとき）");
+    assert_eq!(
+        told.len(),
+        1,
+        "設定画面の「設定を保存」では知らせない（知らせるのは、画面の外で変わったとき）"
+    );
     assert_eq!(told[0], h.ok("get_settings", json!({})));
     assert_eq!(told[0]["myName"], "田中", "ほかの設定は変えない");
 
@@ -198,32 +266,65 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
 fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
     let h = Harness::new();
     let first = h.ok("get_settings", json!({}));
-    assert_eq!((first["autoRecordMeetings"].clone(), first["autoRecordRevision"].clone()), (json!(true), json!(0)));
+    assert_eq!(
+        (
+            first["autoRecordMeetings"].clone(),
+            first["autoRecordRevision"].clone()
+        ),
+        (json!(true), json!(0))
+    );
 
     // 画面の保存で自動録音を変えないときは、値も番号も進まない。
     let mut draft = h.settings();
     draft.my_name = "試験用".into();
-    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": false }));
-    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(0)));
+    let saved = h.ok(
+        "save_settings",
+        json!({ "settings": draft, "autoRecordChanged": false }),
+    );
+    assert_eq!(
+        (
+            saved["autoRecordMeetings"].clone(),
+            saved["autoRecordRevision"].clone()
+        ),
+        (json!(true), json!(0))
+    );
     assert!(h.events("settings-changed").is_empty());
 
     // トレイで切り替えると、番号が 1 つ進み、通知と読み取りが同じ組を返す。
     crate::background::toggle_auto_record(h.app.handle()).unwrap();
     let told = h.events("settings-changed");
     assert_eq!(told.len(), 1);
-    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(false), json!(1)));
+    assert_eq!(
+        (
+            told[0]["autoRecordMeetings"].clone(),
+            told[0]["autoRecordRevision"].clone()
+        ),
+        (json!(false), json!(1))
+    );
     assert_eq!(told[0], h.ok("get_settings", json!({})));
 
     // 画面の保存で自動録音を変えると、番号がもう 1 つ進み、応答と読み取りが同じ組を返す。画面の保存は通知を出さない。
     let mut draft = h.settings();
     draft.auto_record_meetings = true;
-    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": true }));
-    assert_eq!((saved["autoRecordMeetings"].clone(), saved["autoRecordRevision"].clone()), (json!(true), json!(2)));
+    let saved = h.ok(
+        "save_settings",
+        json!({ "settings": draft, "autoRecordChanged": true }),
+    );
+    assert_eq!(
+        (
+            saved["autoRecordMeetings"].clone(),
+            saved["autoRecordRevision"].clone()
+        ),
+        (json!(true), json!(2))
+    );
     assert_eq!(saved, h.ok("get_settings", json!({})));
     assert_eq!(h.events("settings-changed").len(), 1);
 
     // 値が同じ保存では、番号が進まない。
-    let saved = h.ok("save_settings", json!({ "settings": h.settings(), "autoRecordChanged": true }));
+    let saved = h.ok(
+        "save_settings",
+        json!({ "settings": h.settings(), "autoRecordChanged": true }),
+    );
     assert_eq!(saved["autoRecordRevision"], 2);
 }
 
@@ -275,7 +376,10 @@ fn session_ending_stops_recording_and_saves_last_transcript() {
         h.transcriptions().len(),
         "送った発話の文字起こしが保存される前に終了している"
     );
-    assert!(h.app.state::<crate::background::BackgroundState>().is_quitting());
+    assert!(h
+        .app
+        .state::<crate::background::BackgroundState>()
+        .is_quitting());
     assert!(
         h.app
             .state::<crate::lifecycle::LifecycleState>()
@@ -286,7 +390,8 @@ fn session_ending_stops_recording_and_saves_last_transcript() {
 
     // 終了処理に入ったあとは新しい録音を開始できない
     assert_eq!(
-        h.call("start_recording", json!({ "noteId": note })).unwrap_err(),
+        h.call("start_recording", json!({ "noteId": note }))
+            .unwrap_err(),
         "アプリを終了しています"
     );
 
@@ -316,9 +421,13 @@ fn session_ending_during_finishing_waits_for_last_transcript() {
 
     *h.fixture.api.transcription_delay.lock().unwrap() = std::time::Duration::from_millis(800);
     let sent = h.transcriptions().len();
-    wait_until("仕上げ待ち用の発話", || (h.transcriptions().len() > sent).then_some(()));
+    wait_until("仕上げ待ち用の発話", || {
+        (h.transcriptions().len() > sent).then_some(())
+    });
     let stopping = h.spawn("stop_recording", json!({}));
-    wait_until("仕上げ中の状態", || (h.recording_state() == "finishing").then_some(()));
+    wait_until("仕上げ中の状態", || {
+        (h.recording_state() == "finishing").then_some(())
+    });
 
     let segments_while_finishing = h.segments(&note).len();
     assert!(segments_while_finishing < h.transcriptions().len());
@@ -327,7 +436,11 @@ fn session_ending_during_finishing_waits_for_last_transcript() {
     crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, logoff);
     crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
 
-    assert_eq!(h.recording_state(), "idle", "仕上げの完了を待たずに終了している");
+    assert_eq!(
+        h.recording_state(),
+        "idle",
+        "仕上げの完了を待たずに終了している"
+    );
     assert!(h.segments(&note).len() > segments_while_finishing);
     assert_eq!(h.segments(&note).len(), h.transcriptions().len());
     let exits = h.debug_log_events("app.exit");
@@ -392,7 +505,9 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
         // 次の発話の文字起こしが待機上限（350ms）より十分長くかかる状態にする
         *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_secs(3);
         let sent = h.transcriptions().len();
-        wait_until("遅延中の発話", || (h.transcriptions().len() > sent).then_some(()));
+        wait_until("遅延中の発話", || {
+            (h.transcriptions().len() > sent).then_some(())
+        });
 
         let shutdown = SessionEndFlags::from_lparam(0);
         crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
@@ -409,17 +524,20 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
             elapsed < Duration::from_secs(2),
             "待機上限を超えて遅延の完了まで待っている: {elapsed:?}"
         );
-        assert_eq!(h.recording_state(), "idle", "上限超過後も仕上げ中の状態が残っている");
+        assert_eq!(
+            h.recording_state(),
+            "idle",
+            "上限超過後も仕上げ中の状態が残っている"
+        );
         assert!(
             h.segments(&note).len() >= saved_before,
             "保存済みの文字起こしが失われている"
         );
-        assert!(
-            h.app
-                .state::<crate::lifecycle::LifecycleState>()
-                .active_work()
-                .is_empty()
-        );
+        assert!(h
+            .app
+            .state::<crate::lifecycle::LifecycleState>()
+            .active_work()
+            .is_empty());
         let stopping = h.debug_log_events("recording.stopping");
         assert_eq!(stopping.len(), 1);
         assert_eq!(stopping[0]["fields"]["reason"], "appQuit");
@@ -444,9 +562,13 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
 
         *h.fixture.api.transcription_delay.lock().unwrap() = Duration::from_millis(1800);
         let sent = h.transcriptions().len();
-        wait_until("遅延中の仕上げ発話", || (h.transcriptions().len() > sent).then_some(()));
+        wait_until("遅延中の仕上げ発話", || {
+            (h.transcriptions().len() > sent).then_some(())
+        });
         let stopping = h.spawn("stop_recording", json!({}));
-        wait_until("仕上げ中", || (h.recording_state() == "finishing").then_some(()));
+        wait_until("仕上げ中", || {
+            (h.recording_state() == "finishing").then_some(())
+        });
 
         let shutdown = SessionEndFlags::from_lparam(0);
         crate::lifecycle::record_session_end(h.app.handle(), SessionEndPhase::Query, shutdown);
@@ -477,8 +599,8 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
 // [TRY-005][TRY-012][LOG-003]
 #[test]
 fn exit_after_tray_quit_or_startup_failure_is_consistent() {
-    use kiroscribe_core::debug_log::ExitReason;
     use kiroscribe_core::debug_log::DebugLog;
+    use kiroscribe_core::debug_log::ExitReason;
     use tauri::Manager;
 
     // 1. トレイ終了の通常経路: prepare_quit -> RunEvent::Exit
@@ -488,7 +610,9 @@ fn exit_after_tray_quit_or_startup_failure_is_consistent() {
         h.record_until_transcribed(&note);
 
         let handle = h.app.handle().clone();
-        tauri::async_runtime::block_on(async move { crate::background::prepare_quit(&handle).await });
+        tauri::async_runtime::block_on(
+            async move { crate::background::prepare_quit(&handle).await },
+        );
         crate::on_run_event(h.app.handle(), &tauri::RunEvent::Exit);
 
         assert_eq!(h.debug_log_events("recording.stopping").len(), 1);
@@ -529,7 +653,10 @@ fn exit_after_tray_quit_or_startup_failure_is_consistent() {
 
 fn tray_checked(h: &Harness) -> bool {
     use tauri::Manager;
-    h.app.state::<crate::background::BackgroundState>().tray_auto_checked.load(std::sync::atomic::Ordering::SeqCst)
+    h.app
+        .state::<crate::background::BackgroundState>()
+        .tray_auto_checked
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 // [TRY-004][IPC-002]
@@ -539,12 +666,18 @@ fn saving_other_fields_preserves_the_tray_choice() {
     let mut draft = h.settings();
     draft.my_name = "試験用".into();
     crate::background::toggle_auto_record(h.app.handle()).unwrap();
-    let saved = h.ok("save_settings", json!({ "settings": draft, "autoRecordChanged": false }));
+    let saved = h.ok(
+        "save_settings",
+        json!({ "settings": draft, "autoRecordChanged": false }),
+    );
     assert_eq!(saved["myName"], "試験用");
     assert_eq!(saved["autoRecordMeetings"], false);
     assert!(!h.settings().auto_record_meetings);
     assert!(!tray_checked(&h));
-    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+        false
+    );
 }
 
 // [TRY-004]
@@ -573,7 +706,10 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     });
     assert!(!h.settings().auto_record_meetings);
     assert!(!tray_checked(&h));
-    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], false);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+        false
+    );
 }
 
 // [TRY-004][LOG-009]
@@ -589,7 +725,10 @@ fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     assert!(crate::background::toggle_auto_record(h.app.handle()).is_err());
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
-    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+        true
+    );
     assert_eq!(
         h.events("settings-changed").last().unwrap(),
         &h.ok("get_settings", json!({})),
@@ -611,7 +750,8 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     draft.auto_record_meetings = false;
     tauri::async_runtime::block_on(async {
         let guard = state.settings_save.lock().await;
-        let save = crate::commands::dialog::save_settings(app.clone(), h.state(), draft, Some(true));
+        let save =
+            crate::commands::dialog::save_settings(app.clone(), h.state(), draft, Some(true));
         tokio::pin!(save);
         tokio::select! {
             biased;
@@ -627,7 +767,10 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     });
     assert!(h.settings().auto_record_meetings);
     assert!(tray_checked(&h));
-    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+        true
+    );
 }
 
 // [TRY-004][IPC-005]
@@ -635,17 +778,38 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
 fn a_tray_save_of_the_stored_value_advances_the_revision() {
     let h = Harness::new();
     let revision = h.state().next_tray_revision();
-    tauri::async_runtime::block_on(crate::background::save_tray_choice(h.app.handle(), true, revision)).unwrap();
+    tauri::async_runtime::block_on(crate::background::save_tray_choice(
+        h.app.handle(),
+        true,
+        revision,
+    ))
+    .unwrap();
     let told = h.events("settings-changed");
     assert_eq!(told.len(), 1);
-    assert_eq!((told[0]["autoRecordMeetings"].clone(), told[0]["autoRecordRevision"].clone()), (json!(true), json!(1)));
+    assert_eq!(
+        (
+            told[0]["autoRecordMeetings"].clone(),
+            told[0]["autoRecordRevision"].clone()
+        ),
+        (json!(true), json!(1))
+    );
     assert_eq!(told[0], h.ok("get_settings", json!({})));
 }
 
-pub(super) fn register_auto_item(h: &Harness) -> tauri::menu::CheckMenuItem<crate::runtime::Runtime> {
+pub(super) fn register_auto_item(
+    h: &Harness,
+) -> tauri::menu::CheckMenuItem<crate::runtime::Runtime> {
     use tauri::Manager;
     let app = h.app.handle();
-    let item = tauri::menu::CheckMenuItem::with_id(app, "auto-record", "自動録音", true, true, None::<&str>).unwrap();
+    let item = tauri::menu::CheckMenuItem::with_id(
+        app,
+        "auto-record",
+        "自動録音",
+        true,
+        true,
+        None::<&str>,
+    )
+    .unwrap();
     let background = app.state::<crate::background::BackgroundState>();
     background.register_auto_item(item.clone(), true);
     item
@@ -672,7 +836,10 @@ fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
     assert_eq!(h.debug_log_events("settings.tray_save_failed").len(), 1);
     assert!(item.is_checked().unwrap());
     assert!(h.settings().auto_record_meetings);
-    assert_eq!(h.events("settings-changed").last().unwrap()["autoRecordMeetings"], true);
+    assert_eq!(
+        h.events("settings-changed").last().unwrap()["autoRecordMeetings"],
+        true
+    );
 }
 
 // [TRY-004]
@@ -698,7 +865,10 @@ fn two_clicks_then_a_read_error_restore_the_last_saved_check() {
 }
 
 /// 保存を止めたまま仮想時計を進め、保存が終わると期限を待たずに処理が再開することを確かめる。
-pub(super) fn assert_waits_for_tray_save<T>(h: &Harness, action: impl std::future::Future<Output = T>) -> T {
+pub(super) fn assert_waits_for_tray_save<T>(
+    h: &Harness,
+    action: impl std::future::Future<Output = T>,
+) -> T {
     use crate::background::{on_tray_menu, BackgroundState};
     use std::time::Duration;
     use tauri::Manager;
@@ -735,7 +905,9 @@ pub(super) fn assert_waits_for_tray_save<T>(h: &Harness, action: impl std::futur
         assert!(h.settings().auto_record_meetings);
         drop(save);
         // 保存は Tauri の別のランタイムで進む。完了の通知まで仮想時計を止めておく。
-        wait_until("トレイの保存完了", || (background.completed_tray_revision() == 1).then_some(()));
+        wait_until("トレイの保存完了", || {
+            (background.completed_tray_revision() == 1).then_some(())
+        });
         let result = action.await;
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert!(!h.settings().auto_record_meetings);
@@ -766,11 +938,16 @@ fn settings_wait_times_out_after_two_seconds() {
         .unwrap()
         .block_on(async {
             let started = tokio::time::Instant::now();
-            tokio::time::timeout(Duration::from_secs(3), crate::background::wait_for_settings(h.app.handle()))
-                .await
-                .expect("設定の保存待ちが終了しません");
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::background::wait_for_settings(h.app.handle()),
+            )
+            .await
+            .expect("設定の保存待ちが終了しません");
             // タイマーの分解能による丸めだけを許容する。
-            assert!((Duration::from_secs(2)..=Duration::from_millis(2001)).contains(&started.elapsed()));
+            assert!(
+                (Duration::from_secs(2)..=Duration::from_millis(2001)).contains(&started.elapsed())
+            );
         });
 }
 

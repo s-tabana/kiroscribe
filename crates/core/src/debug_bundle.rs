@@ -122,7 +122,7 @@ fn readme(environment: &Environment) -> String {
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
-         - システムドライブの Program Files・Program Files (x86)・Program Files\\WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
+         - Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち、ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名\n\
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
@@ -138,14 +138,24 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut names = Vec::new();
-    let mut add = |zip: &mut ZipWriter<Cursor<Vec<u8>>>, name: String, bytes: &[u8]| -> std::io::Result<()> {
-        zip.start_file(name.as_str(), options).map_err(std::io::Error::other)?;
-        zip.write_all(bytes)?;
-        names.push(name);
-        Ok(())
-    };
-    add(&mut zip, README.into(), readme(input.environment).as_bytes())?;
-    add(&mut zip, ENVIRONMENT.into(), &serde_json::to_vec_pretty(input.environment)?)?;
+    let mut add =
+        |zip: &mut ZipWriter<Cursor<Vec<u8>>>, name: String, bytes: &[u8]| -> std::io::Result<()> {
+            zip.start_file(name.as_str(), options)
+                .map_err(std::io::Error::other)?;
+            zip.write_all(bytes)?;
+            names.push(name);
+            Ok(())
+        };
+    add(
+        &mut zip,
+        README.into(),
+        readme(input.environment).as_bytes(),
+    )?;
+    add(
+        &mut zip,
+        ENVIRONMENT.into(),
+        &serde_json::to_vec_pretty(input.environment)?,
+    )?;
     // 保存も提出も、ここを通る。許可対象のアプリ名・区分だけを残し、窓やタブの題・パスは入れない。
     add(
         &mut zip,
@@ -161,7 +171,11 @@ pub fn build_bundle(input: &BundleInput<'_>) -> std::io::Result<(Vec<u8>, Vec<St
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        add(&mut zip, format!("{LOG_DIR}/{name}"), &log_for_bundle(&bytes))?;
+        add(
+            &mut zip,
+            format!("{LOG_DIR}/{name}"),
+            &log_for_bundle(&bytes),
+        )?;
     }
     let cursor = zip.finish().map_err(std::io::Error::other)?;
     Ok((cursor.into_inner(), names))
@@ -270,7 +284,9 @@ fn windows_current_version() -> Option<winreg::RegKey> {
 #[cfg(windows)]
 fn windows_version() -> Option<String> {
     let key = windows_current_version()?;
-    let product: String = key.get_value("ProductName").unwrap_or_else(|_| "Windows".into());
+    let product: String = key
+        .get_value("ProductName")
+        .unwrap_or_else(|_| "Windows".into());
     let display: String = key.get_value("DisplayVersion").unwrap_or_default();
     let build: String = key.get_value("CurrentBuild").unwrap_or_default();
     let ubr: u32 = key.get_value("UBR").unwrap_or(0);
@@ -280,7 +296,11 @@ fn windows_version() -> Option<String> {
     } else {
         product
     };
-    let display = if display.is_empty() { String::new() } else { format!(" {display}") };
+    let display = if display.is_empty() {
+        String::new()
+    } else {
+        format!(" {display}")
+    };
     // ビルド番号を読めないときは、「(build .0)」のような値を書かない
     let build = build_number(&build, ubr)
         .map(|build| format!(" (build {build})"))
@@ -293,7 +313,9 @@ mod tests {
     use std::io::Read;
 
     use super::*;
-    use crate::browser_signals::{BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView};
+    use crate::browser_signals::{
+        BrowserFrameSnap, BrowserProcessSnap, BrowserTabSnap, BrowserView,
+    };
     use crate::meeting_record::MeetingRecorder;
     use crate::meetings::{MicUser, Observation};
 
@@ -457,7 +479,10 @@ mod tests {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let mut read = |name: &str| {
             let mut text = String::new();
-            zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+            zip.by_name(name)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
             text
         };
         let env: Value = serde_json::from_str(&read(ENVIRONMENT)).unwrap();
@@ -504,8 +529,10 @@ mod tests {
         let legacy_exit = r#"{"at":"2026-11-28T10:02:00.000+09:00","level":"info","source":"app","event":"app.exit","marker":"drop-unknown-top-level"}"#;
         let windows = r#"{"event":"meeting.check","fields":{"windowTitles":["window-title-sample"],"verdict":"noMicUse"}}"#;
         let unknown_event = r#"{"event":"unknown.custom","fields":{"tabTitles":["tab-title-sample"],"kept":"drop-unknown-event"}}"#;
-        let partial = r#"{"event":"meeting.check","fields":{"browserTitles":["partial-title-sample""#;
-        let original = format!("{old}\n{current_v2}\n{legacy_exit}\n{windows}\n{unknown_event}\n{partial}");
+        let partial =
+            r#"{"event":"meeting.check","fields":{"browserTitles":["partial-title-sample""#;
+        let original =
+            format!("{old}\n{current_v2}\n{legacy_exit}\n{windows}\n{unknown_event}\n{partial}");
         std::fs::write(&log_path, &original).unwrap();
         let environment = Environment {
             app_version: "0.5.0".into(),
@@ -536,7 +563,11 @@ mod tests {
             original.as_bytes(),
             "保存のあとも原本は変えない"
         );
-        assert_eq!(std::fs::read(&out).unwrap(), submitted, "保存と提出は同じ ZIP");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            submitted,
+            "保存と提出は同じ ZIP"
+        );
 
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let mut stored = String::new();
@@ -558,7 +589,10 @@ mod tests {
             "drop-unknown-event",
             "unknown.custom",
         ] {
-            assert!(!stored.contains(marker), "除外対象が ZIP に残っています: {stored}");
+            assert!(
+                !stored.contains(marker),
+                "除外対象が ZIP に残っています: {stored}"
+            );
         }
         let log = {
             let mut text = String::new();
@@ -644,7 +678,10 @@ mod tests {
         }
 
         // 確認できた安全な欄は残る。
-        assert!(bundled.contains("\"command\":\"add_search_folder\""), "{bundled}");
+        assert!(
+            bundled.contains("\"command\":\"add_search_folder\""),
+            "{bundled}"
+        );
         assert!(bundled.contains("\"ms\":420"), "{bundled}");
         assert!(bundled.contains("\"bytes\":8000"), "{bundled}");
         assert!(bundled.contains("\"kind\":\"network\""), "{bundled}");
@@ -771,10 +808,7 @@ mod tests {
             serde_json::json!({ "app": "discord", "captureOnly": true })
         );
         assert_eq!(parsed[1]["event"], "meeting.capture_only_cleared");
-        assert_eq!(
-            parsed[1]["fields"],
-            serde_json::json!({ "app": "discord" })
-        );
+        assert_eq!(parsed[1]["fields"], serde_json::json!({ "app": "discord" }));
         assert_eq!(parsed[2]["event"], "meeting.auto_record.enabled");
         assert_eq!(
             parsed[2]["fields"],
@@ -1199,7 +1233,7 @@ mod tests {
 
         // README にアプリ名の範囲と logs/ の記載がある
         assert!(
-            readme_text.contains(r"Program Files・Program Files (x86)・Program Files\WindowsApps")
+            readme_text.contains("Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリ")
                 && readme_text.contains("publisher")
                 && readme_text.contains("update.exe")
                 && readme_text.contains("logs/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕"),
@@ -1265,7 +1299,8 @@ mod tests {
                 "other",
             ]
         );
-        let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]["sessions"]
+        let record_sessions: Vec<&str> = stored["entries"][0]["signals"]["captureSessions"]
+            ["sessions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1288,7 +1323,10 @@ mod tests {
             r"C:\",
             "C:#",
         ] {
-            assert!(!combined.contains(forbidden), "{forbidden} が残っています: {combined}");
+            assert!(
+                !combined.contains(forbidden),
+                "{forbidden} が残っています: {combined}"
+            );
         }
 
         // 冪等性と、改ざんされた v: 2 行（UserFolder に未知アプリ名・フルパス混入・自己署名の発行元 ID）の除外
@@ -1301,15 +1339,26 @@ mod tests {
         let parsed: Value = serde_json::from_str(sanitized_v2.trim()).unwrap();
         assert_eq!(
             parsed["fields"]["micInUse"],
-            serde_json::json!(["other", "other", "newmeet.exe", "devsample.meetapp_publisher"])
+            serde_json::json!([
+                "other",
+                "other",
+                "newmeet.exe",
+                "devsample.meetapp_publisher"
+            ])
         );
         assert_eq!(parsed["fields"]["micStore"]["changed"][0]["name"], "other");
-        assert_eq!(parsed["fields"]["micStore"]["changed"][1]["name"], "ok-app.exe");
+        assert_eq!(
+            parsed["fields"]["micStore"]["changed"][1]["name"],
+            "ok-app.exe"
+        );
         assert_eq!(
             parsed["fields"]["micStore"]["changed"][2]["name"],
             "devsample.meetapp_publisher"
         );
-        assert_eq!(parsed["fields"]["captureSessions"]["sessions"][0]["name"], "other");
+        assert_eq!(
+            parsed["fields"]["captureSessions"]["sessions"][0]["name"],
+            "other"
+        );
         assert!(
             !sanitized_v2.contains("taro")
                 && !sanitized_v2.contains("secret-user-app")
@@ -1442,7 +1491,8 @@ mod tests {
         assert!(
             readme_text.contains("パニックのメッセージ")
                 && readme_text.contains("前回終了記録の欠落")
-                && readme_text.contains("パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分"),
+                && readme_text
+                    .contains("パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分"),
             "{readme_text}"
         );
 
@@ -1713,7 +1763,10 @@ mod tests {
         let legacy_sanitized =
             String::from_utf8(log_for_bundle(legacy_tampered.as_bytes())).unwrap();
         let legacy_line: Value = serde_json::from_str(legacy_sanitized.trim()).unwrap();
-        assert!(legacy_line["fields"].get("dropped").is_none(), "{legacy_line}");
+        assert!(
+            legacy_line["fields"].get("dropped").is_none(),
+            "{legacy_line}"
+        );
         assert!(legacy_line["fields"].get("text").is_none(), "{legacy_line}");
         assert_eq!(legacy_line["fields"]["speaker"], "them");
     }
@@ -1851,7 +1904,10 @@ mod tests {
             },
             None,
         );
-        assert_eq!(or_default.transcription_provider, TranscriptionProvider::OpenRouter);
+        assert_eq!(
+            or_default.transcription_provider,
+            TranscriptionProvider::OpenRouter
+        );
         assert_eq!(or_default.transcription_model, "openai/gpt-transcribe");
         let or_edited = SafeSettings::new(
             &Settings {
@@ -1896,7 +1952,12 @@ mod tests {
 
         let tampered = r#"{"v":2,"at":"2026-12-19T10:00:00.000+09:00","level":"info","source":"app","event":"recording.started","fields":{"noteId":"11111111-1111-4111-8111-111111111111","auto":null,"micSelected":false,"systemAudio":true,"sources":["me"],"transcriptionProvider":"custom","transcriptionBaseUrl":"https://stt-secret.corp.example.com/v1","transcriptionModel":"corp-private-stt-v9","language":"ja"}}"#;
         let checked = String::from_utf8(log_for_bundle(tampered.as_bytes())).unwrap();
-        for forbidden in ["stt-secret", "corp.example.com", "corp-private-stt-v9", "transcriptionBaseUrl"] {
+        for forbidden in [
+            "stt-secret",
+            "corp.example.com",
+            "corp-private-stt-v9",
+            "transcriptionBaseUrl",
+        ] {
             assert!(!checked.contains(forbidden), "{checked}");
         }
         let parsed: Value = serde_json::from_str(checked.trim()).unwrap();

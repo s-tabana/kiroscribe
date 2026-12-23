@@ -167,7 +167,6 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 | 接頭辞 | 領域 |
 | --- | --- |
 | CMP | [会議の相棒](planned/cmp.md) |
-| IDX | [資料の索引](planned/idx.md) |
 | CONN | [サービスの接続](planned/conn.md) |
 | MTG | [会議の自動検出（作り替え）](planned/mtg.md) |
 

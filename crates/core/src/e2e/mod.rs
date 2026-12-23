@@ -135,7 +135,10 @@ struct State {
 static STATE: OnceLock<Result<State, String>> = OnceLock::new();
 
 /// 作業フォルダの指定を探す。環境変数を先に見て、なければ起動の引数（`--kiroscribe-e2e-dir=<パス>`）を見る。
-pub fn find_dir(env: Option<OsString>, args: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
+pub fn find_dir(
+    env: Option<OsString>,
+    args: impl IntoIterator<Item = OsString>,
+) -> Option<PathBuf> {
     if let Some(dir) = env.filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -155,12 +158,18 @@ fn load_from_env() -> Result<State, String> {
         });
     };
     if !dir.is_absolute() {
-        return Err(format!("作業フォルダ（{DIR_ENV}）は絶対パスで指定してください（現在: {}）", dir.display()));
+        return Err(format!(
+            "作業フォルダ（{DIR_ENV}）は絶対パスで指定してください（現在: {}）",
+            dir.display()
+        ));
     }
-    std::fs::create_dir_all(&dir).map_err(|err| format!("{} を作成できません: {err}", dir.display()))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("{} を作成できません: {err}", dir.display()))?;
     let path = dir.join(CONFIG_FILE);
     let config = match std::fs::read_to_string(&path) {
-        Ok(text) => parse_config(&text).map_err(|err| format!("{} を読めません: {err}", path.display()))?,
+        Ok(text) => {
+            parse_config(&text).map_err(|err| format!("{} を読めません: {err}", path.display()))?
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(err) => return Err(format!("{} を読めません: {err}", path.display())),
     };
@@ -176,7 +185,10 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
 }
 
 fn state() -> Result<&'static State, &'static str> {
-    STATE.get_or_init(load_from_env).as_ref().map_err(String::as_str)
+    STATE
+        .get_or_init(load_from_env)
+        .as_ref()
+        .map_err(String::as_str)
 }
 
 /// 環境変数の代わりに、作業フォルダと設定を直接与える（同じプロセスの中で動かす結合テスト用）。
@@ -252,12 +264,19 @@ pub fn anthropic_base_url() -> Option<String> {
 /// 使い方（raw）とリリース一覧（API）の接続先。
 pub fn github_base_urls() -> (Option<String>, Option<String>) {
     let config = config();
-    (endpoint(&config.github_raw_base_url), endpoint(&config.github_api_base_url))
+    (
+        endpoint(&config.github_raw_base_url),
+        endpoint(&config.github_api_base_url),
+    )
 }
 
 /// アプリ内更新の `latest.json` の URL。
 pub fn update_endpoint() -> Option<String> {
-    let configured = config().update_endpoint.as_deref().map(str::trim).filter(|url| !url.is_empty());
+    let configured = config()
+        .update_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
     dir().ok().flatten()?;
     Some(configured.map_or_else(|| format!("{BLOCKED_URL}/latest.json"), str::to_string))
 }
@@ -299,7 +318,11 @@ pub fn simulated_meeting() -> Option<Option<MeetingApp>> {
         return None;
     }
     let path = file(MEETING_FILE)?;
-    Some(std::fs::read_to_string(path).ok().and_then(|text| parse_meeting(&text)))
+    Some(
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| parse_meeting(&text)),
+    )
 }
 
 /// `meeting.txt` の内容（`googleMeet`・`slackHuddle`・`zoom`・`teams`・`discord`）を読む。
@@ -329,21 +352,39 @@ mod tests {
     /// [UPD-018]
     #[test]
     fn the_work_directory_comes_from_the_environment_or_the_arguments() {
-        let work = if cfg!(windows) { r"C:\work\e2e" } else { "/work/e2e" };
+        let work = if cfg!(windows) {
+            r"C:\work\e2e"
+        } else {
+            "/work/e2e"
+        };
         let other = if cfg!(windows) { r"C:\other" } else { "/other" };
         assert_eq!(find_dir(None, args(&[])), None);
         assert_eq!(find_dir(None, args(&["--autostart"])), None);
-        assert_eq!(find_dir(Some(work.into()), args(&[])), Some(PathBuf::from(work)));
+        assert_eq!(
+            find_dir(Some(work.into()), args(&[])),
+            Some(PathBuf::from(work))
+        );
         let from_arg = format!("--kiroscribe-e2e-dir={work}");
-        assert_eq!(find_dir(None, args(&["--autostart", &from_arg])), Some(PathBuf::from(work)));
+        assert_eq!(
+            find_dir(None, args(&["--autostart", &from_arg])),
+            Some(PathBuf::from(work))
+        );
         assert_eq!(
             find_dir(Some(other.into()), args(&[&from_arg])),
             Some(PathBuf::from(other)),
             "環境変数があれば、そちらを使う"
         );
-        assert_eq!(find_dir(Some("".into()), args(&[&from_arg])), Some(PathBuf::from(work)), "空の環境変数は無いのと同じ");
+        assert_eq!(
+            find_dir(Some("".into()), args(&[&from_arg])),
+            Some(PathBuf::from(work)),
+            "空の環境変数は無いのと同じ"
+        );
         assert_eq!(find_dir(None, args(&["--kiroscribe-e2e-dir="])), None);
-        assert_eq!(find_dir(None, args(&["--kiroscribe-e2e-dir", work])), None, "= でつないだ形だけを受け付ける");
+        assert_eq!(
+            find_dir(None, args(&["--kiroscribe-e2e-dir", work])),
+            None,
+            "= でつないだ形だけを受け付ける"
+        );
     }
 
     #[test]
@@ -359,7 +400,10 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.openai_base_url.as_deref(), Some("http://127.0.0.1:4010/openai/v1/"));
+        assert_eq!(
+            config.openai_base_url.as_deref(),
+            Some("http://127.0.0.1:4010/openai/v1/")
+        );
         assert_eq!(config.anthropic_base_url, None);
         assert_eq!(config.update_pubkey.as_deref(), Some("KEY"));
         assert_eq!(config.audio.mic.as_deref(), Some("speech"));
@@ -367,7 +411,10 @@ mod tests {
         assert_eq!(config.timing.meeting_end_grace_ms, Some(3000));
         assert_eq!(config.timing.meeting_poll_ms, None);
         // 末尾の / は取り除いて使う
-        assert_eq!(trimmed(&config.openai_base_url).as_deref(), Some("http://127.0.0.1:4010/openai/v1"));
+        assert_eq!(
+            trimmed(&config.openai_base_url).as_deref(),
+            Some("http://127.0.0.1:4010/openai/v1")
+        );
         assert_eq!(trimmed(&Some("  ".into())), None);
     }
 
@@ -389,7 +436,10 @@ mod tests {
             Some("http://127.0.0.1:4010/openai/v1")
         );
         assert_eq!(resolve_endpoint(true, &None).as_deref(), Some(BLOCKED_URL));
-        assert_eq!(resolve_endpoint(true, &Some(" ".into())).as_deref(), Some(BLOCKED_URL));
+        assert_eq!(
+            resolve_endpoint(true, &Some(" ".into())).as_deref(),
+            Some(BLOCKED_URL)
+        );
         // 作業フォルダがなければ差し替えない（feature を付けた単体テストなどは、製品と同じ接続先のまま）
         assert_eq!(resolve_endpoint(false, &configured), None);
         assert_eq!(resolve_endpoint(false, &None), None);
@@ -399,8 +449,14 @@ mod tests {
     // [SEC-012][SEC-015]
     #[test]
     fn log_intake_is_local_and_explicit_inside_a_work_directory() {
-        assert_eq!(resolve_log_intake(Err("作業フォルダを読み込めません")), None);
-        let mut state = State { dir: None, config: Config::default() };
+        assert_eq!(
+            resolve_log_intake(Err("作業フォルダを読み込めません")),
+            None
+        );
+        let mut state = State {
+            dir: None,
+            config: Config::default(),
+        };
         state.config.log_intake_url = Some("http://127.0.0.1:4010/logs".into());
         assert_eq!(resolve_log_intake(Ok(&state)), None);
         state.dir = Some(PathBuf::from("work"));
@@ -414,7 +470,10 @@ mod tests {
             Some(("http://127.0.0.1:4010/logs".into(), LOG_INTAKE_TOKEN.into()))
         );
         let config = parse_config(r#"{"logIntakeUrl": "http://127.0.0.1:4010/logs"}"#).unwrap();
-        assert_eq!(config.log_intake_url.as_deref(), Some("http://127.0.0.1:4010/logs"));
+        assert_eq!(
+            config.log_intake_url.as_deref(),
+            Some("http://127.0.0.1:4010/logs")
+        );
     }
 
     #[test]
@@ -424,27 +483,42 @@ mod tests {
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(8),
         };
-        assert!(shortened_retry(&Timing::default(), &default).is_none(), "指定がなければ本来の値");
+        assert!(
+            shortened_retry(&Timing::default(), &default).is_none(),
+            "指定がなければ本来の値"
+        );
 
         let timing = Timing {
             retry_base_delay_ms: Some(20),
             ..Timing::default()
         };
         let shortened = shortened_retry(&timing, &default).unwrap();
-        assert_eq!(shortened.max_attempts, 4, "回数は変えない（何回目であきらめるかも確かめたいので）");
-        let delays: Vec<u128> = (0..5).map(|i| shortened.delay_after(i).as_millis()).collect();
+        assert_eq!(
+            shortened.max_attempts, 4,
+            "回数は変えない（何回目であきらめるかも確かめたいので）"
+        );
+        let delays: Vec<u128> = (0..5)
+            .map(|i| shortened.delay_after(i).as_millis())
+            .collect();
         assert_eq!(delays, [20, 40, 80, 160, 160]);
     }
 
     #[test]
     fn meeting_file_names_a_meeting_app() {
         assert_eq!(parse_meeting("googleMeet\n"), Some(MeetingApp::GoogleMeet));
-        assert_eq!(parse_meeting("  slackHuddle "), Some(MeetingApp::SlackHuddle));
+        assert_eq!(
+            parse_meeting("  slackHuddle "),
+            Some(MeetingApp::SlackHuddle)
+        );
         assert_eq!(parse_meeting("zoom"), Some(MeetingApp::Zoom));
         assert_eq!(parse_meeting("teams"), Some(MeetingApp::Teams));
         assert_eq!(parse_meeting("discord"), Some(MeetingApp::Discord));
         assert_eq!(parse_meeting(""), None);
         assert_eq!(parse_meeting("  \n"), None);
-        assert_eq!(parse_meeting("Google Meet"), None, "表示名ではなく識別子で書く");
+        assert_eq!(
+            parse_meeting("Google Meet"),
+            None,
+            "表示名ではなく識別子で書く"
+        );
     }
 }

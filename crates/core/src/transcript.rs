@@ -164,7 +164,9 @@ pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> 
     let mut start = first_end;
     for (index, brk) in breaks.iter().enumerate() {
         let end = match breaks.get(index + 1) {
-            Some(next) => start + segments[start..].partition_point(|s| s.started_at < next.started_at),
+            Some(next) => {
+                start + segments[start..].partition_point(|s| s.started_at < next.started_at)
+            }
             None => segments.len(),
         };
         rounds.push(Round {
@@ -180,7 +182,11 @@ pub fn split_rounds<'a>(segments: &'a [Segment], breaks: &[TranscriptBreak]) -> 
 impl Database {
     /// 文字起こしが 1 件以上あるノートで録音を始めるときに、`started_at` の位置に区切りを足す。
     /// 回の番号は、それまでの区切りの数 + 2。文字起こしがなければ何もしない。
-    pub fn add_break_if_resumed(&self, note_id: &str, started_at: i64) -> Result<Option<TranscriptBreak>> {
+    pub fn add_break_if_resumed(
+        &self,
+        note_id: &str,
+        started_at: i64,
+    ) -> Result<Option<TranscriptBreak>> {
         let segments: i64 = self.conn().query_row(
             "SELECT count(*) FROM transcript_segments WHERE note_id = ?1",
             [note_id],
@@ -240,9 +246,12 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let note = db.create_note().unwrap();
         // 相手の発話の文字起こしが後から届いても、開始時刻順に並ぶ
-        db.add_segment(&note.id, Speaker::Me, 2_000, 3_000, "二番目").unwrap();
-        db.add_segment(&note.id, Speaker::Them, 1_000, 1_800, "一番目").unwrap();
-        db.add_segment(&note.id, Speaker::Them, 4_000, 5_000, "三番目").unwrap();
+        db.add_segment(&note.id, Speaker::Me, 2_000, 3_000, "二番目")
+            .unwrap();
+        db.add_segment(&note.id, Speaker::Them, 1_000, 1_800, "一番目")
+            .unwrap();
+        db.add_segment(&note.id, Speaker::Them, 4_000, 5_000, "三番目")
+            .unwrap();
 
         let segments = db.list_segments(&note.id).unwrap();
         let texts: Vec<_> = segments.iter().map(|s| s.text.as_str()).collect();
@@ -288,11 +297,13 @@ mod tests {
         let note = db.create_note().unwrap();
         // 文字起こしのないノートで始めた録音（1 回目）には、区切りを付けない
         assert_eq!(db.add_break_if_resumed(&note.id, 1_000).unwrap(), None);
-        db.add_segment(&note.id, Speaker::Me, 1_500, 2_000, "一回目").unwrap();
+        db.add_segment(&note.id, Speaker::Me, 1_500, 2_000, "一回目")
+            .unwrap();
 
         let second = db.add_break_if_resumed(&note.id, 10_000).unwrap().unwrap();
         assert_eq!((second.round, second.started_at), (2, 10_000));
-        db.add_segment(&note.id, Speaker::Them, 10_500, 11_000, "二回目").unwrap();
+        db.add_segment(&note.id, Speaker::Them, 10_500, 11_000, "二回目")
+            .unwrap();
         let third = db.add_break_if_resumed(&note.id, 20_000).unwrap().unwrap();
         assert_eq!(third.round, 3);
         assert_eq!(db.list_breaks(&note.id).unwrap(), vec![second, third]);
@@ -303,16 +314,30 @@ mod tests {
     fn a_break_without_any_utterance_after_it_is_removed() {
         let db = Database::open_in_memory().unwrap();
         let note = db.create_note().unwrap();
-        db.add_segment(&note.id, Speaker::Me, 1_000, 2_000, "一回目").unwrap();
+        db.add_segment(&note.id, Speaker::Me, 1_000, 2_000, "一回目")
+            .unwrap();
         let kept = db.add_break_if_resumed(&note.id, 10_000).unwrap().unwrap();
-        db.add_segment(&note.id, Speaker::Me, 10_200, 11_000, "二回目").unwrap();
-        assert!(!db.remove_break_if_empty(kept.id).unwrap(), "発話のある回は残す");
+        db.add_segment(&note.id, Speaker::Me, 10_200, 11_000, "二回目")
+            .unwrap();
+        assert!(
+            !db.remove_break_if_empty(kept.id).unwrap(),
+            "発話のある回は残す"
+        );
 
         let empty = db.add_break_if_resumed(&note.id, 20_000).unwrap().unwrap();
-        assert!(db.remove_break_if_empty(empty.id).unwrap(), "何も話さなかった回は消す");
+        assert!(
+            db.remove_break_if_empty(empty.id).unwrap(),
+            "何も話さなかった回は消す"
+        );
         assert_eq!(db.list_breaks(&note.id).unwrap(), vec![kept]);
         // 消したあとに再開したときも、番号は続きになる
-        assert_eq!(db.add_break_if_resumed(&note.id, 30_000).unwrap().unwrap().round, 3);
+        assert_eq!(
+            db.add_break_if_resumed(&note.id, 30_000)
+                .unwrap()
+                .unwrap()
+                .round,
+            3
+        );
     }
 
     // [TRN-023][NOTE-015]
@@ -329,20 +354,43 @@ mod tests {
     // [TRN-023][MIN-021]
     #[test]
     fn segments_are_split_into_rounds_at_breaks() {
-        let segments = [seg(1, 1_000), seg(2, 2_000), seg(3, 10_000), seg(4, 20_500), seg(5, 21_000)];
+        let segments = [
+            seg(1, 1_000),
+            seg(2, 2_000),
+            seg(3, 10_000),
+            seg(4, 20_500),
+            seg(5, 21_000),
+        ];
         assert!(split_rounds(&[], &[]).is_empty());
         let single = split_rounds(&segments, &[]);
         assert_eq!(single.len(), 1, "区切りがなければ 1 回分");
-        assert_eq!((single[0].number, single[0].started_at, single[0].segments.len()), (1, 1_000, 5));
+        assert_eq!(
+            (
+                single[0].number,
+                single[0].started_at,
+                single[0].segments.len()
+            ),
+            (1, 1_000, 5)
+        );
 
         let rounds = split_rounds(&segments, &[brk(2, 3, 20_000), brk(1, 2, 9_000)]);
         let shape: Vec<_> = rounds
             .iter()
-            .map(|r| (r.number, r.started_at, r.segments.iter().map(|s| s.id).collect::<Vec<_>>()))
+            .map(|r| {
+                (
+                    r.number,
+                    r.started_at,
+                    r.segments.iter().map(|s| s.id).collect::<Vec<_>>(),
+                )
+            })
             .collect();
         assert_eq!(
             shape,
-            [(1, 1_000, vec![1, 2]), (2, 9_000, vec![3]), (3, 20_000, vec![4, 5])]
+            [
+                (1, 1_000, vec![1, 2]),
+                (2, 9_000, vec![3]),
+                (3, 20_000, vec![4, 5])
+            ]
         );
         assert_eq!(round_label(2, "14:30"), "2回目の録音（14:30〜）");
     }

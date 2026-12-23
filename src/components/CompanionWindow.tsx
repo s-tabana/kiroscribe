@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
-import { companionCopyText, COMPANION_SOURCE_LABEL } from "../lib/companion";
+import { COMPANION_ACTIONS, companionCopyText, companionSourceLabel } from "../lib/companion";
 import { formatElapsed } from "../lib/elapsed";
 import type { CompanionResult, CompanionWindowPayload } from "../lib/types";
 import { useRecordingElapsed } from "../hooks/useRecordingTime";
@@ -225,10 +225,9 @@ export function CompanionWindow() {
   };
 
   const copy = async (result: CompanionResult) => {
-    const file = result.source === "folder";
     let status: CardStatus = {
       segmentId: result.segmentId,
-      text: file ? "パスをコピーしました" : "要点をコピーしました",
+      text: COMPANION_ACTIONS[result.source].copied,
       kind: "ok",
     };
     try {
@@ -254,6 +253,8 @@ export function CompanionWindow() {
     try {
       if (result.source === "folder") {
         await backend.openCompanionFile(payload.noteId, result.segmentId);
+      } else if (result.source === "browser") {
+        await backend.openCompanionPage(payload.noteId, result.segmentId);
       } else {
         await backend.openCompanionNoteInMain(payload.noteId, result.segmentId);
       }
@@ -425,7 +426,7 @@ export function CompanionWindow() {
                   <span className="cw-row-title" title={result.title}>
                     {result.title}
                   </span>
-                  <small>{COMPANION_SOURCE_LABEL[result.source]}</small>
+                  <small>{companionSourceLabel(result)}</small>
                   <span className="cw-row-chev" aria-hidden="true">
                     <ChevronDownIcon size={14} />
                   </span>
@@ -433,7 +434,7 @@ export function CompanionWindow() {
               );
             }
 
-            const file = result.source === "folder";
+            const actions = COMPANION_ACTIONS[result.source];
             const isFresh = result.segmentId === payload.freshSegmentId;
             const status = cardStatus?.segmentId === result.segmentId ? cardStatus : null;
             return (
@@ -443,7 +444,7 @@ export function CompanionWindow() {
                   {result.title}
                 </div>
                 <div className="cw-card-meta" title={result.location}>
-                  {COMPANION_SOURCE_LABEL[result.source]}
+                  {companionSourceLabel(result)}
                   <span> · {result.location}</span>
                 </div>
                 {result.excerpt && (
@@ -468,7 +469,7 @@ export function CompanionWindow() {
                 )}
                 <div className="cw-actions">
                   <button type="button" className="button" onClick={() => void copy(result)}>
-                    {file ? "パスをコピー" : "要点をコピー"}
+                    {actions.copy}
                   </button>
                   <button
                     type="button"
@@ -476,7 +477,7 @@ export function CompanionWindow() {
                     onClick={() => void open(result)}
                     disabled={working}
                   >
-                    {file ? "ファイルを開く" : "ノートを開く"}
+                    {actions.open}
                   </button>
                   <button
                     type="button"

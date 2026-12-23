@@ -615,4 +615,67 @@ describe("CompanionWindow", () => {
     expect(await screen.findByRole("article", { name: "相棒が見つけた情報" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: R1.title })).toBeInTheDocument();
   });
+
+  const PAGE: CompanionResult = {
+    segmentId: 50,
+    title: "経費の申請",
+    source: "browser",
+    location: "http://wiki.example.com/expense?id=1",
+    part: null,
+    excerpt: "経費の申請\nhttp://wiki.example.com/expense?id=1\nフォルダ: 経理",
+    passage: "経費の申請",
+    clues: ["経費"],
+    utterance: "経費の申請のページ、どこでしたっけ",
+  };
+
+  it("[CMP-022][CMP-050][IDX-026][IDX-033] ブラウザの資料は、ホスト名を添えて表示し、URL をコピーしてブラウザで開く", async () => {
+    const openPage = vi.fn().mockResolvedValue(undefined);
+    const base = createMemoryBackend();
+    base.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: PAGE.segmentId, found: [PAGE] }));
+    renderWindow({ ...base, openCompanionPage: openPage });
+
+    expect(await screen.findByText("ブラウザ（wiki.example.com）")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "URL をコピー" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("URL をコピーしました"));
+    expect(base.lastCopied).toBe(PAGE.location);
+
+    fireEvent.click(screen.getByRole("button", { name: "ブラウザで開く" }));
+    await waitFor(() => expect(openPage).toHaveBeenCalledWith("note-1", PAGE.segmentId));
+
+    openPage.mockRejectedValueOnce("このページは、ブラウザの履歴とブックマークの索引にありません");
+    await waitFor(() => expect(screen.getByRole("button", { name: "ブラウザで開く" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "ブラウザで開く" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("このページは、ブラウザの履歴とブックマークの索引にありません"),
+    );
+  });
+
+  it("[CMP-027][CMP-030][IDX-026][IDX-033] ブラウザの資料の詳細からも、URL をコピーしてブラウザで開く", async () => {
+    const openPage = vi.fn().mockRejectedValue("このリンクは開けません");
+    const base = createMemoryBackend();
+    const note = await base.createNote();
+    render(
+      <BackendContext.Provider
+        value={{
+          ...base,
+          openCompanionPage: openPage,
+          async getCompanionState(noteId) {
+            return { results: noteId === note.id ? [PAGE] : [], live: null };
+          },
+        }}
+      >
+        <App />
+      </BackendContext.Provider>,
+    );
+    act(() => base.requestOpenCompanionDetail({ noteId: note.id, segmentId: PAGE.segmentId }));
+
+    const detail = await screen.findByRole("article", { name: "相棒が見つけた情報" });
+    expect(detail).toHaveTextContent("ブラウザ（wiki.example.com）");
+    fireEvent.click(screen.getByRole("button", { name: "URL をコピー" }));
+    expect(await screen.findByText("コピーしました")).toBeInTheDocument();
+    expect(base.lastCopied).toBe(PAGE.location);
+    fireEvent.click(screen.getByRole("button", { name: "ブラウザで開く" }));
+    expect(await screen.findByText("このリンクは開けません")).toBeInTheDocument();
+    expect(openPage).toHaveBeenCalledWith(note.id, PAGE.segmentId);
+  });
 });

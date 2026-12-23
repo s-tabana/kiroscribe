@@ -75,6 +75,9 @@ export const called = {
   getAppVersion: [
     [],
   ] satisfies Called<"getAppVersion">[],
+  getBrowserProfiles: [
+    [],
+  ] satisfies Called<"getBrowserProfiles">[],
   getCompanionState: [
     ["…"],
   ] satisfies Called<"getCompanionState">[],
@@ -144,6 +147,9 @@ export const called = {
   openCompanionNoteInMain: [
     ["…",0],
   ] satisfies Called<"openCompanionNoteInMain">[],
+  openCompanionPage: [
+    ["…",0],
+  ] satisfies Called<"openCompanionPage">[],
   openExternal: [
     ["…"],
   ] satisfies Called<"openExternal">[],
@@ -172,8 +178,8 @@ export const called = {
     [],
   ] satisfies Called<"resumeRecording">[],
   saveSettings: [
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
-    [{"autoRecordMeetings":true,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
+    [{"autoRecordMeetings":true,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},false],
   ] satisfies Called<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -215,10 +221,10 @@ export const called = {
 export const returned = {
   addSearchFolder: [
     null,
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"addSearchFolder">[],
   answerMeetingConfirm: [
     null,
@@ -268,6 +274,9 @@ export const returned = {
   getAppVersion: [
     "…",
   ] satisfies Returned<"getAppVersion">[],
+  getBrowserProfiles: [
+    [{"browser":"chrome","failure":null,"profiles":[{"browser":"chrome","dir":"…","name":"…"}]},{"browser":"edge","failure":"missing","profiles":[]}],
+  ] satisfies Returned<"getBrowserProfiles">[],
   getCompanionState: [
     {"live":null,"results":[]},
     {"live":null,"results":[{"clues":["…"],"excerpt":"…","location":"…","part":"…","passage":"…","segmentId":0,"source":"note","title":"…","utterance":"…"},{"clues":["…"],"excerpt":"…","location":"…","part":null,"passage":"…","segmentId":0,"source":"folder","title":"…","utterance":"…"}]},
@@ -314,11 +323,11 @@ export const returned = {
     {"fetchedAt":0,"releases":[{"body":"…","htmlUrl":"…","name":"…","publishedAt":"…","tagName":"…","version":"…"}],"source":"network"},
   ] satisfies Returned<"getReleaseNotes">[],
   getSearchIndexStatus: [
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
   ] satisfies Returned<"getSearchIndexStatus">[],
   getSettings: [
-    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Returned<"getSettings">[],
   getUpdateStatus: [
     {"available":null,"checkedAt":null,"downloadedBytes":0,"phase":"idle","ready":false,"revision":0,"totalBytes":null},
@@ -367,10 +376,10 @@ export const returned = {
     {"elapsedMs":0,"noteId":"…","runningSince":null,"sources":["me","them"],"state":"paused"},
   ] satisfies Returned<"pauseRecording">[],
   rebuildSearchIndex: [
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"rebuildSearchIndex">[],
   removeSearchFolder: [
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"removeSearchFolder">[],
   resizeCompanionWindow: [
     null,
@@ -379,8 +388,8 @@ export const returned = {
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
   ] satisfies Returned<"resumeRecording">[],
   saveSettings: [
-    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
-    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":false,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Returned<"saveSettings">[],
   searchNotes: [
     ["…"],
@@ -397,7 +406,7 @@ export const returned = {
     {"verboseUntil":null},
   ] satisfies Returned<"setDebugVerbose">[],
   setSearchFolderNoContent: [
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
   ] satisfies Returned<"setSearchFolderNoContent">[],
   startRecording: [
     {"elapsedMs":0,"noteId":"…","runningSince":0,"sources":["me","them"],"state":"recording"},
@@ -489,28 +498,28 @@ export const emitted = {
     {"elapsedMs":0,"noteId":null,"runningSince":null,"sources":[],"state":"idle"},
   ] satisfies Emitted<"onRecordingStatus">[],
   onSearchIndexStatus: [
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"erasing","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[],"revision":0,"state":"ready","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"erasing","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"building","total":0,"updatedAt":0},
-    {"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"erasing","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"erasing","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"off","total":0,"updatedAt":null},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":false,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"ready","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"building","total":0,"updatedAt":0},
+    {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":true}],"revision":0,"state":"ready","total":0,"updatedAt":0},
   ] satisfies Emitted<"onSearchIndexStatus">[],
   onSegment: [
     {"endedAt":0,"id":0,"noteId":"…","speaker":"me","startedAt":0,"text":"…"},
     {"endedAt":0,"id":0,"noteId":"…","speaker":"them","startedAt":0,"text":"…"},
   ] satisfies Emitted<"onSegment">[],
   onSettingsChanged: [
-    {"autoRecordMeetings":false,"autoRecordRevision":0,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
-    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":false,"autoRecordRevision":0,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
+    {"autoRecordMeetings":true,"autoRecordRevision":0,"autoUpdate":false,"browserProfiles":[],"captureSystemAudio":true,"claudeModel":"…","companion":true,"companionBrowser":false,"companionModel":"…","companionNotes":true,"inputDeviceId":null,"language":"ja","launchAtLogin":true,"myName":"…","transcriptionBaseUrl":"…","transcriptionModel":"…","transcriptionProvider":"openai"},
   ] satisfies Emitted<"onSettingsChanged">[],
   onTranscriptBreak: [
     {"id":0,"noteId":"…","round":0,"startedAt":0},

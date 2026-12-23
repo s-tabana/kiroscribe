@@ -11,7 +11,8 @@ fn folder_lost_during_a_scan_is_unwatched_on_the_next_change() {
     let dir = tempfile::tempdir().unwrap();
     let folders = rebuild_folders(dir.path());
     let root = PathBuf::from(&folders[0].path);
-    let (_indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+    let (_indexer, mut worker, _rx) =
+        queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
     assert!(worker.watched.contains_key(&root));
     // 見張り始めたあとの走査で、フォルダが見つからなくなる。
     std::fs::rename(&root, root.with_extension("old")).unwrap();
@@ -31,7 +32,8 @@ fn counts_are_reported_before_applying_a_change_between_retries() {
     let folders = rebuild_folders(dir.path());
     let root = PathBuf::from(&folders[0].path);
     std::fs::write(root.join("b.txt"), "初回版").unwrap();
-    let (indexer, mut worker, rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+    let (indexer, mut worker, rx) =
+        queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
     assert!(worker.defer_file_writes(&root, &[root.join("a.txt"), root.join("b.txt")]));
     worker.emit_file_counts(1, true);
     assert_eq!(indexer.status().files, 0);
@@ -39,10 +41,17 @@ fn counts_are_reported_before_applying_a_change_between_retries() {
     worker.last_emit = Instant::now() + Duration::from_secs(60);
     worker.last_file_retry -= worker.intervals.purge_retry;
     let (reader, checked) = (indexer.clone(), root.clone());
-    ON_WALK.set(Some((root.clone(), Box::new(move || check_notified_count(&reader, &checked, 1)))));
+    ON_WALK.set(Some((
+        root.clone(),
+        Box::new(move || check_notified_count(&reader, &checked, 1)),
+    )));
 
     // 1 件目の再試行のあと、消えた一時ファイルの知らせを反映して、一覧を取り直す。
-    indexer.inner.tx.send(Message::Changed(root.join("~$a.txt"))).unwrap();
+    indexer
+        .inner
+        .tx
+        .send(Message::Changed(root.join("~$a.txt")))
+        .unwrap();
     indexer.inner.tx.send(Message::TestFlush).unwrap();
     indexer.inner.tx.send(Message::Shutdown).unwrap();
     worker.run(rx);
@@ -58,7 +67,8 @@ fn counts_are_reported_before_rescanning_a_full_folder_after_a_retried_removal()
     let root = PathBuf::from(&folders[0].path);
     let [updated, removed, waiting] = ["a.txt", "b.txt", "c.txt"].map(|name| root.join(name));
     std::fs::write(&removed, "初回版").unwrap();
-    let (indexer, mut worker, _rx) = queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+    let (indexer, mut worker, _rx) =
+        queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
     worker.limits.max_files = 2;
     std::fs::write(&waiting, "初回版").unwrap();
     worker.apply_changes(BTreeSet::from([waiting]));
@@ -71,7 +81,10 @@ fn counts_are_reported_before_rescanning_a_full_folder_after_a_retried_removal()
     assert_eq!(indexer.status().files, 0);
     std::fs::remove_file(&removed).unwrap();
     let (reader, checked) = (indexer.clone(), root.clone());
-    ON_WALK.set(Some((root.clone(), Box::new(move || check_notified_count(&reader, &checked, 1)))));
+    ON_WALK.set(Some((
+        root.clone(),
+        Box::new(move || check_notified_count(&reader, &checked, 1)),
+    )));
     assert!(worker.retry_file(&root, &removed, 1));
 
     assert!(ON_WALK.take().is_none());
@@ -80,14 +93,21 @@ fn counts_are_reported_before_rescanning_a_full_folder_after_a_retried_removal()
 
 /// `root` の一覧を取るたびに数える。
 fn count_walks(root: PathBuf, walks: Rc<Cell<usize>>) {
-    ON_WALK.set(Some((root.clone(), Box::new(move || {
-        walks.set(walks.get() + 1);
-        count_walks(root, walks);
-    }))));
+    ON_WALK.set(Some((
+        root.clone(),
+        Box::new(move || {
+            walks.set(walks.get() + 1);
+            count_walks(root, walks);
+        }),
+    )));
 }
 
 /// 上限が `limit` 件のフォルダに `total` 件の資料を置いて索引を作り、索引に入った資料を返す。
-fn full_folder(dir: &Path, limit: usize, total: usize) -> (Indexer, Worker, Receiver<Message>, PathBuf, Vec<PathBuf>) {
+fn full_folder(
+    dir: &Path,
+    limit: usize,
+    total: usize,
+) -> (Indexer, Worker, Receiver<Message>, PathBuf, Vec<PathBuf>) {
     let root = dir.join("資料");
     std::fs::create_dir(&root).unwrap();
     for i in 0..total {
@@ -105,7 +125,12 @@ fn full_folder(dir: &Path, limit: usize, total: usize) -> (Indexer, Worker, Rece
 
 /// 検索に出る資料。
 fn indexed_files(indexer: &Indexer) -> Vec<PathBuf> {
-    let mut files: Vec<_> = indexer.search(&["予算".into()], None, 100).0.into_iter().map(|hit| hit.path).collect();
+    let mut files: Vec<_> = indexer
+        .search(&["予算".into()], None, 100)
+        .0
+        .into_iter()
+        .map(|hit| hit.path)
+        .collect();
     files.sort();
     files
 }
@@ -120,7 +145,10 @@ fn a_removal_from_a_full_folder_indexes_a_remaining_file() {
         worker.last_emit = Instant::now() + Duration::from_secs(60);
         let reader = indexer.clone();
         // 一覧を取り直す前に、消した件数を知らせる。
-        ON_WALK.set(Some((root, Box::new(move || assert_eq!(reader.status().files, 1)))));
+        ON_WALK.set(Some((
+            root,
+            Box::new(move || assert_eq!(reader.status().files, 1)),
+        )));
 
         worker.apply_changes(BTreeSet::from([indexed[0].clone()]));
 
@@ -129,7 +157,10 @@ fn a_removal_from_a_full_folder_indexes_a_remaining_file() {
         assert_eq!(files.len(), 2, "空いた枠に残りの資料を入れる");
         assert!(!files.contains(&indexed[0]));
         let status = indexer.status();
-        assert_eq!((status.state, status.files, status.folders[0].truncated), (IndexState::Ready, 2, truncated));
+        assert_eq!(
+            (status.state, status.files, status.folders[0].truncated),
+            (IndexState::Ready, 2, truncated)
+        );
     }
 }
 
@@ -174,7 +205,11 @@ fn many_removals_from_a_full_folder_list_it_once() {
     // 続けて届いた知らせは、まとめて 1 回で反映する。
     for file in &indexed[..3] {
         std::fs::remove_file(file).unwrap();
-        indexer.inner.tx.send(Message::Changed(file.clone())).unwrap();
+        indexer
+            .inner
+            .tx
+            .send(Message::Changed(file.clone()))
+            .unwrap();
     }
     indexer.inner.tx.send(Message::TestFlush).unwrap();
     indexer.inner.tx.send(Message::Shutdown).unwrap();

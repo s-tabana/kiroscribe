@@ -3,10 +3,10 @@
 
 #[path = "support/probe.rs"]
 mod probe;
-#[path = "support/socket.rs"]
-mod socket;
 #[path = "support/requests.rs"]
 mod requests;
+#[path = "support/socket.rs"]
+mod socket;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,10 +76,22 @@ async fn stream(client: &ClaudeClient) -> Result<String> {
 // [TRN-015][MIN-014][HLP-003]
 #[test]
 fn request_timeouts_are_the_documented_values() {
-    assert_eq!(kiroscribe_core::transcribe::REQUEST_TIMEOUT, Duration::from_secs(90));
-    assert_eq!(kiroscribe_core::http::CONNECT_TIMEOUT, Duration::from_secs(15));
-    assert_eq!(kiroscribe_core::claude::REQUEST_TIMEOUT, Duration::from_secs(600));
-    assert_eq!(kiroscribe_core::help::REQUEST_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(
+        kiroscribe_core::transcribe::REQUEST_TIMEOUT,
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        kiroscribe_core::http::CONNECT_TIMEOUT,
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        kiroscribe_core::claude::REQUEST_TIMEOUT,
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        kiroscribe_core::help::REQUEST_TIMEOUT,
+        Duration::from_secs(10)
+    );
 }
 
 // [TRN-015][ERR-005]
@@ -113,7 +125,11 @@ async fn slow_transcription_times_out_and_is_retried_as_a_network_error() {
     .unwrap_err();
 
     assert!(matches!(err, CoreError::Http(_)), "{err:?}");
-    assert!(err.to_string().starts_with("応答がなくタイムアウトしました（"), "{err}");
+    assert!(
+        err.to_string()
+            .starts_with("応答がなくタイムアウトしました（"),
+        "{err}"
+    );
     assert!(is_retryable(&err));
     assert_eq!(attempts.load(Ordering::SeqCst), 3, "打ち切りは再試行の対象");
 }
@@ -130,11 +146,13 @@ fn closed_port() -> u16 {
 async fn connection_failure_explains_what_to_check() {
     let base = format!("http://127.0.0.2:{}", closed_port());
 
-    let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&base);
+    let transcriber =
+        OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja").with_base_url(&base);
     let err = transcriber.transcribe(vec![0; 4], None).await.unwrap_err();
     assert!(
-        err.to_string()
-            .starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（"),
+        err.to_string().starts_with(
+            "接続できませんでした。インターネット接続やプロキシの設定を確認してください（"
+        ),
         "{err}"
     );
     assert!(is_retryable(&err));
@@ -142,7 +160,10 @@ async fn connection_failure_explains_what_to_check() {
     // Claude の呼び出しでも同じ文になる
     let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&base);
     let err = stream(&client).await.unwrap_err();
-    assert!(err.to_string().starts_with("接続できませんでした。"), "{err}");
+    assert!(
+        err.to_string().starts_with("接続できませんでした。"),
+        "{err}"
+    );
 }
 
 // [ERR-005]
@@ -155,7 +176,9 @@ async fn broken_response_is_reported_as_a_communication_failure() {
         tokio::time::timeout(
             Duration::from_secs(2),
             socket::accept_app(listener, "/audio/transcriptions"),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
     });
 
     let transcriber = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
@@ -210,7 +233,8 @@ async fn stream_error_events_map_to_http_statuses() {
             })
             .mount(&server)
             .await;
-        let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
+        let client =
+            ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
         let result = stream(&client).await;
         let calls = requests::app_requests(&server).await.len();
 
@@ -224,21 +248,32 @@ async fn stream_error_events_map_to_http_statuses() {
                 matches!(err, CoreError::Api { service: "Anthropic", status: s, .. } if s == status),
                 "{kind}: {err:?}"
             );
-            assert_eq!(err.to_string(), "Anthropic がエラーを返しました（HTTP 400）: 詳細", "{kind}");
+            assert_eq!(
+                err.to_string(),
+                "Anthropic がエラーを返しました（HTTP 400）: 詳細",
+                "{kind}"
+            );
             assert_eq!(calls, 1, "{kind}: 再試行しない");
         }
     }
 
     // 再試行を使い切ったときは、対応する番号のエラーになる
-    for (kind, status) in [("overloaded_error", 529), ("rate_limit_error", 429), ("api_error", 500)] {
+    for (kind, status) in [
+        ("overloaded_error", 529),
+        ("rate_limit_error", 429),
+        ("api_error", 500),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(requests::is_app)
-            .respond_with(sse(&[json!({"type": "error", "error": {"type": kind, "message": "詳細"}})]))
+            .respond_with(sse(&[
+                json!({"type": "error", "error": {"type": kind, "message": "詳細"}}),
+            ]))
             .mount(&server)
             .await;
         probe::send(&server).await;
-        let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
+        let client =
+            ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&server.uri());
         let err = stream(&client).await.unwrap_err();
         assert!(
             matches!(err, CoreError::Api { status: s, .. } if s == status),
@@ -253,13 +288,34 @@ async fn stream_error_events_map_to_http_statuses() {
 // [SEC-004][SEC-005]
 #[test]
 fn api_endpoints_are_fixed_https_hosts() {
-    assert_eq!(kiroscribe_core::transcribe::OPENAI_BASE_URL, "https://api.openai.com/v1");
-    assert_eq!(kiroscribe_core::transcribe::OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1");
-    assert_eq!(kiroscribe_core::claude::ANTHROPIC_BASE_URL, "https://api.anthropic.com/v1");
-    assert_eq!(kiroscribe_core::help::RAW_BASE_URL, "https://raw.githubusercontent.com");
-    assert_eq!(kiroscribe_core::help::API_BASE_URL, "https://api.github.com");
-    assert_eq!(kiroscribe_core::log_submit::LOG_INTAKE_URL, "https://log-intake.seita-tabana.workers.dev");
-    assert_eq!(kiroscribe_core::log_submit::ALLOWED_INTAKE_HOSTS, ["log-intake.seita-tabana.workers.dev"]);
+    assert_eq!(
+        kiroscribe_core::transcribe::OPENAI_BASE_URL,
+        "https://api.openai.com/v1"
+    );
+    assert_eq!(
+        kiroscribe_core::transcribe::OPENROUTER_BASE_URL,
+        "https://openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        kiroscribe_core::claude::ANTHROPIC_BASE_URL,
+        "https://api.anthropic.com/v1"
+    );
+    assert_eq!(
+        kiroscribe_core::help::RAW_BASE_URL,
+        "https://raw.githubusercontent.com"
+    );
+    assert_eq!(
+        kiroscribe_core::help::API_BASE_URL,
+        "https://api.github.com"
+    );
+    assert_eq!(
+        kiroscribe_core::log_submit::LOG_INTAKE_URL,
+        "https://log-intake.seita-tabana.workers.dev"
+    );
+    assert_eq!(
+        kiroscribe_core::log_submit::ALLOWED_INTAKE_HOSTS,
+        ["log-intake.seita-tabana.workers.dev"]
+    );
 }
 
 // [SEC-004]
@@ -404,14 +460,20 @@ You can find your API key at https://platform.openai.com/account/api-keys.）。
     run_transcription_worker(rx, transcriber, sink.clone(), fast()).await;
     let errors = sink.errors.lock().unwrap().clone();
     assert_eq!(errors.len(), 1);
-    assert!(errors[0].starts_with("文字起こしを停止しました。API キーを確認してください（"), "{}", errors[0]);
+    assert!(
+        errors[0].starts_with("文字起こしを停止しました。API キーを確認してください（"),
+        "{}",
+        errors[0]
+    );
     assert_no_key(&errors[0]);
 
     // Claude: HTTP のエラーの本文と、応答の途中で届くエラー
     let claude_http = MockServer::start().await;
     Mock::given(method("POST"))
         .and(requests::is_app)
-        .respond_with(ResponseTemplate::new(401).set_body_string(format!("invalid key {LEAKED_KEY}")))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_string(format!("invalid key {LEAKED_KEY}")),
+        )
         .mount(&claude_http)
         .await;
     let claude_stream = MockServer::start().await;
@@ -506,7 +568,11 @@ fn speechlike(seconds: f32) -> Vec<f32> {
     (0..(RATE as f32 * seconds) as usize)
         .map(|i| {
             let s = 0.3 * (2.0 * std::f32::consts::PI * 200.0 * i as f32 / RATE as f32).sin();
-            if (i as u64 * 1000 / RATE as u64) % 300 < 200 { s } else { s * 0.02 }
+            if (i as u64 * 1000 / RATE as u64) % 300 < 200 {
+                s
+            } else {
+                s * 0.02
+            }
         })
         .collect()
 }
@@ -552,11 +618,19 @@ fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop
     // 再開すると、また知らせる
     paused.store(false, Ordering::SeqCst);
     play(&mut processor, &speechlike(0.5));
-    assert!(sink.levels.lock().unwrap().iter().any(|(_, level)| *level > 0.1));
+    assert!(sink
+        .levels
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, level)| *level > 0.1));
 
     // 停止: 最後に 0 を知らせる
     processor.finish();
-    assert_eq!(sink.levels.lock().unwrap().last(), Some(&(Speaker::Them, 0.0)));
+    assert_eq!(
+        sink.levels.lock().unwrap().last(),
+        Some(&(Speaker::Them, 0.0))
+    );
 }
 
 // ---- API キーの誤りで文字起こしを止めるとき ----
@@ -740,8 +814,16 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 3);
-    assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。", "発話2。"]);
+    assert_eq!(
+        requests::expect_posts(&server, "/audio/transcriptions")
+            .await
+            .len(),
+        3
+    );
+    assert_eq!(
+        *sink.transcripts.lock().unwrap(),
+        vec!["発話1。", "発話2。"]
+    );
     assert!(sink.errors.lock().unwrap().is_empty());
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
         .failed
@@ -751,7 +833,13 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
         .map(|e| (e.attempt, e.max_attempts, e.will_retry, e.diagnostic.status))
         .collect();
     assert_eq!(failed, vec![(1, 4, true, Some(503))]);
-    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    let succeeded: Vec<u32> = sink
+        .succeeded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.attempt)
+        .collect();
     assert_eq!(succeeded, vec![2, 1]);
 
     // 2. 上限（4 回）まで 503 が続くと失敗を知らせ、次の区間は続けて文字起こしする
@@ -775,7 +863,12 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy.clone()).await;
 
-    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 5);
+    assert_eq!(
+        requests::expect_posts(&server, "/audio/transcriptions")
+            .await
+            .len(),
+        5
+    );
     assert_eq!(*sink.transcripts.lock().unwrap(), vec!["発話1。"]);
     assert_eq!(sink.errors.lock().unwrap().len(), 1);
     let failed: Vec<(u32, u32, bool, Option<u16>)> = sink
@@ -794,7 +887,13 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
             (4, 4, false, Some(503)),
         ]
     );
-    let succeeded: Vec<u32> = sink.succeeded.lock().unwrap().iter().map(|e| e.attempt).collect();
+    let succeeded: Vec<u32> = sink
+        .succeeded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.attempt)
+        .collect();
     assert_eq!(succeeded, vec![1]);
 
     // 3. 401 は再試行せず、認証エラーとして 1 回だけ知らせて後続を送らない
@@ -818,7 +917,12 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
     drop(tx);
     run_transcription_worker(rx, transcriber, sink.clone(), policy).await;
 
-    assert_eq!(requests::expect_posts(&server, "/audio/transcriptions").await.len(), 1);
+    assert_eq!(
+        requests::expect_posts(&server, "/audio/transcriptions")
+            .await
+            .len(),
+        1
+    );
     assert!(sink.transcripts.lock().unwrap().is_empty());
     assert!(sink.errors.lock().unwrap().is_empty());
     assert_eq!(sink.auth_errors.lock().unwrap().len(), 1);
@@ -838,11 +942,11 @@ async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_4
 // [TRN-008][TRN-009][TRN-013][TRN-014][ERR-003][ERR-005][SEC-004][SEC-014]
 #[tokio::test]
 async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirects() {
-    use std::collections::VecDeque;
     use kiroscribe_core::secrets::{
         require_transcription_api_key, set_api_key, set_custom_api_key, MemorySecretStore, Provider,
     };
     use kiroscribe_core::settings::{Settings, TranscriptionProvider};
+    use std::collections::VecDeque;
 
     let store = MemorySecretStore::default();
     set_api_key(&store, Provider::OpenAi, "sk-openai-ONLY").unwrap();
@@ -897,10 +1001,19 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
     let requests = requests::expect_posts(&server, "/audio/transcriptions").await;
     assert_eq!(requests.len(), 2);
     for req in &requests {
-        assert_eq!(req.headers.get("authorization").unwrap(), "Bearer sk-or-v1-OPENROUTER");
+        assert_eq!(
+            req.headers.get("authorization").unwrap(),
+            "Bearer sk-or-v1-OPENROUTER"
+        );
         let dump = format!("{:?} {}", req.headers, String::from_utf8_lossy(&req.body));
-        assert!(!dump.contains("sk-openai-ONLY"), "OpenAI のキーが OpenRouter に送られている");
-        assert!(!dump.contains("sk-custom-ONLY"), "その他のキーが OpenRouter に送られている");
+        assert!(
+            !dump.contains("sk-openai-ONLY"),
+            "OpenAI のキーが OpenRouter に送られている"
+        );
+        assert!(
+            !dump.contains("sk-custom-ONLY"),
+            "その他のキーが OpenRouter に送られている"
+        );
     }
 
     // 接続失敗の文に選んだ接続先名が入る
@@ -923,7 +1036,10 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
         err.to_string().starts_with("接続できませんでした。インターネット接続やプロキシの設定を確認してください（OpenAI 互換 API: "),
         "{err}"
     );
-    assert_eq!(err.diagnostic().service, Some(kiroscribe_core::error::ServiceName::Custom));
+    assert_eq!(
+        err.diagnostic().service,
+        Some(kiroscribe_core::error::ServiceName::Custom)
+    );
 
     // OpenRouter キー断片（sk-or-v1-...）もエラー文から伏せられる
     let err_server = MockServer::start().await;
@@ -940,7 +1056,11 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
         .await
         .unwrap_err();
     assert!(!err.to_string().contains("secret123456"), "{err}");
-    assert!(err.to_string().contains("OpenRouter の API キーが正しくないか"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("OpenRouter の API キーが正しくないか"),
+        "{err}"
+    );
     assert!(err.to_string().contains("（キーは表示しません）"), "{err}");
 
     // Claude（Anthropic）でもキー付き要求のリダイレクトに従わない
@@ -961,10 +1081,21 @@ async fn openrouter_and_custom_transcribers_isolate_keys_retry_and_block_redirec
         .expect(1)
         .mount(&source)
         .await;
-    let err = stream(&ClaudeClient::new("sk-ant-secret", "claude-opus-5-5").with_base_url(&source.uri()))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, CoreError::Api { service: "Anthropic", status: 307, .. }), "{err:?}");
+    let err =
+        stream(&ClaudeClient::new("sk-ant-secret", "claude-opus-5-5").with_base_url(&source.uri()))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CoreError::Api {
+                service: "Anthropic",
+                status: 307,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     assert_eq!(requests::expect_posts(&source, "/messages").await.len(), 1);
     assert!(requests::app_requests(&target).await.is_empty());
 }

@@ -72,6 +72,26 @@ const MIGRATIONS: &[&str] = &[
         clues          TEXT NOT NULL
     );
     "#,
+    // v4: 会議の相棒の探し先に、ブラウザの履歴とブックマークを加える（source の条件を変えるため、表を作り直す）
+    r#"
+    CREATE TABLE companion_results_v4 (
+        segment_id     INTEGER PRIMARY KEY REFERENCES transcript_segments(id) ON DELETE CASCADE,
+        title          TEXT NOT NULL,
+        source         TEXT NOT NULL CHECK (source IN ('folder', 'note', 'browser')),
+        location       TEXT NOT NULL,
+        source_note_id TEXT,
+        part           TEXT,
+        excerpt        TEXT,
+        passage        TEXT,
+        clues          TEXT NOT NULL
+    );
+    INSERT INTO companion_results_v4
+        (segment_id, title, source, location, source_note_id, part, excerpt, passage, clues)
+    SELECT segment_id, title, source, location, source_note_id, part, excerpt, passage, clues
+    FROM companion_results;
+    DROP TABLE companion_results;
+    ALTER TABLE companion_results_v4 RENAME TO companion_results;
+    "#,
 ];
 
 /// アプリのデータベース。`rusqlite::Connection` は `Sync` ではないため、呼び出し側で `Mutex` に包む。
@@ -114,7 +134,10 @@ impl Database {
     }
 
     fn with_connection(conn: Connection) -> Self {
-        Self { conn, auto_record_revision: AtomicU64::new(0) }
+        Self {
+            conn,
+            auto_record_revision: AtomicU64::new(0),
+        }
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -174,14 +197,124 @@ mod tests {
         conn.pragma_update(None, "user_version", 2).unwrap();
         let old = Database::with_connection(conn);
         let note = old.create_note().unwrap();
-        let segment = old.add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言").unwrap();
+        let segment = old
+            .add_segment(&note.id, Speaker::Me, 1, 2, "旧版の発言")
+            .unwrap();
         drop(old);
 
         let db = Database::open(&path).unwrap();
         assert_eq!(db.get_note(&note.id).unwrap().id, note.id);
         assert_eq!(db.list_segments(&note.id).unwrap(), vec![segment]);
         assert!(db.list_companion_results(&note.id).unwrap().is_empty());
+        assert_eq!(db.schema_version().unwrap(), 4);
+    }
+
+    /// 相棒の結果があるスキーマ v3 のデータベースを作り、2 件の発言の ID を返す。
+    fn schema_v3_with_results(path: &Path, excerpt: &str) -> (String, [i64; 2]) {
+        use crate::transcript::Speaker;
+
+        let conn = Connection::open(path).unwrap();
+        for migration in &MIGRATIONS[..3] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        let old = Database::with_connection(conn);
+        let note = old.create_note().unwrap();
+        let ids = ["folder", "note"].map(|source| {
+            let segment = old
+                .add_segment(&note.id, Speaker::Me, 1, 2, "経費の手順はどこですか")
+                .unwrap();
+            old.conn()
+                .execute(
+                    "INSERT INTO companion_results
+                       (segment_id, title, source, location, source_note_id, part, excerpt, passage, clues)
+                     VALUES (?1, '経費の手順', ?2, '経理\\手順.md', 'other', '1 ページ', ?3, '申請は月末まで', '[\"経費\"]')",
+                    rusqlite::params![segment.id, source, excerpt],
+                )
+                .unwrap();
+            segment.id
+        });
+        (note.id, ids)
+    }
+
+    fn result_rows(conn: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn
+            .prepare("SELECT * FROM companion_results ORDER BY segment_id")
+            .unwrap();
+        let columns = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    // [DAT-002]
+    #[test]
+    fn browser_source_migration_keeps_results_and_their_cascade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiroscribe.db");
+        let (note, [first, second]) = schema_v3_with_results(&path, "抜粋");
+        let before = result_rows(&Connection::open(&path).unwrap());
+        assert_eq!(before.len(), 2);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(result_rows(db.conn()), before);
+        assert_eq!(db.list_companion_results(&note).unwrap().len(), 2);
+        let update = |source: &str| {
+            db.conn().execute(
+                "UPDATE companion_results SET source = ?1 WHERE segment_id = ?2",
+                rusqlite::params![source, first],
+            )
+        };
+        assert!(update("browser").is_ok());
+        assert!(update("web").is_err(), "決めた探し先のほかは入らない");
+        // 文字起こしの行を消すと、結果の行も消える
+        db.conn()
+            .execute("DELETE FROM transcript_segments WHERE id = ?1", [second])
+            .unwrap();
+        assert_eq!(result_rows(db.conn()).len(), 1);
+        db.delete_note(&note).unwrap();
+        assert!(result_rows(db.conn()).is_empty());
+    }
+
+    // [DAT-002]
+    #[test]
+    fn failed_browser_source_migration_leaves_the_old_table_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiroscribe.db");
+        schema_v3_with_results(&path, &"長い抜粋".repeat(5_000));
+        let conn = Connection::open(&path).unwrap();
+        let before = result_rows(&conn);
+        // 新しい表は作れるが、行を写す途中で容量が足りなくなるようにする
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        conn.query_row(
+            &format!("PRAGMA max_page_count = {}", pages + 2),
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut db = Database::with_connection(conn);
+        let err = db.migrate().unwrap_err();
+        assert!(err.to_string().contains("full"), "{err}");
+
         assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(result_rows(db.conn()), before);
+        let tables: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'companion_results%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1, "作りかけの表は残らない");
+        assert!(db
+            .conn()
+            .execute("UPDATE companion_results SET source = 'browser'", [])
+            .is_err());
     }
 
     /// 読むためだけの接続では、書き込んだノートが読め、書き込めない。
@@ -224,7 +357,13 @@ mod tests {
         let rounds = crate::transcript::split_rounds(&segments, &[]);
         assert_eq!(rounds.len(), 1, "区切りのない古いノートは 1 回分の録音");
         // 古いノートで録音を再開すると、2 回目の区切りが付く
-        assert_eq!(db.add_break_if_resumed("old", 1_000).unwrap().unwrap().round, 2);
+        assert_eq!(
+            db.add_break_if_resumed("old", 1_000)
+                .unwrap()
+                .unwrap()
+                .round,
+            2
+        );
     }
 
     // [DAT-003]

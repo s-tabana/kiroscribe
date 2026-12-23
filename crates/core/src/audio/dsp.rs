@@ -178,7 +178,11 @@ mod tests {
         let mut r = Resampler::new(48_000, 16_000);
         // 細切れに入れても結果が連続する
         let out: Vec<f32> = input.chunks(441).flat_map(|c| r.process(c)).collect();
-        assert!((out.len() as i64 - 16_000).abs() <= 2, "len = {}", out.len());
+        assert!(
+            (out.len() as i64 - 16_000).abs() <= 2,
+            "len = {}",
+            out.len()
+        );
         let level = rms(&out[100..]);
         assert!((level - 0.5 / 2f32.sqrt()).abs() < 0.02, "rms = {level}");
     }
@@ -189,7 +193,11 @@ mod tests {
         let input = sine(300.0, 44_100, 2.0, 0.4);
         let mut r = Resampler::new(44_100, 16_000);
         let out: Vec<f32> = input.chunks(1000).flat_map(|c| r.process(c)).collect();
-        assert!((out.len() as i64 - 32_000).abs() <= 2, "len = {}", out.len());
+        assert!(
+            (out.len() as i64 - 32_000).abs() <= 2,
+            "len = {}",
+            out.len()
+        );
         assert!((rms(&out[200..]) - 0.4 / 2f32.sqrt()).abs() < 0.02);
     }
 
@@ -205,7 +213,11 @@ mod tests {
             assert_eq!(actual.pending.len(), pending_len, "{input_len}");
             assert!(rms(&actual.drain_tail()) > 0.0, "{input_len}");
             let next = sine(300.0, 44_100, 0.02, 0.4);
-            assert_eq!(actual.process(&next), reference.process(&next), "{input_len}");
+            assert_eq!(
+                actual.process(&next),
+                reference.process(&next),
+                "{input_len}"
+            );
         }
     }
 

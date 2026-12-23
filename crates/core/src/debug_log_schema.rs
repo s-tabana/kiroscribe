@@ -52,6 +52,8 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "get_companion_state",
     "open_companion_file",
     "open_companion_note",
+    "open_companion_page",
+    "get_browser_profiles",
     "append_companion_result",
     "get_companion_window_state",
     "expand_companion_window",
@@ -119,10 +121,7 @@ pub fn safe_transcription_model(value: &str) -> &'static str {
 /// 接続先ごとの、ログ・`SafeSettings` に残す文字起こしモデルの分類。
 /// OpenAI は `gpt-transcribe`、OpenRouter は既定の `openai/gpt-transcribe` のみ残し、
 /// 自由入力の値（特に「その他」のモデル名）は常に `"other"` に置き換える。
-pub fn safe_transcription_model_for(
-    provider: TranscriptionProvider,
-    value: &str,
-) -> &'static str {
+pub fn safe_transcription_model_for(provider: TranscriptionProvider, value: &str) -> &'static str {
     match (provider, value.trim()) {
         (TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL) => DEFAULT_TRANSCRIPTION_MODEL,
         (TranscriptionProvider::OpenRouter, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) => {
@@ -975,7 +974,11 @@ impl MeetingCheckPayload {
 
     /// `micStore.entries` を省いた形にする（一覧を書かない定期行用）。
     pub fn omit_mic_entries(&mut self) {
-        if let Some(store) = self.fields.get_mut("micStore").and_then(Value::as_object_mut) {
+        if let Some(store) = self
+            .fields
+            .get_mut("micStore")
+            .and_then(Value::as_object_mut)
+        {
             store.remove("entries");
         }
     }
@@ -989,11 +992,7 @@ impl MeetingCheckPayload {
 impl MeetingCheckFields<'_> {
     /// 構造化された `meeting.check` の値を組み立て、アプリ名の正規化と値数の上限（1,024）を適用する。
     pub fn to_raw_value(&self) -> Value {
-        let mic_in_use: Vec<&str> = self
-            .mic_in_use
-            .iter()
-            .map(SafeAppName::as_str)
-            .collect();
+        let mic_in_use: Vec<&str> = self.mic_in_use.iter().map(SafeAppName::as_str).collect();
         let usage = crate::mic_store::usage_fields(UsageLog {
             store: self.store,
             now_ms: self.now_ms,
@@ -1324,6 +1323,18 @@ pub enum LogEvent {
     IndexFileWriteFailed {
         op: IndexFileOp,
         diagnostic: ErrorDiagnostic,
+    },
+    BrowserReadStarted {
+        profiles: usize,
+    },
+    BrowserReadFinished {
+        history: usize,
+        bookmarks: usize,
+        missing: usize,
+        unopenable: usize,
+        writing: usize,
+        copy_failed: usize,
+        unsupported: usize,
     },
     CompanionSuggested,
     CompanionStopped {
@@ -1683,6 +1694,8 @@ impl LogEvent {
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
             Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
+            Self::BrowserReadStarted { .. } => "companion.browser.started",
+            Self::BrowserReadFinished { .. } => "companion.browser.finished",
             Self::CompanionSuggested => "companion.suggested",
             Self::CompanionStopped { .. } => "companion.stopped",
             Self::CompanionWindowState { .. } => "companion.window.state",
@@ -1705,9 +1718,7 @@ impl LogEvent {
             Self::MeetingAutoRecordConfirmWithdrawn { .. } => {
                 "meeting.auto_record.confirm_withdrawn"
             }
-            Self::MeetingAutoRecordConfirmIgnored { .. } => {
-                "meeting.auto_record.confirm_ignored"
-            }
+            Self::MeetingAutoRecordConfirmIgnored { .. } => "meeting.auto_record.confirm_ignored",
             Self::MeetingAutoRecordStarted { .. } => "meeting.auto_record.started",
             Self::MeetingAutoRecordSkipped { .. } => "meeting.auto_record.skipped",
             Self::MeetingAutoStop { .. } => "meeting.auto_stop",
@@ -2235,6 +2246,30 @@ impl LogEvent {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
             }
+            Self::BrowserReadStarted { profiles } => {
+                fields.insert("profiles".into(), json!(profiles));
+            }
+            Self::BrowserReadFinished {
+                history,
+                bookmarks,
+                missing,
+                unopenable,
+                writing,
+                copy_failed,
+                unsupported,
+            } => {
+                for (key, count) in [
+                    ("history", history),
+                    ("bookmarks", bookmarks),
+                    ("missing", missing),
+                    ("unopenable", unopenable),
+                    ("writing", writing),
+                    ("copyFailed", copy_failed),
+                    ("unsupported", unsupported),
+                ] {
+                    fields.insert(key.into(), json!(count));
+                }
+            }
             Self::CompanionSuggested => {}
             Self::CompanionStopped { reason } => {
                 fields.insert("reason".into(), json!(reason));
@@ -2558,6 +2593,8 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.finished"
             | "companion.failed"
             | "companion.index.write_failed"
+            | "companion.browser.started"
+            | "companion.browser.finished"
             | "companion.suggested"
             | "companion.stopped"
             | "companion.window.state"
@@ -2765,9 +2802,7 @@ fn validate_event_fields(
                     "録音を停止してから更新してください" if legacy => {
                         Some(UpdatePostponeReason::Recording)
                     }
-                    "AI が議事録や回答を作成しています。終わってから更新してください"
-                        if legacy =>
-                    {
+                    "AI が議事録や回答を作成しています。終わってから更新してください" if legacy => {
                         Some(UpdatePostponeReason::AiBusy)
                     }
                     _ => None,
@@ -2927,7 +2962,10 @@ fn validate_event_fields(
             copy_typed::<AiTaskKind>(raw, &mut out, "kind");
             copy_note_id(raw, &mut out, "noteId");
             if let Some(model) = raw.get("model").and_then(Value::as_str) {
-                out.insert("model".into(), Value::String(safe_claude_model(model).into()));
+                out.insert(
+                    "model".into(),
+                    Value::String(safe_claude_model(model).into()),
+                );
             }
         }
         "ai.finished" | "ai.cancelled" => {
@@ -2951,6 +2989,22 @@ fn validate_event_fields(
                 copy_u16(raw, &mut out, "status");
                 copy_i32(raw, &mut out, "sqliteCode");
                 copy_i32(raw, &mut out, "osError");
+            }
+        }
+        "companion.browser.started" => {
+            copy_u64(raw, &mut out, "profiles");
+        }
+        "companion.browser.finished" => {
+            for key in [
+                "history",
+                "bookmarks",
+                "missing",
+                "unopenable",
+                "writing",
+                "copyFailed",
+                "unsupported",
+            ] {
+                copy_u64(raw, &mut out, key);
             }
         }
         "companion.index.write_failed" => {
@@ -2999,10 +3053,9 @@ fn validate_event_fields(
                         if !is_safe_version(version) {
                             return None;
                         }
-                        let kind = serde_json::from_value::<HostFailureKind>(
-                            obj.get("kind")?.clone(),
-                        )
-                        .ok()?;
+                        let kind =
+                            serde_json::from_value::<HostFailureKind>(obj.get("kind")?.clone())
+                                .ok()?;
                         Some(json!({ "version": version, "kind": kind }))
                     })
                     .collect();
@@ -3692,7 +3745,10 @@ mod tests {
             "sqliteCode": "応答の本文",
         });
         let fields = validate_event_fields("companion.failed", raw.as_object().unwrap(), false);
-        assert_eq!(Value::Object(fields), json!({ "op": "select", "kind": "api", "status": 403 }));
+        assert_eq!(
+            Value::Object(fields),
+            json!({ "op": "select", "kind": "api", "status": 403 })
+        );
 
         let raw = json!({ "op": "任意の値", "outcome": "found", "target": "探すもの" });
         let fields = validate_event_fields("companion.finished", raw.as_object().unwrap(), false);
@@ -3764,7 +3820,10 @@ mod tests {
             PanicThreadKind::classify(Some("user-secret-thread"), false),
             PanicThreadKind::Other
         );
-        assert_eq!(PanicThreadKind::classify(None, false), PanicThreadKind::Other);
+        assert_eq!(
+            PanicThreadKind::classify(None, false),
+            PanicThreadKind::Other
+        );
     }
 
     // [LOG-003][LOG-009][LOG-013]
@@ -3772,7 +3831,9 @@ mod tests {
     fn lifecycle_events_validate_strictly_for_zip_bundle() {
         let exit_ok = validate_event_fields(
             "app.exit",
-            json!({ "reason": "trayQuit", "extra": "drop" }).as_object().unwrap(),
+            json!({ "reason": "trayQuit", "extra": "drop" })
+                .as_object()
+                .unwrap(),
             false,
         );
         assert_eq!(Value::Object(exit_ok), json!({ "reason": "trayQuit" }));
@@ -3913,13 +3974,19 @@ mod tests {
                 .unwrap(),
             false,
         );
-        assert_eq!(Value::Object(missing_unknown_event), json!({ "hadPanic": false }));
+        assert_eq!(
+            Value::Object(missing_unknown_event),
+            json!({ "hadPanic": false })
+        );
     }
 
     // [LOG-009][LOG-012][IDX-035]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
-        for (op, name) in [(IndexFileOp::Upsert, "upsert"), (IndexFileOp::Remove, "remove")] {
+        for (op, name) in [
+            (IndexFileOp::Upsert, "upsert"),
+            (IndexFileOp::Remove, "remove"),
+        ] {
             let event = LogEvent::IndexFileWriteFailed {
                 op,
                 diagnostic: ErrorDiagnostic {
@@ -3938,7 +4005,10 @@ mod tests {
             fields.insert("body".into(), json!("資料の本文"));
             fields.insert("osError".into(), json!(5));
             fields.insert("status".into(), json!(500));
-            assert_eq!(Value::Object(validate_event_fields(key, &fields, false)), expected);
+            assert_eq!(
+                Value::Object(validate_event_fields(key, &fields, false)),
+                expected
+            );
         }
     }
 
@@ -4595,6 +4665,16 @@ mod tests {
                     ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
                 },
             },
+            LogEvent::BrowserReadStarted { profiles: 2 },
+            LogEvent::BrowserReadFinished {
+                history: 3,
+                bookmarks: 1,
+                missing: 1,
+                unopenable: 0,
+                writing: 0,
+                copy_failed: 0,
+                unsupported: 0,
+            },
             LogEvent::CompanionSuggested,
             LogEvent::CompanionStopped {
                 reason: CompanionStopReason::Limit,
@@ -4761,6 +4841,8 @@ mod tests {
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
                 LogEvent::IndexFileWriteFailed { .. } => "IndexFileWriteFailed",
+                LogEvent::BrowserReadStarted { .. } => "BrowserReadStarted",
+                LogEvent::BrowserReadFinished { .. } => "BrowserReadFinished",
                 LogEvent::CompanionSuggested => "CompanionSuggested",
                 LogEvent::CompanionStopped { .. } => "CompanionStopped",
                 LogEvent::CompanionWindowState { .. } => "CompanionWindowState",
@@ -4817,13 +4899,37 @@ mod tests {
         }
 
         for (id, name_kind, location) in [
-            (r"C:\Program Files\WindowsApps\Sample\SampleMeet.exe", "exe", "WindowsApps"),
-            (r"C:\Program Files (x86)\Sample\SampleMeet.exe", "exe", "ProgramFilesX86"),
-            (r"C:\Program Files\Sample\SampleMeet.exe", "exe", "ProgramFiles"),
-            (r"C:\Users\sample\AppData\Local\Sample\SampleMeet.exe", "exe", "AppDataLocal"),
-            (r"C:\Users\sample\AppData\Roaming\Sample\SampleMeet.exe", "exe", "AppDataRoaming"),
+            (
+                r"C:\Program Files\WindowsApps\Sample\SampleMeet.exe",
+                "exe",
+                "WindowsApps",
+            ),
+            (
+                r"C:\Program Files (x86)\Sample\SampleMeet.exe",
+                "exe",
+                "ProgramFilesX86",
+            ),
+            (
+                r"C:\Program Files\Sample\SampleMeet.exe",
+                "exe",
+                "ProgramFiles",
+            ),
+            (
+                r"C:\Users\sample\AppData\Local\Sample\SampleMeet.exe",
+                "exe",
+                "AppDataLocal",
+            ),
+            (
+                r"C:\Users\sample\AppData\Roaming\Sample\SampleMeet.exe",
+                "exe",
+                "AppDataRoaming",
+            ),
             (r"C:\Windows\Sample\SampleMeet.exe", "exe", "Windows"),
-            (r"C:\Users\sample\Sample\SampleMeet.exe", "exe", "UserFolder"),
+            (
+                r"C:\Users\sample\Sample\SampleMeet.exe",
+                "exe",
+                "UserFolder",
+            ),
             ("Sample.Meet_8wekyb3d8bbwe", "package", "package"),
             ("discord.exe", "exe", "unknown"),
             (r"D:\Sample\SampleMeet", "other", "other"),
@@ -4898,7 +5004,10 @@ mod tests {
             TranscriptionProvider::OpenRouter,
             DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
         ));
-        samples.push(recording_started(TranscriptionProvider::Custom, "sample-model"));
+        samples.push(recording_started(
+            TranscriptionProvider::Custom,
+            "sample-model",
+        ));
 
         let at = "2026-12-16T09:30:00.000+09:00";
         let expected: Vec<Line> = samples

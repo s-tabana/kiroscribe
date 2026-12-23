@@ -31,14 +31,27 @@ fn data_survives_reopening_the_database_file() {
     let (note_id, saved_settings) = {
         let db = Database::open(&path).unwrap();
         let note = db.create_note().unwrap();
-        db.update_note(&note.id, &patch(Some("週次定例"), Some("- リリース日を確認")))
+        db.update_note(
+            &note.id,
+            &patch(Some("週次定例"), Some("- リリース日を確認")),
+        )
+        .unwrap();
+        db.add_segment(
+            &note.id,
+            Speaker::Them,
+            1_000,
+            2_000,
+            "リリースはいつですか",
+        )
+        .unwrap();
+        db.add_segment(&note.id, Speaker::Me, 3_000, 4_000, "12月5日です")
             .unwrap();
-        db.add_segment(&note.id, Speaker::Them, 1_000, 2_000, "リリースはいつですか")
+        db.save_enhanced_notes(&note.id, "## 決定事項\n- 12/5 リリース", None)
             .unwrap();
-        db.add_segment(&note.id, Speaker::Me, 3_000, 4_000, "12月5日です").unwrap();
-        db.save_enhanced_notes(&note.id, "## 決定事項\n- 12/5 リリース", None).unwrap();
-        db.add_chat_message(&note.id, Role::User, "決まったことは？").unwrap();
-        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です").unwrap();
+        db.add_chat_message(&note.id, Role::User, "決まったことは？")
+            .unwrap();
+        db.add_chat_message(&note.id, Role::Assistant, "リリースは 12/5 です")
+            .unwrap();
         let settings = db
             .save_settings(Settings {
                 language: "en".into(),
@@ -56,12 +69,20 @@ fn data_survives_reopening_the_database_file() {
     let note = db.get_note(&note_id).unwrap();
     assert_eq!(note.title, "週次定例");
     assert_eq!(note.user_notes, "- リリース日を確認");
-    assert_eq!(note.enhanced_notes.as_deref(), Some("## 決定事項\n- 12/5 リリース"));
+    assert_eq!(
+        note.enhanced_notes.as_deref(),
+        Some("## 決定事項\n- 12/5 リリース")
+    );
     let list = db.list_notes().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, note_id);
 
-    let texts: Vec<String> = db.list_segments(&note_id).unwrap().into_iter().map(|s| s.text).collect();
+    let texts: Vec<String> = db
+        .list_segments(&note_id)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
     assert_eq!(texts, ["リリースはいつですか", "12月5日です"]);
     let chat: Vec<(Role, String)> = db
         .list_chat_messages(&note_id)
@@ -105,16 +126,23 @@ fn deleting_a_note_removes_its_transcript_and_chat_only() {
 fn missing_note_errors_name_the_id() {
     let db = Database::open_in_memory().unwrap();
     let expected = "ノートが見つかりません: no-such-note";
-    assert_eq!(db.get_note("no-such-note").unwrap_err().to_string(), expected);
+    assert_eq!(
+        db.get_note("no-such-note").unwrap_err().to_string(),
+        expected
+    );
     assert_eq!(
         db.update_note("no-such-note", &patch(Some("題"), None))
             .unwrap_err()
             .to_string(),
         expected
     );
-    assert_eq!(db.delete_note("no-such-note").unwrap_err().to_string(), expected);
+    assert_eq!(
+        db.delete_note("no-such-note").unwrap_err().to_string(),
+        expected
+    );
     assert!(matches!(
-        db.save_enhanced_notes("no-such-note", "本文", None).unwrap_err(),
+        db.save_enhanced_notes("no-such-note", "本文", None)
+            .unwrap_err(),
         CoreError::NoteNotFound(_)
     ));
     // 失敗しても、何も作られない
@@ -135,7 +163,12 @@ fn preview_matches_the_examples_shared_with_the_frontend() {
         serde_json::from_str(include_str!("fixtures/preview-cases.json")).unwrap();
     assert!(cases.len() >= 10);
     for case in cases {
-        assert_eq!(make_preview(&case.text), case.preview, "入力: {:?}", case.text);
+        assert_eq!(
+            make_preview(&case.text),
+            case.preview,
+            "入力: {:?}",
+            case.text
+        );
     }
 }
 
@@ -182,9 +215,17 @@ fn key_status_never_contains_the_key_value() {
 
     let status = serde_json::to_value(api_key_status(&store).unwrap()).unwrap();
     // 画面に渡すのは、設定済みかどうかと保存先の説明だけ
-    let mut fields: Vec<&str> = status.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut fields: Vec<&str> = status
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["anthropic", "custom", "openai", "openrouter", "storage"]);
+    assert_eq!(
+        fields,
+        ["anthropic", "custom", "openai", "openrouter", "storage"]
+    );
     assert_eq!(status["openai"], true);
     assert_eq!(status["openrouter"], true);
     assert_eq!(status["custom"], true);
@@ -194,7 +235,9 @@ fn key_status_never_contains_the_key_value() {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -226,10 +269,13 @@ fn api_keys_are_not_written_to_the_database_or_exports() {
     // キーを保存したあとで、ひととおりの保存を行う
     let db = Database::open(&data_dir.join("kiroscribe.db")).unwrap();
     let note = db.create_note().unwrap();
-    db.update_note(&note.id, &patch(Some("定例"), Some("- メモ"))).unwrap();
-    db.add_segment(&note.id, Speaker::Me, 0, 1_000, "発話").unwrap();
+    db.update_note(&note.id, &patch(Some("定例"), Some("- メモ")))
+        .unwrap();
+    db.add_segment(&note.id, Speaker::Me, 0, 1_000, "発話")
+        .unwrap();
     db.add_chat_message(&note.id, Role::User, "質問").unwrap();
-    db.save_enhanced_notes(&note.id, "## 概要\n- A", None).unwrap();
+    db.save_enhanced_notes(&note.id, "## 概要\n- A", None)
+        .unwrap();
     let settings = db.save_settings(Settings::default()).unwrap();
     let exported = note_to_markdown(
         &db.get_note(&note.id).unwrap(),
@@ -251,7 +297,11 @@ fn api_keys_are_not_written_to_the_database_or_exports() {
         assert!(!files.is_empty());
         for file in files {
             let bytes = std::fs::read(&file).unwrap();
-            assert!(!contains_bytes(&bytes, key.as_bytes()), "{} にキーがあります", file.display());
+            assert!(
+                !contains_bytes(&bytes, key.as_bytes()),
+                "{} にキーがあります",
+                file.display()
+            );
         }
     }
     // 設定には、キーを入れる項目がない
@@ -266,7 +316,10 @@ fn api_keys_are_not_written_to_the_database_or_exports() {
 // [SHR-008]
 #[test]
 fn suggested_file_name_cuts_the_title_at_80_chars() {
-    let created_at = Local.with_ymd_and_hms(2026, 11, 20, 15, 4, 0).unwrap().timestamp_millis();
+    let created_at = Local
+        .with_ymd_and_hms(2026, 11, 20, 15, 4, 0)
+        .unwrap()
+        .timestamp_millis();
     let note = |title: &str| Note {
         id: "n".into(),
         title: title.into(),
@@ -279,9 +332,15 @@ fn suggested_file_name_cuts_the_title_at_80_chars() {
     let name = suggested_file_name(&note(&"あ".repeat(100)));
     assert_eq!(name, format!("2026-11-20 {}.md", "あ".repeat(80)));
     // 80 文字ちょうどは切らない
-    assert_eq!(suggested_file_name(&note(&"a".repeat(80))), format!("2026-11-20 {}.md", "a".repeat(80)));
+    assert_eq!(
+        suggested_file_name(&note(&"a".repeat(80))),
+        format!("2026-11-20 {}.md", "a".repeat(80))
+    );
     // 制御文字も置き換える
-    assert_eq!(suggested_file_name(&note("議事\tメモ\n2")), "2026-11-20 議事_メモ_2.md");
+    assert_eq!(
+        suggested_file_name(&note("議事\tメモ\n2")),
+        "2026-11-20 議事_メモ_2.md"
+    );
 }
 
 // [NOTE-008]
@@ -293,23 +352,53 @@ fn search_covers_title_notes_minutes_and_transcript() {
     let by_minutes = db.create_note().unwrap();
     let by_transcript = db.create_note().unwrap();
     let unrelated = db.create_note().unwrap();
-    db.update_note(&by_title.id, &patch(Some("Offsite の計画"), None)).unwrap();
+    db.update_note(&by_title.id, &patch(Some("Offsite の計画"), None))
+        .unwrap();
     // 一覧のプレビュー（1 行目）には出ない行
-    db.update_note(&by_notes.id, &patch(Some("定例"), Some("- 日程\n- 来月の offsite の場所")))
+    db.update_note(
+        &by_notes.id,
+        &patch(Some("定例"), Some("- 日程\n- 来月の offsite の場所")),
+    )
+    .unwrap();
+    db.save_enhanced_notes(&by_minutes.id, "## 決定事項\n- OFFSITE は箱根", None)
         .unwrap();
-    db.save_enhanced_notes(&by_minutes.id, "## 決定事項\n- OFFSITE は箱根", None).unwrap();
-    db.add_segment(&by_transcript.id, Speaker::Them, 1_000, 2_000, "オフサイト、つまり Offsite ですね")
+    db.add_segment(
+        &by_transcript.id,
+        Speaker::Them,
+        1_000,
+        2_000,
+        "オフサイト、つまり Offsite ですね",
+    )
+    .unwrap();
+    db.add_segment(
+        &by_transcript.id,
+        Speaker::Me,
+        3_000,
+        4_000,
+        "Offsite は来月です",
+    )
+    .unwrap();
+    db.update_note(&unrelated.id, &patch(Some("採用面談"), Some("- 経歴")))
         .unwrap();
-    db.add_segment(&by_transcript.id, Speaker::Me, 3_000, 4_000, "Offsite は来月です").unwrap();
-    db.update_note(&unrelated.id, &patch(Some("採用面談"), Some("- 経歴"))).unwrap();
 
     // 一覧と同じ並び（新しい順）で、当てはまるノートを 1 回ずつ返す。大文字と小文字は区別しない
-    let expected = vec![by_transcript.id.clone(), by_minutes.id.clone(), by_notes.id.clone(), by_title.id.clone()];
+    let expected = vec![
+        by_transcript.id.clone(),
+        by_minutes.id.clone(),
+        by_notes.id.clone(),
+        by_title.id.clone(),
+    ];
     assert_eq!(db.search_notes("offsite").unwrap(), expected);
     assert_eq!(db.search_notes("  OFFSITE ").unwrap(), expected);
 
-    assert_eq!(db.search_notes("箱根").unwrap(), vec![by_minutes.id.clone()]);
-    assert_eq!(db.search_notes("オフサイト").unwrap(), vec![by_transcript.id.clone()]);
+    assert_eq!(
+        db.search_notes("箱根").unwrap(),
+        vec![by_minutes.id.clone()]
+    );
+    assert_eq!(
+        db.search_notes("オフサイト").unwrap(),
+        vec![by_transcript.id.clone()]
+    );
     assert_eq!(db.search_notes("経歴").unwrap(), vec![unrelated.id.clone()]);
     assert!(db.search_notes("どこにもない").unwrap().is_empty());
     // 空の検索では何も返さない（絞り込まないのは、呼ぶ側の役目）
@@ -328,8 +417,10 @@ fn search_covers_title_notes_minutes_and_transcript() {
 fn saving_blank_minutes_returns_the_note_to_no_minutes() {
     let db = Database::open_in_memory().unwrap();
     let note = db.create_note().unwrap();
-    db.update_note(&note.id, &patch(Some("定例"), Some("- 自分のメモ"))).unwrap();
-    db.save_enhanced_notes(&note.id, "## 決定事項\n- A", None).unwrap();
+    db.update_note(&note.id, &patch(Some("定例"), Some("- 自分のメモ")))
+        .unwrap();
+    db.save_enhanced_notes(&note.id, "## 決定事項\n- A", None)
+        .unwrap();
     assert!(db.list_notes().unwrap()[0].has_enhanced);
 
     let minutes = |text: &str| NotePatch {
@@ -337,28 +428,43 @@ fn saving_blank_minutes_returns_the_note_to_no_minutes() {
         ..Default::default()
     };
     // 手で直した中身があれば、議事録ありのまま
-    let edited = db.update_note(&note.id, &minutes("## 決定事項\n- 手で直した")).unwrap();
-    assert_eq!(edited.enhanced_notes.as_deref(), Some("## 決定事項\n- 手で直した"));
+    let edited = db
+        .update_note(&note.id, &minutes("## 決定事項\n- 手で直した"))
+        .unwrap();
+    assert_eq!(
+        edited.enhanced_notes.as_deref(),
+        Some("## 決定事項\n- 手で直した")
+    );
     assert!(edited.enhanced_at.is_some());
 
     // 空・空白だけにして保存すると、議事録なしに戻る
     for blank in ["", "  \n\t　"] {
-        db.save_enhanced_notes(&note.id, "## 決定事項\n- A", None).unwrap();
+        db.save_enhanced_notes(&note.id, "## 決定事項\n- A", None)
+            .unwrap();
         let cleared = db.update_note(&note.id, &minutes(blank)).unwrap();
         assert_eq!(cleared.enhanced_notes, None, "{blank:?}");
         assert_eq!(cleared.enhanced_at, None, "{blank:?}");
         assert_eq!(db.get_note(&note.id).unwrap(), cleared);
         let summary = &db.list_notes().unwrap()[0];
         assert!(!summary.has_enhanced);
-        assert_eq!(summary.preview, "自分のメモ", "プレビューは自分のメモに戻る");
+        assert_eq!(
+            summary.preview, "自分のメモ",
+            "プレビューは自分のメモに戻る"
+        );
     }
     // タイトルとメモは変わらない
     let after = db.get_note(&note.id).unwrap();
-    assert_eq!((after.title.as_str(), after.user_notes.as_str()), ("定例", "- 自分のメモ"));
+    assert_eq!(
+        (after.title.as_str(), after.user_notes.as_str()),
+        ("定例", "- 自分のメモ")
+    );
 
     // ほかの項目だけの更新では、議事録は変わらない
-    db.save_enhanced_notes(&note.id, "## 決定事項\n- B", None).unwrap();
-    let renamed = db.update_note(&note.id, &patch(Some("週次定例"), None)).unwrap();
+    db.save_enhanced_notes(&note.id, "## 決定事項\n- B", None)
+        .unwrap();
+    let renamed = db
+        .update_note(&note.id, &patch(Some("週次定例"), None))
+        .unwrap();
     assert_eq!(renamed.enhanced_notes.as_deref(), Some("## 決定事項\n- B"));
     assert!(renamed.enhanced_at.is_some());
 }

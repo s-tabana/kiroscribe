@@ -58,6 +58,19 @@ export interface Settings {
   companionModel: string;
   /** 会議の相棒が、Kiroscribe の過去のノートからも探す */
   companionNotes: boolean;
+  /** 会議の相棒が、Chrome と Edge の履歴とブックマークからも探す */
+  companionBrowser: boolean;
+  /** 履歴とブックマークを探すプロファイル */
+  browserProfiles: BrowserProfileRef[];
+}
+
+/** 対象のブラウザ */
+export type BrowserKind = "chrome" | "edge";
+
+/** 選んだプロファイル（ユーザーデータのフォルダの中の、フォルダの名前で指す） */
+export interface BrowserProfileRef {
+  browser: BrowserKind;
+  dir: string;
 }
 
 /**
@@ -93,9 +106,35 @@ export const DEFAULT_SETTINGS: Settings = {
   companion: true,
   companionModel: "claude-haiku-5-5",
   companionNotes: true,
+  companionBrowser: false,
+  browserProfiles: [],
 };
 
 // ---- 会議の相棒の資料の索引 ----
+
+/** ブラウザの履歴やブックマークを読めなかった理由 */
+export type BrowserReadReason = "missing" | "unopenable" | "writing" | "copyFailed" | "unsupported";
+
+/** 読めなかったプロファイルの履歴かブックマーク 1 件 */
+export interface BrowserFailure {
+  browser: BrowserKind;
+  /** プロファイルのフォルダの名前 */
+  dir: string;
+  kind: "history" | "bookmark";
+  reason: BrowserReadReason;
+}
+
+export interface BrowserProfile extends BrowserProfileRef {
+  /** 画面に出す名前 */
+  name: string;
+}
+
+/** ブラウザごとのプロファイルの一覧。読めなければ理由を持つ */
+export interface BrowserListing {
+  browser: BrowserKind;
+  profiles: BrowserProfile[];
+  failure: BrowserReadReason | null;
+}
 
 /**
  * off = 相棒がオフで索引を作っていない（中身を消し終えている）、erasing = オフにして中身を消している
@@ -128,6 +167,8 @@ export interface SearchIndexStatus {
   /** 最後に索引を更新し終えた時刻 */
   updatedAt: number | null;
   folders: SearchFolderStatus[];
+  /** 履歴かブックマークを読めなかったプロファイルと、その理由 */
+  browser: BrowserFailure[];
   /** 状態が変わるたびに増える番号（これが小さい状態は古いので、新しい状態を上書きしない） */
   revision: number;
 }
@@ -148,7 +189,7 @@ export interface Segment {
 
 export interface CompanionResult {
   segmentId: number;
-  source: "folder" | "note";
+  source: "folder" | "note" | "browser";
   title: string;
   location: string;
   part: string | null;
