@@ -174,7 +174,7 @@ fn page_send_location(url: &str) -> String {
 }
 
 /// AI に送るページの題名（中の URL は整える）。題名が URL か、URL の表示の形のページは None。
-fn page_sent_title(title: &str, url: &str) -> Option<String> {
+pub(super) fn page_sent_title(title: &str, url: &str) -> Option<String> {
     (title != url && !is_display_url(title, url))
         .then(|| strip_display_queries(&strip_url_queries(title), url))
 }

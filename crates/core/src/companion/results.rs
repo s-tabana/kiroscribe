@@ -3,10 +3,10 @@
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 
+use super::candidates::page_sent_title;
 use super::{Found, SourceKind};
 use crate::error::{CoreError, Result};
 use crate::notes::{Note, NotePatch};
-use crate::search::url::is_display_url;
 use crate::transcript::{Segment, Speaker};
 use crate::Database;
 
@@ -131,13 +131,14 @@ impl Database {
         if !memo.is_empty() && !memo.ends_with('\n') {
             memo.push('\n');
         }
-        // 題名が URL の形のページは URL だけを書く（スキームのない形のクエリは、ノートの抜粋を作るときに除けない）
-        let line = if result.source == SourceKind::Browser
-            && is_display_url(&result.title, &result.location)
-        {
-            format!("- {}", result.location)
-        } else {
-            format!("- {}: {}", result.title, result.location)
+        // メモは後の会議で抜粋として送るので、ブラウザのページの題名は AI に送る題名と同じにする
+        let title = match result.source {
+            SourceKind::Browser => page_sent_title(&result.title, &result.location),
+            _ => Some(result.title),
+        };
+        let line = match title {
+            Some(title) => format!("- {title}: {}", result.location),
+            None => format!("- {}", result.location),
         };
         memo.push_str(&line.replace(['\r', '\n'], " "));
         self.update_note(
@@ -297,53 +298,63 @@ mod tests {
 
     // [CMP-033][CMP-043]
     #[test]
-    fn a_title_shaped_like_the_url_is_left_out_of_the_memo() {
+    fn a_page_title_in_the_memo_has_the_form_sent_to_the_ai() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("kiroscribe.db")).unwrap();
-        let note = db.create_note().unwrap();
-        let segment = db
-            .add_segment(&note.id, Speaker::Them, 1, 2, "経費のページはどこですか？")
-            .unwrap();
         let url = "https://wiki.example.com/expense?id=EXAMPLE";
-        let found = Found {
-            candidate: Candidate {
-                kind: SourceKind::Browser,
-                title: "wiki.example.com/expense?id=EXAMPLE".into(),
-                location: url.into(),
-                send_location: "https://wiki.example.com/expense".into(),
-                excerpt: Some(url.into()),
-                sent_excerpt: None,
-                part: None,
-                no_content: false,
-                path: None,
-                note_id: None,
-            },
-            passage: None,
-            clues: vec![],
-        };
-        db.save_companion_result(&segment, found).unwrap();
-        let memo = db
-            .append_companion_result(&note.id, segment.id)
-            .unwrap()
-            .user_notes;
-        assert_eq!(memo, format!("- {url}"));
+        for (title, expected) in [
+            // URL の形の題名は省く
+            ("wiki.example.com/expense?id=EXAMPLE", format!("- {url}")),
+            // 題名の途中の URL は、クエリを除く
+            (
+                "検索 - wiki.example.com/find?q=EXAMPLE",
+                format!("- 検索 - wiki.example.com/find: {url}"),
+            ),
+        ] {
+            let note = db.create_note().unwrap();
+            let segment = db
+                .add_segment(&note.id, Speaker::Them, 1, 2, "経費のページはどこですか？")
+                .unwrap();
+            let found = Found {
+                candidate: Candidate {
+                    kind: SourceKind::Browser,
+                    title: title.into(),
+                    location: url.into(),
+                    send_location: "https://wiki.example.com/expense".into(),
+                    excerpt: Some(url.into()),
+                    sent_excerpt: None,
+                    part: None,
+                    no_content: false,
+                    path: None,
+                    note_id: None,
+                },
+                passage: None,
+                clues: vec![],
+            };
+            db.save_companion_result(&segment, found).unwrap();
+            let memo = db
+                .append_companion_result(&note.id, segment.id)
+                .unwrap()
+                .user_notes;
+            assert_eq!(memo, expected);
 
-        // 後の会議で、過去のノートとして見つかったときに送る抜粋
-        let index = SearchIndex::open_in_memory().unwrap();
-        index
-            .upsert_note(&NoteDoc {
-                note_id: note.id,
-                title: "定例".into(),
-                created_at: 1,
-                memo,
-                minutes: String::new(),
-                transcript: String::new(),
-            })
-            .unwrap();
-        let hits = index.search_notes(&["expense".into()], &[], 8).unwrap();
-        let candidates = merge(vec![], hits, vec![], &[], None, None, 0);
-        let sent = candidates[0].send_excerpt().unwrap();
-        assert!(sent.contains("https://wiki.example.com/expense"), "{sent}");
-        assert!(!sent.contains("EXAMPLE"), "{sent}");
+            // 後の会議で、過去のノートとして見つかったときに送る抜粋
+            let index = SearchIndex::open_in_memory().unwrap();
+            index
+                .upsert_note(&NoteDoc {
+                    note_id: note.id,
+                    title: "定例".into(),
+                    created_at: 1,
+                    memo,
+                    minutes: String::new(),
+                    transcript: String::new(),
+                })
+                .unwrap();
+            let hits = index.search_notes(&["expense".into()], &[], 8).unwrap();
+            let candidates = merge(vec![], hits, vec![], &[], None, None, 0);
+            let sent = candidates[0].send_excerpt().unwrap();
+            assert!(sent.contains("https://wiki.example.com/expense"), "{sent}");
+            assert!(!sent.contains("EXAMPLE"), "{sent}");
+        }
     }
 }
