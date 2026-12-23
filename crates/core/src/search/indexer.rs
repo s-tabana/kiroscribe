@@ -3847,6 +3847,18 @@ mod tests {
 
     const INDEX_FILE_FOR_TEST: &str = "search-index.db";
 
+    /// 作業用のスレッドを止めて、終わるのを確かめてから破棄する。
+    ///
+    /// SQLite は、索引の最後の接続を閉じるときに、書き込みの内容を本体に反映してディスクと同期する。
+    /// その時間はディスクの混み具合で変わるので、別の接続を開いておき、終了を待つ時間に含めない
+    /// （反映は、作業用のスレッドが終わったあと、この接続を閉じるときに行われる）。
+    fn stop(indexer: Indexer) {
+        let connection = SearchIndex::open_existing(&indexer.inner.index_path).unwrap();
+        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        drop(indexer);
+        drop(connection);
+    }
+
     // [IDX-009][IDX-010]
     #[test]
     fn watched_file_deletions_are_batched_before_additions() {
@@ -4108,8 +4120,7 @@ mod tests {
             "登録フォルダの改名後に届いた変更",
             |_| first.search(&["給与".into()], None, 10).0.len() == 1,
         );
-        assert!(first.shutdown_and_wait(Duration::from_secs(5)));
-        drop(first);
+        stop(first);
 
         // Windows は子フォルダを開いていると親の改名を拒むことがある。見張りを閉じてから改名する。
         let renamed_parent = dir.path().join("parent");
@@ -4246,8 +4257,7 @@ mod tests {
         wait_for(&first, "最初の索引", |s| {
             s.state == IndexState::Ready && s.files == 1
         });
-        assert!(first.shutdown_and_wait(Duration::from_secs(5)));
-        drop(first);
+        stop(first);
 
         std::fs::rename(&root, dir.path().join("退避")).unwrap();
         let replacement = dir.path().join("docs");
@@ -4569,7 +4579,7 @@ mod tests {
             s.state == IndexState::Ready && s.files == 2 && !s.folders[0].unconfirmed
         });
         assert_eq!(found("予算"), 1);
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
     }
 
     /// オフにしたときに索引を消せなければ、すぐに検索を止め、消去待ちを記録する（起動し直しても続く）。
@@ -11133,7 +11143,7 @@ mod tests {
             .search(&["書き込めない資料".into()], None, 8)
             .0
             .is_empty());
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
         assert_eq!(
             std::fs::read_to_string(&log.files()[0])
                 .unwrap()
@@ -11178,7 +11188,7 @@ mod tests {
         for private in ["sample-folder", "sample-name.txt", "sample document text"] {
             assert!(!raw.contains(private));
         }
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
     }
 
     // [IDX-035]
@@ -11663,7 +11673,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
     }
 
     /// 一覧やノートを原本から読めないときは、読み直す。読めない・書けないノートは、読み直せるまで検索に出さない。
@@ -11721,7 +11731,7 @@ mod tests {
                 .is_empty()
         });
         assert!(found("経費").is_empty());
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
     }
 
     /// 同じパスに別の実体を登録し直したら、索引の行を外す前でも、前の実体の行は探さない。
@@ -11744,7 +11754,7 @@ mod tests {
         assert_eq!(hits(), 0);
         indexer.inner.shared.lock().unwrap().folders.clear();
         assert_eq!(hits(), 0, "外したフォルダの行も探さない");
-        assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
+        stop(indexer);
     }
 
     /// 索引を空にする・消すあいだは、検索用の接続を開かない（作り直す命令を出してから、作業用のスレッドが空にし終えるまで）。
@@ -11782,6 +11792,8 @@ mod tests {
         assert_eq!(found(), 0, "作り直した索引には、入れ直すまでノートがない");
         indexer.disable();
         assert_eq!(found(), 0);
+        // オフにする命令の処理（索引を空にして消す）を、終了を待つ時間に含めない
+        wait_for(&indexer, "オフ", |s| s.state == IndexState::Off);
         assert!(indexer.shutdown_and_wait(Duration::from_secs(5)));
     }
 }
