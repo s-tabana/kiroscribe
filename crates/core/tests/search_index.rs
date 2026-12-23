@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use kiroscribe_core::error::ErrorKind;
 use kiroscribe_core::search::store::{index_files, SearchIndex};
 use kiroscribe_core::search::walk::Limits;
 use kiroscribe_core::search::{
@@ -170,9 +171,27 @@ fn wait_ready(f: &Fixture, files: usize) -> IndexStatus {
     })
 }
 
+/// 作業用のスレッドが書き込んでいる間にも使える接続を開く。ディスクの同期が遅いと、ロックが 1 回の待ち時間を超えて続くため、
+/// ロック中のエラーのときだけ開き直す。
+fn open_index(index_path: &Path) -> SearchIndex {
+    let start = Instant::now();
+    loop {
+        match SearchIndex::open(index_path) {
+            Ok(index) => return index,
+            Err(err)
+                if err.diagnostic().kind == ErrorKind::DatabaseBusy
+                    && start.elapsed() < INDEX_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("索引を開けません: {err:?}"),
+        }
+    }
+}
+
 /// 別の接続で索引を開いて検索する（作業用のスレッドが書いた内容が、ファイルに残っていることも確かめる）。
 fn search(f: &Fixture, term: &str) -> Vec<String> {
-    let index = SearchIndex::open(&f.index_path).unwrap();
+    let index = open_index(&f.index_path);
     index
         .search(&[term.to_string()], 8)
         .unwrap()
@@ -821,7 +840,7 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
         status.state == IndexState::Ready && status.files == 1
     });
     let search = |term: &str| -> Vec<String> {
-        let index = SearchIndex::open(&index_path).unwrap();
+        let index = open_index(&index_path);
         index
             .search(&[term.to_string()], 10)
             .unwrap()
@@ -1055,7 +1074,7 @@ fn redirect_parent(parent: &Path, outside: &Path) -> PathBuf {
 }
 
 fn search_at(index_path: &Path, term: &str) -> Vec<String> {
-    let index = SearchIndex::open(index_path).unwrap();
+    let index = open_index(index_path);
     index
         .search(&[term.to_string()], 10)
         .unwrap()
@@ -1252,10 +1271,7 @@ fn overwrite_keeping_stamp(path: &Path, text: &str) {
 }
 
 fn stored_rows(index_path: &Path, root: &Path) -> usize {
-    SearchIndex::open(index_path)
-        .unwrap()
-        .stored_rows(root)
-        .unwrap()
+    open_index(index_path).stored_rows(root).unwrap()
 }
 
 /// 作業用のスレッドを止めて、終わるのを確かめてから破棄する。
