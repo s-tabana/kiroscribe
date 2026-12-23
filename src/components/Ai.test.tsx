@@ -378,6 +378,10 @@ describe("AI 議事録: 作成中にノートを切り替えたとき", () => {
     for (const name of ["概要", "要点", "決定事項", "ToDo"]) {
       expect(within(minutes).getAllByRole("heading", { name })).toHaveLength(1);
     }
+    // 登録の完了を描画した後に届く文字
+    const before = minutes.textContent ?? "";
+    act(() => stream.emitThrough("\n"));
+    expect((minutes.textContent ?? "").length).toBeGreaterThan(before.length);
   });
 
   it("[MIN-019] 作成は別のノートを開いている間も続いて保存され、終わってから戻ると完成した議事録を表示する", async () => {
