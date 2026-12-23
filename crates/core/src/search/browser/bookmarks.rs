@@ -7,14 +7,14 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{filter, merge_by_url, PageEntry, ReadFailure};
+use super::{filter, merge_by_url, PageEntry, ReadFailure, RETRY_WAIT};
 
 /// 平文のファイルと、同じ内容の暗号化されたファイルの名前。
 const FILES: [(&str, &str); 2] = [
     ("Bookmarks", "EncryptedBookmarks2"),
     ("AccountBookmarks", "EncryptedAccountBookmarks2"),
 ];
-/// 内容がそろわないときに、読む回数。
+/// 内容がそろわないときや、ブラウザがファイルを使っているときに、読む回数。
 const ATTEMPTS: usize = 3;
 
 /// 読めた内容。`notice` は、読めたうえで表示する理由（暗号化されたファイルしかない保存先があるとき）。
@@ -50,11 +50,17 @@ pub fn read(profile_dir: &Path) -> Result<Bookmarks, ReadFailure> {
 
 /// 1 つのファイルを読む。ファイルがなければ None。
 fn read_file(path: &Path) -> Result<Option<Vec<PageEntry>>, ReadFailure> {
-    for _ in 0..ATTEMPTS {
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_WAIT);
+        }
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(ReadFailure::from_io(&err)),
+            Err(err) => match ReadFailure::from_io(&err) {
+                ReadFailure::Writing => continue,
+                failure => return Err(failure),
+            },
         };
         match serde_json::from_slice(&bytes) {
             Ok(value) => return parse(&value).map(Some),

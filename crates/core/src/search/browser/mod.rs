@@ -17,10 +17,14 @@ pub(crate) mod sync;
 mod tests;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
+
+/// ファイルを読み直すまで待つ時間。
+const RETRY_WAIT: Duration = Duration::from_millis(200);
 
 /// 対象のブラウザ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -113,20 +117,26 @@ pub enum ReadFailure {
     Missing,
     /// 開けない
     Unopenable,
-    /// 書き込み中（写しの内容がそろわない）。前に読めた内容を残す
+    /// 書き込み中（写しの内容がそろわないか、ブラウザがファイルを使っている）。前に読めた内容を残す
     Writing,
+    /// 写しを作れない（写し先に書けないなど）。前に読めた内容を残す
+    CopyFailed,
     /// 対応していない形式
     Unsupported,
 }
 
 impl ReadFailure {
-    /// 前に読めた内容を消す理由か（書き込み中だけは残す）。
+    /// 前に読めた内容を消す理由か（書き込み中と、写しを作れないときは残す）。
     pub fn discards_previous(self) -> bool {
-        self != ReadFailure::Writing
+        !matches!(self, ReadFailure::Writing | ReadFailure::CopyFailed)
     }
 
+    /// 読み取り元のファイルを読めなかった理由。
     fn from_io(err: &std::io::Error) -> Self {
-        if err.kind() == std::io::ErrorKind::NotFound {
+        // Windows の共有違反（32）とロック違反（33）は、ほかのプロセスが使っているあいだだけの失敗
+        if cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)) {
+            ReadFailure::Writing
+        } else if err.kind() == std::io::ErrorKind::NotFound {
             ReadFailure::Missing
         } else {
             ReadFailure::Unopenable

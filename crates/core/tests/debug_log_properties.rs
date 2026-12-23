@@ -1727,6 +1727,7 @@ proptest! {
                 missing: 1,
                 unopenable: 2,
                 writing: 3,
+                copy_failed: 5,
                 unsupported: 4,
             },
             LogEvent::CompanionSuggested,

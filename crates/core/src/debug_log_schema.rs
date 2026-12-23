@@ -1333,6 +1333,7 @@ pub enum LogEvent {
         missing: usize,
         unopenable: usize,
         writing: usize,
+        copy_failed: usize,
         unsupported: usize,
     },
     CompanionSuggested,
@@ -2254,6 +2255,7 @@ impl LogEvent {
                 missing,
                 unopenable,
                 writing,
+                copy_failed,
                 unsupported,
             } => {
                 for (key, count) in [
@@ -2262,6 +2264,7 @@ impl LogEvent {
                     ("missing", missing),
                     ("unopenable", unopenable),
                     ("writing", writing),
+                    ("copyFailed", copy_failed),
                     ("unsupported", unsupported),
                 ] {
                     fields.insert(key.into(), json!(count));
@@ -2998,6 +3001,7 @@ fn validate_event_fields(
                 "missing",
                 "unopenable",
                 "writing",
+                "copyFailed",
                 "unsupported",
             ] {
                 copy_u64(raw, &mut out, key);
@@ -4668,6 +4672,7 @@ mod tests {
                 missing: 1,
                 unopenable: 0,
                 writing: 0,
+                copy_failed: 0,
                 unsupported: 0,
             },
             LogEvent::CompanionSuggested,

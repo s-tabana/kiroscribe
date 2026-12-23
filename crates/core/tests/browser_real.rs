@@ -65,6 +65,7 @@ fn columns(profile: &Path) -> Vec<String> {
 
 fn read_running_browser(kind: BrowserKind) {
     if std::env::var_os("KIROSCRIBE_BROWSER_TESTS").is_none() {
+        eprintln!("KIROSCRIBE_BROWSER_TESTS があるときだけ、本物の Chrome と Edge で確かめます");
         return;
     }
     let local_app_data = tempfile::tempdir().unwrap();
