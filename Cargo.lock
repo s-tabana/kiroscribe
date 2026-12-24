@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-core"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "chrono",
  "cpal",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-meeting-host"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5713,7 +5713,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update-trust"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
