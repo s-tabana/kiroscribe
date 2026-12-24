@@ -4,6 +4,7 @@
 # - 時間のかかる Windows のビルド（ci.yml）を遅くしないよう、別のワークフローにしている。
 # - いまは値を記録するだけで、値が下がっても失敗にはしない（しきい値は、値が落ち着いてから決める）。
 # - 測るのは crates/core と src/。Tauri アプリ本体（src-tauri/）は、ここでは測らない。
+# - 更新の追加の署名の検査は、必須のチェックのジョブ「Rust（crates/core）」で流す（失敗するとマージできない）。
 # - Secret は使わない（フォークからのプルリクエストでも同じ内容が動く）。
 # - アクションは、タグではなくコミットのハッシュで固定している（タグは後から付け替えられるため）。
 #   行末のコメントがそのバージョンで、Dependabot がハッシュとコメントをまとめて更新する。
@@ -48,6 +49,17 @@ jobs:
         run: cargo fmt --all -- --check
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # リリースで追加の署名を付けるスクリプトを確かめる。署名の方式の ML-DSA-65 は openssl 3.5 で追加されたので、
+      # openssl 3.5 以上が要る（古い openssl では、このステップが失敗する）
+      - name: 署名のスクリプトのテスト
+        run: python3 scripts/test_update_signature.py
+
+      # スクリプトが作る記述と署名を、アプリの検証のコードが同じ結果で判定することを確かめる
+      - name: スクリプトが作るテストベクトルでの検証
+        run: |
+          python3 scripts/make_test_vectors.py "$RUNNER_TEMP/test-vectors.json"
+          TEST_VECTORS="$RUNNER_TEMP/test-vectors.json" cargo test -p update-trust --test vectors --locked
 
       # crates/core を Linux でビルドするのに要るもの（音声の取り込みの ALSA、TLS の OpenSSL）
       - name: ビルドに必要なパッケージのインストール
