@@ -6,8 +6,8 @@ import { BrowserSources } from "./BrowserSources";
 
 interface CompanionSectionProps {
   settings: Settings;
-  /** 相棒のモデルの選択メニュー（議事録・チャットのモデルと同じ選択肢） */
-  modelSelect: ReactNode;
+  /** 相棒のモデルの欄（選択肢は議事録・チャットのモデルと同じ） */
+  modelField: ReactNode;
   /** 選んでいる相棒のモデルについての知らせ */
   modelMessages: ReactNode;
   onCompanionChange(value: boolean): void;
@@ -23,7 +23,7 @@ interface CompanionSectionProps {
  */
 export function CompanionSection({
   settings,
-  modelSelect,
+  modelField,
   modelMessages,
   onCompanionChange,
   onNotesChange,
@@ -105,12 +105,7 @@ export function CompanionSection({
             (hourlyCostUsd(settings.companionModel) === null ? "" : "（選んでいる相棒のモデルで、多めに見積もった額）")}
         </dd>
       </dl>
-      <div className="field-row">
-        <label className="field">
-          <span>相棒のモデル</span>
-          {modelSelect}
-        </label>
-      </div>
+      <div className="field-row">{modelField}</div>
       {modelMessages}
 
       <label className="check">
