@@ -5252,7 +5252,10 @@ mod tests {
         );
 
         let openai = saved_names(Provider::OpenAi, &["gpt-transcribe-2", "ft:gpt-x:acme"]);
-        let openrouter = saved_names(Provider::OpenRouter, &["vendor/stt-v2"]);
+        let openrouter = saved_names(
+            Provider::OpenRouter,
+            &["vendor/stt-v2", "ft:vendor/model:acme"],
+        );
         let custom = saved_names(Provider::Custom, &["corp-stt"]);
         for (list, provider, value, expected) in [
             (
@@ -5278,6 +5281,12 @@ mod tests {
                 &openrouter,
                 TranscriptionProvider::OpenRouter,
                 "vendor/typed",
+                "other",
+            ),
+            (
+                &openrouter,
+                TranscriptionProvider::OpenRouter,
+                "ft:vendor/model:acme",
                 "other",
             ),
             (&custom, TranscriptionProvider::Custom, "corp-stt", "other"),
@@ -5333,5 +5342,15 @@ mod tests {
         ] {
             assert_eq!(model(raw, false), "other", "{raw}");
         }
+
+        let transcription = |raw: &str| {
+            let fields =
+                json!({ "transcriptionProvider": "openrouter", "transcriptionModel": raw });
+            validate_event_fields("recording.started", fields.as_object().unwrap(), false)
+                ["transcriptionModel"]
+                .clone()
+        };
+        assert_eq!(transcription("vendor/stt-v2"), "vendor/stt-v2");
+        assert_eq!(transcription("ft:vendor/model:acme"), "other");
     }
 }

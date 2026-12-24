@@ -388,32 +388,6 @@ mod tests {
     /// SafeSettings は既知外の言語・モデル名を "other" に置き換え、秘密・個人情報を入れない。
     // [LOG-009][LOG-011][SET-014]
     #[test]
-    fn safe_settings_keeps_names_that_are_in_the_saved_lists() {
-        let db = Database::open_in_memory().unwrap();
-        let list = crate::model_list::ModelList {
-            provider: crate::secrets::Provider::Anthropic,
-            base_url: None,
-            models: vec![crate::model_list::ModelEntry {
-                id: "claude-opus-9-9".into(),
-                ..Default::default()
-            }],
-        };
-        db.set_value(
-            "model_list.anthropic",
-            &serde_json::to_string(&list).unwrap(),
-        )
-        .unwrap();
-        let settings = Settings {
-            claude_model: "claude-opus-9-9".into(),
-            companion_model: "claude-typed-by-hand".into(),
-            ..Settings::default()
-        };
-        let safe = SafeSettings::new(&settings, None).with_model_names(&settings, &db);
-        assert_eq!(safe.claude_model, "claude-opus-9-9");
-        assert_eq!(safe.companion_model, "other");
-    }
-
-    #[test]
     fn safe_settings_normalizes_unknown_language_and_models_to_other() {
         let raw = Settings {
             language: r"C:\Users\taro\lang".into(),
@@ -440,6 +414,34 @@ mod tests {
         assert_eq!(known.claude_model, "claude-opus-5-6");
         assert!(known.companion);
         assert_eq!(known.companion_model, "claude-haiku-5-5");
+    }
+
+    /// SafeSettings は、保存した一覧にあるモデル名を残し、手で入力した名前は "other" にする。
+    // [LOG-009]
+    #[test]
+    fn safe_settings_keeps_names_that_are_in_the_saved_lists() {
+        let db = Database::open_in_memory().unwrap();
+        let list = crate::model_list::ModelList {
+            provider: crate::secrets::Provider::Anthropic,
+            base_url: None,
+            models: vec![crate::model_list::ModelEntry {
+                id: "claude-opus-9-9".into(),
+                ..Default::default()
+            }],
+        };
+        db.set_value(
+            "model_list.anthropic",
+            &serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
+        let settings = Settings {
+            claude_model: "claude-opus-9-9".into(),
+            companion_model: "claude-typed-by-hand".into(),
+            ..Settings::default()
+        };
+        let safe = SafeSettings::new(&settings, None).with_model_names(&settings, &db);
+        assert_eq!(safe.claude_model, "claude-opus-9-9");
+        assert_eq!(safe.companion_model, "other");
     }
 
     /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
