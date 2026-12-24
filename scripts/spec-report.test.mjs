@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -38,6 +38,25 @@ const id = (name) => `[${name}]`;
 const jsTest = (name) => `${"it"}(${JSON.stringify(name)}, () => {});\n`;
 const rustTest = (comments, name) => `${comments.map((line) => `// ${line}\n`).join("")}#[test]\nfn ${name}() {}\n`;
 
+/** NOTE-004 の、空行の後に続く文 */
+const CONTINUATION = [
+  "",
+  "  空行の後の段落。",
+  "",
+  "  - 箇条書きの 1 つめ",
+  "  - 箇条書きの 2 つめ",
+  "",
+  "  | 列 | 値 |",
+  "  | --- | --- |",
+  "  | a | 1 |",
+  "",
+  "  コードの例:",
+  "",
+  "      const a = 1;",
+  "",
+  "      const b = 2;",
+];
+
 /** テストの無い項目・テストが 1 件の項目・欠番・手動だけ・未検証を含む見本 */
 function sample(overrides = {}) {
   return makeRepo({
@@ -49,10 +68,16 @@ function sample(overrides = {}) {
       "- **NOTE-002** ［単体・E2E］ テストの無い項目。",
       "- **NOTE-004** ［単体］ テストが 3 件の項目。",
       "  字下げした続きの文。",
+      ...CONTINUATION,
       "- **NOTE-005** ［手動］ 実機だけで確かめる項目。",
       "- **NOTE-006** ［未検証］ 確かめていない項目。",
       "- **NOTE-007** ［手動］ チェックリストに無い項目。",
       "- **NOTE-008** ［単体・E2E］ E2E のテストだけが無い項目。",
+      "- **NOTE-009** ［単体・E2E］ 本体の命令と画面操作のテストがある項目。",
+      "",
+      "## 別の節",
+      "",
+      "節の説明。",
       "",
     ].join("\n"),
     "docs/spec/retired.txt": "NOTE-003\n",
@@ -61,6 +86,8 @@ function sample(overrides = {}) {
       rustTest([id("NOTE-004")], "english_name_only"),
       rustTest([`${id("NOTE-004")} 日本語の説明がある。`], "with_comment"),
     ].join("\n"),
+    "src-tauri/src/commands.rs": rustTest([`${id("NOTE-009")} 命令を受ける。`], "command"),
+    "e2e/specs/notes.e2e.ts": jsTest(`${id("NOTE-009")} 画面で開く`),
     "src/App.test.tsx": jsTest(`${id("NOTE-001")} 作る`) + jsTest(`${id("NOTE-004")} 並ぶ`) + jsTest(`${id("NOTE-008")} 開く`),
     ...overrides,
   });
@@ -122,7 +149,7 @@ test("テストの無い項目・テストが 1 件の項目・欠番の項目�
   assert.equal(result.status, 0, result.stderr);
   const document = page(result.html);
 
-  assert.deepEqual(rowIds(areaRows(document)), ["NOTE-001", "NOTE-002", "NOTE-004", "NOTE-005", "NOTE-006", "NOTE-007", "NOTE-008"]);
+  assert.deepEqual(rowIds(areaRows(document)), ["NOTE-001", "NOTE-002", "NOTE-004", "NOTE-005", "NOTE-006", "NOTE-007", "NOTE-008", "NOTE-009"]);
   assert.equal(rowOf(document, "NOTE-003"), null);
   assert.doesNotMatch(result.summary, /NOTE-003/);
 
@@ -142,7 +169,11 @@ test("テストの無い項目・テストが 1 件の項目・欠番の項目�
   // 日本語の名前のテストを、英語の関数名だけのテストより先に並べる
   assert.deepEqual(labels(many).at(-1), "english_name_only");
   assert.ok(labels(many).includes("日本語の説明がある。"));
-  assert.match(many.querySelector(".behaviour").textContent, /字下げした続きの文。/);
+  // 空行の後に続く文も、次の項目までの全部の行を出す
+  assert.deepEqual(
+    [...many.querySelectorAll(".behaviour p")].map((p) => p.textContent),
+    ["テストが 3 件の項目。", "字下げした続きの文。", ...CONTINUATION.map((line) => line.trim()).filter(Boolean)],
+  );
 
   const manual = rowOf(document, "NOTE-005");
   assert.deepEqual(labels(manual), ["A-1. 起動"]);
@@ -152,6 +183,19 @@ test("テストの無い項目・テストが 1 件の項目・欠番の項目�
   assert.deepEqual(rowIds(sectionRows(document, "unchecked")), ["NOTE-002", "NOTE-006", "NOTE-007", "NOTE-008"]);
   assert.match(rowOf(document, "NOTE-007").querySelector(".how").textContent, /チェックリストに載っていない/);
   assert.equal(rowOf(document, "NOTE-008").querySelector(".how .none").textContent, "E2E のテストがない");
+
+  const places = rowOf(document, "NOTE-009");
+  assert.deepEqual(
+    [...places.querySelectorAll(".proof li")].map((li) => [li.querySelector(".kind").textContent, li.querySelector("a").textContent]),
+    [
+      ["本体の命令", "命令を受ける。"],
+      ["画面操作", "画面で開く"],
+    ],
+  );
+  assert.equal(places.querySelector(".how .none"), null);
+  // 見出しより後の文は、項目の文に含めない
+  assert.equal(places.querySelector(".behaviour").textContent, "本体の命令と画面操作のテストがある項目。");
+  assert.equal(single.querySelector(".proof .kind").textContent, "内部");
   assert.deepEqual(
     [...document.querySelectorAll("nav a")].map((a) => a.getAttribute("href")),
     ["#manual-only", "#unchecked", "#areas"],
@@ -172,18 +216,18 @@ test("チェックリストの索引の表は手順として並べず、表に�
 test("件数の表は、項目とテストの数を出し、Summary と HTML で同じ値になる", () => {
   const result = run(sample());
   const expected = {
-    仕様の項目: "7",
-    自動テストで確かめるもの: "4",
+    仕様の項目: "8",
+    自動テストで確かめるもの: "5",
     実機で確かめるもの: "2",
     "うち、実機だけで確かめるもの": "2",
     確かめていないもの: "4",
-    "テスト（うち、仕様の ID が付いているもの）": "5（5）",
+    "テスト（うち、仕様の ID が付いているもの）": "7（7）",
   };
   assert.deepEqual(htmlCounts(page(result.html)), expected);
   assert.deepEqual(summaryCounts(result.summary), expected);
   const rendered = renderMarkdown(result.summary);
   assert.equal(rendered.querySelectorAll("details").length, 3);
-  assert.match(rendered.body.textContent, /実機だけで確かめる項目（2 件）[\s\S]*確かめていない項目（4 件）[\s\S]*ノート（7 件）/);
+  assert.match(rendered.body.textContent, /実機だけで確かめる項目（2 件）[\s\S]*確かめていない項目（4 件）[\s\S]*ノート（8 件）/);
 });
 
 test("このリポジトリで、項目の数とテストの数が、check-spec-coverage.mjs の数えた数と一致する", () => {
@@ -203,7 +247,27 @@ test("このリポジトリで、項目の数とテストの数が、check-spec-
   assert.equal(counts["テスト（うち、仕様の ID が付いているもの）"], number("テスト（うち"));
   assert.equal(areaRows(document).length, Number(number("仕様の項目")));
   assert.equal(counts["実機で確かめるもの"], String(checkRepository({ root: ROOT }).summary.manual));
+  // 行に並ぶテスト（実機の手順を除く）は、重複を除くと、仕様の ID が付いたテストの数になる
+  const listed = areaRows(document)
+    .flatMap((row) => [...row.querySelectorAll(".proof li")])
+    .filter((li) => li.querySelector(".kind").textContent !== "実機")
+    .map((li) => li.querySelector("a").href);
+  assert.equal(new Set(listed).size, Number(/（(\d+)）/.exec(number("テスト（うち"))[1]));
   assert.deepEqual(summaryCounts(readFileSync(join(out, "report.md"), "utf8")), counts);
+});
+
+test("このリポジトリで、項目ごとの行の数が、仕様のファイルの行の数と一致する", () => {
+  const specDir = join(ROOT, "docs/spec");
+  const expected = {};
+  for (const name of readdirSync(specDir).filter((file) => file.endsWith(".md") && file !== "README.md")) {
+    // 字下げしていない行ごとに区切ると、項目の行で始まる区切りが、項目の範囲になる
+    for (const block of readFileSync(join(specDir, name), "utf8").replaceAll("\r\n", "\n").split(/\n(?=\S)/)) {
+      const itemId = /^- \*\*([A-Z]{3,4}-\d{3})\*\*/.exec(block)?.[1];
+      if (itemId) expected[itemId] = block.split("\n").filter((line) => line.trim()).length;
+    }
+  }
+  const items = readReport(ROOT).areas.flatMap((area) => area.items);
+  assert.deepEqual(Object.fromEntries(items.map((item) => [item.id, item.paragraphs.length])), expected);
 });
 
 test("テストの名前と仕様の文は、HTML と Markdown の記号をエスケープする", () => {
@@ -271,23 +335,46 @@ test("領域は README の表の順に並べ、表に無いファイルは末尾
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(
     [...page(result.html).querySelectorAll("details.area > summary")].map((s) => s.textContent),
-    ["録音（1 件）", "ノート（7 件）", "表に無い領域（1 件）"],
+    ["録音（1 件）", "ノート（8 件）", "表に無い領域（1 件）"],
   );
 });
 
-test("検査が失敗する状態でも、一覧を作る", () => {
+/** 検査で問題が見つかったときに、一覧の先頭に出す文 */
+const problemNote = (count) => `検査で ${count} 件の問題が見つかりました。一覧に出ていない項目やテストがある可能性があります。`;
+
+test("検査が失敗する状態でも一覧を作り、HTML の先頭と Summary に問題の件数を出す", () => {
   const root = sample({
     "docs/spec/note.md": "# NOTE\n\n- **NOTE-001** ［単体］ A。\n- **NOTE-001** ［単体］ 重複。\n- **NOTE-002** 形が違う。\n",
     "src/App.test.tsx": jsTest(`${id("NOTE-009")} 一覧に無い ID`),
     "crates/core/src/notes.rs": "",
     "docs/release-checklist.md": "",
   });
-  assert.notEqual(checkRepository({ root }).problems.length, 0);
+  const { length } = checkRepository({ root }).problems;
+  assert.notEqual(length, 0);
   const result = run(root);
   assert.equal(result.status, 0, result.stderr);
   const document = page(result.html);
   assert.deepEqual(rowIds(areaRows(document)), ["NOTE-001"]);
   assert.deepEqual(rowIds(sectionRows(document, "unchecked")), ["NOTE-001"]);
+  assert.equal(document.querySelector("h1").nextElementSibling.textContent, problemNote(length));
+  assert.ok(result.summary.split("| 区分")[0].includes(problemNote(length)), result.summary);
+});
+
+test("検査で問題が無いときは、問題の件数を出さない", () => {
+  const root = sample({
+    "docs/spec/note.md": "# NOTE\n\n- **NOTE-001** ［単体］ A。\n",
+    "docs/spec/retired.txt": "",
+    "docs/release-checklist.md": "",
+    "crates/core/src/notes.rs": "",
+    "src-tauri/src/commands.rs": "",
+    "e2e/specs/notes.e2e.ts": "",
+    "src/App.test.tsx": jsTest(`${id("NOTE-001")} 作る`),
+  });
+  assert.equal(checkRepository({ root }).problems.length, 0);
+  const result = run(root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.html, /件の問題が見つかりました/);
+  assert.doesNotMatch(result.summary, /件の問題が見つかりました/);
 });
 
 test("仕様の項目が 0 件のときと、仕様を読めないときは、一覧を作らずに失敗する", () => {
@@ -311,6 +398,8 @@ test("Summary の上限を超えるときは、全体の数だけを出し、HTM
   assert.equal(summaryCounts(result.summary)["仕様の項目"], "1");
   assert.doesNotMatch(result.summary, /<details>|NOTE-001/);
   assert.match(result.summary, /spec-report\.html/);
+  // 件数だけにするときも、検査の問題の件数は出す
+  assert.ok(result.summary.includes(problemNote(checkRepository({ root }).problems.length)), result.summary);
   assert.match(result.html, /NOTE-001/);
 });
 
@@ -347,12 +436,14 @@ test("HTML は外部のファイルを読まない", () => {
   assert.doesNotMatch(document.querySelector("style").textContent, /url\(|@import/);
 });
 
-test("ci.yml は、検査のすぐ後に一覧を作り、秘密の値を使わずに 14 日間保存する", () => {
+test("ci.yml は、検査のすぐ後に一覧を作り、秘密の値を使わずに、ジョブの最後で 14 日間保存する", () => {
   const workflow = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8").replaceAll("\r\n", "\n");
   const steps = workflow.split(/\n(?=      - )/).map((step) => step.replace(/^\s*#.*\n?/gm, "").trimEnd());
   const check = steps.findIndex((step) => step.includes("run: node scripts/check-spec-coverage.mjs"));
   assert.match(steps[check], /\n        id: spec-check\n/);
-  const [report, upload] = steps.slice(check + 1, check + 3);
+  const report = steps[check + 1];
+  // 保存に失敗しても後のテストが実行されるよう、保存はジョブの最後に置く
+  const upload = steps.at(-1);
 
   assert.match(report, /\n        run: node scripts\/spec-report\.mjs$/);
   assert.match(report, /\n        id: spec-report\n/);
@@ -360,7 +451,15 @@ test("ci.yml は、検査のすぐ後に一覧を作り、秘密の値を使わ�
   assert.match(report, /\n        if: \$\{\{ !cancelled\(\) && steps\.spec-check\.outcome != 'skipped' \}\}\n/);
   assert.match(upload, /\n        if: \$\{\{ !cancelled\(\) && steps\.spec-report\.outcome == 'success' \}\}\n/);
   assert.match(upload, /uses: actions\/upload-artifact@[\da-f]{40}/);
-  for (const line of ["path: target/spec-report.html", "archive: false", "overwrite: true", "if-no-files-found: error", "retention-days: 14"]) {
+  // overwrite は name の名前の成果物を消す。archive: false の成果物の名前はファイル名のため、name をそろえる
+  for (const line of [
+    "name: spec-report.html",
+    "path: target/spec-report.html",
+    "archive: false",
+    "overwrite: true",
+    "if-no-files-found: error",
+    "retention-days: 14",
+  ]) {
     assert.ok(upload.includes(`\n          ${line}`), line);
   }
   assert.doesNotMatch([steps[check], report, upload].join("\n"), /secrets\.|github\.token|env:|continue-on-error/);

@@ -6,7 +6,7 @@
 //
 // HTML は target/spec-report.html に書く（外部のファイルを読まない）。
 // 環境変数 GITHUB_STEP_SUMMARY があるときは、同じ内容の Markdown をジョブの Summary に足す。
-// 項目とテストの読み取り・件数は check-spec-coverage.mjs を使う。合否の判定はしない（検査に問題があっても一覧は作る）。
+// 項目とテストの読み取り・件数は check-spec-coverage.mjs を使う。合否の判定はしない（検査に問題があっても一覧は作り、問題の件数を出す）。
 // 仕様を読めないときと項目が 0 件のときは、何も書かずに失敗する。
 
 import { execFileSync } from "node:child_process";
@@ -83,7 +83,7 @@ function lacksOf(item) {
 
 /** 一覧に出す内容を読む。仕様を読めないときと項目が 0 件のときは UsageError */
 export function readReport(root) {
-  const { summary } = checkRepository({ root });
+  const { problems, summary } = checkRepository({ root });
   const read = (file) => readFileSync(join(root, file), "utf8").replaceAll("\r\n", "\n");
   const cache = new Map();
   const linesOf = (file) => {
@@ -97,10 +97,12 @@ export function readReport(root) {
   const areas = areaList(names, read);
   const { items } = collectSpec(areas.map(({ file }) => parseSpecFile(file, read(file))));
   for (const item of items.values()) {
-    // 項目の行に続く、字下げした行は項目の文の続き
+    // 項目の行の後は、次の字下げしていない行（次の項目か見出し）の手前までが項目の文の続き
     const lines = linesOf(item.file);
     item.paragraphs = [item.text];
-    for (let i = item.line; i < lines.length && /^\s+\S/.test(lines[i]); i += 1) item.paragraphs.push(lines[i].trim());
+    for (let i = item.line; i < lines.length && !/^\S/.test(lines[i]); i += 1) {
+      if (lines[i].trim()) item.paragraphs.push(lines[i].trim());
+    }
     item.tests = [];
     item.sections = [];
   }
@@ -143,6 +145,7 @@ export function readReport(root) {
   const all = [...items.values()];
   for (const item of all) item.lacks = lacksOf(item);
   return {
+    problemCount: problems.length,
     summary,
     areas: areas.map((area) => ({ ...area, items: all.filter((item) => item.file === area.file) })),
     manualOnly: all.filter((item) => item.kinds.join() === "手動"),
@@ -211,6 +214,10 @@ function firstSentence(text) {
   }
   return text;
 }
+
+/** 検査で問題が見つかったときに、一覧の先頭に出す文。問題が無ければ空 */
+const problemNote = ({ problemCount }) =>
+  problemCount > 0 ? `検査で ${problemCount} 件の問題が見つかりました。一覧に出ていない項目やテストがある可能性があります。` : "";
 
 const testPlace = (test) => (test.area === "e2e" ? "画面操作" : test.area === "tauri" ? "本体の命令" : "内部");
 
@@ -281,13 +288,14 @@ export function renderHtml(report, links) {
   const list = (items, withId) => (items.length ? head + items.map((item) => row(item, withId)).join("\n") : "<p>ありません。</p>");
 
   const { areas, manualOnly, unchecked } = report;
+  const note = problemNote(report);
   const counts = countRows(report)
     .map(([name, value, target]) => `<tr><th>${name}</th><td>${target ? `<a href="#${target}">${value}</a>` : value}</td></tr>`)
     .join("");
   return `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${TITLE}</title><style>${CSS}</style></head><body>
-<h1>${TITLE}</h1>
+<h1>${TITLE}</h1>${note ? `\n<p class="none">${note}</p>` : ""}
 <p class="note">対象のコミット: ${anchor(`${links.repoUrl}/tree/${links.sha}`, links.sha.slice(0, 8))}。「動き」は最初の 1 文で、押すと全文を表示します。「確かめ方」の単体・結合は内部の自動テスト、E2E は実際の画面を操作する自動テスト、手動は実機での確認です。テストの先頭の語は置き場所で、内部（部品や部品の組み合わせ）・本体の命令（画面からの命令を受ける層）・画面操作（E2E）です。</p>
 <table class="counts">${counts}</table>
 <nav><a href="#manual-only">実機だけで確かめる項目（${manualOnly.length} 件）</a><a href="#unchecked">確かめていない項目（${unchecked.length} 件）</a><a href="#areas">領域ごとの一覧</a></nav>
@@ -336,9 +344,11 @@ export function renderSummary(report, links, limit = SUMMARY_LIMIT) {
     return `<details><summary>${escapeHtml(title)}（${items.length} 件）</summary>\n\n${table}\n\n</details>\n`;
   };
 
+  const note = problemNote(report);
   const counts = [
     `## ${TITLE}`,
     "",
+    ...(note ? [`**${note}**`, ""] : []),
     "| 区分 | 件数 |",
     "| --- | ---: |",
     ...countRows(report).map(([name, value]) => `| ${name} | ${value} |`),
