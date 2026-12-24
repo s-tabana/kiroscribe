@@ -58,7 +58,27 @@ jobs:
       # まだテストのない項目は、未対応の一覧（docs/spec/pending.txt）に載っているものだけ見逃す。
       # 件数の要約は、このジョブの Summary に出る
       - name: 仕様とテストの対応の確認
+        id: spec-check
         run: node scripts/check-spec-coverage.mjs
+
+      # 項目ごとに、確かめているテストと実機の手順を並べた一覧を作る（Summary と成果物の HTML）。
+      # 検査が失敗したときも、足りない項目を読めるように作る
+      - name: 仕様と確かめ方の対応の一覧
+        id: spec-report
+        if: ${{ !cancelled() && steps.spec-check.outcome != 'skipped' }}
+        run: node scripts/spec-report.mjs
+
+      # HTML 1 ファイルを zip に包まずに保存する（archive: false のときは成果物名がファイル名になる）。
+      # 同じ実行をやり直したときは、前の一覧を置き換える
+      - name: 仕様と確かめ方の対応の一覧を成果物として保存
+        if: ${{ !cancelled() && steps.spec-report.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/spec-report.html
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
 
       - name: リリース用スクリプトのテスト
         working-directory: scripts
