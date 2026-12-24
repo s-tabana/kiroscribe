@@ -137,7 +137,7 @@ fn recording_continues_while_the_model_list_is_pending_and_when_it_fails() {
     assert!(!pending.is_finished(), "一覧の取得を待たずに文字起こしする");
     let view = pending.join().unwrap().unwrap();
     assert!(view["error"].as_str().unwrap().contains("HTTP 500"));
-    assert_eq!(h.recording_state()["state"], "recording");
+    assert_eq!(h.recording_state(), "recording");
     h.ok("stop_recording", json!({}));
 }
 
