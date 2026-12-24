@@ -100,7 +100,7 @@ Kiroscribe は Windows の起動時に立ち上がり、タスクトレイで会
 
 - 不具合や要望は [Issues](https://github.com/s-tabana/kiroscribe/issues) に書いてください。
 - セキュリティ上の問題は Issue に書かず、[SECURITY.md](SECURITY.md) の方法で知らせてください。
-- ビルドの方法とリリースの出し方は [docs/development.md](docs/development.md) にあります。
+- ビルドの方法は [docs/development.md](docs/development.md) に、リリースの出し方は [docs/release.md](docs/release.md) にあります。
 
 ## ライセンス
 

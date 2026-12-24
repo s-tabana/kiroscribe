@@ -1,6 +1,6 @@
-# 開発とリリース
+# 開発の手順
 
-Kiroscribe をビルドする人と、リリースを出す人のための説明です。アプリの使い方は [guide.md](guide.md) にあります。
+Kiroscribe をビルドする人のための説明です。リリースの出し方は [release.md](release.md) に、アプリの使い方は [guide.md](guide.md) にあります。
 
 ## 構成
 
@@ -15,6 +15,7 @@ crates/meeting-host/  Native Messaging のホスト（本体とは別の実行�
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
+docs/release.md  リリースの出し方と、更新用の署名鍵
 docs/release-checklist.md  実機チェックリスト
 ```
 

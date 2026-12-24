@@ -1,3 +1,7 @@
+# リリースの手順
+
+Kiroscribe のリリースを出す人のための説明です。ビルドとテストの方法、拡張機能の署名は [development.md](development.md) にあります。
+
 ## リリースの出し方
 
 リリースは `.github/workflows/release.yml` が作ります。署名なしのインストーラをビルドし、別のジョブで 2 種類の署名を付けて、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
@@ -11,7 +15,7 @@
    ```
 
    拡張機能の中身も変えたときは、同じ変更で署名し直します。
-   鍵の用意と順は「Zen の署名」です。
+   鍵の用意と順は、[development.md の「Zen の署名」](development.md#zen-の署名)です。
    署名は CI では行いません。
 
    ```bash
