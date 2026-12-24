@@ -5343,14 +5343,17 @@ mod tests {
             assert_eq!(model(raw, false), "other", "{raw}");
         }
 
-        let transcription = |raw: &str| {
-            let fields =
-                json!({ "transcriptionProvider": "openrouter", "transcriptionModel": raw });
-            validate_event_fields("recording.started", fields.as_object().unwrap(), false)
-                ["transcriptionModel"]
-                .clone()
-        };
-        assert_eq!(transcription("vendor/stt-v2"), "vendor/stt-v2");
-        assert_eq!(transcription("ft:vendor/model:acme"), "other");
+        for (provider, raw, expected) in [
+            ("openrouter", "vendor/stt-v2", "vendor/stt-v2"),
+            ("openrouter", "ft:vendor/model:acme", "other"),
+            ("openai", "gpt-transcribe-2", "gpt-transcribe-2"),
+            ("openai", "my-transcriber", "other"),
+            ("openai", "gpt-acme corp", "other"),
+        ] {
+            let fields = json!({ "transcriptionProvider": provider, "transcriptionModel": raw });
+            let line =
+                validate_event_fields("recording.started", fields.as_object().unwrap(), false);
+            assert_eq!(line["transcriptionModel"], expected, "{provider}: {raw}");
+        }
     }
 }

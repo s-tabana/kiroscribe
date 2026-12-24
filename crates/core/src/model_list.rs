@@ -784,6 +784,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_list_ends_when_has_more_is_false_even_with_a_last_id() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            page(
+                vec![claude("claude-only", "opus", "2026-01-01T00:00:00Z")],
+                false,
+            ),
+        )
+        .await;
+
+        let models = fetch(Provider::Anthropic, &server).await.unwrap();
+        assert_eq!(ids(&models), ["claude-only"]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn openai_compatible_list_is_sorted_by_created_and_follows_after() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1108,6 +1125,26 @@ mod tests {
     }
 
     #[test]
+    fn only_deprecated_models_are_marked_as_deprecated() {
+        let with_lifecycle = |id: &str, lifecycle: Option<&str>| ModelEntry {
+            lifecycle: lifecycle.map(str::to_string),
+            ..entry(id)
+        };
+        let flags: Vec<bool> = choices(&list(
+            Provider::Anthropic,
+            vec![
+                with_lifecycle("claude-old", Some("deprecated")),
+                with_lifecycle("claude-current", Some("active")),
+                with_lifecycle("claude-unknown", None),
+            ],
+        ))
+        .iter()
+        .map(|choice| choice.deprecated)
+        .collect();
+        assert_eq!(flags, [true, false, false]);
+    }
+
+    #[test]
     fn companion_choices_need_structured_outputs() {
         let without = ModelEntry {
             structured_outputs: Some(false),
@@ -1330,6 +1367,44 @@ mod tests {
         });
         assert_eq!(result.view, ModelListView::default());
         assert_eq!(fixture.view(Provider::Anthropic).models, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_for_a_replaced_or_removed_key_reports_no_reason() {
+        for replacement in [Some("new-key"), None] {
+            let server = MockServer::start().await;
+            let fixture = Fixture::new();
+            fixture.secrets.set(Provider::Anthropic, KEY).unwrap();
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(300)))
+                .mount(&server)
+                .await;
+            let (result, ()) = tokio::join!(fixture.refresh(Provider::Anthropic, &server), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match replacement {
+                    Some(key) => fixture.secrets.set(Provider::Anthropic, key).unwrap(),
+                    None => fixture.secrets.delete(Provider::Anthropic).unwrap(),
+                }
+                fixture
+                    .lists
+                    .invalidate(Provider::Anthropic, &fixture.db.lock().unwrap())
+                    .unwrap();
+            });
+            assert_eq!(result.view.error, None, "{replacement:?}");
+            assert_eq!(result.outcome.unwrap().unwrap_err().status, Some(401));
+        }
+
+        // キーを変えていないときは、失敗の理由を返す
+        let server = MockServer::start().await;
+        let fixture = Fixture::new();
+        fixture.secrets.set(Provider::Anthropic, KEY).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let result = fixture.refresh(Provider::Anthropic, &server).await;
+        let reason = result.view.error.unwrap();
+        assert!(reason.contains("HTTP 401"), "{reason}");
     }
 
     #[test]
