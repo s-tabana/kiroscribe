@@ -312,7 +312,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     open(backend);
 
     const select = await screen.findByLabelText("一覧から選ぶ");
-    expect(ids(select)).toEqual(["", "alpha-speech", "beta-speech", "beta-chat"]);
+    await waitFor(() => expect(ids(select)).toEqual(["", "alpha-speech", "beta-speech", "beta-chat"]));
     expect(select).toHaveValue("");
     expect(screen.getByLabelText("モデル")).toHaveValue("my-model");
 
@@ -446,12 +446,43 @@ describe("SettingsDialog: モデルの一覧", () => {
 
     // 文字起こし・Claude・会議の相棒の 3 つの欄
     await waitFor(() => expect(screen.getAllByText(LOADING)).toHaveLength(3));
+    // 知らせは画面と読み上げの対象で、項目名には含めず、各モデルの欄の中に出す
+    const fields = ["モデル", "Claude のモデル", "相棒のモデル"].map((name) =>
+      screen.getByLabelText(name, { selector: "select" }).closest(".model-field"),
+    );
+    screen.getAllByText(LOADING).forEach((notice, index) => {
+      expect(notice).toBeVisible();
+      expect(notice.closest('[aria-hidden="true"], label')).toBeNull();
+      expect(notice.parentElement).toBe(fields[index]);
+    });
     await act(async () => finishClaude(view([choice("claude-opus-5-6")])));
     expect(screen.getAllByText(LOADING)).toHaveLength(1);
     await act(async () => finishOpenAi(view(null, "応答がありません")));
     expect(screen.queryByText(LOADING)).not.toBeInTheDocument();
     expect(screen.getByText(/文字起こしのモデルの一覧を取得できませんでした/)).toBeInTheDocument();
   });
+
+  it.each(["openrouter", "custom"] as const)(
+    "[SET-022] 一覧を 1 度も読めていない %s は、取得中から「一覧から選ぶ」の欄を出す",
+    async (provider) => {
+      let finish: (value: ModelListView) => void = () => {};
+      const { backend } = await prepare({ fetched: { [provider]: new Promise((resolve) => (finish = resolve)) } }, [], {
+        transcriptionProvider: provider,
+        transcriptionBaseUrl: "https://example.com/v1",
+        transcriptionModel: "my-model",
+      });
+      await backend.setApiKey(provider, "key");
+      open(backend);
+
+      const select = await screen.findByLabelText("一覧から選ぶ");
+      expect(select).toBeDisabled();
+      expect(screen.getByText("モデルの一覧を取得しています。")).toBeInTheDocument();
+      await act(async () => finish(view([choice("alpha-speech")])));
+      expect(screen.getByLabelText("一覧から選ぶ")).toBe(select);
+      expect(select).toBeEnabled();
+      expect(ids(select)).toEqual(["", "alpha-speech"]);
+    },
+  );
 
   it("[SET-022] キーを登録していない接続先には、取得中の知らせを出さない", async () => {
     const { backend } = await prepare({}, []);

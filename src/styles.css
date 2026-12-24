@@ -573,6 +573,24 @@ kbd {
   gap: 14px;
 }
 
+.model-field {
+  display: grid;
+  flex: 1;
+}
+
+/* 取得中の知らせは項目名と同じ行の右端に重ね、高さを持たせない */
+.model-field > * {
+  grid-area: 1 / 1;
+}
+
+.model-field > .model-list-loading {
+  align-self: start;
+  justify-self: end;
+  margin: 0;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .field-full {
   margin-bottom: 14px;
 }

@@ -8,6 +8,7 @@ import path from "node:path";
 import { after, before } from "node:test";
 import { ROOT, test } from "../lib/app.mjs";
 import { closeSettings, openSettings, saveSettings, sel, settingsCheck } from "../lib/ui.mjs";
+import { createGate } from "../lib/mock-server.mjs";
 import { createSigningKey, publishUpdate } from "../lib/update-fixture.mjs";
 import { byText } from "../lib/webdriver.mjs";
 
@@ -122,6 +123,55 @@ test("[UPD-006][SET-011] 更新を手動で確認できる: 最新なら「最�
   ctx.server.update.manifest = null;
   await session.click(byText("button", "更新を確認"));
   await session.waitForText(`${sel.settingsDialog} .about-status`, "更新の情報を取得できませんでした");
+});
+
+test("[UPD-006][SET-022] モデルの一覧の取得の前後で［更新を確認］の位置が変わらず、取得が終わる前後のどちらに押しても確かめられる", async (ctx) => {
+  const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
+  publishUpdate(ctx.server, ctx.work.dir, { version: current, signedBy: trusted });
+  trustKey(ctx, trusted);
+  const gate = createGate();
+  ctx.server.modelsHold = gate.promise;
+  const session = await ctx.launch();
+  const checks = () => ctx.server.requestsTo("/update/latest.json").length;
+  // 起動時の自動の確認を、押した操作による確認と数え分ける
+  await session.waitUntil(() => checks() === 1, { message: "起動時の更新の確認が届く", timeout: 30_000 });
+
+  await openSettings(session);
+  const loading = 'xpath://p[normalize-space(.)="モデルの一覧を取得しています。"]';
+  await session.waitUntil(async () => (await session.findAll(loading)).length === 3, {
+    message: "文字起こし・議事録・会議の相棒の欄に、取得中の知らせが出る",
+  });
+  // モデルの一覧のほかに、開いた後で内容が変わる表示が出そろってから位置を測る
+  await session.waitForText(sel.settingsDialog, `Kiroscribe ${current}`);
+  await session.waitForText(sel.settingsDialog, "マイクの使用");
+  await session.$(`${sel.settingsDialog} .index-status`);
+  const button = `[...document.querySelectorAll(${JSON.stringify(`${sel.settingsDialog} button`)})]
+    .find((e) => e.textContent.trim() === "更新を確認")`;
+  /** スクロールの量によらない、本文の中の［更新を確認］の上端の位置 */
+  const position = () => session.execute(`
+    const button = ${button};
+    return button.getBoundingClientRect().top + button.closest(".modal-body").scrollTop;
+  `);
+  const before = await position();
+  const point = await session.execute(`
+    const button = ${button};
+    button.scrollIntoView({ block: "center" });
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  `);
+  const pressAndConfirm = async (count) => {
+    await session.clickAt(point.x, point.y);
+    await session.waitUntil(() => checks() === count, { message: "押した操作で更新を確認する" });
+    await session.waitForText(`${sel.settingsDialog} .about-status`, "最新のバージョンです");
+  };
+
+  await pressAndConfirm(2);
+
+  gate.open();
+  await session.waitGone(loading);
+  assert.equal(await position(), before);
+  // 取得の終了の前に決めた座標を、終了の後に押す
+  await pressAndConfirm(3);
 });
 
 test("[UPD-021][UPD-022][UPD-023][UPD-026] 自動インストールをオンにすると、ダウンロードして署名を確かめておき、ウィンドウを表示している間は待つ。［今すぐ更新］で進み、オフにすると待つのをやめる", async (ctx) => {

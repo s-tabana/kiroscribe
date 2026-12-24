@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { SETTINGS_SAVED_ERROR_PREFIX, errorMessage, useBackend, type Backend } from "../lib/backend";
 import { useModelLists, type ModelListSource } from "../hooks/useModelLists";
 import { useUpdateActions, type Updater } from "../hooks/useUpdater";
@@ -571,7 +571,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                         ))}
                       </select>
                     </label>
-                    <label className="field">
+                    <ModelField loading={modelListLoading(settings.transcriptionProvider)}>
                       <span>モデル</span>
                       {settings.transcriptionProvider === "openai" ? (
                         <ModelSelect
@@ -596,14 +596,16 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                           onChange={(e) => updateTranscriptionModel(e.target.value)}
                         />
                       )}
-                    </label>
+                    </ModelField>
                   </div>
                   {settings.transcriptionProvider === "custom" && (
                     <p id="custom-model-hint" className="hint field-full">
                       モデル名が分からないときは、仮の名前で保存し、API キーを保存した後に一覧から選び直せます。
                     </p>
                   )}
-                  {settings.transcriptionProvider !== "openai" && transcriptionList?.models && (
+                  {/* 欄は取得中から出し、取得が終わっても下の項目の位置が変わらないようにする */}
+                  {settings.transcriptionProvider !== "openai" &&
+                    (transcriptionList?.models || modelListLoading(settings.transcriptionProvider)) && (
                     <ModelPicker
                       key={settings.transcriptionProvider}
                       list={transcriptionList}
@@ -612,8 +614,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                     />
                   )}
                   <ModelListMessages
-                    loading={modelListLoading(settings.transcriptionProvider)}
-                    error={transcriptionListError}
+                    error={modelListLoading(settings.transcriptionProvider) ? null : transcriptionListError}
                     notices={[transcriptionNotice]}
                   />
                   <label className="field">
@@ -666,14 +667,14 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                 <section className="settings-section">
                   <h3>AI 議事録・チャット</h3>
                   <div className="field-row">
-                    <label className="field">
+                    <ModelField loading={modelListLoading("anthropic")}>
                       <span>Claude のモデル</span>
                       <ModelSelect
                         options={claudeOptions(claudeList, "chat")}
                         value={settings.claudeModel}
                         onChange={(value) => update("claudeModel", value)}
                       />
-                    </label>
+                    </ModelField>
                     <label className="field">
                       <span>議事録での自分の呼び名</span>
                       <input
@@ -684,8 +685,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                     </label>
                   </div>
                   <ModelListMessages
-                    loading={modelListLoading("anthropic")}
-                    error={claudeListError}
+                    error={modelListLoading("anthropic") ? null : claudeListError}
                     notices={[modelNotice(claudeList, settings.claudeModel, "chat")]}
                   />
                 </section>
@@ -697,16 +697,18 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                   onBrowserChange={(value) => update("companionBrowser", value)}
                   onBrowserProfilesChange={(value) => update("browserProfiles", value)}
                   onError={(text) => setMessage({ kind: "error", text })}
-                  modelSelect={
-                    <ModelSelect
-                      options={claudeOptions(claudeList, "companion")}
-                      value={settings.companionModel}
-                      onChange={(value) => update("companionModel", value)}
-                    />
+                  modelField={
+                    <ModelField loading={modelListLoading("anthropic")}>
+                      <span>相棒のモデル</span>
+                      <ModelSelect
+                        options={claudeOptions(claudeList, "companion")}
+                        value={settings.companionModel}
+                        onChange={(value) => update("companionModel", value)}
+                      />
+                    </ModelField>
                   }
                   modelMessages={
                     <ModelListMessages
-                      loading={modelListLoading("anthropic")}
                       error={null}
                       notices={[modelNotice(claudeList, settings.companionModel, "companion")]}
                     />
@@ -768,8 +770,19 @@ function ModelSelect({ options, value, onChange }: ModelSelectProps) {
   );
 }
 
+/** モデルの欄。取得中の知らせは項目名の行に重ねて出し、出し入れで他の項目の位置を変えない */
+function ModelField({ loading, children }: { loading: boolean; children: ReactNode }) {
+  return (
+    <div className="model-field">
+      <label className="field">{children}</label>
+      {loading && <p className="hint model-list-loading">モデルの一覧を取得しています。</p>}
+    </div>
+  );
+}
+
 interface ModelPickerProps {
-  list: ModelListView;
+  /** 接続先の一覧（1 度も読めていない間は undefined） */
+  list: ModelListView | undefined;
   value: string;
   onChange(value: string): void;
 }
@@ -800,6 +813,7 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
       <label className="field">
         <span>一覧から選ぶ</span>
         <select
+          disabled={!list?.models}
           value={options.some((option) => option.value === value) ? value : ""}
           onChange={(e) => e.target.value && onChange(e.target.value)}
         >
@@ -816,21 +830,15 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
 }
 
 interface ModelListMessagesProps {
-  /** 一覧の取得が終わっていないか */
-  loading: boolean;
   error: string | null;
   notices: (string | null)[];
 }
 
-/** 一覧の取得中であることか取得できなかった理由と、選んでいるモデルについての知らせ */
-function ModelListMessages({ loading, error, notices }: ModelListMessagesProps) {
+/** 一覧を取得できなかった理由と、選んでいるモデルについての知らせ */
+function ModelListMessages({ error, notices }: ModelListMessagesProps) {
   return (
     <>
-      {loading ? (
-        <p className="hint field-full">モデルの一覧を取得しています。</p>
-      ) : (
-        error && <p className="hint field-full">{error}</p>
-      )}
+      {error && <p className="hint field-full">{error}</p>}
       {notices.map((notice) => notice && <p key={notice} className="hint field-full">{notice}</p>)}
     </>
   );
