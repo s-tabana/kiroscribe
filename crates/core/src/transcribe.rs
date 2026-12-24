@@ -184,7 +184,7 @@ impl OpenAiTranscriber {
             return Err(CoreError::Api {
                 service: self.provider.label(),
                 status: status.as_u16(),
-                message: api_error_message(&body),
+                message: api_error_message(&body, &self.api_key),
             });
         }
         let parsed: TranscriptionResponse =
@@ -487,6 +487,39 @@ mod tests {
     /// 項目名の閉じ引用符までを数える。`name="language"` は `name="languages[]"` に含まれない。
     fn form_field_count(body: &str, name: &str) -> usize {
         body.matches(&format!("name=\"{name}\"")).count()
+    }
+
+    // [SEC-014]
+    #[tokio::test]
+    async fn an_error_body_never_shows_the_sent_key_or_its_head() {
+        const KEY: &str = "test-key-1234567890";
+        for body in [
+            // JSON の error.message
+            serde_json::json!({ "error": { "message": format!("bad key {KEY}") } }).to_string(),
+            // JSON でない本文
+            format!("bad key {KEY}"),
+            // 300 文字で切り詰める位置にキーがかかる本文
+            format!("{}{KEY}", "x".repeat(288)),
+            // error.message の無い JSON で、切り詰める位置にキーがかかる
+            format!(r#"{{"detail":"{}{KEY}"}}"#, "x".repeat(277)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(V1_ROUTE))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body.clone()))
+                .mount(&server)
+                .await;
+            let t = OpenAiTranscriber::custom("https://example.test/v1", KEY, "model", "ja")
+                .unwrap()
+                .with_base_url(&format!("{}/v1", server.uri()));
+            let message = t
+                .transcribe(vec![0; 4], None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("test-"), "{body}: {message}");
+            assert!(message.contains("HTTP 403"), "{message}");
+        }
     }
 
     // [TRN-008][TRN-009][SEC-004]

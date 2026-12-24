@@ -316,9 +316,9 @@ proptest! {
 
         // 4. api_error_message と CoreError::Api 表示でもキーの全体・一部が残らない（SEC-014）。
         let json_body = json!({ "error": { "message": combined } }).to_string();
-        let from_json = api_error_message(&json_body);
+        let from_json = api_error_message(&json_body, "");
         prop_assert_eq!(&from_json, &expected_redacted);
-        let from_raw = api_error_message(&combined);
+        let from_raw = api_error_message(&combined, "");
         let expected_raw: String = expected_redacted
             .trim()
             .chars()

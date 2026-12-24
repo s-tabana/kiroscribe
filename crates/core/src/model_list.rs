@@ -13,9 +13,7 @@ use serde_json::Value;
 
 use crate::claude::{ModelProfile, ANTHROPIC_VERSION};
 use crate::db::Database;
-use crate::error::{
-    api_error_message, CoreError, ErrorDiagnostic, ErrorKind, Result, ServiceName, REDACTED_API_KEY,
-};
+use crate::error::{api_error_message, CoreError, ErrorDiagnostic, ErrorKind, Result, ServiceName};
 use crate::http::SharedClient;
 use crate::secrets::{self, Provider, SecretStore};
 use crate::settings::{custom_base_url_origin, normalize_custom_base_url, MSG_INVALID_CUSTOM_URL};
@@ -190,11 +188,10 @@ async fn fetch_pages(
             body.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let message = api_error_message(&String::from_utf8_lossy(&body));
             return Err(CoreError::Api {
                 service: label,
                 status: status.as_u16(),
-                message: without_secret(message, secret),
+                message: api_error_message(&String::from_utf8_lossy(&body), secret),
             });
         }
         let invalid = || CoreError::InvalidResponse { service };
@@ -262,15 +259,6 @@ fn service_name(provider: Provider) -> ServiceName {
         Provider::OpenRouter => ServiceName::Openrouter,
         Provider::Custom => ServiceName::Custom,
         Provider::Anthropic => ServiceName::Anthropic,
-    }
-}
-
-/// 接続先が送ったキーを文に含めて返しても、画面とログに出さない。
-fn without_secret(message: String, secret: &str) -> String {
-    if secret.is_empty() {
-        message
-    } else {
-        message.replace(secret, REDACTED_API_KEY)
     }
 }
 
@@ -917,6 +905,34 @@ mod tests {
             assert!(message.contains(expected), "{status}: {message}");
             assert!(!message.contains(KEY), "{message}");
             assert!(!message.contains(&server.uri()), "{message}");
+        }
+    }
+
+    // [SEC-014]
+    #[tokio::test]
+    async fn an_error_body_never_shows_the_sent_key_or_its_head() {
+        for body in [
+            // JSON の error.message
+            json!({ "error": { "message": format!("bad key {KEY}") } }).to_string(),
+            // JSON でない本文
+            format!("bad key {KEY}"),
+            // 300 文字で切り詰める位置にキーがかかる本文
+            format!("{}{KEY}", "x".repeat(288)),
+            // error.message の無い JSON で、切り詰める位置にキーがかかる
+            format!(r#"{{"detail":"{}{KEY}"}}"#, "x".repeat(277)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body.clone()))
+                .mount(&server)
+                .await;
+            let message = fetch(Provider::Custom, &server)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("test-"), "{body}: {message}");
+            assert!(message.contains("HTTP 403"), "{message}");
         }
     }
 

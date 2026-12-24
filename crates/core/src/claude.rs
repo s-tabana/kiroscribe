@@ -1,7 +1,7 @@
 //! Claude（Anthropic Messages API）のストリーミングクライアント。
 //!
 //! Rust には公式 SDK がないため、`POST /v1/messages` を SSE で直接呼ぶ。
-//! - 既定モデル `claude-opus-5-5`。思考（adaptive thinking）は既定で有効なので指定しない
+//! - 既定モデルは [`crate::settings::DEFAULT_CLAUDE_MODEL`]。思考（adaptive thinking）は既定で有効なので指定しない
 //! - 安全分類器による拒否に備え、対応モデルではサーバー側フォールバック（`fallbacks: "default"`）を有効にする
 //! - 文字が出始める前の 429 / 5xx / 過負荷は再試行する
 
@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::error::{api_error_message, redact_api_keys, CoreError, Result};
+use crate::error::{api_error_message, redact_sent_key, CoreError, Result};
 use crate::model_list::{EffortSupport, ModelList};
 use crate::retry::{is_retryable, RetryPolicy};
 use crate::sse::SseParser;
@@ -205,6 +205,15 @@ enum Credential {
     AccessToken(String),
 }
 
+impl Credential {
+    /// 要求で送る値。エラーの文から取り除くために使う。
+    fn secret(&self) -> &str {
+        match self {
+            Credential::ApiKey(value) | Credential::AccessToken(value) => value,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ClaudeClient {
     client: crate::http::SharedClient,
@@ -304,7 +313,7 @@ impl ClaudeClient {
             return Err(CoreError::Api {
                 service: "Anthropic",
                 status: status.as_u16(),
-                message: api_error_message(&body),
+                message: api_error_message(&body, self.credential.secret()),
             });
         }
 
@@ -353,8 +362,9 @@ impl ClaudeClient {
                         return Err(CoreError::Api {
                             service: "Anthropic",
                             status,
-                            message: redact_api_keys(
+                            message: redact_sent_key(
                                 data["error"]["message"].as_str().unwrap_or(kind),
+                                self.credential.secret(),
                             ),
                         });
                     }
@@ -405,7 +415,7 @@ impl ClaudeClient {
             return Err(CoreError::Api {
                 service: "Anthropic",
                 status: status.as_u16(),
-                message: api_error_message(&text),
+                message: api_error_message(&text, self.credential.secret()),
             });
         }
         Ok(serde_json::from_str(&text)?)
@@ -860,6 +870,46 @@ mod tests {
             .to_string()
             .contains("Anthropic の API キーが正しくない"));
         assert!(err.to_string().contains("invalid x-api-key"));
+    }
+
+    // [SEC-014]
+    #[tokio::test]
+    async fn errors_never_show_the_sent_key() {
+        const KEY: &str = "test-key-1234567890";
+        let body = json!({ "type": "error", "error": { "message": format!("bad key {KEY}") } });
+        for response in [
+            ResponseTemplate::new(400).set_body_json(body.clone()),
+            ResponseTemplate::new(400).set_body_string(format!("{}{KEY}", "x".repeat(288))),
+            // 応答の途中で届くエラー
+            sse_response(format!("event: error\ndata: {body}\n\n")),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let client = ClaudeClient::new(KEY, "claude-opus-5-5").with_base_url(&server.uri());
+            let streamed = client
+                .stream(&request(), &mut |_| {}, &AtomicBool::new(false), &fast())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!streamed.contains("test-"), "{streamed}");
+        }
+        for body in [body.to_string(), format!("{}{KEY}", "x".repeat(288))] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(body))
+                .mount(&server)
+                .await;
+            let client = ClaudeClient::new(KEY, "claude-opus-5-5").with_base_url(&server.uri());
+            let created = client
+                .create_message(json!({}), Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!created.contains("test-"), "{created}");
+        }
     }
 
     // [MIN-005][CHT-006]
