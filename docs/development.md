@@ -14,6 +14,7 @@ browser-extension/  会議のページでマイクの数を数える拡張機能
 crates/meeting-host/  Native Messaging のホスト（本体とは別の実行ファイル）
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
+docs/meeting-detection.md  会議の検出の設計（理由・採らなかった方法・実装の方法・出典）
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
 docs/release.md  リリースの出し方と、更新用の署名鍵
 docs/release-checklist.md  実機チェックリスト
@@ -46,6 +47,24 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ```
 
 `--config scripts/tauri.ci.conf.json` は、更新用の署名を付けずにビルドするための指定です。付けないと、署名鍵（`TAURI_SIGNING_PRIVATE_KEY`）がないというエラーで止まります。
+
+## スクリプトの一覧
+
+ワークフローやビルドから実行するスクリプトのうち、このページのほかの節と [release.md](release.md) で説明していないものです。
+
+| スクリプト | 役割 | 流す場所 |
+| --- | --- | --- |
+| `scripts/apt-install.sh` | apt のパッケージを入れる。制限時間（初期値 5 分）を超えたときは、合計 3 回まで試す。`--webdriver` を付けると WebKitWebDriver も入れる | `coverage.yml`・`e2e.yml`・`live-api.yml`・`mutants.yml` |
+| `scripts/check-published-installer.mjs` | 同じ版のリリースが公開済みかを調べる。公開済みでインストーラが違うか無いときは失敗する | `release.yml`（署名と添付の前） |
+| `scripts/make-latest-json.mjs` | アプリ内の更新が読む `latest.json` を作る | `release.yml` |
+| `scripts/make_test_vectors.py` | 追加の署名（ML-DSA-65）の検証コードに渡すテストベクトルを作る。openssl 3.5 以上が要る | `coverage.yml` |
+| `scripts/mutants.mjs` | 変異テストの対象の集計と分割、分割ごとの実行と結果の集計、未完了の件数の合計を行う | `mutants.yml` |
+| `scripts/prepare-mutants.sh` | 変更行の差分を作り、変更があれば、版とハッシュを固定した cargo-mutants を取得する | `mutants.yml` |
+| `scripts/stage-meeting-bundle.mjs` | ビルドした Native Messaging のホストを、インストーラに入れるための `src-tauri/resources/meeting/` へ写す | `tauri build` の前処理（`tauri.conf.json` の `beforeBuildCommand`） |
+| `scripts/update_signature.py` | 更新のファイルに ML-DSA-65 の署名を付け、`latest.json` の署名を確かめる。openssl 3.5 以上が要る | `release.yml`、E2E の更新のテスト |
+| `scripts/verify-published-release.mjs` | 公開した直後のリリースを、アプリと同じ取得先からたどって確かめる | `release.yml`（公開の直後） |
+| `scripts/verify-update-signature.mjs` | 更新の署名（`.sig`）が、アプリに埋め込む公開鍵と 1 つ前のリリースの公開鍵で検証できるかを確かめる | `release.yml`（公開の前） |
+| `e2e/check-release-binary.mjs` | 配布するビルドに、E2E テスト用の差し替えが入っていないことを確かめる | `ci.yml`・`release.yml` |
 
 ## Rust の変異テスト
 
