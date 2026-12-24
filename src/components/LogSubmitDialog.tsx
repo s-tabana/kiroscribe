@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
+import { useModalDialog } from "../hooks/useModalDialog";
 
 interface LogSubmitDialogProps {
   onSend(): void;
@@ -107,42 +108,14 @@ const SUBMIT_SECTIONS: Section[] = [
 
 /** ログを提出する前の確認。まとめと、開いて読む詳しい内容を出す。開いたときは「やめる」を選ぶ */
 export function LogSubmitDialog({ onSend, onCancel }: LogSubmitDialogProps) {
-  const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const { dialogRef, onBackdropMouseDown } = useModalDialog(onCancel, cancelRef);
   const id = useId();
-
-  useEffect(() => {
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    // 下の設定画面より先にキーを受け取り、Esc で設定画面まで閉じないようにする
-    const onKey = (e: KeyboardEvent) => {
-      if (e.repeat && (e.key === "Escape" || e.key === "Enter" || e.key === " ")) {
-        // キーを押し続けたときのくり返しの入力では、ボタンを動かさず、どの画面も閉じない
-        e.preventDefault();
-        e.stopPropagation();
-      } else if (e.key === "Escape") {
-        e.stopPropagation();
-        if (!e.isComposing && e.keyCode !== 229) onCancel();
-      } else if (e.key === "Tab" && dialogRef.current) {
-        keepFocusInside(dialogRef.current, e);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onCancel]);
 
   return (
     <div
       className="modal-backdrop modal-backdrop-top"
-      onMouseDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        // 押下でフォーカスが移ると、閉じた後に提出のボタンへ戻せない
-        e.preventDefault();
-        // ダブルクリックで開いたときの 2 回目の押下では閉じない
-        if (e.detail < 2) onCancel();
-      }}
+      onMouseDown={onBackdropMouseDown}
     >
       <div
         className="modal log-submit-modal"
@@ -230,14 +203,4 @@ function Sections({ sections, heading: Heading, idPrefix }: SectionsProps) {
       </ul>
     </section>
   ));
-}
-
-/** Tab の移動を、ダイアログの中で循環させる */
-function keepFocusInside(dialog: HTMLElement, e: KeyboardEvent) {
-  const items = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]')];
-  const at = items.indexOf(document.activeElement as HTMLElement);
-  const step = e.shiftKey ? -1 : 1;
-  const next = at < 0 ? (e.shiftKey ? items.length - 1 : 0) : (at + step + items.length) % items.length;
-  e.preventDefault();
-  items[next]?.focus();
 }

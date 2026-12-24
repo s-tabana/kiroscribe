@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
+import { useModalDialog } from "../hooks/useModalDialog";
 import {
   browserExtensionStatusText,
   microphoneStatusText,
@@ -144,9 +145,17 @@ export function MeetingDetectionSection({
 
 /** ブラウザごとの、拡張機能の入れ方。フォルダを開けなくても表示する。 */
 function ExtensionInstallHelp({ onClose }: { onClose(): void }) {
+  const { dialogRef, onBackdropMouseDown } = useModalDialog(onClose);
   return (
-    <div className="modal-backdrop modal-backdrop-top" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal extension-help" role="dialog" aria-modal="true" aria-labelledby="extension-help-title">
+    <div className="modal-backdrop modal-backdrop-top" onMouseDown={onBackdropMouseDown}>
+      <div
+        className="modal extension-help"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="extension-help-title"
+        ref={dialogRef}
+        tabIndex={-1}
+      >
         <header className="modal-header">
           <h2 id="extension-help-title">拡張機能の入れ方</h2>
           <button type="button" className="icon-button" onClick={onClose} aria-label="入れ方を閉じる">

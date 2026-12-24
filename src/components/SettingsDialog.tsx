@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Re
 import { SETTINGS_SAVED_ERROR_PREFIX, errorMessage, useBackend, type Backend } from "../lib/backend";
 import { useModelLists, type ModelListSource } from "../hooks/useModelLists";
 import { useUpdateActions, type Updater } from "../hooks/useUpdater";
+import { useModalDialog } from "../hooks/useModalDialog";
 import { shortDateTimeLabel } from "../lib/dates";
 import {
   claudeOptions,
@@ -137,7 +138,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [helpTab, setHelpTab] = useState<HelpTab | null>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
+  const { dialogRef, onBackdropMouseDown } = useModalDialog(onClose);
 
   useEffect(() => {
     backend
@@ -307,20 +308,6 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     return dispose;
   }, [backend, previousWrite, previousSentAuto, rememberSavedSettings, adoptAutoRecord, shownAutoRecord, showAutoRecord]);
 
-  useEffect(() => {
-    panelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    // 上にヘルプを開いている間の Esc は、ヘルプだけを閉じる
-    if (helpTab) return;
-    // 上の画面を閉じた Esc を押し続けても、くり返しの入力では設定画面を閉じない
-    const onKey = (e: KeyboardEvent) =>
-      e.key === "Escape" && !e.repeat && !e.isComposing && e.keyCode !== 229 && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, helpTab]);
-
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
 
@@ -462,17 +449,13 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
 
   return (
     <>
-      <div
-        className="modal-backdrop"
-        // 上の画面を外側のダブルクリックで閉じると、2 回目の押下がここに届くので、閉じる操作にしない
-        onMouseDown={(e) => e.target === e.currentTarget && e.detail < 2 && onClose()}
-      >
+      <div className="modal-backdrop" onMouseDown={onBackdropMouseDown}>
         <div
           className="modal"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-title"
-          ref={panelRef}
+          ref={dialogRef}
           tabIndex={-1}
         >
           <header className="modal-header">
@@ -1139,24 +1122,8 @@ function DebugLogSubmit() {
     logSubmissions.set(backend, submission);
   }
   const state = useSyncExternalStore(submission.subscribe, submission.getState);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const wasConfirming = useRef(false);
-
   // 設定画面を閉じたら確認を取りやめる。確認中のまま残ると、提出のボタンを使えなくなる
   useEffect(() => () => submission.cancel(), [submission]);
-
-  // 確認を閉じたら提出のボタンに戻る。送り始めてボタンを使えないときは、設定画面に残す
-  useEffect(() => {
-    if (state.phase === "confirming") {
-      wasConfirming.current = true;
-      return;
-    }
-    const button = buttonRef.current;
-    if (!wasConfirming.current || !button) return;
-    wasConfirming.current = false;
-    if (button.disabled) button.closest<HTMLElement>('[role="dialog"]')?.focus();
-    else button.focus();
-  }, [state.phase]);
 
   return (
     <div className="about-record">
@@ -1164,12 +1131,7 @@ function DebugLogSubmit() {
       <button
         type="button"
         className="link-button"
-        ref={buttonRef}
         onClick={submission.open}
-        // 確認を閉じた Enter を押し続けても、くり返しの入力では確認を開き直さない
-        onKeyDown={(e) => {
-          if (e.repeat && e.key === "Enter") e.preventDefault();
-        }}
         disabled={submissionBusy(state)}
       >
         デバッグ用のログを提出…
