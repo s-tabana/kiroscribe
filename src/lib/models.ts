@@ -20,7 +20,7 @@ const BUILTIN_CLAUDE_MODELS: ModelOption[] = [
 
 /** OpenAI の一覧を 1 度も取れていないときの、文字起こしのモデルの選択肢 */
 const BUILTIN_TRANSCRIPTION_MODELS: ModelOption[] = [
-  { value: TRANSCRIPTION_MODEL, label: `${TRANSCRIPTION_MODEL}（標準）` },
+  { value: "gpt-transcribe" satisfies typeof TRANSCRIPTION_MODEL, label: "gpt-transcribe（標準）" },
 ];
 
 const lifecycleNote = (model: ModelChoice) => {

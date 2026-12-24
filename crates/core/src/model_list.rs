@@ -351,6 +351,19 @@ pub fn is_openai_transcription_model(id: &str) -> bool {
             .any(|part| matches!(*part, "4o" | "diarize" | "live" | "realtime"))
 }
 
+/// 系統ごとの、公開日がいちばん新しいモデル。系統の分からないモデルは含めない。
+pub fn newest_by_line(models: &[ModelEntry]) -> Vec<&ModelEntry> {
+    let mut newest: Vec<&ModelEntry> = Vec::new();
+    for model in models.iter().filter(|model| model.line.is_some()) {
+        match newest.iter_mut().find(|held| held.line == model.line) {
+            Some(held) if model.released_at > held.released_at => *held = model,
+            Some(_) => {}
+            None => newest.push(model),
+        }
+    }
+    newest
+}
+
 /// 画面の選択に出す 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -992,6 +1005,29 @@ mod tests {
         ] {
             assert!(!is_openai_transcription_model(id), "{id}");
         }
+    }
+
+    /// 系統ごとの最新は公開日で決め、系統の分からないモデルは含めない。
+    // [SET-022][CHT-013]
+    #[test]
+    fn newest_by_line_picks_one_model_for_each_known_line() {
+        let model = |id: &str, line: Option<&str>, released_at| ModelEntry {
+            line: line.map(str::to_string),
+            released_at,
+            ..entry(id)
+        };
+        let models = [
+            model("a-2", Some("a"), Some(20)),
+            model("b-1", Some("b"), None),
+            model("a-1", Some("a"), Some(10)),
+            model("x", None, Some(99)),
+            model("b-2", Some("b"), Some(5)),
+        ];
+        let ids: Vec<&str> = newest_by_line(&models)
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a-2", "b-2"]);
     }
 
     fn entry(id: &str) -> ModelEntry {
