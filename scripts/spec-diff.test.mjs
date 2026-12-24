@@ -473,36 +473,124 @@ test("テストの無い文の一覧には、すべての文が前の仕様に�
   assert.deepEqual(compare(moved, {}, bullets).problems, []);
 });
 
-test("テストの無い文の一覧に、前の仕様にある番号を足せるのは、文をほかの番号に分けて減らした場合だけ", () => {
-  const listed = (note2, fourth, entry = "NOTE-002 単体") =>
-    compare(
-      {
-        "docs/spec/note.md": note(item(1, "題を付ける。"), item(2, note2), ...(fourth ? [item(4, fourth)] : []), item(3, "一覧に出す。")),
-        "docs/spec/long-items.txt": "",
-        "docs/spec/untested.txt": `${entry}\n`,
-        "src/note.test.ts": lines(testCase("[NOTE-003] 一覧", "list();"), testCase("[NOTE-004] 再試行", "retry();")),
-      },
-      {},
-      SPLIT_BASE,
-    ).problems.filter((problem) => problem.startsWith("docs/spec/untested.txt"));
-  const all = "本文を保存する。失敗したら知らせる。再試行する。閉じる前にも保存する。";
-  assert.deepEqual(listed("本文を保存する。失敗したら知らせる。再試行する。", "閉じる前にも保存する。"), []);
-  const refused = (number) =>
-    new RegExp(`^docs/spec/untested\\.txt:1 ${number}（docs/spec/note\\.md:\\d+）は、変更前の仕様にある番号で、.*テストを戻すか足して、この行を消してください`);
-  // 文が同じ、文が増えた、文を消しただけ、ほかの番号に無い文がある
-  for (const [note2, fourth] of [
-    [all],
-    [`${all}外からも保存する。`],
-    ["本文を保存する。失敗したら知らせる。再試行する。"],
-    ["本文を保存する。失敗したら知らせる。再試行する。", "閉じた後にも保存する。"],
-    ["本文を保存する。失敗したら知らせる。閉じた後にも保存する。", "再試行する。閉じる前にも保存する。"],
-  ]) {
-    const problems = listed(note2, fourth);
-    assert.equal(problems.length, 1, note2);
-    assert.match(problems[0], refused("NOTE-002"));
+// 前からある番号 NOTE-001 を、テストの無い文の一覧に足す見本
+const FOLD = "大文字小文字は区別しない。";
+const findSpec = (first, second = "本文を保存する。", fourth) =>
+  note(item(1, first), item(2, second), item(3, "一覧に出す。"), ...(fourth ? [item(4, fourth)] : []));
+const findTest = testCase("[NOTE-001] 検索", "search();");
+const keptTests = [testCase("[NOTE-002] 保存", "save();"), testCase("[NOTE-003] 一覧", "list();")];
+const movedTest = testCase("[NOTE-004] 大文字小文字", "search();");
+const FIND_BASE = {
+  ...BASE,
+  "docs/spec/note.md": findSpec(`題で探す。${FOLD}`),
+  "src/note.test.ts": lines(findTest, ...keptTests),
+};
+const listed = (changed, base = FIND_BASE, entries = ["NOTE-001 単体"]) =>
+  compare({ "docs/spec/untested.txt": lines(...entries), ...changed }, {}, base).problems;
+const refused = (...reasons) => [
+  "docs/spec/untested.txt:1 NOTE-001（docs/spec/note.md:5）は、変更前の仕様にある番号で、一覧に足せる条件を満たしていません: " +
+    `${reasons.join("。")}。テストを戻すか足して、この行を消してください`,
+];
+const lost = (...names) => `変更前のテストが残っていません（${names.map((name) => `src/note.test.ts「${name}」`).join("、")}）`;
+
+test("前の仕様にある番号は、テストを消していると、テストの無い文の一覧に足せない", () => {
+  const removed = { "src/note.test.ts": lines(...keptTests) };
+  const gone = refused(lost("[NOTE-001] 検索"));
+  // 文とテストの両方を消す
+  assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。"), ...removed }), gone);
+  // 文を今ある別の番号へ動かす
+  assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。", `本文を保存する。${FOLD}`), ...removed }), gone);
+  // 文を新しい番号へ動かす（新しい番号も一覧に足す）
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": findSpec("題で探す。", undefined, FOLD), ...removed }, FIND_BASE, ["NOTE-001 単体", "NOTE-004 単体"]),
+    gone,
+  );
+  // 同じ短い文が、ほかの新しい番号に増える
+  assert.deepEqual(
+    listed({
+      "docs/spec/note.md": findSpec("題で探す。", undefined, `本文で探す。${FOLD}`),
+      "src/note.test.ts": lines(...keptTests, testCase("[NOTE-004] 本文の検索", "searchBody();")),
+    }),
+    gone,
+  );
+  // 同じ短い文が、前からほかの番号にある
+  const shared = { ...FIND_BASE, "docs/spec/note.md": findSpec(`題で探す。${FOLD}`, `本文を保存する。${FOLD}`) };
+  assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。", `本文を保存する。${FOLD}`), ...removed }, shared), gone);
+});
+
+test("分けた番号のテストを付け替えたときは、元の番号を一覧に足せる（分けた文に主語を補える）", () => {
+  const retitled = { "src/note.test.ts": lines(movedTest, ...keptTests) };
+  for (const fourth of [FOLD, `題の検索では、${FOLD}`]) {
+    assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。", undefined, fourth), ...retitled }), [], fourth);
   }
-  // 文を変えずにテストを消した番号
-  assert.match(listed(all, undefined, "NOTE-001 単体")[0], refused("NOTE-001"));
+  // テストを別のファイルへ移す
+  assert.deepEqual(
+    listed({
+      "docs/spec/note.md": findSpec("題で探す。", undefined, FOLD),
+      "src/note.test.ts": lines(...keptTests),
+      "src/search.test.ts": lines(movedTest),
+    }),
+    [],
+  );
+});
+
+test("テストの中身を変えたとき、同じ中身のテストの数が減ったとき、中身を読めないときは、一覧に足せない", () => {
+  const spec4 = findSpec("題で探す。", undefined, FOLD);
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": spec4, "src/note.test.ts": lines(movedTest.replace("search();", "search(1);"), ...keptTests) }),
+    refused(lost("[NOTE-001] 検索")),
+  );
+  // 同じ番号に、中身が同じテストが 2 つある
+  const second = testCase("[NOTE-001] 検索の結果", "search();");
+  const twice = { ...FIND_BASE, "src/note.test.ts": lines(findTest, second, ...keptTests) };
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": spec4, "src/note.test.ts": lines(movedTest, ...keptTests) }, twice),
+    refused(lost("[NOTE-001] 検索の結果")),
+  );
+  assert.deepEqual(listed({ "docs/spec/note.md": spec4, "src/note.test.ts": lines(movedTest, movedTest, ...keptTests) }, twice), []);
+  // ほかの番号に、中身が同じテストがある
+  const same = testCase("[NOTE-002] 保存", "search();");
+  const across = { ...FIND_BASE, "src/note.test.ts": lines(findTest, same, keptTests[1]) };
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": spec4, "src/note.test.ts": lines(same, keptTests[1]) }, across),
+    refused(lost("[NOTE-001] 検索")),
+  );
+  assert.deepEqual(listed({ "docs/spec/note.md": spec4, "src/note.test.ts": lines(findTest, keptTests[1]) }, across), []);
+  // 中身を読めないテストは、残っていると判断しない
+  const broken = {
+    ...FIND_BASE,
+    "src/note.test.ts": lines(...keptTests),
+    "src/search.test.ts": 'it("[NOTE-001] 検索", () => {\n  const a = "閉じていない;\n});\n',
+  };
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": spec4 }, broken),
+    refused("変更前のテストの中身を読めないため、残っていると判断できません（src/search.test.ts「[NOTE-001] 検索」）"),
+  );
+});
+
+test("前の仕様にある番号は、文が減っていないか、前の同じ番号に無い文があると、一覧に足せない", () => {
+  const retitled = { "src/note.test.ts": lines(movedTest, ...keptTests) };
+  const unchanged = "文が減っていません";
+  const added = (text) => `変更前のこの番号に無い文があります（「${text}」）`;
+  assert.deepEqual(listed(retitled), refused(unchanged));
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": findSpec(`題で探す。${FOLD}順に並べる。`), ...retitled }),
+    refused(unchanged, added("順に並べる")),
+  );
+  assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。順に並べる。"), ...retitled }), refused(added("順に並べる")));
+  // 3 つの条件を、どれも満たさない
+  assert.deepEqual(
+    listed({ "docs/spec/note.md": findSpec(`題で探す。${FOLD}順に並べる。`), "src/note.test.ts": lines(...keptTests) }),
+    refused(unchanged, added("順に並べる"), lost("[NOTE-001] 検索")),
+  );
+});
+
+test("前にテストが無かった番号は、一覧に載っていればそのままにでき、足すには文を減らす必要がある", () => {
+  const untested = { ...FIND_BASE, "src/note.test.ts": lines(...keptTests) };
+  const onList = { ...untested, "docs/spec/untested.txt": "NOTE-001 単体\n" };
+  assert.deepEqual(listed({}, onList), []);
+  assert.deepEqual(listed({ "docs/spec/note.md": findSpec("題で探す。") }, onList), []);
+  assert.deepEqual(listed({}, untested), refused("文が減っていません"));
 });
 
 test("文の多い項目の一覧に、番号を足すことと数を増やすことはできない", () => {

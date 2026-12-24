@@ -16,7 +16,8 @@
 // 失敗にするもの:
 // - PR の本文の節「## 変わった動き」が、足した番号、文が変わった番号、消した番号に合わない（本文は --body か環境変数 PR_BODY で渡す）
 // - テストの無い文の一覧に、前の仕様に無い文を持つ番号を足した
-// - テストの無い文の一覧に、前の仕様にある番号を、文をほかの番号に分けて減らさずに足した
+// - テストの無い文の一覧に、前の仕様にある番号を足した。ただし、次の 3 つをすべて満たす番号は足せる:
+//   文が減った、残った文はすべて前の同じ番号にあった、前のテストの中身がすべて後のテストに残っている
 // - 文の多い項目の一覧に、番号を足したか、数を増やした
 //
 // 環境変数 PR_AUTHOR（PR の作成者）と PR_BASE（取り込み先のブランチ）で、対象外の PR を見分ける。
@@ -331,16 +332,36 @@ export function diffStates(before, after) {
   };
 }
 
-/** その番号の文が分かれて減ったか。残った文は前からあり、減った文はすべて、ほかの番号に増えた文にある */
-function isSplit(before, after, id) {
+/** 前にその番号に付いていたテストのうち、中身が後のテストに残っていないもの。中身が同じテストは、数も比べる */
+function lostTests(before, after, id) {
+  const rest = [...after.tests];
+  const take = (tests, same) =>
+    tests.filter((test) => {
+      const at = test.body === null ? -1 : rest.findIndex((other) => other.body === test.body && same(test, other));
+      if (at >= 0) rest.splice(at, 1);
+      return at < 0;
+    });
+  // 場所と名前が同じテストを先に対応させる。残りは、ほかの番号のテストを先に対応させる
+  const left = take(before.tests, (a, b) => a.file === b.file && a.name === b.name);
+  const own = (test) => test.ids.includes(id);
+  return take([...left.filter((test) => !own(test)), ...left.filter(own)], () => true).filter(own);
+}
+
+/** 前の仕様にある番号を、テストの無い文の一覧に足せない理由。足せるときは空 */
+function splitProblems(before, after, id) {
   const old = before.items.get(id);
   const now = after.items.get(id);
-  const dropped = addedShapes(now, old);
-  if (dropped.length === 0 || addedShapes(old, now).length > 0) return false;
-  const elsewhere = [...after.items.values()]
-    .filter((item) => item.id !== id)
-    .flatMap((item) => addedShapes(before.items.get(item.id), item));
-  return unmatched(dropped, elsewhere).length === 0;
+  const reasons = [];
+  if (addedShapes(now, old).length === 0) reasons.push("文が減っていません");
+  const added = addedShapes(old, now);
+  if (added.length > 0) reasons.push(`変更前のこの番号に無い文があります（「${added[0].text.slice(0, 60)}」）`);
+  const lost = lostTests(before, after, id);
+  const names = (tests) => tests.map((test) => `${test.file}「${test.name}」`).join("、");
+  const unreadable = lost.filter((test) => test.body === null);
+  const gone = lost.filter((test) => test.body !== null);
+  if (gone.length > 0) reasons.push(`変更前のテストが残っていません（${names(gone)}）`);
+  if (unreadable.length > 0) reasons.push(`変更前のテストの中身を読めないため、残っていると判断できません（${names(unreadable)}）`);
+  return reasons;
 }
 
 /** 2 つの一覧に足した番号の問題 */
@@ -366,10 +387,11 @@ export function listProblems(before, after) {
       const item = after.items.get(id);
       if (old.has(`${id} ${kind}`) || !item) continue;
       if (before.items.has(id)) {
-        if (!isSplit(before, after, id)) {
+        const reasons = splitProblems(before, after, id);
+        if (reasons.length > 0) {
           problems.push(
-            `${UNTESTED_FILE}:${line} ${id}（${item.file}:${item.line}）は、変更前の仕様にある番号で、文をほかの番号に分けて減らしていません。` +
-              "テストを戻すか足して、この行を消してください（変更前からある番号を一覧に足せるのは、文の一部をほかの番号に分けた場合だけです）",
+            `${UNTESTED_FILE}:${line} ${id}（${item.file}:${item.line}）は、変更前の仕様にある番号で、一覧に足せる条件を満たしていません: ` +
+              `${reasons.join("。")}。テストを戻すか足して、この行を消してください`,
           );
         }
         continue;
