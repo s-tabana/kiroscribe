@@ -33,7 +33,7 @@ import {
 import { CompanionSection } from "./CompanionSection";
 import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
-import { LogSubmitDialog } from "./LogSubmitDialog";
+import { LogDetails, LogSubmitDialog } from "./LogSubmitDialog";
 import { Markdown } from "./Markdown";
 import { UpdateProgress } from "./UpdateBanner";
 import { CloseIcon, ExternalLinkIcon, KeyIcon, LogoMark } from "./icons";
@@ -946,11 +946,6 @@ export function debugBundleFileName(now: Date): string {
   return `kiroscribe-debug-${date}-${two(now.getHours())}${two(now.getMinutes())}.zip`;
 }
 
-const DEBUG_LOG_EXIT_DETAILS =
-  "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。" +
-  "パニック時は、スレッド区分と進行中の処理区分を記録します。" +
-  "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。";
-
 /**
  * デバッグ用のログ: 「詳しい記録」の切り替えと、ログをまとめた zip の保存
  * （会議を自動で検出できなかった・録音が止まった などのときに、原因を調べるため）
@@ -1033,18 +1028,8 @@ function DebugLogSave() {
       <button type="button" className="link-button" onClick={() => void save()} disabled={busy}>
         デバッグ用のログを保存…
       </button>
-      <small className="hint">
-        {"不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。" +
-          "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、モデルの一覧の取得の成否と件数）、" +
-          "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-          "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）です。" +
-          DEBUG_LOG_EXIT_DETAILS +
-          "ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-          "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
-          "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。" +
-          "録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。" +
-          "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"}
-      </small>
+      <small className="hint">不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。</small>
+      <LogDetails heading="h4" />
       {message && (
         <p className={message.kind === "ok" ? "ok-text" : "error-text"} role="status">
           {message.text}

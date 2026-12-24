@@ -31,10 +31,13 @@ const SUMMARY: Section[] = [
 const RETENTION =
   "送ったログは開発者だけが見られる場所に置き、30 日で消します。受付先が記録する送信元の IP アドレスも、同じ扱いです。";
 
-/** 「詳しい内容」。ZIP に入るものを変えたら、ここも合わせる */
-const DETAILS: Section[] = [
+/**
+ * ログの ZIP に入るものと入らないもの。保存の説明と提出の確認で同じ内容を出す。
+ * ZIP に入るものを変えたら、ここと ZIP の README.txt（`debug_bundle.rs`）を合わせる
+ */
+const BUNDLE_SECTIONS: Section[] = [
   {
-    heading: "送るもの",
+    heading: "ZIP に入るもの",
     items: [
       "アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード、ノートごとの乱数の ID）",
       "起動と終了、更新の確認とインストール、録音と文字起こしの件数・時間・データの量、モデルの一覧の取得の成否と件数、画面のエラーと失敗した操作の分類、拡張機能との接続の準備の失敗、ログの提出の結果と提出の番号",
@@ -45,7 +48,6 @@ const DETAILS: Section[] = [
       "「詳しい記録を残す」をオンにした間は、文字起こしの 1 件ごとの話者・時刻・文字数・捨てた理由も記録します。",
       "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）",
       "会議の検出の判断と記録には、会議のサイトのホスト名、ブラウザのプロセス ID と起動時刻、マイクの許可の状態も含まれます。",
-      "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。",
     ],
   },
   {
@@ -72,17 +74,27 @@ const DETAILS: Section[] = [
     ],
   },
   {
-    heading: "送らないもの",
+    heading: "ZIP に入らないもの",
     items: [
       "録音・ノート・文字起こし・議事録・AI チャットの内容",
       "API キー",
       "窓やタブの題",
+      "URL のパスとクエリ",
       "ローカルのパス",
       "利用者名",
       "外部由来の自由記述エラー本文",
       "パニックのメッセージ",
+      "文字起こしの「その他（OpenAI 互換）」で入力した URL・ホスト名・自由入力のモデル名",
       "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。",
     ],
+  },
+];
+
+/** 提出するときだけの内容 */
+const SUBMIT_SECTIONS: Section[] = [
+  {
+    heading: "送るときに添えるもの",
+    items: ["提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。"],
   },
   {
     heading: "保管と削除",
@@ -95,7 +107,6 @@ const DETAILS: Section[] = [
 
 /** ログを提出する前の確認。まとめと、開いて読む詳しい内容を出す。開いたときは「やめる」を選ぶ */
 export function LogSubmitDialog({ onSend, onCancel }: LogSubmitDialogProps) {
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const id = useId();
@@ -143,22 +154,10 @@ export function LogSubmitDialog({ onSend, onCancel }: LogSubmitDialogProps) {
         </header>
         <div className="modal-body" role="region" aria-label="送る内容の説明" tabIndex={0}>
           <div id={`${id}-summary`}>
-            <Sections sections={SUMMARY} idPrefix={`${id}-s`} />
+            <Sections sections={SUMMARY} heading="h3" idPrefix={`${id}-s`} />
             <p>{RETENTION}</p>
           </div>
-          <button
-            type="button"
-            className="link-button log-submit-toggle"
-            id={`${id}-toggle`}
-            aria-expanded={detailsOpen}
-            aria-controls={`${id}-details`}
-            onClick={() => setDetailsOpen((open) => !open)}
-          >
-            詳しい内容
-          </button>
-          <div id={`${id}-details`} role="group" aria-labelledby={`${id}-toggle`} hidden={!detailsOpen}>
-            <Sections sections={DETAILS} idPrefix={`${id}-d`} />
-          </div>
+          <LogDetails heading="h3" extra={SUBMIT_SECTIONS} />
         </div>
         <footer className="modal-footer">
           <button type="button" className="button" ref={cancelRef} onClick={onCancel}>
@@ -173,10 +172,52 @@ export function LogSubmitDialog({ onSend, onCancel }: LogSubmitDialogProps) {
   );
 }
 
-function Sections({ sections, idPrefix }: { sections: Section[]; idPrefix: string }) {
+interface LogDetailsProps {
+  /** 見出しの階層 */
+  heading: "h3" | "h4";
+  /** ZIP の内容の後に足す内容 */
+  extra?: Section[];
+}
+
+/** 「詳しい内容」のボタンと、押すと開く説明。始めは閉じる */
+export function LogDetails({ heading, extra = [] }: LogDetailsProps) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <>
+      <button
+        type="button"
+        className="link-button log-toggle"
+        id={`${id}-toggle`}
+        aria-expanded={open}
+        aria-controls={`${id}-details`}
+        onClick={() => setOpen((value) => !value)}
+      >
+        詳しい内容
+      </button>
+      <div
+        className="log-details"
+        id={`${id}-details`}
+        role="group"
+        aria-labelledby={`${id}-toggle`}
+        hidden={!open}
+      >
+        {open && <Sections sections={[...BUNDLE_SECTIONS, ...extra]} heading={heading} idPrefix={`${id}-d`} />}
+      </div>
+    </>
+  );
+}
+
+interface SectionsProps {
+  sections: Section[];
+  heading: "h3" | "h4";
+  idPrefix: string;
+}
+
+function Sections({ sections, heading: Heading, idPrefix }: SectionsProps) {
   return sections.map((section, index) => (
     <section key={section.heading}>
-      <h3 id={`${idPrefix}${index}`}>{section.heading}</h3>
+      <Heading id={`${idPrefix}${index}`}>{section.heading}</Heading>
       {section.lead && <p>{section.lead}</p>}
       <ul aria-labelledby={`${idPrefix}${index}`}>
         {section.items.map((item) => (

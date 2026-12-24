@@ -2466,7 +2466,7 @@ kbd {
   background: var(--line);
 }
 
-/* ---------- ログの提出の確認 ---------- */
+/* ---------- ログの提出の確認と、ログの説明 ---------- */
 
 .log-submit-modal {
   width: min(560px, 100%);
@@ -2475,12 +2475,14 @@ kbd {
   line-height: 1.6;
 }
 
-.log-submit-modal h3 {
+.log-submit-modal h3,
+.log-details h4 {
   margin: 10px 0 2px;
   font-size: 13px;
 }
 
-.log-submit-modal ul {
+.log-submit-modal ul,
+.log-details ul {
   margin: 0;
   padding-left: 1.4em;
 }
@@ -2489,17 +2491,25 @@ kbd {
   margin: 8px 0 0;
 }
 
-.log-submit-toggle {
-  margin-top: 10px;
-}
-
-.log-submit-toggle::before {
+.log-toggle::before {
   content: "▸";
   margin-right: 4px;
 }
 
-.log-submit-toggle[aria-expanded="true"]::before {
+.log-toggle[aria-expanded="true"]::before {
   content: "▾";
+}
+
+.log-submit-modal .log-toggle {
+  margin-top: 10px;
+}
+
+/* 設定画面の保存の説明（確認の中の説明には当てない） */
+.about-record > .log-details {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
 }
 
 /* 画面が低いとき（拡大率が高いとき）は余白を詰めて、説明を読む高さを残す */
