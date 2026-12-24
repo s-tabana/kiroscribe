@@ -16,7 +16,8 @@ export function useModalDialog(onClose: () => void, initialFocus?: RefObject<HTM
     if (!element) return;
     const entry: OpenDialog = { element, close: () => onCloseRef.current() };
     add(entry);
-    (initialFocus?.current ?? element).focus();
+    // 通知などで上のダイアログより下に開いたときは、フォーカスを移さない
+    if (topDialog() === entry) (initialFocus?.current ?? element).focus();
     return () => {
       remove(entry);
       restoreFocus(element, opener);
@@ -54,10 +55,17 @@ function remove(entry: OpenDialog) {
   if (openDialogs.size === 0) window.removeEventListener("keydown", onKeyDown);
 }
 
+/** モーダルダイアログを開いているか。下の画面のキー操作を止める判定に使う */
+export function isModalDialogOpen() {
+  return document.querySelector('[aria-modal="true"]') !== null;
+}
+
 /** 画面で一番上に出ているダイアログ。重なりの順は、文書内の並び順と同じ */
 function topDialog(): OpenDialog | undefined {
   let top: OpenDialog | undefined;
   for (const entry of openDialogs) {
+    // 画面から消えて、後始末を待っているものは数えない
+    if (!entry.element.isConnected) continue;
     if (!top || top.element.compareDocumentPosition(entry.element) & Node.DOCUMENT_POSITION_FOLLOWING) top = entry;
   }
   return top;
@@ -125,7 +133,8 @@ function restoreFocus(closed: HTMLElement, opener: HTMLElement | null) {
     !opener.matches(":disabled") &&
     (!below || below.contains(opener));
   if (usable) {
-    opener.focus();
+    // 入力欄などに戻すときは、表示位置をカーソルまで動かさない
+    opener.focus({ preventScroll: !(opener instanceof HTMLButtonElement) });
     ignoreHeldEnter();
   } else {
     below?.focus();

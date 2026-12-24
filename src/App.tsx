@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage, useBackend } from "./lib/backend";
 import { useNoteList } from "./hooks/useNoteList";
 import type { HelpTab } from "./lib/types";
+import { isModalDialogOpen } from "./hooks/useModalDialog";
 import { useRecordingController } from "./hooks/useRecordingStatus";
 import { useUpdateNotice, useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
@@ -118,7 +119,7 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         // モーダルダイアログを開いている間は、下の画面にノートを作らず、フォーカスも移さない
-        if (!document.querySelector('[aria-modal="true"]')) void createNote();
+        if (!isModalDialogOpen()) void createNote();
       }
     };
     window.addEventListener("keydown", onKey);

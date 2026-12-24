@@ -163,11 +163,14 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
   fireEvent.keyDown(window, { key: "Escape", isComposing: true });
   expect(detail()).toBeInTheDocument();
   for (const [button, dialog] of [["設定", "設定"], ["ヘルプ", "ヘルプ"]]) {
-    await user.click(screen.getByRole("button", { name: button }));
-    expect(await screen.findByRole("dialog", { name: dialog })).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog", { name: dialog })).not.toBeInTheDocument();
-    expect(detail()).toBeInTheDocument();
+    // 1 回の Esc と、押し続けた Esc のどちらでも、閉じるのはダイアログだけ
+    for (const keys of ["{Escape}", "{Escape>4/}"]) {
+      await user.click(screen.getByRole("button", { name: button }));
+      expect(await screen.findByRole("dialog", { name: dialog })).toBeInTheDocument();
+      await user.keyboard(keys);
+      expect(screen.queryByRole("dialog", { name: dialog })).not.toBeInTheDocument();
+      expect(detail()).toBeInTheDocument();
+    }
   }
   await user.keyboard("{Escape}");
   expect(screen.getByRole("tab", { name: "議事録" })).toHaveAttribute("aria-selected", "true");

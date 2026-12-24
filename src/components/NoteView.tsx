@@ -111,7 +111,8 @@ export function NoteView({
   useEffect(() => {
     if (selectedResult === null || dialogOpen || askingResume) return;
     const closeOnEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) setSelectedResult(null);
+      // ダイアログを閉じた Esc を押し続けたときのくり返しの入力では、閉じない
+      if (e.key === "Escape" && !e.repeat && !e.isComposing && e.keyCode !== 229) setSelectedResult(null);
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);

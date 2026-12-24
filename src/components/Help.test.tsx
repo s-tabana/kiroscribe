@@ -140,6 +140,35 @@ describe("ヘルプ画面", () => {
     expect(openExternal).toHaveBeenLastCalledWith(RELEASE_URL);
   });
 
+  it("[HLP-011] 本文のリンクは、クリックと Enter で 1 回ずつ開き、Enter を押し続けても開くのは 1 回", async () => {
+    const user = userEvent.setup();
+    const backend = helpBackend();
+    backend.setHelpContent({
+      releases: [
+        { tagName: "v0.3.0", version: "0.3.0", name: "v0.3.0", publishedAt: null, body: `[本文のリンク](${OPENAI_URL})`, htmlUrl: null },
+      ],
+    });
+    const openExternal = vi.spyOn(backend, "openExternal");
+    renderWith(backend, <HelpDialog onClose={() => undefined} />);
+    const expectOpensOnce = async (name: string) => {
+      const link = await screen.findByRole("link", { name });
+      for (const action of [() => user.click(link), () => user.keyboard("{Enter}"), () => user.keyboard("{Enter>4/}")]) {
+        openExternal.mockClear();
+        link.focus();
+        await action();
+        expect(openExternal).toHaveBeenCalledOnce();
+      }
+    };
+
+    await expectOpensOnce("API キーの取得");
+    await user.click(screen.getByRole("tab", { name: "リリースノート" }));
+    await expectOpensOnce("本文のリンク");
+    backend.setHelpSource("bundled");
+    cleanup();
+    renderWith(backend, <HelpDialog initialTab="releases" onClose={() => undefined} />);
+    await expectOpensOnce("GitHub でリリース一覧を見る");
+  });
+
   it("[HLP-012] リンクを開けなかったら理由を表示する", async () => {
     const user = userEvent.setup();
     const backend = helpBackend();

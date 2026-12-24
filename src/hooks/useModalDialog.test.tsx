@@ -38,7 +38,7 @@ const CASES: [string, DialogCase][] = [
 ];
 
 /** 録音の再開を開けるように、文字起こしと議事録のあるノートを用意して、アプリを開く */
-async function start(): Promise<Stage> {
+async function start({ strict = true } = {}): Promise<Stage> {
   const user = userEvent.setup();
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
@@ -47,13 +47,12 @@ async function start(): Promise<Stage> {
   backend.emitSegment(id, "them", "一回目の会議の発話");
   await backend.stopRecording();
   await backend.updateNote(id, { enhancedNotes: "## 決定事項" });
-  render(
-    <StrictMode>
-      <BackendContext.Provider value={backend}>
-        <App />
-      </BackendContext.Provider>
-    </StrictMode>,
+  const app = (
+    <BackendContext.Provider value={backend}>
+      <App />
+    </BackendContext.Provider>
   );
+  render(strict ? <StrictMode>{app}</StrictMode> : app);
   await screen.findByRole("button", { name: "録音を再開" });
   return { user, backend };
 }
@@ -255,6 +254,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     await act(() => stage.backend.openSettingsFromPopup());
     const help = dialog("ヘルプ");
     expect(dialog("設定").compareDocumentPosition(help) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(help).toContainElement(document.activeElement as HTMLElement);
 
     await stage.user.tab();
     expect(help).toContainElement(document.activeElement as HTMLElement);
@@ -264,6 +264,85 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
 
     await stage.user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("[SET-023] 2 つが同時に閉じたときは、開いたボタンに戻る", async () => {
+    const stage = await start();
+    await open(stage, CASES[4][1]);
+    const [note] = await stage.backend.listNotes();
+
+    await act(() => stage.backend.openNoteFromPopup(note.id, false));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(button("設定")).toHaveFocus();
+  });
+
+  it("[SET-023] 通知で開いた設定を閉じてメモに戻るときは、表示位置を動かさない", async () => {
+    const stage = await start();
+    await stage.user.click(screen.getByRole("tab", { name: "自分のメモ" }));
+    const memo = screen.getByLabelText("自分のメモ");
+    await stage.user.click(memo);
+    const focus = vi.spyOn(memo, "focus");
+    await act(() => stage.backend.openSettingsFromPopup());
+
+    await stage.user.keyboard("{Escape}");
+
+    expect(memo).toHaveFocus();
+    expect(focus).toHaveBeenLastCalledWith({ preventScroll: true });
+  });
+
+  it.each([
+    ["1 回押す", "{Escape}"],
+    ["押し続ける", "{Escape>4/}"],
+  ])("[SET-023][SHR-003] 設定の Esc を%sとき、後ろの共有のメニューは残る", async (_, keys) => {
+    const stage = await start();
+    await stage.user.click(button("共有"));
+    await act(() => stage.backend.openSettingsFromPopup());
+
+    await stage.user.keyboard(keys);
+
+    expect(queryDialog("設定")).not.toBeInTheDocument();
+    expect(dialog("共有")).toBeInTheDocument();
+    await stage.user.keyboard("{Escape}");
+    expect(queryDialog("共有")).not.toBeInTheDocument();
+  });
+
+  it("[SET-023][SHR-003] ログの提出の確認の Esc では、後ろの共有のメニューは残る", async () => {
+    const stage = await start();
+    await stage.user.click(button("共有"));
+    await act(() => stage.backend.openSettingsFromPopup());
+    // 押下で共有のメニューが閉じないように、キーだけで開く
+    (await screen.findByRole("button", { name: "デバッグ用のログを提出…" })).focus();
+    await stage.user.keyboard("{Enter}");
+    expect(dialog(LOG_TITLE)).toBeInTheDocument();
+
+    await stage.user.keyboard("{Escape}");
+
+    expect(queryDialog(LOG_TITLE)).not.toBeInTheDocument();
+    expect(dialog("設定")).toBeInTheDocument();
+    expect(dialog("共有")).toBeInTheDocument();
+  });
+
+  it("[SET-023] ヘルプの本文には、Tab で移れる", async () => {
+    const stage = await start();
+    await stage.user.click(button("ヘルプ"));
+    const body = within(dialog("ヘルプ")).getByRole("tabpanel");
+
+    for (let i = 0; i < 10 && document.activeElement !== body; i += 1) await stage.user.tab();
+
+    expect(body).toHaveFocus();
+  });
+
+  it("[SET-023] Enter で閉じて離した後は、入力欄の Enter のくり返しを止めない", async () => {
+    const stage = await start({ strict: false });
+    await stage.user.click(button("ヘルプ"));
+    within(dialog("ヘルプ")).getByRole("button", { name: "閉じる" }).focus();
+
+    await stage.user.keyboard("{Enter}");
+
+    expect(queryDialog("ヘルプ")).not.toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "ノートを検索" });
+    expect(fireEvent.keyDown(search, { key: "Enter", repeat: true })).toBe(true);
   });
 
   it("[SET-023] 開いたボタンが使えないときは、下のダイアログにフォーカスを置く", async () => {
@@ -277,7 +356,8 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
   });
 
   it("[SET-023][REC-027] 「録音を再開」の Enter を押し続けても、選ばずに確認が残る", async () => {
-    const stage = await start();
+    // StrictMode の 2 回の実行で登録される監視が、くり返しの Enter を止めないようにする
+    const stage = await start({ strict: false });
     button("録音を再開").focus();
 
     await stage.user.keyboard("{Enter>4/}");
@@ -311,16 +391,16 @@ describe("useModalDialog", () => {
       <div onMouseDown={onBackdropMouseDown}>
         <div role="dialog" aria-label={label} ref={dialogRef} tabIndex={-1}>
           <input aria-label={`${label}の入力`} />
+          <details>
+            <summary>見出し</summary>
+            <button type="button">閉じた中</button>
+          </details>
           <button type="button" disabled>
             使えない
           </button>
           <div hidden>
             <button type="button">隠れている</button>
           </div>
-          <details>
-            <summary>見出し</summary>
-            <button type="button">閉じた中</button>
-          </details>
         </div>
       </div>
     );
@@ -399,6 +479,20 @@ describe("useModalDialog", () => {
     act(() => (document.activeElement as HTMLElement).blur());
     await user.tab();
     expect(button("開く")).toHaveFocus();
+  });
+
+  it("[SET-023] 外側の押下で閉じた後、次のクリックからは 2 回目の押下も届く", async () => {
+    const user = renderHarness();
+    await user.click(button("開く"));
+    fireEvent.mouseDown(screen.getByRole("dialog", { name: "1 枚目" }).parentElement!, { detail: 1 });
+    const target = button("重ねる");
+    const onMouseDown = vi.fn();
+    target.addEventListener("mousedown", onMouseDown);
+
+    fireEvent.mouseDown(target, { detail: 1 });
+    fireEvent.mouseDown(target, { detail: 2 });
+
+    expect(onMouseDown).toHaveBeenCalledTimes(2);
   });
 
   it("[SET-023] 閉じたときに、ほかの欄へ移ったフォーカスは動かさない", async () => {
