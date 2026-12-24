@@ -20,7 +20,7 @@ docs/release-checklist.md  実機チェックリスト
 
 ## 必要なもの
 
-- Rust（stable）と Node.js（必要な版は `package.json` の `engines` にある）
+- Rust（stable）と Node.js（必要な版は、依存が求める版に合わせて `package.json` の `engines` に書いてある）
 - Windows: Visual Studio Build Tools（C++）と WebView2
 - Linux（開発用）: `libwebkit2gtk-4.1-dev`、`libasound2-dev`、`libssl-dev` など（[Tauri の前提条件](https://v2.tauri.app/start/prerequisites/)）
 
