@@ -263,6 +263,31 @@ test("[MTG-043] ページから使うのはマイクの数と接続中の数だ�
   assert.equal(posts.length, beforeOpaque);
 });
 
+test("[MTG-043] 会議のサイトから移った通知（tab-left）に、移ったタブの番号と移る前のホスト名を付ける", () => {
+  const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
+  const posts = [];
+  const api = {
+    runtime: {
+      getManifest: () => ({ version: "0.5.2" }),
+      connectNative: () => ({ postMessage: (message) => posts.push(message), onDisconnect: { addListener() {} } }),
+      onMessage: { addListener(fn) { api.onMessage = fn; } },
+    },
+    tabs: {
+      onUpdated: { addListener(fn) { api.onUpdated = fn; } },
+      onRemoved: { addListener() {} },
+    },
+  };
+  sandbox.startMeetingSignals(api);
+  api.onMessage({ type: "page-start" }, { url: "https://meet.google.com/abc-def", frameId: 0, tab: { id: 21 } });
+  api.onMessage({ type: "page-start" }, { url: "https://discord.com/channels/1", frameId: 0, tab: { id: 34 } });
+
+  api.onUpdated(21, { url: "https://example.com/moved" }, {});
+  const left = posts.at(-1);
+  assert.equal(left.kind, "tab-left");
+  assert.equal(left.tabId, 21);
+  assert.equal(left.host, "meet.google.com");
+});
+
 test("[MTG-043] sendMessage の失敗では、ページからの通知を止めない", () => {
   let reads = 0;
   const runtime = {

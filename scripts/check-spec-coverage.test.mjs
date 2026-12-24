@@ -222,6 +222,18 @@ test("テストの置き場所で層を分ける（e2e/・src-tauri/・それ以
   );
 });
 
+test("この検査自身のテストの見本は数えない。項目の本物のテストが無ければ不合格", () => {
+  const sample = 'it("[NOTE-002] B", () => {});\n';
+  const root = coveredRepo({ "src/App.test.tsx": "", "scripts/check-spec-coverage.test.mjs": sample });
+  assert.deepEqual(
+    scanTests(root).map(({ file }) => file),
+    ["crates/core/src/notes.rs"],
+  );
+  assert.deepEqual(checkRepository({ root }).problems, [
+    "NOTE-002［単体・E2E］を参照するテストがありません（docs/spec/note.md:4）",
+  ]);
+});
+
 test("実 API テストは専用のワークフローで実行する属性のものを数える", () => {
   const liveApiTest = '// [CMP-020]\n#[tokio::test]\n#[ignore = "live-api.yml で流す"]\nasync fn live_api() {}\n';
   const ignoredTest = "// [NOTE-001]\n#[test]\n#[ignore]\nfn ignored() {}\n";

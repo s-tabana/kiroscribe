@@ -2737,6 +2737,37 @@ mod tests {
         );
     }
 
+    /// 開始の確定を待つ間に、同じサービスの別のタブや別の信号に替わっても、数え直さない。
+    // [MTG-007]
+    #[test]
+    fn another_tab_or_signal_of_the_same_service_keeps_confirming_the_start() {
+        let first_tab = browser_tab("meet.google.com", 1);
+        let mut other_tab = first_tab.clone();
+        other_tab.browser.as_mut().unwrap().processes[0].tabs[0].tab_id = 4;
+        let mut tabs = MeetingTracker::default();
+        assert_eq!(tabs.observe(&first_tab, None, 0), None);
+        assert_eq!(tabs.observe(&other_tab, None, 2_000), None);
+        assert_eq!(
+            tabs.observe(&other_tab, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::GoogleMeet)),
+            "別のタブに替わっても同じ会議"
+        );
+
+        let capture = with_capture(opened(vec![snap("discord.exe", "active")]));
+        let microphone = Observation {
+            mic_users: vec![mic("discord.exe", true)],
+            ..Observation::default()
+        };
+        let mut signals = MeetingTracker::default();
+        assert_eq!(signals.observe(&capture, None, 0), None);
+        assert_eq!(signals.observe(&microphone, None, 2_000), None);
+        assert_eq!(
+            signals.observe(&microphone, None, 4_000),
+            Some(MeetingEvent::started(MeetingApp::Discord)),
+            "録音セッションからマイクの使用に替わっても同じ会議"
+        );
+    }
+
     // [MTG-008][MTG-040]
     #[test]
     fn clock_rollback_after_leaving_ends_recording_after_20_seconds() {

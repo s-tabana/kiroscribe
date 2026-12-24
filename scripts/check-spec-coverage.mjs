@@ -14,6 +14,7 @@
 // - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
 //
 // テストは、名前（Rust は直前のコメント）に「[NOTE-001]」と書いて項目に結び付ける。
+// この検査自身のテスト（check-spec-coverage.test.mjs）は、中の ID が見本なので読まない。
 //
 // まだテストのない項目は、未対応の一覧（docs/spec/pending.txt）に載っているものだけ見逃す。
 // 一覧に載っているのに、もうテストがある項目はエラーにする（一覧から消し忘れている）。
@@ -21,6 +22,7 @@
 
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 
 const USAGE = "node scripts/check-spec-coverage.mjs [--strict] [--root <リポジトリのルート>]";
@@ -34,6 +36,9 @@ export const LIVE_API_WORKFLOW = ".github/workflows/live-api.yml";
 
 /** live_api.rs で、専用のワークフローが実行するテストに付ける属性 */
 const LIVE_API_IGNORE = '#[ignore = "live-api.yml で流す"]';
+
+/** この検査自身のテスト。中の「[NOTE-001]」は検査に渡す見本なので、項目を確かめるテストとして読まない */
+const OWN_TEST_FILE = `scripts/${basename(fileURLToPath(import.meta.url), ".mjs")}.test.mjs`;
 
 /** 確かめ方の種類。「未検証」は、テストもチェックリストも求めない（ほかの種類と一緒には書けない） */
 export const KINDS = ["単体", "結合", "E2E", "手動", "未検証"];
@@ -263,6 +268,7 @@ export function scanTests(root) {
       const scan = pick(path);
       if (!scan) return;
       const file = relative(root, path).split(sep).join("/");
+      if (file === OWN_TEST_FILE) return;
       for (const found of scan(readFileSync(path, "utf8"), file)) tests.push({ ...found, file, area });
     });
   }

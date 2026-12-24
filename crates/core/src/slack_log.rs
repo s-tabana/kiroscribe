@@ -5696,6 +5696,50 @@ mod tests {
         }
     }
 
+    /// 参加中に専用ログが切り替わり、次の専用ログができる前に再参加し、専用ログができた後に
+    /// Kiroscribe を起動し直すと、切り替え前の参加の行だけでは録音を再開しない。
+    /// 録音セッションが Active なら再開する。
+    // [MTG-050]
+    #[test]
+    fn restart_does_not_resume_from_the_join_before_the_package_log_switch_without_audio() {
+        let started: &[&str] = &["huddleState STARTED,", "sh_room_join,"];
+        let rejoined: &[&str] = &[
+            "sh_room_leave,",
+            "huddleState NOT_STARTED,",
+            "huddleState STARTED,",
+            "sh_room_join,",
+        ];
+        let join_only: &[&str] = &["sh_room_join,"];
+        for (before, between) in [(started, rejoined), (join_only, join_only)] {
+            for capture in [false, true] {
+                let mut s = Installs::running(&[STORE]);
+                s.capture = true;
+                s.write(STORE, &[]);
+                s.to(20);
+                s.write(
+                    STORE,
+                    &before.iter().map(|row| (*row, 20)).collect::<Vec<_>>(),
+                );
+                s.capture_only = true;
+                s.to(60);
+                assert_eq!(s.events, [(26, true)]);
+                s.rotate(STORE, STORE);
+                s.write(
+                    REGULAR,
+                    &between.iter().map(|row| (*row, 62)).collect::<Vec<_>>(),
+                );
+                s.to(70);
+                s.write(STORE, &[]);
+                s.to(80);
+                s.restart_app();
+                s.capture_only = capture;
+                s.to(200);
+                let expected: &[(i64, bool)] = if capture { &[(86, true)] } else { &[] };
+                assert_eq!(s.events, expected, "between={between:?} capture={capture}");
+            }
+        }
+    }
+
     // [MTG-049][MTG-050][MTG-051]
     /// 別々のログは独立に読む。聞くだけの参加も、どちらの場所のログでも同じ時間に検出する。
     #[test]
@@ -9113,6 +9157,43 @@ mod tests {
                 s.to(160);
                 assert_eq!(s.events, [(26, true), (84, false)], "{gap} {both}");
             }
+        }
+    }
+
+    /// 専用ログが消えている間に退出の行だけが書かれ、状態の行が無いと、消えていた長さにかかわらず退出とみなさない。
+    /// 専用ログの復帰が終了の猶予に間に合えば録音が続き、間に合わなければ復帰後に再開する。
+    // [MTG-050]
+    #[test]
+    fn a_leave_without_a_state_row_does_not_end_the_huddle_for_any_length_of_absence() {
+        // 消失は 60 秒に始まる。20 秒未満で戻れば、読み取り位置を保って判定を続ける（MTG-051）。
+        // 20 秒たっても戻らなければ参加中でなくなり、80 秒から 20 秒後の 100 秒で終了する（MTG-008）。
+        // 復帰した専用ログは 2 秒以内に見つける（MTG-049）。
+        // 終了の前に見つければ録音が続き、後なら 4 秒の開始の確定で再開する（MTG-007）。
+        let continued: &[(i64, bool)] = &[(26, true)];
+        for (gap, events) in [
+            (10, continued),
+            (18, continued),
+            (24, continued),
+            (36, continued),
+            (40, &[(26, true), (100, false), (106, true)]),
+            (60, &[(26, true), (100, false), (126, true)]),
+            (200, &[(26, true), (100, false), (266, true)]),
+        ] {
+            let mut s = Installs::running(&[STORE]);
+            s.write(STORE, &[]);
+            s.to(20);
+            s.join(STORE, true);
+            s.to(60);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(64);
+            s.mic = false;
+            s.write(REGULAR, &[("sh_room_leave,", 64)]);
+            modify_at(&s, REGULAR, 64);
+            s.to(60 + gap);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(400);
+            assert_eq!(s.events, events, "gap={gap}");
         }
     }
 
