@@ -206,7 +206,7 @@ impl Transcribe for OpenAiTranscriber {
 }
 
 /// OpenAI の接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
-fn default_openai_base_url() -> String {
+pub(crate) fn default_openai_base_url() -> String {
     #[cfg(feature = "e2e")]
     if let Some(url) = crate::e2e::openai_base_url() {
         return url;
@@ -215,7 +215,7 @@ fn default_openai_base_url() -> String {
 }
 
 /// OpenRouter の接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
-fn default_openrouter_base_url() -> String {
+pub(crate) fn default_openrouter_base_url() -> String {
     #[cfg(feature = "e2e")]
     if let Some(url) = crate::e2e::openrouter_base_url() {
         return url;
@@ -224,7 +224,7 @@ fn default_openrouter_base_url() -> String {
 }
 
 /// その他（OpenAI 互換）の接続先。E2E テスト用のビルド（feature `e2e`）で作業フォルダを使っている間だけ差し替える。
-fn resolve_custom_base_url(normalized: String) -> String {
+pub(crate) fn resolve_custom_base_url(normalized: String) -> String {
     #[cfg(feature = "e2e")]
     if let Some(url) = crate::e2e::custom_transcription_base_url() {
         return url;

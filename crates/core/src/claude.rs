@@ -107,7 +107,7 @@ pub fn supports_server_fallback(model: &str) -> bool {
 }
 
 /// 接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
-fn default_base_url() -> String {
+pub(crate) fn default_base_url() -> String {
     #[cfg(feature = "e2e")]
     if let Some(url) = crate::e2e::anthropic_base_url() {
         return url;
