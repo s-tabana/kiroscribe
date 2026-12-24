@@ -573,21 +573,39 @@ kbd {
   gap: 14px;
 }
 
+/* 項目名の列と、残りの幅の列に分ける。取得中の知らせは残りの幅に置く */
 .model-field {
   display: grid;
   flex: 1;
+  grid-template-columns: max-content 1fr;
+  column-gap: 6px;
 }
 
-/* 取得中の知らせは項目名と同じ行の右端に重ね、高さを持たせない */
-.model-field > * {
-  grid-area: 1 / 1;
+.model-field > .field {
+  grid-area: 1 / 1 / span 2 / -1;
+  grid-template-columns: subgrid;
+  grid-template-rows: subgrid;
 }
 
+.model-field > .field > :first-child {
+  grid-column: 1;
+}
+
+.model-field > .field > :not(:first-child) {
+  grid-column: 1 / -1;
+  min-width: min-content;
+}
+
+/* 知らせは欄の幅と高さの計算に含めず、幅が足りないときは末尾を省略する */
 .model-field > .model-list-loading {
+  grid-area: 1 / 2 / span 2;
   align-self: start;
-  justify-self: end;
+  contain: inline-size;
+  overflow: hidden;
   margin: 0;
   font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

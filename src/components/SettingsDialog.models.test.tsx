@@ -364,6 +364,7 @@ describe("SettingsDialog: モデルの一覧", () => {
         "文字起こしのモデルの一覧を取得できませんでした: 404 が返りました。モデル名を入力して保存できます。",
       ),
     ).toBeInTheDocument();
+    expect(screen.queryByLabelText("一覧から選ぶ")).not.toBeInTheDocument();
     const model = screen.getByLabelText("モデル");
     await user.clear(model);
     await user.type(model, "typed-model");
@@ -427,7 +428,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   });
 
-  it("[SET-022] 一覧の取得が終わるまで各モデルの欄の下に知らせ、失敗の理由と同時には出さない", async () => {
+  it("[SET-022] 一覧の取得が終わるまで各モデルの欄の項目名と同じ行の右端に知らせ、失敗の理由と同時には出さない", async () => {
     const LOADING = "モデルの一覧を取得しています。";
     let finishClaude: (value: ModelListView) => void = () => {};
     let finishOpenAi: (value: ModelListView) => void = () => {};
@@ -463,8 +464,9 @@ describe("SettingsDialog: モデルの一覧", () => {
   });
 
   it.each(["openrouter", "custom"] as const)(
-    "[SET-022] 一覧を 1 度も読めていない %s は、取得中から「一覧から選ぶ」の欄を出す",
+    "[SET-022] 一覧を 1 度も読めていない %s は、取得中から絞り込みと「一覧から選ぶ」の欄を出し、操作できない",
     async (provider) => {
+      const user = userEvent.setup();
       let finish: (value: ModelListView) => void = () => {};
       const { backend } = await prepare({ fetched: { [provider]: new Promise((resolve) => (finish = resolve)) } }, [], {
         transcriptionProvider: provider,
@@ -475,22 +477,78 @@ describe("SettingsDialog: モデルの一覧", () => {
       open(backend);
 
       const select = await screen.findByLabelText("一覧から選ぶ");
+      const filter = screen.getByLabelText("一覧を名前で絞り込む");
       expect(select).toBeDisabled();
+      expect(labels(select)).toEqual(["取得中です"]);
+      expect(filter).toBeDisabled();
+      await user.type(filter, "alpha");
+      expect(filter).toHaveValue("");
       expect(screen.getByText("モデルの一覧を取得しています。")).toBeInTheDocument();
       await act(async () => finish(view([choice("alpha-speech")])));
       expect(screen.getByLabelText("一覧から選ぶ")).toBe(select);
       expect(select).toBeEnabled();
+      expect(filter).toBeEnabled();
       expect(ids(select)).toEqual(["", "alpha-speech"]);
+      expect(labels(select)[0]).toBe("選んでください（1 件）");
     },
   );
 
-  it("[SET-022] キーを登録していない接続先には、取得中の知らせを出さない", async () => {
-    const { backend } = await prepare({}, []);
-    open(backend);
+  it.each(["openrouter", "custom"] as const)(
+    "[SET-022] 保存してある一覧がある %s は、取り直しの間も絞り込みと選択ができる",
+    async (provider) => {
+      const user = userEvent.setup();
+      const { backend } = await prepare(
+        {
+          saved: { [provider]: view([choice("alpha-speech"), choice("beta-speech")]) },
+          fetched: { [provider]: new Promise(() => {}) },
+        },
+        [],
+        { transcriptionProvider: provider, transcriptionBaseUrl: "https://example.com/v1" },
+      );
+      await backend.setApiKey(provider, "key");
+      open(backend);
 
-    await screen.findByLabelText("議事録での自分の呼び名");
-    expect(screen.queryByText("モデルの一覧を取得しています。")).not.toBeInTheDocument();
-  });
+      const select = await screen.findByLabelText("一覧から選ぶ");
+      await waitFor(() => expect(select).toBeEnabled());
+      expect(screen.getByText("モデルの一覧を取得しています。")).toBeInTheDocument();
+      await user.type(screen.getByLabelText("一覧を名前で絞り込む"), "beta");
+      expect(ids(select)).toEqual(["", "beta-speech"]);
+    },
+  );
+
+  it.each(["openrouter", "custom"] as const)(
+    "[SET-022] %s の取得が成功して 0 件のときは、件数を 0 件と表示する",
+    async (provider) => {
+      const { backend } = await prepare({ fetched: { [provider]: view([]) } }, [], {
+        transcriptionProvider: provider,
+        transcriptionBaseUrl: "https://example.com/v1",
+      });
+      await backend.setApiKey(provider, "key");
+      open(backend);
+
+      const select = await screen.findByLabelText("一覧から選ぶ");
+      await waitFor(() => expect(select).toBeEnabled());
+      expect(labels(select)).toEqual(["選んでください（0 件）"]);
+      expect(screen.getByLabelText("一覧を名前で絞り込む")).toBeEnabled();
+    },
+  );
+
+  it.each(["openai", "openrouter", "custom"] as const)(
+    "[SET-022] キーを登録していない %s には、取得中の知らせと「一覧から選ぶ」の欄を出さない",
+    async (provider) => {
+      const { backend } = await prepare({}, [], {
+        transcriptionProvider: provider,
+        transcriptionBaseUrl: "https://example.com/v1",
+      });
+      open(backend);
+
+      await screen.findByLabelText("議事録での自分の呼び名");
+      await screen.findAllByText("未設定");
+      expect(screen.queryByText("モデルの一覧を取得しています。")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("一覧から選ぶ")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+    },
+  );
 
   it("[SET-010][SET-022] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
     const user = userEvent.setup();
@@ -503,6 +561,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     await backend.setApiKey("custom", "key");
     open(backend, onClose);
     const filter = await screen.findByLabelText("一覧を名前で絞り込む");
+    await waitFor(() => expect(filter).toBeEnabled());
     const composing = () => {
       fireEvent.keyDown(filter, { key: "Escape", isComposing: true });
       fireEvent.keyDown(filter, { key: "Escape", keyCode: 229 });

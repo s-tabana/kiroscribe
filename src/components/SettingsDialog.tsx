@@ -798,6 +798,7 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
         <input
           type="search"
           value={filter}
+          disabled={!list?.models}
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => setFilter(e.target.value)}
@@ -817,7 +818,7 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
           value={options.some((option) => option.value === value) ? value : ""}
           onChange={(e) => e.target.value && onChange(e.target.value)}
         >
-          <option value="">{`選んでください（${options.length} 件）`}</option>
+          <option value="">{list?.models ? `選んでください（${options.length} 件）` : "取得中です"}</option>
           {options.map((option) => (
             <option key={option.value} value={option.value}>
               {option.label}
