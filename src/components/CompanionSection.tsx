@@ -8,6 +8,8 @@ interface CompanionSectionProps {
   settings: Settings;
   /** 相棒のモデルの選択メニュー（議事録・チャットのモデルと同じ選択肢） */
   modelSelect: ReactNode;
+  /** 選んでいる相棒のモデルについての知らせ */
+  modelMessages: ReactNode;
   onCompanionChange(value: boolean): void;
   onNotesChange(value: boolean): void;
   onBrowserChange(value: boolean): void;
@@ -22,6 +24,7 @@ interface CompanionSectionProps {
 export function CompanionSection({
   settings,
   modelSelect,
+  modelMessages,
   onCompanionChange,
   onNotesChange,
   onBrowserChange,
@@ -108,6 +111,7 @@ export function CompanionSection({
           {modelSelect}
         </label>
       </div>
+      {modelMessages}
 
       <label className="check">
         <input type="checkbox" checked={settings.companionNotes} onChange={(e) => onNotesChange(e.target.checked)} />

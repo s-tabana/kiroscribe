@@ -22,6 +22,7 @@ import type {
   LogSubmission,
   LogSubmitProgress,
   MeetingSignalStatus,
+  ModelListView,
   Note,
   NotePatch,
   NoteSummary,
@@ -66,6 +67,13 @@ export interface Backend {
   getApiKeyStatus(): Promise<ApiKeyStatus>;
   /** 空文字を渡すと削除。値は保存後に画面へ返さない */
   setApiKey(provider: Provider, value: string): Promise<ApiKeyStatus>;
+  /** 保存してあるモデルの一覧を返す。通信しない */
+  getModelList(provider: Provider): Promise<ModelListView>;
+  /**
+   * 接続先からモデルの一覧を取り直して返す。失敗したときは、保存してある一覧と理由を返す。
+   * キーが未登録のときは通信しない。「その他」は保存してある接続先 URL から取る
+   */
+  refreshModelList(provider: Provider): Promise<ModelListView>;
   /** 確認ダイアログ。kind は見た目（既定は警告。削除などの取り消せない操作用） */
   confirm(message: string, title?: string, kind?: "warning" | "info"): Promise<boolean>;
 
@@ -448,6 +456,8 @@ export function createTauriBackend(): Backend {
     saveSettings: (settings, autoRecordChanged) => invoke("save_settings", { settings, autoRecordChanged }),
     getApiKeyStatus: () => invoke("get_api_key_status"),
     setApiKey: (provider, value) => invoke("set_api_key", { provider, value }),
+    getModelList: (provider) => invoke("get_model_list", { provider }),
+    refreshModelList: (provider) => invoke("refresh_model_list", { provider }),
     confirm: (message, title = "Kiroscribe", kind = "warning") => ask(message, { title, kind }),
 
     getSearchIndexStatus: () => invoke("get_search_index_status"),

@@ -1,0 +1,374 @@
+import { describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
+import { BackendContext } from "../lib/backend";
+import { createMemoryBackend, type MemoryBackend } from "../lib/memoryBackend";
+import type { ModelChoice, ModelListView, Provider, Settings } from "../lib/types";
+
+function choice(id: string, extra: Partial<ModelChoice> = {}): ModelChoice {
+  return {
+    id,
+    displayName: null,
+    retiresOn: null,
+    deprecated: false,
+    selectable: true,
+    companion: true,
+    ...extra,
+  };
+}
+
+const view = (models: ModelChoice[] | null, error: string | null = null): ModelListView => ({ models, error });
+
+const BUILTIN = [
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+  "claude-fable-5-2",
+];
+
+interface Lists {
+  saved?: Partial<Record<Provider, ModelListView>>;
+  fetched?: Partial<Record<Provider, ModelListView | Promise<ModelListView>>>;
+}
+
+/** キーを登録し、接続先ごとの一覧の応答を決めた backend */
+async function prepare(lists: Lists, keys: Provider[] = ["anthropic"], settings: Partial<Settings> = {}) {
+  const backend = createMemoryBackend({ settings });
+  for (const provider of keys) await backend.setApiKey(provider, "key");
+  const get = vi.spyOn(backend, "getModelList").mockImplementation(async (provider) =>
+    lists.saved?.[provider] ?? view(null),
+  );
+  const refresh = vi.spyOn(backend, "refreshModelList").mockImplementation(async (provider) =>
+    lists.fetched?.[provider] ?? lists.saved?.[provider] ?? view(null),
+  );
+  return { backend, get, refresh };
+}
+
+function open(backend: MemoryBackend) {
+  return render(
+    <BackendContext.Provider value={backend}>
+      <SettingsDialogWithUpdater onClose={() => {}} />
+    </BackendContext.Provider>,
+  );
+}
+
+const ids = (select: HTMLElement) =>
+  (within(select).getAllByRole("option") as HTMLOptionElement[]).map((option) => option.value);
+const labels = (select: HTMLElement) =>
+  within(select)
+    .getAllByRole("option")
+    .map((option) => option.textContent);
+const claudeSelect = () => screen.findByLabelText("Claude のモデル") as Promise<HTMLSelectElement>;
+const calls = (spy: { mock: { calls: [Provider][] } }) => spy.mock.calls.map(([provider]) => provider);
+
+describe("SettingsDialog: モデルの一覧", () => {
+  it("[SET-022][SET-009] 保存してある一覧を出してから、取り直した一覧に置き換える", async () => {
+    let finish: (value: ModelListView) => void = () => {};
+    const { backend, refresh } = await prepare({
+      saved: { anthropic: view([choice("claude-opus-5-6", { displayName: "Claude Opus 5.6" })]) },
+      fetched: { anthropic: new Promise((resolve) => (finish = resolve)) },
+    });
+    open(backend);
+
+    const select = await claudeSelect();
+    await waitFor(() => expect(labels(select)).toEqual(["Claude Opus 5.6（標準）"]));
+
+    finish(
+      view([
+        choice("claude-next-6", { displayName: "Claude Next 6" }),
+        choice("claude-opus-5-6", { displayName: "Claude Opus 5.6" }),
+        choice("claude-old-4", { retiresOn: "2027-05-01", deprecated: true }),
+        choice("claude-older-3", { deprecated: true }),
+      ]),
+    );
+    await waitFor(() =>
+      expect(labels(select)).toEqual([
+        "Claude Next 6",
+        "Claude Opus 5.6（標準）",
+        "claude-old-4（2027-05-01 に終了予定）",
+        "claude-older-3（非推奨）",
+      ]),
+    );
+    expect(select).toHaveValue("claude-opus-5-6");
+    expect(refresh).toHaveBeenCalledWith("anthropic");
+  });
+
+  it("[SET-022] キーを登録していない接続先の一覧は取りに行かず、アプリの一覧を出す", async () => {
+    const { backend, get, refresh } = await prepare({}, []);
+    open(backend);
+
+    const select = await claudeSelect();
+    expect(ids(select)).toEqual(BUILTIN);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    expect(get).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("[SET-022] 取得に失敗したら理由を表示し、保存してある一覧を使う", async () => {
+    const { backend } = await prepare({
+      fetched: {
+        anthropic: view([choice("claude-opus-5-6")], "接続できませんでした（Anthropic）"),
+      },
+    });
+    open(backend);
+
+    const select = await claudeSelect();
+    expect(
+      await screen.findByText(
+        "Anthropic のモデルの一覧を取得できませんでした: 接続できませんでした（Anthropic）。保存してある一覧を表示しています。",
+      ),
+    ).toBeInTheDocument();
+    expect(ids(select)).toEqual(["claude-opus-5-6"]);
+  });
+
+  it("[SET-022] 保存してある一覧がなく取得に失敗したら、アプリの一覧を使う", async () => {
+    const { backend } = await prepare({ fetched: { anthropic: view(null, "応答がありません") } });
+    open(backend);
+
+    const select = await claudeSelect();
+    expect(
+      await screen.findByText(
+        "Anthropic のモデルの一覧を取得できませんでした: 応答がありません。アプリに入っている一覧を表示しています。",
+      ),
+    ).toBeInTheDocument();
+    expect(ids(select)).toEqual(BUILTIN);
+  });
+
+  it("[SET-022][SET-008] 一覧にないモデルと終了予定のモデルは、選んだまま知らせる", async () => {
+    const user = userEvent.setup();
+    const { backend } = await prepare(
+      {
+        fetched: {
+          anthropic: view([
+            choice("claude-opus-5-6"),
+            choice("claude-old-4", { retiresOn: "2027-05-01" }),
+          ]),
+        },
+      },
+      ["anthropic"],
+      { claudeModel: "claude-gone-1", companion: true, companionModel: "claude-old-4" },
+    );
+    open(backend);
+
+    const select = await claudeSelect();
+    expect(
+      await screen.findByText("選んでいるモデル「claude-gone-1」は、接続先の一覧にありません。"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("選んでいるモデル「claude-old-4」は、2027-05-01 に提供が終わる予定です。"),
+    ).toBeInTheDocument();
+    expect(select).toHaveValue("claude-gone-1");
+    expect(ids(select)).toEqual(["claude-opus-5-6", "claude-old-4", "claude-gone-1"]);
+
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await screen.findByText("設定を保存しました");
+    const saved = await backend.getSettings();
+    expect(saved.claudeModel).toBe("claude-gone-1");
+    expect(saved.companionModel).toBe("claude-old-4");
+  });
+
+  it("[SET-022][CMP-037] 会議の相棒には、応答の形式を指定できないモデルを出さない", async () => {
+    const { backend } = await prepare(
+      {
+        fetched: {
+          anthropic: view([
+            choice("claude-haiku-5-5"),
+            choice("claude-plain-1", { companion: false }),
+          ]),
+        },
+      },
+      ["anthropic"],
+      { companion: true },
+    );
+    open(backend);
+
+    const claude = await claudeSelect();
+    const companion = screen.getByLabelText("相棒のモデル");
+    await waitFor(() => expect(ids(claude)).toContain("claude-plain-1"));
+    expect(ids(companion)).toEqual(["claude-haiku-5-5"]);
+  });
+
+  it("[SET-022][CMP-037] 保存してある相棒のモデルが応答の形式を指定できないときは、選んだまま知らせる", async () => {
+    const { backend } = await prepare(
+      { fetched: { anthropic: view([choice("claude-plain-1", { companion: false })]) } },
+      ["anthropic"],
+      { companion: true, companionModel: "claude-plain-1" },
+    );
+    open(backend);
+
+    expect(
+      await screen.findByText(
+        "選んでいるモデル「claude-plain-1」は、会議の相棒が使う応答の形式に対応していません。",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("相棒のモデル")).toHaveValue("claude-plain-1");
+  });
+
+  it("[SET-022][SET-008] OpenAI の文字起こしは、一覧のうち文字起こしに使えるモデルから選ぶ", async () => {
+    const user = userEvent.setup();
+    const { backend } = await prepare(
+      {
+        fetched: {
+          openai: view([
+            choice("gpt-next-transcribe"),
+            choice("gpt-transcribe"),
+            choice("gpt-next-chat", { selectable: false }),
+          ]),
+        },
+      },
+      ["openai"],
+    );
+    open(backend);
+
+    const select = await screen.findByLabelText("モデル");
+    await waitFor(() => expect(ids(select)).toEqual(["gpt-next-transcribe", "gpt-transcribe"]));
+    expect(labels(select)).toEqual(["gpt-next-transcribe", "gpt-transcribe（標準）"]);
+    await user.selectOptions(select, "gpt-next-transcribe");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await screen.findByText("設定を保存しました");
+    expect((await backend.getSettings()).transcriptionModel).toBe("gpt-next-transcribe");
+  });
+
+  it("[SET-008][SET-022] 一覧にない OpenAI の文字起こしのモデル名は書き換えず、選んだまま保存できる", async () => {
+    const user = userEvent.setup();
+    const { backend } = await prepare({}, [], { transcriptionModel: "my-transcriber" });
+    open(backend);
+
+    const select = await screen.findByLabelText("モデル");
+    expect(select).toHaveValue("my-transcriber");
+    expect(ids(select)).toEqual(["gpt-transcribe", "my-transcriber"]);
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await screen.findByText("設定を保存しました");
+    expect((await backend.getSettings()).transcriptionModel).toBe("my-transcriber");
+  });
+
+  it("[SET-022] 接続先を往復しても取り直さず、キーを保存すると取り直し、削除すると一覧を使わない", async () => {
+    const user = userEvent.setup();
+    const { backend, refresh } = await prepare(
+      {
+        fetched: {
+          anthropic: view([choice("claude-opus-5-6")]),
+          openrouter: view([choice("openai/gpt-transcribe")]),
+        },
+      },
+      ["anthropic", "openai", "openrouter"],
+    );
+    open(backend);
+    await claudeSelect();
+    await waitFor(() => expect(calls(refresh)).toEqual(["anthropic", "openai"]));
+
+    const provider = screen.getByLabelText("接続先");
+    await user.selectOptions(provider, "openrouter");
+    await waitFor(() => expect(calls(refresh)).toEqual(["anthropic", "openai", "openrouter"]));
+    await user.selectOptions(provider, "openai");
+    await user.selectOptions(provider, "openrouter");
+    expect(await screen.findByLabelText("一覧から選ぶ")).toBeInTheDocument();
+    expect(calls(refresh)).toEqual(["anthropic", "openai", "openrouter"]);
+
+    const input = screen.getByLabelText("Anthropic（Claude） の API キー");
+    const field = input.closest(".api-key") as HTMLElement;
+    await user.type(input, "new-key");
+    await user.click(within(field).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(calls(refresh)).toEqual(["anthropic", "openai", "openrouter", "anthropic"]));
+
+    await user.click(within(field).getByRole("button", { name: "削除" }));
+    await within(field).findByText("未設定");
+    await waitFor(async () => expect(ids(await claudeSelect())).toEqual(BUILTIN));
+    expect(calls(refresh)).toHaveLength(4);
+  });
+
+  it("[SET-022] 前のキーで始めた取得が後から届いても、一覧を上書きしない", async () => {
+    const user = userEvent.setup();
+    let finishOld: (value: ModelListView) => void = () => {};
+    const { backend, refresh } = await prepare({});
+    refresh
+      .mockImplementationOnce(() => new Promise((resolve) => (finishOld = resolve)))
+      .mockImplementation(async () => view([choice("claude-new-key")]));
+    open(backend);
+    const select = await claudeSelect();
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+
+    const input = screen.getByLabelText("Anthropic（Claude） の API キー");
+    await user.type(input, "new-key");
+    await user.click(within(input.closest(".api-key") as HTMLElement).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(ids(select)).toContain("claude-new-key"));
+
+    await act(async () => finishOld(view([choice("claude-old-key")])));
+    expect(ids(select)).not.toContain("claude-old-key");
+  });
+
+  it("[SET-022] 「その他」は保存した URL と画面の URL が同じときだけ一覧を出し、名前で絞り込んで選べる", async () => {
+    const user = userEvent.setup();
+    const models = [choice("alpha-speech"), choice("beta-speech"), choice("beta-chat")];
+    const { backend, refresh } = await prepare({ fetched: { custom: view(models) } }, [], {
+      transcriptionProvider: "custom",
+      transcriptionBaseUrl: "https://example.com/v1",
+      transcriptionModel: "my-model",
+    });
+    await backend.setApiKey("custom", "key");
+    open(backend);
+
+    const select = await screen.findByLabelText("一覧から選ぶ");
+    expect(ids(select)).toEqual(["", "alpha-speech", "beta-speech", "beta-chat"]);
+    expect(select).toHaveValue("");
+    expect(screen.getByLabelText("モデル")).toHaveValue("my-model");
+
+    await user.type(screen.getByLabelText("一覧を名前で絞り込む"), "BETA");
+    expect(ids(select)).toEqual(["", "beta-speech", "beta-chat"]);
+    await user.selectOptions(select, "beta-speech");
+    expect(screen.getByLabelText("モデル")).toHaveValue("beta-speech");
+
+    const url = screen.getByLabelText("接続先 URL");
+    await user.type(url, "x");
+    expect(screen.queryByLabelText("一覧から選ぶ")).not.toBeInTheDocument();
+    await user.type(url, "{Backspace}/");
+    expect(screen.getByLabelText("一覧から選ぶ")).toBeInTheDocument();
+    expect(calls(refresh).filter((p) => p === "custom")).toHaveLength(1);
+  });
+
+  it("[SET-022] 「その他」の URL を変えて保存すると、キーがあるときは取り直す", async () => {
+    const user = userEvent.setup();
+    const { backend, refresh } = await prepare({ fetched: { custom: view([choice("one")]) } }, [], {
+      transcriptionProvider: "custom",
+      transcriptionBaseUrl: "https://example.com/v1",
+      transcriptionModel: "one",
+    });
+    await backend.setApiKey("custom", "key");
+    open(backend);
+    await screen.findByLabelText("一覧から選ぶ");
+
+    const url = screen.getByLabelText("接続先 URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/v2");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await screen.findByText("設定を保存しました");
+
+    await waitFor(() => expect(calls(refresh).filter((p) => p === "custom")).toHaveLength(2));
+  });
+
+  it("[SET-022] 「その他」の一覧を取得できないときは理由を表示し、モデル名を入力して保存できる", async () => {
+    const user = userEvent.setup();
+    const { backend } = await prepare({ fetched: { custom: view(null, "404 が返りました") } }, [], {
+      transcriptionProvider: "custom",
+      transcriptionBaseUrl: "https://example.com/v1",
+      transcriptionModel: "old",
+    });
+    await backend.setApiKey("custom", "key");
+    open(backend);
+
+    expect(
+      await screen.findByText(
+        "文字起こしのモデルの一覧を取得できませんでした: 404 が返りました。モデル名を入力して保存できます。",
+      ),
+    ).toBeInTheDocument();
+    const model = screen.getByLabelText("モデル");
+    await user.clear(model);
+    await user.type(model, "typed-model");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await screen.findByText("設定を保存しました");
+    expect((await backend.getSettings()).transcriptionModel).toBe("typed-model");
+  });
+});

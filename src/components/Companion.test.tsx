@@ -91,6 +91,8 @@ describe("会議の相棒の設定", () => {
     const select = within(area).getByLabelText("相棒のモデル") as HTMLSelectElement;
     expect(select.value).toBe("claude-haiku-5-5");
     expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
       "claude-haiku-5-5",

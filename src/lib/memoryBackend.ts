@@ -298,6 +298,16 @@ function demoMeetingSignals(): MeetingSignalStatus {
   return status;
 }
 
+/** OpenAI の公式の廃止一覧に、終了の予定日が載っている文字起こしのモデル（本体の settings.rs と同じ一覧） */
+const RETIRING_OPENAI_TRANSCRIPTION_MODELS = [
+  "whisper-1",
+  "gpt-4o-transcribe",
+  "gpt-4o-mini-transcribe",
+  "gpt-4o-mini-transcribe-2025-12-15",
+  "gpt-4o-mini-transcribe-2025-03-20",
+  "gpt-4o-transcribe-diarize",
+];
+
 export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend {
   const now = options.now ?? (() => Date.now());
   const ticks = options.now ?? (() => Math.floor(performance.now()));
@@ -310,11 +320,16 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
   let breakId = 0;
   /** 録音中の回の区切り（何も話さずに止めたら消す） */
   let openBreak: TranscriptBreak | null = null;
+  /** OpenAI の文字起こしのモデル名。空と、終了の予定日がある名前は標準にする（本体と同じ規則） */
+  const openAiModel = (value: string) => {
+    const model = value.trim();
+    return !model || RETIRING_OPENAI_TRANSCRIPTION_MODELS.includes(model) ? TRANSCRIPTION_MODEL : model;
+  };
   const normalizeLoadedSettings = (raw: Settings): Settings => {
     const provider = raw.transcriptionProvider;
     const model =
       provider === "openai"
-        ? TRANSCRIPTION_MODEL
+        ? openAiModel(raw.transcriptionModel)
         : provider === "openrouter"
           ? raw.transcriptionModel.trim() || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
           : raw.transcriptionModel.trim();
@@ -809,7 +824,7 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         normalizedUrl = normalizeCustomBaseUrl(next.transcriptionBaseUrl) ?? "";
         model =
           next.transcriptionProvider === "openai"
-            ? TRANSCRIPTION_MODEL
+            ? openAiModel(model)
             : model || DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL;
       }
       store({
@@ -854,6 +869,13 @@ export function createMemoryBackend(options: MemoryOptions = {}): MemoryBackend 
         keys[provider] = trimmed.length > 0;
       }
       return status();
+    },
+    // ブラウザのプレビューとテストは接続先に通信しないので、一覧は取れていない状態にする
+    async getModelList() {
+      return { models: null, error: null };
+    },
+    async refreshModelList() {
+      return { models: null, error: null };
     },
     async confirm(message) {
       return options.confirm ? options.confirm(message) : window.confirm(message);
