@@ -94,6 +94,10 @@ pub(super) struct Api {
     pub transcription_text: Mutex<Option<String>>,
     pub claude: Mutex<ClaudeReply>,
     companion_reply: Mutex<Option<Box<CompanionReply>>>,
+    /// モデルの一覧の API が返す HTTP の状態と本文（`None` なら接続先ごとの既定の一覧）
+    pub models: Mutex<Option<(u16, Value)>>,
+    /// モデルの一覧の API が応答するまでの時間
+    pub models_delay: Mutex<Duration>,
     /// ログの回収の入口が返す HTTP の状態（`None` なら受け付ける）
     pub log_intake_status: Mutex<Option<u16>>,
     pub log_intake_delay: Mutex<Duration>,
@@ -111,6 +115,8 @@ impl Api {
             transcription_text: Mutex::new(None),
             claude: Mutex::new(Self::default_claude()),
             companion_reply: Mutex::new(None),
+            models: Mutex::new(None),
+            models_delay: Mutex::new(Duration::ZERO),
             log_intake_status: Mutex::new(None),
             log_intake_delay: Mutex::new(Duration::ZERO),
         }
@@ -128,6 +134,8 @@ impl Api {
         *self.transcription_text.lock().unwrap() = None;
         *self.claude.lock().unwrap() = Self::default_claude();
         *self.companion_reply.lock().unwrap() = None;
+        *self.models.lock().unwrap() = None;
+        *self.models_delay.lock().unwrap() = Duration::ZERO;
         *self.log_intake_status.lock().unwrap() = None;
         *self.log_intake_delay.lock().unwrap() = Duration::ZERO;
     }
@@ -230,6 +238,28 @@ impl Respond for Claude {
     }
 }
 
+/// モデルの一覧の API。
+struct Models(Arc<Api>);
+
+impl Respond for Models {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let (status, body) = self.0.models.lock().unwrap().clone().unwrap_or_else(|| {
+            let data = if request.url.path().starts_with("/anthropic/") {
+                json!([{
+                    "id": "claude-mock-1", "display_name": "模擬の Claude", "line": "opus",
+                    "created_at": "2026-12-01T00:00:00Z", "lifecycle": "active"
+                }])
+            } else {
+                json!([{ "id": "gpt-transcribe", "name": "模擬の文字起こし", "created": 1 }])
+            };
+            (200, json!({ "data": data, "has_more": false }))
+        });
+        ResponseTemplate::new(status)
+            .set_body_json(body)
+            .set_delay(*self.0.models_delay.lock().unwrap())
+    }
+}
+
 /// デバッグ用のログの回収の入口（共通の入口の契約どおりに振る舞う偽物）
 struct LogIntake(Arc<Api>);
 
@@ -297,6 +327,18 @@ async fn start_server(api: Arc<Api>) -> MockServer {
         .respond_with(Claude(api.clone()))
         .mount(&server)
         .await;
+    for route in [
+        "/anthropic/v1/models",
+        "/openai/v1/models",
+        "/openrouter/v1/models",
+        "/custom/v1/models",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(Models(api.clone()))
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("GET"))
         .and(path("/raw/s-tabana/kiroscribe/main/docs/guide.md"))
         .respond_with(

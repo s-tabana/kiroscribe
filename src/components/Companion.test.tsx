@@ -58,10 +58,18 @@ describe("会議の相棒の設定", () => {
     expect(hourlyCostText("claude-opus-5-5")).toBe("1 時間の会議で最大 約 0.99 ドル");
     expect(hourlyCostText("claude-sonnet-5-5")).toBe("1 時間の会議で最大 約 0.50 ドル");
     expect(hourlyCostText("claude-fable-5-2")).toBe("1 時間の会議で最大 約 1.98 ドル");
-    expect(hourlyCostText("claude-future-9")).toBe("このモデルの料金は、Anthropic の料金表で確かめてください");
-    expect(Object.keys(COMPANION_PRICES).sort()).toEqual(
-      ["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"],
-    );
+    expect(hourlyCostText("claude-opus-5-6")).toBe("1 時間の会議で最大 約 0.99 ドル");
+    expect(hourlyCostText("claude-sonnet-5-6")).toBe("1 時間の会議で最大 約 0.50 ドル");
+    expect(hourlyCostUsd("claude-future-9")).toBeNull();
+    expect(hourlyCostText("claude-future-9")).toBe("費用の目安は不明です。このモデルの料金は、Anthropic の料金表で確かめてください");
+    expect(Object.keys(COMPANION_PRICES).sort()).toEqual([
+      "claude-fable-5-2",
+      "claude-haiku-5-5",
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
+    ]);
   });
 
   it("[IDX-016][CMP-036] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、切り替えは「設定を保存」で保存する", async () => {
@@ -91,6 +99,8 @@ describe("会議の相棒の設定", () => {
     const select = within(area).getByLabelText("相棒のモデル") as HTMLSelectElement;
     expect(select.value).toBe("claude-haiku-5-5");
     expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
       "claude-haiku-5-5",
@@ -294,7 +304,7 @@ describe("会議の相棒の設定", () => {
     setup({ companionModel: "claude-future-9" });
     const area = await section();
     const list = within(area).getByLabelText("会議の相棒が PC の外に送るもの");
-    expect(list).toHaveTextContent("このモデルの料金は、Anthropic の料金表で確かめてください");
+    expect(list).toHaveTextContent("費用の目安は不明です。このモデルの料金は、Anthropic の料金表で確かめてください");
     expect(list).not.toHaveTextContent("多めに見積もった額");
   });
 });

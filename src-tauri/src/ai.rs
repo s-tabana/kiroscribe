@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::chat::ChatMessage;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
-use kiroscribe_core::debug_log::{
-    safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
-};
+use kiroscribe_core::debug_log::{ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId};
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::http::SharedClient;
 use kiroscribe_core::notes::Note;
@@ -20,7 +18,7 @@ use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::transcript::{Segment, TranscriptBreak};
 use serde::Serialize;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::AppHandle;
@@ -88,8 +86,12 @@ impl AiState {
         !self.lock_running().is_empty()
     }
 
-    fn claude_client(&self, api_key: &str, model: &str) -> ClaudeClient {
-        ClaudeClient::new(api_key, model).with_http_client(self.http_client.clone())
+    /// 要求の項目は、保存してある一覧のモデルに合わせる。
+    fn claude_client(&self, state: &AppState, api_key: &str, model: &str) -> ClaudeClient {
+        let profile = state.db().claude_profile(model);
+        ClaudeClient::new(api_key, model)
+            .with_http_client(self.http_client.clone())
+            .with_profile(profile)
     }
 
     #[cfg(all(test, feature = "e2e"))]
@@ -179,7 +181,7 @@ fn log_started(
         LogEvent::AiStarted {
             kind,
             note_id: SafeNoteId::from_raw(note_id),
-            model: safe_claude_model(model),
+            model: app.state::<AppState>().db().claude_model_name(model),
         },
     );
     std::time::Instant::now()
@@ -261,7 +263,7 @@ async fn enhance(
         max_tokens: 64_000,
         effort: Effort::Medium,
     };
-    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(state, &loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_ENHANCE_DELTA, note_id);
     let result = client
         .stream(
@@ -395,7 +397,7 @@ async fn answer_question(
         max_tokens: CHAT_MAX_TOKENS,
         effort: Effort::Low,
     };
-    let client = ai.claude_client(&loaded.api_key, &loaded.settings.claude_model);
+    let client = ai.claude_client(state, &loaded.api_key, &loaded.settings.claude_model);
     let mut on_text = emitter(app, EVENT_CHAT_DELTA, note_id);
     let result = client
         .stream(

@@ -9,6 +9,8 @@
 //! - `sync`: 読み直しのスレッド
 
 pub mod bookmarks;
+#[cfg(test)]
+mod boundary_tests;
 pub mod filter;
 pub mod history;
 pub mod profiles;

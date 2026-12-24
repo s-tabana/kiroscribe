@@ -24,6 +24,7 @@ pub mod meeting_record;
 pub mod meeting_status;
 pub mod meetings;
 pub mod mic_store;
+pub mod model_list;
 pub mod notes;
 pub mod prompts;
 pub mod recorder;

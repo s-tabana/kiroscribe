@@ -391,14 +391,14 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
     assert!(raw.contains("\"bookmarks\":1"), "{raw}");
     // Edge のプロファイルは見つからない（履歴とブックマーク）
     assert!(raw.contains("\"missing\":2"), "{raw}");
-    for secret in [
+    for banned in [
         "example",
         "秘密",
         "Secret Profile",
         "ページ",
         data.to_str().unwrap(),
     ] {
-        assert!(!raw.contains(secret), "{secret} を書かない: {raw}");
+        assert!(!raw.contains(banned), "{banned} を書かない: {raw}");
     }
 }
 

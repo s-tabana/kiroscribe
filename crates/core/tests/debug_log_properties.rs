@@ -48,6 +48,7 @@ use kiroscribe_core::mic_store::{
 };
 use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
 use kiroscribe_core::secrets::ApiKeyStatus;
+use kiroscribe_core::secrets::Provider;
 use kiroscribe_core::settings::{Settings, TranscriptionProvider};
 use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
 use kiroscribe_core::transcribe::TranscriptDrop;
@@ -315,9 +316,9 @@ proptest! {
 
         // 4. api_error_message と CoreError::Api 表示でもキーの全体・一部が残らない（SEC-014）。
         let json_body = json!({ "error": { "message": combined } }).to_string();
-        let from_json = api_error_message(&json_body);
+        let from_json = api_error_message(&json_body, "");
         prop_assert_eq!(&from_json, &expected_redacted);
-        let from_raw = api_error_message(&combined);
+        let from_raw = api_error_message(&combined, "");
         let expected_raw: String = expected_redacted
             .trim()
             .chars()
@@ -1304,6 +1305,8 @@ log_event_names!(
     AiFinished,
     AiCancelled,
     AiFailed,
+    ModelsFetched,
+    ModelsFetchFailed,
     CompanionStarted,
     CompanionFinished,
     CompanionFailed,
@@ -1591,7 +1594,7 @@ proptest! {
                 system_audio: true,
                 sources: vec![Speaker::Me, Speaker::Them],
                 transcription_provider: TranscriptionProvider::OpenAi,
-                transcription_model: "whisper-1",
+                transcription_model: "whisper-1".into(),
                 language: "ja",
             },
             LogEvent::RecordingStartFailed {
@@ -1683,7 +1686,7 @@ proptest! {
             LogEvent::AiStarted {
                 kind: AiTaskKind::Enhance,
                 note_id: note_id.clone(),
-                model: "claude-sonnet-5-5",
+                model: "claude-sonnet-5-5".into(),
             },
             LogEvent::AiFinished {
                 kind: AiTaskKind::Enhance,
@@ -1699,6 +1702,16 @@ proptest! {
                 kind: AiTaskKind::Chat,
                 note_id: note_id.clone(),
                 ms: 500,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::ModelsFetched {
+                provider: Provider::OpenAi,
+                ms: 800,
+                count: 3,
+            },
+            LogEvent::ModelsFetchFailed {
+                provider: Provider::Anthropic,
+                ms: 900,
                 diagnostic: diag.clone(),
             },
             LogEvent::CompanionStarted {

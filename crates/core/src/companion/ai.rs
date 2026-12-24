@@ -253,6 +253,10 @@ fn answer(response: &Value) -> Result<Option<Value>> {
     if response["stop_reason"] == "refusal" {
         return Ok(None);
     }
+    // 出力が指定の形にならなかった応答は、中身を使わず、形が違う応答と同じ失敗にする
+    if response["stop_reason"] == "schema_enforcement_failed" {
+        return Err(invalid_response());
+    }
     let text = response["content"]
         .as_array()
         .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
@@ -676,6 +680,16 @@ mod tests {
                 .choice,
             0
         );
+    }
+
+    // [CMP-017]
+    #[test]
+    fn a_response_that_failed_schema_enforcement_is_not_used() {
+        let response = json!({
+            "stop_reason": "schema_enforcement_failed",
+            "content": [{ "type": "text", "text": "{\"requested\":false}" }]
+        });
+        assert!(answer(&response).is_err());
     }
 
     // [CMP-019]

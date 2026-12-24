@@ -566,24 +566,38 @@ fn api_display(service: &str, status: u16, message: &str) -> String {
     }
 }
 
+/// API キーを送った要求の、エラーの文からキーを取り除く。送ったキーと同じ文字列
+/// （前後の空白を除いた値で照合する）と、`sk-` で始まる断片（[`redact_api_keys`]）が対象。
+pub fn redact_sent_key(text: &str, sent_key: &str) -> String {
+    let sent_key = sent_key.trim();
+    if sent_key.is_empty() {
+        return redact_api_keys(text);
+    }
+    // 送ったキーを先に置き換える。`sk-` の置き換えが先だと、キーの残りの部分が一致しなくなる
+    redact_api_keys(&text.replace(sent_key, REDACTED_API_KEY))
+}
+
 /// API のエラーレスポンス本文から、利用者に見せるメッセージを取り出す。
 /// OpenAI・Anthropic とも `{"error": {"message": "..."}}` の形で返す。
-/// 本文に API キーの断片が含まれていれば取り除く（[`redact_api_keys`]）。
-pub fn api_error_message(body: &str) -> String {
+/// 要求で送ったキー `sent_key` と API キーの断片は取り除く（[`redact_sent_key`]）。
+pub fn api_error_message(body: &str, sent_key: &str) -> String {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     if let Some(message) = parsed
         .as_ref()
         .and_then(|v| v.pointer("/error/message"))
         .and_then(|m| m.as_str())
     {
-        return redact_api_keys(message);
+        return redact_sent_key(message, sent_key);
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return "（本文なし）".to_string();
     }
     // 先に取り除いてから切り詰める（切り詰めた位置でキーが途切れて、見分けられなくなるのを防ぐ）
-    redact_api_keys(trimmed).chars().take(300).collect()
+    redact_sent_key(trimmed, sent_key)
+        .chars()
+        .take(300)
+        .collect()
 }
 
 #[cfg(test)]
@@ -594,9 +608,9 @@ mod tests {
     #[test]
     fn extracts_message_from_json_error() {
         let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
-        assert_eq!(api_error_message(body), "invalid x-api-key");
-        assert_eq!(api_error_message("  "), "（本文なし）");
-        assert_eq!(api_error_message("Bad Gateway"), "Bad Gateway");
+        assert_eq!(api_error_message(body, ""), "invalid x-api-key");
+        assert_eq!(api_error_message("  ", ""), "（本文なし）");
+        assert_eq!(api_error_message("Bad Gateway", ""), "Bad Gateway");
     }
 
     // [SEC-014]
@@ -654,14 +668,14 @@ mod tests {
     fn api_errors_never_show_key_fragments() {
         // 応答の JSON から取り出すとき
         let body = r#"{"error":{"message":"Incorrect API key provided: sk-proj-****abcd.","type":"invalid_request_error"}}"#;
-        let message = api_error_message(body);
+        let message = api_error_message(body, "");
         assert_eq!(
             message,
             "Incorrect API key provided: （キーは表示しません）."
         );
         // JSON でない本文をそのまま使うとき（300 文字で切る前に取り除く）
         let raw = format!("{} sk-live-{}", "x".repeat(290), "A".repeat(40));
-        let message = api_error_message(&raw);
+        let message = api_error_message(&raw, "");
         assert!(!message.contains("sk-"), "{message}");
         assert!(message.chars().count() <= 300);
 
@@ -678,19 +692,38 @@ mod tests {
         }
     }
 
+    // [SEC-014]
+    #[test]
+    fn the_sent_key_is_removed_from_messages() {
+        // 前後の空白を除いた値で照合する
+        assert_eq!(
+            redact_sent_key("bad key abc+def/123", " abc+def/123\n"),
+            format!("bad key {REDACTED_API_KEY}")
+        );
+        // `sk-` で始まり、ほかの文字も含むキーは、全体を置き換える
+        assert_eq!(
+            redact_sent_key("bad key sk-abc+def", "sk-abc+def"),
+            format!("bad key {REDACTED_API_KEY}")
+        );
+        // 空のキーでは、何も置き換えない
+        for empty in ["", "  "] {
+            assert_eq!(redact_sent_key("Bad  Gateway", empty), "Bad  Gateway");
+        }
+    }
+
     // [ERR-004]
     #[test]
     fn error_detail_is_cut_at_300_chars() {
         let long = "あ".repeat(400);
-        assert_eq!(api_error_message(&long).chars().count(), 300);
+        assert_eq!(api_error_message(&long, "").chars().count(), 300);
         // JSON でも、error.message がなければ本文の先頭を使う
         assert_eq!(
-            api_error_message(r#"{"detail":"not found"}"#),
+            api_error_message(r#"{"detail":"not found"}"#, ""),
             r#"{"detail":"not found"}"#
         );
         // error.message は切らずに使う
         let body = serde_json::json!({ "error": { "message": "い".repeat(400) } }).to_string();
-        assert_eq!(api_error_message(&body).chars().count(), 400);
+        assert_eq!(api_error_message(&body, "").chars().count(), 400);
     }
 
     // [REC-002][MIN-003][KEY-007]

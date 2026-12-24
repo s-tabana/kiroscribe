@@ -2223,7 +2223,7 @@ mod tests {
             LogEvent::AiStarted {
                 kind: AiTaskKind::Enhance,
                 note_id: note_id.clone(),
-                model: "claude-opus-5-5",
+                model: "claude-opus-5-5".into(),
             },
         );
         log.record_at(

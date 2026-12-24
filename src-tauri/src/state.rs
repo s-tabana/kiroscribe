@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use kiroscribe_core::model_list::ModelListState;
 use kiroscribe_core::secrets::SecretStore;
 use kiroscribe_core::Database;
 
@@ -13,6 +14,8 @@ pub struct AppState {
     /// トレイで押した順番。非同期処理が始まる前に採番する。
     tray_revision: AtomicU64,
     pub log_submission: tokio::sync::Mutex<()>,
+    /// モデルの一覧の取得の番号（古い取得の応答を保存しないため）。
+    pub(crate) model_lists: ModelListState,
 }
 
 impl AppState {
@@ -23,6 +26,7 @@ impl AppState {
             settings_save: tokio::sync::Mutex::new(()),
             tray_revision: AtomicU64::new(0),
             log_submission: tokio::sync::Mutex::new(()),
+            model_lists: ModelListState::default(),
         }
     }
 
@@ -39,6 +43,11 @@ impl AppState {
         self.db
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 通信を挟む処理が、応答を保存するときにだけロックするための参照。
+    pub(crate) fn db_mutex(&self) -> &Mutex<Database> {
+        &self.db
     }
 
     #[cfg(windows)]

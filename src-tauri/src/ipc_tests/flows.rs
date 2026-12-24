@@ -8,6 +8,7 @@ mod log_submit;
 mod meeting;
 mod meeting_signals;
 mod misc;
+mod models;
 mod recording;
 mod recording_check;
 mod startup;

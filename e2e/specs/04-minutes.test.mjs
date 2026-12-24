@@ -49,7 +49,7 @@ test("[MIN-004][MIN-006][NOTE-019] ［議事録を作成］で、議事録がス
   assert.equal(ctx.server.messages.length, 1);
   const { headers, json } = ctx.server.messages[0];
   assert.equal(headers["x-api-key"], ANTHROPIC_KEY);
-  assert.equal(json.model, "claude-opus-5-5");
+  assert.equal(json.model, "claude-opus-5-6");
   assert.equal(json.stream, true);
   assert.equal(json.messages.length, 1);
   assert.equal(json.messages[0].role, "user");

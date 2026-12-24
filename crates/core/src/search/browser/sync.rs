@@ -517,6 +517,8 @@ mod tests {
     use crate::search::browser::history::tests::write_history;
     use crate::search::browser::BrowserKind;
 
+    mod deadlines;
+
     const WAIT: Duration = Duration::from_secs(30);
 
     fn profile(dir: &str) -> ProfileRef {

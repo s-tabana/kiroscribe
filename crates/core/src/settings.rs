@@ -13,7 +13,7 @@ use crate::secrets::Provider;
 pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 /// OpenRouter 選択時の文字起こしモデルの初期値。
 pub const DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL: &str = "openai/gpt-transcribe";
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-6";
 pub const DEFAULT_LANGUAGE: &str = "ja";
 /// 会議の相棒の判定と選択に使う Claude のモデルの初期値。
 pub const DEFAULT_COMPANION_MODEL: &str = "claude-haiku-5-5";
@@ -23,6 +23,18 @@ pub const CUSTOM_URL_MAX_LEN: usize = 2048;
 pub const MSG_INVALID_CUSTOM_URL: &str =
     "接続先 URL は https:// で始まる有効な URL を入力してください（ユーザー名・パスワード・クエリ・フラグメントは含められません）";
 pub const MSG_MISSING_CUSTOM_MODEL: &str = "文字起こしのモデル名を入力してください";
+
+/// OpenAI の公式の廃止一覧に、終了の予定日が載っている文字起こしのモデル。
+/// <https://developers.openai.com/api/docs/deprecations>（確かめた日: 2026-12-24）
+/// 前の版で保存した名前だけがここに当たる（これらは一覧の選択に出さない）。
+const RETIRING_OPENAI_TRANSCRIPTION_MODELS: [&str; 6] = [
+    "whisper-1",
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-mini-transcribe-2025-12-15",
+    "gpt-4o-mini-transcribe-2025-03-20",
+    "gpt-4o-transcribe-diarize",
+];
 
 const SETTINGS_KEY: &str = "app";
 
@@ -146,7 +158,7 @@ pub struct Settings {
     pub transcription_provider: TranscriptionProvider,
     /// 「その他（OpenAI 互換）」の接続先ベース URL（`https://...`）。
     pub transcription_base_url: String,
-    /// 文字起こしのモデル。OpenAI では [`DEFAULT_TRANSCRIPTION_MODEL`]、
+    /// 文字起こしのモデル。OpenAI の初期値は [`DEFAULT_TRANSCRIPTION_MODEL`]、
     /// OpenRouter の初期値は [`DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL`]。
     pub transcription_model: String,
     /// 議事録生成・チャットに使う Claude のモデル。
@@ -230,8 +242,14 @@ impl Settings {
         fix(&mut self.language, defaults.language);
         match self.transcription_provider {
             TranscriptionProvider::OpenAi => {
-                // OpenAI を選んでいるときは gpt-transcribe だけを使う（SET-008）。
-                self.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
+                fix(
+                    &mut self.transcription_model,
+                    DEFAULT_TRANSCRIPTION_MODEL.to_string(),
+                );
+                if RETIRING_OPENAI_TRANSCRIPTION_MODELS.contains(&self.transcription_model.as_str())
+                {
+                    self.transcription_model = DEFAULT_TRANSCRIPTION_MODEL.to_string();
+                }
             }
             TranscriptionProvider::OpenRouter => {
                 fix(
@@ -290,7 +308,7 @@ impl Settings {
     }
 }
 
-/// OpenAI 選択時に、保存された文字起こしのモデルが前後の空白を除いて gpt-transcribe でないか。
+/// OpenAI 選択時に、保存された文字起こしのモデルが、前後の空白を除いて終了の決まった名前か。
 /// 接続先が OpenRouter または「その他」のときは対象にしない（SET-008）。
 /// 項目が無いときと、文字列でないときも対象にしない（読み込み側が既定値にするか、エラーにする）。
 fn stored_transcription_model_is_unsupported(json: &str) -> bool {
@@ -306,7 +324,9 @@ fn stored_transcription_model_is_unsupported(json: &str) -> bool {
         return false;
     }
     match value.get("transcriptionModel") {
-        Some(serde_json::Value::String(model)) => model.trim() != DEFAULT_TRANSCRIPTION_MODEL,
+        Some(serde_json::Value::String(model)) => {
+            RETIRING_OPENAI_TRANSCRIPTION_MODELS.contains(&model.trim())
+        }
         _ => false,
     }
 }
@@ -361,7 +381,7 @@ impl Database {
             .optional()?)
     }
 
-    /// OpenAI の文字起こしモデルが gpt-transcribe でなければ、その項目だけを置き換える。
+    /// OpenAI の文字起こしモデルが終了の決まった名前なら、その項目だけを置き換える。
     /// トランザクションの中で読み直す。失敗したときは書き込まずにエラーを返す。
     /// 呼び出し側は、そのエラーをログに残し、正規化済みの設定で読み込みを続ける。
     fn migrate_unsupported_transcription_model(&self) -> Result<()> {
@@ -885,8 +905,10 @@ mod tests {
         for model in [
             " gpt-4o-transcribe ",
             "gpt-4o-mini-transcribe",
+            "gpt-4o-mini-transcribe-2025-12-15",
+            "gpt-4o-mini-transcribe-2025-03-20",
+            "gpt-4o-transcribe-diarize",
             "whisper-1",
-            "my-transcriber",
         ] {
             let db = Database::open_in_memory().unwrap();
             let original = format!(
@@ -930,6 +952,42 @@ mod tests {
             );
             assert_eq!(db.get_value(SETTINGS_KEY).unwrap(), again, "{model}");
         }
+    }
+
+    /// 廃止の予定が載っていない名前は、接続先の項目が無い古い保存値でも書き換えない。
+    // [SET-008]
+    #[test]
+    fn other_transcription_models_are_kept() {
+        for model in ["gpt-transcribe-2", "gpt-6-transcribe", "my-transcriber"] {
+            for provider in ["", r#""transcriptionProvider":"openai","#] {
+                let db = Database::open_in_memory().unwrap();
+                let original = format!(r#"{{{provider}"transcriptionModel":"{model}"}}"#);
+                db.set_value(SETTINGS_KEY, &original).unwrap();
+                assert_eq!(db.load_settings().unwrap().transcription_model, model);
+                assert_eq!(db.get_value(SETTINGS_KEY).unwrap().unwrap(), original);
+                let saved = db.save_settings(db.load_settings().unwrap()).unwrap();
+                assert_eq!(saved.transcription_model, model);
+            }
+        }
+    }
+
+    /// 前の版で保存したモデルは変わらない。最初の値は、何も保存していないときにだけ使う。
+    // [SET-001][SET-004]
+    #[test]
+    fn saved_models_survive_the_new_defaults() {
+        let db = Database::open_in_memory().unwrap();
+        let defaults = db.load_settings().unwrap();
+        assert_eq!(defaults.claude_model, "claude-opus-5-6");
+        assert_eq!(defaults.companion_model, "claude-haiku-5-5");
+        db.set_value(
+            SETTINGS_KEY,
+            r#"{"claudeModel":"claude-opus-5-5","companionModel":"claude-sonnet-5-5"}"#,
+        )
+        .unwrap();
+        db.set_value("model_list.anthropic", "{broken").unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.claude_model, "claude-opus-5-5");
+        assert_eq!(loaded.companion_model, "claude-sonnet-5-5");
     }
 
     /// 何も保存していないときは gpt-transcribe を使い、設定の行は作らない。

@@ -267,6 +267,8 @@ fn register_commands(builder: tauri::Builder<Runtime>) -> tauri::Builder<Runtime
         commands::dialog::save_settings,
         commands::get_api_key_status,
         commands::set_api_key,
+        commands::get_model_list,
+        commands::refresh_model_list,
         commands::export_markdown,
         companion::get_search_index_status,
         companion::add_search_folder,
