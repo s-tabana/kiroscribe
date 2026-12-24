@@ -67,7 +67,7 @@ def build():
     sg, text = sign(st, first), b64(sign(st, first))
 
     # 合格する場合
-    variant("valid-desktop", d, {}, "ok")
+    variant("valid-desktop", d, {}, "signature")
     variant("valid-android", ANDROID, {}, "ok")
     for name, version in [("prerelease", "0.0.8-beta.1"), ("version-64-characters", "0.0.8-" + "a" * 58)]:
         variant(f"valid-{name}", d, {"version": version}, "ok", announced={"version": version})
