@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::chat::ChatMessage;
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
-use kiroscribe_core::debug_log::{
-    safe_claude_model, ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId,
-};
+use kiroscribe_core::debug_log::{ActiveWorkKind, AiTaskKind, LogEvent, SafeNoteId};
 use kiroscribe_core::error::{CoreError, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::http::SharedClient;
 use kiroscribe_core::notes::Note;
@@ -20,7 +18,7 @@ use kiroscribe_core::secrets::{require_api_key, Provider};
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::transcript::{Segment, TranscriptBreak};
 use serde::Serialize;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::error::{CmdResult, CommandError};
 use crate::runtime::AppHandle;
@@ -179,7 +177,7 @@ fn log_started(
         LogEvent::AiStarted {
             kind,
             note_id: SafeNoteId::from_raw(note_id),
-            model: safe_claude_model(model),
+            model: app.state::<AppState>().db().claude_model_name(model),
         },
     );
     std::time::Instant::now()

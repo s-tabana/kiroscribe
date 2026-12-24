@@ -1591,7 +1591,7 @@ proptest! {
                 system_audio: true,
                 sources: vec![Speaker::Me, Speaker::Them],
                 transcription_provider: TranscriptionProvider::OpenAi,
-                transcription_model: "whisper-1",
+                transcription_model: "whisper-1".into(),
                 language: "ja",
             },
             LogEvent::RecordingStartFailed {
@@ -1683,7 +1683,7 @@ proptest! {
             LogEvent::AiStarted {
                 kind: AiTaskKind::Enhance,
                 note_id: note_id.clone(),
-                model: "claude-sonnet-5-5",
+                model: "claude-sonnet-5-5".into(),
             },
             LogEvent::AiFinished {
                 kind: AiTaskKind::Enhance,

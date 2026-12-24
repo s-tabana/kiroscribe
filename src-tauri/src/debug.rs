@@ -171,7 +171,9 @@ fn environment(app: &AppHandle) -> Environment {
             .try_state::<DebugLog>()
             .and_then(|log| log.current_verbose_until())
             .map(format_ms),
-        settings: settings.map(|settings| SafeSettings::new(&settings, keys.as_ref())),
+        settings: settings.map(|settings| {
+            SafeSettings::new(&settings, keys.as_ref()).with_model_names(&settings, &state.db())
+        }),
     }
 }
 

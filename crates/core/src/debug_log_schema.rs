@@ -22,10 +22,13 @@ use crate::mic_store::{
     safe_capture_name, safe_recorded_capture_name, CaptureReport, ChangedMic, LocationKind,
     MicConsent, MicStore, NameKind, UsageLog,
 };
+use crate::model_list::ModelList;
 use crate::recorder::{RecordingErrorKind, RecordingErrorReport};
 use crate::recording_check::{CheckAction, EndSign};
+use crate::secrets::Provider;
 use crate::settings::{
-    TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL, DEFAULT_TRANSCRIPTION_MODEL,
+    Settings, TranscriptionProvider, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
+    DEFAULT_TRANSCRIPTION_MODEL,
 };
 use crate::slack_log::{SlackFallbackReason, SlackLineKind, SlackLogLocation, SlackMode};
 use crate::transcribe::TranscriptDrop;
@@ -110,35 +113,130 @@ pub fn safe_language(value: &str) -> &'static str {
     }
 }
 
-/// ログ・`SafeSettings` に残す文字起こしモデルの分類。既知外の値は `"other"` にする。
-pub fn safe_transcription_model(value: &str) -> &'static str {
-    match value.trim() {
-        DEFAULT_TRANSCRIPTION_MODEL => DEFAULT_TRANSCRIPTION_MODEL,
-        _ => "other",
+/// 一覧を 1 度も取れていないときもログに残す、公開されている Claude のモデルの名前。
+const BUILTIN_CLAUDE_MODELS: [&str; 6] = [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-2",
+];
+
+/// ログ・`SafeSettings` に残すモデルの名前。残せない名前は `"other"`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeModelName(String);
+
+impl SafeModelName {
+    /// Claude のモデル。`list` は保存してある Anthropic の一覧。
+    /// 公開されている名前（組み込みの名前か、一覧にある名前）だけを残し、手で入力した名前は残さない。
+    pub fn claude(list: Option<&ModelList>, value: &str) -> Self {
+        let value = value.trim();
+        let public =
+            BUILTIN_CLAUDE_MODELS.contains(&value) || listed(list, Provider::Anthropic, value);
+        Self::public(public, logged_claude_model(value))
+    }
+
+    /// 文字起こしのモデル。`list` は、その接続先の保存してある一覧。
+    pub fn transcription(
+        list: Option<&ModelList>,
+        provider: TranscriptionProvider,
+        value: &str,
+    ) -> Self {
+        let value = value.trim();
+        let public = match provider {
+            TranscriptionProvider::OpenAi => {
+                value == DEFAULT_TRANSCRIPTION_MODEL || listed(list, Provider::OpenAi, value)
+            }
+            TranscriptionProvider::OpenRouter => {
+                value == DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+                    || listed(list, Provider::OpenRouter, value)
+            }
+            TranscriptionProvider::Custom => false,
+        };
+        Self::public(public, logged_transcription_model(provider, value))
+    }
+
+    fn public(public: bool, name: &str) -> Self {
+        Self(if public { name } else { "other" }.to_string())
+    }
+
+    /// ログの行から読み直した名前。
+    fn from_log(value: &str) -> Self {
+        Self(value.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// 接続先ごとの、ログ・`SafeSettings` に残す文字起こしモデルの分類。
-/// OpenAI は `gpt-transcribe`、OpenRouter は既定の `openai/gpt-transcribe` のみ残し、
-/// 自由入力の値（特に「その他」のモデル名）は常に `"other"` に置き換える。
-pub fn safe_transcription_model_for(provider: TranscriptionProvider, value: &str) -> &'static str {
-    match (provider, value.trim()) {
-        (TranscriptionProvider::OpenAi, DEFAULT_TRANSCRIPTION_MODEL) => DEFAULT_TRANSCRIPTION_MODEL,
-        (TranscriptionProvider::OpenRouter, DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) => {
-            DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
+impl crate::db::Database {
+    /// 保存してある一覧に照らした、ログに残す Claude のモデルの名前。
+    pub fn claude_model_name(&self, value: &str) -> SafeModelName {
+        let list = self.load_model_list(Provider::Anthropic, "").ok().flatten();
+        SafeModelName::claude(list.as_ref(), value)
+    }
+
+    /// 保存してある一覧に照らした、ログに残す文字起こしのモデルの名前。
+    pub fn transcription_model_name(&self, settings: &Settings) -> SafeModelName {
+        let provider = settings.transcription_provider;
+        let list = self
+            .load_model_list(provider.secret_provider(), &settings.transcription_base_url)
+            .ok()
+            .flatten();
+        SafeModelName::transcription(list.as_ref(), provider, &settings.transcription_model)
+    }
+}
+
+impl From<&'static str> for SafeModelName {
+    fn from(value: &'static str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+fn listed(list: Option<&ModelList>, provider: Provider, value: &str) -> bool {
+    list.is_some_and(|list| {
+        list.provider == provider && list.models.iter().any(|model| model.id == value)
+    })
+}
+
+/// 公開のモデル名に使う文字（英小文字・数字・`.`・`-` と、`extra`）だけでできているか。
+fn is_model_name(value: &str, extra: &[char]) -> bool {
+    value.len() <= 100
+        && value.chars().all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '.' | '-')
+                || extra.contains(&c)
+        })
+}
+
+/// ログに書く直前と、提出する ZIP に入れる直前に確かめる、Claude のモデルの名前の形。
+fn logged_claude_model(value: &str) -> &str {
+    if value.starts_with("claude-") && is_model_name(value, &[]) {
+        value
+    } else {
+        "other"
+    }
+}
+
+/// 文字起こしのモデルの名前の形。`ft:` で始まる名前には組織の名前が、「その他」の名前には
+/// 社内のサーバーの名前が入ることがあるため残さない。
+fn logged_transcription_model(provider: TranscriptionProvider, value: &str) -> &str {
+    let public = match provider {
+        TranscriptionProvider::OpenAi => value.starts_with("gpt-") && is_model_name(value, &[]),
+        TranscriptionProvider::OpenRouter => {
+            !value.starts_with("ft:")
+                && value.matches('/').count() == 1
+                && is_model_name(value, &['/', ':', '_'])
         }
-        _ => "other",
-    }
-}
-
-/// ログ・`SafeSettings` に残す Claude モデルの分類。既知外の値は `"other"` にする。
-pub fn safe_claude_model(value: &str) -> &'static str {
-    match value.trim() {
-        "claude-opus-5-5" => "claude-opus-5-5",
-        "claude-sonnet-5-5" => "claude-sonnet-5-5",
-        "claude-haiku-5-5" => "claude-haiku-5-5",
-        "claude-fable-5-2" => "claude-fable-5-2",
-        _ => "other",
+        TranscriptionProvider::Custom => false,
+    };
+    if public {
+        value
+    } else {
+        "other"
     }
 }
 
@@ -1203,7 +1301,7 @@ pub enum LogEvent {
         system_audio: bool,
         sources: Vec<Speaker>,
         transcription_provider: TranscriptionProvider,
-        transcription_model: &'static str,
+        transcription_model: SafeModelName,
         language: &'static str,
     },
     RecordingStartFailed {
@@ -1291,7 +1389,7 @@ pub enum LogEvent {
     AiStarted {
         kind: AiTaskKind,
         note_id: SafeNoteId,
-        model: &'static str,
+        model: SafeModelName,
     },
     AiFinished {
         kind: AiTaskKind,
@@ -2026,9 +2124,9 @@ impl LogEvent {
                 );
                 fields.insert(
                     "transcriptionModel".into(),
-                    json!(safe_transcription_model_for(
+                    json!(logged_transcription_model(
                         transcription_provider,
-                        transcription_model
+                        transcription_model.as_str()
                     )),
                 );
                 fields.insert("language".into(), json!(safe_language(language)));
@@ -2201,7 +2299,7 @@ impl LogEvent {
             } => {
                 fields.insert("kind".into(), json!(kind));
                 fields.insert("noteId".into(), json!(note_id.as_str()));
-                fields.insert("model".into(), json!(safe_claude_model(model)));
+                fields.insert("model".into(), json!(logged_claude_model(model.as_str())));
             }
             Self::AiFinished { kind, note_id, ms } | Self::AiCancelled { kind, note_id, ms } => {
                 fields.insert("kind".into(), json!(kind));
@@ -2845,10 +2943,12 @@ fn validate_event_fields(
                 .and_then(|v| serde_json::from_value::<TranscriptionProvider>(v.clone()).ok())
                 .unwrap_or(TranscriptionProvider::OpenAi);
             if let Some(model) = raw.get("transcriptionModel").and_then(Value::as_str) {
-                out.insert(
-                    "transcriptionModel".into(),
-                    Value::String(safe_transcription_model_for(provider, model).into()),
-                );
+                let name = if legacy {
+                    SafeModelName::transcription(None, provider, model)
+                } else {
+                    SafeModelName::from_log(logged_transcription_model(provider, model))
+                };
+                out.insert("transcriptionModel".into(), json!(name.as_str()));
             }
             if let Some(lang) = raw.get("language").and_then(Value::as_str) {
                 out.insert("language".into(), Value::String(safe_language(lang).into()));
@@ -2962,10 +3062,12 @@ fn validate_event_fields(
             copy_typed::<AiTaskKind>(raw, &mut out, "kind");
             copy_note_id(raw, &mut out, "noteId");
             if let Some(model) = raw.get("model").and_then(Value::as_str) {
-                out.insert(
-                    "model".into(),
-                    Value::String(safe_claude_model(model).into()),
-                );
+                let name = if legacy {
+                    SafeModelName::claude(None, model)
+                } else {
+                    SafeModelName::from_log(logged_claude_model(model))
+                };
+                out.insert("model".into(), json!(name.as_str()));
             }
         }
         "ai.finished" | "ai.cancelled" => {
@@ -4415,7 +4517,7 @@ mod tests {
                 system_audio: true,
                 sources: vec![Speaker::Me, Speaker::Them],
                 transcription_provider,
-                transcription_model,
+                transcription_model: SafeModelName::from_log(transcription_model),
                 language: "ja",
             };
 
@@ -4629,7 +4731,7 @@ mod tests {
             LogEvent::AiStarted {
                 kind: AiTaskKind::Enhance,
                 note_id: note_id.clone(),
-                model: "claude-opus-5-5",
+                model: "claude-opus-5-5".into(),
             },
             LogEvent::AiFinished {
                 kind: AiTaskKind::Chat,
@@ -5046,6 +5148,107 @@ mod tests {
         assert_eq!(bundled.len(), expected.len(), "ZIP のログ行数が変わった");
         for (out, raw) in bundled.iter().zip(&expected) {
             assert_eq!(out, raw, "{} のログ行が ZIP で変わった", raw.event);
+        }
+    }
+    fn saved_names(provider: crate::secrets::Provider, ids: &[&str]) -> ModelList {
+        ModelList {
+            provider,
+            base_url: None,
+            models: ids
+                .iter()
+                .map(|id| crate::model_list::ModelEntry {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    // [LOG-009]
+    #[test]
+    fn only_public_names_from_the_saved_list_are_logged() {
+        use crate::secrets::Provider;
+
+        let claude = saved_names(
+            Provider::Anthropic,
+            &["claude-opus-9-9", "corp/secret-model", "ft:claude-x:acme"],
+        );
+        let name = |value| {
+            SafeModelName::claude(Some(&claude), value)
+                .as_str()
+                .to_string()
+        };
+        assert_eq!(name("claude-opus-9-9"), "claude-opus-9-9");
+        assert_eq!(name("claude-typed-by-hand"), "other");
+        assert_eq!(name("corp/secret-model"), "other");
+        assert_eq!(name("ft:claude-x:acme"), "other");
+        assert_eq!(name(" claude-opus-5-6 "), "claude-opus-5-6");
+        assert_eq!(
+            SafeModelName::claude(None, "claude-sonnet-5-6").as_str(),
+            "claude-sonnet-5-6"
+        );
+        assert_eq!(
+            SafeModelName::claude(None, "claude-opus-9-9").as_str(),
+            "other"
+        );
+
+        let openai = saved_names(Provider::OpenAi, &["gpt-transcribe-2", "ft:gpt-x:acme"]);
+        let openrouter = saved_names(Provider::OpenRouter, &["vendor/stt-v2"]);
+        let custom = saved_names(Provider::Custom, &["corp-stt"]);
+        for (list, provider, value, expected) in [
+            (
+                &openai,
+                TranscriptionProvider::OpenAi,
+                "gpt-transcribe-2",
+                "gpt-transcribe-2",
+            ),
+            (
+                &openai,
+                TranscriptionProvider::OpenAi,
+                "ft:gpt-x:acme",
+                "other",
+            ),
+            (&openai, TranscriptionProvider::OpenAi, "gpt-typed", "other"),
+            (
+                &openrouter,
+                TranscriptionProvider::OpenRouter,
+                "vendor/stt-v2",
+                "vendor/stt-v2",
+            ),
+            (
+                &openrouter,
+                TranscriptionProvider::OpenRouter,
+                "vendor/typed",
+                "other",
+            ),
+            (&custom, TranscriptionProvider::Custom, "corp-stt", "other"),
+        ] {
+            assert_eq!(
+                SafeModelName::transcription(Some(list), provider, value).as_str(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    // [LOG-009]
+    #[test]
+    fn exported_lines_check_the_shape_of_model_names() {
+        let model = |raw: &str, legacy: bool| {
+            let fields = json!({ "model": raw });
+            validate_event_fields("ai.started", fields.as_object().unwrap(), legacy)["model"]
+                .clone()
+        };
+        assert_eq!(model("claude-opus-9-9", false), "claude-opus-9-9");
+        assert_eq!(model("claude-opus-9-9", true), "other");
+        assert_eq!(model("claude-opus-5-6", true), "claude-opus-5-6");
+        for raw in [
+            "sk-ant-secret",
+            "corp-secret",
+            "ft:claude-x:acme",
+            "claude-社内",
+        ] {
+            assert_eq!(model(raw, false), "other", "{raw}");
         }
     }
 }

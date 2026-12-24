@@ -1231,7 +1231,7 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
         LogEvent::AiStarted {
             kind: AiTaskKind::Enhance,
             note_id: SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111"),
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-5".into(),
         },
     );
     crate::lifecycle::save_run_state(
