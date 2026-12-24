@@ -866,7 +866,7 @@ const bodiesOf = (file, lines) => {
   return withBodies(file.endsWith(".rs") ? scanRust(text, file) : scanScript(text), text, file).map((found) => found.body);
 };
 
-test("テストの本体: 文字列・テンプレート・正規表現・コメントの中のかっこは数えず、コメント・空白・名前の番号は除く", () => {
+test("テストの本体: 文字列・テンプレート・正規表現・コメントの中のかっこは数えず、コメント・空白・テストの名前は除く", () => {
   const [first, second] = bodiesOf("src/a.test.ts", [
     'it("[NOTE-001] 名前 )", async () => {',
     '  const a = ") } ]"; // ) }',
@@ -878,9 +878,9 @@ test("テストの本体: 文字列・テンプレート・正規表現・コメ
   ]);
   assert.equal(
     first,
-    'it("名前)",async()=>{consta=")}]";constb=`)${"("+`}${1}`}}`;constc=/\\)[)/]\\}/g.test(a)?1/2:(a)/3;constd=value!/2;})',
+    'it(,async()=>{consta=")}]";constb=`)${"("+`}${1}`}}`;constc=/\\)[)/]\\}/g.test(a)?1/2:(a)/3;constd=value!/2;})',
   );
-  assert.equal(second, 'it("次のテスト",()=>{})');
+  assert.equal(second, "it(,()=>{})");
 });
 
 test("テストの本体: JSX の文字の中の引用符とかっこは数えない。it.each は表を含める", () => {
@@ -892,8 +892,8 @@ test("テストの本体: JSX の文字の中の引用符とかっこは数え�
     "});",
     'it.each([["a)", 1]])("[NOTE-002] 表 %s", (name) => {});',
   ]);
-  assert.match(jsx, /^it\("画面",.*constpick=<T,>\(value:T\)=>value;\}\)$/);
-  assert.equal(each, 'it.each([["a)",1]])("表%s",(name)=>{})');
+  assert.match(jsx, /^it\(,.*constpick=<T,>\(value:T\)=>value;\}\)$/);
+  assert.equal(each, 'it.each([["a)",1]])(,(name)=>{})');
 });
 
 test("テストの本体: Rust の raw 文字列・文字・ライフタイム・入れ子のコメントの中のかっこは数えない", () => {
@@ -915,9 +915,9 @@ test("テストの本体: Rust の raw 文字列・文字・ライフタイム�
   ]);
   assert.equal(
     first,
-    "#[test]#[should_panic(expected=\"}\")]fna<'a>()->Result<(),Box<dynError>>{letx:&'astr=r#\"}\"}\"#;lety=['}','\\'','\\u{7d}',b'{'];letz=br\"}\";}",
+    "#[test]#[should_panic(expected=\"}\")]fn<'a>()->Result<(),Box<dynError>>{letx:&'astr=r#\"}\"}\"#;lety=['}','\\'','\\u{7d}',b'{'];letz=br\"}\";}",
   );
-  assert.equal(second, "#[test]fnmachine(sequential1..25=>Desktop);");
+  assert.equal(second, "#[test]fn(sequential1..25=>Desktop);");
 });
 
 test("テストの本体: 改行が CRLF でも同じ本体になる", () => {
@@ -932,4 +932,30 @@ test("テストの本体: 読めないときは null にする", () => {
   assert.deepEqual(bodiesOf("src/a.test.ts", ['it("[NOTE-001] 閉じていない", () => {', '  const a = "x;', "});"]), [null]);
   assert.deepEqual(bodiesOf("src/a.test.ts", ["const sample = `", '  it("[NOTE-001] 文字列の中", () => {});', "`;"]), [null]);
   assert.deepEqual(bodiesOf("crates/a/src/lib.rs", ["#[test]", "fn a() {", '    let x = "', "}"]), [null]);
+});
+
+test("かっこかコードが行の中で閉じていない項目は、その行を示して失敗にする", () => {
+  const problemsOf = (...content) =>
+    checkCoverage({ items: spec(content), tests: [ref(["NOTE-001"])] }).problems.filter((problem) => problem.includes("閉じていません"));
+  const head = "- **NOTE-001** ［単体］ ";
+  for (const text of ["A（注。B。C。D。E。", "A「注。B。C。D。E。", "`a を出す。B。C。D。E。"]) {
+    const problems = problemsOf(`${head}${text}`);
+    assert.equal(problems.length, 1, text);
+    assert.match(problems[0], /^docs\/spec\/note\.md:1 NOTE-001 の行で、/);
+  }
+  assert.match(problemsOf(`${head}A。`, "  B（C。", "  D）。")[0], /^docs\/spec\/note\.md:2 /);
+  assert.deepEqual(problemsOf(`${head}A（B。）「C。」\`（\`。`, "  ```", "  f( \"（\"", "  ```", "  | （注） |"), []);
+});
+
+test("リポジトリを調べるときは、2 つの一覧の行の形の誤りを知らせる", () => {
+  for (const [file, content] of [
+    ["docs/spec/long-items.txt", "NOTE-001 四\n"],
+    ["docs/spec/untested.txt", "NOTE-001 手動\n"],
+  ]) {
+    const { problems } = checkRepository({ root: coveredRepo({ [file]: content }) });
+    assert.ok(
+      problems.some((problem) => problem.startsWith(`${file}:1 行の形が違います`)),
+      problems.join("\n"),
+    );
+  }
 });

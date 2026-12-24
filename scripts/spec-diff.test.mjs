@@ -119,6 +119,108 @@ test("空白・改行・番号の表記だけの変更と、項目の移動は�
   assert.deepEqual(diff.added, []);
 });
 
+test("項目の中の文の順番の入れ替えは「文が変わった」にせず、同じ文の数の違いと、別の番号への文の移動は出す", () => {
+  const base = {
+    ...BASE,
+    "docs/spec/note.md": note(
+      item(1, "題を付ける。空なら「無題」にする。"),
+      "  - 上限は 100 文字",
+      "  - 改行は使えない",
+      item(2, "本文を保存する。失敗したら知らせる。"),
+      item(3, "一覧に出す。"),
+    ),
+  };
+  const reordered = compare(
+    {
+      "docs/spec/note.md": note(
+        item(1, "空なら「無題」にする。題を付ける。"),
+        "  - 改行は使えない",
+        "  - 上限は 100 文字",
+        item(2, "失敗したら知らせる。本文を保存する。"),
+        item(3, "一覧に出す。"),
+      ),
+    },
+    { body: "## 変わった動き\n\nなし（文の順番だけを直した）\n" },
+    base,
+  );
+  assert.deepEqual(reordered.diff.changed, []);
+  assert.deepEqual(reordered.problems, []);
+  assert.deepEqual(compare({ "docs/spec/note.md": spec("題を付ける。題を付ける。") }).diff.changed, ["NOTE-001"]);
+  const moved = compare(
+    { "docs/spec/note.md": spec("題を付ける。失敗したら知らせる。", "本文を保存する。") },
+    {},
+    { ...BASE, "docs/spec/note.md": spec("題を付ける。", "本文を保存する。失敗したら知らせる。") },
+  );
+  assert.deepEqual(moved.diff.changed, ["NOTE-001", "NOTE-002"]);
+});
+
+test("参照先の番号を別の番号にした文は「文が変わった」に出し、番号だけのかっこの追加と削除は出さない", () => {
+  const base = {
+    ...BASE,
+    "docs/spec/note.md": spec("NOTE-002 と同じ形にする。", "[NOTE-001]、NOTE-003 に従う（NOTE-001）。", "NOTE-001〜NOTE-002 を出す。"),
+  };
+  const changedTo = (first, second, third) => compare({ "docs/spec/note.md": spec(first, second, third) }, {}, base).diff.changed;
+  const [first, second, third] = ["NOTE-002 と同じ形にする。", "[NOTE-001]、NOTE-003 に従う（NOTE-001）。", "NOTE-001〜NOTE-002 を出す。"];
+  // 表記（角かっこ、区切りの記号、空白）と、番号だけのかっこの削除と追加
+  assert.deepEqual(changedTo("[NOTE-002] と同じ形にする（NOTE-003）。", "NOTE-001・NOTE-003 に従う。", "NOTE-001 ～ NOTE-002 を出す。"), []);
+  assert.deepEqual(changedTo("NOTE-003 と同じ形にする。", second, third), ["NOTE-001"]);
+  assert.deepEqual(changedTo(first, second.replace("（NOTE-001）", "（NOTE-002）"), third), ["NOTE-002"]);
+  assert.deepEqual(changedTo(first, second, "NOTE-001〜NOTE-003 を出す。"), ["NOTE-003"]);
+  assert.deepEqual(changedTo(first, second, "NOTE-001・NOTE-002 を出す。"), ["NOTE-003"]);
+});
+
+// ---- 消した番号 ----
+
+const removedNote = {
+  "docs/spec/note.md": note(item(1, "題を付ける。"), item(2, "本文を保存する。")),
+  "src/note.test.ts": lines(
+    testCase("[NOTE-001] 題"),
+    testCase("[NOTE-002] 保存", "save();"),
+    testCase("[NOTE-002] 保存に失敗", "fail();"),
+  ),
+  "src/note.ts": "export const note = 2;\n",
+};
+
+test("仕様から消した番号を、前の文と前のテストの場所を添えて出す", () => {
+  const { diff, base } = compare(removedNote);
+  assert.deepEqual(ids(diff.removed), ["NOTE-003"]);
+  assert.match(
+    renderDiff(diff, base),
+    /消した番号は 1 件。[\s\S]*### 仕様から消した番号（1 件）\n\n#### NOTE-003（変更前の場所 `docs\/spec\/note\.md:7`）\n\n- 前: 一覧に出す。\n- 前のテスト: `src\/note\.test\.ts:10`\n/,
+  );
+});
+
+test("番号を付け替えたときは、消した番号の文に、同じ文がある番号を添える", () => {
+  const { diff, base } = compare({ "docs/spec/note.md": note(item(1, "題を付ける。"), item(2, "本文を保存する。"), item(4, "一覧に出す。")) });
+  assert.deepEqual(ids(diff.removed), ["NOTE-003"]);
+  assert.match(renderDiff(diff, base), /- 前: 一覧に出す。（同じ文がある番号: NOTE-004）\n/);
+});
+
+test("本文の節: 消した番号は表に必要で、書いてあれば受け付ける", () => {
+  const gone = (text) => compare(removedNote, { body: text });
+  assert.deepEqual(gone(body(...table("| 一覧を消した | NOTE-003 |"))).problems, []);
+  const none = gone(body("なし（一覧を消した）"));
+  assert.equal(none.problems.length, 1);
+  assert.match(none.problems[0], /消した番号があります: NOTE-003（消した番号。変更前は docs\/spec\/note\.md:7）。表に書いてください$/);
+  assert.match(gone(body(...table("| 題 | NOTE-001 |"))).problems.join("\n"), /次の番号がありません: NOTE-003（消した番号。/);
+});
+
+// ---- テストの名前 ----
+
+test("テストの名前だけの変更は、中身が変わったとみなさない（Rust は関数の名前）", () => {
+  const base = { ...BASE, "crates/a/tests/note.rs": "// [NOTE-002]\n#[test]\nfn saves() {\n    save();\n}\n" };
+  const { diff } = compare(
+    {
+      "docs/spec/note.md": spec("題を 200 文字まで付ける。", "本文を自動で保存する。"),
+      "src/note.test.ts": BASE["src/note.test.ts"].replace("[NOTE-001] 題", "[NOTE-001] 題は 200 文字まで"),
+      "crates/a/tests/note.rs": base["crates/a/tests/note.rs"].replace("fn saves()", "fn saves_automatically()"),
+    },
+    {},
+    base,
+  );
+  assert.deepEqual(ids(diff.textOnly), ["NOTE-001", "NOTE-002"]);
+});
+
 // ---- テストの数 ----
 
 test("結び付いたテストの数が減った番号を出す（削除・skip・番号を外す）", () => {
@@ -278,6 +380,9 @@ test("本文の節: 「なし」は理由の 1 行が必要で、足した番号
   for (const content of [["なし"], ["なし（理由）", "続きの行"]]) {
     assert.match(checkBody(body(...content), ITEMS, []).problems[0], /の形が違います/);
   }
+  assert.deepEqual(checkBody(body("なし（理由）", "", "kiroscribe の説明"), ITEMS, []).problems, [
+    "PR の本文の 9 行目（節「## 変わった動き」）の形が違います。「なし」のときは 1 行だけにし、ほかの文は別の見出しの下に移してください",
+  ]);
   assert.match(
     problemsOf(body("なし（リファクタリング）"))[0],
     /は「なし」ですが、この PR には足した番号か文が変わった番号があります: NOTE-001（docs\/spec\/note\.md:5）。表に書いてください$/,
@@ -368,6 +473,38 @@ test("テストの無い文の一覧には、すべての文が前の仕様に�
   assert.deepEqual(compare(moved, {}, bullets).problems, []);
 });
 
+test("テストの無い文の一覧に、前の仕様にある番号を足せるのは、文をほかの番号に分けて減らした場合だけ", () => {
+  const listed = (note2, fourth, entry = "NOTE-002 単体") =>
+    compare(
+      {
+        "docs/spec/note.md": note(item(1, "題を付ける。"), item(2, note2), ...(fourth ? [item(4, fourth)] : []), item(3, "一覧に出す。")),
+        "docs/spec/long-items.txt": "",
+        "docs/spec/untested.txt": `${entry}\n`,
+        "src/note.test.ts": lines(testCase("[NOTE-003] 一覧", "list();"), testCase("[NOTE-004] 再試行", "retry();")),
+      },
+      {},
+      SPLIT_BASE,
+    ).problems.filter((problem) => problem.startsWith("docs/spec/untested.txt"));
+  const all = "本文を保存する。失敗したら知らせる。再試行する。閉じる前にも保存する。";
+  assert.deepEqual(listed("本文を保存する。失敗したら知らせる。再試行する。", "閉じる前にも保存する。"), []);
+  const refused = (number) =>
+    new RegExp(`^docs/spec/untested\\.txt:1 ${number}（docs/spec/note\\.md:\\d+）は、変更前の仕様にある番号で、.*テストを戻すか足して、この行を消してください`);
+  // 文が同じ、文が増えた、文を消しただけ、ほかの番号に無い文がある
+  for (const [note2, fourth] of [
+    [all],
+    [`${all}外からも保存する。`],
+    ["本文を保存する。失敗したら知らせる。再試行する。"],
+    ["本文を保存する。失敗したら知らせる。再試行する。", "閉じた後にも保存する。"],
+    ["本文を保存する。失敗したら知らせる。閉じた後にも保存する。", "再試行する。閉じる前にも保存する。"],
+  ]) {
+    const problems = listed(note2, fourth);
+    assert.equal(problems.length, 1, note2);
+    assert.match(problems[0], refused("NOTE-002"));
+  }
+  // 文を変えずにテストを消した番号
+  assert.match(listed(all, undefined, "NOTE-001 単体")[0], refused("NOTE-001"));
+});
+
 test("文の多い項目の一覧に、番号を足すことと数を増やすことはできない", () => {
   const added = compare({ "docs/spec/long-items.txt": "NOTE-001 4\nNOTE-002 6\n" }, {}, SPLIT_BASE);
   assert.deepEqual(added.problems, [
@@ -432,6 +569,37 @@ test("コマンドは、比べる先が無いときと本文のファイルが�
   });
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /git merge-base origin\/none HEAD が失敗しました/);
+});
+
+test("コマンドは、環境変数 PR_AUTHOR と PR_BASE で対象外の PR を見分ける", () => {
+  const root = repo({ "src/note.ts": "export const note = 2;\n" });
+  assert.equal(cli(root, [], { PR_BODY: "" }).status, 1);
+  for (const [env, note] of [
+    [{ PR_AUTHOR: "dependabot[bot]" }, /dependabot.*は対象外/],
+    [{ PR_BASE: "main" }, /main への PR.*は対象外/],
+  ]) {
+    const result = cli(root, [], { PR_BODY: "", ...env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, note);
+  }
+});
+
+test("比べる先のブランチが先に進んでいても、分かれた後のブランチの変更だけを比べる", () => {
+  const root = repo();
+  const git = (...args) =>
+    execFileSync("git", ["-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], {
+      stdio: "pipe",
+    });
+  git("branch", "target");
+  git("checkout", "--quiet", "target");
+  write(root, { "docs/spec/note.md": spec("題を付ける。", "本文を自動で保存する。"), "src/note.ts": "export const note = 3;\n" });
+  git("commit", "--quiet", "-am", "advance");
+  git("checkout", "--quiet", "-b", "feature", "HEAD~1");
+  write(root, { "docs/spec/note.md": spec("題を 200 文字まで付ける。") });
+  git("commit", "--quiet", "-am", "feature");
+
+  const { diff } = compareRepository({ root, base: "target" });
+  assert.deepEqual(diff.changed, ["NOTE-001"]);
 });
 
 test("Summary の上限の大きさを超えるときは、行の区切りで打ち切り、手元のコマンドを案内する", () => {

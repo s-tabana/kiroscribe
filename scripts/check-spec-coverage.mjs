@@ -14,6 +14,7 @@
 // - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
 // - 仕様一覧のすべての行が、項目（続きの行を含む）、見出し、ファイルの先頭の紹介の段落、見出し「説明」の節のどれかであること
 // - 1 つの項目の文が 3 文までであること。4 文以上の項目は、一覧（docs/spec/long-items.txt）に番号と文の数が載っていること
+// - 項目の行と続きの行（コードブロックを除く）で、かっこ（）・かぎかっこ「」・コード（`…`）が行の中で閉じていること
 //
 // テストは、名前（Rust は直前のコメント）に「[NOTE-001]」と書いて項目に結び付ける。
 // 中の ID が見本のテスト（check-spec-coverage.test.mjs・spec-diff.test.mjs）は読まない。
@@ -177,7 +178,7 @@ function parseItem(file, raw, line, prefix, problems) {
 
 /**
  * 文を「。」で区切る。かっこ（）・かぎかっこ「」・コード（`…`）の中の「。」では区切らない。
- * 返すのは { sentences, closed }。closed は「。」で終わる文の数。
+ * 返すのは { sentences, closed }。closed は「。」で終わる文の数。かっこかコードが閉じていないときは、open: true も返す。
  */
 export function splitSentences(text) {
   const sentences = [];
@@ -198,7 +199,7 @@ export function splitSentences(text) {
   const closed = sentences.length;
   const rest = text.slice(from).trim();
   if (rest) sentences.push(rest);
-  return { sentences, closed };
+  return { sentences, closed, ...((code || depth > 0) && { open: true }) };
 }
 
 const BULLET = /^\s*(?:[-*+]|\d+\.)\s+/;
@@ -228,6 +229,23 @@ export function itemSentences(item) {
     }
   });
   return { sentences, count };
+}
+
+/** 項目の行と続きの行のうち、かっこかコードが閉じていない行。コードブロックの中は読まない */
+function unclosedLines(item) {
+  let fence = null;
+  return [{ text: item.text, line: item.line }, ...item.body].filter(({ text }) => {
+    const marker = /^\s*(```|~~~)/.exec(text)?.[1];
+    if (fence) {
+      if (marker === fence) fence = null;
+      return false;
+    }
+    if (marker && !text.trim().slice(marker.length).includes(marker)) {
+      fence = marker;
+      return false;
+    }
+    return splitSentences(text).open === true;
+  });
 }
 
 /** ファイルをまたいだ ID の重複を調べ、ID → 項目の Map にまとめる */
@@ -355,31 +373,32 @@ export function scanScript(text) {
 
 const compact = (text) => text.replace(/\s+/g, "");
 
-/** Rust のテストの本体（属性から関数の閉じかっこか `;` まで）。読めなければ null */
+/** Rust のテストの本体（属性から関数の閉じかっこか `;` まで。関数の名前は除く）。読めなければ null */
 function rustBody(text, test, lexed, lineStarts) {
   let first = test.line - 1;
   const lineAt = (index) => text.slice(lineStarts[index], lineStarts[index + 1] ?? text.length).trim();
   while (first > 0 && /^(?:#\[|\/\/)/.test(lineAt(first - 1))) first -= 1;
   const end = itemEnd(text, lineStarts[test.line - 1], lexed);
   if (end === -1) return null;
-  return compact(withoutComments(text, lineStarts[first], end + 1, lexed.comments));
+  const keyword = /\bfn\s+/.exec(text.slice(lineStarts[test.line - 1]));
+  const from = lineStarts[test.line - 1] + keyword.index + keyword[0].length;
+  return compact(
+    withoutComments(text, lineStarts[first], from, lexed.comments) +
+      withoutComments(text, from + test.name.length, end + 1, lexed.comments),
+  );
 }
 
-/** JavaScript・TypeScript のテストの本体（`it(` から閉じかっこまで。名前の中の ID は除く）。読めなければ null */
+/** JavaScript・TypeScript のテストの本体（`it(` から閉じかっこまで。名前の文字列は除く）。読めなければ null */
 function scriptBody(text, test, { pairs, comments }) {
   const end = pairs.get(test.paren);
   // 閉じかっこの後が文の区切りでなければ、かっこの対応を読み誤っている
   if (end === undefined || !/^[ \t]*(?:$|[\r\n;,.)\]}]|\/[/*])/.test(text.slice(end + 1, end + 80))) return null;
   const [from, to] = test.nameRange;
-  return compact(
-    withoutComments(text, test.at, from, comments) +
-      text.slice(from, to).replace(ID_IN_BRACKETS, "") +
-      withoutComments(text, to, end + 1, comments),
-  );
+  return compact(withoutComments(text, test.at, from, comments) + withoutComments(text, to, end + 1, comments));
 }
 
 /**
- * テストに本体（body）を付ける。body は、コメント・空白・改行・名前の中の ID を除いた文字列で、読めなければ null。
+ * テストに本体（body）を付ける。body は、コメント・空白・改行・テストの名前（Rust は関数の名前）を除いた文字列で、読めなければ null。
  * tests は、同じ text を scanRust・scanScript に渡して得たもの。
  */
 export function withBodies(tests, text, file) {
@@ -597,6 +616,12 @@ export function checkCoverage({
     }
   }
   for (const item of items.values()) {
+    for (const { line } of unclosedLines(item)) {
+      problems.push(
+        `${item.file}:${line} ${item.id} の行で、かっこ（）・かぎかっこ「」かコード（\`…\`）が閉じていません。` +
+          "行の中で閉じてください（閉じていない行は、文の数を正しく数えられません）",
+      );
+    }
     const { count } = itemSentences(item);
     const listed = listedLong.get(item.id);
     const place = `${item.file}:${item.line}`;

@@ -9,12 +9,14 @@
 // 一覧にするもの（失敗にはしない。ジョブの Summary とログに出す）:
 // - 文が変わったのに、結び付いたテストの中身が 1 つも変わっていない番号
 // - 結び付いたテストの数が減った番号
+// - 仕様から消した番号（前の文と、前のテストの場所）
 // - 「説明」の節と紹介の段落に増えた文
 // - 足した番号と文が変わった番号の、文とテストの場所
 //
 // 失敗にするもの:
-// - PR の本文の節「## 変わった動き」が、足した番号と文が変わった番号に合わない（本文は --body か環境変数 PR_BODY で渡す）
+// - PR の本文の節「## 変わった動き」が、足した番号、文が変わった番号、消した番号に合わない（本文は --body か環境変数 PR_BODY で渡す）
 // - テストの無い文の一覧に、前の仕様に無い文を持つ番号を足した
+// - テストの無い文の一覧に、前の仕様にある番号を、文をほかの番号に分けて減らさずに足した
 // - 文の多い項目の一覧に、番号を足したか、数を増やした
 //
 // 環境変数 PR_AUTHOR（PR の作成者）と PR_BASE（取り込み先のブランチ）で、対象外の PR を見分ける。
@@ -133,15 +135,50 @@ function changes(root, base) {
 
 // ---- 文の比べ方 ----
 
-const ID_LIST = /\[?[A-Z]{3,4}-\d{3}\]?(?:\s*[・、,〜～]\s*\[?[A-Z]{3,4}-\d{3}\]?)*/g;
+const ID_PART = String.raw`\[?[A-Z]{3,4}-\d{3}\]?`;
+const ID_LIST = String.raw`${ID_PART}(?:\s*[・、,〜～]\s*${ID_PART})*`;
+const ID_LISTS = new RegExp(ID_LIST, "g");
+const ID_ONLY_PARENS = new RegExp(String.raw`[（(]\s*(${ID_LIST})\s*[）)]`, "g");
 
-/** 空白・改行・番号の表記の違いを除いた形 */
-const normalize = (text) =>
-  text
-    .replace(ID_LIST, "§")
-    .replace(/[（(]\s*§\s*[）)]/g, "")
-    .replace(/\s+/g, "");
-const sentenceKey = (text) => normalize(text).replace(/。$/, "");
+/** 番号の並びの表記（角かっこ・区切りの記号・空白）をそろえる。番号と、並び（・）と範囲（〜）の違いは残す */
+const unifyIds = (list) => list.replace(/[[\]\s]/g, "").replace(/[、,]/g, "・").replace(/～/g, "〜");
+
+/** 文を比べる形にする。text は空白・番号の表記の違いと番号だけのかっこを除いた文、refs は除いたかっこの中の番号 */
+function shape(sentence) {
+  const refs = [];
+  const text = sentence
+    .replace(ID_ONLY_PARENS, (_, list) => {
+      refs.push(unifyIds(list));
+      return "";
+    })
+    .replace(ID_LISTS, unifyIds)
+    .replace(/\s+/g, "")
+    .replace(/。$/, "");
+  return { text, refs };
+}
+
+const isSubsequence = (part, whole) => {
+  let at = 0;
+  for (const value of whole) if (value === part[at]) at += 1;
+  return at === part.length;
+};
+
+/** 同じ文か。番号だけのかっこの追加と削除は同じとみなし、かっこの中の番号を別の番号にしたものは違うとみなす */
+const sameSentence = (a, b) => a.text === b.text && (isSubsequence(a.refs, b.refs) || isSubsequence(b.refs, a.refs));
+
+/** from の文のうち、against の文と 1 対 1 で対応しないもの。順番は比べず、同じ文の数は比べる */
+function unmatched(from, against) {
+  const rest = [...against];
+  const take = (items, same) =>
+    items.filter((item) => {
+      const at = rest.findIndex((other) => same(item, other));
+      if (at >= 0) rest.splice(at, 1);
+      return at < 0;
+    });
+  // かっこまで同じ文を、先に対応させる
+  const left = take(from, (a, b) => a.text === b.text && a.refs.join() === b.refs.join());
+  return take(left, sameSentence);
+}
 
 const SEPARATE_LINE = /^\s*(?:[-*+]\s|\d+\.\s|\||```|~~~)/;
 
@@ -174,7 +211,41 @@ function units(lines) {
 }
 
 const itemLines = (item) => [{ text: item.text, line: item.line }, ...item.body].map((line) => ({ ...line, file: item.file }));
-const itemKey = (item) => normalize(itemLines(item).map((line) => line.text.trim()).join(""));
+
+const TABLE_LINE = /^\s*\|/;
+
+/** 項目の文を比べる形の並び。表の行は 1 行ずつ、ほかは「。」で区切る。番号だけのかっこだけの部分は、前の文に数える */
+function itemShapes(item) {
+  const lines = itemLines(item);
+  const rows = lines.filter(({ text }) => TABLE_LINE.test(text)).map(({ text }) => text);
+  const sentences = units(lines.filter(({ text }) => !TABLE_LINE.test(text))).flatMap(({ text }) => splitSentences(text).sentences);
+  const shapes = [];
+  for (const next of [...sentences, ...rows].map(shape)) {
+    if (!next.text && shapes.length > 0) shapes.at(-1).refs.push(...next.refs);
+    else shapes.push(next);
+  }
+  return shapes;
+}
+
+/** 前の項目に無く、後の項目にある文（前の項目が無ければ、すべての文） */
+const addedShapes = (before, after) => unmatched(itemShapes(after), before ? itemShapes(before) : []);
+
+const isItemChanged = (before, after) => addedShapes(before, after).length > 0 || addedShapes(after, before).length > 0;
+
+/** 文の形を text で引けるようにする */
+function poolOf(sentences) {
+  const pool = new Map();
+  for (const next of sentences.map(shape)) {
+    if (!pool.has(next.text)) pool.set(next.text, []);
+    pool.get(next.text).push(next);
+  }
+  return pool;
+}
+
+const inPool = (pool, sentence) => {
+  const next = shape(sentence);
+  return (pool.get(next.text) ?? []).some((other) => sameSentence(next, other));
+};
 
 /** 前の仕様にある文の形（行の全体と、「。」で区切った文の両方） */
 function sentencePool(state) {
@@ -182,7 +253,7 @@ function sentencePool(state) {
     ...[...state.items.values()].flatMap((item) => units(itemLines(item))),
     ...state.parsed.flatMap((file) => units([...file.prose, ...file.outside])),
   ];
-  return new Set(all.flatMap(({ text }) => [text, ...splitSentences(text).sentences]).map(sentenceKey));
+  return poolOf(all.flatMap(({ text }) => [text, ...splitSentences(text).sentences]));
 }
 
 // ---- 比べる ----
@@ -205,7 +276,7 @@ export function diffStates(before, after) {
   const bodies = new Set(before.tests.map((test) => test.body).filter((body) => body !== null));
   const ids = [...after.items.keys()].sort();
   const added = ids.filter((id) => !before.items.has(id));
-  const changed = ids.filter((id) => before.items.has(id) && itemKey(before.items.get(id)) !== itemKey(after.items.get(id)));
+  const changed = ids.filter((id) => before.items.has(id) && isItemChanged(before.items.get(id), after.items.get(id)));
   const entry = (id) => ({
     id,
     added: !before.items.has(id),
@@ -219,7 +290,7 @@ export function diffStates(before, after) {
   const testsChanged = ({ beforeTests: old, afterTests: now }) =>
     !old.some((test) => test.body === null) && now.some((test) => test.body !== null && !bodies.has(test.body));
 
-  const proseBefore = new Set(before.parsed.flatMap((file) => units(file.prose)).map(({ text }) => sentenceKey(text)));
+  const proseBefore = poolOf(before.parsed.flatMap((file) => units(file.prose)).map(({ text }) => text));
   const touched = [...added, ...changed].sort().map(entry);
   const unreadable = new Map();
   for (const { beforeTests: old, afterTests: now } of touched) {
@@ -229,18 +300,47 @@ export function diffStates(before, after) {
       }
     }
   }
+  // 消した番号の文が、足した番号か文が変わった番号に現れるときは、その番号を添える（番号の付け替え）
+  const moved = touched.map(({ id, before: old, after: now }) => ({ id, pool: poolOf(addedShapes(old, now).map(({ text }) => text)) }));
+  const removed = [...before.items.keys()]
+    .filter((id) => !after.items.has(id))
+    .sort()
+    .map((id) => ({
+      id,
+      before: before.items.get(id),
+      beforeTests: beforeTests.get(id) ?? [],
+      sentences: sentencesOf(before.items.get(id)).map((text) => ({
+        text,
+        movedTo: moved
+          .filter(({ pool }) => splitSentences(text).sentences.some((sentence) => pool.has(shape(sentence).text)))
+          .map((entry) => entry.id),
+      })),
+    }));
   return {
     added,
     changed,
+    removed,
     textOnly: changed.map(entry).filter((item) => !testsChanged(item)),
     fewerTests: ids
       .filter((id) => before.items.has(id))
       .map(entry)
       .filter((item) => item.afterTests.length < item.beforeTests.length),
-    newProse: after.parsed.flatMap((file) => units(file.prose)).filter(({ text }) => !proseBefore.has(sentenceKey(text))),
+    newProse: after.parsed.flatMap((file) => units(file.prose)).filter(({ text }) => !inPool(proseBefore, text)),
     touched,
     unreadable: [...unreadable.values()],
   };
+}
+
+/** その番号の文が分かれて減ったか。残った文は前からあり、減った文はすべて、ほかの番号に増えた文にある */
+function isSplit(before, after, id) {
+  const old = before.items.get(id);
+  const now = after.items.get(id);
+  const dropped = addedShapes(now, old);
+  if (dropped.length === 0 || addedShapes(old, now).length > 0) return false;
+  const elsewhere = [...after.items.values()]
+    .filter((item) => item.id !== id)
+    .flatMap((item) => addedShapes(before.items.get(item.id), item));
+  return unmatched(dropped, elsewhere).length === 0;
 }
 
 /** 2 つの一覧に足した番号の問題 */
@@ -265,9 +365,18 @@ export function listProblems(before, after) {
     for (const { id, kind, line } of after.untested) {
       const item = after.items.get(id);
       if (old.has(`${id} ${kind}`) || !item) continue;
+      if (before.items.has(id)) {
+        if (!isSplit(before, after, id)) {
+          problems.push(
+            `${UNTESTED_FILE}:${line} ${id}（${item.file}:${item.line}）は、変更前の仕様にある番号で、文をほかの番号に分けて減らしていません。` +
+              "テストを戻すか足して、この行を消してください（変更前からある番号を一覧に足せるのは、文の一部をほかの番号に分けた場合だけです）",
+          );
+        }
+        continue;
+      }
       const fresh = units(itemLines(item))
         .flatMap(({ text }) => splitSentences(text).sentences)
-        .filter((sentence) => !pool.has(sentenceKey(sentence)));
+        .filter((sentence) => !inPool(pool, sentence));
       if (fresh.length > 0) {
         problems.push(
           `${UNTESTED_FILE}:${line} ${id} の文「${fresh[0].slice(0, 60)}」（${item.file}:${item.line}）は、変更前の仕様にありません。` +
@@ -306,16 +415,25 @@ const cells = (row) =>
     .map((cell) => cell.trim());
 
 /**
- * PR の本文の節を確かめる。items は後の仕様の項目、touched は足した番号と文が変わった番号の一覧。
+ * PR の本文の節を確かめる。items は後の仕様の項目、touched は足した番号と文が変わった番号の一覧、removed は消した番号の一覧。
  * 返すのは { problems, none }。none は「なし」の理由（表を書いたときと、問題があるときは null）。
  */
-export function checkBody(body, items, touched) {
+export function checkBody(body, items, touched, removed = []) {
   const problems = [];
   const result = { problems, none: null };
   const where = (line) => `PR の本文の ${line} 行目（節「${HEADING}」）`;
   const form = `「${COLUMNS.join("」と「")}」の 2 列の表か、「なし（理由）」の 1 行を書いてください`;
-  const listOf = (ids) => ids.map((id) => `${id}（${items.get(id).file}:${items.get(id).line}）`).join("、");
-  const required = touched.map(({ id }) => id);
+  const gone = new Map(removed.map(({ id, before }) => [id, before]));
+  const listOf = (ids) =>
+    ids
+      .map((id) =>
+        gone.has(id)
+          ? `${id}（消した番号。変更前は ${gone.get(id).file}:${gone.get(id).line}）`
+          : `${id}（${items.get(id).file}:${items.get(id).line}）`,
+      )
+      .join("、");
+  const required = [...touched.map(({ id }) => id), ...gone.keys()];
+  const requiredKinds = gone.size > 0 ? "足した番号、文が変わった番号か、消した番号" : "足した番号か文が変わった番号";
 
   const lines = sectionLines(body);
   if (!lines || lines.length === 0) {
@@ -326,11 +444,13 @@ export function checkBody(body, items, touched) {
   if (!lines[0].text.startsWith("|")) {
     const match = /^なし(?:\s*（(.+)）|\s*\((.+)\)|\s*[。、:：]\s*(.+?)|\s+(.+?))。?$/.exec(lines[0].text);
     const reason = match?.slice(1).find(Boolean)?.trim();
-    if (lines.length > 1 || !reason) {
+    if (!reason) {
       problems.push(`${where(lines[0].line)}の形が違います。${form}`);
+    } else if (lines.length > 1) {
+      problems.push(`${where(lines[1].line)}の形が違います。「なし」のときは 1 行だけにし、ほかの文は別の見出しの下に移してください`);
     } else if (required.length > 0) {
       problems.push(
-        `${where(lines[0].line)}は「なし」ですが、この PR には足した番号か文が変わった番号があります: ${listOf(required)}。表に書いてください`,
+        `${where(lines[0].line)}は「なし」ですが、この PR には${requiredKinds}があります: ${listOf(required)}。表に書いてください`,
       );
     } else {
       result.none = reason;
@@ -352,10 +472,11 @@ export function checkBody(body, items, touched) {
     }
     const ids = row[1].match(ID) ?? [];
     if (ids.length === 0) {
-      problems.push(`${where(line)}の「${COLUMNS[1]}」の欄に番号がありません。足した番号か文が変わった番号を書いてください`);
+      problems.push(`${where(line)}の「${COLUMNS[1]}」の欄に番号がありません。${requiredKinds}を書いてください`);
     }
     for (const id of ids) {
       listed.add(id);
+      if (gone.has(id)) continue;
       if (!items.has(id)) {
         problems.push(`${where(line)}の ${id} は ${SPEC_DIR}/ にありません。番号を直してください`);
       } else if (!required.includes(id)) {
@@ -382,15 +503,16 @@ const testList = (tests, item) =>
     : `ありません${item?.kinds.includes("手動") ? "（手動。実機チェックリストで確かめる項目）" : ""}`;
 const sentencesOf = (item) => units(itemLines(item)).map(({ text }) => text);
 
-/** 前後の文。どちらかが 4 文以上のときは、違う文だけにする（並べ替えだけのときは全部） */
+/** 前後の文。どちらかが 4 文以上のときは、違う文だけにする（違う文を取り出せないときは全部） */
 function beforeAfter(before, after) {
   const old = sentencesOf(before);
   const now = sentencesOf(after);
   if (old.length <= 3 && now.length <= 3) return { old, now };
-  const differing = (from, against) => {
-    const keys = new Set(against.map(sentenceKey));
-    return from.filter((text) => !keys.has(sentenceKey(text)));
-  };
+  const differing = (from, against) =>
+    unmatched(
+      from.map((source) => ({ ...shape(source), source })),
+      against.map(shape),
+    ).map(({ source }) => source);
   const diff = { old: differing(old, now), now: differing(now, old) };
   return diff.old.length + diff.now.length > 0 ? diff : { old, now };
 }
@@ -405,7 +527,7 @@ export function renderDiff(diff, base, notes = []) {
   return [
     "## 仕様とテストの差分",
     "",
-    `比べる先は \`${base.slice(0, 8)}\`。足した番号は ${diff.added.length} 件、文が変わった番号は ${diff.changed.length} 件。`,
+    `比べる先は \`${base.slice(0, 8)}\`。足した番号は ${diff.added.length} 件、文が変わった番号は ${diff.changed.length} 件。消した番号は ${diff.removed.length} 件。`,
     ...notes.flatMap((note) => ["", escapeMarkdown(note)]),
     "",
     ...section("文が変わり、テストの中身が変わっていない番号", diff.textOnly, ({ id, before, after, afterTests }) => {
@@ -421,6 +543,16 @@ export function renderDiff(diff, base, notes = []) {
     }),
     ...section("結び付いたテストの数が減った番号", diff.fewerTests, ({ id, after, beforeTests, afterTests }) => [
       `- ${id} ${place(after)}: ${beforeTests.length} 件から ${afterTests.length} 件。前は ${testList(beforeTests)}。後は ${testList(afterTests, after)}`,
+    ]),
+    ...section("仕様から消した番号", diff.removed, ({ id, before, beforeTests, sentences }) => [
+      `#### ${id}（変更前の場所 ${place(before)}）`,
+      "",
+      ...sentences.map(
+        ({ text, movedTo }) =>
+          `- 前: ${escapeMarkdown(text)}${movedTo.length > 0 ? `（同じ文がある番号: ${movedTo.join("、")}）` : ""}`,
+      ),
+      `- 前のテスト: ${testList(beforeTests, before)}`,
+      "",
     ]),
     ...section("「説明」の節と紹介の段落に増えた文", diff.newProse, (sentence) => [
       `- ${place(sentence)} ${escapeMarkdown(sentence.text)}`,
@@ -473,7 +605,7 @@ export function compareRepository({ root = ".", base: ref, body, author, target 
   } else {
     const changed = changes(root, base);
     if (changed.product || changed.spec) {
-      const checked = checkBody(body, after.items, diff.touched);
+      const checked = checkBody(body, after.items, diff.touched, diff.removed);
       problems.push(...checked.problems);
       if (checked.none) notes.push(`変わった動きは「なし」。理由: ${checked.none}`);
     } else {
