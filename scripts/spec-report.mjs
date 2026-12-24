@@ -22,11 +22,11 @@ import {
   scanTests,
 } from "./check-spec-coverage.mjs";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
+import { SUMMARY_LIMIT, escapeMarkdown } from "./lib/markdown.mjs";
 
 const USAGE = "node scripts/spec-report.mjs [--root <リポジトリのルート>] [--out <HTML の出力先>]";
 
-/** ジョブの Summary の、1 つのステップが書ける大きさの上限（バイト） */
-export const SUMMARY_LIMIT = 1024 * 1024;
+export { SUMMARY_LIMIT };
 
 const TITLE = "仕様と確かめ方の対応";
 const HTML_NAME = "spec-report.html";
@@ -97,12 +97,7 @@ export function readReport(root) {
   const areas = areaList(names, read);
   const { items } = collectSpec(areas.map(({ file }) => parseSpecFile(file, read(file))));
   for (const item of items.values()) {
-    // 項目の行の後は、次の字下げしていない行（次の項目か見出し）の手前までが項目の文の続き
-    const lines = linesOf(item.file);
-    item.paragraphs = [item.text];
-    for (let i = item.line; i < lines.length && !/^\S/.test(lines[i]); i += 1) {
-      if (lines[i].trim()) item.paragraphs.push(lines[i].trim());
-    }
+    item.paragraphs = [item.text, ...item.body.map((line) => line.text.trim())];
     item.tests = [];
     item.sections = [];
   }
@@ -310,13 +305,6 @@ ${areas.map((area) => `<details class="area"><summary>${escapeHtml(area.name)}�
 }
 
 // ---- Markdown（ジョブの Summary） ----
-
-const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "@": "&#64;" };
-/** 表の 1 つのセルに、記号をそのまま表示する文として書く */
-const escapeMarkdown = (text) =>
-  String(text)
-    .replace(/[\r\n]+/g, " ")
-    .replace(/[\\`*_~$[\]|]|[&<>@]/g, (char) => ENTITIES[char] ?? `\\${char}`);
 
 const markdownText = (text) =>
   inline(text, {
