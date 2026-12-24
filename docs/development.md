@@ -63,7 +63,7 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 | `scripts/stage-meeting-bundle.mjs` | ビルドした Native Messaging のホストを、インストーラに入れるための `src-tauri/resources/meeting/` へ写す | `tauri build` の前処理（`tauri.conf.json` の `beforeBuildCommand`） |
 | `scripts/update_signature.py` | 更新のファイルに ML-DSA-65 の署名を付け、`latest.json` の署名を確かめる。openssl 3.5 以上が要る | `release.yml`、E2E の更新のテスト |
 | `scripts/verify-published-release.mjs` | 公開した直後のリリースを、アプリと同じ取得先からたどって確かめる | `release.yml`（公開の直後） |
-| `scripts/verify-update-signature.mjs` | 更新の署名（`.sig`）が、アプリに埋め込む公開鍵と 1 つ前のリリースの公開鍵で検証できるかを確かめる | `release.yml`（公開の前） |
+| `scripts/verify-update-signature.mjs` | 更新の署名（`.sig`）が、指定した 1 つの `tauri.conf.json` の公開鍵で検証できるかを確かめる | `release.yml`（公開の前。今の公開鍵と 1 つ前のリリースの公開鍵で、2 回呼ぶ） |
 | `e2e/check-release-binary.mjs` | 配布するビルドに、E2E テスト用の差し替えが入っていないことを確かめる | `ci.yml`・`release.yml` |
 
 ## Rust の変異テスト

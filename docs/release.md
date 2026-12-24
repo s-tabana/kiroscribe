@@ -14,6 +14,10 @@ Kiroscribe のリリースを出す人のための説明です。ビルドとテ
    node scripts/check-version.mjs    # そろっていればバージョンが表示される
    ```
 
+   版を上げて `package-lock.json` を合わせるときは、`npm install --package-lock-only` を使います。
+   依存関係を入れるときは、手元でも CI とリリースのワークフローでも `npm ci` を使います。
+   `npm ci` は `package-lock.json` のとおりに入れ、`package.json` と合わなければ失敗します。lock ファイルは書き換えません。
+
    拡張機能の中身も変えたときは、同じ変更で署名し直します。
    鍵の用意と順は、[development.md の「Zen の署名」](development.md#zen-の署名)です。
    署名は CI では行いません。
@@ -56,10 +60,6 @@ Kiroscribe のリリースを出す人のための説明です。ビルドとテ
    節の後で始めたコードブロックやコメントの閉じ忘れは検査しません。
 
    公開する文は、版を変更する PR の「リリースノートの確認」の Summary で確認します。
-   CI とリリースのワークフローは `npm ci` で依存関係をインストールします。
-   `npm ci` は `package-lock.json` のとおりに入れ、`package.json` と合わなければ失敗します。lock ファイルは書き換えません。
-   版を上げて lock ファイルを合わせるときは、手順 1 の `npm install --package-lock-only` を使います。
-   手元では `npm install` で依存関係をインストールします。
    PR 番号を指定し、次のコマンドで同じ文を確認できます。
 
    ```sh
