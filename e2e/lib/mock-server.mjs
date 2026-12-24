@@ -241,6 +241,8 @@ export class MockServer {
   constructor() {
     /** 受け取ったリクエスト（古い順） */
     this.requests = [];
+    /** モデルの一覧の応答を、この Promise が終わるまで返さない（null ならすぐに返す） */
+    this.modelsHold = null;
 
     this.openai = {
       /** 受け付ける API キー（`Authorization: Bearer ...`）。違えば 401 を返す */
@@ -378,8 +380,12 @@ export class MockServer {
     const route = `${req.method} ${url.pathname}`;
     if (route === "POST /openai/v1/audio/transcriptions") return this.#transcription(record, res);
     if (route === "POST /anthropic/v1/messages") return this.#message(record, res);
-    if (route === "GET /openai/v1/models") return this.#openaiModels(record, res);
-    if (route === "GET /anthropic/v1/models") return this.#anthropicModels(record, res);
+    if (route === "GET /openai/v1/models" || route === "GET /anthropic/v1/models") {
+      if (this.modelsHold) await this.modelsHold;
+      return url.pathname.startsWith("/openai/")
+        ? this.#openaiModels(record, res)
+        : this.#anthropicModels(record, res);
+    }
     if (route === `GET /github-raw/${REPOSITORY}/main/docs/guide.md`) {
       return this.github.guide === null
         ? sendText(res, 503, "Service Unavailable")

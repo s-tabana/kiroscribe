@@ -349,7 +349,6 @@ mod tests {
     }
 
     /// 環境変数を先に使い、なければ引数を使う（アプリ内更新のあと、インストーラが引数だけを引き継いで起動し直すため）。
-    /// [UPD-018]
     #[test]
     fn the_work_directory_comes_from_the_environment_or_the_arguments() {
         let work = if cfg!(windows) {

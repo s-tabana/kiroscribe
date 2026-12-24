@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "chrono",
  "kiroscribe-core",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-core"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "chrono",
  "cpal",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "kiroscribe-meeting-host"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "base64 0.23.1",
  "chrono",
