@@ -68,22 +68,24 @@ describe("SettingsDialog", () => {
     expect(await screen.findByText("設定を保存しました")).toBeInTheDocument();
   });
 
-  it("[SET-009] AI のモデルを 4 つの中から選んで保存できる", async () => {
+  it("[SET-009] 接続先の一覧がないときは、アプリの 6 つのモデルから選んで保存できる", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
 
     const select = await screen.findByLabelText("Claude のモデル");
-    expect(select).toHaveValue("claude-opus-5-5");
+    expect(select).toHaveValue("claude-opus-5-6");
     const options = within(select).getAllByRole("option") as HTMLOptionElement[];
     expect(options.map((option) => [option.value, option.textContent])).toEqual([
-      ["claude-opus-5-5", "Claude Opus 5.5（標準）"],
-      ["claude-sonnet-5-5", "Claude Sonnet 5.5（速くて安い）"],
+      ["claude-opus-5-6", "Claude Opus 5.6（標準）"],
+      ["claude-sonnet-5-6", "Claude Sonnet 5.6（速くて安い）"],
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
       ["claude-haiku-5-5", "Claude Haiku 5.5（最も速くて安い）"],
       ["claude-fable-5-2", "Claude Fable 5.2（最も高性能・高価）"],
     ]);
 
     // 値が入っていても、ほかのモデルを選べる
-    for (const model of ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]) {
+    for (const model of ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"]) {
       await user.selectOptions(select, model);
       await user.click(screen.getByRole("button", { name: "設定を保存" }));
       await waitFor(async () => expect((await backend.getSettings()).claudeModel).toBe(model));
@@ -106,16 +108,16 @@ describe("SettingsDialog", () => {
     await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-transcribe"));
   });
 
-  it("[SET-008][SET-009] 一覧にない Claude のモデルは残し、文字起こしの知らない名前は gpt-transcribe にする", async () => {
+  it("[SET-008][SET-009] 一覧にない Claude のモデルは残し、終了の予定日がある文字起こしの名前は gpt-transcribe にする", async () => {
     const user = userEvent.setup();
-    const { backend, saveSettings } = setup({ claudeModel: "claude-opus-4-8", transcriptionModel: "my-transcriber" });
+    const { backend, saveSettings } = setup({ claudeModel: "claude-opus-4-8", transcriptionModel: "whisper-1" });
 
     const claude = await screen.findByLabelText("Claude のモデル");
     expect(claude).toHaveValue("claude-opus-4-8");
     const options = within(claude).getAllByRole("option") as HTMLOptionElement[];
-    expect(options).toHaveLength(5);
-    expect(options[4]).toHaveValue("claude-opus-4-8");
-    expect(options[4]).toHaveTextContent("claude-opus-4-8");
+    expect(options).toHaveLength(7);
+    expect(options[6]).toHaveValue("claude-opus-4-8");
+    expect(options[6]).toHaveTextContent("claude-opus-4-8");
     const transcription = screen.getByLabelText("モデル");
     expect(transcription).toHaveValue("gpt-transcribe");
     expect(within(transcription).getAllByRole("option")).toHaveLength(1);
@@ -130,8 +132,8 @@ describe("SettingsDialog", () => {
     expect(saved.myName).toBe("田花");
 
     // 一覧のモデルに選び直すと、一覧にない値は選択肢から消える
-    await user.selectOptions(claude, "claude-sonnet-5-5");
-    expect(within(claude).getAllByRole("option")).toHaveLength(4);
+    await user.selectOptions(claude, "claude-sonnet-5-6");
+    expect(within(claude).getAllByRole("option")).toHaveLength(6);
   });
 
   it("[KEY-009] ［キーを発行する］で、それぞれの発行ページを外部ブラウザで開く", async () => {

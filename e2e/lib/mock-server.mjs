@@ -2,6 +2,7 @@
 //
 //   /openai/v1/audio/transcriptions   OpenAI の文字起こし
 //   /anthropic/v1/messages            Anthropic の Messages API（SSE と JSON）
+//   /openai/v1/models・/anthropic/v1/models   モデルの一覧
 //   /github-raw/...                   使い方（raw.githubusercontent.com）
 //   /github-api/...                   リリース一覧（api.github.com）
 //   /update/latest.json・/update/files/...   アプリ内更新の配布元
@@ -108,6 +109,40 @@ const OPENAI_ERRORS = {
 };
 
 // ---- Anthropic ----
+
+/** Models API の 1 件。すべての機能に対応するモデルにする */
+function anthropicModel(id, displayName, line, createdAt, { structuredOutputs = true } = {}) {
+  const supported = { supported: true };
+  return {
+    type: "model",
+    id,
+    display_name: displayName,
+    line,
+    created_at: createdAt,
+    lifecycle: "active",
+    max_tokens: 128_000,
+    capabilities: {
+      effort: { supported: true, low: supported, medium: supported, high: supported },
+      structured_outputs: { supported: structuredOutputs },
+    },
+  };
+}
+
+/** モデルの一覧（新しい順）。1 つの配列が 1 ページ */
+const ANTHROPIC_MODEL_PAGES = [
+  [
+    anthropicModel("claude-e2e-next-9", "Claude E2E Next 9", "next", "2026-12-20T00:00:00Z"),
+    anthropicModel("claude-opus-5-6", "Claude Opus 5.6", "opus", "2026-11-01T00:00:00Z"),
+    anthropicModel("claude-sonnet-5-6", "Claude Sonnet 5.6", "sonnet", "2026-10-01T00:00:00Z"),
+  ],
+  [
+    anthropicModel("claude-haiku-5-5", "Claude Haiku 5.5", "haiku", "2026-09-01T00:00:00Z"),
+    anthropicModel("claude-sonnet-5-5", "Claude Sonnet 5.5", "sonnet", "2026-08-01T00:00:00Z"),
+    anthropicModel("claude-e2e-plain-1", "Claude E2E Plain 1", "plain", "2026-07-01T00:00:00Z", {
+      structuredOutputs: false,
+    }),
+  ],
+];
 
 /** Anthropic のエラーの本文 */
 export function anthropicError(type, message) {
@@ -217,11 +252,18 @@ export class MockServer {
       /** 応答を返すまでの時間（ミリ秒）。文字起こしを待っているあいだの表示を確かめるために使う */
       delayMs: 0,
       calls: 0,
+      /** モデルの一覧（Models API の `data`） */
+      models: [
+        { id: "gpt-transcribe", object: "model", created: 1_790_000_000, owned_by: "openai" },
+        { id: "gpt-e2e-chat", object: "model", created: 1_780_000_000, owned_by: "openai" },
+      ],
     };
 
     this.anthropic = {
       /** 受け付ける API キー（`x-api-key`）。違えば 401 を返す */
       apiKey: ANTHROPIC_KEY,
+      /** モデルの一覧のページ */
+      modelPages: ANTHROPIC_MODEL_PAGES,
       /**
        * 応答を決める関数。リクエストの本文（JSON）を受け取り、次のどちらかを返す:
        * - ストリーミングの応答（streamMessage の reply）
@@ -336,6 +378,8 @@ export class MockServer {
     const route = `${req.method} ${url.pathname}`;
     if (route === "POST /openai/v1/audio/transcriptions") return this.#transcription(record, res);
     if (route === "POST /anthropic/v1/messages") return this.#message(record, res);
+    if (route === "GET /openai/v1/models") return this.#openaiModels(record, res);
+    if (route === "GET /anthropic/v1/models") return this.#anthropicModels(record, res);
     if (route === `GET /github-raw/${REPOSITORY}/main/docs/guide.md`) {
       return this.github.guide === null
         ? sendText(res, 503, "Service Unavailable")
@@ -358,6 +402,29 @@ export class MockServer {
       return res.end(file);
     }
     return sendJson(res, 404, { message: `模擬サーバーにない宛先です: ${route}` });
+  }
+
+  #openaiModels(record, res) {
+    if (record.headers.authorization !== `Bearer ${this.openai.apiKey}`) {
+      return sendJson(res, 401, OPENAI_ERRORS[401]);
+    }
+    return sendJson(res, 200, { object: "list", data: this.openai.models });
+  }
+
+  #anthropicModels(record, res) {
+    if (record.headers["x-api-key"] !== this.anthropic.apiKey) {
+      return sendJson(res, 401, ANTHROPIC_ERRORS[401]);
+    }
+    const { modelPages } = this.anthropic;
+    const after = record.query.after_id;
+    const index = after ? modelPages.findIndex((page) => page.at(-1).id === after) + 1 : 0;
+    const data = modelPages[index] ?? [];
+    return sendJson(res, 200, {
+      data,
+      has_more: index < modelPages.length - 1,
+      first_id: data[0]?.id ?? null,
+      last_id: data.at(-1)?.id ?? null,
+    });
   }
 
   async #transcription(record, res) {

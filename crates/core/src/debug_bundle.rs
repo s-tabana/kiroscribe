@@ -16,9 +16,9 @@ use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::db::Database;
 use crate::debug_log::{
-    extract_legacy_line, safe_claude_model, safe_language, safe_transcription_model_for,
-    validate_v2_line, BundleLineV2,
+    extract_legacy_line, safe_language, validate_v2_line, BundleLineV2, SafeModelName,
 };
 use crate::meeting_record::MeetingRecord;
 use crate::secrets::ApiKeyStatus;
@@ -57,18 +57,38 @@ pub struct SafeSettings {
 }
 
 impl SafeSettings {
+    /// モデルの名前を、保存してある一覧に照らして残す。
+    pub fn with_model_names(mut self, settings: &Settings, db: &Database) -> Self {
+        self.transcription_model = db.transcription_model_name(settings).as_str().to_string();
+        self.claude_model = db
+            .claude_model_name(&settings.claude_model)
+            .as_str()
+            .to_string();
+        self.companion_model = db
+            .claude_model_name(&settings.companion_model)
+            .as_str()
+            .to_string();
+        self
+    }
+
     pub fn new(settings: &Settings, keys: Option<&ApiKeyStatus>) -> Self {
         Self {
             language: safe_language(&settings.language).to_string(),
             transcription_provider: settings.transcription_provider,
-            transcription_model: safe_transcription_model_for(
+            transcription_model: SafeModelName::transcription(
+                None,
                 settings.transcription_provider,
                 &settings.transcription_model,
             )
+            .as_str()
             .to_string(),
-            claude_model: safe_claude_model(&settings.claude_model).to_string(),
+            claude_model: SafeModelName::claude(None, &settings.claude_model)
+                .as_str()
+                .to_string(),
             companion: settings.companion,
-            companion_model: safe_claude_model(&settings.companion_model).to_string(),
+            companion_model: SafeModelName::claude(None, &settings.companion_model)
+                .as_str()
+                .to_string(),
             input_device_selected: settings.input_device_id.is_some(),
             capture_system_audio: settings.capture_system_audio,
             my_name_set: !settings.my_name.is_empty(),
@@ -391,9 +411,37 @@ mod tests {
         let known = SafeSettings::new(&Settings::default(), None);
         assert_eq!(known.language, "ja");
         assert_eq!(known.transcription_model, "gpt-transcribe");
-        assert_eq!(known.claude_model, "claude-opus-5-5");
+        assert_eq!(known.claude_model, "claude-opus-5-6");
         assert!(known.companion);
         assert_eq!(known.companion_model, "claude-haiku-5-5");
+    }
+
+    /// SafeSettings は、保存した一覧にあるモデル名を残し、手で入力した名前は "other" にする。
+    // [LOG-009]
+    #[test]
+    fn safe_settings_keeps_names_that_are_in_the_saved_lists() {
+        let db = Database::open_in_memory().unwrap();
+        let list = crate::model_list::ModelList {
+            provider: crate::secrets::Provider::Anthropic,
+            base_url: None,
+            models: vec![crate::model_list::ModelEntry {
+                id: "claude-opus-9-9".into(),
+                ..Default::default()
+            }],
+        };
+        db.set_value(
+            "model_list.anthropic",
+            &serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
+        let settings = Settings {
+            claude_model: "claude-opus-9-9".into(),
+            companion_model: "claude-typed-by-hand".into(),
+            ..Settings::default()
+        };
+        let safe = SafeSettings::new(&settings, None).with_model_names(&settings, &db);
+        assert_eq!(safe.claude_model, "claude-opus-9-9");
+        assert_eq!(safe.companion_model, "other");
     }
 
     /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
@@ -1941,7 +1989,7 @@ mod tests {
             system_audio: true,
             sources: vec![Speaker::Me],
             transcription_provider: TranscriptionProvider::Custom,
-            transcription_model: "other",
+            transcription_model: "other".into(),
             language: "ja",
         });
         let raw = std::fs::read(&log.files()[0]).unwrap();

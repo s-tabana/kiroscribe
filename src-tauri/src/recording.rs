@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use kiroscribe_core::audio::capture::{self, AudioDevice};
 use kiroscribe_core::debug_log::{
-    safe_language, safe_transcription_model_for, ActiveWorkKind, ConfirmWithdrawReason,
-    DeferCancelReason, LogEvent, RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
+    safe_language, ActiveWorkKind, ConfirmWithdrawReason, DeferCancelReason, LogEvent,
+    RecordingStartOp, SafeNoteId, StopReasonKind, StreamRebuildReason,
 };
 use kiroscribe_core::error::{AudioErrorKind, ErrorDiagnostic, ErrorKind};
 use kiroscribe_core::meetings::MeetingApp;
@@ -1019,10 +1019,7 @@ async fn start_inner(
             system_audio: settings.capture_system_audio,
             sources: session.sources().to_vec(),
             transcription_provider: settings.transcription_provider,
-            transcription_model: safe_transcription_model_for(
-                settings.transcription_provider,
-                &settings.transcription_model,
-            ),
+            transcription_model: state.db().transcription_model_name(&settings),
             language: safe_language(&settings.language),
         },
     );

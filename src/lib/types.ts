@@ -82,6 +82,26 @@ export type RevisedSettings = Settings & { autoRecordRevision: number };
 
 export type Provider = "openai" | "openrouter" | "custom" | "anthropic";
 
+/** 接続先の一覧の 1 件（本体の `ModelChoice`） */
+export interface ModelChoice {
+  id: string;
+  displayName: string | null;
+  /** 提供の終了予定日（YYYY-MM-DD） */
+  retiresOn: string | null;
+  deprecated: boolean;
+  /** 選択に出すか（出さないモデルは、選んでいるときの知らせにだけ使う） */
+  selectable: boolean;
+  /** 会議の相棒の選択に出すか */
+  companion: boolean;
+}
+
+export interface ModelListView {
+  /** 保存してある一覧。1 度も取れていないときと、キーが未登録のときは null */
+  models: ModelChoice[] | null;
+  /** 直前の取得に失敗した理由 */
+  error: string | null;
+}
+
 export interface ApiKeyStatus {
   openai: boolean;
   openrouter: boolean;
@@ -96,7 +116,7 @@ export const DEFAULT_SETTINGS: Settings = {
   transcriptionProvider: "openai",
   transcriptionBaseUrl: "",
   transcriptionModel: TRANSCRIPTION_MODEL,
-  claudeModel: "claude-opus-5-5",
+  claudeModel: "claude-opus-5-6",
   inputDeviceId: null,
   captureSystemAudio: true,
   myName: "",

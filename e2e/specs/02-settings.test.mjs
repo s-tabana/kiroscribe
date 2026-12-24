@@ -125,7 +125,7 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   await closeSettings(session);
   await openSettings(session);
   assert.equal(await (await session.$(myName)).value(), "");
-  assert.equal(await (await session.$(claudeModel)).value(), "claude-opus-5-5");
+  assert.equal(await (await session.$(claudeModel)).value(), "claude-opus-5-6");
   assert.equal(await (await session.$(transcriptionModel)).value(), "gpt-transcribe");
   assert.deepEqual(
     await session.execute(`
@@ -177,6 +177,45 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
       `)) === "既定のマイク（模擬のマイク）",
     { message: "マイクの一覧に模擬のマイクが出る" },
   );
+});
+
+test("[SET-022][MIN-014] 議事録・チャットと相棒のモデルの選択に接続先の一覧が新しい順に出て、一覧から選んだモデルで議事録を作る", async (ctx) => {
+  const session = await ctx.launch();
+  const claudeModel = settingsField("Claude のモデル", "select");
+  const companionModel = settingsField("相棒のモデル", "select");
+  const values = async (selector) => {
+    await session.$(selector);
+    return session.execute(
+      `
+      const select = document.evaluate(arguments[0], document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      return Array.from(select.options).map((option) => option.value);
+    `,
+      selector.slice("xpath:".length),
+    );
+  };
+  const listed = ctx.server.anthropic.modelPages.flat().map((model) => model.id);
+
+  await openSettings(session);
+  // 2 ページに分かれた応答も、すべて出る
+  await session.waitUntil(async () => (await values(claudeModel)).join() === listed.join(), {
+    message: "接続先の一覧が出る",
+  });
+  // 会議の相棒には、応答の形式を指定できないモデルを出さない
+  assert.deepEqual(
+    await values(companionModel),
+    listed.filter((id) => id !== "claude-e2e-plain-1"),
+  );
+  const pages = ctx.server.requestsTo("/anthropic/v1/models");
+  assert.equal(pages[1].query.after_id, "claude-sonnet-5-6");
+
+  await selectOption(session, claudeModel, "claude-e2e-next-9");
+  await saveSettings(session);
+  await closeSettings(session);
+
+  await createNote(session, { title: "一覧のモデル", memo: "- メモ" });
+  await pressBarButton(session, "議事録を作成");
+  await session.waitForText(`${sel.minutes}[aria-busy="false"]`, "リリースは 12/5");
+  assert.equal(ctx.server.messages[0].json.model, "claude-e2e-next-9");
 });
 
 test("[KEY-009][SET-011] 設定画面にバージョンが表示され、［キーを発行する］は発行のページを外部ブラウザで開く", async (ctx) => {

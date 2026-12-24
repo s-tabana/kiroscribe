@@ -4,9 +4,11 @@ import type { CompanionResult, SearchIndexStatus } from "./types";
 
 /**
  * 相棒のモデルの単価（100 万トークンあたりの米ドル。入力・出力）。
- * Anthropic の料金表から写した日: 2026-11-03
+ * Anthropic の料金表から写した日: 2026-12-24
  */
 export const COMPANION_PRICES: Record<string, { input: number; output: number }> = {
+  "claude-opus-5-6": { input: 4, output: 20 },
+  "claude-sonnet-5-6": { input: 2, output: 10 },
   "claude-opus-5-5": { input: 4, output: 20 },
   "claude-sonnet-5-5": { input: 2, output: 10 },
   "claude-haiku-5-5": { input: 0.1, output: 0.5 },
@@ -33,7 +35,7 @@ export function hourlyCostUsd(model: string): number | null {
 /** 費用の表示（1 セント単位に切り上げる） */
 export function hourlyCostText(model: string): string {
   const usd = hourlyCostUsd(model);
-  if (usd === null) return "このモデルの料金は、Anthropic の料金表で確かめてください";
+  if (usd === null) return "費用の目安は不明です。このモデルの料金は、Anthropic の料金表で確かめてください";
   const cents = Math.ceil(usd * 100 - 1e-9);
   return `1 時間の会議で最大 約 ${(cents / 100).toFixed(2)} ドル`;
 }

@@ -93,6 +93,9 @@ export const called = {
   getMeetingSignalStatus: [
     [],
   ] satisfies Called<"getMeetingSignalStatus">[],
+  getModelList: [
+    ["anthropic"],
+  ] satisfies Called<"getModelList">[],
   getNote: [
     ["…"],
   ] satisfies Called<"getNote">[],
@@ -168,6 +171,10 @@ export const called = {
   rebuildSearchIndex: [
     [],
   ] satisfies Called<"rebuildSearchIndex">[],
+  refreshModelList: [
+    ["anthropic"],
+    ["openai"],
+  ] satisfies Called<"refreshModelList">[],
   removeSearchFolder: [
     ["…"],
   ] satisfies Called<"removeSearchFolder">[],
@@ -297,6 +304,9 @@ export const returned = {
   getMeetingSignalStatus: [
     {"browsers":[{"id":"arc","label":"…","state":"missing","version":null},{"id":"brave","label":"…","state":"missing","version":null},{"id":"chrome","label":"…","state":"missing","version":null},{"id":"edge","label":"…","state":"missing","version":null},{"id":"firefox","label":"…","state":"missing","version":null},{"id":"opera","label":"…","state":"missing","version":null},{"id":"vivaldi","label":"…","state":"missing","version":null},{"id":"zen","label":"…","state":"missing","version":null}],"microphone":[],"revision":0,"slack":"log","zoomWindow":false},
   ] satisfies Returned<"getMeetingSignalStatus">[],
+  getModelList: [
+    {"error":null,"models":[{"companion":true,"deprecated":false,"displayName":"…","id":"…","retiresOn":null,"selectable":true}]},
+  ] satisfies Returned<"getModelList">[],
   getNote: [
     {"createdAt":0,"enhancedAt":null,"enhancedNotes":null,"id":"…","title":"…","updatedAt":0,"userNotes":"…"},
   ] satisfies Returned<"getNote">[],
@@ -378,6 +388,9 @@ export const returned = {
   rebuildSearchIndex: [
     {"browser":[],"done":0,"files":0,"folders":[{"files":0,"missing":false,"noContent":true,"path":"…","truncated":false,"unconfirmed":false}],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"rebuildSearchIndex">[],
+  refreshModelList: [
+    {"error":null,"models":[{"companion":true,"deprecated":false,"displayName":"…","id":"…","retiresOn":null,"selectable":true}]},
+  ] satisfies Returned<"refreshModelList">[],
   removeSearchFolder: [
     {"browser":[],"done":0,"files":0,"folders":[],"revision":0,"state":"building","total":0,"updatedAt":0},
   ] satisfies Returned<"removeSearchFolder">[],

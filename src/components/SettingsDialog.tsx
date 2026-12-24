@@ -1,13 +1,23 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { SETTINGS_SAVED_ERROR_PREFIX, errorMessage, useBackend, type Backend } from "../lib/backend";
+import { useModelLists, type ModelListSource } from "../hooks/useModelLists";
 import { useUpdateActions, type Updater } from "../hooks/useUpdater";
 import { shortDateTimeLabel } from "../lib/dates";
+import {
+  claudeOptions,
+  modelListError,
+  modelNotice,
+  openAiTranscriptionOptions,
+  pickerOptions,
+  type ModelOption,
+} from "../lib/models";
 import {
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   TRANSCRIPTION_MODEL,
   type ApiKeyStatus,
   type AudioDevice,
   type HelpTab,
+  type ModelListView,
   type Provider,
   type RevisedSettings,
   type Settings,
@@ -18,6 +28,7 @@ import {
   TRANSCRIPTION_PROVIDERS,
   TRANSCRIPTION_PROVIDER_LABEL,
   customBaseUrlOrigin,
+  normalizeCustomBaseUrl,
 } from "../lib/transcription";
 import { CompanionSection } from "./CompanionSection";
 import { MeetingDetectionSection } from "./MeetingDetectionSection";
@@ -31,21 +42,6 @@ interface SettingsDialogProps {
   onClose(): void;
 }
 
-interface ModelOption {
-  /** API に渡すモデル ID */
-  value: string;
-  label: string;
-}
-
-const CLAUDE_MODELS: ModelOption[] = [
-  { value: "claude-opus-5-5", label: "Claude Opus 5.5（標準）" },
-  { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5（速くて安い）" },
-  { value: "claude-haiku-5-5", label: "Claude Haiku 5.5（最も速くて安い）" },
-  { value: "claude-fable-5-2", label: "Claude Fable 5.2（最も高性能・高価）" },
-];
-const TRANSCRIPTION_MODELS: ModelOption[] = [
-  { value: "gpt-transcribe" satisfies typeof TRANSCRIPTION_MODEL, label: "gpt-transcribe（標準）" },
-];
 /** API キーを発行するページ（「その他」では表示しない） */
 const API_KEY_PAGES: Partial<Record<Provider, string>> = {
   openai: "https://platform.openai.com/api-keys",
@@ -152,10 +148,34 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   /** 最後に読んだ保存値。保存前から画面で変えた項目を見分ける基準にする。 */
   const saved = useRef<Settings | null>(null);
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
-  const rememberSavedSettings = useCallback((stored: Settings) => {
-    saved.current = stored;
-    setSavedSettings(stored);
-  }, []);
+  const screenCustomUrl = normalizeCustomBaseUrl(settings?.transcriptionBaseUrl ?? "");
+  const savedCustomUrl = normalizeCustomBaseUrl(savedSettings?.transcriptionBaseUrl ?? "");
+  const listSources: ModelListSource[] = [{ provider: "anthropic", source: keys?.anthropic ? "" : null }];
+  if (settings) {
+    const provider = settings.transcriptionProvider;
+    // 「その他」は保存してある URL から取るので、画面の URL が同じときだけ使う
+    const customSource = savedCustomUrl === screenCustomUrl ? savedCustomUrl : null;
+    listSources.push({
+      provider,
+      source: !keys?.[provider] ? null : provider === "custom" ? customSource : "",
+    });
+  }
+  const {
+    view: modelList,
+    loading: modelListLoading,
+    invalidate: invalidateModelList,
+  } = useModelLists(listSources, saving !== null);
+
+  const rememberSavedSettings = useCallback(
+    (stored: Settings) => {
+      const before = saved.current?.transcriptionBaseUrl;
+      // 本体は URL の変更で「その他」の一覧を破棄するので、画面も持っている一覧を捨てる
+      if (before !== undefined && before !== stored.transcriptionBaseUrl) invalidateModelList("custom");
+      saved.current = stored;
+      setSavedSettings(stored);
+    },
+    [invalidateModelList],
+  );
   /**
    * 持っている自動録音の保存値と通し番号。読み取り・保存の応答・通知のどれから届いた値も、
    * `adoptAutoRecord` で受け取る。届く順番は推測しない。
@@ -391,6 +411,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
     setSaving("apiKey");
     try {
       setKeys(await trackWrite(backend, backend.setApiKey(provider, value)));
+      invalidateModelList(provider);
       setMessage({ kind: "ok", text: message });
       return true;
     } catch (err) {
@@ -423,6 +444,18 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
             ? "接続先のホストが変わるため、「設定を保存」を押すと前のホスト用のキーは削除されます。保存後に新しいキーを入力してください。"
             : "変更した接続先 URL を「設定を保存」してから、キーを保存してください。"
           : undefined;
+
+  const claudeList = modelList("anthropic");
+  const transcriptionList = settings ? modelList(settings.transcriptionProvider) : undefined;
+  const transcriptionNotice = settings
+    ? modelNotice(transcriptionList, settings.transcriptionModel, "transcription")
+    : null;
+  const transcriptionListError = modelListError(
+    "文字起こし",
+    transcriptionList,
+    transcriptionProvider === "openai" ? "アプリに入っている一覧を表示しています。" : "モデル名を入力して保存できます。",
+  );
+  const claudeListError = modelListError("Anthropic ", claudeList, "アプリに入っている一覧を表示しています。");
 
   return (
     <>
@@ -542,7 +575,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                       <span>モデル</span>
                       {settings.transcriptionProvider === "openai" ? (
                         <ModelSelect
-                          options={TRANSCRIPTION_MODELS}
+                          options={openAiTranscriptionOptions(transcriptionList)}
                           value={settings.transcriptionModel}
                           onChange={updateTranscriptionModel}
                         />
@@ -552,6 +585,9 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                           value={settings.transcriptionModel}
                           autoComplete="off"
                           spellCheck={false}
+                          aria-describedby={
+                            settings.transcriptionProvider === "custom" ? "custom-model-hint" : undefined
+                          }
                           placeholder={
                             settings.transcriptionProvider === "openrouter"
                               ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
@@ -562,6 +598,24 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                       )}
                     </label>
                   </div>
+                  {settings.transcriptionProvider === "custom" && (
+                    <p id="custom-model-hint" className="hint field-full">
+                      モデル名が分からないときは、仮の名前で保存し、API キーを保存した後に一覧から選び直せます。
+                    </p>
+                  )}
+                  {settings.transcriptionProvider !== "openai" && transcriptionList?.models && (
+                    <ModelPicker
+                      key={settings.transcriptionProvider}
+                      list={transcriptionList}
+                      value={settings.transcriptionModel}
+                      onChange={updateTranscriptionModel}
+                    />
+                  )}
+                  <ModelListMessages
+                    loading={modelListLoading(settings.transcriptionProvider)}
+                    error={transcriptionListError}
+                    notices={[transcriptionNotice]}
+                  />
                   <label className="field">
                     <span>マイク</span>
                     <select
@@ -615,7 +669,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                     <label className="field">
                       <span>Claude のモデル</span>
                       <ModelSelect
-                        options={CLAUDE_MODELS}
+                        options={claudeOptions(claudeList, "chat")}
                         value={settings.claudeModel}
                         onChange={(value) => update("claudeModel", value)}
                       />
@@ -629,6 +683,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                       />
                     </label>
                   </div>
+                  <ModelListMessages
+                    loading={modelListLoading("anthropic")}
+                    error={claudeListError}
+                    notices={[modelNotice(claudeList, settings.claudeModel, "chat")]}
+                  />
                 </section>
 
                 <CompanionSection
@@ -640,9 +699,16 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                   onError={(text) => setMessage({ kind: "error", text })}
                   modelSelect={
                     <ModelSelect
-                      options={CLAUDE_MODELS}
+                      options={claudeOptions(claudeList, "companion")}
                       value={settings.companionModel}
                       onChange={(value) => update("companionModel", value)}
+                    />
+                  }
+                  modelMessages={
+                    <ModelListMessages
+                      loading={modelListLoading("anthropic")}
+                      error={null}
+                      notices={[modelNotice(claudeList, settings.companionModel, "companion")]}
                     />
                   }
                 />
@@ -699,6 +765,74 @@ function ModelSelect({ options, value, onChange }: ModelSelectProps) {
       ))}
       {!options.some((option) => option.value === value) && <option value={value}>{value}</option>}
     </select>
+  );
+}
+
+interface ModelPickerProps {
+  list: ModelListView;
+  value: string;
+  onChange(value: string): void;
+}
+
+/** モデル名の入力欄を残したまま、接続先の一覧から名前で絞り込んで選ぶ欄 */
+function ModelPicker({ list, value, onChange }: ModelPickerProps) {
+  const [filter, setFilter] = useState("");
+  const options = pickerOptions(list, filter);
+  return (
+    <div className="field-row field-full">
+      <label className="field">
+        <span>一覧を名前で絞り込む</span>
+        <input
+          type="search"
+          value={filter}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => {
+            // 文字があるときの Esc は、文字の消去だけに使う（設定画面を閉じる処理へ伝えない）
+            if (e.key !== "Escape" || !filter || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setFilter("");
+          }}
+        />
+      </label>
+      <label className="field">
+        <span>一覧から選ぶ</span>
+        <select
+          value={options.some((option) => option.value === value) ? value : ""}
+          onChange={(e) => e.target.value && onChange(e.target.value)}
+        >
+          <option value="">{`選んでください（${options.length} 件）`}</option>
+          {options.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+interface ModelListMessagesProps {
+  /** 一覧の取得が終わっていないか */
+  loading: boolean;
+  error: string | null;
+  notices: (string | null)[];
+}
+
+/** 一覧の取得中であることか取得できなかった理由と、選んでいるモデルについての知らせ */
+function ModelListMessages({ loading, error, notices }: ModelListMessagesProps) {
+  return (
+    <>
+      {loading ? (
+        <p className="hint field-full">モデルの一覧を取得しています。</p>
+      ) : (
+        error && <p className="hint field-full">{error}</p>
+      )}
+      {notices.map((notice) => notice && <p key={notice} className="hint field-full">{notice}</p>)}
+    </>
   );
 }
 
@@ -891,7 +1025,7 @@ function DebugLogSave() {
       </button>
       <small className="hint">
         {"不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。" +
-          "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード）、" +
+          "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、モデルの一覧の取得の成否と件数）、" +
           "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
           "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）です。" +
           DEBUG_LOG_EXIT_DETAILS +

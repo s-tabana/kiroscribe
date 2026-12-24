@@ -371,7 +371,14 @@ impl LiveCompanion {
                 _ = cancelled.changed() => {}
                 _ = async {
                     if let Some(client) = config.client() {
-                        companion.respond(client, &segment, epoch).await;
+                        // 要求の項目は、呼び出しのたびに、保存してある一覧のモデルに合わせる
+                        let profile = companion
+                            .app
+                            .state::<AppState>()
+                            .db()
+                            .claude_profile(&config.model);
+                        let client = client.clone().with_profile(profile);
+                        companion.respond(&client, &segment, epoch).await;
                     }
                 } => {}
             }

@@ -17,18 +17,26 @@
 use std::sync::atomic::AtomicBool;
 
 use kiroscribe_core::audio::wav::encode_wav_mono_i16;
-use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn, CHAT_MAX_TOKENS};
+use kiroscribe_core::claude::{
+    ClaudeClient, Effort, MessageRequest, ModelProfile, Role, Turn, CHAT_MAX_TOKENS,
+};
 use kiroscribe_core::companion::{
     candidates::note_location, Assistant, Candidate, JudgeInput, SourceKind,
+};
+use kiroscribe_core::http::SharedClient;
+use kiroscribe_core::model_list::{
+    choices, fetch_models, newest_by_line, ListAuth, ListTarget, ModelList, LIST_TIMEOUT,
 };
 use kiroscribe_core::prompts::{
     chat_system_prompt, enhance_user_message, split_title, MeetingContext, ENHANCE_SYSTEM_PROMPT,
 };
 use kiroscribe_core::retry::RetryPolicy;
+use kiroscribe_core::secrets::Provider;
+use kiroscribe_core::settings::Settings;
 use kiroscribe_core::transcribe::{OpenAiTranscriber, Transcribe};
 use kiroscribe_core::transcript::{Segment, Speaker};
 
-const SETTINGS_DIALOG: &str = include_str!("../../../src/components/SettingsDialog.tsx");
+const SCREEN_MODELS: &str = include_str!("../../../src/lib/models.ts");
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -44,12 +52,58 @@ enum AnthropicCredential {
 }
 
 impl AnthropicCredential {
-    fn client(&self, model: &str) -> ClaudeClient {
-        match self {
+    /// アプリと同じく、保存した一覧に要求の項目を合わせるクライアント
+    fn client(&self, list: &ModelList, model: &str) -> ClaudeClient {
+        let client = match self {
             Self::ApiKey(key) => ClaudeClient::new(key, model),
             Self::AccessToken(token) => ClaudeClient::with_access_token(token, model),
+        };
+        client.with_profile(ModelProfile::new(Some(list), model))
+    }
+
+    fn list_auth(&self) -> ListAuth<'_> {
+        match self {
+            Self::ApiKey(key) => ListAuth::ApiKey(key),
+            Self::AccessToken(token) => ListAuth::AccessToken(token),
         }
     }
+}
+
+/// アプリと同じ取得の処理で、接続先の一覧を取る
+async fn model_list(target: ListTarget, provider: Provider, auth: ListAuth<'_>) -> ModelList {
+    let models = fetch_models(&SharedClient::new(), &target, auth, LIST_TIMEOUT)
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}のモデルの一覧を取得できません（CI の資格情報で一覧の API を呼べるかを確かめてください）: {err}",
+                provider.label()
+            )
+        });
+    ModelList {
+        provider,
+        base_url: None,
+        models,
+    }
+}
+
+async fn anthropic_list(credential: &AnthropicCredential) -> ModelList {
+    model_list(
+        ListTarget::anthropic(),
+        Provider::Anthropic,
+        credential.list_auth(),
+    )
+    .await
+}
+
+/// 問い合わせる Claude のモデル: アプリに入っている一覧と、接続先の一覧の系統ごとの最新
+fn claude_models_to_check(list: &ModelList) -> Vec<String> {
+    let mut found = models("BUILTIN_CLAUDE_MODELS");
+    for model in newest_by_line(&list.models) {
+        if !found.contains(&model.id) {
+            found.push(model.id.clone());
+        }
+    }
+    found
 }
 
 async fn anthropic_credential() -> Option<AnthropicCredential> {
@@ -240,13 +294,13 @@ mod federation {
     }
 }
 
-/// 設定画面の選択肢（`const <name>: ModelOption[] = [ { value: "…" }, … ]`）から、モデルの名前を取り出す。
-/// 画面と同じ一覧を確かめるため、ここには書き写さない
+/// 画面のアプリに入っている一覧（`const <name>: ModelOption[] = [ { value: "…" }, … ]`）から、
+/// モデルの名前を取り出す。画面と同じ一覧を確かめるため、ここには書き写さない
 fn models(list_name: &str) -> Vec<String> {
-    let start = SETTINGS_DIALOG
+    let start = SCREEN_MODELS
         .find(&format!("const {list_name}"))
-        .unwrap_or_else(|| panic!("SettingsDialog.tsx に {list_name} がありません"));
-    let rest = &SETTINGS_DIALOG[start..];
+        .unwrap_or_else(|| panic!("models.ts に {list_name} がありません"));
+    let rest = &SCREEN_MODELS[start..];
     let end = rest.find("];").expect("一覧の終わりがありません");
     let found: Vec<String> = rest[..end]
         .split("value: \"")
@@ -282,8 +336,9 @@ fn segments() -> Vec<Segment> {
     ]
 }
 
-/// 設定画面で選べるすべての Claude のモデルに、アプリと同じ送り方（ストリーミング）で短い質問を送り、回答が返ること
-// [CHT-013][SET-009]
+/// アプリに入っている一覧のモデルと、系統ごとの最新のモデルに、アプリと同じ送り方（ストリーミング）で
+/// 短い質問を送り、回答が返ること
+// [CHT-013][SET-009][SET-022]
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn every_selectable_claude_model_answers_a_chat_question() {
@@ -300,7 +355,8 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
         breaks: &[],
         my_name: "",
     };
-    for model in models("CLAUDE_MODELS") {
+    let list = anthropic_list(&credential).await;
+    for model in claude_models_to_check(&list) {
         let request = MessageRequest {
             system: chat_system_prompt(&context),
             messages: vec![Turn {
@@ -312,7 +368,7 @@ async fn every_selectable_claude_model_answers_a_chat_question() {
         };
         let mut streamed = String::new();
         let result = credential
-            .client(&model)
+            .client(&list, &model)
             .stream(
                 &request,
                 &mut |text: &str| streamed.push_str(text),
@@ -370,9 +426,10 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
         max_tokens: 4_000,
         effort: Effort::Medium,
     };
-    let model = models("CLAUDE_MODELS").remove(0);
+    let list = anthropic_list(&credential).await;
+    let model = Settings::default().claude_model;
     let result = credential
-        .client(&model)
+        .client(&list, &model)
         .stream(
             &request,
             &mut |_: &str| {},
@@ -393,7 +450,8 @@ async fn the_default_model_writes_minutes_from_the_app_prompt() {
     );
 }
 
-/// 設定画面で選べる相棒のモデルすべてで、アプリと同じ要求を送り、判定と選択の応答を読み取る。
+/// アプリに入っている一覧のモデルと、系統ごとの最新のモデルのうち、相棒の選択に出るものすべてで、
+/// アプリと同じ要求を送り、判定と選択の応答を読み取る。
 // [CMP-020]
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
@@ -422,9 +480,17 @@ async fn every_selectable_companion_model_judges_and_selects_material() {
         note_id: Some("expense-guide".into()),
     }];
 
-    // 設定画面の「相棒のモデル」は、議事録・チャットと同じ選択肢を使う。
-    for model in models("CLAUDE_MODELS") {
-        let client = credential.client(&model);
+    let list = anthropic_list(&credential).await;
+    let unusable: Vec<String> = choices(&list)
+        .into_iter()
+        .filter(|choice| !choice.companion)
+        .map(|choice| choice.id)
+        .collect();
+    for model in claude_models_to_check(&list) {
+        if unusable.contains(&model) {
+            continue;
+        }
+        let client = credential.client(&list, &model);
         let judgement = client
             .judge(&input)
             .await
@@ -446,17 +512,18 @@ async fn every_selectable_companion_model_judges_and_selects_material() {
     }
 }
 
-/// 週次の live-api が試す文字起こしのモデルは、設定画面の選択肢と同じである。
+/// 週次の live-api が必ず試す文字起こしのモデルは、アプリに入っている一覧と同じである。
 // [SET-008][TRN-022]
 #[test]
 fn selectable_transcription_models_follow_the_settings_screen() {
     assert_eq!(
-        models("TRANSCRIPTION_MODELS"),
+        models("BUILTIN_TRANSCRIPTION_MODELS"),
         vec!["gpt-transcribe".to_string()]
     );
 }
 
-/// 設定画面で選べるすべての文字起こしのモデルが、アプリと同じ送り方（16 ビットの WAV）を受け付ける
+/// アプリに入っている一覧と、接続先の一覧から選べるすべての文字起こしのモデルが、
+/// アプリと同じ送り方（16 ビットの WAV）を受け付ける
 // [TRN-022][SET-008]
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
@@ -474,7 +541,19 @@ async fn every_selectable_transcription_model_accepts_the_app_audio() {
         })
         .collect();
     let wav = encode_wav_mono_i16(&samples, rate as u32);
-    for model in models("TRANSCRIPTION_MODELS") {
+    let list = model_list(
+        ListTarget::openai(),
+        Provider::OpenAi,
+        ListAuth::AccessToken(&api_key),
+    )
+    .await;
+    let mut targets = models("BUILTIN_TRANSCRIPTION_MODELS");
+    for choice in choices(&list) {
+        if choice.selectable && !targets.contains(&choice.id) {
+            targets.push(choice.id);
+        }
+    }
+    for model in targets {
         let text = OpenAiTranscriber::new(&api_key, &model, "ja")
             .transcribe(wav.clone(), None)
             .await
