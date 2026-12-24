@@ -20,7 +20,7 @@ docs/release-checklist.md  実機チェックリスト
 
 ## 必要なもの
 
-- Rust（stable）と Node.js 22 以上
+- Rust（stable）と Node.js（必要な版は、依存が求める版に合わせて `package.json` の `engines` に書いてある）
 - Windows: Visual Studio Build Tools（C++）と WebView2
 - Linux（開発用）: `libwebkit2gtk-4.1-dev`、`libasound2-dev`、`libssl-dev` など（[Tauri の前提条件](https://v2.tauri.app/start/prerequisites/)）
 
@@ -95,7 +95,7 @@ CI の Summary に比較先のブランチ名とコミット、除外数、分�
 ## 拡張機能と Native Messaging のホスト
 
 会議のページのマイクの数を、この PC の Kiroscribe へ渡す部品です。
-判定には、まだ使いません。
+マイクの数が1以上のタブを、会議の候補にする（[mtg.md](spec/mtg.md) の MTG-046）。
 
 | 場所 | 内容 |
 | --- | --- |
@@ -296,7 +296,7 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 
 ほかに、Linux では WebKitWebDriver（Ubuntu のパッケージは `webkitgtk-webdriver`。24.04 までは `webkit2gtk-driver`）と `xvfb`、Windows では WebView2 と同じバージョンの `msedgedriver.exe`（PATH に置くか、環境変数 `KIROSCRIBE_E2E_NATIVE_DRIVER` で場所を指定）が要ります。失敗したテストのスクリーンショットとログは `e2e/artifacts/` に残ります。`cargo build` や `cargo test` のあとは、`target/debug/` のアプリが E2E テスト用でなくなっていることがあるので、`npm run build:e2e` をやり直してください。
 
-`npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオがあるので、Node.js は組み込みの SQLite（`node:sqlite`）を使える 22.13 以上が要ります。
+`npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオは、Node.js に組み込みの SQLite（`node:sqlite`）を使う。必要な Node.js の版は `package.json` の `engines` にあり、どの版でも `node:sqlite` をオプションなしで使える。
 
 ### テスト用のビルドだけの動き
 

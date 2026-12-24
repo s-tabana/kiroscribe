@@ -45,4 +45,4 @@
 
 - 仕様一覧の [sec.md](../sec.md) の SEC-004（トークンの送り先）と SEC-005（外部との通信先）に、Google（`https://oauth2.googleapis.com`・`https://www.googleapis.com`）と Slack（`https://slack.com/api`）を足す。
 - 仕様一覧の [sec.md](../sec.md) の SEC-012（接続先の差し替え）に、Google・Slack の接続先の差し替えを足す。
-- [README.md](../../../README.md) の「データとプライバシー」に、接続先のサービスへ送る検索語（CONN-019）を足す。
+- [README.md](../../../README.md) の「データとプライバシー」と [SECURITY.md](../../../SECURITY.md) の「安全のための設計」に、接続先のサービスへ送る検索語（CONN-019）を足す。

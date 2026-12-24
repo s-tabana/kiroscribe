@@ -21,7 +21,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 利用者の端末 | Windows 10・11 の 64 ビットの PC。管理者の権限なしで、ユーザーごとの場所に入れる。自宅の PC と職場の PC の両方で使う | REL-001、[実機チェックリスト](../release-checklist.md)の準備 |
 | 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-050・MTG-052・MTG-055・MTG-046 |
 | 会議の検出の基準 | 開発者が用意する Windows の PC（ブラウザは Zen と Brave、Slack は Microsoft Store 版）を基準の PC とする。ほかの PC での確認は、基準の PC で動いてから行う | [会議の検出の設計](../meeting-detection.md) |
-| ブラウザ | 検出の作り替えのあとは、Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042・MTG-048 |
+| ブラウザ | Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042・MTG-048 |
 | CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`・`ubuntu-26.04`）。Linux は開発、テスト、リリースの署名と公開に使い、Linux 向けには配布しない | `.github/workflows/` |
 | 実機の確認 | リリース担当者が用意する Windows の PC | [実機チェックリスト](../release-checklist.md) |
 
@@ -33,7 +33,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 送り先 | 送るもの | 使う鍵・アカウント | 根拠 |
 | --- | --- | --- | --- |
 | 文字起こしの接続先（OpenAI・OpenRouter・利用者が設定した OpenAI 互換 API） | 録音中の音声と、モデルの一覧の問い合わせ（本文なし） | 接続先ごとの利用者の API キー | SEC-004・SEC-005・SEC-011 |
-| Anthropic | メモ・文字起こし・議事録のテキスト、相棒に送る発言と資料の題名・場所・抜粋、モデルの一覧の問い合わせ（本文なし） | 利用者の API キー | SEC-004、[cmp.md](cmp.md)「PC の外に送るもの」 |
+| Anthropic | メモ・文字起こし・議事録のテキスト、相棒に送る録音中のノートの題名と発言（その前の発言を含む）、探すもの、候補（過去のノートとブラウザのページを含む）の題名・探し先の種類・場所・抜粋、過去のノートの作成日時、モデルの一覧の問い合わせ（本文なし） | 利用者の API キー | SEC-004、[cmp.md](cmp.md)「PC の外に送るもの」 |
 | GitHub | 更新の確認と、ヘルプ・リリースノートの取得 | なし（鍵を付けない） | SEC-004・UPD-003 |
 | ログの回収の入口 | 利用者が同意したときの、デバッグ用のログの zip | 提出用の値（`X-Log-Token`。秘密ではない） | SEC-015 |
 | OpenAI・Anthropic（CI） | 週 1 回の、本物の API への短い問い合わせ | 開発者が用意するテスト用の鍵か、ID の連携 | `.github/workflows/live-api.yml` |
