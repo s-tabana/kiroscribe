@@ -297,7 +297,7 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 
 - E2E テスト用のビルド（cargo の feature `e2e`）では、実際の会議の検出の代わりに、作業フォルダの `meeting.txt` に書いた会議アプリ（googleMeet・slackHuddle・zoom・teams・discord）の会議中として扱う（ファイルがない・空なら会議中ではない）。`config.json` の `realMeetingDetection` が `true` のときは、`meeting.txt` を使わず、実際の検出を使う。配布するビルドには、この差し替えは入らない（SEC-012）。
 - E2E テスト用のビルド（cargo の feature `e2e`）では、Slack のログの場所を作業フォルダに差し替えられる（配布するビルドには入らない。SEC-012）。差し替え先のログは、作業フォルダの `slack-logs/webapp-console.log`。このログを読むのは実際の会議の検出なので、`config.json` の `realMeetingDetection` を `true` にする。`slack-logs/slack-running.txt` があるときは、その内容を `slack.exe` の起動時刻（UNIX ミリ秒。空なら 0）として使う。作業フォルダのログに `huddleState` が `STARTED` の行と参加の行を足すと録音が始まり、退出の行を足すと猶予のあとで止まる。参加と退出の行は MTG-050、猶予は MTG-008 にある。
-- E2E テスト用のビルド（cargo の feature `e2e`）では、作業フォルダの `config.json` の `updateEndpoint`（latest.json の URL。`http://` でもよい）と `updatePubkey`（公開鍵）で、更新の取得元と公開鍵を差し替えられる。`updateEndpoint` を書かなければ、取得元はどこにもつながらないアドレスになる（本物の配布元には接続しない）。公開鍵を書かなければ、製品の公開鍵のまま。作業フォルダは、環境変数 `KIROSCRIBE_E2E_DIR` がなければ、起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` で指定できる（インストーラが更新のあとにアプリを起動し直すとき、環境変数は引き継がれないことがあるため。引数は引き継がれる）。配布するビルドには、この差し替えは入らない（SEC-012）。
+- E2E テスト用のビルド（cargo の feature `e2e`）では、作業フォルダの `config.json` の `updateEndpoint`（latest.json の URL。`http://` でもよい）と `updatePubkey`（公開鍵）で、更新の取得元と公開鍵を差し替えられる。`updateEndpoint` を書かなければ、取得元はどこにもつながらないアドレスになる（本物の配布元には接続しない）。公開鍵を書かなければ、製品の公開鍵のまま。作業フォルダは、環境変数 `KIROSCRIBE_E2E_DIR` がなければ、起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` で指定できる（インストーラが更新のあとにアプリを起動し直すとき、環境変数は引き継がれないことがあるため。引数は引き継がれる）。配布するビルドには、この差し替えは入らない（SEC-012）。追加の署名の公開鍵は、`updateMldsa65Pubkey`（base64 の 1 行）で差し替えられる。書かなければ製品の公開鍵のまま。
 - E2E テスト用のビルドでは、デバッグ用のログを、作業フォルダの `config.json` の `logIntakeUrl` で指定した手元の模擬サーバー（`127.0.0.1`・`localhost`・`[::1]`）にだけ送る。作業フォルダや送り先の指定が使えなければ送らない（SEC-015 の送り先の例外。送らないときに表示する文は SET-019）。
 - E2E テスト用のビルドは、作業フォルダの `config.json` の `registerAutostart` で求めたときだけ、TRY-009 の Windows の自動起動の登録と解除を行う（TRY-009 の「登録するのはリリース用のビルドだけ」の例外）。
 
@@ -433,7 +433,7 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
 
 ## リリースの出し方
 
-リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
+リリースは `.github/workflows/release.yml` が作ります。署名なしのインストーラをビルドし、別のジョブで 2 種類の署名を付けて、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
 
 1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。拡張機能の中身を変えたときだけ、`browser-extension/manifest.json` の `version` を上げます。
 
@@ -552,16 +552,18 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
 
 ## 更新用の署名鍵
 
-アプリ内の更新のファイルは、Tauri の updater の鍵で署名します。インストール済みのアプリは、自分に埋め込まれた公開鍵で確かめられた更新だけを受け付けます。Windows のコード署名とは別のものです。
+アプリ内の更新のファイルは、Tauri の updater の鍵（minisign）と ML-DSA-65 の鍵の 2 つで署名します。インストール済みのアプリは、自分に埋め込まれた公開鍵で両方を確かめられた更新だけを受け付けます。Windows のコード署名とは別のものです。
 
 | もの | 置き場所 |
 | --- | --- |
-| 公開鍵 | `src-tauri/tauri.conf.json` の `plugins.updater.pubkey` |
-| 秘密鍵 | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY` |
-| 秘密鍵のパスワード（付けた場合だけ） | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
+| minisign の公開鍵 | `src-tauri/tauri.conf.json` の `plugins.updater.pubkey` |
+| minisign の秘密鍵 | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY` |
+| minisign の秘密鍵のパスワード（付けた場合だけ） | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
+| ML-DSA-65 の公開鍵 | `crates/update-trust/keys/mldsa65.pub` |
+| ML-DSA-65 の秘密鍵 | Environment `update-signing` の Secret `UPDATE_MLDSA65_PRIVATE_KEY` |
 
 **秘密鍵は、Secret とは別の安全な場所にも保管してください。** GitHub の Secret は、登録したあとで中身を読み出せません。秘密鍵をなくすと、既存の利用者にアプリ内の更新を届けられなくなります。秘密鍵はリポジトリにコミットしないでください。
 
 ## リリースを承認制にする
 
-release.yml のジョブは、Environment「`release`」で動きます。**Settings → Environments → release** の **Required reviewers** に自分を入れると、Actions の画面で承認するまでビルドも公開も始まりません。
+release.yml の署名と公開のジョブ（`release`）は、Environment「`update-signing`」で動きます。**Settings → Environments → update-signing** の **Required reviewers** に自分を入れると、Actions の画面で承認するまで署名と公開が始まりません。テストとビルドは、承認の前に実行されます。

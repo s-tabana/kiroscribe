@@ -9,7 +9,7 @@ import { after, before } from "node:test";
 import { ROOT, test } from "../lib/app.mjs";
 import { closeSettings, openSettings, saveSettings, sel, settingsCheck } from "../lib/ui.mjs";
 import { createGate } from "../lib/mock-server.mjs";
-import { createSigningKey, publishUpdate } from "../lib/update-fixture.mjs";
+import { createSigningKey, publishUpdate, testMldsa65Key } from "../lib/update-fixture.mjs";
 import { byText } from "../lib/webdriver.mjs";
 
 const NEW_VERSION = "99.0.0";
@@ -31,7 +31,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** アプリが信頼する公開鍵を、アプリの設定（config.json）に足す */
 function trustKey(ctx, key) {
-  ctx.work.configure({ ...JSON.parse(fs.readFileSync(ctx.work.file("config.json"), "utf8")), updatePubkey: key.pubkey });
+  ctx.work.configure({
+    ...JSON.parse(fs.readFileSync(ctx.work.file("config.json"), "utf8")),
+    updatePubkey: key.pubkey,
+    updateMldsa65Pubkey: testMldsa65Key().publicKey,
+  });
 }
 
 /** 設定画面で「新しいバージョンを自動でインストールする」を切り替えて保存する */

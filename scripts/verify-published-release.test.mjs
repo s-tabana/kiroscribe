@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -209,6 +209,21 @@ test("[REL-008][REL-012] プレリリースは、利用者のアプリが見る 
 
   publish();
   await assert.rejects(verify({ prerelease: true }), /プレリリースの 1\.2\.0 が、利用者のアプリが見る latest\.json/);
+});
+
+test("[REL-013] 確かめたこのリリースの latest.json と取得したインストーラを、指定した場所に残す", async () => {
+  const { own } = publish();
+  const saveDir = join(dir, "saved");
+  await verify({ saveDir });
+  assert.equal(readFileSync(join(saveDir, "latest.json"), "utf8"), own);
+  assert.deepEqual(readFileSync(join(saveDir, NAME)), INSTALLER);
+});
+
+test("[REL-013] 確かめられなかったリリースのファイルは残さない", async () => {
+  publish({ signedBy: otherKey });
+  const saveDir = join(dir, "not-saved");
+  await assert.rejects(verify({ saveDir }), /確かめられませんでした/);
+  assert.equal(existsSync(saveDir), false);
 });
 
 test("SHA256SUMS.txt の行を読む（sha256sum の 2 つの書き方）", () => {

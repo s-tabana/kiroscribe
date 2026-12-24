@@ -21,7 +21,7 @@ import { appEnvironment, test } from "../lib/app.mjs";
 import { createGate } from "../lib/mock-server.mjs";
 import { createNote, noteTitles, openSettings, saveSettings, closeSettings, sel, settingsCheck } from "../lib/ui.mjs";
 import { chooseMenuItem, clickTrayIcon, closeMenu, openMenu, pressButton, trayIcons, visibleWindows } from "../lib/uia.mjs";
-import { createSigningKey, publishFile, signFile } from "../lib/update-fixture.mjs";
+import { createSigningKey, publishFile, signFile, signStatement, testMldsa65Key } from "../lib/update-fixture.mjs";
 import { BUILD_INFO } from "./build.mjs";
 import {
   autostartCommand,
@@ -52,8 +52,10 @@ const UPDATE_TIMEOUT = 15 * 60_000;
 const bannerError = `${sel.updateBanner} [role="alert"]`;
 const TRAY_TOOLTIP = "Kiroscribe（会議の自動検出）";
 const TRAY_OPEN = "Kiroscribe を開く";
+// 追加の署名の公開鍵は、使い捨ての鍵に差し替える（E2E テスト用のビルドだけが読む）
+const updateConfig = () => ({ updateMldsa65Pubkey: testMldsa65Key().publicKey });
 // 自動の更新は起動の直後に進むので、WebDriver でつながる前にアプリが終了しないよう、最初の確認を少し遅らせる
-const AUTO_UPDATE_OPTIONS = { timeout: UPDATE_TIMEOUT, config: { timing: { updateFirstCheckMs: 10_000 } } };
+const AUTO_UPDATE_OPTIONS = { timeout: UPDATE_TIMEOUT, config: { ...updateConfig(), timing: { updateFirstCheckMs: 10_000 } } };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** アプリに作業フォルダを伝える引数。インストーラが起動し直したアプリにも引き継がれる（環境変数は引き継がれないことがある） */
@@ -92,6 +94,7 @@ function publishNewVersion(ctx, { signature } = {}) {
     fileName: path.basename(build.new.installer),
     bytes: fs.readFileSync(build.new.installer),
     signature: signature ?? fs.readFileSync(build.new.signature, "utf8").trim(),
+    mldsa65: signStatement(build.new.installer, NEW),
     notes: "- 本物のインストーラでの更新",
   });
 }
@@ -204,7 +207,7 @@ test("[TRY-009][TRY-008] 設定に合わせて Windows の自動起動に登録�
   }
 });
 
-test("[UPD-010][SEC-010] 本物のインストーラでも、信頼していない鍵で署名された更新は実行せず、入っている版はそのまま", async (ctx) => {
+test("[UPD-010][SEC-010] 本物のインストーラでも、信頼していない鍵で署名された更新は実行せず、入っている版はそのまま", { config: updateConfig() }, async (ctx) => {
   // 新しい版のインストーラに、アプリが信頼していない鍵で署名し直したものを配る
   const copy = path.join(ctx.work.dir, path.basename(build.new.installer));
   fs.copyFileSync(build.new.installer, copy);
@@ -364,7 +367,7 @@ function assertStillRunningOldVersion(ctx, { pid, launches }) {
   assert.equal(ctx.work.launches().length, launches, "アプリが起動し直した");
 }
 
-test("[UPD-015] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT }, async (ctx) => {
+test("[UPD-015] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
   publishNewVersion(ctx);
   // メインウィンドウを閉じるまで、ダウンロードの応答を止めておく
   const download = createGate();
@@ -432,7 +435,7 @@ test("[UPD-030] 自動インストールでインストーラを起動できな�
   });
 });
 
-test("[UPD-012][UPD-013][UPD-029] ［更新］で、インストーラが新しい版を入れてアプリを起動し直し、ウィンドウを出す。データはそのまま残る", { timeout: UPDATE_TIMEOUT }, async (ctx) => {
+test("[UPD-012][UPD-013][UPD-029] ［更新］で、インストーラが新しい版を入れてアプリを起動し直し、ウィンドウを出す。データはそのまま残る", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
   const info = installed();
   // 利用者がデスクトップのショートカットを消していても、更新で作り直さない
   fs.rmSync(shortcuts().desktop, { force: true });

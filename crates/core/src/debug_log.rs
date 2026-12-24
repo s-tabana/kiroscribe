@@ -2310,6 +2310,7 @@ mod tests {
             local_at(2026, 12, 10, 1, 1, 2),
             LogEvent::UpdateInstallFailed {
                 current: "0.5.9".into(),
+                version: None,
                 auto: true,
                 kind: UpdateFailureKind::Other,
                 cause: UpdateFailureCause::Io,

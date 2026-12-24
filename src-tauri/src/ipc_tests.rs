@@ -10,6 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
 
 use kiroscribe_core::secrets::MemorySecretStore;
 use kiroscribe_core::transcript::Speaker;
@@ -26,7 +29,7 @@ use crate::ai::AiState;
 use crate::background::{BackgroundState, MAIN_LABEL};
 use crate::recording::RecorderState;
 use crate::state::AppState;
-use crate::update::UpdateState;
+use crate::update::{UpdateState, UpdateTrust};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -432,27 +435,37 @@ fn mock_app(update_endpoint: &str) -> (tauri::App<MockRuntime>, WebviewWindow<Mo
     mock_app_with_index_dir(update_endpoint, &index_root().join(uuid_like()))
 }
 
+/// 追加の署名の試験用の鍵。テストのプロセスごとに作り、残さない。
+fn mldsa65_key() -> &'static PqdsaKeyPair {
+    static KEY: OnceLock<PqdsaKeyPair> = OnceLock::new();
+    KEY.get_or_init(|| PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).expect("試験用の鍵を作れません"))
+}
+
 fn mock_app_with_index_dir(
     update_endpoint: &str,
     index_dir: &Path,
 ) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    // 模擬サーバーは http なので、https でない配布元も許す
+    let updater = json!({
+        "pubkey": TEST_UPDATE_PUBKEY,
+        "endpoints": [update_endpoint],
+        "dangerousInsecureTransportProtocol": true,
+    });
+    mock_app_with_updater_config(updater, index_dir)
+}
+
+/// 更新のプラグインの設定を指定して作る。
+fn mock_app_with_updater_config(
+    updater_config: Value,
+    index_dir: &Path,
+) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
     let mut context = mock_context(noop_assets());
-    context.config_mut().plugins.0.insert(
-        "updater".into(),
-        json!({
-            "pubkey": TEST_UPDATE_PUBKEY,
-            "endpoints": [update_endpoint],
-            "dangerousInsecureTransportProtocol": true,
-        }),
-    );
-    // 模擬サーバーで、更新の確認とダウンロードもアプリの要求として数える。
-    let updater = tauri_plugin_updater::Builder::new()
-        .header(
-            "user-agent",
-            concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")),
-        )
-        .expect("更新テスト用の User-Agent が不正です");
-    let builder = mock_builder().plugin(updater.build());
+    context
+        .config_mut()
+        .plugins
+        .0
+        .insert("updater".into(), updater_config);
+    let builder = mock_builder().plugin(tauri_plugin_updater::Builder::new().build());
     let app = crate::register_commands(builder)
         .build(context)
         .expect("模擬のアプリを作れません");
@@ -462,6 +475,10 @@ fn mock_app_with_index_dir(
     app.manage(crate::lifecycle::LifecycleState::default());
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
+    app.manage(UpdateTrust::with_public_keys(vec![mldsa65_key()
+        .public_key()
+        .as_ref()
+        .to_vec()]));
     app.manage(
         kiroscribe_core::debug_log::DebugLog::open_with_clock(debug_log_dir(), log_time)
             .expect("デバッグ用のログを用意できません"),

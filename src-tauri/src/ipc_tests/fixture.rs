@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kiroscribe_core::e2e as core;
 use kiroscribe_core::error::{CoreError, Result as CoreResult};
 use kiroscribe_core::meetings::MeetingEvent;
@@ -22,7 +24,7 @@ use tauri::{Listener, Manager, WebviewWindow, WebviewWindowBuilder};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use super::{frontend, invoke, mock_app};
+use super::{frontend, invoke, mldsa65_key, mock_app};
 use crate::background::POPUP_LABEL;
 use crate::state::AppState;
 
@@ -101,6 +103,8 @@ pub(super) struct Api {
     /// ログの回収の入口が返す HTTP の状態（`None` なら受け付ける）
     pub log_intake_status: Mutex<Option<u16>>,
     pub log_intake_delay: Mutex<Duration>,
+    /// 更新の配布元 `/update-changing/` が返す `latest.json`（`None` なら 404）
+    pub latest_json: Mutex<Option<Vec<u8>>>,
 }
 
 type CompanionReply = dyn Fn(&Value) -> ResponseTemplate + Send + Sync;
@@ -119,6 +123,7 @@ impl Api {
             models_delay: Mutex::new(Duration::ZERO),
             log_intake_status: Mutex::new(None),
             log_intake_delay: Mutex::new(Duration::ZERO),
+            latest_json: Mutex::new(None),
         }
     }
 
@@ -133,6 +138,7 @@ impl Api {
         *self.transcription_delay.lock().unwrap() = Duration::ZERO;
         *self.transcription_text.lock().unwrap() = None;
         *self.claude.lock().unwrap() = Self::default_claude();
+        *self.latest_json.lock().unwrap() = None;
         *self.companion_reply.lock().unwrap() = None;
         *self.models.lock().unwrap() = None;
         *self.models_delay.lock().unwrap() = Duration::ZERO;
@@ -278,17 +284,49 @@ impl Respond for LogIntake {
     }
 }
 
+/// テストの中で内容を差し替える `latest.json`
+struct LatestJson(Arc<Api>);
+
+impl Respond for LatestJson {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        match self.0.latest_json.lock().unwrap().clone() {
+            Some(body) => ResponseTemplate::new(200).set_body_bytes(body),
+            None => ResponseTemplate::new(404),
+        }
+    }
+}
+
+/// `latest.json` の `mldsa65`: 配布物の記述を作り、`key` で署名したもの
+/// （`crates/update-trust/tests/signing.rs` と同じ作り方）。
+pub(super) fn mldsa65(key: &PqdsaKeyPair, version: &str, artifact: &[u8]) -> Value {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA512, artifact);
+    let sha512: String = hash
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let size = artifact.len();
+    let statement = format!(
+        "update-statement/1\nproduct=kiroscribe\nchannel=stable\nversion={version}\nbuild=0\nos=windows\narch=x86_64\nkind=nsis\nsize={size}\nsha512={sha512}\n"
+    );
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    key.sign(statement.as_bytes(), &mut signature)
+        .expect("署名できません");
+    json!({ "statement": STANDARD.encode(statement), "signatures": [STANDARD.encode(signature)] })
+}
+
 /// 模擬の配布元が配る更新のファイル。
-fn update_package() -> Vec<u8> {
+pub(super) fn update_package() -> Vec<u8> {
     vec![7u8; 4096]
 }
 
 /// [`update_package`] を、テスト用の鍵（`TEST_UPDATE_PUBKEY`）で、バージョン 99.0.0 として署名したもの
 /// （`tauri signer sign --app-version 99.0.0` の出力）。
-const PACKAGE_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcVFHYkZ6R3BNczZ3Y3J5Uk5jR2Ntdkk2cVVNU2hUSHRJOVRhOHhVdFFxeUFCVjJUNjk3dzdrR2dMcTlUUVVpZFJNSzJ0ZHdoaGZ1Q2dkYloxM3V5bmxQYS94dVdoakFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NDA1MTcwCWZpbGU6cGFja2FnZS5iaW4JdmVyc2lvbjo5OS4wLjAKbE1mSFMwcUJ1OStiTTg4WWRpUDA2dVBLaU9zMlRkbEs2aWNTbFlwdW5Fa3V2Q29HdTlYcXlySkpiSTdIcmZSUU5LV3RqWGdra0cxSXRVeEp3c0cwRHc9PQo=";
+pub(super) const PACKAGE_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcVFHYkZ6R3BNczZ3Y3J5Uk5jR2Ntdkk2cVVNU2hUSHRJOVRhOHhVdFFxeUFCVjJUNjk3dzdrR2dMcTlUUVVpZFJNSzJ0ZHdoaGZ1Q2dkYloxM3V5bmxQYS94dVdoakFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NDA1MTcwCWZpbGU6cGFja2FnZS5iaW4JdmVyc2lvbjo5OS4wLjAKbE1mSFMwcUJ1OStiTTg4WWRpUDA2dVBLaU9zMlRkbEs2aWNTbFlwdW5Fa3V2Q29HdTlYcXlySkpiSTdIcmZSUU5LV3RqWGdra0cxSXRVeEp3c0cwRHc9PQo=";
 
 /// 更新の配布元（latest.json）。`package` は、どの環境向けにも同じものを返す。
-fn update_manifest(signature: &str, package_url: &str) -> Value {
+/// 追加の署名は、[`update_package`] をバージョン 99.0.0 として試験用の鍵で署名したもの。
+pub(super) fn update_manifest(signature: &str, package_url: &str) -> Value {
     let platform = json!({ "signature": signature, "url": package_url });
     let mut platforms = serde_json::Map::new();
     for os in ["linux", "windows", "darwin"] {
@@ -301,6 +339,7 @@ fn update_manifest(signature: &str, package_url: &str) -> Value {
         "notes": "- 模擬サーバーの更新",
         "pub_date": "2026-12-01T00:00:00Z",
         "platforms": platforms,
+        "mldsa65": mldsa65(mldsa65_key(), "99.0.0", &update_package()),
     })
 }
 
@@ -378,6 +417,7 @@ async fn start_server(api: Arc<Api>) -> MockServer {
     //   /update-signed/       署名が正しい
     //   /update-signed-slow/  署名が正しく、ダウンロードに時間がかかる
     //   /update-none/         まだリリースがない（404）
+    //   /update-changing/     latest.json をテストの中で差し替える。配布物は同じ
     for (name, signature, delay) in [
         ("update", "bm90IGEgc2lnbmF0dXJl", Duration::ZERO),
         ("update-signed", PACKAGE_SIGNATURE, Duration::ZERO),
@@ -405,6 +445,16 @@ async fn start_server(api: Arc<Api>) -> MockServer {
             .mount(&server)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path("/update-changing/latest.json"))
+        .respond_with(LatestJson(api.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/update-changing/package"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(update_package()))
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/update-none/latest.json"))
         .respond_with(ResponseTemplate::new(404))
@@ -513,6 +563,7 @@ pub(super) fn fixture() -> &'static Fixture {
             update_endpoint: Some(format!("{server_uri}/update/latest.json")),
             log_intake_url: Some(format!("{server_uri}/logs")),
             update_pubkey: None,
+            update_mldsa65_pubkey: None,
             main_visible_at_start: false,
             tray_unavailable: false,
             register_autostart: false,

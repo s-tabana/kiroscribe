@@ -2,3 +2,4 @@
 browser-extension/*.js text eol=lf
 browser-extension/*.json text eol=lf
 browser-extension/signed/*.xpi binary
+crates/update-trust/keys/*.pub text eol=lf

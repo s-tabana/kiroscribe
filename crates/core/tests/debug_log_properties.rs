@@ -1279,6 +1279,7 @@ log_event_names!(
     LogSubmitDone,
     LogSubmitFailed,
     UpdateChecked,
+    UpdateSelfChecked,
     UpdateAutoDecision,
     UpdateInstalling,
     UpdateInstallPostponed,
@@ -1551,6 +1552,10 @@ proptest! {
                 version_skipped: false,
                 version: Some("0.5.12".to_string()),
             },
+            LogEvent::UpdateSelfChecked {
+                version: "0.5.11".to_string(),
+                refusal: None,
+            },
             LogEvent::UpdateInstalling {
                 auto: true,
                 from: "0.5.11".to_string(),
@@ -1562,6 +1567,7 @@ proptest! {
             },
             LogEvent::UpdateCheckFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 kind: UpdateFailureKind::Network,
                 cause: UpdateFailureCause::Timeout,
                 status: None,
@@ -1570,6 +1576,7 @@ proptest! {
             },
             LogEvent::UpdateDownloadFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 auto: true,
                 kind: UpdateFailureKind::Signature,
                 cause: UpdateFailureCause::SignedVersionMismatch,
@@ -1579,6 +1586,7 @@ proptest! {
             },
             LogEvent::UpdateInstallFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 auto: false,
                 kind: UpdateFailureKind::Other,
                 cause: UpdateFailureCause::Other,
