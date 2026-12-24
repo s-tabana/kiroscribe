@@ -1,6 +1,6 @@
 # 開発の手順
 
-Kiroscribe をビルドする人のための説明です。リリースの出し方は [release.md](release.md) に、アプリの使い方は [guide.md](guide.md) にあります。
+Kiroscribe をビルドする人と、拡張機能を署名する人のための説明です。リリースの出し方は [release.md](release.md) に、アプリの使い方は [guide.md](guide.md) にあります。
 
 ## 構成
 
