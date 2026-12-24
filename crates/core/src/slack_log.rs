@@ -5696,8 +5696,9 @@ mod tests {
         }
     }
 
-    /// 参加中に専用ログが切り替わり、次の専用ログができる前に再参加して Kiroscribe を起動し直すと、
-    /// 切り替え前の参加の行だけでは録音を再開しない。録音セッションが Active なら再開する。
+    /// 参加中に専用ログが切り替わり、次の専用ログができる前に再参加し、専用ログができた後に
+    /// Kiroscribe を起動し直すと、切り替え前の参加の行だけでは録音を再開しない。
+    /// 録音セッションが Active なら再開する。
     // [MTG-050]
     #[test]
     fn restart_does_not_resume_from_the_join_before_the_package_log_switch_without_audio() {
@@ -9160,16 +9161,22 @@ mod tests {
     }
 
     /// 専用ログが消えている間に退出の行だけが書かれ、状態の行が無いと、消えていた長さにかかわらず退出とみなさない。
-    /// 20 秒未満の消失では録音が続き、それより長い消失では専用ログの復帰後に再開する。
+    /// 専用ログの復帰が終了の猶予に間に合えば録音が続き、間に合わなければ復帰後に再開する。
     // [MTG-050]
     #[test]
     fn a_leave_without_a_state_row_does_not_end_the_huddle_for_any_length_of_absence() {
+        // 消失は 60 秒に始まる。20 秒未満で戻れば、読み取り位置を保って判定を続ける（MTG-051）。
+        // 20 秒たっても戻らなければ参加中でなくなり、80 秒から 20 秒後の 100 秒で終了する（MTG-008）。
+        // 復帰した専用ログは 2 秒以内に見つける（MTG-049）。
+        // 終了の前に見つければ録音が続き、後なら 4 秒の開始の確定で再開する（MTG-007）。
         let continued: &[(i64, bool)] = &[(26, true)];
         for (gap, events) in [
             (10, continued),
             (18, continued),
-            (24, &[(26, true), (100, false), (146, true)]),
-            (60, &[(26, true), (100, false), (146, true)]),
+            (24, continued),
+            (36, continued),
+            (40, &[(26, true), (100, false), (106, true)]),
+            (60, &[(26, true), (100, false), (126, true)]),
             (200, &[(26, true), (100, false), (266, true)]),
         ] {
             let mut s = Installs::running(&[STORE]);
@@ -9182,6 +9189,7 @@ mod tests {
             s.to(64);
             s.mic = false;
             s.write(REGULAR, &[("sh_room_leave,", 64)]);
+            modify_at(&s, REGULAR, 64);
             s.to(60 + gap);
             fs::rename(path.with_extension("kept"), path).unwrap();
             s.to(400);
