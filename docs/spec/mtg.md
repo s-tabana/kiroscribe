@@ -318,7 +318,7 @@
 
 ## 拡張機能とホスト
 
-- **MTG-066** ［単体］ 拡張機能の対象のサイトは、`meet.google.com`（Google Meet）、`app.slack.com`（Slack ハドル）、`discord.com`（Discord）、`teams.microsoft.com`・`teams.live.com`・`teams.cloud.microsoft`（Teams）、`zoom.us` のサブドメイン（`app.zoom.us` など。Zoom）である。
+- **MTG-066** ［単体］ 拡張機能の対象のサイトは、ホスト名が `meet.google.com`（Google Meet）、`app.slack.com`（Slack ハドル）、`discord.com`（Discord）、`teams.microsoft.com`・`teams.live.com`・`teams.cloud.microsoft`（Teams）のどれかのものと、ホスト名が `zoom.us` のサブドメイン（`app.zoom.us` など。Zoom）のものである。
   Zoom はサブドメインが対象で、`zoom.us` そのものは含まない。
 - **MTG-042** ［単体］ 拡張機能（Manifest V3。Chromium 系と Firefox 系で同じもの）は、対象のサイトのページの中（`world: MAIN`、すべてのフレーム）で `getUserMedia` を包み、返した音声のトラックのうち `readyState` が `ended` でないものを、フレームごとのマイクの数として数える。ミュート（`enabled` が false）のトラックも数える。`stop()` で終えたトラックは `ended` のイベントを出さないため、0.5 秒ごとに `readyState` を確かめる。`RTCPeerConnection` のうち `connectionState` が `connected` のものの数（接続中の数）も数える。
 - **MTG-043** ［単体・E2E］ 拡張機能が Native Messaging のホストに送るのは、次の通知だけ: 背景のスクリプトがホストにつないだとき（`hello`。拡張機能の版）、対象のサイトのフレームでページが始まったとき（`page-start`）、マイクの数か接続中の数が変わったときと、マイクの数が 1 以上の間の 5 秒ごと（`mics`。マイクの数と接続中の数）、タブが対象のサイトから別のサイトに移ったとき（`tab-left`）、対象のサイトを開いていたタブを閉じたとき（`tab-closed`）。`page-start` と `mics` のタブの番号・フレームの番号・ホスト名は、背景のスクリプトが送り元（`sender`）から付ける。`tab-left` と `tab-closed` のホスト名は、背景のスクリプトが持つ、タブとホスト名の対応表から付ける（対応表には、`sender` から得たホスト名と、タブの URL が変わったときのホスト名を記録する）。ページから届いた値のうち、使うのはマイクの数と接続中の数だけ。URL のパスとクエリ、窓やタブの題、音声、会議の名前は送らない。
