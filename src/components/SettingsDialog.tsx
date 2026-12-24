@@ -33,6 +33,7 @@ import {
 import { CompanionSection } from "./CompanionSection";
 import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
+import { LogSubmitDialog } from "./LogSubmitDialog";
 import { Markdown } from "./Markdown";
 import { UpdateProgress } from "./UpdateBanner";
 import { CloseIcon, ExternalLinkIcon, KeyIcon, LogoMark } from "./icons";
@@ -1053,28 +1054,13 @@ function DebugLogSave() {
   );
 }
 
-/** 提出の前に出す確認の文 */
-export const DEBUG_LOG_SUBMIT_CONFIRM =
-  "デバッグ用のログを開発者に送ります。\n\n" +
-  "送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-  "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n" +
-  DEBUG_LOG_EXIT_DETAILS + "\n" +
-  "ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-  "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
-  "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other\n" +
-  "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ\n" +
-  "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n\n" +
-  "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。\n\n" +
-  "送ったログは開発者だけが見られる場所に置き、30 日で消します。\n" +
-  "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。送りますか？";
-
 /** オフラインのときの文 */
 export const DEBUG_LOG_SUBMIT_OFFLINE =
   "インターネットにつながっていないため、ログを送れません。接続してから、もう一度お試しください";
 
 type SubmitState =
   | { phase: "idle" }
-  | { phase: "confirming" }
+  | { phase: "confirming"; previous: SubmitState }
   | { phase: "packing" }
   | { phase: "sending"; percent: number }
   | { phase: "done"; id: string }
@@ -1088,7 +1074,7 @@ function isOffline(): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
-/** 設定画面を閉じても、確認から提出の完了まで同じ状態を使う。 */
+/** 確認と提出の状態。送り始めた後は、設定画面を閉じても提出の完了まで同じ状態を使う */
 function createLogSubmission(backend: Backend) {
   const listeners = new Set<() => void>();
   let state: SubmitState = { phase: "idle" };
@@ -1097,23 +1083,27 @@ function createLogSubmission(backend: Backend) {
     listeners.forEach((listener) => listener());
   };
 
-  const submit = async () => {
+  /** 確認を開く。取りやめたら、開く前の状態に戻す */
+  const open = () => {
     if (submissionBusy(state)) return;
     if (isOffline()) {
       setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
       return;
     }
-    const previous = state;
-    setState({ phase: "confirming" });
+    setState({ phase: "confirming", previous: state });
+  };
+
+  const cancel = () => {
+    if (state.phase === "confirming") setState(state.previous);
+  };
+
+  const send = async () => {
+    if (state.phase !== "confirming") return;
+    if (isOffline()) {
+      setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
+      return;
+    }
     try {
-      if (!(await backend.confirm(DEBUG_LOG_SUBMIT_CONFIRM, "デバッグ用のログを提出", "info"))) {
-        setState(previous);
-        return;
-      }
-      if (isOffline()) {
-        setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
-        return;
-      }
       setState({ phase: "packing" });
       const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
       let listening = true;
@@ -1137,7 +1127,9 @@ function createLogSubmission(backend: Backend) {
   };
 
   return {
-    submit,
+    open,
+    cancel,
+    send,
     getState: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -1156,10 +1148,35 @@ function DebugLogSubmit() {
     logSubmissions.set(backend, submission);
   }
   const state = useSyncExternalStore(submission.subscribe, submission.getState);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
+
+  // 設定画面を閉じたら確認を取りやめる。確認中のまま残ると、提出のボタンを使えなくなる
+  useEffect(() => () => submission.cancel(), [submission]);
+
+  // 確認を閉じたら提出のボタンに戻る。送り始めてボタンを使えないときは、設定画面に残す
+  useEffect(() => {
+    if (state.phase === "confirming") {
+      wasConfirming.current = true;
+      return;
+    }
+    const button = buttonRef.current;
+    if (!wasConfirming.current || !button) return;
+    wasConfirming.current = false;
+    if (button.disabled) button.closest<HTMLElement>('[role="dialog"]')?.focus();
+    else button.focus();
+  }, [state.phase]);
 
   return (
     <div className="about-record">
-      <button type="button" className="link-button" onClick={submission.submit} disabled={submissionBusy(state)}>
+      {state.phase === "confirming" && <LogSubmitDialog onSend={submission.send} onCancel={submission.cancel} />}
+      <button
+        type="button"
+        className="link-button"
+        ref={buttonRef}
+        onClick={submission.open}
+        disabled={submissionBusy(state)}
+      >
         デバッグ用のログを提出…
       </button>
       <small className="hint">

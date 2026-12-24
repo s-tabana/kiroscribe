@@ -2466,6 +2466,58 @@ kbd {
   background: var(--line);
 }
 
+/* ---------- ログの提出の確認 ---------- */
+
+.log-submit-modal {
+  width: min(560px, 100%);
+  text-align: left;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.log-submit-modal h3 {
+  margin: 10px 0 2px;
+  font-size: 13px;
+}
+
+.log-submit-modal ul {
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.log-submit-modal .modal-body p {
+  margin: 8px 0 0;
+}
+
+.log-submit-toggle {
+  margin-top: 10px;
+}
+
+.log-submit-toggle::before {
+  content: "▸";
+  margin-right: 4px;
+}
+
+.log-submit-toggle[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+/* 画面が低いとき（拡大率が高いとき）は余白を詰めて、説明を読む高さを残す */
+@media (max-height: 420px) {
+  .modal-backdrop:has(> .log-submit-modal) {
+    padding: 8px;
+  }
+
+  .log-submit-modal {
+    max-height: calc(100vh - 16px);
+  }
+
+  .log-submit-modal .modal-header,
+  .log-submit-modal .modal-footer {
+    padding: 8px 16px;
+  }
+}
+
 .resume-modal {
   width: min(500px, 100%);
 }
