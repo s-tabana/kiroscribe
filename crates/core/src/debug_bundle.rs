@@ -437,7 +437,7 @@ mod tests {
         let known = SafeSettings::new(&Settings::default(), None);
         assert_eq!(known.language, "ja");
         assert_eq!(known.transcription_model, "gpt-transcribe");
-        assert_eq!(known.claude_model, "claude-opus-5-5");
+        assert_eq!(known.claude_model, "claude-opus-5-6");
         assert!(known.companion);
         assert_eq!(known.companion_model, "claude-haiku-5-5");
     }

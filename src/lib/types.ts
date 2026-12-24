@@ -96,7 +96,7 @@ export const DEFAULT_SETTINGS: Settings = {
   transcriptionProvider: "openai",
   transcriptionBaseUrl: "",
   transcriptionModel: TRANSCRIPTION_MODEL,
-  claudeModel: "claude-opus-5-5",
+  claudeModel: "claude-opus-5-6",
   inputDeviceId: null,
   captureSystemAudio: true,
   myName: "",
