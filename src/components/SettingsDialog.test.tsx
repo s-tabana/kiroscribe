@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
-  DEBUG_LOG_SUBMIT_CONFIRM,
   DEBUG_LOG_SUBMIT_OFFLINE,
   debugBundleFileName,
 } from "./SettingsDialog";
@@ -1189,19 +1188,36 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");
 
-    await user.click(await screen.findByRole("button", { name: "デバッグ用のログを保存…" }));
+    // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
+    await user.click(await screen.findByRole("button", { name: "詳しい内容" }));
+    const contents = screen.getByRole("group", { name: "詳しい内容" });
+    for (const text of [
+      "会議の検出の記録（",
+      "終了理由、Windows のセッション終了通知、前回の終了記録の欠落",
+      "パニック時は、スレッド区分と進行中の処理区分を記録します。",
+      "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。",
+      "ログと会議の検出の記録に残すアプリ名は、次の範囲です。",
+      "既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）",
+      "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名",
+      "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）",
+      "それ以外は other",
+      "録音・ノート・文字起こし・議事録・AI チャットの内容",
+      "API キー",
+      "窓やタブの題",
+      "ローカルのパス",
+      "利用者名",
+      "外部由来の自由記述エラー本文",
+      "パニックのメッセージ",
+      "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。",
+    ]) {
+      expect(contents).toHaveTextContent(text);
+    }
+    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "デバッグ用のログを保存…" }));
 
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
-    // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    const logContents = screen.getByText(/不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。/);
-    expect(logContents).toHaveTextContent("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
-    expect(logContents).toHaveTextContent("パニック時は、スレッド区分と進行中の処理区分を記録します。");
-    expect(logContents).toHaveTextContent("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
-    expect(screen.getByText(/ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update\.exe・msedgewebview2\.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、Windows の既定の Program Files・Program Files \(x86\)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と \. _ - だけで構成され、\.exe で終わる実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と \. _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。/)).toBeInTheDocument();
-    expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。/)).toBeInTheDocument();
-    expect(screen.getByText(/旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。/)).toBeInTheDocument();
-    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
 
   it("[LOG-011] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
@@ -1395,8 +1411,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
   function setupSubmit(
     submitLogs?: (progress: (value: { sent: number; total: number }) => void) => Promise<LogSubmission>,
   ) {
-    const confirm = vi.fn(() => true);
-    const backend = createMemoryBackend({ confirm, submitLogs });
+    const backend = createMemoryBackend({ submitLogs });
     const submit = vi.spyOn(backend, "submitDebugLogs");
     const dialog = (open: boolean) => (
       <BackendContext.Provider value={backend}>
@@ -1404,58 +1419,142 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
       </BackendContext.Provider>
     );
     const { rerender } = render(dialog(true));
-    return { backend, confirm, submit, setOpen: (open: boolean) => rerender(dialog(open)) };
+    return { backend, submit, setOpen: (open: boolean) => rerender(dialog(open)) };
+  }
+
+  const confirmDialog = () => screen.getByRole("dialog", { name: "デバッグ用のログを開発者に送ります" });
+  const send = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(within(confirmDialog()).getByRole("button", { name: "送る" }));
+
+  /** 見出しのすぐ下の箇条書きの項目 */
+  function itemsUnder(area: HTMLElement, heading: string): string[] {
+    const list = within(area).getByRole("list", { name: heading });
+    return within(list).getAllByRole("listitem").map((item) => item.textContent ?? "");
   }
 
   it("[SET-014][SEC-015] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
     const user = userEvent.setup();
-    const { confirm, submit } = setupSubmit();
-    confirm.mockReturnValue(false);
+    const { submit } = setupSubmit();
 
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
+    const dialog = confirmDialog();
 
-    expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("パニック時は、スレッド区分と進行中の処理区分を記録します。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain(
-      "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。",
+    expect(itemsUnder(dialog, "送るもの")).toEqual([
+      "アプリの動きの記録",
+      "会議の検出の記録（使ったアプリの名前と、会議のサイトのホスト名を含むことがあります）",
+      "アプリと Windows のバージョン、CPU の種類などの環境の情報",
+      "設定のオン・オフと、選んだサービスの区分",
+    ]);
+    expect(itemsUnder(dialog, "送らないもの")).toEqual([
+      "録音・ノート・文字起こし・議事録・AI チャットの内容と、API キー",
+    ]);
+    expect(dialog).toHaveTextContent(
+      "送ったログは開発者だけが見られる場所に置き、30 日で消します。受付先が記録する送信元の IP アドレスも、同じ扱いです。",
     );
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("アプリの作者");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("受け取り側");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("IP アドレスを送");
+
+    await user.click(within(dialog).getByRole("button", { name: "詳しい内容" }));
+    const details = within(dialog).getByRole("group", { name: "詳しい内容" });
+
+    expect(itemsUnder(details, "ZIP に入るもの")).toEqual([
+      "アプリの動きの記録（会議の検出の判断、文字起こしと AI の処理（議事録の作成、AI チャット）の成否・時間・エラー分類コード、ノートごとの乱数の ID）",
+      "起動と終了、更新の確認とインストール、録音と文字起こしの件数・時間・データの量、モデルの一覧の取得の成否と件数、画面のエラーと失敗した操作の分類、拡張機能との接続の準備の失敗、ログの提出の結果と提出の番号",
+      "会議の相棒の判定・選択の成否と停止の理由、相棒のウィンドウの状態、相棒が読んだブラウザの履歴とブックマークの件数",
+      "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。",
+      "パニック時は、スレッド区分と進行中の処理区分を記録します。",
+      "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。",
+      "「詳しい記録を残す」をオンにした間は、文字起こしの 1 件ごとの話者・時刻・文字数・捨てた理由も記録します。",
+      "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）",
+      "会議の検出の判断と記録には、会議のサイトのホスト名、ブラウザのプロセス ID と起動時刻、マイクの許可の状態も含まれます。",
+    ]);
+    expect(itemsUnder(details, "送るときに添えるもの")).toEqual([
+      "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。",
+    ]);
+    expect(itemsUnder(details, "環境の情報と設定")).toEqual([
+      "アプリと OS のバージョン",
+      "Windows のビルド番号",
+      "CPU の種類",
+      "ZIP を作った時刻",
+      "「詳しい記録を残す」の期限",
+      "設定の API キー・呼び名・マイクは、設定済みかどうかだけ",
+      "会議の相棒・相手の声の取り込み・会議の自動検出・Windows の起動時の起動・自動更新のオン・オフ",
+      "接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない",
+    ]);
+    expect(itemsUnder(details, "記録するアプリ名の範囲")).toEqual([
+      "既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）",
+      "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名",
+      "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）",
+      "それ以外は other",
+    ]);
+    expect(details).toHaveTextContent("ログと会議の検出の記録に残すアプリ名は、次の範囲です。");
+    expect(itemsUnder(details, "ZIP に入らないもの")).toEqual([
+      "録音・ノート・文字起こし・議事録・AI チャットの内容",
+      "API キー",
+      "窓やタブの題",
+      "URL のパスとクエリ",
+      "ローカルのパス",
+      "利用者名",
+      "外部由来の自由記述エラー本文",
+      "パニックのメッセージ",
+      "文字起こしの「その他（OpenAI 互換）」で入力した URL・ホスト名・自由入力のモデル名",
+      "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。",
+    ]);
+    expect(itemsUnder(details, "保管と削除")).toEqual([
+      "送ったログは開発者だけが見られる場所に置き、30 日で消します。",
+      "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。",
+    ]);
+    expect(dialog).not.toHaveTextContent("タブの名前");
+    expect(dialog).not.toHaveTextContent("アプリの作者");
+    expect(dialog).not.toHaveTextContent("受け取り側");
+    expect(dialog).not.toHaveTextContent("IP アドレスを送");
+
+    await user.click(within(dialog).getByRole("button", { name: "やめる" }));
     expect(submit).not.toHaveBeenCalled();
     expect(screen.queryByText(/ログを提出しました/)).not.toBeInTheDocument();
   });
 
-  it("[SET-015] 確認中や送信中に設定を開き直しても提出を重ねない", async () => {
+  it("[LOG-011][SET-014] 保存の説明は 1 文と「詳しい内容」にし、提出の確認と同じ内容を出す", async () => {
     const user = userEvent.setup();
-    let answer: (value: boolean) => void = () => undefined;
+    setupSubmit();
+    expect(
+      await screen.findByText("不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。"),
+    ).toBeVisible();
+    const toggle = screen.getByRole("button", { name: "詳しい内容" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("group", { name: "詳しい内容" })).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    const saved = screen.getByRole("group", { name: "詳しい内容" });
+    const headings = within(saved).getAllByRole("heading").map((heading) => heading.textContent ?? "");
+    expect(headings).toEqual(["ZIP に入るもの", "環境の情報と設定", "記録するアプリ名の範囲", "ZIP に入らないもの"]);
+    const savedItems = headings.map((heading) => itemsUnder(saved, heading));
+    await user.click(toggle);
+
+    await user.click(screen.getByRole("button", { name: "デバッグ用のログを提出…" }));
+    await user.click(within(confirmDialog()).getByRole("button", { name: "詳しい内容" }));
+    const submitted = within(confirmDialog()).getByRole("group", { name: "詳しい内容" });
+    expect(headings.map((heading) => itemsUnder(submitted, heading))).toEqual(savedItems);
+  });
+
+  it("[SET-015] 確認中に閉じると取りやめ、送信中に設定を開き直しても提出を重ねない", async () => {
+    const user = userEvent.setup();
     let finish: (submission: LogSubmission) => void = () => undefined;
-    const { backend, submit, setOpen } = setupSubmit(() => new Promise((resolve) => { finish = resolve; }));
-    const confirm = vi.spyOn(backend, "confirm").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const { submit, setOpen } = setupSubmit(() => new Promise((resolve) => { finish = resolve; }));
     const findButton = () => screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.dblClick(await findButton());
+    expect(screen.getAllByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).toHaveLength(1);
+    setOpen(false);
+    setOpen(true);
+    expect(await findButton()).toBeEnabled();
+    expect(submit).not.toHaveBeenCalled();
+
+    await user.click(await findButton());
+    await send(user);
     setOpen(false);
     setOpen(true);
     expect(await findButton()).toBeDisabled();
     await user.click(await findButton());
-    expect(confirm).toHaveBeenCalledOnce();
-    expect(submit).not.toHaveBeenCalled();
-
-    await act(async () => answer(true));
-    setOpen(false);
-    setOpen(true);
-    expect(await findButton()).toBeDisabled();
+    expect(screen.queryByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).not.toBeInTheDocument();
     expect(screen.getByText("ログをまとめています…")).toBeInTheDocument();
     expect(submit).toHaveBeenCalledOnce();
 
@@ -1483,6 +1582,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     );
 
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
+    await send(user);
     expect(submit).not.toHaveBeenCalled();
     await act(async () => registered());
     expect(await screen.findByRole("progressbar")).toHaveAttribute("value", "25");
@@ -1509,6 +1609,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     const button = await screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.click(button);
+    await send(user);
     expect(submit).toHaveBeenCalledOnce();
     expect(await screen.findByText("ログをまとめています…")).toBeInTheDocument();
     expect(button).toBeDisabled();
@@ -1536,23 +1637,25 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     const button = await screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.click(button);
+    await send(user);
     expect(await screen.findByText(/ログを送れませんでした。送り先につながりませんでした/)).toBeInTheDocument();
     expect(button).toBeEnabled();
 
     submit.mockResolvedValueOnce({ id: "KS-20261127-AAAA", receivedAt: "2026-11-27T12:50:30.217Z" });
     await user.click(button);
+    await send(user);
     expect(await screen.findByText(/ログを提出しました。提出の番号:/)).toHaveTextContent("KS-20261127-AAAA");
     expect(screen.queryByText(/ログを送れませんでした/)).not.toBeInTheDocument();
   });
 
   it("[SET-016] オフラインのときは送らずに、つながっていないことを出す", async () => {
     const user = userEvent.setup();
-    const { confirm, submit } = setupSubmit();
+    const { submit } = setupSubmit();
     const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
     try {
       await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
       expect(await screen.findByText(DEBUG_LOG_SUBMIT_OFFLINE)).toBeInTheDocument();
-      expect(confirm).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).not.toBeInTheDocument();
       expect(submit).not.toHaveBeenCalled();
     } finally {
       online.mockRestore();

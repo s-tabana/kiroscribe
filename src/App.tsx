@@ -117,7 +117,8 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        void createNote();
+        // モーダルダイアログを開いている間は、下の画面にノートを作らず、フォーカスも移さない
+        if (!document.querySelector('[aria-modal="true"]')) void createNote();
       }
     };
     window.addEventListener("keydown", onKey);

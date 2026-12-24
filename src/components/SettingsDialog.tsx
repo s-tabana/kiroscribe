@@ -33,6 +33,7 @@ import {
 import { CompanionSection } from "./CompanionSection";
 import { MeetingDetectionSection } from "./MeetingDetectionSection";
 import { HelpDialog } from "./HelpDialog";
+import { LogDetails, LogSubmitDialog } from "./LogSubmitDialog";
 import { Markdown } from "./Markdown";
 import { UpdateProgress } from "./UpdateBanner";
 import { CloseIcon, ExternalLinkIcon, KeyIcon, LogoMark } from "./icons";
@@ -313,7 +314,9 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
   useEffect(() => {
     // 上にヘルプを開いている間の Esc は、ヘルプだけを閉じる
     if (helpTab) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && onClose();
+    // 上の画面を閉じた Esc を押し続けても、くり返しの入力では設定画面を閉じない
+    const onKey = (e: KeyboardEvent) =>
+      e.key === "Escape" && !e.repeat && !e.isComposing && e.keyCode !== 229 && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, helpTab]);
@@ -459,7 +462,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
 
   return (
     <>
-      <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div
+        className="modal-backdrop"
+        // 上の画面を外側のダブルクリックで閉じると、2 回目の押下がここに届くので、閉じる操作にしない
+        onMouseDown={(e) => e.target === e.currentTarget && e.detail < 2 && onClose()}
+      >
         <div
           className="modal"
           role="dialog"
@@ -945,11 +952,6 @@ export function debugBundleFileName(now: Date): string {
   return `kiroscribe-debug-${date}-${two(now.getHours())}${two(now.getMinutes())}.zip`;
 }
 
-const DEBUG_LOG_EXIT_DETAILS =
-  "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。" +
-  "パニック時は、スレッド区分と進行中の処理区分を記録します。" +
-  "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。";
-
 /**
  * デバッグ用のログ: 「詳しい記録」の切り替えと、ログをまとめた zip の保存
  * （会議を自動で検出できなかった・録音が止まった などのときに、原因を調べるため）
@@ -1032,18 +1034,8 @@ function DebugLogSave() {
       <button type="button" className="link-button" onClick={() => void save()} disabled={busy}>
         デバッグ用のログを保存…
       </button>
-      <small className="hint">
-        {"不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。" +
-          "入るのは、アプリの動きの記録（起動と終了、更新の確認、会議の検出の判断、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、モデルの一覧の取得の成否と件数）、" +
-          "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-          "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）です。" +
-          DEBUG_LOG_EXIT_DETAILS +
-          "ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-          "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
-          "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。" +
-          "録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。" +
-          "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"}
-      </small>
+      <small className="hint">不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。</small>
+      <LogDetails heading="h4" />
       {message && (
         <p className={message.kind === "ok" ? "ok-text" : "error-text"} role="status">
           {message.text}
@@ -1053,28 +1045,13 @@ function DebugLogSave() {
   );
 }
 
-/** 提出の前に出す確認の文 */
-export const DEBUG_LOG_SUBMIT_CONFIRM =
-  "デバッグ用のログを開発者に送ります。\n\n" +
-  "送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、" +
-  "アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n" +
-  DEBUG_LOG_EXIT_DETAILS + "\n" +
-  "ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、" +
-  "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、" +
-  "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other\n" +
-  "送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ\n" +
-  "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n\n" +
-  "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。\n\n" +
-  "送ったログは開発者だけが見られる場所に置き、30 日で消します。\n" +
-  "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。送りますか？";
-
 /** オフラインのときの文 */
 export const DEBUG_LOG_SUBMIT_OFFLINE =
   "インターネットにつながっていないため、ログを送れません。接続してから、もう一度お試しください";
 
 type SubmitState =
   | { phase: "idle" }
-  | { phase: "confirming" }
+  | { phase: "confirming"; previous: SubmitState }
   | { phase: "packing" }
   | { phase: "sending"; percent: number }
   | { phase: "done"; id: string }
@@ -1088,7 +1065,7 @@ function isOffline(): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
-/** 設定画面を閉じても、確認から提出の完了まで同じ状態を使う。 */
+/** 確認と提出の状態。送り始めた後は、設定画面を閉じても提出の完了まで同じ状態を使う */
 function createLogSubmission(backend: Backend) {
   const listeners = new Set<() => void>();
   let state: SubmitState = { phase: "idle" };
@@ -1097,23 +1074,27 @@ function createLogSubmission(backend: Backend) {
     listeners.forEach((listener) => listener());
   };
 
-  const submit = async () => {
+  /** 確認を開く。取りやめたら、開く前の状態に戻す */
+  const open = () => {
     if (submissionBusy(state)) return;
     if (isOffline()) {
       setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
       return;
     }
-    const previous = state;
-    setState({ phase: "confirming" });
+    setState({ phase: "confirming", previous: state });
+  };
+
+  const cancel = () => {
+    if (state.phase === "confirming") setState(state.previous);
+  };
+
+  const send = async () => {
+    if (state.phase !== "confirming") return;
+    if (isOffline()) {
+      setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
+      return;
+    }
     try {
-      if (!(await backend.confirm(DEBUG_LOG_SUBMIT_CONFIRM, "デバッグ用のログを提出", "info"))) {
-        setState(previous);
-        return;
-      }
-      if (isOffline()) {
-        setState({ phase: "error", message: DEBUG_LOG_SUBMIT_OFFLINE });
-        return;
-      }
       setState({ phase: "packing" });
       const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
       let listening = true;
@@ -1137,7 +1118,9 @@ function createLogSubmission(backend: Backend) {
   };
 
   return {
-    submit,
+    open,
+    cancel,
+    send,
     getState: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -1156,10 +1139,39 @@ function DebugLogSubmit() {
     logSubmissions.set(backend, submission);
   }
   const state = useSyncExternalStore(submission.subscribe, submission.getState);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
+
+  // 設定画面を閉じたら確認を取りやめる。確認中のまま残ると、提出のボタンを使えなくなる
+  useEffect(() => () => submission.cancel(), [submission]);
+
+  // 確認を閉じたら提出のボタンに戻る。送り始めてボタンを使えないときは、設定画面に残す
+  useEffect(() => {
+    if (state.phase === "confirming") {
+      wasConfirming.current = true;
+      return;
+    }
+    const button = buttonRef.current;
+    if (!wasConfirming.current || !button) return;
+    wasConfirming.current = false;
+    if (button.disabled) button.closest<HTMLElement>('[role="dialog"]')?.focus();
+    else button.focus();
+  }, [state.phase]);
 
   return (
     <div className="about-record">
-      <button type="button" className="link-button" onClick={submission.submit} disabled={submissionBusy(state)}>
+      {state.phase === "confirming" && <LogSubmitDialog onSend={submission.send} onCancel={submission.cancel} />}
+      <button
+        type="button"
+        className="link-button"
+        ref={buttonRef}
+        onClick={submission.open}
+        // 確認を閉じた Enter を押し続けても、くり返しの入力では確認を開き直さない
+        onKeyDown={(e) => {
+          if (e.repeat && e.key === "Enter") e.preventDefault();
+        }}
+        disabled={submissionBusy(state)}
+      >
         デバッグ用のログを提出…
       </button>
       <small className="hint">

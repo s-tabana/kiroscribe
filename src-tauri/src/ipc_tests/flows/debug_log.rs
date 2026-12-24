@@ -956,17 +956,17 @@ fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutatin
         );
     }
 
-    // 画面（SettingsDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
+    // 画面（LogSubmitDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
     let settings_tsx = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("src/components/SettingsDialog.tsx"),
+            .join("src/components/LogSubmitDialog.tsx"),
     )
     .unwrap();
     assert!(
         settings_tsx.contains("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"),
-        "SettingsDialog.tsx と README.txt の旧版ログ説明が食い違っています"
+        "LogSubmitDialog.tsx と README.txt の旧版ログ説明が食い違っています"
     );
 }
 
