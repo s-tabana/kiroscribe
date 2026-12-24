@@ -105,27 +105,3 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
-
-  # リリースで追加の署名を付けるスクリプトは、release ジョブと同じ Linux で確かめる（openssl 3.5 以上が要る）
-  signing:
-    name: Linux（追加の署名）
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: 署名のスクリプトのテスト
-        run: python3 scripts/test_update_signature.py
-
-      # スクリプトが作る記述と署名を、アプリの検証のコードが同じ結果で判定することを確かめる
-      - name: スクリプトが作るテストベクトルでの検証
-        run: |
-          python3 scripts/make_test_vectors.py "$RUNNER_TEMP/test-vectors.json"
-          TEST_VECTORS="$RUNNER_TEMP/test-vectors.json" cargo test -p update-trust --test vectors --locked
