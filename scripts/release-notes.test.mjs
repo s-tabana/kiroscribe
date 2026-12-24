@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -446,6 +446,40 @@ test("[REL-015] 署名の鍵を読むジョブは依存関係の取得もビル�
   const published = requiredStep(publish, /node scripts\/check-published-installer\.mjs/);
   const order = [download, installer, published, sign].map((step) => steps(publish).indexOf(step));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
+});
+
+test("[REL-012][REL-013] 公開の前後に両方の署名を確かめ、公開後に確かめられなければプレリリースに戻す", () => {
+  const publish = block(block(workflow("release"), "jobs"), "release");
+  const latest = requiredStep(publish, /node scripts\/make-latest-json\.mjs/);
+  const github = requiredStep(publish, /gh release create/);
+  const verify = requiredStep(publish, /node scripts\/verify-published-release\.mjs/);
+  const order = [latest, github, verify].map((step) => steps(publish).indexOf(step));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+
+  // 公開の前の検査は、失敗がそのままステップの失敗になる形で呼ぶ
+  const before = commandsOf(latest);
+  assert.match(before,
+    /^node scripts\/verify-update-signature\.mjs +--file "\$INSTALLER" --signature "\$INSTALLER\.sig" --config src-tauri\/tauri\.conf\.json$/m);
+  assert.match(before,
+    /^python3 scripts\/update_signature\.py check .* --manifest "\$LATEST_JSON"$/m);
+
+  const after = commandsOf(verify);
+  assert.match(after,
+    /^ *python3 scripts\/update_signature\.py check .* --manifest release-assets\/published\/latest\.json \|\| ok=false$/m);
+  assert.match(after,
+    /^if \[ "\$ok" != true \]; then\n(?:  .*\n)*?  gh release edit "\$TAG" --prerelease\n  exit 1\nfi$/m);
+});
+
+test("ジョブの名前は、すべてのワークフローで重ならない", () => {
+  const files = readdirSync(new URL("../.github/workflows/", import.meta.url))
+    .filter((file) => file.endsWith(".yml"));
+  const names = files.flatMap((file) => {
+    const jobs = block(workflow(file.replace(/\.yml$/, "")), "jobs");
+    return [...jobs.matchAll(/^([\w-]+):$/gm)]
+      .map(([, id]) => value(block(jobs, id), "name") ?? id);
+  });
+  assert.ok(names.includes("Windows（テスト・インストーラ）"));
+  assert.deepEqual(names.filter((name, index) => names.indexOf(name) !== index), []);
 });
 
 function copyScript(t) {

@@ -45,6 +45,7 @@ const CHECK_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
 const RETRY_INTERVAL_MS: i64 = 30 * 60 * 1000;
 /// 確認する時刻になったか、自動でインストールしてよい状態になったかを調べる間隔
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// 更新の情報の確認と、配布物のダウンロードの時間の上限。本文の受け取りまでを含む
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// 全体の大きさが分からないダウンロードで、進み具合を知らせる間隔
@@ -182,12 +183,31 @@ impl Source {
             https_only: !insecure,
         })
     }
+}
 
-    fn client(&self, timeout: Duration) -> Result<reqwest::Client, tauri_plugin_updater::Error> {
-        Ok(limited_fetch::client_builder(timeout, self.https_only)
-            .user_agent(USER_AGENT)
-            .build()?)
-    }
+/// 取得の用途。時間の上限が違う。
+#[derive(Debug, Clone, Copy)]
+enum Purpose {
+    Check,
+    Download,
+}
+
+/// 取得元と、`purpose` の取得に使うクライアントを用意する。時間の上限は、ここだけで渡す。
+fn source_and_client(
+    app: &AppHandle,
+    purpose: Purpose,
+) -> Result<(Source, reqwest::Client), tauri_plugin_updater::Error> {
+    let source = Source::of(app)?;
+    let timeout = match purpose {
+        Purpose::Check => CHECK_TIMEOUT,
+        Purpose::Download => DOWNLOAD_TIMEOUT,
+    };
+    let client = limited_fetch::client_builder(timeout, source.https_only)
+        .user_agent(USER_AGENT)
+        .build()?;
+    #[cfg(all(test, feature = "e2e"))]
+    app.state::<UpdateState>().record_client(&client);
+    Ok((source, client))
 }
 
 /// https だけにするとき、配布物の URL が https でなければ断る。
@@ -694,6 +714,9 @@ pub struct UpdateState {
     last_decision: Mutex<Option<(&'static str, String)>>,
     /// 次の定期的な判定を待たずに、自動更新の処理を進めたいときに知らせる
     wake: Notify,
+    /// 取得のために作ったクライアントの設定。テストで時間の上限を調べる
+    #[cfg(all(test, feature = "e2e"))]
+    clients: Mutex<Vec<String>>,
 }
 
 impl UpdateState {
@@ -702,7 +725,20 @@ impl UpdateState {
             tracker: Mutex::new(Tracker::new(auto_update, auto_skip)),
             last_decision: Mutex::new(None),
             wake: Notify::new(),
+            #[cfg(all(test, feature = "e2e"))]
+            clients: Mutex::default(),
         }
+    }
+
+    #[cfg(all(test, feature = "e2e"))]
+    fn record_client(&self, client: &reqwest::Client) {
+        self.clients.lock().unwrap().push(format!("{client:?}"));
+    }
+
+    /// 取得のために作ったクライアントの設定を、作った順に返す。
+    #[cfg(all(test, feature = "e2e"))]
+    pub(crate) fn built_clients(&self) -> Vec<String> {
+        self.clients.lock().unwrap().clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Tracker<VerifiedUpdate>> {
@@ -779,8 +815,7 @@ pub(crate) fn first_check_delay() -> Duration {
 /// 更新の情報を取得し、追加の署名を確かめる。
 pub(crate) async fn fetch_latest(app: &AppHandle) -> Result<Checked, UpdateError> {
     let updater = build_updater(app)?;
-    let source = Source::of(app)?;
-    let client = source.client(CHECK_TIMEOUT)?;
+    let (source, client) = source_and_client(app, Purpose::Check)?;
     let trust = app.state::<UpdateTrust>();
     verified::check(
         &updater,
@@ -1285,7 +1320,7 @@ pub(crate) async fn download(
     app: &AppHandle,
     update: &VerifiedUpdate,
 ) -> Result<Arc<Package>, UpdateError> {
-    let client = Source::of(app)?.client(DOWNLOAD_TIMEOUT)?;
+    let (_, client) = source_and_client(app, Purpose::Download)?;
     let state = app.state::<UpdateState>();
     let package = update
         .download(&client, |chunk_bytes, total_bytes| {

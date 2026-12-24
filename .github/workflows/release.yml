@@ -142,7 +142,7 @@ jobs:
 
   # テストと、署名なしのインストーラのビルド。署名の鍵は使わない
   build:
-    name: Windows（テスト・インストーラ）
+    name: リリースのビルド（Windows）
     needs: [preflight, installer-e2e]
     runs-on: windows-latest
     permissions:

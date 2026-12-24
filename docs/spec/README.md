@@ -22,7 +22,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-050・MTG-052・MTG-055・MTG-046 |
 | 会議の検出の基準 | 開発者が用意する Windows の PC（ブラウザは Zen と Brave、Slack は Microsoft Store 版）を基準の PC とする。ほかの PC での確認は、基準の PC で動いてから行う | [会議の検出の設計](../meeting-detection.md) |
 | ブラウザ | 検出の作り替えのあとは、Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042・MTG-048 |
-| CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`）。Linux は開発とテストだけに使い、配布しない | `.github/workflows/` |
+| CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`・`ubuntu-26.04`）。Linux は開発、テスト、リリースの署名と公開に使い、Linux 向けには配布しない | `.github/workflows/` |
 | 実機の確認 | リリース担当者が用意する Windows の PC | [実機チェックリスト](../release-checklist.md) |
 
 職場の PC は、プロキシを通さずに外へ通信できます（デバッグ用のログの提出が入口に届くことを確かめた。2026-11-28）。

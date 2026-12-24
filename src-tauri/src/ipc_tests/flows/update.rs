@@ -3,6 +3,8 @@
 //! （模擬のランタイムではメインウィンドウが常に「表示中」なので、自動のインストールには進まない）。
 //! 追加の署名（ML-DSA-65）の鍵は、テストの中で作る使い捨てのもの。
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -749,6 +751,78 @@ fn one_changed_byte_is_refused_by_each_signature_alone() {
         .unwrap();
     assert_eq!(statement.check_artifact(&package), Ok(()));
     assert_eq!(statement.check_artifact(&changed), Err(Refusal::Artifact));
+}
+
+/// 大きさを示さずに送り続ける配布元。URL を返す。接続が閉じられると送るのをやめる。
+fn endless_package_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/package", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.read(&mut [0; 4096]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        while stream.write_all(&[7; 1024]).is_ok() {}
+    });
+    url
+}
+
+/// 記述の大きさを超えて送り続ける配布元からは、記述の大きさを超える分を受け取らずに中止する。
+// [UPD-033][UPD-035]
+#[test]
+fn a_package_download_stops_at_the_size_in_the_statement() {
+    let h = Harness::with_endpoint(CHANGING);
+    let mut latest = valid_manifest(&h);
+    let url = endless_package_server();
+    change_platforms(&mut latest, |platform| {
+        platform.insert("url".into(), json!(url));
+    });
+    publish(&h, &latest);
+    let checked = tauri::async_runtime::block_on(crate::update::fetch_latest(h.app.handle()));
+    let Ok(Checked::Available(update)) = checked else {
+        panic!("更新が見つかりません");
+    };
+    // 上限が効かないときに終わらなくならないよう、短い時間の上限を付ける
+    let client = update_trust::limited_fetch::client_builder(Duration::from_secs(2), false)
+        .build()
+        .unwrap();
+    let mut received = 0;
+    let result = tauri::async_runtime::block_on(update.download(&client, |bytes, _| {
+        received += bytes;
+        assert!(
+            received <= update_package().len(),
+            "記述の大きさを超えて受け取った: {received}"
+        );
+    }));
+    assert!(matches!(
+        result,
+        Err(UpdateError::Refused {
+            refusal: Refusal::Artifact,
+            ..
+        })
+    ));
+}
+
+/// 確認の取得は 30 秒、配布物の取得は 30 分で打ち切る。
+// [UPD-003][UPD-009][UPD-033]
+#[test]
+fn the_check_and_the_download_have_their_own_time_limits() {
+    let h = Harness::with_endpoint("/update-signed/latest.json");
+    let checked = tauri::async_runtime::block_on(crate::update::fetch_latest(h.app.handle()));
+    let Ok(Checked::Available(update)) = checked else {
+        panic!("更新が見つかりません");
+    };
+    tauri::async_runtime::block_on(crate::update::download(h.app.handle(), &update)).unwrap();
+    let clients = h.app.state::<UpdateState>().built_clients();
+    assert_eq!(clients.len(), 2, "{clients:?}");
+    // reqwest の `Client` の Debug の出力にある時間の上限
+    for (client, limit) in clients.iter().zip(["30s", "1800s"]) {
+        assert!(
+            client.contains(&format!("TotalTimeout: {limit}")),
+            "{client}"
+        );
+    }
 }
 
 /// ダウンロードの後にファイルが変わったら、インストールの直前の照合で断る。
