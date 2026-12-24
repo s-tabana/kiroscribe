@@ -87,6 +87,36 @@ fn saving_a_key_or_url_drops_the_previous_list() {
     assert_eq!(saved(&h, "custom")["models"], Value::Null);
 }
 
+/// 「その他」の接続先が一覧を返さないときは、理由を返し、手で入力したモデル名で保存できる。
+// [SET-022][SET-021]
+#[test]
+fn a_custom_endpoint_without_a_list_still_takes_a_typed_model() {
+    let h = Harness::new();
+    let custom = |model: &'static str| {
+        move |settings: &mut kiroscribe_core::settings::Settings| {
+            settings.transcription_provider =
+                kiroscribe_core::settings::TranscriptionProvider::Custom;
+            settings.transcription_base_url = "https://stt.example.test/v1".into();
+            settings.transcription_model = model.into();
+        }
+    };
+    h.save_settings(custom("first-model"));
+    h.ok(
+        "set_api_key",
+        json!({ "provider": Provider::Custom, "value": "custom-key" }),
+    );
+    fail_lists(&h, 404);
+    let view = refresh(&h, "custom");
+    assert_eq!(view["models"], Value::Null);
+    assert!(view["error"].as_str().unwrap().contains("HTTP 404"));
+
+    h.save_settings(custom("typed-model"));
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionModel"],
+        "typed-model"
+    );
+}
+
 /// 一覧の取得を待っている間と、失敗したときも、録音と文字起こしは続く。
 // [SET-022]
 #[test]

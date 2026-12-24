@@ -229,7 +229,7 @@ async fn fetch_pages(
     }
     // Anthropic の一覧は新しい順で届く。OpenAI 互換の一覧は順序の決まりがないため、公開日で並べる
     if target.provider != Provider::Anthropic {
-        models.sort_by(|a, b| b.released_at.cmp(&a.released_at));
+        models.sort_by_key(|model| std::cmp::Reverse(model.released_at));
     }
     Ok(models)
 }
