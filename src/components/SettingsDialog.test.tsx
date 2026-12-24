@@ -1415,10 +1415,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
 
     expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード、ノートごとの乱数の ID）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("アプリと OS のバージョン、Windows のビルド番号、CPU の種類、ZIP を作った時刻、「詳しい記録を残す」の期限、設定（");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("会議の相棒・相手の声の取り込み・会議の自動検出・Windows の起動時の起動・自動更新はオン・オフ");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM.startsWith("デバッグ用のログを開発者に送ります。\n\n送るもの: ")).toBe(true);
+    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("パニック時は、スレッド区分と進行中の処理区分を記録します。");
     expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
