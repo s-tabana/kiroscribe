@@ -104,6 +104,53 @@ describe("ログの提出の確認", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("[SET-014] 提出のボタンの Enter を押し続けても、確認は開いたまま残る", async () => {
+    const { user, submit } = setup();
+    const button = await submitButton();
+    button.focus();
+
+    await user.keyboard("{Enter>4/}");
+
+    expect(confirmDialog()).toBeInTheDocument();
+    expect(cancelButton()).toHaveFocus();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("[SET-014] 「やめる」の Enter を押し続けても、確認を開き直さない", async () => {
+    const { user, submit } = setup();
+    const button = await openConfirm(user);
+
+    await user.keyboard("{Enter>2/}");
+
+    expect(queryConfirmDialog()).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("[SET-010][SET-014] Esc を押し続けても、閉じるのは確認だけ", async () => {
+    const { user, onClose } = setup();
+    await openConfirm(user);
+
+    await user.keyboard("{Escape>4/}");
+
+    expect(queryConfirmDialog()).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(["Enter", " ", "Escape"])(
+    "[SET-014] 確認を開いている間は、「%s」のくり返しの入力を止める",
+    async (key) => {
+      const { user, onClose } = setup();
+      await openConfirm(user);
+
+      // false は、ボタンを押す既定の動きが取り消されたことを示す
+      expect(fireEvent.keyDown(cancelButton(), { key, repeat: true })).toBe(false);
+
+      expect(confirmDialog()).toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
   it("[SET-014] 取りやめると、前の提出の番号に戻る", async () => {
     const { user, submit } = setup();
     await openConfirm(user);
@@ -225,6 +272,62 @@ describe("ログの提出の確認（アプリ全体）", () => {
     await openConfirm(user);
     return user;
   }
+
+  type User = ReturnType<typeof userEvent.setup>;
+  const clickInSettings = (user: User, name: string) =>
+    user.click(within(screen.getByRole("dialog", { name: "設定" })).getByRole("button", { name }));
+
+  it.each([
+    [TITLE, async (user: User) => void (await openConfirm(user))],
+    ["ヘルプ", (user: User) => clickInSettings(user, "使い方")],
+    ["拡張機能の入れ方", (user: User) => clickInSettings(user, "拡張機能を入れる")],
+  ])(
+    "[SET-010][SET-014] 「%s」の外側をダブルクリックしても、設定画面と保存していない入力が残る",
+    async (name, open) => {
+      const user = userEvent.setup();
+      render(
+        <BackendContext.Provider value={createMemoryBackend({ seed: true })}>
+          <App />
+        </BackendContext.Provider>,
+      );
+      await user.click(await screen.findByRole("button", { name: "設定" }));
+      const myName = await screen.findByLabelText(/議事録での自分の呼び名/);
+      await user.type(myName, "保存していない名前");
+      await open(user);
+      const settings = screen.getByRole("dialog", { name: "設定" });
+
+      // 1 回目の押下は上の画面を閉じ、2 回目の押下は下にある設定画面の背景に届く
+      fireEvent.mouseDown(screen.getByRole("dialog", { name }).parentElement!, { detail: 1 });
+      expect(screen.queryByRole("dialog", { name })).not.toBeInTheDocument();
+      fireEvent.mouseDown(settings.parentElement!, { detail: 2 });
+
+      expect(screen.getByRole("dialog", { name: "設定" })).toBeInTheDocument();
+      expect(myName).toHaveValue("保存していない名前");
+
+      // 設定画面だけを開いているときの 1 回のクリックでは閉じる
+      await user.click(settings.parentElement!);
+      expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
+    },
+  );
+
+  it("[SET-014] 確認を開いたまま会議を検出して録音のノートが作られても、確認は残り、送らない", async () => {
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const submit = vi.spyOn(backend, "submitDebugLogs");
+    const before = (await backend.listNotes()).length;
+    await openFromApp(backend);
+
+    await act(async () => {
+      backend.setPopup({ kind: "confirmStart", app: "Google Meet", requestId: 1 });
+      await backend.answerMeetingConfirm(1, true);
+    });
+
+    expect(await backend.listNotes()).toHaveLength(before + 1);
+    expect((await backend.getRecordingStatus()).state).toBe("recording");
+    expect(confirmDialog()).toBeInTheDocument();
+    expect(cancelButton()).toHaveFocus();
+    expect(submit).not.toHaveBeenCalled();
+  });
 
   it("[SET-014] ノートを開く通知で設定画面が閉じると送らず、開き直すと押せる", async () => {
     const backend = createMemoryBackend({ seed: true });

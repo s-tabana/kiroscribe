@@ -39,7 +39,7 @@ const BUNDLE_SECTIONS: Section[] = [
   {
     heading: "ZIP に入るもの",
     items: [
-      "アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード、ノートごとの乱数の ID）",
+      "アプリの動きの記録（会議の検出の判断、文字起こしと AI の処理（議事録の作成、AI チャット）の成否・時間・エラー分類コード、ノートごとの乱数の ID）",
       "起動と終了、更新の確認とインストール、録音と文字起こしの件数・時間・データの量、モデルの一覧の取得の成否と件数、画面のエラーと失敗した操作の分類、拡張機能との接続の準備の失敗、ログの提出の結果と提出の番号",
       "会議の相棒の判定・選択の成否と停止の理由、相棒のウィンドウの状態、相棒が読んだブラウザの履歴とブックマークの件数",
       "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。",
@@ -118,7 +118,11 @@ export function LogSubmitDialog({ onSend, onCancel }: LogSubmitDialogProps) {
   useEffect(() => {
     // 下の設定画面より先にキーを受け取り、Esc で設定画面まで閉じないようにする
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.repeat && (e.key === "Escape" || e.key === "Enter" || e.key === " ")) {
+        // キーを押し続けたときのくり返しの入力では、ボタンを動かさず、どの画面も閉じない
+        e.preventDefault();
+        e.stopPropagation();
+      } else if (e.key === "Escape") {
         e.stopPropagation();
         if (!e.isComposing && e.keyCode !== 229) onCancel();
       } else if (e.key === "Tab" && dialogRef.current) {

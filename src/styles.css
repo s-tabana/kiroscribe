@@ -542,6 +542,9 @@ kbd {
 
 .field {
   display: grid;
+  /* 狭い窓では、選択肢や入力欄の最小の幅より狭くする */
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   flex: 1;
   gap: 6px;
   font-size: 12.5px;
@@ -714,6 +717,8 @@ kbd {
   inset: 0;
   z-index: 20;
   display: grid;
+  /* 列の幅を窓に合わせる。指定しないと、中身の最小の幅でダイアログが窓からはみ出す */
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 24px;
   background: rgb(20 18 14 / 38%);
@@ -2491,13 +2496,14 @@ kbd {
   margin: 8px 0 0;
 }
 
+/* 開閉の記号は、読み上げの名前に含めない（`/` の後が読み上げの代わりの文） */
 .log-toggle::before {
-  content: "▸";
+  content: "▸" / "";
   margin-right: 4px;
 }
 
 .log-toggle[aria-expanded="true"]::before {
-  content: "▾";
+  content: "▾" / "";
 }
 
 .log-submit-modal .log-toggle {
