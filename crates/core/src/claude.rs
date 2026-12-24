@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{api_error_message, redact_api_keys, CoreError, Result};
+use crate::model_list::{EffortSupport, ModelList};
 use crate::retry::{is_retryable, RetryPolicy};
 use crate::sse::SseParser;
 
@@ -94,16 +95,94 @@ async fn until_cancelled<T>(
     }
 }
 
-/// サーバー側フォールバックの `"default"` 指定を受け付けるモデル。
+/// サーバー側フォールバックの `"default"` 指定を受け付けると、公式の文書で確かめたモデル。
+/// <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback>
+/// （確かめた日: 2026-12-24）
 pub fn supports_server_fallback(model: &str) -> bool {
     matches!(
         model,
         "claude-fable-5-2"
+            | "claude-mythos-5-2"
             | "claude-fable-5-1"
+            | "claude-mythos-5-1"
+            | "claude-fable-5"
+            | "claude-opus-5-6"
             | "claude-opus-5-5"
             | "claude-opus-5"
+            | "claude-sonnet-5-6"
             | "claude-sonnet-5-5"
     )
+}
+
+/// 要求の項目をモデルに合わせるための値。
+/// 一覧に無いモデルと、一覧の項目が空のモデルには、`effort` と出力の上限を指定のまま送る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelProfile {
+    effort: Option<EffortSupport>,
+    max_tokens: Option<u32>,
+    server_fallback: bool,
+}
+
+impl ModelProfile {
+    /// `list` は保存してある Anthropic の一覧。1 度も取れていなければ `None`。
+    /// フォールバックは、一覧があるときは、一覧にあって系統が分かるモデルにだけ使う。
+    pub fn new(list: Option<&ModelList>, model: &str) -> Self {
+        let entry = list.and_then(|list| list.models.iter().find(|m| m.id == model));
+        let listed = list.is_none() || entry.is_some_and(|entry| entry.line.is_some());
+        Self {
+            effort: entry.and_then(|entry| entry.effort),
+            max_tokens: entry.and_then(|entry| entry.max_tokens),
+            server_fallback: listed && supports_server_fallback(model),
+        }
+    }
+
+    /// 送る `effort`。指定の段階が無ければ下の段階にし、下の段階も無いときと、
+    /// `effort` を受け付けないときは `None`（送らない）。
+    fn effort(&self, requested: Effort) -> Option<Effort> {
+        let Some(support) = self.effort else {
+            return Some(requested);
+        };
+        let levels = [
+            (Effort::High, support.high),
+            (Effort::Medium, support.medium),
+            (Effort::Low, support.low),
+        ];
+        levels
+            .into_iter()
+            .skip_while(|(level, _)| *level != requested)
+            .find(|(_, supported)| support.supported && *supported)
+            .map(|(level, _)| level)
+    }
+
+    fn max_tokens(&self, requested: u64) -> u64 {
+        self.max_tokens
+            .map_or(requested, |limit| requested.min(u64::from(limit)))
+    }
+
+    /// 組み立て済みの要求の `max_tokens` と `output_config.effort` を合わせる。
+    fn apply(&self, body: &mut Value) {
+        if let Some(requested) = body["max_tokens"].as_u64() {
+            body["max_tokens"] = json!(self.max_tokens(requested));
+        }
+        let Some(config) = body["output_config"].as_object_mut() else {
+            return;
+        };
+        let requested = match config.get("effort").and_then(Value::as_str) {
+            Some("high") => Effort::High,
+            Some("medium") => Effort::Medium,
+            Some("low") => Effort::Low,
+            _ => return,
+        };
+        match self.effort(requested) {
+            Some(effort) => config.insert("effort".into(), json!(effort.as_str())),
+            None => config.remove("effort"),
+        };
+        if config.is_empty() {
+            if let Some(body) = body.as_object_mut() {
+                body.remove("output_config");
+            }
+        }
+    }
 }
 
 /// 接続先。E2E テスト用のビルド（feature `e2e`）でだけ、模擬サーバーに差し替えられる。
@@ -130,6 +209,7 @@ pub struct ClaudeClient {
     base_url: String,
     credential: Credential,
     model: String,
+    profile: ModelProfile,
 }
 
 impl ClaudeClient {
@@ -148,12 +228,19 @@ impl ClaudeClient {
             base_url: default_base_url(),
             credential,
             model: model.to_string(),
+            profile: ModelProfile::new(None, model),
         }
     }
 
     /// 接続プールと TLS 設定を呼び出し間で共有する HTTP クライアントを差し替える。
     pub fn with_http_client(mut self, client: crate::http::SharedClient) -> Self {
         self.client = client;
+        self
+    }
+
+    /// 保存してある一覧に合わせて、要求の項目を決める。
+    pub fn with_profile(mut self, profile: ModelProfile) -> Self {
+        self.profile = profile;
         self
     }
 
@@ -180,7 +267,8 @@ impl ClaudeClient {
             "messages": messages,
             "output_config": { "effort": req.effort.as_str() },
         });
-        if supports_server_fallback(&self.model) {
+        self.profile.apply(&mut body);
+        if self.profile.server_fallback {
             body["fallbacks"] = json!("default");
         }
         body
@@ -204,7 +292,7 @@ impl ClaudeClient {
             .header("content-type", "application/json")
             .timeout(REQUEST_TIMEOUT)
             .json(&self.request_body(req));
-        if supports_server_fallback(&self.model) {
+        if self.profile.server_fallback {
             request = request.header("anthropic-beta", FALLBACK_BETA);
         }
         let response = until_cancelled(cancel, request.send()).await??;
@@ -287,6 +375,7 @@ impl ClaudeClient {
     /// `body` の `model` は、このクライアントのモデルにする。`timeout` で打ち切る。
     pub async fn create_message(&self, mut body: Value, timeout: Duration) -> Result<Value> {
         body["model"] = json!(self.model);
+        self.profile.apply(&mut body);
         let http = self.client.get_or_init()?;
         let request = http.post(format!("{}/messages", self.base_url));
         let request = match &self.credential {
@@ -359,6 +448,8 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
+    use crate::model_list::ModelEntry;
+    use crate::secrets::Provider;
 
     fn sse(events: &[Value]) -> String {
         events
@@ -482,6 +573,155 @@ mod tests {
         assert!(requests
             .iter()
             .all(|r| !r.headers.contains_key("x-api-key")));
+    }
+
+    fn saved_list(entries: Vec<ModelEntry>) -> ModelList {
+        ModelList {
+            provider: Provider::Anthropic,
+            base_url: None,
+            models: entries,
+        }
+    }
+
+    fn listed(id: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.into(),
+            line: Some("opus".into()),
+            ..ModelEntry::default()
+        }
+    }
+
+    fn body_for(list: Option<&ModelList>, model: &str, effort: Effort) -> Value {
+        ClaudeClient::new("k", model)
+            .with_profile(ModelProfile::new(list, model))
+            .request_body(&MessageRequest {
+                effort,
+                max_tokens: 64_000,
+                ..request()
+            })
+    }
+
+    fn levels(supported: bool, low: bool, medium: bool, high: bool) -> Option<EffortSupport> {
+        Some(EffortSupport {
+            supported,
+            low,
+            medium,
+            high,
+        })
+    }
+
+    // [MIN-014]
+    #[test]
+    fn effort_and_max_tokens_follow_the_saved_list() {
+        let list = saved_list(vec![
+            ModelEntry {
+                effort: levels(false, false, false, false),
+                max_tokens: Some(8_000),
+                ..listed("claude-no-effort")
+            },
+            ModelEntry {
+                effort: levels(true, true, false, false),
+                ..listed("claude-low-only")
+            },
+            ModelEntry {
+                effort: levels(true, false, false, true),
+                max_tokens: Some(128_000),
+                ..listed("claude-high-only")
+            },
+            listed("claude-unknown-fields"),
+        ]);
+        let list = Some(&list);
+        let body = body_for(list, "claude-no-effort", Effort::Medium);
+        assert_eq!(body["max_tokens"], 8_000);
+        assert!(body.get("output_config").is_none(), "{body}");
+        let body = body_for(list, "claude-low-only", Effort::High);
+        assert_eq!(body["output_config"], json!({ "effort": "low" }));
+        // 下の段階が無いときは送らない
+        let body = body_for(list, "claude-high-only", Effort::Medium);
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 64_000);
+        // 一覧の項目が空のモデルと、一覧に無いモデルは、指定をそのまま送る
+        for model in ["claude-unknown-fields", "claude-not-listed"] {
+            let body = body_for(list, model, Effort::Medium);
+            assert_eq!(body["output_config"], json!({ "effort": "medium" }));
+            assert_eq!(body["max_tokens"], 64_000);
+        }
+    }
+
+    // [MIN-015]
+    #[test]
+    fn fallbacks_need_a_documented_version_and_a_listed_line() {
+        let fallbacks = |list: Option<&ModelList>, model: &str| {
+            body_for(list, model, Effort::Low)
+                .get("fallbacks")
+                .is_some()
+        };
+        for model in [
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-fable-5",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+        ] {
+            assert!(fallbacks(None, model), "{model}");
+            assert!(fallbacks(Some(&saved_list(vec![listed(model)])), model));
+        }
+        for model in [
+            "claude-haiku-5-5",
+            "claude-opus-5-7",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+        ] {
+            assert!(!fallbacks(None, model), "{model}");
+            assert!(!fallbacks(Some(&saved_list(vec![listed(model)])), model));
+        }
+        let without_line = saved_list(vec![ModelEntry {
+            line: None,
+            ..listed("claude-opus-5-6")
+        }]);
+        assert!(!fallbacks(Some(&without_line), "claude-opus-5-6"));
+        let other_models = saved_list(vec![listed("claude-opus-5-5")]);
+        assert!(!fallbacks(Some(&other_models), "claude-opus-5-6"));
+    }
+
+    #[tokio::test]
+    async fn a_single_message_drops_effort_and_keeps_the_output_format() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(requests::is_app)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "content": [] })))
+            .mount(&server)
+            .await;
+        let list = saved_list(vec![ModelEntry {
+            effort: levels(false, false, false, false),
+            max_tokens: Some(1_000),
+            ..listed("claude-no-effort")
+        }]);
+        ClaudeClient::new("k", "claude-no-effort")
+            .with_profile(ModelProfile::new(Some(&list), "claude-no-effort"))
+            .with_base_url(&server.uri())
+            .create_message(
+                json!({
+                    "max_tokens": 4_000,
+                    "output_config": { "effort": "low", "format": { "type": "json_schema" } }
+                }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let sent: Value = requests::app_requests(&server).await[0]
+            .body_json()
+            .unwrap();
+        assert_eq!(sent["max_tokens"], 1_000);
+        assert_eq!(
+            sent["output_config"],
+            json!({ "format": { "type": "json_schema" } })
+        );
     }
 
     // [MIN-015]
