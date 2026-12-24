@@ -578,7 +578,7 @@ mod tests {
     }
 
     /// 判定と選択の要求は、題名・発言・直前の発言・探すものの中の URL も、クエリとフラグメントを除いて送る。
-    // [CMP-043]
+    // [CMP-043][CMP-056]
     #[test]
     fn every_request_field_drops_url_queries() {
         let judge = judge_user_message(&JudgeInput {

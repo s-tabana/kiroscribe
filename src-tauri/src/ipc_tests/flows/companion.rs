@@ -101,7 +101,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012]
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012][CMP-058]
 #[test]
 fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let h = Harness::new();
