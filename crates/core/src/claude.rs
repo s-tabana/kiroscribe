@@ -195,6 +195,7 @@ pub(crate) fn default_base_url() -> String {
 }
 
 /// API に送る資格情報
+#[derive(Clone)]
 enum Credential {
     /// 利用者の API キー（`x-api-key` で送る）
     ApiKey(String),
@@ -204,6 +205,7 @@ enum Credential {
     AccessToken(String),
 }
 
+#[derive(Clone)]
 pub struct ClaudeClient {
     client: crate::http::SharedClient,
     base_url: String,

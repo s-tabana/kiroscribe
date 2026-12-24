@@ -271,6 +271,13 @@ fn ipc_contract_matches_the_frontend() {
         "キーの値は画面に返さない"
     );
 
+    // ---- モデルの一覧 ----
+    for provider in ["anthropic", "openai"] {
+        let view = s.ok("refresh_model_list", json!({ "provider": provider }));
+        assert_eq!(view["error"], Value::Null);
+    }
+    s.ok("get_model_list", json!({ "provider": "anthropic" }));
+
     // ---- 会議の相棒の資料の索引（フォルダを選ぶダイアログは dialogs.json の答え） ----
     // 索引の状態は裏で変わるので、命令のたびに、その命令のあとに届いた知らせを待つ（見本に入る知らせが、その時々で変わらないように）
     let index_events = |since: usize| events_named(&events, "search-index-status").split_off(since);

@@ -46,6 +46,8 @@ pub const KNOWN_UI_COMMANDS: &[&str] = &[
     "save_settings",
     "get_api_key_status",
     "set_api_key",
+    "get_model_list",
+    "refresh_model_list",
     "export_markdown",
     "get_search_index_status",
     "add_search_folder",

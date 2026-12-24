@@ -1,6 +1,9 @@
 //! フロントエンドから `invoke` で呼ばれるコマンド。ロジックは kiroscribe-core に置き、ここは薄く保つ。
 
+use kiroscribe_core::debug_log::LogEvent;
 use kiroscribe_core::export::{note_to_markdown, suggested_file_name, ExportOptions};
+use kiroscribe_core::http::SharedClient;
+use kiroscribe_core::model_list::{self, ListTarget, ModelListView, LIST_TIMEOUT};
 use kiroscribe_core::notes::{Note, NotePatch, NoteSummary};
 use kiroscribe_core::secrets::{self, ApiKeyStatus, Provider, MSG_SAVE_CUSTOM_URL_FIRST};
 use kiroscribe_core::settings::{custom_base_url_origin, RevisedSettings, Settings};
@@ -127,6 +130,13 @@ async fn save_settings_inner(
         .as_ref()
         .is_some_and(|before| before.auto_record_meetings);
     let saved = &revised.settings;
+    if before
+        .as_ref()
+        .is_none_or(|before| before.transcription_base_url != saved.transcription_base_url)
+    {
+        // 消せなくても、一覧は取った接続先 URL が同じときにしか読まない
+        let _ = drop_model_list(&state, Provider::Custom);
+    }
     let after_origin = custom_base_url_origin(&saved.transcription_base_url);
     // 索引の検索が終わるのを待つ間も、録音の操作を実行できるようにする。
     tokio::task::block_in_place(|| {
@@ -186,6 +196,7 @@ pub async fn set_api_key(
         if let Some((snapshot, cause)) = companion_sync {
             crate::companion::window::sync_snapshot(&app, snapshot, cause);
         }
+        drop_model_list(&state, provider)?;
         let origin = saved_custom_origin(&app, &state);
         return Ok(secrets::api_key_status_for_origin(
             state.secrets.as_ref(),
@@ -196,6 +207,7 @@ pub async fn set_api_key(
         let _save = state.settings_save.lock().await;
         if value.trim().is_empty() {
             state.secrets.delete(Provider::Custom)?;
+            drop_model_list(&state, provider)?;
             let origin = saved_custom_origin(&app, &state);
             return Ok(secrets::api_key_status_for_origin(
                 state.secrets.as_ref(),
@@ -206,17 +218,93 @@ pub async fn set_api_key(
         let origin = custom_base_url_origin(&settings.transcription_base_url)
             .ok_or_else(|| CommandError(MSG_SAVE_CUSTOM_URL_FIRST.into()))?;
         secrets::set_custom_api_key(state.secrets.as_ref(), &origin, &value)?;
+        drop_model_list(&state, provider)?;
         return Ok(secrets::api_key_status_for_origin(
             state.secrets.as_ref(),
             Some(origin.as_str()),
         )?);
     }
     secrets::set_api_key(state.secrets.as_ref(), provider, &value)?;
+    drop_model_list(&state, provider)?;
     let origin = saved_custom_origin(&app, &state);
     Ok(secrets::api_key_status_for_origin(
         state.secrets.as_ref(),
         origin.as_deref(),
     )?)
+}
+
+// ---- モデルの一覧 ----
+
+/// 保存してあるモデルの一覧を返す。通信しない。
+#[tauri::command(async)]
+pub fn get_model_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: Provider,
+) -> CmdResult<ModelListView> {
+    let db = state.db();
+    let url = crate::debug::load_settings(&app, &db)?.transcription_base_url;
+    Ok(model_list::saved_view(
+        &db,
+        state.secrets.as_ref(),
+        provider,
+        &url,
+    )?)
+}
+
+/// 接続先からモデルの一覧を取り直して返す。失敗したときは、保存してある一覧と理由を返す。
+/// 「その他」の一覧は、保存してある接続先 URL から取る（画面で編集中の URL には送らない）。
+#[tauri::command]
+pub async fn refresh_model_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: Provider,
+) -> CmdResult<ModelListView> {
+    let target = match provider {
+        Provider::Anthropic => Some(ListTarget::anthropic()),
+        Provider::OpenAi => Some(ListTarget::openai()),
+        Provider::OpenRouter => Some(ListTarget::openrouter()),
+        Provider::Custom => {
+            let url = crate::debug::load_settings(&app, &state.db())?.transcription_base_url;
+            ListTarget::custom(&url).ok()
+        }
+    };
+    let started = std::time::Instant::now();
+    let refreshed = model_list::refresh(
+        &SharedClient::new(),
+        &state.model_lists,
+        state.db_mutex(),
+        state.secrets.as_ref(),
+        target,
+        LIST_TIMEOUT,
+    )
+    .await?;
+    let ms = started.elapsed().as_millis() as i64;
+    match refreshed.outcome {
+        Some(Ok(count)) => crate::debug::record(
+            &app,
+            LogEvent::ModelsFetched {
+                provider,
+                ms,
+                count: count as u64,
+            },
+        ),
+        Some(Err(diagnostic)) => crate::debug::record(
+            &app,
+            LogEvent::ModelsFetchFailed {
+                provider,
+                ms,
+                diagnostic,
+            },
+        ),
+        None => {}
+    }
+    Ok(refreshed.view)
+}
+
+/// API キーを保存・削除した後に、前のキーで取った一覧を消す。
+fn drop_model_list(state: &AppState, provider: Provider) -> CmdResult<()> {
+    Ok(state.model_lists.invalidate(provider, &state.db())?)
 }
 
 // ---- 書き出し ----

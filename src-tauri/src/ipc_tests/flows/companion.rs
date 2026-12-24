@@ -1510,3 +1510,39 @@ fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     assert_eq!(opened.trim(), URL, "索引にないページは開かない");
     assert_eq!(view(&h, &note)["results"][0]["location"], URL);
 }
+
+/// 一覧にあるモデルの項目に合わせて、相棒の要求を送る。
+// [SET-022][CMP-015]
+#[test]
+fn companion_requests_follow_the_saved_model_list() {
+    const MODEL: &str = "claude-new-9";
+
+    let h = Harness::new();
+    *h.fixture.api.models.lock().unwrap() = Some((
+        200,
+        json!({ "data": [{
+            "id": MODEL, "line": "newline", "lifecycle": "active",
+            "capabilities": {
+                "effort": { "supported": false },
+                "structured_outputs": { "supported": true }
+            }
+        }] }),
+    ));
+    h.ok("refresh_model_list", json!({ "provider": "anthropic" }));
+    h.save_settings(|settings| settings.companion_model = MODEL.into());
+    h.fixture
+        .api
+        .companion_reply(|_| companion_response(json!({ "requested": false })));
+    let note = h.note("一覧のモデル", "");
+    h.record_until_transcribed(&note);
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("判定のリクエスト", || {
+        (judgements(&h) == 1).then_some(())
+    });
+
+    let body = h.claude_requests().pop().unwrap();
+    assert_eq!(body["model"], MODEL);
+    assert!(body["output_config"].get("effort").is_none(), "{body}");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    h.ok("stop_recording", json!({}));
+}
