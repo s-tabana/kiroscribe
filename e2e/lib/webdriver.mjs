@@ -154,6 +154,24 @@ export class Session {
     await (await this.$(selector, options)).click();
   }
 
+  /** 画面の座標（表示領域の左上が原点）を、マウスの左ボタンで押す */
+  async clickAt(x, y) {
+    await this.command("POST", "/actions", {
+      actions: [
+        {
+          type: "pointer",
+          id: "mouse",
+          parameters: { pointerType: "mouse" },
+          actions: [
+            { type: "pointerMove", duration: 0, x: Math.round(x), y: Math.round(y) },
+            { type: "pointerDown", button: 0 },
+            { type: "pointerUp", button: 0 },
+          ],
+        },
+      ],
+    });
+  }
+
   /**
    * 押すとそのウィンドウが閉じるボタンを押す。
    * 押した結果ウィンドウが閉じると、ドライバーは「ウィンドウがない」というエラーを返すことがあるので、それは成功として扱う。
