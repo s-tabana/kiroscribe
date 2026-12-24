@@ -54,7 +54,7 @@ export function Markdown({ text, userNotes, onOpenLink }: MarkdownProps) {
             tabIndex={0}
             title={href}
             onClick={() => onOpenLink(href)}
-            onKeyDown={(e) => e.key === "Enter" && onOpenLink(href)}
+            onKeyDown={(e) => e.key === "Enter" && !e.repeat && onOpenLink(href)}
           >
             {children}
           </a>

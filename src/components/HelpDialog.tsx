@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
 import { releaseDateLabel, shortDateTimeLabel } from "../lib/dates";
+import { useModalDialog } from "../hooks/useModalDialog";
 import type { ContentSource, Guide, HelpTab, ReleaseNote, ReleaseNotes } from "../lib/types";
 import { Markdown } from "./Markdown";
 import { CloseIcon, ExternalLinkIcon } from "./icons";
@@ -28,7 +29,7 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
   const [releases, setReleases] = useState<Loaded<ReleaseNotes> | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
+  const { dialogRef, onBackdropMouseDown } = useModalDialog(onClose);
 
   const loadGuide = useCallback(() => {
     setGuide({ state: "loading" });
@@ -62,13 +63,6 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
       .catch(() => undefined);
   }, [backend]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && onClose();
-    window.addEventListener("keydown", onKey);
-    panelRef.current?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const openLink = useCallback(
     (url: string) => {
       setLinkError(null);
@@ -81,13 +75,13 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
   const reload = tab === "guide" ? loadGuide : loadReleases;
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" onMouseDown={onBackdropMouseDown}>
       <div
         className="modal help-modal"
         role="dialog"
         aria-modal="true"
         aria-label="ヘルプ"
-        ref={panelRef}
+        ref={dialogRef}
         tabIndex={-1}
       >
         <header className="panel-header help-header" role="tablist" aria-label="ヘルプの内容">
@@ -115,6 +109,8 @@ export function HelpDialog({ initialTab = "guide", onClose }: HelpDialogProps) {
           role="tabpanel"
           id="help-panel"
           aria-labelledby={`help-tab-${tab}`}
+          // 中に押せるものがなくても、キーボードでスクロールできるようにする
+          tabIndex={0}
         >
           {linkError && (
             <p className="error-text help-link-error" role="alert">

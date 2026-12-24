@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
+import { useModalDialog } from "../hooks/useModalDialog";
 
 export type ResumeChoice = "continue" | "newNote";
 
@@ -11,21 +12,18 @@ interface ResumeDialogProps {
 export function ResumeDialog({ onClose }: ResumeDialogProps) {
   const primaryRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose(null);
-    window.addEventListener("keydown", onKey);
-    primaryRef.current?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const { dialogRef, onBackdropMouseDown } = useModalDialog(() => onClose(null), primaryRef);
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose(null)}>
+    <div className="modal-backdrop" onMouseDown={onBackdropMouseDown}>
       <div
         className="modal resume-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="resume-title"
         aria-describedby="resume-body"
+        ref={dialogRef}
+        tabIndex={-1}
       >
         <header className="modal-header">
           <h2 id="resume-title">録音の再開</h2>
