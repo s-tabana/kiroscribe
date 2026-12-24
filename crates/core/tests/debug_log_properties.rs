@@ -48,6 +48,7 @@ use kiroscribe_core::mic_store::{
 };
 use kiroscribe_core::recorder::{RecordingErrorKind, RecordingErrorReport};
 use kiroscribe_core::secrets::ApiKeyStatus;
+use kiroscribe_core::secrets::Provider;
 use kiroscribe_core::settings::{Settings, TranscriptionProvider};
 use kiroscribe_core::slack_log::{SlackFallbackReason, SlackLogLocation, SlackMode};
 use kiroscribe_core::transcribe::TranscriptDrop;
@@ -1304,6 +1305,8 @@ log_event_names!(
     AiFinished,
     AiCancelled,
     AiFailed,
+    ModelsFetched,
+    ModelsFetchFailed,
     CompanionStarted,
     CompanionFinished,
     CompanionFailed,
@@ -1699,6 +1702,16 @@ proptest! {
                 kind: AiTaskKind::Chat,
                 note_id: note_id.clone(),
                 ms: 500,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::ModelsFetched {
+                provider: Provider::OpenAi,
+                ms: 800,
+                count: 3,
+            },
+            LogEvent::ModelsFetchFailed {
+                provider: Provider::Anthropic,
+                ms: 900,
                 diagnostic: diag.clone(),
             },
             LogEvent::CompanionStarted {

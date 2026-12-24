@@ -11,14 +11,14 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::claude::ANTHROPIC_VERSION;
+use crate::claude::{ModelProfile, ANTHROPIC_VERSION};
 use crate::db::Database;
 use crate::error::{
-    api_error_message, CoreError, ErrorKind, Result, ServiceName, REDACTED_API_KEY,
+    api_error_message, CoreError, ErrorDiagnostic, ErrorKind, Result, ServiceName, REDACTED_API_KEY,
 };
 use crate::http::SharedClient;
-use crate::secrets::Provider;
-use crate::settings::{normalize_custom_base_url, MSG_INVALID_CUSTOM_URL};
+use crate::secrets::{self, Provider, SecretStore};
+use crate::settings::{custom_base_url_origin, normalize_custom_base_url, MSG_INVALID_CUSTOM_URL};
 
 /// 一覧の取得を打ち切るまでの時間（すべてのページを合わせた時間）。
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -386,6 +386,114 @@ pub fn choices(list: &ModelList) -> Vec<ModelChoice> {
         .collect()
 }
 
+/// 画面に渡す一覧。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListView {
+    /// 保存してある一覧。1 度も取れていないときと、キーが未登録のときは `None`。
+    pub models: Option<Vec<ModelChoice>>,
+    /// 直前の取得に失敗した理由。
+    pub error: Option<String>,
+}
+
+/// 1 回の取り直しの結果。
+#[derive(Debug, Clone)]
+pub struct Refresh {
+    pub view: ModelListView,
+    /// 取れた件数か、失敗の分類。通信しなかったときは `None`。
+    pub outcome: Option<std::result::Result<usize, ErrorDiagnostic>>,
+}
+
+/// 一覧の取得に使うキー。未登録なら `None`。「その他」のキーは、接続先 URL のオリジンに
+/// 結び付いているものだけを返す（SEC-004）。
+fn list_key(
+    secrets: &dyn SecretStore,
+    provider: Provider,
+    custom_url: &str,
+) -> Result<Option<String>> {
+    let key = match provider {
+        Provider::Custom => match custom_base_url_origin(custom_url) {
+            Some(origin) => match secrets::require_custom_api_key(secrets, &origin) {
+                Ok(key) => Some(key),
+                Err(CoreError::MissingApiKey(_)) => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        },
+        _ => secrets.get(provider)?,
+    };
+    Ok(key.filter(|key| !key.trim().is_empty()))
+}
+
+/// 保存してある一覧を画面の形で返す。通信しない。`custom_url` は、いま保存してある接続先 URL。
+pub fn saved_view(
+    db: &Database,
+    secrets: &dyn SecretStore,
+    provider: Provider,
+    custom_url: &str,
+) -> Result<ModelListView> {
+    if list_key(secrets, provider, custom_url)?.is_none() {
+        return Ok(ModelListView::default());
+    }
+    Ok(ModelListView {
+        models: db
+            .load_model_list(provider, custom_url)?
+            .map(|list| choices(&list)),
+        error: None,
+    })
+}
+
+/// 接続先の一覧を取り直して保存する。キーが未登録のときは通信しない。
+/// 失敗したときは、保存してある一覧と理由を返す。
+/// `target` が `None` なのは、「その他」の接続先 URL が保存されていないとき。
+pub async fn refresh(
+    client: &SharedClient,
+    lists: &ModelListState,
+    db: &Mutex<Database>,
+    secrets: &dyn SecretStore,
+    target: Option<ListTarget>,
+    timeout: Duration,
+) -> Result<Refresh> {
+    let nothing = Refresh {
+        view: ModelListView::default(),
+        outcome: None,
+    };
+    let Some(target) = target else {
+        return Ok(nothing);
+    };
+    let provider = target.provider;
+    let custom_url = target.saved_url.clone().unwrap_or_default();
+    // 番号は、キーを読む前に取る。読んだあとでキーが変わった取得の応答を保存しないため
+    let ticket = lists.begin(provider);
+    let Some(key) = list_key(secrets, provider, &custom_url)? else {
+        return Ok(nothing);
+    };
+    let fetched = fetch_models(client, &target, ListAuth::ApiKey(&key), timeout).await;
+    let db = db.lock().unwrap_or_else(|err| err.into_inner());
+    let (outcome, error) = match fetched {
+        Ok(models) => {
+            let count = models.len();
+            let list = ModelList {
+                provider,
+                base_url: target.saved_url,
+                models,
+            };
+            lists.commit(ticket, &db, &list)?;
+            (Ok(count), None)
+        }
+        Err(err) => (
+            Err(err.diagnostic()),
+            lists.is_current(&ticket).then(|| err.to_string()),
+        ),
+    };
+    let mut view = saved_view(&db, secrets, provider, &custom_url)?;
+    view.error = error;
+    Ok(Refresh {
+        view,
+        outcome: Some(outcome),
+    })
+}
+
 /// 取得の 1 回分の番号。
 #[derive(Debug, Clone, Copy)]
 pub struct FetchTicket {
@@ -419,6 +527,13 @@ impl ModelListState {
             epoch: sequence.epoch,
             sequence: sequence.issued,
         }
+    }
+
+    /// 取得を始めたあとで、API キーや接続先が変わっていないか。
+    fn is_current(&self, ticket: &FetchTicket) -> bool {
+        self.lock()
+            .get(&ticket.provider)
+            .is_some_and(|sequence| sequence.epoch == ticket.epoch)
     }
 
     /// 取得した一覧を保存する。取得を始めたあとで API キーや接続先が変わったときと、
@@ -457,6 +572,12 @@ fn storage_key(provider: Provider) -> &'static str {
 }
 
 impl Database {
+    /// 保存してある Anthropic の一覧に合わせた、要求の項目。
+    pub fn claude_profile(&self, model: &str) -> ModelProfile {
+        let list = self.load_model_list(Provider::Anthropic, "").ok().flatten();
+        ModelProfile::new(list.as_ref(), model)
+    }
+
     /// 保存してある一覧。無いとき、壊れていて読めないとき、「その他」の接続先 URL が
     /// 一覧を取ったときと違うときは `None`。`custom_url` は、いま保存してある接続先 URL。
     pub fn load_model_list(
@@ -482,6 +603,7 @@ mod tests {
 
     use super::*;
     use crate::requests;
+    use crate::secrets::MemorySecretStore;
 
     const KEY: &str = "test-key-1234567890";
 
@@ -1025,6 +1147,154 @@ mod tests {
         assert_eq!(
             db.load_settings().unwrap(),
             crate::settings::Settings::default()
+        );
+    }
+    const CUSTOM_URL: &str = "https://example.test/v1";
+
+    struct Fixture {
+        db: std::sync::Mutex<Database>,
+        secrets: MemorySecretStore,
+        lists: ModelListState,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                db: std::sync::Mutex::new(Database::open_in_memory().unwrap()),
+                secrets: MemorySecretStore::default(),
+                lists: ModelListState::default(),
+            }
+        }
+
+        async fn refresh(&self, provider: Provider, server: &MockServer) -> Refresh {
+            refresh(
+                &SharedClient::new(),
+                &self.lists,
+                &self.db,
+                &self.secrets,
+                Some(target(provider, server)),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+        }
+
+        fn view(&self, provider: Provider) -> ModelListView {
+            saved_view(
+                &self.db.lock().unwrap(),
+                &self.secrets,
+                provider,
+                CUSTOM_URL,
+            )
+            .unwrap()
+        }
+    }
+
+    fn choice_ids(view: &ModelListView) -> Option<Vec<&str>> {
+        view.models
+            .as_ref()
+            .map(|models| models.iter().map(|m| m.id.as_str()).collect())
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_key_does_not_connect() {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new();
+        for provider in Provider::ALL {
+            let result = fixture.refresh(provider, &server).await;
+            assert_eq!(result.view, ModelListView::default());
+            assert!(result.outcome.is_none());
+        }
+        // 「その他」のキーは、結び付けた接続先のものだけを使う
+        secrets::set_custom_api_key(&fixture.secrets, "https://other.test", KEY).unwrap();
+        assert!(fixture
+            .refresh(Provider::Custom, &server)
+            .await
+            .outcome
+            .is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // [SEC-004]
+    #[tokio::test]
+    async fn refresh_keeps_the_saved_list_and_reports_the_reason_on_failure() {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new();
+        secrets::set_custom_api_key(&fixture.secrets, "https://example.test", KEY).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(format!("no {KEY}")))
+            .mount(&server)
+            .await;
+        let result = fixture.refresh(Provider::Custom, &server).await;
+        assert_eq!(result.view.models, None);
+        let reason = result.view.error.unwrap();
+        assert!(reason.contains("HTTP 404"), "{reason}");
+        assert!(!reason.contains(KEY), "{reason}");
+        assert_eq!(result.outcome.unwrap().unwrap_err().status, Some(404));
+
+        server.reset().await;
+        serve(&server, json!({ "data": [{ "id": "a" }, { "id": "b" }] })).await;
+        let result = fixture.refresh(Provider::Custom, &server).await;
+        assert_eq!(choice_ids(&result.view).unwrap(), ["a", "b"]);
+        assert_eq!(result.view.error, None);
+        assert_eq!(result.outcome, Some(Ok(2)));
+
+        server.reset().await;
+        let result = fixture.refresh(Provider::Custom, &server).await;
+        assert_eq!(choice_ids(&result.view).unwrap(), ["a", "b"]);
+        assert!(result.view.error.is_some());
+        let stored = fixture
+            .db
+            .lock()
+            .unwrap()
+            .get_value("model_list.custom")
+            .unwrap()
+            .unwrap();
+        assert!(!stored.contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_save_a_response_for_a_key_that_was_replaced() {
+        let server = MockServer::start().await;
+        let fixture = std::sync::Arc::new(Fixture::new());
+        fixture.secrets.set(Provider::Anthropic, KEY).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(
+                        vec![claude("claude-old-key", "opus", "2026-01-01T00:00:00Z")],
+                        false,
+                    ))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let (result, ()) = tokio::join!(fixture.refresh(Provider::Anthropic, &server), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fixture
+                .lists
+                .invalidate(Provider::Anthropic, &fixture.db.lock().unwrap())
+                .unwrap();
+        });
+        assert_eq!(result.view, ModelListView::default());
+        assert_eq!(fixture.view(Provider::Anthropic).models, None);
+    }
+
+    #[test]
+    fn the_saved_list_is_not_shown_after_the_key_is_gone() {
+        let fixture = Fixture::new();
+        let db = fixture.db.lock().unwrap();
+        let ticket = fixture.lists.begin(Provider::OpenRouter);
+        fixture
+            .lists
+            .commit(ticket, &db, &list(Provider::OpenRouter, vec![entry("a/b")]))
+            .unwrap();
+        drop(db);
+        assert_eq!(fixture.view(Provider::OpenRouter).models, None);
+        fixture.secrets.set(Provider::OpenRouter, KEY).unwrap();
+        assert_eq!(
+            choice_ids(&fixture.view(Provider::OpenRouter)).unwrap(),
+            ["a/b"]
         );
     }
 }

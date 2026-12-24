@@ -1407,6 +1407,18 @@ pub enum LogEvent {
         ms: i64,
         diagnostic: ErrorDiagnostic,
     },
+    /// モデルの一覧を取れた（接続先・件数・かかった時間だけを残す）。
+    ModelsFetched {
+        provider: Provider,
+        ms: i64,
+        count: u64,
+    },
+    /// モデルの一覧を取れなかった。
+    ModelsFetchFailed {
+        provider: Provider,
+        ms: i64,
+        diagnostic: ErrorDiagnostic,
+    },
     CompanionStarted {
         op: AiOperation,
     },
@@ -1711,6 +1723,7 @@ impl LogEvent {
             | Self::RecordingError { .. }
             | Self::TranscriptionFailed { .. }
             | Self::AiFailed { .. }
+            | Self::ModelsFetchFailed { .. }
             | Self::CompanionFailed { .. }
             | Self::IndexFileWriteFailed { .. }
             | Self::CompanionWindowFailed { .. }
@@ -1788,6 +1801,8 @@ impl LogEvent {
             Self::AiFinished { .. } => "ai.finished",
             Self::AiCancelled { .. } => "ai.cancelled",
             Self::AiFailed { .. } => "ai.failed",
+            Self::ModelsFetched { .. } => "models.fetched",
+            Self::ModelsFetchFailed { .. } => "models.failed",
             Self::CompanionStarted { .. } => "companion.started",
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
@@ -2317,6 +2332,24 @@ impl LogEvent {
                 fields.insert("ms".into(), json!(ms));
                 insert_diagnostic(&mut fields, "errorKind", diagnostic);
             }
+            Self::ModelsFetched {
+                provider,
+                ms,
+                count,
+            } => {
+                fields.insert("provider".into(), json!(provider));
+                fields.insert("ms".into(), json!(ms));
+                fields.insert("count".into(), json!(count));
+            }
+            Self::ModelsFetchFailed {
+                provider,
+                ms,
+                diagnostic,
+            } => {
+                fields.insert("provider".into(), json!(provider));
+                fields.insert("ms".into(), json!(ms));
+                insert_diagnostic(&mut fields, "kind", diagnostic);
+            }
             Self::CompanionStarted { op } => {
                 fields.insert("op".into(), json!(op));
             }
@@ -2687,6 +2720,8 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "ai.finished"
             | "ai.cancelled"
             | "ai.failed"
+            | "models.fetched"
+            | "models.failed"
             | "companion.started"
             | "companion.finished"
             | "companion.failed"
@@ -3080,6 +3115,16 @@ fn validate_event_fields(
             copy_note_id(raw, &mut out, "noteId");
             copy_i64(raw, &mut out, "ms");
             copy_diagnostic(raw, &mut out, "errorKind");
+        }
+        "models.fetched" => {
+            copy_typed::<Provider>(raw, &mut out, "provider");
+            copy_i64(raw, &mut out, "ms");
+            copy_u64(raw, &mut out, "count");
+        }
+        "models.failed" => {
+            copy_typed::<Provider>(raw, &mut out, "provider");
+            copy_i64(raw, &mut out, "ms");
+            copy_diagnostic(raw, &mut out, "kind");
         }
         "companion.started" | "companion.finished" | "companion.failed" => {
             copy_typed::<AiOperation>(raw, &mut out, "op");
@@ -4749,6 +4794,16 @@ mod tests {
                 ms: 450,
                 diagnostic: diag,
             },
+            LogEvent::ModelsFetched {
+                provider: Provider::Anthropic,
+                ms: 900,
+                count: 12,
+            },
+            LogEvent::ModelsFetchFailed {
+                provider: Provider::Custom,
+                ms: 15_000,
+                diagnostic: diag,
+            },
             LogEvent::CompanionStarted {
                 op: AiOperation::Judge,
             },
@@ -4939,6 +4994,8 @@ mod tests {
                 LogEvent::AiFinished { .. } => "AiFinished",
                 LogEvent::AiCancelled { .. } => "AiCancelled",
                 LogEvent::AiFailed { .. } => "AiFailed",
+                LogEvent::ModelsFetched { .. } => "ModelsFetched",
+                LogEvent::ModelsFetchFailed { .. } => "ModelsFetchFailed",
                 LogEvent::CompanionStarted { .. } => "CompanionStarted",
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
@@ -5229,6 +5286,30 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    // [LOG-014]
+    #[test]
+    fn model_list_lines_keep_only_the_provider_result_count_time_and_error_kind() {
+        let raw = json!({
+            "provider": "custom", "ms": 12, "count": 3, "kind": "api", "status": 404,
+            "url": "https://corp.example/v1", "models": ["corp-model"], "message": "secret"
+        });
+        let fields = |event| {
+            Value::Object(validate_event_fields(
+                event,
+                raw.as_object().unwrap(),
+                false,
+            ))
+        };
+        assert_eq!(
+            fields("models.fetched"),
+            json!({ "provider": "custom", "ms": 12, "count": 3 })
+        );
+        assert_eq!(
+            fields("models.failed"),
+            json!({ "provider": "custom", "ms": 12, "kind": "api", "status": 404 })
+        );
     }
 
     // [LOG-009]
