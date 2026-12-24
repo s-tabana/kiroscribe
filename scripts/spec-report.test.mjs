@@ -52,6 +52,7 @@ function sample(overrides = {}) {
       "- **NOTE-005** ［手動］ 実機だけで確かめる項目。",
       "- **NOTE-006** ［未検証］ 確かめていない項目。",
       "- **NOTE-007** ［手動］ チェックリストに無い項目。",
+      "- **NOTE-008** ［単体・E2E］ E2E のテストだけが無い項目。",
       "",
     ].join("\n"),
     "docs/spec/retired.txt": "NOTE-003\n",
@@ -60,7 +61,7 @@ function sample(overrides = {}) {
       rustTest([id("NOTE-004")], "english_name_only"),
       rustTest([`${id("NOTE-004")} 日本語の説明がある。`], "with_comment"),
     ].join("\n"),
-    "src/App.test.tsx": jsTest(`${id("NOTE-001")} 作る`) + jsTest(`${id("NOTE-004")} 並ぶ`),
+    "src/App.test.tsx": jsTest(`${id("NOTE-001")} 作る`) + jsTest(`${id("NOTE-004")} 並ぶ`) + jsTest(`${id("NOTE-008")} 開く`),
     ...overrides,
   });
 }
@@ -121,7 +122,7 @@ test("テストの無い項目・テストが 1 件の項目・欠番の項目�
   assert.equal(result.status, 0, result.stderr);
   const document = page(result.html);
 
-  assert.deepEqual(rowIds(areaRows(document)), ["NOTE-001", "NOTE-002", "NOTE-004", "NOTE-005", "NOTE-006", "NOTE-007"]);
+  assert.deepEqual(rowIds(areaRows(document)), ["NOTE-001", "NOTE-002", "NOTE-004", "NOTE-005", "NOTE-006", "NOTE-007", "NOTE-008"]);
   assert.equal(rowOf(document, "NOTE-003"), null);
   assert.doesNotMatch(result.summary, /NOTE-003/);
 
@@ -148,8 +149,9 @@ test("テストの無い項目・テストが 1 件の項目・欠番の項目�
   assert.equal(manual.querySelector(".proof a").href, `${BLOB}/docs/release-checklist.md#L5`);
 
   assert.deepEqual(rowIds(sectionRows(document, "manual-only")), ["NOTE-005", "NOTE-007"]);
-  assert.deepEqual(rowIds(sectionRows(document, "unchecked")), ["NOTE-002", "NOTE-006", "NOTE-007"]);
+  assert.deepEqual(rowIds(sectionRows(document, "unchecked")), ["NOTE-002", "NOTE-006", "NOTE-007", "NOTE-008"]);
   assert.match(rowOf(document, "NOTE-007").querySelector(".how").textContent, /チェックリストに載っていない/);
+  assert.equal(rowOf(document, "NOTE-008").querySelector(".how .none").textContent, "E2E のテストがない");
   assert.deepEqual(
     [...document.querySelectorAll("nav a")].map((a) => a.getAttribute("href")),
     ["#manual-only", "#unchecked", "#areas"],
@@ -170,18 +172,18 @@ test("チェックリストの索引の表は手順として並べず、表に�
 test("件数の表は、項目とテストの数を出し、Summary と HTML で同じ値になる", () => {
   const result = run(sample());
   const expected = {
-    仕様の項目: "6",
-    自動テストで確かめるもの: "3",
+    仕様の項目: "7",
+    自動テストで確かめるもの: "4",
     実機で確かめるもの: "2",
     "うち、実機だけで確かめるもの": "2",
-    確かめていないもの: "3",
-    "テスト（うち、仕様の ID が付いているもの）": "4（4）",
+    確かめていないもの: "4",
+    "テスト（うち、仕様の ID が付いているもの）": "5（5）",
   };
   assert.deepEqual(htmlCounts(page(result.html)), expected);
   assert.deepEqual(summaryCounts(result.summary), expected);
   const rendered = renderMarkdown(result.summary);
   assert.equal(rendered.querySelectorAll("details").length, 3);
-  assert.match(rendered.body.textContent, /実機だけで確かめる項目（2 件）[\s\S]*確かめていない項目（3 件）[\s\S]*ノート（6 件）/);
+  assert.match(rendered.body.textContent, /実機だけで確かめる項目（2 件）[\s\S]*確かめていない項目（4 件）[\s\S]*ノート（7 件）/);
 });
 
 test("このリポジトリで、項目の数とテストの数が、check-spec-coverage.mjs の数えた数と一致する", () => {
@@ -210,7 +212,7 @@ test("テストの名前と仕様の文は、HTML と Markdown の記号をエ�
     "docs/spec/note.md": [
       "# NOTE: ノート <b>&",
       "",
-      "- **NOTE-001** ［単体］ <script>x</script> & a|b `<i>|</i>` [悪いリンク](javascript:alert(1)) [説明](../guide.md) *強調しない*。",
+      "- **NOTE-001** ［単体］ <script>x</script> <b>y</b> & a|b `<i>|</i>` [悪いリンク](javascript:alert(1)) [説明](../guide.md) *強調しない*。",
       "",
     ].join("\n"),
     "docs/spec/README.md": "# 仕様一覧\n",
@@ -226,7 +228,7 @@ test("テストの名前と仕様の文は、HTML と Markdown の記号をエ�
   const document = page(result.html);
   const row = rowOf(document, "NOTE-001");
   assert.deepEqual(labels(row).sort(), ["Vec<script> と a&b の扱い。", name].sort());
-  assert.match(row.querySelector(".behaviour").textContent, /<script>x<\/script> & a\|b <i>\|<\/i> /);
+  assert.match(row.querySelector(".behaviour").textContent, /<script>x<\/script> <b>y<\/b> & a\|b <i>\|<\/i> /);
   assert.equal(row.querySelector(".behaviour code").textContent, "<i>|</i>");
   assert.deepEqual(
     [...row.querySelectorAll(".behaviour a")].map((a) => a.href),
@@ -238,7 +240,7 @@ test("テストの名前と仕様の文は、HTML と Markdown の記号をエ�
   const cells = [...rendered.querySelectorAll("details:last-of-type tbody tr")].map((tr) => [...tr.cells].map((td) => td.textContent));
   assert.equal(cells.length, 1);
   assert.equal(cells[0].length, 4);
-  assert.equal(cells[0][1], '<script>x</script> & a|b <i>|</i> 悪いリンク 説明 *強調しない*。');
+  assert.equal(cells[0][1], '<script>x</script> <b>y</b> & a|b <i>|</i> 悪いリンク 説明 *強調しない*。');
   assert.match(cells[0][3], /、ほか 1 件$/);
   assert.equal(rendered.querySelector('a[href^="javascript"]'), null);
   const links = [...rendered.querySelectorAll("details:last-of-type tbody tr td:last-child a")].map((a) => a.textContent);
@@ -269,7 +271,7 @@ test("領域は README の表の順に並べ、表に無いファイルは末尾
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(
     [...page(result.html).querySelectorAll("details.area > summary")].map((s) => s.textContent),
-    ["録音（1 件）", "ノート（6 件）", "表に無い領域（1 件）"],
+    ["録音（1 件）", "ノート（7 件）", "表に無い領域（1 件）"],
   );
 });
 
