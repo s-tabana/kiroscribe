@@ -14,7 +14,7 @@ export interface ModelListSource {
  */
 export function useModelLists(sources: ModelListSource[], paused: boolean) {
   const backend = useBackend();
-  const [lists, setLists] = useState<Partial<Record<Provider, { source: string; view: ModelListView }>>>({});
+  const [lists, setLists] = useState<Partial<Record<Provider, { source: string; view: ModelListView; loading: boolean }>>>({});
   const requested = useRef(new Map<Provider, string>());
   /** 接続先ごとの、いちばん新しい取得の番号。古い取得の応答は表示しない */
   const latest = useRef(new Map<Provider, number>());
@@ -23,21 +23,21 @@ export function useModelLists(sources: ModelListSource[], paused: boolean) {
     async (provider: Provider, source: string) => {
       const ticket = (latest.current.get(provider) ?? 0) + 1;
       latest.current.set(provider, ticket);
-      const show = (view: ModelListView) => {
+      const show = (view: ModelListView, loading: boolean) => {
         if (latest.current.get(provider) !== ticket) return;
-        setLists((current) => ({ ...current, [provider]: { source, view } }));
+        setLists((current) => ({ ...current, [provider]: { source, view, loading } }));
       };
       let saved: ModelListView = { models: null, error: null };
       try {
         saved = await backend.getModelList(provider);
-        show(saved);
+        show(saved, true);
       } catch {
         // 保存してある一覧を読めなくても、取り直しは行う
       }
       try {
-        show(await backend.refreshModelList(provider));
+        show(await backend.refreshModelList(provider), false);
       } catch (err) {
-        show({ models: saved.models, error: errorMessage(err) });
+        show({ models: saved.models, error: errorMessage(err) }, false);
       }
     },
     [backend],
@@ -69,5 +69,12 @@ export function useModelLists(sources: ModelListSource[], paused: boolean) {
     return held && held.source === source ? held.view : undefined;
   };
 
-  return { view, invalidate };
+  /** この接続先の一覧の取得が、まだ終わっていないか。一覧を使わない接続先では false */
+  const loading = (provider: Provider): boolean => {
+    const held = lists[provider];
+    const source = sources.find((candidate) => candidate.provider === provider)?.source;
+    return source != null && !(held?.source === source && !held.loading);
+  };
+
+  return { view, loading, invalidate };
 }

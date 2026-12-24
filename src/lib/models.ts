@@ -8,14 +8,14 @@ export interface ModelOption {
   label: string;
 }
 
-/** Claude のモデルの一覧を 1 度も取れていないときの選択肢 */
-const BUILTIN_CLAUDE_MODELS: ModelOption[] = [
-  { value: "claude-opus-5-6", label: "Claude Opus 5.6（標準）" },
-  { value: "claude-sonnet-5-6", label: "Claude Sonnet 5.6（速くて安い）" },
-  { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
-  { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
-  { value: "claude-haiku-5-5", label: "Claude Haiku 5.5（最も速くて安い）" },
-  { value: "claude-fable-5-2", label: "Claude Fable 5.2（最も高性能・高価）" },
+/** Claude のモデルの一覧を 1 度も取れていないときの選択肢。`note` は名前の後に添える説明 */
+const BUILTIN_CLAUDE_MODELS = [
+  { value: "claude-opus-5-6", name: "Claude Opus 5.6", note: "" },
+  { value: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", note: "（速くて安い）" },
+  { value: "claude-opus-5-5", name: "Claude Opus 5.5", note: "" },
+  { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", note: "" },
+  { value: "claude-haiku-5-5", name: "Claude Haiku 5.5", note: "（最も速くて安い）" },
+  { value: "claude-fable-5-2", name: "Claude Fable 5.2", note: "（最も高性能・高価）" },
 ];
 
 /** OpenAI の一覧を 1 度も取れていないときの、文字起こしのモデルの選択肢 */
@@ -35,11 +35,20 @@ function toOptions(models: ModelChoice[], standard: string): ModelOption[] {
   }));
 }
 
-/** 議事録・チャットと、会議の相棒のモデルの選択肢。相棒には、応答の形式を指定できないモデルを出さない */
+/**
+ * 議事録・チャットと、会議の相棒のモデルの選択肢。「（標準）」は用途ごとの最初の値に付ける。
+ * 相棒には、応答の形式を指定できないモデルを出さない
+ */
 export function claudeOptions(view: ModelListView | undefined, use: "chat" | "companion"): ModelOption[] {
-  if (!view?.models) return BUILTIN_CLAUDE_MODELS;
+  const standard = use === "companion" ? DEFAULT_SETTINGS.companionModel : DEFAULT_SETTINGS.claudeModel;
+  if (!view?.models) {
+    return BUILTIN_CLAUDE_MODELS.map(({ value, name, note }) => ({
+      value,
+      label: `${name}${value === standard ? "（標準）" : ""}${note}`,
+    }));
+  }
   const models = use === "companion" ? view.models.filter((model) => model.companion) : view.models;
-  return toOptions(models, DEFAULT_SETTINGS.claudeModel);
+  return toOptions(models, standard);
 }
 
 /** OpenAI の文字起こしのモデルの選択肢 */

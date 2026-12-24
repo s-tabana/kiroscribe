@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SettingsDialogWithUpdater } from "../test/SettingsDialogWithUpdater";
 import { BackendContext } from "../lib/backend";
@@ -47,10 +47,10 @@ async function prepare(lists: Lists, keys: Provider[] = ["anthropic"], settings:
   return { backend, get, refresh };
 }
 
-function open(backend: MemoryBackend) {
+function open(backend: MemoryBackend, onClose: () => void = () => {}) {
   return render(
     <BackendContext.Provider value={backend}>
-      <SettingsDialogWithUpdater onClose={() => {}} />
+      <SettingsDialogWithUpdater onClose={onClose} />
     </BackendContext.Provider>,
   );
 }
@@ -370,5 +370,159 @@ describe("SettingsDialog: モデルの一覧", () => {
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await screen.findByText("設定を保存しました");
     expect((await backend.getSettings()).transcriptionModel).toBe("typed-model");
+  });
+
+  it("[SET-022] 取得中に画面を閉じても取得は続き、開き直すと保存した一覧を出す", async () => {
+    let stored = view(null);
+    let finish = () => {};
+    const { backend, get, refresh } = await prepare({});
+    get.mockImplementation(async () => stored);
+    refresh
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => {
+              stored = view([choice("claude-opus-5-6"), choice("claude-saved-1")]);
+              resolve(stored);
+            };
+          }),
+      )
+      .mockImplementation(() => new Promise(() => {}));
+    const first = open(backend);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+
+    first.unmount();
+    await act(async () => finish());
+    open(backend);
+
+    const select = await claudeSelect();
+    await waitFor(() => expect(ids(select)).toEqual(["claude-opus-5-6", "claude-saved-1"]));
+  });
+
+  it("[SET-022] 前の画面のキーの保存が終わるまで、開き直した画面は一覧を取り直さない", async () => {
+    const user = userEvent.setup();
+    const { backend, get, refresh } = await prepare({});
+    const setApiKey = backend.setApiKey.bind(backend);
+    let finish = () => {};
+    vi.spyOn(backend, "setApiKey").mockImplementation(
+      (provider, value) =>
+        new Promise((resolve, reject) => {
+          finish = () => void setApiKey(provider, value).then(resolve, reject);
+        }),
+    );
+    const first = open(backend);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    const input = screen.getByLabelText("Anthropic（Claude） の API キー");
+    await user.type(input, "new-key");
+    await user.click(within(input.closest(".api-key") as HTMLElement).getByRole("button", { name: "保存" }));
+
+    first.unmount();
+    open(backend);
+    await screen.findByLabelText("議事録での自分の呼び名");
+    await screen.findByText("設定済み");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    await act(async () => finish());
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  });
+
+  it("[SET-022] 一覧の取得が終わるまで各モデルの欄の下に知らせ、失敗の理由と同時には出さない", async () => {
+    const LOADING = "モデルの一覧を取得しています。";
+    let finishClaude: (value: ModelListView) => void = () => {};
+    let finishOpenAi: (value: ModelListView) => void = () => {};
+    const { backend } = await prepare(
+      {
+        saved: { anthropic: view([choice("claude-opus-5-6")]) },
+        fetched: {
+          anthropic: new Promise((resolve) => (finishClaude = resolve)),
+          openai: new Promise((resolve) => (finishOpenAi = resolve)),
+        },
+      },
+      ["anthropic", "openai"],
+      { companion: true },
+    );
+    open(backend);
+
+    // 文字起こし・Claude・会議の相棒の 3 つの欄
+    await waitFor(() => expect(screen.getAllByText(LOADING)).toHaveLength(3));
+    await act(async () => finishClaude(view([choice("claude-opus-5-6")])));
+    expect(screen.getAllByText(LOADING)).toHaveLength(1);
+    await act(async () => finishOpenAi(view(null, "応答がありません")));
+    expect(screen.queryByText(LOADING)).not.toBeInTheDocument();
+    expect(screen.getByText(/文字起こしのモデルの一覧を取得できませんでした/)).toBeInTheDocument();
+  });
+
+  it("[SET-022] キーを登録していない接続先には、取得中の知らせを出さない", async () => {
+    const { backend } = await prepare({}, []);
+    open(backend);
+
+    await screen.findByLabelText("議事録での自分の呼び名");
+    expect(screen.queryByText("モデルの一覧を取得しています。")).not.toBeInTheDocument();
+  });
+
+  it("[SET-010][SET-022] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const { backend } = await prepare({ fetched: { custom: view([choice("beta-speech")]) } }, [], {
+      transcriptionProvider: "custom",
+      transcriptionBaseUrl: "https://example.com/v1",
+      transcriptionModel: "my-model",
+    });
+    await backend.setApiKey("custom", "key");
+    open(backend, onClose);
+    const filter = await screen.findByLabelText("一覧を名前で絞り込む");
+    const composing = () => {
+      fireEvent.keyDown(filter, { key: "Escape", isComposing: true });
+      fireEvent.keyDown(filter, { key: "Escape", keyCode: 229 });
+    };
+
+    await user.type(filter, "beta");
+    composing();
+    expect(filter).toHaveValue("beta");
+    await user.keyboard("{Escape}");
+    expect(filter).toHaveValue("");
+    composing();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("[SET-022][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（アプリの一覧）", async () => {
+    const { backend } = await prepare({}, [], { companion: true });
+    open(backend);
+
+    const claude = await claudeSelect();
+    const companion = screen.getByLabelText("相棒のモデル");
+    expect(labels(companion)).toContain("Claude Haiku 5.5（標準）（最も速くて安い）");
+    expect(labels(companion)).toContain("Claude Opus 5.6");
+    expect(labels(claude)).toContain("Claude Opus 5.6（標準）");
+    expect(labels(claude)).toContain("Claude Haiku 5.5（最も速くて安い）");
+  });
+
+  it("[SET-022][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（接続先の一覧）", async () => {
+    const { backend } = await prepare(
+      { fetched: { anthropic: view([choice("claude-opus-5-6"), choice("claude-haiku-5-5")]) } },
+      ["anthropic"],
+      { companion: true },
+    );
+    open(backend);
+
+    const claude = await claudeSelect();
+    const companion = screen.getByLabelText("相棒のモデル");
+    await waitFor(() => expect(labels(companion)).toEqual(["claude-opus-5-6", "claude-haiku-5-5（標準）"]));
+    expect(labels(claude)).toEqual(["claude-opus-5-6（標準）", "claude-haiku-5-5"]);
+  });
+
+  it("[SET-021][SET-022] 「その他」のモデル名の欄に、仮の名前で保存して選び直せることを説明する", async () => {
+    const user = userEvent.setup();
+    const { backend } = await prepare({}, [], { transcriptionProvider: "custom" });
+    open(backend);
+
+    const help = "モデル名が分からないときは、仮の名前で保存し、API キーを保存した後に一覧から選び直せます。";
+    expect(await screen.findByLabelText("モデル")).toHaveAccessibleDescription(help);
+    await user.selectOptions(screen.getByLabelText("接続先"), "openrouter");
+    expect(screen.queryByText(help)).not.toBeInTheDocument();
   });
 });

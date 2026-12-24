@@ -304,7 +304,7 @@ describe("会議の相棒の設定", () => {
     setup({ companionModel: "claude-future-9" });
     const area = await section();
     const list = within(area).getByLabelText("会議の相棒が PC の外に送るもの");
-    expect(list).toHaveTextContent("費用の目安は不明です。");
+    expect(list).toHaveTextContent("費用の目安は不明です。このモデルの料金は、Anthropic の料金表で確かめてください");
     expect(list).not.toHaveTextContent("多めに見積もった額");
   });
 });

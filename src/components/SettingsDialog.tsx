@@ -160,7 +160,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
       source: !keys?.[provider] ? null : provider === "custom" ? customSource : "",
     });
   }
-  const { view: modelList, invalidate: invalidateModelList } = useModelLists(listSources, saving !== null);
+  const {
+    view: modelList,
+    loading: modelListLoading,
+    invalidate: invalidateModelList,
+  } = useModelLists(listSources, saving !== null);
 
   const rememberSavedSettings = useCallback(
     (stored: Settings) => {
@@ -581,6 +585,9 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                           value={settings.transcriptionModel}
                           autoComplete="off"
                           spellCheck={false}
+                          aria-describedby={
+                            settings.transcriptionProvider === "custom" ? "custom-model-hint" : undefined
+                          }
                           placeholder={
                             settings.transcriptionProvider === "openrouter"
                               ? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL
@@ -591,6 +598,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                       )}
                     </label>
                   </div>
+                  {settings.transcriptionProvider === "custom" && (
+                    <p id="custom-model-hint" className="hint field-full">
+                      モデル名が分からないときは、仮の名前で保存し、API キーを保存した後に一覧から選び直せます。
+                    </p>
+                  )}
                   {settings.transcriptionProvider !== "openai" && transcriptionList?.models && (
                     <ModelPicker
                       key={settings.transcriptionProvider}
@@ -599,7 +611,11 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                       onChange={updateTranscriptionModel}
                     />
                   )}
-                  <ModelListMessages error={transcriptionListError} notices={[transcriptionNotice]} />
+                  <ModelListMessages
+                    loading={modelListLoading(settings.transcriptionProvider)}
+                    error={transcriptionListError}
+                    notices={[transcriptionNotice]}
+                  />
                   <label className="field">
                     <span>マイク</span>
                     <select
@@ -668,6 +684,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                     </label>
                   </div>
                   <ModelListMessages
+                    loading={modelListLoading("anthropic")}
                     error={claudeListError}
                     notices={[modelNotice(claudeList, settings.claudeModel, "chat")]}
                   />
@@ -689,6 +706,7 @@ export function SettingsDialog({ onClose, updater }: SettingsDialogProps) {
                   }
                   modelMessages={
                     <ModelListMessages
+                      loading={modelListLoading("anthropic")}
                       error={null}
                       notices={[modelNotice(claudeList, settings.companionModel, "companion")]}
                     />
@@ -770,6 +788,13 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => {
+            // 文字があるときの Esc は、文字の消去だけに使う（設定画面を閉じる処理へ伝えない）
+            if (e.key !== "Escape" || !filter || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setFilter("");
+          }}
         />
       </label>
       <label className="field">
@@ -790,11 +815,22 @@ function ModelPicker({ list, value, onChange }: ModelPickerProps) {
   );
 }
 
-/** 一覧を取得できなかった理由と、選んでいるモデルについての知らせ */
-function ModelListMessages({ error, notices }: { error: string | null; notices: (string | null)[] }) {
+interface ModelListMessagesProps {
+  /** 一覧の取得が終わっていないか */
+  loading: boolean;
+  error: string | null;
+  notices: (string | null)[];
+}
+
+/** 一覧の取得中であることか取得できなかった理由と、選んでいるモデルについての知らせ */
+function ModelListMessages({ loading, error, notices }: ModelListMessagesProps) {
   return (
     <>
-      {error && <p className="hint field-full">{error}</p>}
+      {loading ? (
+        <p className="hint field-full">モデルの一覧を取得しています。</p>
+      ) : (
+        error && <p className="hint field-full">{error}</p>
+      )}
       {notices.map((notice) => notice && <p key={notice} className="hint field-full">{notice}</p>)}
     </>
   );
