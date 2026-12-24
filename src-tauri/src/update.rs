@@ -1,7 +1,9 @@
 //! アプリ内更新。新しい版の確認（起動の少し後と、その後は定期的に）、見つけた更新の保持、
 //! ダウンロード → 署名の確認 → インストールを行う。
 //!
-//! 確認とダウンロードは `tauri-plugin-updater` に任せる（配布元と公開鍵は `tauri.conf.json`）。
+//! 更新の情報（`latest.json`）と配布物は上限つきで取得し（`update_trust::limited_fetch`）、追加の署名
+//! （ML-DSA-65）と `tauri-plugin-updater` の署名の両方に合格した同じ配布物だけをインストールする。
+//! 配布元と `tauri-plugin-updater` の公開鍵は `tauri.conf.json`、追加の署名の公開鍵はビルドに埋め込む。
 //!
 //! 設定「新しいバージョンを自動でインストールする」がオンのときは、見つけた更新を先にダウンロードして
 //! 署名を確かめておき、邪魔にならないとき（[`AutoInstallInput`]）にインストールする。
@@ -19,10 +21,12 @@ use kiroscribe_core::help::trim_release_body;
 use kiroscribe_core::settings::Settings;
 use kiroscribe_core::time::now_ms;
 use kiroscribe_core::Database;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_updater::{Update, Updater, UpdaterExt};
+use tauri_plugin_updater::{Updater, UpdaterExt};
 use tokio::sync::Notify;
+use update_trust::{limited_fetch, public_key, Policy, Refusal, MAX_ARTIFACT_BYTES};
 
 use crate::ai::AiState;
 use crate::background::{self, POPUP_LABEL};
@@ -45,6 +49,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// 全体の大きさが分からないダウンロードで、進み具合を知らせる間隔
 const PROGRESS_STEP_BYTES: u64 = 512 * 1024;
+/// 更新の取得の要求に付ける名前
+const USER_AGENT: &str = concat!("Kiroscribe/", env!("CARGO_PKG_VERSION"));
+/// 追加の署名の公開鍵（base64 の 1 行）。
+const MLDSA65_PUBLIC_KEY: &str = include_str!("../../crates/update-trust/keys/mldsa65.pub");
 
 /// 利用者の操作による更新のために再起動した印（settings テーブルのキー）と、その有効時間
 const RESTART_MARKER_KEY: &str = "update.restart";
@@ -99,21 +107,295 @@ pub struct UpdateStatus {
     pub ready: bool,
 }
 
-/// ダウンロードして署名を確かめた更新のファイル。
-type Package = Arc<Vec<u8>>;
+/// 更新を受け入れる条件と、追加の署名の公開鍵。設定と `latest.json` では変えられない。
+pub struct UpdateTrust(Policy);
+
+impl UpdateTrust {
+    /// 製品の条件。埋め込んだ公開鍵を読めなければ鍵が空になり、すべての更新を断る。
+    pub fn product() -> Self {
+        Self(Policy {
+            product: "kiroscribe",
+            os: "windows",
+            arch: "x86_64",
+            kind: "nsis",
+            max_size: MAX_ARTIFACT_BYTES,
+            public_keys: public_key(MLDSA65_PUBLIC_KEY).into_iter().collect(),
+        })
+    }
+
+    /// 公開鍵を試験用のものに替えた条件。
+    #[cfg(any(test, feature = "e2e"))]
+    pub fn with_public_keys(public_keys: Vec<Vec<u8>>) -> Self {
+        let mut trust = Self::product();
+        trust.0.public_keys = public_keys;
+        trust
+    }
+}
+
+/// 更新の確認・ダウンロード・インストールの失敗。
+#[derive(Debug)]
+pub enum UpdateError {
+    /// 通信、更新の情報の形式、更新のプラグインの失敗
+    Updater(tauri_plugin_updater::Error),
+    /// 追加の署名の検証で断った
+    Refused { refusal: Refusal, version: String },
+    /// 更新の情報が大きさの上限を超えた
+    ManifestTooLarge,
+}
+
+impl From<tauri_plugin_updater::Error> for UpdateError {
+    fn from(err: tauri_plugin_updater::Error) -> Self {
+        Self::Updater(err)
+    }
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Updater(err) => err.fmt(f),
+            Self::Refused { refusal, version } => write!(
+                f,
+                "追加の署名の検証で断りました（{refusal:?}、版 {version}）"
+            ),
+            Self::ManifestTooLarge => f.write_str("更新の情報が大きすぎます"),
+        }
+    }
+}
+
+/// 更新の取得元。プラグインの設定から読む。
+struct Source {
+    endpoint: Url,
+    /// 転送先も含めて https だけにする。外すのは、設定 `dangerousInsecureTransportProtocol` が有効なときだけ
+    https_only: bool,
+}
+
+impl Source {
+    fn of(app: &AppHandle) -> Result<Self, tauri_plugin_updater::Error> {
+        let config = app.config().plugins.0.get("updater");
+        let endpoint = config
+            .and_then(|config| config["endpoints"][0].as_str())
+            .ok_or(tauri_plugin_updater::Error::EmptyEndpoints)?;
+        let insecure =
+            config.is_some_and(|config| config["dangerousInsecureTransportProtocol"] == true);
+        Ok(Self {
+            endpoint: Url::parse(endpoint)?,
+            https_only: !insecure,
+        })
+    }
+
+    fn client(&self, timeout: Duration) -> Result<reqwest::Client, tauri_plugin_updater::Error> {
+        Ok(limited_fetch::client_builder(timeout, self.https_only)
+            .user_agent(USER_AGENT)
+            .build()?)
+    }
+}
+
+/// https だけにするとき、配布物の URL が https でなければ断る。
+fn require_https(url: &Url, https_only: bool) -> Result<(), tauri_plugin_updater::Error> {
+    if https_only && url.scheme() != "https" {
+        return Err(tauri_plugin_updater::Error::InsecureTransportProtocol);
+    }
+    Ok(())
+}
+
+/// 追加の署名の検証に合格した更新と、その配布物。取得とインストールは、ここの型からだけ行う。
+pub(crate) mod verified {
+    use std::sync::Arc;
+
+    use kiroscribe_core::debug_log::LogEvent;
+    use semver::Version;
+    use serde_json::Value;
+    use tauri_plugin_updater::{Error as UpdaterError, Update, Updater};
+    use update_trust::limited_fetch::{self, FetchError};
+    use update_trust::{Policy, Refusal, Statement, MAX_MANIFEST_BYTES};
+
+    use super::{
+        refusal_cause, require_https, update_notes, AvailableUpdate, Candidate, Source, UpdateError,
+    };
+
+    /// 追加の署名の検証に合格した更新。更新のプラグインの `Update` と記述を 1 組で持つ。
+    #[derive(Clone)]
+    pub struct VerifiedUpdate {
+        update: Update,
+        statement: Statement,
+    }
+
+    /// ダウンロードして両方の署名を確かめた配布物と、その記述。
+    pub struct Package {
+        statement: Statement,
+        bytes: Vec<u8>,
+    }
+
+    /// 更新の情報を確かめた結果。
+    pub enum Checked<U = VerifiedUpdate> {
+        /// 両方の署名の検証に進める新しい版がある。
+        Available(U),
+        /// 新しい版が無い。`self_check` は、更新の情報が今と同じ版を示すときの追加の署名の検証の結果。
+        UpToDate {
+            self_check: Option<Result<(), Refusal>>,
+        },
+    }
+
+    impl<U> Checked<U> {
+        /// 見つけた更新と、記録する自己確認の結果に分ける。自己確認の結果は、更新の状態には使わない。
+        pub fn into_parts(self, current: &str) -> (Option<U>, Option<LogEvent>) {
+            match self {
+                Self::Available(update) => (Some(update), None),
+                Self::UpToDate { self_check } => (
+                    None,
+                    self_check.map(|result| LogEvent::UpdateSelfChecked {
+                        version: current.to_string(),
+                        refusal: result.err().map(refusal_cause),
+                    }),
+                ),
+            }
+        }
+    }
+
+    /// `latest.json` を取得して、追加の署名を確かめ、更新を選ぶ。
+    pub(super) async fn check(
+        updater: &Updater,
+        client: &reqwest::Client,
+        source: &Source,
+        policy: &Policy,
+        current: &Version,
+    ) -> Result<Checked, UpdateError> {
+        let body = limited_fetch::fetch(
+            client,
+            source.endpoint.clone(),
+            "application/json",
+            MAX_MANIFEST_BYTES,
+            |_, _| {},
+        )
+        .await
+        .map_err(|err| match err {
+            FetchError::Http(err) => UpdaterError::Reqwest(err).into(),
+            FetchError::Status(_) => UpdaterError::ReleaseNotFound.into(),
+            FetchError::TooLarge => UpdateError::ManifestTooLarge,
+        })?;
+        let manifest: Value = serde_json::from_slice(&body).map_err(UpdaterError::Serialization)?;
+        let announced = manifest["version"].as_str().unwrap_or_default();
+        let Some(update) = updater.restore_update(manifest.clone())? else {
+            let self_check = (announced == current.to_string())
+                .then(|| policy.inspect(manifest.get("mldsa65"), current));
+            return Ok(Checked::UpToDate { self_check });
+        };
+        require_https(&update.download_url, source.https_only)?;
+        let statement = policy
+            .verify(manifest.get("mldsa65"), announced, current)
+            .map_err(|refusal| UpdateError::Refused {
+                refusal,
+                version: update.version.clone(),
+            })?;
+        Ok(Checked::Available(VerifiedUpdate { update, statement }))
+    }
+
+    impl VerifiedUpdate {
+        pub fn version(&self) -> &str {
+            &self.update.version
+        }
+
+        pub fn describe(&self) -> AvailableUpdate {
+            AvailableUpdate {
+                version: self.update.version.clone(),
+                notes: update_notes(self.update.body.as_deref()),
+                published_at: self.update.date.map(|date| date.unix_timestamp() * 1000),
+            }
+        }
+
+        /// 配布物を取得し、更新のプラグインの署名の検証と、記述の大きさと SHA-512 の照合を行う。
+        /// 記述の大きさを超える分は、メモリに加える前に中止する。
+        pub async fn download(
+            &self,
+            client: &reqwest::Client,
+            progress: impl FnMut(usize, Option<u64>),
+        ) -> Result<Package, UpdateError> {
+            // 記述の大きさは、検証の条件の上限（200 MiB）以下
+            let limit = usize::try_from(self.statement.size()).unwrap_or(usize::MAX);
+            let bytes = limited_fetch::fetch(
+                client,
+                self.update.download_url.clone(),
+                "application/octet-stream",
+                limit,
+                progress,
+            )
+            .await
+            .map_err(|err| match err {
+                FetchError::Http(err) => UpdaterError::Reqwest(err).into(),
+                FetchError::Status(status) => {
+                    UpdaterError::Network(format!("Download request failed with status: {status}"))
+                        .into()
+                }
+                FetchError::TooLarge => self.refused(Refusal::Artifact),
+            })?;
+            self.update.verify(&bytes)?;
+            self.check_artifact(&bytes)?;
+            Ok(Package {
+                statement: self.statement.clone(),
+                bytes,
+            })
+        }
+
+        /// 起動の直前に記述と照合してから、インストーラを起動する。
+        /// 更新のプラグインも、起動の前に署名をもう一度確かめる。
+        pub fn install(&self, package: &Package) -> Result<(), UpdateError> {
+            self.check_artifact(&package.bytes)?;
+            Ok(self.update.install(&package.bytes)?)
+        }
+
+        fn check_artifact(&self, bytes: &[u8]) -> Result<(), UpdateError> {
+            self.statement
+                .check_artifact(bytes)
+                .map_err(|refusal| self.refused(refusal))
+        }
+
+        fn refused(&self, refusal: Refusal) -> UpdateError {
+            UpdateError::Refused {
+                refusal,
+                version: self.update.version.clone(),
+            }
+        }
+    }
+
+    impl Candidate for VerifiedUpdate {
+        type Package = Arc<Package>;
+
+        fn accepts(&self, package: &Self::Package) -> bool {
+            self.statement == package.statement
+        }
+    }
+
+    #[cfg(test)]
+    impl Package {
+        /// ダウンロードの後に、保持しているバイト列が変わった状態にする。
+        pub fn flip_first_byte(&mut self) {
+            self.bytes[0] ^= 1;
+        }
+    }
+}
+
+use verified::{Checked, Package, VerifiedUpdate};
+
+/// 見つけた更新（実際は [`VerifiedUpdate`]）と、ダウンロードした配布物の組み合わせ。
+pub trait Candidate: Clone {
+    type Package: Clone;
+
+    /// ダウンロード済みの配布物を、この更新にも使えるか。版が同じでも、署名された記述が違えば使えない。
+    fn accepts(&self, package: &Self::Package) -> bool;
+}
 
 struct CheckOutcome {
     status: UpdateStatus,
     recorded: bool,
 }
 
-/// 更新の状態と、見つけた更新（`U`。実際は `tauri_plugin_updater::Update`）を持つ。
+/// 更新の状態と、見つけた更新（`U`。実際は [`VerifiedUpdate`]）を持つ。
 /// テストでは `U` を別の型にして、状態の移り変わりだけを確かめる。
-pub struct Tracker<U> {
+pub struct Tracker<U: Candidate> {
     status: UpdateStatus,
     pending: Option<U>,
     /// `pending` をダウンロードしたもの（自動でインストールするために持っておく）
-    package: Option<Package>,
+    package: Option<U::Package>,
     /// 設定「新しいバージョンを自動でインストールする」
     auto_update: bool,
     /// ダウンロードかインストールに失敗したため、次の確認が成功するまで自動では再試行しない
@@ -130,7 +412,7 @@ pub struct Tracker<U> {
     last_progress_step: u64,
 }
 
-impl<U> Default for Tracker<U> {
+impl<U: Candidate> Default for Tracker<U> {
     fn default() -> Self {
         Self {
             status: UpdateStatus {
@@ -156,7 +438,7 @@ impl<U> Default for Tracker<U> {
     }
 }
 
-impl<U: Clone> Tracker<U> {
+impl<U: Candidate> Tracker<U> {
     /// 自動更新の設定と、自動では入れないバージョンを指定して作る。
     pub fn new(auto_update: bool, auto_skip: Option<String>) -> Self {
         Self {
@@ -175,7 +457,7 @@ impl<U: Clone> Tracker<U> {
         self.status.phase = phase;
     }
 
-    fn set_package(&mut self, package: Option<Package>) {
+    fn set_package(&mut self, package: Option<U::Package>) {
         if self.status.ready != package.is_some() {
             self.status.revision += 1;
             self.status.ready = package.is_some();
@@ -249,12 +531,15 @@ impl<U: Clone> Tracker<U> {
             self.auto_failed = false;
             self.status.revision += 1;
             self.status.checked_at = Some(now_ms);
-            // 別のバージョンに変わったら（なくなった場合も）、ダウンロードしてあるファイルは使わない
-            let same_version = match (&self.status.available, &found) {
-                (Some(known), Some((available, _))) => known.version == available.version,
+            // 別のバージョンに変わったら（なくなった場合も）、ダウンロードしてあるファイルは使わない。
+            // 同じバージョンでも、署名された記述が変わったら使わない
+            let reusable = match (&self.status.available, &self.package, &found) {
+                (Some(known), Some(package), Some((available, update))) => {
+                    known.version == available.version && update.accepts(package)
+                }
                 _ => false,
             };
-            if !same_version {
+            if !reusable {
                 self.set_package(None);
             }
             match found {
@@ -290,7 +575,7 @@ impl<U: Clone> Tracker<U> {
     }
 
     /// 自動のダウンロードが終わった（署名の確認も済んでいる）。ファイルを持っておき、インストールできるときを待つ。
-    pub fn finish_background_download(&mut self, package: Package) -> UpdateStatus {
+    pub fn finish_background_download(&mut self, package: U::Package) -> UpdateStatus {
         self.set_phase(UpdatePhase::Idle);
         self.reset_progress();
         // ダウンロード中に設定がオフになっていたら、持たない
@@ -332,7 +617,7 @@ impl<U: Clone> Tracker<U> {
     }
 
     /// 自動のインストールを始める。設定がオンで、ダウンロード済みの更新があるときだけ、その更新とファイルを返す。
-    pub fn begin_auto_install(&mut self) -> Option<(U, Package)> {
+    pub fn begin_auto_install(&mut self) -> Option<(U, U::Package)> {
         if !self.auto_update || !self.downloaded() {
             return None;
         }
@@ -344,7 +629,7 @@ impl<U: Clone> Tracker<U> {
 
     /// 利用者の操作でインストールを始める。見つけてある更新と、ダウンロード済みならそのファイルを返す
     /// （なければ、ダウンロード中の状態にする）。
-    pub fn begin_install(&mut self) -> Result<(U, Option<Package>), String> {
+    pub fn begin_install(&mut self) -> Result<(U, Option<U::Package>), String> {
         if self.installing() {
             return Err(MSG_IN_PROGRESS.to_string());
         }
@@ -404,7 +689,7 @@ impl<U: Clone> Tracker<U> {
 }
 
 pub struct UpdateState {
-    tracker: Mutex<Tracker<Update>>,
+    tracker: Mutex<Tracker<VerifiedUpdate>>,
     /// 最後にログへ書いた自動インストールの判断（理由と、対象のバージョン）
     last_decision: Mutex<Option<(&'static str, String)>>,
     /// 次の定期的な判定を待たずに、自動更新の処理を進めたいときに知らせる
@@ -420,10 +705,16 @@ impl UpdateState {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Tracker<Update>> {
+    fn lock(&self) -> MutexGuard<'_, Tracker<VerifiedUpdate>> {
         self.tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 自動確認をする時刻か。
+    #[cfg(test)]
+    pub(crate) fn check_due(&self, now_ms: i64) -> bool {
+        self.lock().check_due(now_ms)
     }
 }
 
@@ -448,18 +739,10 @@ fn update_notes(body: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn describe(update: &Update) -> AvailableUpdate {
-    AvailableUpdate {
-        version: update.version.clone(),
-        notes: update_notes(update.body.as_deref()),
-        published_at: update.date.map(|date| date.unix_timestamp() * 1000),
-    }
-}
-
 /// 配布元と公開鍵は `tauri.conf.json` のものを使う
 /// （E2E テスト用のビルドでは、起動の前に `e2e::prepare` が模擬の配布元と試験用の鍵に書き換えている）。
 fn build_updater(app: &AppHandle) -> tauri_plugin_updater::Result<Updater> {
-    let builder = app.updater_builder().timeout(CHECK_TIMEOUT);
+    let builder = app.updater_builder();
     #[cfg(windows)]
     let builder = {
         let app = app.clone();
@@ -493,8 +776,24 @@ pub(crate) fn first_check_delay() -> Duration {
     FIRST_CHECK_DELAY
 }
 
+/// 更新の情報を取得し、追加の署名を確かめる。
+pub(crate) async fn fetch_latest(app: &AppHandle) -> Result<Checked, UpdateError> {
+    let updater = build_updater(app)?;
+    let source = Source::of(app)?;
+    let client = source.client(CHECK_TIMEOUT)?;
+    let trust = app.state::<UpdateTrust>();
+    verified::check(
+        &updater,
+        &client,
+        &source,
+        &trust.0,
+        &app.package_info().version,
+    )
+    .await
+}
+
 /// 新しい版があるか確認して、状態を更新する。
-async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<CheckOutcome> {
+async fn check(app: &AppHandle) -> Result<CheckOutcome, UpdateError> {
     let state = app.state::<UpdateState>();
     let check_id = {
         let mut tracker = state.lock();
@@ -509,25 +808,25 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<CheckOutcome> {
         }
     };
     let current = app.package_info().version.to_string();
-    let found = match build_updater(app) {
-        Ok(updater) => updater.check().await,
-        Err(err) => Err(err),
-    };
-    let found = match found {
+    let found = match fetch_latest(app).await {
         Ok(found) => found,
         Err(err) => {
             log_failure(app, UpdateFailureStage::Check, None, &err);
             return Err(err);
         }
     };
+    let (found, self_check) = found.into_parts(&current);
+    if let Some(event) = self_check {
+        crate::debug::record(app, event);
+    }
     crate::debug::record(
         app,
         LogEvent::UpdateChecked {
             current,
-            available: found.as_ref().map(|update| update.version.clone()),
+            available: found.as_ref().map(|update| update.version().to_string()),
         },
     );
-    let found = found.map(|update| (describe(&update), update));
+    let found = found.map(|update| (update.describe(), update));
     let outcome = state.lock().record_check(check_id, found, now_ms());
     if outcome.recorded {
         emit_status(app, &outcome.status);
@@ -702,10 +1001,9 @@ fn log_auto_decision(app: &AppHandle, input: &AutoInstallInput, version: Option<
 pub(crate) async fn auto_update_step(app: &AppHandle) {
     let state = app.state::<UpdateState>();
     let to_download = state.lock().begin_background_download();
-    if let Some(mut update) = to_download {
+    if let Some(update) = to_download {
         let (input, version) = auto_install_input(app).await;
         log_auto_decision(app, &input, version.as_deref());
-        update.timeout = Some(DOWNLOAD_TIMEOUT);
         emit_status(app, &state.lock().status());
         let status = match download(app, &update).await {
             Ok(package) => state.lock().finish_background_download(package),
@@ -738,17 +1036,17 @@ pub(crate) async fn auto_update_step(app: &AppHandle) {
         LogEvent::UpdateInstalling {
             auto: true,
             from: current_version.clone(),
-            to: update.version.clone(),
+            to: update.version().to_string(),
         },
     );
     mark_auto_restart(
         &app.state::<AppState>().db(),
         &current_version,
-        &update.version,
+        update.version(),
         now_ms(),
     );
-    // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
-    if let Err(err) = update.install(package.as_slice()) {
+    // `install` は、渡したファイルを記述と署名でもう一度確かめてからインストーラを起動する
+    if let Err(err) = update.install(&package) {
         handle_install_failure(app, Restart::Auto, &err);
         eprintln!("更新を自動でインストールできませんでした: {err}");
         let status = state.lock().fail_auto();
@@ -762,9 +1060,46 @@ pub(crate) async fn auto_update_step(app: &AppHandle) {
     app.restart()
 }
 
+/// 追加の署名の検証で断ったときに見せる文。
+fn refusal_message(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Envelope => "追加の署名がないか、形式が正しくありません",
+        Refusal::Signature => "追加の署名を確認できませんでした",
+        Refusal::Format => "更新情報の形式に対応していません。手動で更新してください",
+        Refusal::Product | Refusal::Channel | Refusal::Target => {
+            "別のアプリか別の環境向けの更新のため、中止しました"
+        }
+        Refusal::VersionMismatch => "署名された内容と更新情報の版が一致しません",
+        Refusal::NotNewer => "今の版より新しくない更新のため、中止しました",
+        Refusal::Size => "更新ファイルが大きすぎるため、中止しました",
+        Refusal::Artifact => "取得したファイルが、署名された内容と一致しません",
+    }
+}
+
+/// 追加の署名の検証で断った理由の、ログでの分類。
+fn refusal_cause(refusal: Refusal) -> UpdateFailureCause {
+    match refusal {
+        Refusal::Envelope => UpdateFailureCause::Envelope,
+        Refusal::Signature => UpdateFailureCause::Signature,
+        Refusal::Format => UpdateFailureCause::Format,
+        Refusal::Product => UpdateFailureCause::Product,
+        Refusal::Channel => UpdateFailureCause::Channel,
+        Refusal::Target => UpdateFailureCause::Target,
+        Refusal::VersionMismatch => UpdateFailureCause::VersionMismatch,
+        Refusal::NotNewer => UpdateFailureCause::NotNewer,
+        Refusal::Size => UpdateFailureCause::Size,
+        Refusal::Artifact => UpdateFailureCause::Artifact,
+    }
+}
+
 /// 手動の確認で見せるメッセージ。
-fn check_error_message(err: &tauri_plugin_updater::Error) -> String {
+fn check_error_message(err: &UpdateError) -> String {
     use tauri_plugin_updater::Error;
+    let err = match err {
+        UpdateError::Refused { refusal, .. } => return refusal_message(*refusal).into(),
+        UpdateError::ManifestTooLarge => return format!("更新を確認できませんでした: {err}"),
+        UpdateError::Updater(err) => err,
+    };
     match err {
         Error::Reqwest(_) | Error::Network(_) => {
             "更新を確認できませんでした。インターネット接続を確認して、もう一度お試しください".into()
@@ -780,8 +1115,15 @@ fn check_error_message(err: &tauri_plugin_updater::Error) -> String {
     }
 }
 
-fn install_error_message(err: &tauri_plugin_updater::Error) -> String {
+fn install_error_message(err: &UpdateError) -> String {
     use tauri_plugin_updater::Error;
+    let err = match err {
+        UpdateError::Refused { refusal, .. } => return refusal_message(*refusal).into(),
+        UpdateError::ManifestTooLarge => {
+            return format!("更新をインストールできませんでした: {err}")
+        }
+        UpdateError::Updater(err) => err,
+    };
     match err {
         Error::Reqwest(_) | Error::Network(_) => {
             "更新をダウンロードできませんでした。インターネット接続を確認して、もう一度お試しください".into()
@@ -846,7 +1188,7 @@ fn clear_restart_markers(db: &Database) {
     let _ = db.delete_value(AUTO_RESTART_MARKER_KEY);
 }
 
-fn handle_install_failure(app: &AppHandle, restart: Restart, err: &tauri_plugin_updater::Error) {
+fn handle_install_failure(app: &AppHandle, restart: Restart, err: &UpdateError) {
     {
         let state = app.state::<AppState>();
         let db = state.db();
@@ -938,27 +1280,28 @@ async fn ensure_can_update(app: &AppHandle) -> Result<(), (UpdatePostponeReason,
 }
 
 /// 更新をダウンロードする。進み具合は画面へ知らせる。
-/// ダウンロードが終わると、プラグインが署名を確認する（合わなければエラー）。
-async fn download(app: &AppHandle, update: &Update) -> tauri_plugin_updater::Result<Package> {
+/// ダウンロードが終わると、署名と記述を確かめる（合わなければエラー）。
+pub(crate) async fn download(
+    app: &AppHandle,
+    update: &VerifiedUpdate,
+) -> Result<Arc<Package>, UpdateError> {
+    let client = Source::of(app)?.client(DOWNLOAD_TIMEOUT)?;
     let state = app.state::<UpdateState>();
-    let bytes = update
-        .download(
-            |chunk_bytes, total_bytes| {
-                let progressed = state.lock().add_progress(chunk_bytes as u64, total_bytes);
-                if let Some(status) = progressed {
-                    emit_status(app, &status);
-                }
-            },
-            || {},
-        )
+    let package = update
+        .download(&client, |chunk_bytes, total_bytes| {
+            let progressed = state.lock().add_progress(chunk_bytes as u64, total_bytes);
+            if let Some(status) = progressed {
+                emit_status(app, &status);
+            }
+        })
         .await?;
-    Ok(Arc::new(bytes))
+    Ok(Arc::new(package))
 }
 
 async fn download_and_install(
     app: &AppHandle,
-    update: &Update,
-    package: Option<Package>,
+    update: &VerifiedUpdate,
+    package: Option<Arc<Package>>,
 ) -> CmdResult<()> {
     let state = app.state::<UpdateState>();
     let package = match package {
@@ -990,12 +1333,12 @@ async fn download_and_install(
         LogEvent::UpdateInstalling {
             auto: false,
             from: app.package_info().version.to_string(),
-            to: update.version.clone(),
+            to: update.version().to_string(),
         },
     );
     mark_restart(&app.state::<AppState>().db(), now_ms());
-    // `install` は、渡したファイルの署名をもう一度確かめてからインストーラを起動する
-    update.install(package.as_slice()).map_err(|err| {
+    // `install` は、渡したファイルを記述と署名でもう一度確かめてからインストーラを起動する
+    update.install(&package).map_err(|err| {
         handle_install_failure(app, Restart::Manual, &err);
         state.lock().record_failure();
         CommandError(install_error_message(&err))
@@ -1024,6 +1367,35 @@ fn download_http_status(message: &str) -> Option<u16> {
     }
     let code = digits.parse::<u16>().ok()?;
     (100..=599).contains(&code).then_some(code)
+}
+
+/// 失敗を、ログ用の固定分類・ステータスコード・IO 分類・OS エラー番号にする。
+fn classify_update_error(
+    err: &UpdateError,
+) -> (
+    UpdateFailureKind,
+    UpdateFailureCause,
+    Option<u16>,
+    Option<IoErrorKind>,
+    Option<i32>,
+) {
+    match err {
+        UpdateError::Updater(err) => classify_updater_error(err),
+        UpdateError::Refused { refusal, .. } => (
+            UpdateFailureKind::Signature,
+            refusal_cause(*refusal),
+            None,
+            None,
+            None,
+        ),
+        UpdateError::ManifestTooLarge => (
+            UpdateFailureKind::Other,
+            UpdateFailureCause::ResponseTooLarge,
+            None,
+            None,
+            None,
+        ),
+    }
 }
 
 /// プラグインのエラーから、ログ用の固定分類・ステータスコード・IO 分類・OS エラー番号を取り出す。
@@ -1130,13 +1502,18 @@ pub(crate) fn log_failure(
     app: &AppHandle,
     stage: UpdateFailureStage,
     auto: Option<bool>,
-    err: &tauri_plugin_updater::Error,
+    err: &UpdateError,
 ) {
     let current = app.package_info().version.to_string();
-    let (kind, cause, status, io_kind, os_error) = classify_updater_error(err);
+    let version = match err {
+        UpdateError::Refused { version, .. } => Some(version.clone()),
+        _ => None,
+    };
+    let (kind, cause, status, io_kind, os_error) = classify_update_error(err);
     let event = match stage {
         UpdateFailureStage::Check => LogEvent::UpdateCheckFailed {
             current,
+            version,
             kind,
             cause,
             status,
@@ -1145,6 +1522,7 @@ pub(crate) fn log_failure(
         },
         UpdateFailureStage::Download => LogEvent::UpdateDownloadFailed {
             current,
+            version,
             auto: auto.unwrap_or(false),
             kind,
             cause,
@@ -1154,6 +1532,7 @@ pub(crate) fn log_failure(
         },
         UpdateFailureStage::Install => LogEvent::UpdateInstallFailed {
             current,
+            version,
             auto: auto.unwrap_or(false),
             kind,
             cause,
@@ -1204,9 +1583,8 @@ pub async fn check_for_update(app: AppHandle) -> CmdResult<UpdateStatus> {
 pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     ensure_can_update(&app).await.map_err(|(_, err)| err)?;
     let updates = app.state::<UpdateState>();
-    let (mut update, package) = updates.lock().begin_install().map_err(CommandError)?;
+    let (update, package) = updates.lock().begin_install().map_err(CommandError)?;
     let _work = crate::lifecycle::track_work(&app, ActiveWorkKind::UpdateInstalling);
-    update.timeout = Some(DOWNLOAD_TIMEOUT);
     emit_status(&app, &updates.lock().status());
 
     // 失敗は、段階ごとに download_and_install の中で書く
@@ -1225,7 +1603,16 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
 mod tests {
     use super::*;
 
-    impl<U: Clone> Tracker<U> {
+    /// テストの更新は、署名された記述を文字列で表す。配布物は、記述とバイト列の組。
+    impl Candidate for &'static str {
+        type Package = Arc<(&'static str, Vec<u8>)>;
+
+        fn accepts(&self, package: &Self::Package) -> bool {
+            package.0 == *self
+        }
+    }
+
+    impl<U: Candidate> Tracker<U> {
         fn check_now(&mut self, found: Option<(AvailableUpdate, U)>, now_ms: i64) -> UpdateStatus {
             let id = self.begin_check(now_ms).unwrap();
             let outcome = self.record_check(id, found, now_ms);
@@ -1257,8 +1644,8 @@ mod tests {
         Some((available(version), "更新の本体"))
     }
 
-    fn package() -> Package {
-        Arc::new(vec![1, 2, 3])
+    fn package() -> Arc<(&'static str, Vec<u8>)> {
+        Arc::new(("更新の本体", vec![1, 2, 3]))
     }
 
     /// 自動更新がオンで、0.3.0 を見つけてダウンロードまで済ませた状態
@@ -1571,6 +1958,131 @@ mod tests {
         // リリースが取り下げられたら捨てる
         assert!(!tracker.check_now(None, 4_000).ready);
         assert_eq!(tracker.begin_auto_install(), None);
+    }
+
+    // [UPD-036]
+    #[test]
+    fn downloaded_package_is_kept_only_for_the_same_statement() {
+        let mut tracker = downloaded();
+        let replaced = Some((available("0.3.0"), "差し替えた本体"));
+        let status = tracker.check_now(replaced, 2_000);
+        assert!(!status.ready, "同じバージョンでも、記述が違えば使わない");
+        assert_eq!(tracker.begin_auto_install(), None);
+        assert_eq!(tracker.begin_background_download(), Some("差し替えた本体"));
+    }
+
+    // [UPD-037][UPD-001]
+    #[test]
+    fn the_self_check_result_does_not_change_the_status_or_the_next_check() {
+        for self_check in [None, Some(Ok(())), Some(Err(Refusal::Signature))] {
+            let checked = Checked::<&'static str>::UpToDate { self_check };
+            let (found, event) = checked.into_parts("0.5.18");
+            assert_eq!(event.is_some(), self_check.is_some(), "記録する");
+            let mut tracker = Tracker::<&str>::default();
+            let found = found.map(|update| (available("0.3.0"), update));
+            let status = tracker.check_now(found, 1_000);
+            assert_eq!(
+                (status.available, status.checked_at, status.revision),
+                (None, Some(1_000), 1)
+            );
+            assert!(!tracker.check_due(1_000 + 6 * HOUR - 1));
+            assert!(tracker.check_due(1_000 + 6 * HOUR));
+        }
+    }
+
+    // [UPD-038]
+    #[test]
+    fn the_embedded_public_key_is_readable() {
+        let UpdateTrust(policy) = UpdateTrust::product();
+        assert_eq!(policy.public_keys.len(), 1);
+        assert_eq!(policy.public_keys[0].len(), update_trust::PUBLIC_KEY_BYTES);
+        assert_eq!(
+            (policy.product, policy.os, policy.arch, policy.kind),
+            ("kiroscribe", "windows", "x86_64", "nsis")
+        );
+        assert_eq!(policy.max_size, 200 * 1024 * 1024);
+    }
+
+    // [UPD-033]
+    #[test]
+    fn a_package_url_other_than_https_is_refused_unless_allowed() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        assert!(require_https(&url("https://example.com/a.exe"), true).is_ok());
+        assert!(require_https(&url("http://example.com/a.exe"), false).is_ok());
+        for bad in ["http://example.com/a.exe", "file:///a.exe"] {
+            assert!(require_https(&url(bad), true).is_err(), "{bad}");
+        }
+    }
+
+    // [UPD-034][UPD-035][LOG-004]
+    #[test]
+    fn refusals_are_explained_and_classified() {
+        for (refusal, message, cause) in [
+            (
+                Refusal::Envelope,
+                "追加の署名がないか、形式が正しくありません",
+                UpdateFailureCause::Envelope,
+            ),
+            (
+                Refusal::Signature,
+                "追加の署名を確認できませんでした",
+                UpdateFailureCause::Signature,
+            ),
+            (
+                Refusal::Format,
+                "更新情報の形式に対応していません。手動で更新してください",
+                UpdateFailureCause::Format,
+            ),
+            (
+                Refusal::Product,
+                "別のアプリか別の環境向けの更新のため、中止しました",
+                UpdateFailureCause::Product,
+            ),
+            (
+                Refusal::Channel,
+                "別のアプリか別の環境向けの更新のため、中止しました",
+                UpdateFailureCause::Channel,
+            ),
+            (
+                Refusal::Target,
+                "別のアプリか別の環境向けの更新のため、中止しました",
+                UpdateFailureCause::Target,
+            ),
+            (
+                Refusal::VersionMismatch,
+                "署名された内容と更新情報の版が一致しません",
+                UpdateFailureCause::VersionMismatch,
+            ),
+            (
+                Refusal::NotNewer,
+                "今の版より新しくない更新のため、中止しました",
+                UpdateFailureCause::NotNewer,
+            ),
+            (
+                Refusal::Size,
+                "更新ファイルが大きすぎるため、中止しました",
+                UpdateFailureCause::Size,
+            ),
+            (
+                Refusal::Artifact,
+                "取得したファイルが、署名された内容と一致しません",
+                UpdateFailureCause::Artifact,
+            ),
+        ] {
+            let err = UpdateError::Refused {
+                refusal,
+                version: "0.6.0".into(),
+            };
+            assert_eq!(check_error_message(&err), message);
+            assert_eq!(install_error_message(&err), message);
+            let (kind, classified, status, io_kind, os_error) = classify_update_error(&err);
+            assert_eq!(
+                (kind, classified),
+                (UpdateFailureKind::Signature, cause),
+                "{refusal:?}"
+            );
+            assert_eq!((status, io_kind, os_error), (None, None, None));
+        }
     }
 
     // [UPD-028]
@@ -1999,32 +2511,29 @@ mod tests {
     #[test]
     fn check_errors_are_explained_in_japanese() {
         use tauri_plugin_updater::Error;
-        assert!(
-            check_error_message(&Error::ReleaseNotFound).contains("まだリリースが公開されていない")
-        );
+        let check = |err: Error| check_error_message(&err.into());
+        let install = |err: Error| install_error_message(&err.into());
+        assert!(check(Error::ReleaseNotFound).contains("まだリリースが公開されていない"));
         for err in [
             Error::TargetNotFound("linux-x86_64".into()),
             Error::TargetsNotFound(vec!["windows-x86_64-nsis".into(), "windows-x86_64".into()]),
             Error::UnsupportedOs,
         ] {
             assert_eq!(
-                check_error_message(&err),
+                check(err),
                 "このパソコンの環境向けの更新は配布されていません"
             );
         }
-        assert!(
-            check_error_message(&Error::Network("timeout".into())).contains("インターネット接続")
-        );
-        assert!(
-            check_error_message(&Error::EmptyEndpoints).starts_with("更新を確認できませんでした: ")
+        assert!(check(Error::Network("timeout".into())).contains("インターネット接続"));
+        assert!(check(Error::EmptyEndpoints).starts_with("更新を確認できませんでした: "));
+        assert_eq!(
+            check_error_message(&UpdateError::ManifestTooLarge),
+            "更新を確認できませんでした: 更新の情報が大きすぎます"
         );
 
-        assert!(
-            install_error_message(&Error::MissingSignedVersion).contains("署名を確認できなかった")
-        );
-        assert!(install_error_message(&Error::Network("503".into()))
-            .contains("ダウンロードできませんでした"));
-        assert!(install_error_message(&Error::InvalidUpdaterFormat)
+        assert!(install(Error::MissingSignedVersion).contains("署名を確認できなかった"));
+        assert!(install(Error::Network("503".into())).contains("ダウンロードできませんでした"));
+        assert!(install(Error::InvalidUpdaterFormat)
             .starts_with("更新をインストールできませんでした: "));
     }
 
@@ -2123,7 +2632,9 @@ mod tests {
         app.listen_any(background::EVENT_MAIN_SHOWN, move |_| {
             let _ = shown.send(());
         });
-        let error = tauri_plugin_updater::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+        let error = UpdateError::Updater(tauri_plugin_updater::Error::Io(
+            std::io::ErrorKind::PermissionDenied.into(),
+        ));
         let state = app.state::<AppState>();
         let log = app.state::<DebugLog>();
         crate::log_started(app.handle(), false);

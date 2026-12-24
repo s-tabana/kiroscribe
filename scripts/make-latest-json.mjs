@@ -8,13 +8,15 @@
 //     --signature target/release/bundle/nsis/Kiroscribe_0.2.0_x64-setup.exe.sig \
 //     --notes release-notes.md \
 //     --repo s-tabana/kiroscribe \
+//     --mldsa65 mldsa65.json \
 //     [--pub-date 2026-11-21T09:00:00Z] [--output latest.json]
 //
 // 形式は tauri-plugin-updater の「静的な JSON」:
-//   { version, notes, pub_date, platforms: { "windows-x86_64": { signature, url } } }
+//   { version, notes, pub_date, platforms: { "windows-x86_64": { signature, url } }, mldsa65 }
 // - signature は .sig ファイルの「中身」（パスや URL ではない）
 // - url は GitHub Releases に添付したインストーラの URL
 // - pub_date は RFC 3339
+// - mldsa65 は追加の署名の記述と署名（update_signature.py sign が書き出す内容）
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -23,7 +25,7 @@ import { trimBlankLines } from "./lib/notes.mjs";
 import { parseSignature } from "./lib/minisign.mjs";
 
 const USAGE =
-  "node scripts/make-latest-json.mjs --version <バージョン> --installer <ファイル名> --signature <.sig のパス> --notes <本文のファイル> --repo <owner/name> [--pub-date <RFC 3339>] [--output <ファイル>]";
+  "node scripts/make-latest-json.mjs --version <バージョン> --installer <ファイル名> --signature <.sig のパス> --notes <本文のファイル> --repo <owner/name> --mldsa65 <ファイル> [--pub-date <RFC 3339>] [--output <ファイル>]";
 
 // updater が Windows（64 ビット）で探すキー。「windows-x86_64-nsis」がなければこれを使う
 const WINDOWS_TARGET = "windows-x86_64";
@@ -37,11 +39,21 @@ function nowRfc3339() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+/** 追加の署名の記述と署名がそろっているか（中身の検査は update_signature.py check が行う） */
+function hasStatementAndSignatures(mldsa65) {
+  return (
+    typeof mldsa65?.statement === "string" &&
+    Array.isArray(mldsa65.signatures) &&
+    mldsa65.signatures.length > 0
+  );
+}
+
 /**
  * latest.json の中身（オブジェクト）を作る。
- * signature は .sig ファイルの中身、installer は添付するインストーラのファイル名。
+ * signature は .sig ファイルの中身、installer は添付するインストーラのファイル名、
+ * mldsa65 は追加の署名の記述と署名。
  */
-export function buildLatestJson({ version, installer, signature, notes, repo, pubDate }) {
+export function buildLatestJson({ version, installer, signature, notes, repo, pubDate, mldsa65 }) {
   const cleanVersion = String(version ?? "").trim().replace(/^v/, "");
   if (!SEMVER.test(cleanVersion)) {
     throw new UsageError(`バージョン「${version}」が 1.2.3 の形（SemVer）ではありません`);
@@ -78,6 +90,10 @@ export function buildLatestJson({ version, installer, signature, notes, repo, pu
     );
   }
 
+  if (!hasStatementAndSignatures(mldsa65)) {
+    throw new UsageError("追加の署名（mldsa65）に、記述と署名がそろっていません");
+  }
+
   return {
     version: cleanVersion,
     notes: trimBlankLines(String(notes ?? "").split(/\r\n?|\n/)),
@@ -88,6 +104,7 @@ export function buildLatestJson({ version, installer, signature, notes, repo, pu
         url: `https://github.com/${repo}/releases/download/v${encodeURIComponent(cleanVersion)}/${encodeURIComponent(installer)}`,
       },
     },
+    mldsa65,
   };
 }
 
@@ -96,6 +113,15 @@ function readText(path, what) {
     return readFileSync(path, "utf8");
   } catch (error) {
     throw new UsageError(`${what}（${path}）を読めません: ${error.message}`);
+  }
+}
+
+function readJson(path, what) {
+  const text = readText(path, what);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new UsageError(`${what}（${path}）が JSON として読めません: ${error.message}`);
   }
 }
 
@@ -108,6 +134,7 @@ function main(argv) {
       signature: { required: true },
       notes: { required: true },
       repo: { required: true },
+      mldsa65: { required: true },
       "pub-date": {},
       output: {},
     },
@@ -120,6 +147,7 @@ function main(argv) {
     notes: readText(options.notes, "リリースノート"),
     repo: options.repo,
     pubDate: options["pub-date"],
+    mldsa65: readJson(options.mldsa65, "追加の署名（mldsa65）"),
   });
   const json = `${JSON.stringify(latest, null, 2)}\n`;
   if (options.output) {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/meeting-host", "src-tauri"]
+members = ["crates/core", "crates/meeting-host", "crates/update-trust", "src-tauri"]
 
 [workspace.package]
 version = "0.5.18"

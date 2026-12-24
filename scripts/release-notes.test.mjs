@@ -269,7 +269,9 @@ test("[REL-004][REL-005] タグと手動の両方で、シェルの記号を含�
     });
     const result = readFileSync(output, "utf8");
     assert.equal(result, notes);
-    assert.equal(buildLatestJson({ version: "0.3.0", installer: "app.exe", signature, notes: result, repo }).notes, result);
+    const mldsa65 = { statement: "c3RhdGVtZW50", signatures: ["c2lnbmF0dXJl"] };
+    const latest = buildLatestJson({ version: "0.3.0", installer: "app.exe", signature, mldsa65, notes: result, repo });
+    assert.equal(latest.notes, result);
   }
 });
 
@@ -358,14 +360,15 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.equal(steps(preflight).length, 7);
   const checkout = requiredStep(preflight, /^uses: actions\/checkout@[\da-f]{40}$/m);
   assert.equal(block(checkout, "with"), "persist-credentials: false");
+  const build = block(jobs, "build");
   const publish = block(jobs, "release");
-  for (const job of [preflight, installer, publish]) {
+  for (const job of [preflight, installer, build, publish]) {
     assert.equal(value(job, "if"), undefined);
     assert.equal(value(job, "continue-on-error"), undefined);
   }
   assert.deepEqual(block(preflight, "permissions").split("\n").sort(), ["contents: read", "pull-requests: read"]);
   assert.equal(value(installer, "needs"), "preflight");
-  assert.deepEqual(value(publish, "needs").slice(1, -1).split(/, */).sort(), ["installer-e2e", "preflight"]);
+  assert.deepEqual(value(publish, "needs").slice(1, -1).split(/, */).sort(), ["build", "installer-e2e", "preflight"]);
   assert.equal(release.match(/release-notes\.mjs/g)?.length, 1);
   const extract = requiredStep(preflight, /release-notes\.mjs/);
   assert.doesNotMatch(release.replace(/^jobs:\n(?:  .*\n?)*/m, ""), tokenReference);
@@ -391,8 +394,8 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.equal(value(block(upload, "with"), "name"), artifact);
   assert.equal(value(block(upload, "with"), "path"), "${{ env.NOTES_FILE }}");
   assert.equal(value(block(upload, "with"), "if-no-files-found"), "error");
-  const download = requiredStep(publish, /^uses: actions\/download-artifact@[\da-f]{40}$/m);
-  assert.equal(value(block(download, "with"), "name"), "${{ needs.preflight.outputs.notes }}");
+  const download = requiredStep(publish, /name: \$\{\{ needs\.preflight\.outputs\.notes \}\}/);
+  assert.match(value(download, "uses"), /^actions\/download-artifact@[\da-f]{40}$/);
   assert.equal(value(block(download, "with"), "path"), posix.dirname(value(block(release, "env"), "NOTES_FILE")));
   const latest = requiredStep(publish, /node scripts\/make-latest-json\.mjs/);
   const github = requiredStep(publish, /gh release create/);
@@ -407,6 +410,42 @@ test("[REL-004] ビルド前に一度だけ抽出し、公開と再公開には�
   assert.equal(value(block(release, "env"), "NOTES_FILE"), "release-assets/release-notes.md");
   assert.equal(release.match(/\bNOTES_FILE\b/g)?.length, 7);
   assert.equal(release.match(/release-assets\/release-notes\.md/g)?.length, 1);
+});
+
+test("[REL-015] 署名の鍵を読むジョブは依存関係の取得もビルドもせず、ビルドするジョブは鍵を読まない", () => {
+  const release = workflow("release");
+  const jobs = block(release, "jobs");
+  const build = block(jobs, "build");
+  const publish = block(jobs, "release");
+
+  assert.equal(value(build, "runs-on"), "windows-latest");
+  assert.equal(block(build, "permissions"), "contents: read");
+  assert.doesNotMatch(build, /\bsecrets\b|^environment:/m);
+  assert.match(build, /npm run tauri build -- --config scripts\/tauri\.ci\.conf\.json$/m);
+  assert.match(build, /node e2e\/check-release-binary\.mjs target\/release\/kiroscribe\.exe$/m);
+
+  assert.equal(value(publish, "runs-on"), "ubuntu-26.04");
+  assert.equal(value(publish, "environment"), "update-signing");
+  assert.doesNotMatch(publish, /\b(npm|npx|cargo (build|test|install)|pip3?|apt(-get)?|rust-toolchain|rust-cache)\b/);
+  assert.equal(release.match(/^\s*environment:/gm)?.length, 1);
+
+  // 追加の署名の秘密鍵は、署名するステップと、鍵があることを確かめるステップだけが読む
+  const reading = steps(publish).filter((step) => step.includes("secrets.UPDATE_MLDSA65_PRIVATE_KEY"));
+  assert.equal(reading.length, 2);
+  const sign = requiredStep(publish, /update_signature\.py sign/);
+  assert.ok(reading.includes(sign));
+  assert.match(commandsOf(sign), /^printf '%s' "\$UPDATE_MLDSA65_PRIVATE_KEY" \| python3 scripts\/update_signature\.py sign /m);
+
+  // ビルドしたジョブのインストーラを、SHA-256 を照合してから使う
+  const artifact = value(block(build, "outputs"), "installer");
+  assert.equal(artifact, "installer-${{ github.run_attempt }}");
+  const download = requiredStep(publish, /name: \$\{\{ needs\.build\.outputs\.installer \}\}/);
+  const installer = requiredStep(publish, /^id: installer$/m);
+  assert.equal(value(block(installer, "env"), "SHA256"), "${{ needs.build.outputs.sha256 }}");
+  assert.match(commandsOf(installer), /\| sha256sum -c -$/m);
+  const published = requiredStep(publish, /node scripts\/check-published-installer\.mjs/);
+  const order = [download, installer, published, sign].map((step) => steps(publish).indexOf(step));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
 });
 
 function copyScript(t) {

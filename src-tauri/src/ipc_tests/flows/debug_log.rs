@@ -781,7 +781,7 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
         h.app.handle(),
         crate::update::UpdateFailureStage::Install,
         Some(true),
-        &updater_io,
+        &updater_io.into(),
     );
 
     let restore_err = tauri_plugin_updater::Error::PreviousAppNotRestored(
@@ -791,7 +791,7 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
         h.app.handle(),
         crate::update::UpdateFailureStage::Install,
         Some(false),
-        &restore_err,
+        &restore_err.into(),
     );
 
     let failed = h.debug_log_events("update.install_failed");

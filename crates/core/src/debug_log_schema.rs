@@ -610,6 +610,19 @@ pub enum UpdateFailureCause {
     ArchiveExtract,
     Tauri,
     Other,
+    /// ここから `Artifact` までは、追加の署名（ML-DSA-65）の検証で断った理由。
+    Envelope,
+    Signature,
+    Format,
+    Product,
+    Channel,
+    Target,
+    VersionMismatch,
+    NotNewer,
+    Size,
+    Artifact,
+    /// 更新の情報が大きさの上限を超えた。
+    ResponseTooLarge,
 }
 
 /// 手動更新を見送った理由。
@@ -1244,6 +1257,12 @@ pub enum LogEvent {
         current: String,
         available: Option<String>,
     },
+    /// 今と同じ版の更新の情報で、追加の署名の検証が働くかを調べた結果。
+    UpdateSelfChecked {
+        version: String,
+        /// 合格なら `None`。
+        refusal: Option<UpdateFailureCause>,
+    },
     UpdateAutoDecision {
         install: bool,
         reason: AutoDecisionReason,
@@ -1269,6 +1288,8 @@ pub enum LogEvent {
     },
     UpdateCheckFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
         status: Option<u16>,
@@ -1277,6 +1298,8 @@ pub enum LogEvent {
     },
     UpdateDownloadFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         auto: bool,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
@@ -1286,6 +1309,8 @@ pub enum LogEvent {
     },
     UpdateInstallFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         auto: bool,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
@@ -1720,6 +1745,9 @@ impl LogEvent {
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
             | Self::UpdateInstallFailed { .. }
+            | Self::UpdateSelfChecked {
+                refusal: Some(_), ..
+            }
             | Self::RecordingDevicesFailed { .. }
             | Self::RecordingStartFailed { .. }
             | Self::RecordingError { .. }
@@ -1777,6 +1805,7 @@ impl LogEvent {
             Self::LogSubmitDone { .. } => "log.submit.done",
             Self::LogSubmitFailed { .. } => "log.submit.failed",
             Self::UpdateChecked { .. } => "update.checked",
+            Self::UpdateSelfChecked { .. } => "update.self_checked",
             Self::UpdateAutoDecision { .. } => "update.auto_decision",
             Self::UpdateInstalling { .. } => "update.installing",
             Self::UpdateInstallPostponed { .. } => "update.install_postponed",
@@ -2064,8 +2093,16 @@ impl LogEvent {
                 fields.insert("auto".into(), json!(auto));
                 fields.insert("reason".into(), json!(reason));
             }
+            Self::UpdateSelfChecked { version, refusal } => {
+                fields.insert("version".into(), json!(sanitize_version(&version)));
+                fields.insert("passed".into(), json!(refusal.is_none()));
+                if let Some(cause) = refusal {
+                    fields.insert("cause".into(), json!(cause));
+                }
+            }
             Self::UpdateCheckFailed {
                 current,
+                version,
                 kind,
                 cause,
                 status,
@@ -2073,6 +2110,9 @@ impl LogEvent {
                 os_error,
             } => {
                 fields.insert("current".into(), json!(sanitize_version(&current)));
+                if let Some(version) = version {
+                    fields.insert("version".into(), json!(sanitize_version(&version)));
+                }
                 fields.insert("kind".into(), json!(kind));
                 fields.insert("cause".into(), json!(cause));
                 if let Some(status) = status {
@@ -2087,6 +2127,7 @@ impl LogEvent {
             }
             Self::UpdateDownloadFailed {
                 current,
+                version,
                 auto,
                 kind,
                 cause,
@@ -2096,6 +2137,7 @@ impl LogEvent {
             }
             | Self::UpdateInstallFailed {
                 current,
+                version,
                 auto,
                 kind,
                 cause,
@@ -2104,6 +2146,9 @@ impl LogEvent {
                 os_error,
             } => {
                 fields.insert("current".into(), json!(sanitize_version(&current)));
+                if let Some(version) = version {
+                    fields.insert("version".into(), json!(sanitize_version(&version)));
+                }
                 fields.insert("auto".into(), json!(auto));
                 fields.insert("kind".into(), json!(kind));
                 fields.insert("cause".into(), json!(cause));
@@ -2696,6 +2741,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "log.submit.done"
             | "log.submit.failed"
             | "update.checked"
+            | "update.self_checked"
             | "update.auto_decision"
             | "update.installing"
             | "update.install_postponed"
@@ -2909,6 +2955,11 @@ fn validate_event_fields(
             copy_version(raw, &mut out, "current", false);
             copy_version(raw, &mut out, "available", true);
         }
+        "update.self_checked" => {
+            copy_version(raw, &mut out, "version", false);
+            copy_bool(raw, &mut out, "passed");
+            copy_typed::<UpdateFailureCause>(raw, &mut out, "cause");
+        }
         "update.auto_decision" => {
             copy_bool(raw, &mut out, "install");
             copy_typed::<AutoDecisionReason>(raw, &mut out, "reason");
@@ -2949,6 +3000,7 @@ fn validate_event_fields(
         }
         "update.check_failed" | "update.download_failed" | "update.install_failed" => {
             copy_version(raw, &mut out, "current", false);
+            copy_version(raw, &mut out, "version", false);
             if event != "update.check_failed" {
                 copy_bool(raw, &mut out, "auto");
             }
@@ -4652,6 +4704,10 @@ mod tests {
                 version_skipped: false,
                 version: Some("0.5.12".into()),
             },
+            LogEvent::UpdateSelfChecked {
+                version: "0.5.11".into(),
+                refusal: Some(UpdateFailureCause::Envelope),
+            },
             LogEvent::UpdateInstalling {
                 auto: false,
                 from: "0.5.11".into(),
@@ -4663,6 +4719,7 @@ mod tests {
             },
             LogEvent::UpdateCheckFailed {
                 current: "0.5.11".into(),
+                version: Some("0.5.12".into()),
                 kind: UpdateFailureKind::Network,
                 cause: UpdateFailureCause::Network,
                 status: Some(503),
@@ -4671,6 +4728,7 @@ mod tests {
             },
             LogEvent::UpdateDownloadFailed {
                 current: "0.5.11".into(),
+                version: Some("0.5.12".into()),
                 auto: false,
                 kind: UpdateFailureKind::Signature,
                 cause: UpdateFailureCause::Minisign,
@@ -4680,6 +4738,7 @@ mod tests {
             },
             LogEvent::UpdateInstallFailed {
                 current: "0.5.11".into(),
+                version: None,
                 auto: true,
                 kind: UpdateFailureKind::Other,
                 cause: UpdateFailureCause::Io,
@@ -4970,6 +5029,7 @@ mod tests {
                 LogEvent::LogSubmitDone { .. } => "LogSubmitDone",
                 LogEvent::LogSubmitFailed { .. } => "LogSubmitFailed",
                 LogEvent::UpdateChecked { .. } => "UpdateChecked",
+                LogEvent::UpdateSelfChecked { .. } => "UpdateSelfChecked",
                 LogEvent::UpdateAutoDecision { .. } => "UpdateAutoDecision",
                 LogEvent::UpdateInstalling { .. } => "UpdateInstalling",
                 LogEvent::UpdateInstallPostponed { .. } => "UpdateInstallPostponed",
@@ -5354,6 +5414,77 @@ mod tests {
             let line =
                 validate_event_fields("recording.started", fields.as_object().unwrap(), false);
             assert_eq!(line["transcriptionModel"], expected, "{provider}: {raw}");
+        }
+    }
+
+    // [LOG-004]
+    #[test]
+    fn a_refused_update_is_logged_with_its_kind_and_version_only() {
+        for (cause, name) in [
+            (UpdateFailureCause::Envelope, "envelope"),
+            (UpdateFailureCause::Signature, "signature"),
+            (UpdateFailureCause::Format, "format"),
+            (UpdateFailureCause::Product, "product"),
+            (UpdateFailureCause::Channel, "channel"),
+            (UpdateFailureCause::Target, "target"),
+            (UpdateFailureCause::VersionMismatch, "versionMismatch"),
+            (UpdateFailureCause::NotNewer, "notNewer"),
+            (UpdateFailureCause::Size, "size"),
+            (UpdateFailureCause::Artifact, "artifact"),
+            (UpdateFailureCause::ResponseTooLarge, "responseTooLarge"),
+        ] {
+            // 版は配信元の文字列なので、版の形でないものは残さない
+            for (version, logged) in [("0.6.0", "0.6.0"), ("<script>alert(1)</script>", "unknown")]
+            {
+                let line = LogEvent::UpdateCheckFailed {
+                    current: "0.5.18".into(),
+                    version: Some(version.into()),
+                    kind: UpdateFailureKind::Signature,
+                    cause,
+                    status: None,
+                    io_kind: None,
+                    os_error: None,
+                }
+                .into_line("2026-12-24T09:00:00.000+09:00".into());
+                assert_eq!(
+                    Value::Object(line.fields.clone()),
+                    json!({
+                        "current": "0.5.18",
+                        "version": logged,
+                        "kind": "signature",
+                        "cause": name,
+                    })
+                );
+                assert_eq!(
+                    validate_event_fields("update.check_failed", &line.fields, false),
+                    line.fields
+                );
+            }
+        }
+    }
+
+    // [LOG-004][UPD-037]
+    #[test]
+    fn the_self_check_result_is_logged_with_the_version() {
+        for (refusal, expected) in [
+            (None, json!({ "version": "0.6.0", "passed": true })),
+            (
+                Some(UpdateFailureCause::Signature),
+                json!({ "version": "0.6.0", "passed": false, "cause": "signature" }),
+            ),
+        ] {
+            let line = LogEvent::UpdateSelfChecked {
+                version: "0.6.0".into(),
+                refusal,
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.self_checked");
+            assert_eq!(Value::Object(line.fields.clone()), expected);
+            assert!(is_known_event(&line.event));
+            assert_eq!(
+                validate_event_fields(&line.event, &line.fields, false),
+                line.fields
+            );
         }
     }
 }

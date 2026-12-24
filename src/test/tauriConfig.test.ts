@@ -96,4 +96,10 @@ describe("アプリ内の更新の設定", () => {
     // 公開鍵は、minisign の公開鍵を base64 にしたもの
     expect(atob(updater.pubkey)).toMatch(/^untrusted comment: minisign public key: [0-9A-F]+\n\S+\n$/);
   });
+
+  it("[UPD-033][UPD-038][REL-007] 署名の中の版を必須にし、https 以外を許す指定を持たない", () => {
+    const updater: Record<string, unknown> = tauriConfig.plugins.updater;
+    expect(updater.requireSignedVersion).toBe(true);
+    expect(Object.keys(updater).filter((key) => key.startsWith("dangerous"))).toEqual([]);
+  });
 });

@@ -11,7 +11,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** crates/core/src/e2e/ と src-tauri/src/e2e.rs にだけ現れる文字列 */
-export const MARKERS = ["KIROSCRIBE_E2E_DIR", "dev.kiroscribe.e2e", "kiroscribe-e2e-", "dialogs.json", "close-window.txt"];
+export const MARKERS = [
+  "KIROSCRIBE_E2E_DIR",
+  "dev.kiroscribe.e2e",
+  "kiroscribe-e2e-",
+  "dialogs.json",
+  "close-window.txt",
+  // 追加の署名の試験用の公開鍵を受け取る設定の項目名
+  "updateMldsa65Pubkey",
+];
 
 /** 実行ファイルの中身（Buffer）に含まれている、差し替え口の印 */
 export function findMarkers(bytes) {

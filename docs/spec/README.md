@@ -51,7 +51,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 次のものには、攻撃者がいないと考えます。
 
 - 利用者の Windows の端末と、利用者の Windows のアカウントで動くプロセス。
-- リポジトリを管理する GitHub のアカウントと、リポジトリの Secret・Environment `release`。
+- リポジトリを管理する GitHub のアカウントと、リポジトリの Secret・Environment `update-signing`。
 - GitHub の標準の runner と、GitHub Actions の仕組み。
 - OpenAI・OpenRouter・Anthropic・GitHub・Cloudflare のサービスそのもの。
 
