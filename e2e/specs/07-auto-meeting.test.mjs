@@ -36,7 +36,7 @@ function assertNoUserFolderName(text, ...userNames) {
 const GRACE_MS = 3_000;
 
 test(
-  "[MTG-011][MTG-016][MTG-022][MIN-018][POP-001][POP-002][POP-004][POP-008][REC-016][IPC-005][IPC-007] 会議が始まるとノートが作られて録音が始まり、終わると猶予のあと自動で止まり、ポップアップから議事録を作れる",
+  "[MTG-011][MTG-016][MIN-018][POP-001][POP-002][POP-004][POP-008][REC-016][IPC-005][IPC-007] 会議が始まるとノートが作られて録音が始まり、終わると猶予のあと自動で止まり、ポップアップから議事録を作れる",
   { config: { timing: { meetingEndGraceMs: GRACE_MS } } },
   async (ctx) => {
     const session = await ctx.launch();
@@ -281,7 +281,7 @@ test("[MTG-015] 自動録音を始められなかったときは、理由を知�
 });
 
 test(
-  "[MTG-054][SEC-012] 作業フォルダの Slack のログに参加の行を足すと録音が始まり、退出の行を足すと猶予のあと止まる",
+  "[SEC-012] 作業フォルダの Slack のログに参加の行を足すと録音が始まり、退出の行を足すと猶予のあと止まる",
   { config: { realMeetingDetection: true, timing: { meetingEndGraceMs: 600 } } },
   async (ctx) => {
     const dir = path.join(ctx.work.dir, "slack-logs");
