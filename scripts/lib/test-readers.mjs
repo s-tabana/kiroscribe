@@ -133,6 +133,9 @@ function scanRust(text, file, { liveApi }, skipped = []) {
       // 属性の後にコードがある行は、前の項目
       if (found.attributes.length > 0 && !/^\s*(?:$|\/[/*])/.test(found.rest)) break;
       if (found.attributes.length === 0 && !above.startsWith("#[")) break;
+      // 属性と同じ行のコメントは、直前のコメントと同じに読む
+      const trailing = found.attributes.length > 0 && /^\s*\/{2,}!?(.*)/.exec(found.rest);
+      if (trailing) comment.unshift(trailing[1]);
       // 閉じていない所は読めないため、行の全体を属性の文にする
       attributes.push(...(found.attributes.length > 0 ? found.attributes : [above]));
       first = found.start;
@@ -251,7 +254,13 @@ function typeArgumentsEnd(text, start, { pairs, comments }) {
 const lexScriptFile = (text, file) => lexScript(text, { jsx: /\.[jt]sx$/.test(file) });
 
 /** 呼び出しの「(」に対応する「)」の次の位置。対応が分からなければ 0 */
-const callEnd = (text, open, { pairs }) => (pairs.get(open) ?? closingParen(text, open)) + 1;
+const callEnd = (open, { pairs }) => (pairs.get(open) ?? -1) + 1;
+
+/**
+ * 名前の文字列だけで第1引数が終わるときの、後ろの並び（空白とコメントを挟んだ「,」か「)」）。
+ * コメントは、途中で切ったり、次のコメントの終わりまで延ばしたりして一致しないように書く
+ */
+const AFTER_WHOLE_NAME = /(?:\s|\/\/.*(?![^\r\n])|\/\*(?:(?!\*\/)[^])*\*\/)*[,)]/y;
 
 /**
  * vitest・node:test・Playwright のテストを拾う。`it("名前", …)`・`test("名前", …)` と、
@@ -290,7 +299,8 @@ function scanScript(text, file, config, skipped = []) {
         }
         break;
       }
-      const close = closingParen(text, open);
+      // 表の中のコメントと正規表現の引用符・かっこは数えない
+      const close = lex().pairs.get(open) ?? closingParen(text, open);
       if (close === -1) break;
       const next = /^\s*\(/.exec(text.slice(close + 1));
       if (!next) break;
@@ -298,7 +308,7 @@ function scanScript(text, file, config, skipped = []) {
     }
     if (name === null) continue;
     if (modifiers.some((modifier) => SKIP_MODIFIERS.has(modifier))) {
-      skipped.push([match.index, callEnd(text, open, lex())]);
+      skipped.push([match.index, Math.max(nameRange[1], callEnd(open, lex()))]);
       continue;
     }
     const line = text.slice(0, match.index).split("\n").length;
@@ -318,10 +328,16 @@ function scriptBodies(tests, text, file) {
   });
 }
 
-/** JavaScript・TypeScript のテストの、名前から閉じかっこまで（`it.each` の表は含めない） */
+/**
+ * JavaScript・TypeScript のテストの、名前から閉じかっこまで（`it.each` の表は含めない）。
+ * 名前の文字列に `+` などで続きがあるときは、続きの番号を読まないため、名前の終わりまで
+ */
 function scriptSpans(tests, text, file) {
   const lexed = lexScriptFile(text, file);
-  return tests.map(({ paren, nameRange }) => [nameRange[0], Math.max(nameRange[1], callEnd(text, paren, lexed))]);
+  return tests.map(({ paren, nameRange }) => {
+    const end = matchAt(AFTER_WHOLE_NAME, text, nameRange[1]) ? callEnd(paren, lexed) : 0;
+    return [nameRange[0], Math.max(nameRange[1], end)];
+  });
 }
 
 // ---- Kotlin ----

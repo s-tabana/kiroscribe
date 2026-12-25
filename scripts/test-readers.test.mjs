@@ -201,6 +201,51 @@ test("vitest: 型引数の形でも、テストでない宣言と、比較の「
   assert.deepEqual(tests, []);
 });
 
+test("vitest: 表のコメントと正規表現に引用符やかっこがある it.each も、テストとして読む", () => {
+  const tests = read("script", [
+    "it.each([",
+    "  // don't trim",
+    '  "a",',
+    '])("[NOTE-001] 引用符 %s", (value) => {});',
+    "it.each([",
+    "  // 1) 最初の行",
+    '  "a",',
+    '])("[NOTE-002] 閉じかっこ %s", (value) => {});',
+    "it.each([",
+    "  /* ( の開き */",
+    '  "a",',
+    '])("[NOTE-003] 開きかっこ %s", (value) => {});',
+    'it.each([/"/, /\\)/])("[NOTE-004] 正規表現 %s", (value) => {});',
+    "it.each<RegExp>([",
+    "  /'/, // )",
+    '])("[NOTE-005] 型引数 %s", (value) => {});',
+  ], "a.test.ts");
+  assert.deepEqual(
+    tests.map(({ line, ids }) => [line, ...ids].join(" ")),
+    ["1 NOTE-001", "5 NOTE-002", "9 NOTE-003", "13 NOTE-004", "14 NOTE-005"],
+  );
+  assert.ok(tests.every(({ body }) => body !== null));
+});
+
+test("Rust: テストの属性と同じ行のコメントの番号を、直前のコメントの番号と同じように読む", () => {
+  const tests = read("rust", [
+    "#[test] // [NOTE-001]",
+    "fn save() {}",
+    "// [NOTE-002]",
+    "#[tokio::test] /// [NOTE-003]",
+    "#[should_panic] // [NOTE-004]",
+    "fn remove() {}",
+    "#[tokio::test(",
+    '    flavor = "multi_thread",',
+    ")] // [NOTE-005]",
+    "async fn list() {}",
+    'const URL: &str = "a"; // [NOTE-006]',
+    "#[test]",
+    "fn open() {} // [NOTE-007]",
+  ]);
+  assert.deepEqual(summary(tests), ["2 save NOTE-001", "6 remove NOTE-002 NOTE-003 NOTE-004", "10 list NOTE-005", "13 open"]);
+});
+
 // ---- Kotlin ----
 
 test("Kotlin: @Test の付いた関数を、注釈の並べ方・名前の書き方によらず読む", () => {

@@ -258,6 +258,60 @@ test("結び付かない番号の失敗の文は、番号をテストの名前�
   assert.match(problems[0], /角かっこを外してください/);
 });
 
+test("結び付かない番号の失敗の文は、読み取れない書き方のときに書き換える形を示す", () => {
+  const root = makeRepo({
+    "docs/spec/note.md": "# NOTE: ノート\n\n- **NOTE-001** ［単体］ 保存する。\n",
+    "src/a.test.ts": 'it("[NOTE-001] 保存する", () => {});\nit.skipIf(a).each(cases)("[NOTE-001] 読み取れない形", () => {});\n',
+  });
+  const { problems } = checkRepository({ root });
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /番号がすでにテストの名前か直前のコメントにあるときは、検査がテストの書き方を読み取れていません/);
+  assert.ok(problems[0].includes('JavaScript は it("名前", …) か it.each(表)("名前", …) の形に書き換えてください'), problems[0]);
+  assert.match(problems[0], /Rust は、#\[test\] の付いた関数にして、番号をその直前のコメントに書いてください/);
+});
+
+test("名前の文字列に続きがあるテストは、名前より後の番号を失敗にする", () => {
+  const found = unboundIn({
+    "src/a.test.ts": [
+      'it("[NOTE-001] 保存したノートは" + "[NOTE-002] 残る", () => {',
+      '  log("[NOTE-003]");',
+      "});",
+      'it.each(cases)("%s は" /* 続き */ + "[NOTE-004] 残る", () => {});',
+      'it("[NOTE-005] コメントを挟む" /* , */ // )',
+      "  , () => {",
+      '  log("[NOTE-006]");',
+      "});",
+      'test("[NOTE-007] 本体が無い" /* 後で書く */);',
+      'it("行のコメントに区切り" // a, b)',
+      '  + "[NOTE-008]", () => {});',
+    ].join("\n"),
+  });
+  assert.deepEqual(found, [
+    "src/a.test.ts:1 NOTE-002",
+    "src/a.test.ts:2 NOTE-003",
+    "src/a.test.ts:4 NOTE-004",
+    "src/a.test.ts:11 NOTE-008",
+  ]);
+});
+
+test("本体の終わりを読めないテストは、名前より後の番号を失敗にする", () => {
+  const found = unboundIn({
+    "src/a.test.ts": [
+      "if (!s) /'/.test(s);",
+      'it("[NOTE-001] 保存する", () => {',
+      "  // 1(",
+      '  log("[NOTE-002]");',
+      "});",
+      'it.each`a`("[NOTE-003] 読み取れない形", () => {});',
+      "// 2)",
+      'it.skip("[NOTE-004] 動かさない", () => {',
+      '  log("[NOTE-005]");',
+      "});",
+    ].join("\n"),
+  });
+  assert.deepEqual(found, ["src/a.test.ts:4 NOTE-002", "src/a.test.ts:6 NOTE-003", "src/a.test.ts:9 NOTE-005"]);
+});
+
 test("番号を直前のコメントに書く言語では、直前のコメントと本体のほかの番号を失敗にする", () => {
   const found = unboundIn({
     "crates/a/tests/a.rs": [
