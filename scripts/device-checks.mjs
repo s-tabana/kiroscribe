@@ -10,9 +10,13 @@
 //
 // 一覧にするもの（失敗にはしない。標準出力とジョブの Summary に出す）:
 // - 一度も試していない手順
-// - 最後に試した版の後に、手順か、対応する番号の文が変わった手順
+// - 最後に試した版の後に、手順か、対応する番号の文が変わった手順（「対応」の行に、文の違う番号が加わった手順を含む）
 // - 最後の結果が不合格の手順
 // - 最後に試した版が 2 つ以上前の手順（ほかに当てはまらないとき）
+//
+// 番号の文は、項目の文だけを比べる（紹介の段落と「説明」の節の文は含めない）。一覧に出す番号は、次のどちらかに当てはまるもの。
+// - 今の文が、試した版の時点の、同じ手順の「対応」の行にある番号の文に無い
+// - 試した版と今の両方で同じ手順の「対応」の行にあり、試した版の文が、今のどの項目にも無い
 //
 // 失敗にするもの（記録の書き方の誤り）:
 // - 1 行目と、列の数の違い
@@ -126,13 +130,25 @@ export function parseRecords(text, { versions, isKnown, config = loadConfig() })
 
 const bodyShape = (procedure) => shape(procedure.body.join("\n")).text;
 
+/** 項目（番号 → 項目）の文を、比べる相手にする。紹介の段落と「説明」の節の文は含めない */
+const itemPool = (items) => sentencePool({ items, parsed: [] });
+
 /**
- * 手順ごとに、試す理由を調べる。stateOf は、版の番号から、その時点の { procedures, pool } を返す関数。
+ * 手順ごとに、試す理由を調べる。stateOf は、版の番号から、その時点の { procedures, items } を返す関数。
  * 返すのは [{ procedure, last, never, stepsChanged, changedIds, failed, behind }]（手順の文書の順）。last は、最後に試した版の記録。
  * behind は、最後に試した版が今の版からいくつ前か（ほかの理由があるときと、1 つ前までのときは 0）。
  */
 export function inspectProcedures({ procedures, items, records, versions, current, stateOf }) {
   const known = [...new Set([...versions, current])];
+  const currentPool = itemPool(items);
+  const hasMissing = (item, pool) => item !== undefined && freshSentences(item, pool).length > 0;
+  /** 今の手順の番号のうち、文が変わったか、対応に加わったもの */
+  const changedNumbers = (ids, testedIds, testedItems) => {
+    const testedPool = itemPool(new Map(testedIds.filter((id) => testedItems.has(id)).map((id) => [id, testedItems.get(id)])));
+    return ids.filter(
+      (id) => hasMissing(items.get(id), testedPool) || (testedIds.includes(id) && hasMissing(testedItems.get(id), currentPool)),
+    );
+  };
   return procedures.map((procedure) => {
     const last = records
       .filter(({ name }) => name === procedure.name)
@@ -141,7 +157,7 @@ export function inspectProcedures({ procedures, items, records, versions, curren
     const tested = stateOf(last.version);
     const before = tested.procedures.find(({ name }) => name === procedure.name);
     const stepsChanged = !before || bodyShape(before) !== bodyShape(procedure);
-    const changedIds = procedure.ids.filter((id) => items.has(id) && freshSentences(items.get(id), tested.pool).length > 0);
+    const changedIds = before ? changedNumbers(procedure.ids, before.ids, tested.items) : [];
     const failed = last.result === FAILED;
     const later = known.filter((version) => compareVersions(version, last.version) > 0 && compareVersions(version, current) <= 0).length;
     const behind = !stepsChanged && changedIds.length === 0 && !failed && later >= 2 ? later : 0;
@@ -153,7 +169,7 @@ function reasonsOf({ never, stepsChanged, changedIds, failed, behind }) {
   return [
     never && "一度も試していない",
     stepsChanged && "試した後に手順が変わった",
-    changedIds.length > 0 && `試した後に文が変わった番号: ${changedIds.join("、")}`,
+    changedIds.length > 0 && `試した後に、文が変わったか、対応に加わった番号: ${changedIds.join("、")}`,
     failed && "最後の結果が不合格",
     behind > 0 && `最後に試した版が ${behind} つ前`,
   ].filter(Boolean);
@@ -209,11 +225,11 @@ export function checkDevices({ root = ".", base, config = loadConfig() } = {}) {
   const procedures = parseProcedures(readText(join(root, checklistFile)), config);
   const tags = versionTags(root, config);
   const versions = [...tags.keys()];
-  const states = new Map(); // 版 → その時点の { procedures, pool }
+  const states = new Map(); // 版 → その時点の { procedures, items }
   const stateOf = (version) => {
     if (!states.has(version)) {
-      const { text, ...spec } = specAt(root, `refs/tags/${tags.get(version)}`, checklistFile, config);
-      states.set(version, { procedures: parseProcedures(text ?? "", config), pool: sentencePool(spec) });
+      const { text, items } = specAt(root, `refs/tags/${tags.get(version)}`, checklistFile, config);
+      states.set(version, { procedures: parseProcedures(text ?? "", config), items });
     }
     return states.get(version);
   };

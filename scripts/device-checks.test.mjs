@@ -118,9 +118,9 @@ test("最後に試した版の後に手順が変わったものを出し、変�
   assert.deepEqual(changedTo(...START, "", "### 後片付け", "", "消す。"), changed);
 });
 
-test("空白・改行・番号の表記・「対応」の行・見出しの番号と時間だけの違いは、手順が変わったことにしない", () => {
+test("空白・改行・番号の表記・「対応」の行の番号の順番・見出しの番号と時間だけの違いは、手順が変わったことにしない", () => {
   const before = checklist("## A-1. 起動（5 分）", "", "1. 起動する。続けて（NOTE-001）、窓が出ることを確かめる。", "   NOTE-001、NOTE-002 を見る。", "", "対応: NOTE-001、NOTE-002");
-  const after = checklist("## A-3. 起動（約 8 分、うち待ち時間 2 分）", "", "1. 起動する。", "   続けて、窓が 出ることを確かめる。NOTE-001・[NOTE-002] を見る。", "", "", "対応する仕様は NOTE-002・NOTE-001。", "対応: NOTE-003");
+  const after = checklist("## A-3. 起動（約 8 分、うち待ち時間 2 分）", "", "1. 起動する。", "   続けて、窓が 出ることを確かめる。NOTE-001・[NOTE-002] を見る。", "", "", "対応する仕様は NOTE-002・NOTE-001。");
   const root = repo([["0.10.0", before]], { "package.json": packageJson("0.11.0"), ...after, ...record("起動,0.10.0,2026-12-01,合格") });
   assert.deepEqual(listOf(root), {});
 });
@@ -130,16 +130,16 @@ test("最後に試した版の後に、対応する番号の文が変わった�
   const changedTo = (...items) => listOf(next({ ...records, ...spec(...items) }));
   const [first, second, , third] = ITEMS;
   assert.deepEqual(changedTo(first, second, "  - 上限は 90 分", third.replace("送る。", "2 回送る。")), {
-    "A-2. 録音（約 10 分）": "試した後に文が変わった番号: NOTE-002、NOTE-003",
+    "A-2. 録音（約 10 分）": "試した後に、文が変わったか、対応に加わった番号: NOTE-002、NOTE-003",
   });
   assert.deepEqual(changedTo(first.replace("窓を出す。", "窓を 2 つ出す。"), ...ITEMS.slice(1)), {
-    "A-1. 起動（5 分）": "試した後に文が変わった番号: NOTE-001",
+    "A-1. 起動（5 分）": "試した後に、文が変わったか、対応に加わった番号: NOTE-001",
   });
   // 空白、文の順番、番号だけのかっこの違いは、変わったことにしない
   assert.deepEqual(changedTo(first.replace("起動する。窓を出す。", "窓を 出す（NOTE-002）。起動する。"), ...ITEMS.slice(1)), {});
 });
 
-test("番号を分けた・まとめた・付け替えた場合は、同じ文が試した版の仕様のどこかにあれば、変わっていないことにする", () => {
+test("番号を分けた・まとめた・付け替えた場合は、同じ文が試した版の同じ手順の番号の文にあれば、変わっていないことにする", () => {
   const records = record("起動,0.10.0,2026-12-01,合格", "録音,0.10.0,2026-12-01,合格");
   const split = [
     "- **NOTE-001** ［手動］ 起動する。",
@@ -149,11 +149,58 @@ test("番号を分けた・まとめた・付け替えた場合は、同じ文�
   ];
   const steps = (ids) => checklist(...START.slice(0, 5), `対応: ${ids}`, "", ...REST.slice(0, 4), "対応: NOTE-002、NOTE-005");
   assert.deepEqual(listOf(next({ ...records, ...spec(...split), ...steps("NOTE-001、NOTE-004") })), {});
-  // 分けたときに文を変えた番号だけを出す
+  // 分けたときに文を変えた場合は、文を足した番号と、前の文が無くなった番号を出す
   const reworded = split.map((line) => line.replace("窓を出す。", "起動したときは、窓を出す。"));
   assert.deepEqual(listOf(next({ ...records, ...spec(...reworded), ...steps("NOTE-001、NOTE-004") })), {
-    "A-1. 起動（5 分）": "試した後に文が変わった番号: NOTE-004",
+    "A-1. 起動（5 分）": "試した後に、文が変わったか、対応に加わった番号: NOTE-001、NOTE-004",
   });
+});
+
+/** 両方の手順を 0.10.0 で合格にし、0.10.0 の仕様に tested を使って、今の仕様と手順を changed にする */
+function listAfter(changed, { tested = ITEMS, rows = ["起動,0.10.0,2026-12-01,合格", "録音,0.10.0,2026-12-01,合格"] } = {}) {
+  const releases = [["0.10.0", spec(...tested)]];
+  return listOf(repo(releases, { "package.json": packageJson("0.11.0"), ...record(...rows), ...changed }));
+}
+
+const startWith = (ids, rest = "NOTE-002、NOTE-003") => checklist(...START.slice(0, 5), `対応: ${ids}`, "", ...REST.slice(0, 4), `対応: ${rest}`);
+const numbers = (ids) => `試した後に、文が変わったか、対応に加わった番号: ${ids}`;
+
+test("自動テストだけだった番号を「手動」にして、合格した手順の「対応: 」の行に加えたときは、その番号を出す", () => {
+  const changed = { ...spec(...ITEMS, "- **NOTE-004** ［単体・手動］ 保存する。"), ...startWith("NOTE-001、NOTE-004") };
+  assert.deepEqual(listAfter(changed, { tested: [...ITEMS, "- **NOTE-004** ［単体］ 保存する。"] }), { "A-1. 起動（5 分）": numbers("NOTE-004") });
+});
+
+test("ほかの手順の番号を、合格した手順の「対応: 」の行に移したときは、その番号を出す", () => {
+  const moved = startWith("NOTE-001、NOTE-003", "NOTE-002");
+  // 移す前の手順が、合格した手順の場合と、試していない手順の場合
+  assert.deepEqual(listAfter(moved), { "A-1. 起動（5 分）": numbers("NOTE-003") });
+  assert.deepEqual(listAfter(moved, { rows: ["起動,0.10.0,2026-12-01,合格"] }), {
+    "A-1. 起動（5 分）": numbers("NOTE-003"),
+    "A-2. 録音（約 10 分）": "一度も試していない",
+  });
+});
+
+test("紹介の段落と「説明」の節にあった文を、対応する番号の文にしたときは、その番号を出す", () => {
+  const tested = ["ノートの仕様。", "", ...ITEMS, "", "## 説明", "", "失敗したときは知らせる。"];
+  const [first, ...others] = ITEMS;
+  for (const sentence of ["ノートの仕様。", "失敗したときは知らせる。"]) {
+    assert.deepEqual(listAfter(spec(`${first}${sentence}`, ...others), { tested }), { "A-1. 起動（5 分）": numbers("NOTE-001") }, sentence);
+  }
+});
+
+test("対応する番号の項目から、文か箇条書きの行を削除したときは、その番号を出す", () => {
+  const [first, second, bullet, third] = ITEMS;
+  assert.deepEqual(listAfter(spec(first.replace("窓を出す。", ""), second, bullet, third)), { "A-1. 起動（5 分）": numbers("NOTE-001") });
+  assert.deepEqual(listAfter(spec(first, second, third)), { "A-2. 録音（約 10 分）": numbers("NOTE-002") });
+});
+
+test("対応する番号の文を、別の番号へ移したときは、変わっていないことにする", () => {
+  const [first, second, bullet, third] = ITEMS;
+  // 手順の「対応: 」の行に無い番号へ移す
+  const out = [first.replace("窓を出す。", ""), second, third, "- **NOTE-004** ［単体］ 窓を出す。", "  - 上限は 60 分"];
+  assert.deepEqual(listAfter(spec(...out)), {});
+  // 同じ手順の番号へ移す
+  assert.deepEqual(listAfter(spec(first, `${second}送る。`, bullet, third.replace("送る。", "録音する。"))), {});
 });
 
 test("最後の結果が不合格の手順を出す。最後は、行の順番と日付でなく、版の番号で決める", () => {
@@ -162,7 +209,7 @@ test("最後の結果が不合格の手順を出す。最後は、行の順番�
   assert.deepEqual(listed("起動,0.10.0,2026-12-01,合格", "起動,0.9.0,2026-12-02,不合格"), {});
   // 変わったことと不合格は、両方を出す
   const both = next({ ...record("起動,0.10.0,2026-12-01,不合格", "録音,0.10.0,2026-12-01,合格"), ...spec(ITEMS[0].replace("窓", "枠"), ...ITEMS.slice(1)) });
-  assert.deepEqual(listOf(both), { "A-1. 起動（5 分）": "試した後に文が変わった番号: NOTE-001。最後の結果が不合格" });
+  assert.deepEqual(listOf(both), { "A-1. 起動（5 分）": "試した後に、文が変わったか、対応に加わった番号: NOTE-001。最後の結果が不合格" });
 });
 
 test("最後に試した版が 2 つ以上前の手順を、ほかに当てはまらないときだけ出す", () => {
