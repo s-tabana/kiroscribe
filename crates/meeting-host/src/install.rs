@@ -58,7 +58,7 @@ pub struct DeferredHost {
     pub kind: &'static str,
 }
 
-/// 権限や使用中以外の理由で消せなかった古い版。消し直しはしない。
+/// 権限や使用中以外の理由で消せなかった古い版。この版だけが残ったときは、起動したままの消し直しをしない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedHost {
     pub version: String,
@@ -692,6 +692,70 @@ mod tests {
             RemoveClass::Failed("other")
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 使用中で残した版を消し直すときは、別の理由で失敗した版も消し直す。
+    // [MTG-190]
+    #[test]
+    fn a_version_that_failed_for_another_reason_is_tried_again_with_the_busy_one() {
+        let root = crate::test_dir("retry-failed");
+        let _cleanup = crate::RemoveDir(root.clone());
+        for version in ["0.4.9", "0.5.0", "0.5.1"] {
+            fs::create_dir_all(root.join(version)).unwrap();
+        }
+        let first = remove_old_versions_with(&root, "0.5.1", |path| {
+            let busy = path.ends_with("0.5.0");
+            Err(std::io::Error::from_raw_os_error(if busy {
+                32
+            } else {
+                1392
+            }))
+        })
+        .unwrap();
+        let versions = |cleanup: &HostCleanup| {
+            let deferred: Vec<_> = cleanup.deferred.iter().map(|v| v.version.clone()).collect();
+            let failed: Vec<_> = cleanup.failed.iter().map(|v| v.version.clone()).collect();
+            (deferred, failed)
+        };
+        assert_eq!(
+            versions(&first),
+            (vec!["0.5.0".to_string()], vec!["0.4.9".to_string()])
+        );
+
+        let second = remove_old_versions_with(&root, "0.5.1", |path| fs::remove_dir_all(path));
+        assert_eq!(second.unwrap().removed, ["0.4.9", "0.5.0"]);
+    }
+
+    /// 前の起動で残した版は、残した理由を問わず、次の起動の登録で消し直す。
+    // [MTG-188][MTG-190]
+    #[test]
+    fn the_next_startup_removes_every_version_left_behind() {
+        let root = crate::test_dir("next-startup");
+        let _cleanup = crate::RemoveDir(root.clone());
+        let local = root.join("local");
+        let host = local.join(DATA_DIR).join(HOST_DIR);
+        for version in ["0.4.9", "0.5.0"] {
+            fs::create_dir_all(host.join(version)).unwrap();
+            fs::write(host.join(version).join(HOST_EXE_NAME), b"old").unwrap();
+        }
+        let left = remove_old_versions_with(&host, "0.5.1", |path| {
+            let busy = path.ends_with("0.5.0");
+            Err(std::io::Error::from_raw_os_error(if busy {
+                32
+            } else {
+                1392
+            }))
+        })
+        .unwrap();
+        assert_eq!((left.deferred.len(), left.failed.len()), (1, 1));
+        assert!(host.join("0.4.9").is_dir() && host.join("0.5.0").is_dir());
+
+        let mut registry = MemoryRegistry::default();
+        let cleanup = register(&bundled(&root), "0.5.1", &local, &mut registry).unwrap();
+        assert_eq!(cleanup.removed, ["0.4.9", "0.5.0"]);
+        assert!(cleanup.deferred.is_empty() && cleanup.failed.is_empty());
+        assert!(!host.join("0.4.9").exists() && !host.join("0.5.0").exists());
+        assert!(host.join("0.5.1").join(HOST_EXE_NAME).is_file());
     }
 
     // [MTG-187]
