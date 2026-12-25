@@ -218,7 +218,7 @@ fn every_listed_desktop_app_is_a_meeting_while_it_uses_the_mic() {
 }
 
 /// 対象のサイトのタブは、マイクの数が 1 以上ならそのサービスの候補。マイクだけでは会議にしない。
-// [MTG-046][MTG-048][MTG-040]
+// [MTG-046][MTG-048][MTG-040][MTG-066]
 #[test]
 fn extension_tabs_are_meeting_candidates_and_bare_mic_use_is_not() {
     let hosts = [

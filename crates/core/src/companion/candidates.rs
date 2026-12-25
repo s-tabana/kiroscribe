@@ -525,7 +525,7 @@ mod tests {
         }]
     }
 
-    // [CMP-013][IDX-034]
+    // [CMP-013][IDX-034][CMP-056]
     #[test]
     fn no_content_folders_send_no_excerpt() {
         let candidates = merge(
@@ -740,7 +740,55 @@ mod tests {
         }
     }
 
-    // [IDX-024][CMP-012][CMP-043]
+    /// 判定と選択の要求の本文は、「PC の外に送るもの」の表の項目だけでできている。
+    /// 過去のノートは題名・作成日時と、一致した部分の種類を添えた抜粋、ブラウザのページは題名と URL を送る。
+    // [CMP-056][CMP-057]
+    #[test]
+    fn requests_carry_only_the_listed_fields() {
+        use crate::transcript::Speaker;
+        let judge = crate::companion::ai::judge_user_message(&crate::companion::ai::JudgeInput {
+            note_title: "週次定例".into(),
+            speaker: Speaker::Them,
+            text: "経費の上限はどこ？".into(),
+            previous: vec![(Speaker::Me, "次の議題です".into())],
+        });
+        assert_eq!(
+            judge,
+            "ノートの題名: 週次定例\n直前の発言（古い順）:\n- 自分: 次の議題です\n判定する発言: 相手: 経費の上限はどこ？"
+        );
+
+        let candidates = merge(
+            vec![],
+            vec![note_hit("note-id", "定例", ms(2026, 11, 20, 15), 2)],
+            vec![page_hit(
+                "https://wiki.example.com/expense?id=EXAMPLE#top",
+                "経費の申請",
+                "経理",
+                1,
+                1,
+            )],
+            &[],
+            None,
+            None,
+            0,
+        );
+        let select = crate::companion::ai::select_user_message(
+            "経費の上限はどこ？",
+            "経費の上限",
+            &candidates,
+        );
+        assert_eq!(
+            select,
+            "発言: 経費の上限はどこ？\n探すもの: 経費の上限\n候補:\n\
+             [1] 題名: 定例\n探し先: Kiroscribe の過去のノート\n\
+             場所: ノート「定例」 2026年11月20日（金） 15:00\n抜粋（議事録）: 定例の議事録\n\
+             [2] 題名: 経費の申請\n探し先: ブラウザ（wiki.example.com）\n\
+             場所: https://wiki.example.com/expense\n\
+             抜粋: 経費の申請\nhttps://wiki.example.com/expense\n"
+        );
+    }
+
+    // [IDX-024][CMP-012][CMP-043][CMP-056][CMP-057]
     #[test]
     fn browser_pages_send_only_the_title_and_the_url_without_query_and_fragment() {
         let url = "http://wiki.example.com/docs(1)/expense?id=EXAMPLE";

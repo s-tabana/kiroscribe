@@ -3019,7 +3019,7 @@ mod tests {
     /// Zoom の会議の窓のクラス名だけ。窓の題は読まない。
     /// 録音セッションの列挙は監視側が行い、この関数は足さない。
     /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
-    // [SEC-013]
+    // [SEC-013][MTG-065]
     #[test]
     fn detection_reads_mic_users_extension_signals_slack_log_and_zoom_window_class() {
         let Observation {

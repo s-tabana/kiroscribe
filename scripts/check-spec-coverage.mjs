@@ -12,33 +12,45 @@
 // - テストとチェックリストが、仕様一覧にない ID を参照していないこと
 // - 〔実装待ち〕の印の付いた項目が、未対応の一覧に載っていること
 // - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
+// - 仕様一覧のすべての行が、項目（続きの行を含む）、見出し、ファイルの先頭の紹介の段落、見出し「説明」の節のどれかであること
+// - 1 つの項目の文が 3 文までであること。4 文以上の項目は、一覧（docs/spec/long-items.txt）に番号と文の数が載っていること
+// - 項目の行と続きの行（コードブロックを除く）で、かっこ（）・かぎかっこ「」・コード（`…`）が行の中で閉じていること
 //
 // テストは、名前（Rust は直前のコメント）に「[NOTE-001]」と書いて項目に結び付ける。
-// この検査自身のテスト（check-spec-coverage.test.mjs）は、中の ID が見本なので読まない。
+// 中の ID が見本のテスト（check-spec-coverage.test.mjs・spec-diff.test.mjs）は読まない。
 //
 // まだテストのない項目は、未対応の一覧（docs/spec/pending.txt）に載っているものだけ見逃す。
 // 一覧に載っているのに、もうテストがある項目はエラーにする（一覧から消し忘れている）。
 // --strict を付けると一覧を見逃しに使わず、載っている行をすべて不足として数える。
+// テストの無い文の一覧（docs/spec/untested.txt）に載っている番号と種類は、--strict でもテストを求めない。
+//
+// フォルダの場所とテストの置き場所は、lib/spec-config.mjs で決める。
 
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
+import { itemEnd, lexRust, lexScript, withoutComments } from "./lib/source-lexer.mjs";
+import { SPEC_CONFIG } from "./lib/spec-config.mjs";
 
 const USAGE = "node scripts/check-spec-coverage.mjs [--strict] [--root <リポジトリのルート>]";
 
-export const SPEC_DIR = "docs/spec";
-export const PENDING_FILE = "docs/spec/pending.txt";
-export const RETIRED_FILE = "docs/spec/retired.txt";
-export const CHECKLIST_FILE = "docs/release-checklist.md";
-export const LIVE_API_TEST_FILE = "crates/core/tests/live_api.rs";
-export const LIVE_API_WORKFLOW = ".github/workflows/live-api.yml";
+export const SPEC_DIR = SPEC_CONFIG.specDir;
+export const PENDING_FILE = SPEC_CONFIG.pendingFile;
+export const RETIRED_FILE = SPEC_CONFIG.retiredFile;
+export const LONG_ITEMS_FILE = SPEC_CONFIG.longItemsFile;
+export const UNTESTED_FILE = SPEC_CONFIG.untestedFile;
+export const CHECKLIST_FILE = SPEC_CONFIG.checklistFile;
+export const LIVE_API_TEST_FILE = SPEC_CONFIG.liveApi.testFile;
+export const LIVE_API_WORKFLOW = SPEC_CONFIG.liveApi.workflow;
 
 /** live_api.rs で、専用のワークフローが実行するテストに付ける属性 */
-const LIVE_API_IGNORE = '#[ignore = "live-api.yml で流す"]';
+const LIVE_API_IGNORE = SPEC_CONFIG.liveApi.ignoreAttribute;
 
-/** この検査自身のテスト。中の「[NOTE-001]」は検査に渡す見本なので、項目を確かめるテストとして読まない */
-const OWN_TEST_FILE = `scripts/${basename(fileURLToPath(import.meta.url), ".mjs")}.test.mjs`;
+/** 1 つの項目に書ける文の数。超える項目は、一覧（long-items.txt）に載っているものだけ見逃す */
+export const MAX_SENTENCES = 3;
+
+/** テストの無い文の一覧の種類 */
+export const UNTESTED_KINDS = ["単体", "結合", "E2E"];
 
 /** 確かめ方の種類。「未検証」は、テストもチェックリストも求めない（ほかの種類と一緒には書けない） */
 export const KINDS = ["単体", "結合", "E2E", "手動", "未検証"];
@@ -68,44 +80,172 @@ function idsIn(text, pattern) {
 // ---- 仕様一覧 ----
 
 /**
- * 仕様一覧のファイル 1 つを読む。項目の行は、行頭が「- **」で始まる行。
- * 返すのは { items: [{ id, kinds, marks, text, file, line }], problems: [文] }。
+ * 仕様一覧のファイル 1 つを読む。項目の行は、行頭が「- **」で始まる行。項目の続きは、次の字下げしていない行の手前まで。
+ * 返すのは { items, prose, outside, problems }。
+ * - items: [{ id, kinds, marks, text, body: [{ text, line }], file, line }]（text は項目の行の文、body は続きの行）
+ * - prose: 番号の要らない行 [{ file, text, line }]（ファイルの先頭の紹介の段落と、見出し「説明」の節）
+ * - outside: どれにも入らない行 [{ file, text, line }]
+ * - problems: 項目の行の誤りの文
  */
 export function parseSpecFile(file, text) {
   const items = [];
+  const prose = [];
+  const outside = [];
   const problems = [];
   const prefix = basename(file).replace(/\.md$/, "").toUpperCase();
+  let item = null; // 続きの行を足す項目
+  let explanation = 0; // 「説明」の節の見出しの深さ。節の外は 0
+  let intro = "none"; // none → title（題の後）→ paragraph（紹介の段落の中）→ done
+  let fence = null; // コードブロックの中なら { marker, lines: 行を足す先 }
   text.split(/\r?\n/).forEach((raw, index) => {
-    if (!raw.startsWith("- **")) return;
-    const where = `${file}:${index + 1}`;
-    const match = /^- \*\*([^*]+)\*\* ［([^］]*)］((?:〔[^〕]*〕)*) (\S.*)$/.exec(raw);
-    if (!match) {
-      problems.push(`${where} 項目の行の形が違います（「- **ID** ［種類］ 文」の形にしてください）: ${raw.slice(0, 40)}`);
+    const entry = { file, text: raw, line: index + 1 };
+    if (fence) {
+      fence.lines.push(entry);
+      if (raw.trim().startsWith(fence.marker)) fence = null;
       return;
     }
-    const [, id, kindText, markText, body] = match;
-    if (!ID_FORM.test(id)) {
-      problems.push(`${where} ID の形が違います: ${id}（「NOTE-001」のように、英大文字 3〜4 字 + ハイフン + 数字 3 桁）`);
+    if (raw.startsWith("- **")) {
+      intro = "done";
+      item = parseItem(file, raw, index + 1, prefix, problems);
+      if (item.id) items.push(item);
       return;
     }
-    if (id.split("-")[0] !== prefix) {
-      problems.push(`${where} ${id} は ${prefix.toLowerCase()}.md の項目ではありません（接頭辞とファイル名をそろえてください）`);
+    if (item && (raw === "" || /^\s/.test(raw))) {
+      if (raw.trim()) item.body.push({ text: raw, line: index + 1 });
+      return;
     }
-    const kinds = kindText.split("・");
-    for (const kind of kinds) {
-      if (!KINDS.includes(kind)) problems.push(`${where} ${id} の種類「${kind}」は使えません（${KINDS.join("・")} のどれか）`);
+    item = null;
+    const heading = /^(#{1,6})\s+(.*?)\s*$/.exec(raw);
+    if (heading) {
+      const level = heading[1].length;
+      if (level <= explanation) explanation = 0;
+      if (!explanation && level > 1 && heading[2] === "説明") explanation = level;
+      intro = level === 1 && intro === "none" ? "title" : "done";
+      return;
     }
-    if (new Set(kinds).size !== kinds.length) problems.push(`${where} ${id} に同じ種類が 2 回書かれています`);
-    if (kinds.includes("未検証") && kinds.length > 1) {
-      problems.push(`${where} ${id} の「未検証」は、ほかの種類と一緒には書けません`);
+    if (raw.trim() === "") {
+      if (intro === "paragraph") intro = "done";
+      return;
     }
-    const marks = [...markText.matchAll(/〔([^〕]*)〕/g)].map((mark) => mark[1]);
-    for (const mark of marks) {
-      if (!MARKS.includes(mark)) problems.push(`${where} ${id} の印「〔${mark}〕」は使えません（〔${MARKS.join("〕〔")}〕）`);
+    let lines = outside;
+    if (explanation) lines = prose;
+    else if ((intro === "title" || intro === "paragraph") && !/^\s*(?:\||[-*+] |\d+\. |```|~~~)/.test(raw)) {
+      lines = prose;
+      intro = "paragraph";
+    } else {
+      intro = "done";
     }
-    items.push({ id, kinds, marks, text: body, file, line: index + 1 });
+    lines.push(entry);
+    const marker = /^\s*(```|~~~)/.exec(raw)?.[1];
+    if (marker) fence = { marker, lines };
   });
-  return { items, problems };
+  return { items, prose, outside, problems };
+}
+
+/** 項目の行を読む。形が違うときは、ID の無い項目（続きの行だけを引き受ける）を返す */
+function parseItem(file, raw, line, prefix, problems) {
+  const broken = { id: null, body: [] };
+  const where = `${file}:${line}`;
+  const match = /^- \*\*([^*]+)\*\* ［([^］]*)］((?:〔[^〕]*〕)*) (\S.*)$/.exec(raw);
+  if (!match) {
+    problems.push(`${where} 項目の行の形が違います（「- **ID** ［種類］ 文」の形にしてください）: ${raw.slice(0, 40)}`);
+    return broken;
+  }
+  const [, id, kindText, markText, body] = match;
+  if (!ID_FORM.test(id)) {
+    problems.push(`${where} ID の形が違います: ${id}（「NOTE-001」のように、英大文字 3〜4 字 + ハイフン + 数字 3 桁）`);
+    return broken;
+  }
+  if (id.split("-")[0] !== prefix) {
+    problems.push(`${where} ${id} は ${prefix.toLowerCase()}.md の項目ではありません（接頭辞とファイル名をそろえてください）`);
+  }
+  const kinds = kindText.split("・");
+  for (const kind of kinds) {
+    if (!KINDS.includes(kind)) problems.push(`${where} ${id} の種類「${kind}」は使えません（${KINDS.join("・")} のどれか）`);
+  }
+  if (new Set(kinds).size !== kinds.length) problems.push(`${where} ${id} に同じ種類が 2 回書かれています`);
+  if (kinds.includes("未検証") && kinds.length > 1) {
+    problems.push(`${where} ${id} の「未検証」は、ほかの種類と一緒には書けません`);
+  }
+  const marks = [...markText.matchAll(/〔([^〕]*)〕/g)].map((mark) => mark[1]);
+  for (const mark of marks) {
+    if (!MARKS.includes(mark)) problems.push(`${where} ${id} の印「〔${mark}〕」は使えません（〔${MARKS.join("〕〔")}〕）`);
+  }
+  return { id, kinds, marks, text: body, body: [], file, line };
+}
+
+// ---- 文の数え方 ----
+
+/**
+ * 文を「。」で区切る。かっこ（）・かぎかっこ「」・コード（`…`）の中の「。」では区切らない。
+ * 返すのは { sentences, closed }。closed は「。」で終わる文の数。かっこかコードが閉じていないときは、open: true も返す。
+ */
+export function splitSentences(text) {
+  const sentences = [];
+  let code = false;
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (char === "`") code = !code;
+    if (code) continue;
+    if (char === "（" || char === "「") depth += 1;
+    else if ((char === "）" || char === "」") && depth > 0) depth -= 1;
+    else if (char === "。" && depth === 0) {
+      sentences.push(text.slice(from, i + 1).trim());
+      from = i + 1;
+    }
+  }
+  const closed = sentences.length;
+  const rest = text.slice(from).trim();
+  if (rest) sentences.push(rest);
+  return { sentences, closed, ...((code || depth > 0) && { open: true }) };
+}
+
+const BULLET = /^\s*(?:[-*+]|\d+\.)\s+/;
+const TABLE_ROW = /^\s*\|/;
+const TABLE_SEPARATOR = /^\s*\|[\s|:-]*-[\s|:-]*$/;
+
+/**
+ * 項目の文の並びと数。項目の行と続きの行は「。」で区切り、続きの行の箇条書きと表の行は 1 行を 1 文にする。
+ * 表の見出しの行と区切りの行は、文にしない。
+ */
+export function itemSentences(item) {
+  const head = splitSentences(item.text);
+  const sentences = [...head.sentences];
+  let count = head.closed;
+  item.body.forEach(({ text }, index) => {
+    if (TABLE_ROW.test(text)) {
+      if (TABLE_SEPARATOR.test(text) || TABLE_SEPARATOR.test(item.body[index + 1]?.text ?? "")) return;
+      sentences.push(text.trim());
+      count += 1;
+    } else if (BULLET.test(text)) {
+      sentences.push(text.replace(BULLET, "").trim());
+      count += 1;
+    } else {
+      const part = splitSentences(text);
+      sentences.push(...part.sentences);
+      count += part.closed;
+    }
+  });
+  return { sentences, count };
+}
+
+/** 項目の行と続きの行のうち、かっこかコードが閉じていない行。コードブロックの中は読まない */
+function unclosedLines(item) {
+  let fence = null;
+  return [{ text: item.text, line: item.line }, ...item.body].filter(({ text }) => {
+    const marker = /^\s*(```|~~~)/.exec(text)?.[1];
+    if (fence) {
+      if (marker === fence) fence = null;
+      return false;
+    }
+    if (marker && !text.trim().slice(marker.length).includes(marker)) {
+      fence = marker;
+      return false;
+    }
+    return splitSentences(text).open === true;
+  });
 }
 
 /** ファイルをまたいだ ID の重複を調べ、ID → 項目の Map にまとめる */
@@ -203,12 +343,16 @@ export function scanScript(text) {
     const modifiers = match[1].split(".").filter(Boolean);
     let open = match.index + match[0].length - 1;
     let name = null;
+    let nameRange = null;
     // `it.each(表)("名前")` のように、名前の前に引数のかっこが挟まる形は 1 つ読み飛ばす
     for (let hop = 0; hop < 2 && name === null; hop += 1) {
       const rest = /^\s*/.exec(text.slice(open + 1))[0].length + open + 1;
       if (['"', "'", "`"].includes(text[rest])) {
         const end = stringEnd(text, rest);
-        if (end !== -1) name = text.slice(rest + 1, end);
+        if (end !== -1) {
+          name = text.slice(rest + 1, end);
+          nameRange = [rest, end + 1];
+        }
         break;
       }
       const close = closingParen(text, open);
@@ -220,10 +364,55 @@ export function scanScript(text) {
     if (name === null) continue;
     if (modifiers.some((modifier) => modifier === "skip" || modifier === "todo")) continue;
     const line = text.slice(0, match.index).split("\n").length;
-    tests.push({ name, line, ids: idsIn(name, ID_IN_BRACKETS) });
+    tests.push({ name, line, ids: idsIn(name, ID_IN_BRACKETS), at: match.index, paren: open, nameRange });
   }
   return tests;
 }
+
+// ---- テストの本体 ----
+
+const compact = (text) => text.replace(/\s+/g, "");
+
+/** Rust のテストの本体（属性から関数の閉じかっこか `;` まで。関数の名前は除く）。読めなければ null */
+function rustBody(text, test, lexed, lineStarts) {
+  let first = test.line - 1;
+  const lineAt = (index) => text.slice(lineStarts[index], lineStarts[index + 1] ?? text.length).trim();
+  while (first > 0 && /^(?:#\[|\/\/)/.test(lineAt(first - 1))) first -= 1;
+  const end = itemEnd(text, lineStarts[test.line - 1], lexed);
+  if (end === -1) return null;
+  const keyword = /\bfn\s+/.exec(text.slice(lineStarts[test.line - 1]));
+  const from = lineStarts[test.line - 1] + keyword.index + keyword[0].length;
+  return compact(
+    withoutComments(text, lineStarts[first], from, lexed.comments) +
+      withoutComments(text, from + test.name.length, end + 1, lexed.comments),
+  );
+}
+
+/** JavaScript・TypeScript のテストの本体（`it(` から閉じかっこまで。名前の文字列は除く）。読めなければ null */
+function scriptBody(text, test, { pairs, comments }) {
+  const end = pairs.get(test.paren);
+  // 閉じかっこの後が文の区切りでなければ、かっこの対応を読み誤っている
+  if (end === undefined || !/^[ \t]*(?:$|[\r\n;,.)\]}]|\/[/*])/.test(text.slice(end + 1, end + 80))) return null;
+  const [from, to] = test.nameRange;
+  return compact(withoutComments(text, test.at, from, comments) + withoutComments(text, to, end + 1, comments));
+}
+
+/**
+ * テストに本体（body）を付ける。body は、コメント・空白・改行・テストの名前（Rust は関数の名前）を除いた文字列で、読めなければ null。
+ * tests は、同じ text を scanRust・scanScript に渡して得たもの。
+ */
+export function withBodies(tests, text, file) {
+  if (file.endsWith(".rs")) {
+    const lexed = lexRust(text);
+    const lineStarts = [0];
+    for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+    return tests.map((test) => ({ ...test, body: rustBody(text, test, lexed, lineStarts) }));
+  }
+  const lexed = lexScript(text, { jsx: /\.[jt]sx$/.test(file) });
+  return tests.map((test) => ({ ...test, body: scriptBody(text, test, lexed) }));
+}
+
+// ---- テストの置き場所 ----
 
 const SKIP_DIRS = new Set(["node_modules", "target", "dist", "gen", "coverage", ".git"]);
 
@@ -244,35 +433,42 @@ function walk(dir, visit) {
   }
 }
 
-/** テストの置き場所（リポジトリのルートからの相対パス）ごとの拾い方 */
-const TEST_ROOTS = [
-  { dir: "crates", area: "other", pick: (path) => (path.endsWith(".rs") ? scanRust : null) },
-  { dir: "src-tauri", area: "tauri", pick: (path) => (path.endsWith(".rs") ? scanRust : null) },
-  { dir: "src", area: "other", pick: (path) => (/\.test\.tsx?$/.test(path) ? scanScript : null) },
-  { dir: "scripts", area: "other", pick: (path) => (/\.test\.mjs$/.test(path) ? scanScript : null) },
-  {
-    dir: "e2e",
-    area: "e2e",
-    pick: (path) => (path.endsWith(".rs") ? scanRust : /\.[cm]?[jt]sx?$/.test(path) ? scanScript : null),
-  },
-];
+const SCANNERS = { rust: scanRust, script: scanScript };
+
+/** そのパスをテストのファイルとして読むときの { scan, area }。テストとして読まなければ null */
+export function testReader(file) {
+  const parts = file.split("/");
+  const root = SPEC_CONFIG.testRoots.find(({ dir }) => file.startsWith(`${dir}/`));
+  if (!root || parts.some((part) => SKIP_DIRS.has(part)) || SPEC_CONFIG.sampleTestFiles.includes(file)) return null;
+  const reader = root.readers.find(([pattern]) => pattern.test(file));
+  return reader ? { scan: SCANNERS[reader[1]], area: root.area } : null;
+}
 
 /**
- * リポジトリのテストをすべて拾う。返すのは [{ file, line, name, ids, area }]。
+ * ファイルの一覧から、テストをすべて拾う。read はパスから中身を返す関数。
+ * 返すのは [{ file, line, name, ids, area }]（bodies を指定したときは body も）。
  * area は、e2e/ の下なら "e2e"、src-tauri/ の下なら "tauri"、それ以外は "other"。
  */
-export function scanTests(root) {
+export function scanTestFiles(files, read, { bodies = false } = {}) {
   const tests = [];
-  for (const { dir, area, pick } of TEST_ROOTS) {
-    walk(join(root, dir), (path) => {
-      const scan = pick(path);
-      if (!scan) return;
-      const file = relative(root, path).split(sep).join("/");
-      if (file === OWN_TEST_FILE) return;
-      for (const found of scan(readFileSync(path, "utf8"), file)) tests.push({ ...found, file, area });
-    });
+  for (const file of files) {
+    const reader = testReader(file);
+    if (!reader) continue;
+    const text = read(file);
+    let found = reader.scan(text, file);
+    if (bodies) found = withBodies(found, text, file);
+    for (const test of found) tests.push({ ...test, file, area: reader.area });
   }
   return tests;
+}
+
+/** リポジトリのテストをすべて拾う */
+export function scanTests(root) {
+  const files = [];
+  for (const { dir } of SPEC_CONFIG.testRoots) {
+    walk(join(root, dir), (path) => files.push(relative(root, path).split(sep).join("/")));
+  }
+  return scanTestFiles(files, (file) => readFileSync(join(root, file), "utf8"));
 }
 
 // ---- 未対応の一覧・欠番・チェックリスト ----
@@ -310,17 +506,61 @@ export function parsePending(text, file = PENDING_FILE) {
   return { entries, problems };
 }
 
+/** 一覧の行から、コメント（`#` より後ろ）と空の行を除いて [{ line, words }] にする */
+function listLines(text) {
+  return text.split(/\r?\n/).flatMap((raw, index) => {
+    const content = raw.replace(/#.*$/, "").trim();
+    return content ? [{ line: index + 1, content, words: content.split(/\s+/) }] : [];
+  });
+}
+
 /** 欠番の一覧（1 行に 1 つの ID。`#` より後ろはコメント）を読む */
 export function parseRetired(text, file = RETIRED_FILE) {
   const ids = new Set();
   const problems = [];
-  text.split(/\r?\n/).forEach((raw, index) => {
-    const line = raw.replace(/#.*$/, "").trim();
-    if (line === "") return;
-    if (!ID_FORM.test(line)) problems.push(`${file}:${index + 1} ID の形が違います: ${line}`);
-    else ids.add(line);
-  });
+  for (const { line, content } of listLines(text)) {
+    if (!ID_FORM.test(content)) problems.push(`${file}:${line} ID の形が違います: ${content}`);
+    else ids.add(content);
+  }
   return { ids, problems };
+}
+
+/** 文の多い項目の一覧（1 行に「ID 文の数」）を読む */
+export function parseLongItems(text, file = LONG_ITEMS_FILE) {
+  const entries = [];
+  const problems = [];
+  const seen = new Set();
+  for (const { line, content, words } of listLines(text)) {
+    const [id, count, ...rest] = words;
+    if (!ID_FORM.test(id) || !/^\d+$/.test(count ?? "") || rest.length > 0) {
+      problems.push(`${file}:${line} 行の形が違います。「ID 文の数」の形で書いてください: ${content}`);
+    } else if (seen.has(id)) {
+      problems.push(`${file}:${line} ${id} が 2 回書かれています。どちらかの行を消してください`);
+    } else {
+      seen.add(id);
+      entries.push({ id, count: Number(count), line });
+    }
+  }
+  return { entries, problems };
+}
+
+/** テストの無い文の一覧（1 行に「ID 種類」）を読む */
+export function parseUntested(text, file = UNTESTED_FILE) {
+  const entries = [];
+  const problems = [];
+  const seen = new Set();
+  for (const { line, content, words } of listLines(text)) {
+    const [id, kind, ...rest] = words;
+    if (!ID_FORM.test(id) || !UNTESTED_KINDS.includes(kind) || rest.length > 0) {
+      problems.push(`${file}:${line} 行の形が違います。「ID 種類」（種類は ${UNTESTED_KINDS.join("・")} のどれか）の形で書いてください: ${content}`);
+    } else if (seen.has(`${id} ${kind}`)) {
+      problems.push(`${file}:${line} ${id} ${kind} が 2 回書かれています。どちらかの行を消してください`);
+    } else {
+      seen.add(`${id} ${kind}`);
+      entries.push({ id, kind, line });
+    }
+  }
+  return { entries, problems };
 }
 
 /** チェックリストに書かれている、ID の形の文字列（角かっこなしでも拾う。仕様の ID かどうかは、検査の側で見分ける） */
@@ -334,7 +574,16 @@ export function checklistIds(text) {
  * 仕様一覧・テスト・未対応の一覧・チェックリストを突き合わせる。
  * 返すのは { problems: [文], summary }。problems が空なら合格。
  */
-export function checkCoverage({ items, tests, pending = [], retired = new Set(), checklist = new Set(), strict = false }) {
+export function checkCoverage({
+  items,
+  tests,
+  pending = [],
+  retired = new Set(),
+  checklist = new Set(),
+  longItems = [],
+  untested = [],
+  strict = false,
+}) {
   const problems = [];
 
   const refs = new Map(); // ID → { other, tauri, e2e }（参照しているテストの数）
@@ -358,6 +607,60 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
     }
     if (!pendingOf.has(entry.id)) pendingOf.set(entry.id, new Set());
     pendingOf.get(entry.id).add(entry.kind);
+  }
+
+  const listedLong = new Map(longItems.map((entry) => [entry.id, entry]));
+  for (const entry of longItems) {
+    if (!items.has(entry.id)) {
+      problems.push(`${LONG_ITEMS_FILE}:${entry.line} ${entry.id} は仕様一覧にありません。一覧から行を消してください`);
+    }
+  }
+  for (const item of items.values()) {
+    for (const { line } of unclosedLines(item)) {
+      problems.push(
+        `${item.file}:${line} ${item.id} の行で、かっこ（）・かぎかっこ「」かコード（\`…\`）が閉じていません。` +
+          "行の中で閉じてください（閉じていない行は、文の数を正しく数えられません）",
+      );
+    }
+    const { count } = itemSentences(item);
+    const listed = listedLong.get(item.id);
+    const place = `${item.file}:${item.line}`;
+    if (!listed) {
+      if (count > MAX_SENTENCES) {
+        problems.push(
+          `${place} ${item.id} の文が ${count} 文あります。1 つの番号は ${MAX_SENTENCES} 文までです。項目を分けて、新しい番号を付けてください`,
+        );
+      }
+      continue;
+    }
+    const where = `${LONG_ITEMS_FILE}:${listed.line} ${item.id}（${place}）の文の数`;
+    if (count <= MAX_SENTENCES) {
+      problems.push(`${where}は ${count} 文になりました。一覧から行を消してください`);
+    } else if (count > listed.count) {
+      problems.push(`${where}が、一覧の ${listed.count} 文より多い ${count} 文です。足した文は、新しい番号の項目にしてください`);
+    } else if (count < listed.count) {
+      problems.push(`${where}は ${count} 文に減りました。一覧の数を ${count} に直してください`);
+    }
+  }
+
+  const untestedOf = new Map(); // ID → 種類の Set
+  for (const entry of untested) {
+    const where = `${UNTESTED_FILE}:${entry.line} ${entry.id}`;
+    const item = items.get(entry.id);
+    if (!item) {
+      problems.push(`${where} は仕様一覧にありません。一覧から行を消してください`);
+    } else if (!item.kinds.includes(entry.kind)) {
+      problems.push(`${where} の種類に「${entry.kind}」がありません（${item.file}:${item.line}）。一覧の行を直すか、消してください`);
+    } else if (pendingOf.has(entry.id)) {
+      problems.push(`${where} が、未対応の一覧（${PENDING_FILE}）にも載っています。どちらか一方にしてください`);
+    } else {
+      const count = refs.get(entry.id) ?? { other: 0, tauri: 0, e2e: 0 };
+      if ((entry.kind === "E2E" ? count.e2e : count.other + count.tauri) > 0) {
+        problems.push(`${where} ${entry.kind} のテストがあります。一覧から行を消してください`);
+      }
+      if (!untestedOf.has(entry.id)) untestedOf.set(entry.id, new Set());
+      untestedOf.get(entry.id).add(entry.kind);
+    }
   }
 
   for (const id of retired) {
@@ -384,8 +687,10 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
     const listed = pendingOf.get(id) ?? new Set();
     const needsTest = kinds.includes("単体") || kinds.includes("結合");
     const needsE2e = kinds.includes("E2E");
+    const exempt = untestedOf.get(id) ?? new Set();
     const lacks = [];
     let ok = true;
+    let lacksTest = false; // テストの無い文の一覧で見逃した
     const fail = (problem) => {
       ok = false;
       problems.push(problem);
@@ -401,7 +706,8 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
           lacks.push("test");
         }
       } else if (outsideE2e === 0) {
-        fail(`${id}［${kinds.join("・")}］を参照するテストがありません（${item.file}:${item.line}）`);
+        if (exempt.has("単体") || exempt.has("結合")) lacksTest = true;
+        else fail(`${id}［${kinds.join("・")}］を参照するテストがありません（${item.file}:${item.line}）`);
       } else if (listed.has("tauri")) {
         if (count.tauri > 0) {
           fail(`${id} は未対応の一覧（tauri）に載っていますが、src-tauri/ のテストからの参照があります。一覧から消してください`);
@@ -427,6 +733,8 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
         } else {
           lacks.push("e2e");
         }
+      } else if (count.e2e === 0 && exempt.has("E2E")) {
+        lacksTest = true;
       } else if (count.e2e === 0) {
         fail(`${id}［${kinds.join("・")}］を参照する E2E のテスト（e2e/ の下）がありません（${item.file}:${item.line}）`);
       }
@@ -443,7 +751,7 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
     }
 
     for (const kind of lacks) missing[kind].push(id);
-    if ((needsTest || needsE2e) && ok && lacks.length === 0) covered += 1;
+    if ((needsTest || needsE2e) && ok && !lacksTest && lacks.length === 0) covered += 1;
   }
 
   if (strict) {
@@ -472,6 +780,7 @@ export function checkCoverage({ items, tests, pending = [], retired = new Set(),
     waiting: all.filter((item) => item.marks.includes("実装待ち")).length,
     tests: tests.length,
     taggedTests: tests.filter((test) => test.ids.length > 0).length,
+    ...(untestedOf.size > 0 && { untested: untestedOf.size }),
   };
   return { problems, summary };
 }
@@ -500,6 +809,7 @@ export function formatSummary(summary) {
     `| 見直し予定の項目 | ${summary.review} |`,
     `| 実装待ちの項目 | ${summary.waiting} |`,
     `| テスト（うち、仕様の ID が付いているもの） | ${summary.tests}（${summary.taggedTests}） |`,
+    ...(summary.untested ? [`| テストの無い文の一覧に載っている項目 | ${summary.untested} |`] : []),
   ];
   // 未対応の一覧の、理由（見出し）ごとの行数
   if (summary.pendingSections.length > 0) {
@@ -532,8 +842,9 @@ function checkLiveApiWorkflow(root) {
     .some((line) => line.trim() === LIVE_API_IGNORE);
   if (!hasIgnored) return [];
 
+  const target = SPEC_CONFIG.liveApi.testTarget;
   const required =
-    `--test live_api と --include-ignored の両方を指定した 1 行の run: が必要です` +
+    `--test ${target} と --include-ignored の両方を指定した 1 行の run: が必要です` +
     `（${LIVE_API_TEST_FILE} の ${LIVE_API_IGNORE} のテストを実行するため）`;
   let workflow;
   try {
@@ -543,9 +854,29 @@ function checkLiveApiWorkflow(root) {
   }
   const runsIgnored = workflow.split(/\r?\n/).some((line) => {
     const command = /^\s*(?:-\s+)?run:\s+(.*)$/.exec(line)?.[1] ?? "";
-    return /(?<![\w-])--test\s+live_api(?![\w-])/.test(command) && /(?<![\w-])--include-ignored(?![\w-])/.test(command);
+    return (
+      new RegExp(`(?<![\\w-])--test\\s+${target}(?![\\w-])`).test(command) &&
+      /(?<![\w-])--include-ignored(?![\w-])/.test(command)
+    );
   });
   return runsIgnored ? [] : [`${LIVE_API_WORKFLOW} に ${required}`];
+}
+
+/** どれにも入らない行を、続いている行ごとに 1 件の問題にする */
+function outsideProblems(lines) {
+  const groups = [];
+  for (const entry of lines) {
+    const last = groups.at(-1);
+    if (last && last.file === entry.file && last.to === entry.line - 1) last.to = entry.line;
+    else groups.push({ ...entry, to: entry.line });
+  }
+  return groups.map(({ file, line, to, text }) => {
+    const range = to > line ? `（${to} 行目まで）` : "";
+    return (
+      `${file}:${line} 番号の付いていない行があります${range}: ${text.slice(0, 40)}。` +
+      "動きを書いた文は番号の付いた項目にし、理由や背景の説明は見出し「説明」の節に移してください"
+    );
+  });
 }
 
 /** リポジトリを調べる。返すのは { problems, summary } */
@@ -559,15 +890,19 @@ export function checkRepository({ root = ".", strict = false } = {}) {
   } catch (error) {
     throw new UsageError(`${specDir} を読めません: ${error.message}`);
   }
-  const { items, problems } = collectSpec(
-    specFiles.map((name) => parseSpecFile(`${SPEC_DIR}/${name}`, readText(join(specDir, name)))),
-  );
+  const parsed = specFiles.map((name) => parseSpecFile(`${SPEC_DIR}/${name}`, readText(join(specDir, name))));
+  const { items, problems } = collectSpec(parsed);
+  problems.push(...outsideProblems(parsed.flatMap((file) => file.outside)));
   if (items.size === 0) throw new UsageError(`${specDir} に仕様の項目がありません`);
 
   const pendingPath = join(root, PENDING_FILE);
   const pending = existsSync(pendingPath) ? parsePending(readText(pendingPath)) : { entries: [], problems: [] };
   const retiredPath = join(root, RETIRED_FILE);
   const retired = existsSync(retiredPath) ? parseRetired(readText(retiredPath)) : { ids: new Set(), problems: [] };
+  const readList = (file, parse) =>
+    existsSync(join(root, file)) ? parse(readText(join(root, file))) : { entries: [], problems: [] };
+  const longItems = readList(LONG_ITEMS_FILE, parseLongItems);
+  const untested = readList(UNTESTED_FILE, parseUntested);
   const checklistPath = join(root, CHECKLIST_FILE);
   const checklist = existsSync(checklistPath) ? checklistIds(readText(checklistPath)) : new Set();
 
@@ -577,10 +912,20 @@ export function checkRepository({ root = ".", strict = false } = {}) {
     pending: pending.entries,
     retired: retired.ids,
     checklist,
+    longItems: longItems.entries,
+    untested: untested.entries,
     strict,
   });
   return {
-    problems: [...problems, ...pending.problems, ...retired.problems, ...result.problems, ...checkLiveApiWorkflow(root)],
+    problems: [
+      ...problems,
+      ...pending.problems,
+      ...retired.problems,
+      ...longItems.problems,
+      ...untested.problems,
+      ...result.problems,
+      ...checkLiveApiWorkflow(root),
+    ],
     summary: result.summary,
   };
 }

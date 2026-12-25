@@ -248,7 +248,7 @@ mod tests {
         }
     }
 
-    // [MTG-043][MTG-044]
+    // [MTG-043][MTG-044][MTG-066]
     #[test]
     fn keeps_only_messages_with_the_expected_shape() {
         let cases = [

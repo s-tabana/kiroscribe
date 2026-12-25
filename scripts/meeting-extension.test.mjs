@@ -464,3 +464,31 @@ test("[MTG-042] 自分が包んだ関数の再入では、マイクと接続を�
   peer.listeners.connectionstatechange();
   assert.equal(api.countConnections(), 1);
 });
+
+test("[MTG-066] 拡張機能の対象のサイトは、決めた 6 つのホスト名と zoom.us のサブドメインだけ", () => {
+  const exact = ["meet.google.com", "app.slack.com", "discord.com", "teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"];
+  const patterns = [...exact.map((host) => `https://${host}/*`), "https://*.zoom.us/*"].sort();
+  const manifest = JSON.parse(readFileSync(join(root, "browser-extension/manifest.json"), "utf8"));
+  const lists = [manifest.host_permissions, ...manifest.content_scripts.map((script) => script.matches)];
+  assert.equal(lists.length, 3);
+  for (const list of lists) assert.deepEqual([...list].sort(), patterns);
+
+  const source = readFileSync(join(root, "browser-extension/service-worker.js"), "utf8");
+  const listed = /var EXACT_HOSTS = \{([^}]*)\}/.exec(source)[1];
+  assert.deepEqual([...listed.matchAll(/"([^"]+)"/g)].map((match) => match[1]).sort(), [...exact].sort());
+
+  const { isMeetingTargetHost } = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
+  for (const host of [...exact, "app.zoom.us", "us02web.zoom.us", "a.b.zoom.us"]) assert.equal(isMeetingTargetHost(host), true, host);
+  for (const host of [
+    "zoom.us",
+    ".zoom.us",
+    "evilzoom.us",
+    "app.zoom.us.example.com",
+    "google.com",
+    "www.discord.com",
+    "slack.com",
+    "teams.microsoft.com.example.com",
+  ]) {
+    assert.equal(isMeetingTargetHost(host), false, host);
+  }
+});

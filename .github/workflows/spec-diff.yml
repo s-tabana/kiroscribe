@@ -1,0 +1,37 @@
+name: spec-diff
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 仕様とテストの差分の確認
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: spec-diff-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # 取り込み先の先端（HEAD^1）と、取り込んだ後の状態（HEAD）を比べるため、2 コミットを取得する
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # 依存関係はインストールしない（このスクリプトは Node.js の標準の部品だけを使う）。
+      # PR の本文は、コマンドとして解釈されないように環境変数で渡す
+      - name: 仕様とテストの差分の一覧と、PR の本文の確認
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BASE: ${{ github.base_ref }}
+        run: node scripts/spec-diff.mjs --base HEAD^1

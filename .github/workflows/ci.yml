@@ -55,8 +55,9 @@ jobs:
         run: node scripts/check-version.mjs
 
       # 仕様一覧（docs/spec/）のすべての項目が、テストか実機チェックリストに結び付いているか。
-      # まだテストのない項目は、未対応の一覧（docs/spec/pending.txt）に載っているものだけ見逃す。
-      # 件数の要約は、このジョブの Summary に出る
+      # 番号の付いていない行と、4 文以上の番号も失敗にする（今ある分は docs/spec/long-items.txt に載せて見逃す）。
+      # まだテストのない項目は、一覧（docs/spec/pending.txt・docs/spec/untested.txt）に載っているものだけ見逃す。
+      # 件数の要約は、このジョブの Summary に出る。変更の前と後の比較は、spec-diff.yml で行う
       - name: 仕様とテストの対応の確認
         id: spec-check
         run: node scripts/check-spec-coverage.mjs
