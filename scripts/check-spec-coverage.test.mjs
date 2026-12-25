@@ -17,11 +17,9 @@ import {
   parseRetired,
   parseSpecFile,
   parseUntested,
-  scanRust,
-  scanScript,
+  scanTestFiles,
   scanTests,
   splitSentences,
-  withBodies,
 } from "./check-spec-coverage.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./check-spec-coverage.mjs", import.meta.url));
@@ -37,6 +35,11 @@ function spec(lines, file = "docs/spec/note.md") {
   assert.deepEqual(problems, []);
   return items;
 }
+
+/** 1 つのファイルの中身から、テストを本体と一緒に読む */
+const readTests = (file, text) => scanTestFiles([file], () => text, { bodies: true });
+const scanRust = (text) => readTests("crates/a/src/lib.rs", text);
+const scanScript = (text) => readTests("src/a.test.ts", text);
 
 const ref = (ids, area = "other") => ({ file: `${area}/x.test.ts`, line: 1, name: "テスト", ids, area });
 const pend = (id, kind, section = "理由") => ({ id, kind, section, line: 1 });
@@ -861,10 +864,7 @@ test("リポジトリを調べるときは、2 つの一覧のファイルも読
 
 // ---- テストの本体 ----
 
-const bodiesOf = (file, lines) => {
-  const text = lines.join("\n");
-  return withBodies(file.endsWith(".rs") ? scanRust(text, file) : scanScript(text), text, file).map((found) => found.body);
-};
+const bodiesOf = (file, lines, newline = "\n") => readTests(file, lines.join(newline)).map((found) => found.body);
 
 test("テストの本体: 文字列・テンプレート・正規表現・コメントの中のかっこは数えず、コメント・空白・テストの名前は除く", () => {
   const [first, second] = bodiesOf("src/a.test.ts", [
@@ -923,7 +923,7 @@ test("テストの本体: Rust の raw 文字列・文字・ライフタイム�
 test("テストの本体: 改行が CRLF でも同じ本体になる", () => {
   const lines = ['it("[NOTE-001] 続き", () => {', '  const a = "前 \\', '後)";', "});"];
   const lf = bodiesOf("src/a.test.ts", lines);
-  const crlf = withBodies(scanScript(lines.join("\r\n")), lines.join("\r\n"), "src/a.test.ts").map((found) => found.body);
+  const crlf = bodiesOf("src/a.test.ts", lines, "\r\n");
   assert.notEqual(lf[0], null);
   assert.deepEqual(crlf, lf);
 });

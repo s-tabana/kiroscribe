@@ -250,9 +250,9 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 
 - Rust: `#[test]`・`#[tokio::test]` の付いた関数の直前に続くコメント（`//`・`///`）に書きます。関数の名前は変えません。
 - vitest・node:test・E2E: `it(…)`・`test(…)` の名前の文字列に書きます（`it.each(表)("[ID] …", …)` の形も拾います）。
-- `#[ignore]`、`.skip`、`.todo` のテストは、数えません。
+- `#[ignore]`、`.skip`、`.todo`、`.fixme` のテストと、テストの組や手順の宣言（`test.describe`・`test.step`）は、数えません。
   `crates/core/tests/live_api.rs` の `#[ignore = "live-api.yml で流す"]` は、専用の CI で実行するため数えます。
-- 検査自身のテスト（`scripts/check-spec-coverage.test.mjs`・`scripts/spec-diff.test.mjs`）は、中の ID が検査に渡す見本なので読みません。
+- 検査自身のテスト（`scripts/lib/spec-config.mjs` の `sampleTestFiles`）は、中の ID が検査に渡す見本なので読みません。
 - 置き場所で層を分けます。`e2e/` の下は E2E、`src-tauri/` の下は本体のコマンドの層、それ以外（`crates/`、`src/`、`scripts/`）は単体・結合です。
 
 ### 検査
@@ -270,7 +270,7 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 - [untested.txt](spec/untested.txt) の番号と種類のテストができた。
 
 文の数え方と、番号の要らない行の書き方は、仕様一覧の「項目の読み方」にあります。
-フォルダの場所、テストの置き場所、製品のコードの場所は、`scripts/lib/spec-config.mjs` で決めます。
+フォルダの場所、テストの置き場所、種類とテストの層の名前は、設定ファイルで決めます（「検査の設定」の節）。
 
 ### 変更の前と後の比較
 
@@ -361,6 +361,72 @@ CIは、項目ごとの確かめ方と、確かめているテストや手順の
 全体の件数と領域ごとの表はジョブのSummaryに出て、HTMLは成果物の`spec-report.html`（14日間保存）をダウンロードしてブラウザで開く。
 HTMLの先頭から、実機だけで確かめる項目と確かめていない項目へ移れる。
 手元では、`node scripts/spec-report.mjs`が`target/spec-report.html`を作る。
+
+### 検査の設定
+
+`check-spec-coverage.mjs`・`spec-diff.mjs`・`spec-report.mjs` は、同じ設定ファイルを読みます。
+設定ファイルは `--config <ファイル>` で渡し、省くと `scripts/lib/spec-config.mjs`（このリポジトリの設定）を使います。
+設定ファイルは `SPEC_CONFIG` という名前のオブジェクトを export し、中のパスはリポジトリのルートから書きます。
+項目の名前の間違い、足りない項目、形の違う値は、検査の前に失敗にします。
+
+| 項目 | 決めること | 省いたとき |
+| --- | --- | --- |
+| `specDir`・`pendingFile`・`retiredFile`・`longItemsFile`・`untestedFile` | 仕様一覧のフォルダと、4 つの一覧のファイル | 省けない |
+| `testRoots` | テストの置き場所と、その層、読み取り方 | 省けない |
+| `areas`・`testGroups` | テストの層の名前と、確かめ方の種類ごとに求める層 | 省けない |
+| `productDirs` | 製品のコードの置き場所 | 省けない |
+| `testOnlyPaths` | 製品のコードの置き場所の中の、テストだけのファイル | なし |
+| `checklistKind`・`checklistFile` | 実機で確かめる種類の名前と、手順の文書 | 実機で確かめる種類を使わない |
+| `unverifiedKind` | 何も求めない種類の名前 | 何も求めない種類を使わない |
+| `liveApi` | 専用のワークフローで実行するテスト | 調べない |
+| `skipDirs` | 読まないフォルダの名前（`node_modules` などの決まったものに足す） | 決まったものだけ |
+| `sampleTestFiles` | 中の ID が見本のため、読まないテストのファイル | なし |
+| `uncheckedBaseBranches`・`uncheckedAuthors`・`uncheckedHeadBranches` | PR の本文の節を確かめない PR の、取り込み先のブランチ、作成者、作業ブランチの名前の形 | なし |
+| `reportNote` | 対応の一覧に出す、種類と層の説明 | 出さない |
+
+`testRoots` の読み取り方は、次の 5 つから選びます。
+
+| 読み取り方 | テストとして読むもの | 仕様の ID を書く場所 |
+| --- | --- | --- |
+| `"rust"` | `#[test]`・`#[tokio::test]` の付いた関数 | 直前のコメント |
+| `"script"` | vitest・node:test・Playwright の `it(…)`・`test(…)` | テストの名前 |
+| `"kotlin"` | JUnit 4 の `@Test` の付いた関数（`@Ignore` の付いたものを除く） | 直前のコメント |
+| `"bash"` | `test_名前() {` の形の関数 | 直前のコメント |
+| 関数 | そのリポジトリだけの形のテスト | 関数が返す値（形は `scripts/lib/test-readers.mjs` の `readerOf`） |
+
+### ほかのリポジトリでの利用
+
+検査のスクリプトの正本は、このリポジトリに置きます。
+ほかのリポジトリでは、コミットを決めて写したファイルを使います。
+写しは直さず、このリポジトリで直してから写し直します。
+
+要るものは次の 3 つです。
+
+- [`scripts/spec-files.txt`](../scripts/spec-files.txt) に載っているファイル（Node.js の標準の部品だけを使うため、依存関係のインストールは要らない）
+- そのリポジトリの設定ファイル（「検査の設定」の節）
+- 仕様一覧のフォルダ（項目の行の形は、このリポジトリと同じ）
+
+写すときは、写し先のリポジトリのルートで、次のコマンドを実行します。
+`source` はこのリポジトリの clone の場所、`version` は写すコミット、`ci/spec` は写し先のフォルダです。
+
+```bash
+source=../kiroscribe version=<コミットの SHA>
+git -C "$source" show "$version:scripts/spec-files.txt" | grep -v '^#' | while read -r file; do
+  mkdir -p "ci/spec/$(dirname "$file")"
+  git -C "$source" show "$version:scripts/$file" > "ci/spec/$file"
+done
+node ci/spec/check-spec-coverage.mjs --config ci/spec.config.mjs
+```
+
+CI で `spec-diff.mjs` を動かすときは、PR の情報を環境変数で渡します。
+書き方の例は `.github/workflows/spec-diff.yml` にあります。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `PR_BODY` | PR の本文 |
+| `PR_AUTHOR` | PR の作成者 |
+| `PR_BASE` | 取り込み先のブランチ |
+| `PR_HEAD` | 作業ブランチ（`uncheckedHeadBranches` を使うときだけ要る） |
 
 ### 機能を足す・直すときの手順
 
