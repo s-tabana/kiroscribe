@@ -6658,6 +6658,7 @@ mod tests {
         let mut s = both_logs(&[REGULAR, STORE]);
         for (last, newer) in [(REGULAR, STORE), (STORE, REGULAR)] {
             s.write(last, &[("sh_room_leave,", s.now + 1)]);
+            modify_at(&s, last, s.now + 1);
             modify_at(&s, newer, s.now + 600);
             s.to(s.now + 2);
             assert_eq!(s.slack.shown.as_ref(), Some(&s.path(last)), "{last}");
