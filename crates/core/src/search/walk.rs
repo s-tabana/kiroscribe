@@ -1461,7 +1461,7 @@ mod tests {
     }
 
     /// 開いたあとで、ファイルや途中のフォルダがリンクに替わっても、リンクの先を読まない（読む直前の差し替え）。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(unix)]
     #[test]
     fn files_and_folders_replaced_by_links_before_reading_are_not_read() {
@@ -1494,7 +1494,7 @@ mod tests {
 
     /// 開いたあとで、上のフォルダがリンクに替わり、別の場所の同じ名前のフォルダを指すようになっても、
     /// 開いたフォルダのハンドルを基準に読むので、別の場所の中身を読まない。開き直すと、実際の場所が変わったと分かる。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(unix)]
     #[test]
     fn a_parent_replaced_by_a_link_does_not_redirect_reading() {
@@ -1613,7 +1613,7 @@ mod tests {
     /// 上のフォルダがジャンクションに替わり、別の場所の同じ名前のフォルダを指すようになっても、別の場所の中身を読まない。
     /// Windows は、中のフォルダを開いているあいだ上のフォルダの名前を変えさせないので、変えられたときだけ読み取りを確かめる。
     /// 開き直すと、実際の場所が変わったと分かる。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(windows)]
     #[test]
     fn a_parent_replaced_by_a_junction_does_not_redirect_reading() {
@@ -1658,7 +1658,7 @@ mod tests {
         );
     }
 
-    // [IDX-027]
+    // [IDX-059]
     #[test]
     fn only_links_to_other_places_are_skipped() {
         const REPARSE_POINT: u32 = 0x400;
@@ -1764,7 +1764,7 @@ mod tests {
 
     /// 足したときの実体は、同じフォルダと、同じ場所で作り直したフォルダを認め、別の場所のフォルダは認めない。
     /// 設定に保存しても損なわない（大きな識別子も、実際の場所も）。
-    // [IDX-027][IDX-010]
+    // [IDX-050][IDX-010]
     #[test]
     fn the_registered_place_admits_only_the_same_folder_or_one_recreated_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -1838,7 +1838,7 @@ mod tests {
     /// 足したときと開いたときの両方で実際の場所が取れたら、識別子が同じでも、別の場所のフォルダは認めない
     /// （消したフォルダの識別子が、別の場所のフォルダに使い回された場合）。
     /// どちらかで実際の場所が取れないときは、識別子と作成日時が一致しても認めない。
-    // [IDX-027]
+    // [IDX-053]
     #[test]
     fn a_reused_identifier_at_another_place_is_not_admitted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1881,7 +1881,7 @@ mod tests {
 
     /// 開いたあとで、中のフォルダが探すフォルダの外へ移されたら、そのフォルダの中身は読まない
     /// （読むたびに、探すフォルダから名前の並び全体を解決し直す）。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(target_os = "linux")]
     #[test]
     fn a_subfolder_moved_outside_after_listing_is_not_read() {
@@ -1923,7 +1923,7 @@ mod tests {
     }
 
     /// 探すフォルダの中にあると OS で確かめられない環境（openat2 がない）では、中身を読まず、列挙もしない。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(target_os = "linux")]
     #[test]
     fn nothing_is_read_when_the_folder_boundary_cannot_be_verified() {
@@ -1959,7 +1959,7 @@ mod tests {
 
     /// 大文字と小文字を区別するフォルダでは、名前が大文字と小文字だけ違うフォルダとファイルを、別のものとして扱う
     /// （開いたものの場所を、パスの文字列で比べない）。
-    // [IDX-027]
+    // [IDX-047]
     #[cfg(windows)]
     #[test]
     fn names_that_differ_only_in_case_are_different_places() {
@@ -2010,7 +2010,7 @@ mod tests {
 
     /// フォルダを開けたあとで、実際の場所の問い合わせ（Linux の `read_link`、Windows の `GetFinalPathNameByHandleW`）が
     /// 失敗しても、開けなかったことにしない。実際の場所のないフォルダとして返し、足したときの実体とは認めない。
-    // [IDX-027]
+    // [IDX-053]
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_failed_real_place_lookup_opens_the_folder_without_a_place() {

@@ -525,7 +525,7 @@ mod tests {
         }]
     }
 
-    // [CMP-064][IDX-034][CMP-056]
+    // [CMP-064][CMP-056]
     #[test]
     fn no_content_folders_send_no_excerpt() {
         let candidates = merge(
@@ -543,7 +543,7 @@ mod tests {
     }
 
     /// 外したフォルダの資料は、索引から消える前に探しても候補にしない（「中身を送らない」だったかを確かめられない）。
-    // [CMP-012][IDX-010][IDX-034]
+    // [CMP-012][IDX-010]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
         let candidates = merge(

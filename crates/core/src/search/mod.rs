@@ -133,7 +133,7 @@ mod tests {
 
     /// 足したときのフォルダの実体を保存し、読み直しても同じ。実体を記録する前の設定や、読めない値は、
     /// 記録していないもの（選び直すまで中身を読まない）として読む。
-    // [IDX-027][IDX-001]
+    // [IDX-049][IDX-054]
     #[test]
     fn the_registered_place_is_saved_with_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -193,7 +193,29 @@ mod tests {
         assert!(SearchFolder::register(&dir.path().join("ない")).is_err());
     }
 
-    // [IDX-001]
+    /// 実際の場所が取れないフォルダと、文字に直せない名前を含むフォルダは、足せずに理由を返す。
+    // [IDX-048]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_without_a_real_place_or_a_text_name_cannot_be_registered() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        walk::test_hooks::hide_real(&root, true);
+        let unverifiable = SearchFolder::register(&root);
+        walk::test_hooks::hide_real(&root, false);
+        let reason = unverifiable.unwrap_err().to_string();
+        assert!(reason.contains("実際の場所を確かめられない"), "{reason}");
+        assert!(SearchFolder::register(&root).is_ok());
+
+        let unnamed = dir.path().join(std::ffi::OsStr::from_bytes(b"docs-\xff"));
+        std::fs::create_dir(&unnamed).unwrap();
+        let reason = SearchFolder::register(&unnamed).unwrap_err().to_string();
+        assert!(reason.contains("文字に直せない名前"), "{reason}");
+    }
+
+    // [IDX-040]
     #[test]
     fn overlapping_folders_are_detected() {
         let folders = vec![SearchFolder {

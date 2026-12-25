@@ -461,7 +461,7 @@ fn turning_off_empties_the_index_even_when_the_files_cannot_be_removed() {
 }
 
 /// 「中身を送らない」を切り替えても、調べ直さず、作っている途中の処理を止めず、状態と更新した時刻も変えない。
-// [IDX-034]
+// [IDX-061]
 #[test]
 fn no_content_option_does_not_rescan() {
     let f = fixture();
@@ -818,7 +818,7 @@ fn a_folder_replaced_by_a_link_does_not_bring_in_files_outside_it() {
 /// 足したあとで、探すフォルダより上のフォルダがリンクに替わり、別の場所の同じ名前のフォルダを指すようになっても、
 /// その中身を索引に入れない。見張りの知らせ・すべてを調べ直す経路・作り直しのどれでも入れず、それまでの索引は残す。
 /// 上のフォルダが戻ったら、もとのフォルダとして調べ直す。
-// [IDX-027][IDX-010]
+// [IDX-050][IDX-051][IDX-010]
 #[cfg(unix)]
 #[test]
 fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
@@ -1085,7 +1085,7 @@ fn search_at(index_path: &Path, term: &str) -> Vec<String> {
 
 /// オフのあいだに足したフォルダは、足したときの実体を基準にする。オンにする前に上のフォルダが替わり、
 /// 別の場所の同じ名前のフォルダを指すようになっても、その中身を索引に入れない。戻ったら、足したフォルダを読む。
-// [IDX-027][IDX-008]
+// [IDX-051][IDX-008]
 #[cfg(unix)]
 #[test]
 fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
@@ -1136,7 +1136,7 @@ fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
 
 /// アプリを起動し直したあとも、設定に保存した、足したときの実体を基準にする。起動していないあいだに上のフォルダが替わり、
 /// 別の場所の同じ名前のフォルダを指すようになっても、その中身を索引に入れず、それまでの索引は残す。
-// [IDX-027][IDX-010]
+// [IDX-051][IDX-010]
 #[cfg(unix)]
 #[test]
 fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
@@ -1206,7 +1206,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
 
 /// 足したときの実体を記録する前の設定のフォルダは、どこを読んだか確かめられないので、それまでの索引を消し、
 /// 中身を読まずに「確認が必要」にする。選び直したら（足したときの実体を記録したら）、索引に入れる。
-// [IDX-027][IDX-001]
+// [IDX-054][IDX-039]
 #[test]
 fn a_folder_saved_without_its_place_is_not_read_until_chosen_again() {
     let f = fixture();
@@ -1288,7 +1288,7 @@ fn stop(indexer: Indexer, index_path: &Path) {
 
 /// 出どころを確かめられない行（実体を記録していない設定のときの行）は、消せないあいだも検索に出さない。
 /// 消す前に選び直しても、アプリを起動し直しても、その行を使い回さず、消し直す。消せたら、いまの中身を読み直す。
-// [IDX-027][IDX-001]
+// [IDX-056]
 #[test]
 fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     let dir = tempfile::tempdir().unwrap();
@@ -1355,7 +1355,7 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
 }
 
 /// 出どころを確かめられない行を、検索から外すこともできないときは、索引のファイルを消して作り直す。
-// [IDX-027]
+// [IDX-057]
 #[test]
 fn when_rows_cannot_even_be_hidden_the_index_is_recreated() {
     let f = fixture();
@@ -1437,7 +1437,7 @@ fn lock_data_folder(data: &Path) -> Option<LockedFolder<'_>> {
 /// 出どころを確かめられない行を検索から外せず、索引を空にも消しもできず、消去待ちも記録できないときは、
 /// 検索を止める（選び直しても再開しない）。書き込めるようになったら、消去待ちを記録してから索引を消し、
 /// 消し終えてから検索を再開して、いまの中身を読み直す。
-// [IDX-027]
+// [IDX-058]
 #[cfg(unix)]
 #[test]
 fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
@@ -1510,7 +1510,7 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
 
 /// 前回の起動で消し終えられなかった索引（消去待ちの記録が残っている）は、起動し直したあとも、消し終えるまで検索しない。
 /// 消せるようになったら消し直し、消去待ちを解いてから、いまの中身を読み直す。
-// [IDX-027]
+// [IDX-058]
 #[cfg(unix)]
 #[test]
 fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
@@ -1580,7 +1580,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
 
 /// 索引の行を消せずにファイルを消して作り直したときは、作り直す前から開いていた接続（消したファイルを読み続ける）からは、
 /// 前の中身を検索に出さない。作り直した中身は、開き直した接続で検索する。
-// [IDX-027][IDX-028]
+// [IDX-028]
 #[cfg(unix)]
 #[test]
 fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_contents() {

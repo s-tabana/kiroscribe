@@ -1487,7 +1487,7 @@ mod tests {
     }
 
     /// クラウドにだけあるかが変わったら、更新日時と大きさが同じでも、目印が変わる（読み直す）。
-    // [IDX-027][IDX-009]
+    // [IDX-060][IDX-009]
     #[test]
     fn stamp_includes_whether_the_file_is_online_only() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -1872,7 +1872,7 @@ mod tests {
 
     /// どの実体から読んだかの記録がないフォルダの行は、検索に出さず、件数にも数えない。
     /// 記録し直すと、それまでの行を消す（出どころを確かめられない行を、新しい記録の行として使わない）。
-    // [IDX-027]
+    // [IDX-056]
     #[test]
     fn rows_without_a_binding_are_not_searched() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -1923,7 +1923,7 @@ mod tests {
         );
     }
 
-    // [IDX-001][IDX-035]
+    // [IDX-042][IDX-035]
     #[test]
     fn folder_update_counts_only_bound_and_included_files() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -1954,7 +1954,7 @@ mod tests {
 
     /// 消去待ちの索引からは検索しない。記録のファイルが残っていれば、別のプロセス（起動し直したあと）でも検索しない。
     /// 消去待ちを解くと、検索を再開する。
-    // [IDX-027]
+    // [IDX-058]
     #[test]
     fn a_suspended_index_is_not_searched_until_resumed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2070,7 +2070,7 @@ mod tests {
 
     /// 索引のファイルを消す前に開いた接続は、消したファイルの中身を読み続けられても、検索に使わない
     /// （同じパスで作り直した索引の中身は、開き直した接続で検索する）。
-    // [IDX-027][IDX-028]
+    // [IDX-028]
     #[test]
     fn connections_opened_before_the_files_were_removed_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
@@ -2237,7 +2237,7 @@ mod tests {
         remove_index_files(&path).unwrap();
     }
 
-    // [IDX-010][IDX-027]
+    // [IDX-010]
     #[test]
     fn removing_or_rebinding_a_folder_leaves_no_contents_from_that_folder() {
         for (rebind, files, merge) in [
@@ -2522,7 +2522,7 @@ mod tests {
     }
 
     /// 検索の範囲を、いま登録しているフォルダと実体の組に絞る。絞るのは件数の上限より前。
-    // [IDX-027][IDX-034][CMP-012]
+    // [IDX-056][CMP-012]
     #[test]
     fn scoped_search_matches_the_registered_place_before_the_limit() {
         let index = SearchIndex::open_in_memory().unwrap();

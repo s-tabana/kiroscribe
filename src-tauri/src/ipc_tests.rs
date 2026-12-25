@@ -630,7 +630,7 @@ fn every_frontend_command_reaches_a_handler() {
     assert!(unknown.to_string().contains("not found"), "{unknown}");
 }
 
-// [IDX-001]
+// [IDX-038][IDX-052]
 #[cfg(all(windows, feature = "e2e"))]
 #[test]
 fn reselecting_a_case_renamed_search_folder_keeps_the_index() {

@@ -452,7 +452,7 @@ fn elapsed(name: &str, started: Instant) {
     .unwrap();
 }
 
-// [IDX-008][IDX-009][IDX-010][IDX-011][IDX-017][IDX-027][IDX-035]
+// [IDX-008][IDX-009][IDX-010][IDX-011][IDX-017][IDX-035]
 #[test]
 fn recovery_after_each_failure() {
     use Operation::*;

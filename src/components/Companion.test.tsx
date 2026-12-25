@@ -120,7 +120,7 @@ describe("会議の相棒の設定", () => {
     await waitFor(async () => expect((await backend.getSettings()).companionModel).toBe("claude-future-9"));
   });
 
-  it("[IDX-001][IDX-034] フォルダを足すと、その場で保存し、パス・件数・「中身を送らない」・「外す」を表示する", async () => {
+  it("[IDX-001][IDX-036][IDX-037][IDX-034] フォルダを足すと、その場で保存し、パス・件数・「中身を送らない」・「外す」を表示する", async () => {
     const user = userEvent.setup();
     const { backend, saveSettings } = setup();
     const area = await section();
@@ -159,7 +159,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).queryByRole("list")).not.toBeInTheDocument();
   });
 
-  it("[IDX-008][IDX-003][IDX-010][IDX-027] 索引の状態と、一部だけ入れたフォルダ・見つからないフォルダ・確認が必要なフォルダを表示する", async () => {
+  it("[IDX-008][IDX-003][IDX-010][IDX-054] 索引の状態と、一部だけ入れたフォルダ・見つからないフォルダ・確認が必要なフォルダを表示する", async () => {
     const { backend } = setup();
     const area = await section();
     const folder = { noContent: false, missing: false, truncated: false, unconfirmed: false };
@@ -282,7 +282,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText("索引に入っています: 7 件（9:00 に更新）")).toBeInTheDocument();
   });
 
-  it("[IDX-034] 「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
+  it("[IDX-061] 「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
