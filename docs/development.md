@@ -366,8 +366,11 @@ HTMLの先頭から、実機だけで確かめる項目と確かめていない�
 
 `check-spec-coverage.mjs`・`spec-diff.mjs`・`spec-report.mjs` は、同じ設定ファイルを読みます。
 設定ファイルは `--config <ファイル>` で渡し、省くと `scripts/lib/spec-config.mjs`（このリポジトリの設定）を使います。
-設定ファイルは `SPEC_CONFIG` という名前のオブジェクトを export し、中のパスはリポジトリのルートから書きます。
+設定ファイルは拡張子を `.mjs` にし（`package.json` の `type` によらず ES モジュールになります）、`SPEC_CONFIG` という名前のオブジェクトを export します。
+中のパスはリポジトリのルートから書き、区切りは「/」にします。
+先頭と末尾の「/」、「\」、空の要素、「.」と「..」の要素は書けません。
 項目の名前の間違い、足りない項目、形の違う値は、検査の前に失敗にします。
+`areas`・`testGroups`・`testRoots`・`liveApi` の中の構造は、[`scripts/lib/spec-config.mjs`](../scripts/lib/spec-config.mjs) を例にします。
 
 | 項目 | 決めること | 省いたとき |
 | --- | --- | --- |
@@ -391,7 +394,7 @@ HTMLの先頭から、実機だけで確かめる項目と確かめていない�
 | `"rust"` | `#[test]`・`#[tokio::test]` の付いた関数 | 直前のコメント |
 | `"script"` | vitest・node:test・Playwright の `it(…)`・`test(…)` | テストの名前 |
 | `"kotlin"` | JUnit 4 の `@Test` の付いた関数（`@Ignore` の付いたものを除く） | 直前のコメント |
-| `"bash"` | `test_名前() {` の形の関数 | 直前のコメント |
+| `"bash"` | `test_名前() {` か `function test_名前 {` の形の関数 | 直前のコメント |
 | 関数 | そのリポジトリだけの形のテスト | 関数が返す値（形は `scripts/lib/test-readers.mjs` の `readerOf`） |
 
 ### ほかのリポジトリでの利用
@@ -400,7 +403,10 @@ HTMLの先頭から、実機だけで確かめる項目と確かめていない�
 ほかのリポジトリでは、コミットを決めて写したファイルを使います。
 写しは直さず、このリポジトリで直してから写し直します。
 
-要るものは次の 3 つです。
+Node.js は、ES モジュールを `require` で読み込める版が要ります（設定ファイルを同期で読み込むため）。
+フラグなしで読み込めるのは、20 系の 20.19.0 以上と、22.12.0 以上です（[Node.js の文書](https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require)）。
+
+写し先に要るものは次の 3 つです。
 
 - [`scripts/spec-files.txt`](../scripts/spec-files.txt) に載っているファイル（Node.js の標準の部品だけを使うため、依存関係のインストールは要らない）
 - そのリポジトリの設定ファイル（「検査の設定」の節）
@@ -421,12 +427,25 @@ node ci/spec/check-spec-coverage.mjs --config ci/spec.config.mjs
 CI で `spec-diff.mjs` を動かすときは、PR の情報を環境変数で渡します。
 書き方の例は `.github/workflows/spec-diff.yml` にあります。
 
+`spec-diff.mjs` は `--base` との merge-base を使うため、CI の checkout は、そのコミットまでの git の履歴を取得します。
+例のワークフローは、PR のマージコミットを `fetch-depth: 2` で取得し、`--base HEAD^1` を渡しています。
+`spec-report.mjs` はリンク先のリポジトリの URL を、GitHub Actions の外では git の `origin` から読みます。
+手元で動かすリポジトリには、`origin` を設定します。
+
 | 環境変数 | 値 |
 | --- | --- |
 | `PR_BODY` | PR の本文 |
 | `PR_AUTHOR` | PR の作成者 |
 | `PR_BASE` | 取り込み先のブランチ |
 | `PR_HEAD` | 作業ブランチ（`uncheckedHeadBranches` を使うときだけ要る） |
+
+作業ブランチの名前は、PR を出す人が決められます。
+`uncheckedHeadBranches` に合う名前の PR は本文の節の確認を省くため、この設定は同じリポジトリのブランチからの PR にだけ使います。
+fork からの PR を受けるリポジトリでは、fork の PR のときに `PR_HEAD` を空にします。
+
+```yaml
+PR_HEAD: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || '' }}
+```
 
 ### 機能を足す・直すときの手順
 

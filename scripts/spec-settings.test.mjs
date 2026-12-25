@@ -215,6 +215,59 @@ test("設定の誤りは、項目の名前を添えてまとめて知らせる",
   for (const [settings, expected] of cases) assert.match(messageOf(settings), expected);
 });
 
+test("リポジトリからのパスを書く項目は、どれも同じ形を求め、項目の名前と値を添えて知らせる", () => {
+  const liveApi = { testFile: "app/live.rs", workflow: "live.yml", ignoreAttribute: '#[ignore = "live"]', testTarget: "live" };
+  const full = { ...CONFIG, liveApi, sampleTestFiles: ["app/unit/Sample.kt"] };
+  const places = {
+    specDir: (path) => ({ specDir: path }),
+    pendingFile: (path) => ({ pendingFile: path }),
+    retiredFile: (path) => ({ retiredFile: path }),
+    longItemsFile: (path) => ({ longItemsFile: path }),
+    untestedFile: (path) => ({ untestedFile: path }),
+    checklistFile: (path) => ({ checklistFile: path }),
+    productDirs: (path) => ({ productDirs: ["app/main", path] }),
+    sampleTestFiles: (path) => ({ sampleTestFiles: [path] }),
+    "liveApi の testFile": (path) => ({ liveApi: { ...liveApi, testFile: path } }),
+    "liveApi の workflow": (path) => ({ liveApi: { ...liveApi, workflow: path } }),
+    "の dir": (path) => ({ testRoots: [{ ...CONFIG.testRoots[0], dir: path }] }),
+  };
+  completeConfig(full);
+  completeConfig({ ...full, specDir: ".github/spec..v2" });
+  for (const [name, change] of Object.entries(places)) {
+    for (const path of ["/app", "app/", "app\\spec", "app//spec", ".", "./app", "app/./spec", "..", "app/../spec"]) {
+      assert.throws(
+        () => completeConfig({ ...full, ...change(path) }),
+        (error) => error.message.includes("（1 件）") && error.message.includes(`${name} は、リポジトリのルートからのパス`) && error.message.includes(`値: ${JSON.stringify(path)}`),
+        `${name}: ${path}`,
+      );
+    }
+  }
+});
+
+test("testGroups の区分の値がオブジェクトでないときは、区分の名前を添えてまとめて知らせる", () => {
+  for (const value of [null, undefined, "部品", 1, ["部品"]]) {
+    assert.throws(
+      () => completeConfig({ ...CONFIG, testGroups: { ...CONFIG.testGroups, broken: value, other: null } }),
+      { name: "Error", message: /（2 件）\n- testGroups の broken の形が違います[^\n]*\n- testGroups の other の形が違います/ },
+      String(value),
+    );
+  }
+});
+
+test("testRoots・liveApi の中の値の型が違うときも、項目の名前を添えて知らせる", () => {
+  const root = CONFIG.testRoots[0];
+  const cases = [
+    [{ testRoots: [null] }, /testRoots の形が違います/],
+    [{ testRoots: [{}] }, /の dir は、[^]*の層 undefined は[^]*の readers は、/],
+    [{ testRoots: [{ ...root, dir: 1, area: null }] }, /の dir は、[^]*の層 null は/],
+    [{ testRoots: [{ ...root, readers: [null] }] }, /の readers は、/],
+    [{ testRoots: [{ ...root, readers: [[/x/]] }] }, /の読み取り方 undefined はありません/],
+    [{ liveApi: "live.yml" }, /liveApi の形が違います/],
+    [{ liveApi: { testFile: null, workflow: 1, ignoreAttribute: [], testTarget: {} } }, /liveApi の形が違います/],
+  ];
+  for (const [change, expected] of cases) assert.throws(() => completeConfig({ ...CONFIG, ...change }), { name: "Error", message: expected });
+});
+
 // ---- 設定ファイルの場所と、ほかのリポジトリへの写し ----
 
 const fileList = () =>

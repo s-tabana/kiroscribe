@@ -16,6 +16,20 @@ const isText = (value) => typeof value === "string" && value !== "";
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const isList = (check) => (value) => Array.isArray(value) && value.every(check);
 const isPattern = (value) => value instanceof RegExp;
+/** リポジトリのルートからのパスの形。先頭と末尾の「/」、「\\」、空の要素、「.」と「..」の要素は書けない */
+const isRepoPath = (value) =>
+  isText(value) && !value.includes("\\") && value.split("/").every((part) => !["", ".", ".."].includes(part));
+const PATH_FORM = "リポジトリのルートからのパス（区切りは「/」。先頭と末尾の「/」、「\\」、空の要素、「.」と「..」の要素は無し）";
+
+/** 設定のうち、testRoots の dir のほかの、パスを書く項目を [項目の名前, 値] で並べる */
+function pathsOf(config) {
+  const files = ["specDir", "pendingFile", "retiredFile", "longItemsFile", "untestedFile", "checklistFile"];
+  return [
+    ...files.map((name) => [name, config[name]]),
+    ...["productDirs", "sampleTestFiles"].flatMap((name) => (config[name] ?? []).map((path) => [name, path])),
+    ...["testFile", "workflow"].map((key) => [`liveApi の ${key}`, config.liveApi?.[key]]),
+  ].filter(([, value]) => value !== undefined);
+}
 
 /** 項目の名前 → [値の確かめ方, 形の説明, 省いたときの値]。省いたときの値が無い項目は、省けない */
 const FIELDS = {
@@ -56,7 +70,15 @@ function configProblems(config) {
     else if (config[name] !== undefined && !check(config[name])) problems.push(`${name} の形が違います（${form}）`);
   }
   if (problems.length > 0) return problems;
+  for (const [name, group] of Object.entries(config.testGroups)) {
+    if (!isObject(group)) problems.push(`testGroups の ${name} の形が違います（{ kinds か within, areas, label }）`);
+  }
+  if (problems.length > 0) return problems;
 
+  const checkPath = (name, value) => {
+    if (!isRepoPath(value)) problems.push(`${name} は、${PATH_FORM}にしてください（値: ${JSON.stringify(value)}）`);
+  };
+  for (const [name, value] of pathsOf(config)) checkPath(name, value);
   if (config.checklistKind && !config.checklistFile) problems.push("checklistKind を書くときは、checklistFile も書いてください");
   const isArea = (area) => Object.hasOwn(config.areas, area);
   const groups = Object.entries(config.testGroups);
@@ -80,7 +102,7 @@ function configProblems(config) {
 
   for (const { dir, area, readers } of config.testRoots) {
     const where = `testRoots の ${dir}`;
-    if (!isText(dir) || /^\/|\/$|\\/.test(dir)) problems.push(`${where} の dir は、リポジトリのルートからのパス（区切りは「/」で、末尾の「/」は無し）にしてください`);
+    checkPath(`${where} の dir`, dir);
     if (!isArea(area)) problems.push(`${where} の層 ${area} は、areas にありません`);
     if (!isList((entry) => Array.isArray(entry) && isPattern(entry[0]))(readers)) {
       problems.push(`${where} の readers は、[パスの正規表現, 読み取り方] の配列にしてください`);
@@ -128,7 +150,11 @@ export function loadConfig(file) {
       // 設定を省いて呼んだ関数の中でも読めるように、ES モジュールを同期で読み込む
       module = require(path);
     } catch (error) {
-      throw new UsageError(`設定ファイル ${file ?? path} を読めません: ${error.message}`);
+      const hint =
+        error.code === "ERR_REQUIRE_ESM"
+          ? `この Node.js（${process.version}）は、ES モジュールを require で読み込めません。20 系は 20.19 以上、それ以外は 22.12 以上を使ってください。`
+          : "";
+      throw new UsageError(`設定ファイル ${file ?? path} を読めません: ${hint}${error.message}`);
     }
     loaded.set(path, completeConfig(module.SPEC_CONFIG, file ?? path));
   }

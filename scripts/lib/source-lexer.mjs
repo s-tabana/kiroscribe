@@ -395,12 +395,13 @@ const KOTLIN_DECLARATION = new RegExp(
  * Kotlin の関数の終わりの位置。start は名前の直後。`{ … }` は `}` の位置。
  * `= 式` は、次の宣言が始まる行か外側の閉じかっこの手前の、最後の字句の位置。読めなければ -1。
  */
-export function kotlinFunctionEnd(text, start, { pairs, comments, literals }) {
+export function kotlinFunctionEnd(text, start, { pairs, comments, literals, end }) {
   const commentEnds = new Map(comments);
   let last = start - 1; // 最後の字句の位置
   let expression = -1; // `=` の位置
   let newline = false;
   for (let i = start; i < text.length; i += 1) {
+    if (i >= end) return -1; // 字句の読み取りが止まった所より後は、読めない
     const char = text[i];
     if (commentEnds.has(i)) {
       i = commentEnds.get(i) - 1;
@@ -458,7 +459,7 @@ export function lexBash(text) {
   /** 引用符・`\`・`$` のどれかから始まる部分か、1 文字を読む。inString は、二重引用符の中の `${…}` */
   const piece = (inString = false) => {
     const char = text[i];
-    if (char === "\\") i += 2;
+    if (char === "\\") i += text.startsWith("\r\n", i + 1) ? 3 : 2;
     else if (char === '"' || char === "`") quoted(char, true);
     else if (char === "'" && !inString) quoted(char, false);
     else if (char === "$") dollar(inString);
@@ -529,8 +530,8 @@ export function lexBash(text) {
         first = true;
       } else if (/\s/.test(char)) {
         i += 1;
-      } else if (text.startsWith("\\\n", i)) {
-        i += 2; // 行の継続は、空白と同じ
+      } else if (text.startsWith("\\\n", i) || text.startsWith("\\\r\n", i)) {
+        i += text[i + 1] === "\r" ? 3 : 2; // 行の継続は、空白と同じ
       } else if (char === "#") {
         i = lineComment(i);
       } else if (text.startsWith("((", i)) {

@@ -50,49 +50,105 @@ const bodyOf = (text, start, [nameStart, nameEnd], end, comments) =>
 
 // ---- Rust ----
 
+const RUST_FN = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\p{XID_Continue}+)/u;
+
+/**
+ * Rust の行ごとの、属性の読み取り。
+ * headOf(i) は、i 行目で終わる属性（複数の行にわたる属性と、行の先頭から並ぶ属性）を
+ * { start: 始まりの行, attributes: 属性の文, at: 属性の後の位置, rest: at から行の終わりまで } で返す。
+ */
+function rustLines(text) {
+  const { pairs } = lexRust(text);
+  const starts = lineStartsOf(text);
+  const lineEnd = (i) => (i + 1 < starts.length ? starts[i + 1] - 1 : text.length);
+  const attributeAt = /[ \t]*(#\[)/y;
+  // 複数の行にわたる属性を、閉じる行 → { open: 「#」の位置, close: 「]」の位置, start: 始まりの行 } にする
+  const multiline = new Map();
+  for (const [open, close] of pairs) {
+    if (text[open] !== "[" || text[open - 1] !== "#") continue;
+    const start = lineOf(starts, open) - 1;
+    const end = lineOf(starts, close) - 1;
+    if (start !== end && text.slice(starts[start], open - 1).trim() === "") multiline.set(end, { open: open - 1, close, start });
+  }
+
+  const headOf = (index) => {
+    const attributes = [];
+    let start = index;
+    let at = starts[index];
+    const closing = multiline.get(index);
+    if (closing) {
+      attributes.push(text.slice(closing.open, closing.close + 1));
+      start = closing.start;
+      at = closing.close + 1;
+    }
+    for (let found = matchAt(attributeAt, text, at); found; found = matchAt(attributeAt, text, at)) {
+      const open = found.index + found[0].length - 1;
+      const close = pairs.get(open);
+      if (close === undefined || close > lineEnd(index)) break;
+      attributes.push(text.slice(open - 1, close + 1));
+      at = close + 1;
+    }
+    return { start, attributes, at, rest: text.slice(at, lineEnd(index)) };
+  };
+
+  const lineAt = (i) => text.slice(starts[i], lineEnd(i)).trim();
+  return { starts, lineAt, headOf };
+}
+
 /**
  * `#[test]`・`#[tokio::test]` の付いた関数ごとに、直前に続くコメント（`//`・`///`）に書かれた ID を参照として返す。
  * `#[ignore]` 付きで数えるのは、専用のワークフローで実行するテストのファイル（設定の liveApi）の、決まった属性のものだけ。
  */
 function scanRust(text, file, { liveApi }) {
   const countedIgnore = liveApi && file === liveApi.testFile ? liveApi.ignoreAttribute : null;
-  const lines = text.split(/\r?\n/);
+  const { starts, lineAt, headOf } = rustLines(text);
   const tests = [];
-  lines.forEach((line, index) => {
-    const fn = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\p{XID_Continue}+)/u.exec(line);
-    if (!fn) return;
-    let isTest = false;
-    let ignored = false;
+  for (let index = 0; index < starts.length; index += 1) {
+    const head = headOf(index);
+    const fn = RUST_FN.exec(head.rest);
+    if (!fn) continue;
+    const attributes = [...head.attributes];
     const comment = [];
-    for (let i = index - 1; i >= 0; i -= 1) {
-      const above = lines[i].trim();
-      if (above.startsWith("#[")) {
-        if (/^#\[(?:tokio::)?test\b/.test(above)) isTest = true;
-        if (/^#\[ignore\b/.test(above) && above !== countedIgnore) ignored = true;
-      } else if (above.startsWith("//")) {
+    let first = head.start;
+    while (first > 0) {
+      const above = lineAt(first - 1);
+      if (above.startsWith("//")) {
         comment.unshift(above.replace(/^\/{2,}!?/, ""));
-      } else {
-        break;
+        first -= 1;
+        continue;
       }
+      const found = headOf(first - 1);
+      // 属性の後にコードがある行は、前の項目
+      if (found.attributes.length > 0 && !/^\s*(?:$|\/[/*])/.test(found.rest)) break;
+      if (found.attributes.length === 0 && !above.startsWith("#[")) break;
+      // 閉じていない所は読めないため、行の全体を属性の文にする
+      attributes.push(...(found.attributes.length > 0 ? found.attributes : [above]));
+      first = found.start;
     }
-    if (isTest && !ignored) tests.push({ name: fn[1], line: index + 1, ids: comment.flatMap(idsIn), comment });
-  });
+    const isTest = attributes.some((attribute) => /^#\[(?:tokio::)?test\b/.test(attribute));
+    let ignored = attributes.some((attribute) => /^#\[ignore\b/.test(attribute));
+    // 専用のワークフローの確認（checkLiveApiWorkflow）と同じく、行の全体が決まった属性のものだけを数える
+    for (let i = first; ignored && i < index; i += 1) if (lineAt(i) === countedIgnore) ignored = false;
+    if (!isTest || ignored) continue;
+    const nameEnd = head.at + fn[0].length;
+    tests.push({
+      name: fn[1],
+      line: index + 1,
+      ids: comment.flatMap(idsIn),
+      comment,
+      at: starts[first],
+      nameRange: [nameEnd - fn[1].length, nameEnd],
+    });
+  }
   return tests;
 }
 
 /** Rust のテストの本体（属性から関数の閉じかっこか `;` まで） */
 function rustBodies(tests, text) {
   const lexed = lexRust(text);
-  const starts = lineStartsOf(text);
-  const lineAt = (index) => text.slice(starts[index], starts[index + 1] ?? text.length).trim();
-  return tests.map(({ name, line }) => {
-    let first = line - 1;
-    while (first > 0 && /^(?:#\[|\/\/)/.test(lineAt(first - 1))) first -= 1;
-    const end = itemEnd(text, starts[line - 1], lexed);
-    if (end === -1) return null;
-    const keyword = /\bfn\s+/.exec(text.slice(starts[line - 1]));
-    const from = starts[line - 1] + keyword.index + keyword[0].length;
-    return bodyOf(text, starts[first], [from, from + name.length], end, lexed.comments);
+  return tests.map(({ at, nameRange }) => {
+    const end = itemEnd(text, nameRange[1], lexed);
+    return end === -1 ? null : bodyOf(text, at, nameRange, end, lexed.comments);
   });
 }
 
@@ -292,8 +348,11 @@ function kotlinBodies(tests, text) {
 
 // ---- bash ----
 
+/** `test_名前() {` か `function test_名前 {` の形の関数の行。「()」を省けるのは、function を付けたときだけ */
+const BASH_TEST = /^([ \t]*(?:(function)[ \t]+)?)(test_[^\s;|&()<>"'`\\$]+)(?:([ \t]*\([ \t]*\))\s*|\s+)\{/gm;
+
 /**
- * `test_名前() {` の形の関数ごとに、直前に続くコメントの行に書かれた ID を参照として返す。
+ * `test_名前() {` の形の関数（function を付けたものは「()」を省ける）ごとに、直前に続くコメントの行に書かれた ID を参照として返す。
  * ヒアドキュメントと文字列の中の、同じ形の行は数えない。
  */
 function scanBash(text) {
@@ -301,20 +360,22 @@ function scanBash(text) {
   const starts = lineStartsOf(text);
   const lines = text.split(/\r?\n/);
   const tests = [];
-  for (const match of text.matchAll(/^([ \t]*(?:function[ \t]+)?)(test_[^\s;|&()<>"'`\\$]+)[ \t]*\([ \t]*\)\s*\{/gm)) {
+  for (const match of text.matchAll(BASH_TEST)) {
+    const [, head, keyword, name, parens] = match;
+    if (!keyword && !parens) continue;
     const brace = match.index + match[0].length - 1;
     if (brace < end && !pairs.has(brace)) continue;
     const line = lineOf(starts, match.index);
     const comment = [];
     for (let i = line - 2; i >= 0 && /^\s*#(?!!)/.test(lines[i]); i -= 1) comment.unshift(lines[i].replace(/^\s*#+/, ""));
-    const nameStart = match.index + match[1].length;
+    const nameStart = match.index + head.length;
     tests.push({
-      name: match[2],
+      name,
       line,
       ids: comment.flatMap(idsIn),
       comment,
       at: match.index,
-      nameRange: [nameStart, nameStart + match[2].length],
+      nameRange: [nameStart, nameStart + name.length],
       brace,
     });
   }

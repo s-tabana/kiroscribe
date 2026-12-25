@@ -42,6 +42,70 @@ test("Rust: 日本語などの文字を含む関数名のテストを、名前�
   assert.equal(tests[0].body, "#[test]fn(){assert_eq!(count(),0);}");
 });
 
+test("Rust: 複数の行に書いた属性と、fn と同じ行に書いた属性のテストを読み、#[ignore] は数えない", () => {
+  const source = [
+    "// [NOTE-001]",
+    "#[test]",
+    "#[should_panic(",
+    '    expected = "空の一覧は ] を含まない"',
+    ")]",
+    "fn 上限を超えると止まる() {",
+    "    add();",
+    "}",
+    "// [NOTE-002]",
+    "#[tokio::test(",
+    '    flavor = "multi_thread",',
+    ")]",
+    "async fn 並べて保存する() {}",
+    "// [NOTE-003]",
+    "#[test] fn 同じ行() {}",
+    "fn 同じ行の次の補助() {}",
+    "// [NOTE-004]",
+    "#[tokio::test] #[allow(unused)] pub(crate) async fn 属性を並べる() {}",
+    "#[test] #[ignore] fn 同じ行で動かさない() {}",
+    "#[test]",
+    "#[ignore =",
+    '    "手で動かす"',
+    "]",
+    "fn 複数の行で動かさない() {}",
+    "// [NOTE-005]",
+    "#[cfg(",
+    "    unix",
+    ")] #[test] fn 閉じかっこの行に続ける() {}",
+    "const SAMPLE: &str = r#\"",
+    "#[test] fn 文字列の中() {}",
+    '\"#;',
+  ];
+  const tests = read("rust", source);
+  assert.deepEqual(summary(tests), [
+    "6 上限を超えると止まる NOTE-001",
+    "13 並べて保存する NOTE-002",
+    "15 同じ行 NOTE-003",
+    "18 属性を並べる NOTE-004",
+    "28 閉じかっこの行に続ける NOTE-005",
+  ]);
+  assert.deepEqual(
+    tests.map(({ body }) => body),
+    [
+      '#[test]#[should_panic(expected="空の一覧は]を含まない")]fn(){add();}',
+      '#[tokio::test(flavor="multi_thread",)]asyncfn(){}',
+      "#[test]fn(){}",
+      "#[tokio::test]#[allow(unused)]pub(crate)asyncfn(){}",
+      "#[cfg(unix)]#[test]fn(){}",
+    ],
+  );
+});
+
+test("Rust: 専用のワークフローで実行するテストは、決まった属性を 1 行で書いたものだけを数える", () => {
+  const { testFile, ignoreAttribute } = config.liveApi;
+  const tests = read(
+    "rust",
+    ["#[test]", ignoreAttribute, "fn own_line() {}", `#[test] ${ignoreAttribute} fn same_line() {}`, `#[test] ${ignoreAttribute}`, "fn shared_line() {}"],
+    testFile,
+  );
+  assert.deepEqual(summary(tests), ["3 own_line"]);
+});
+
 // ---- JavaScript・TypeScript ----
 
 test("Playwright・vitest: 組・準備・手順の宣言は数えず、テストの宣言だけを数える", () => {
@@ -249,6 +313,20 @@ test("Kotlin: 途中から読めないファイルでも、テストは数え、
   );
 });
 
+test("Kotlin: `= 式` の途中で読み取りが止まったテストは、本体を読めない扱いにする", () => {
+  for (const broken of ['= "閉じていない', '= check(1) + "閉じていない', "= listOf(1])", '=\n        /* 閉じていない']) {
+    const tests = read("kotlin", ["class CartTest {", "    @Test fun before() = check(1)", `    @Test fun broken() ${broken}`, "}"]);
+    assert.deepEqual(
+      tests.map(({ name, body }) => [name, body]),
+      [
+        ["before", "@Testfun()=check(1)"],
+        ["broken", null],
+      ],
+      broken,
+    );
+  }
+});
+
 // ---- bash ----
 
 test("bash: test_名前() { の形の関数と、直前のコメントの番号を読む", () => {
@@ -331,6 +409,55 @@ test("bash: 途中から読めないファイルでも、テストは数え、�
       ["test_c", null],
     ],
   );
+});
+
+test("bash: function を付けた形は () を省いても読み、function の無い形は () を求める", () => {
+  const tests = read("bash", [
+    "# [NOTE-001]",
+    "function test_braces_only {",
+    "  check 1",
+    "}",
+    "# [NOTE-002]",
+    "function test_波かっこは次の行",
+    "{",
+    "  check 2",
+    "}",
+    "test_without_keyword {",
+    "  check 3",
+    "}",
+  ]);
+  assert.deepEqual(summary(tests), ["2 test_braces_only NOTE-001", "6 test_波かっこは次の行 NOTE-002"]);
+  assert.deepEqual(
+    tests.map(({ body }) => body),
+    ["function{check1}", "function{check2}"],
+  );
+});
+
+test("bash: 改行が CRLF でも、行の継続とヒアドキュメントを含めて同じテストと本体になる", () => {
+  const lines = [
+    "# [NOTE-001]",
+    "test_continued() {",
+    "  echo \\",
+    "    { hi",
+    "  [ -d /x ] || \\",
+    "    { echo no; }",
+    "  echo a\\",
+    "{ b",
+    '  cat <<-EOF > "$file" \\',
+    "    | wc -l",
+    "}",
+    "\tEOF",
+    "}",
+    "# [NOTE-002]",
+    "function test_next {",
+    "  :",
+    "}",
+  ];
+  const pick = (tests) => tests.map(({ name, line, ids, comment, body }) => ({ name, line, ids, comment, body }));
+  const lf = pick(read("bash", lines));
+  assert.deepEqual(summary(lf), ["2 test_continued NOTE-001", "15 test_next NOTE-002"]);
+  assert.ok(lf.every(({ body }) => body !== null));
+  assert.deepEqual(pick(read("bash", [lines.join("\r\n")])), lf);
 });
 
 // ---- 設定から渡す読み取り ----
