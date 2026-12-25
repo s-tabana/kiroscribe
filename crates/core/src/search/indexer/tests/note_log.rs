@@ -58,7 +58,7 @@ impl Noting {
     }
 }
 
-/// `length` 回まで、索引への書き込みを失敗させる。実際に失敗させた回数が `failed` であることも確かめる。
+/// `action` の間の索引への書き込みをすべて失敗させ、失敗した回数が `failed` であることを確かめる。
 fn failing(fault: Fault, failed: usize, action: impl FnOnce()) {
     let plan = Plan::new(fault, 1, 100).run(action);
     assert_eq!(plan.failed.len(), failed, "{:?}", plan.failed);
@@ -112,6 +112,33 @@ fn a_note_that_keeps_failing_is_not_logged_again_after_other_writes() {
 
 // [IDX-128]
 #[test]
+fn a_failed_note_is_not_logged_again_when_it_is_saved_or_removed() {
+    let mut noting = Noting::new(vec![note_doc("a", "精算"), note_doc("b", "精算")]);
+    failing(Fault::Full, 1, || noting.worker.load_note("a", None));
+    noting.worker.load_note("b", None);
+    failing(Fault::Full, 1, || noting.worker.load_note("a", None));
+    noting.indexer.note_removed("a");
+    failing(Fault::Full, 1, || noting.worker.remove_note("a".into()));
+    assert_eq!(noting.logged(), [full("upsert")]);
+}
+
+// [IDX-129]
+#[test]
+fn a_note_skipped_by_a_lock_logs_its_first_write_failure() {
+    let mut noting = Noting::new(vec![note_doc("a", "精算"), note_doc("b", "精算")]);
+    failing(Fault::Locked, 1, || {
+        noting.worker.load_note("a", None);
+        noting.worker.load_note("b", None);
+    });
+    assert_eq!(noting.logged(), [busy("upsert")]);
+    // 再試行では a を書き込めて、b の書き込みがはじめて失敗する。
+    let plan = Plan::new(Fault::Full, 2, 100).run(|| noting.worker.retry_notes());
+    assert_eq!(plan.failed.len(), 1, "{:?}", plan.failed);
+    assert_eq!(noting.logged(), [busy("upsert"), full("upsert")]);
+}
+
+// [IDX-128]
+#[test]
 fn a_full_index_logs_only_the_first_of_the_note_failures() {
     let mut noting = Noting::new(vec![note_doc("a", "精算"), note_doc("b", "精算")]);
     failing(Fault::Full, 2, || {
@@ -148,7 +175,7 @@ fn a_note_removal_failure_is_logged_once() {
     assert_eq!(noting.logged().len(), 1);
 }
 
-// [IDX-128][LOG-077]
+// [IDX-128][IDX-129][LOG-077]
 #[test]
 fn a_note_index_clear_failure_is_logged_once() {
     let mut noting = Noting::new(Vec::new());
@@ -164,7 +191,32 @@ fn a_note_index_clear_failure_is_logged_once() {
     assert_eq!(noting.logged().len(), 2);
 }
 
-// [IDX-128]
+// [IDX-129]
+#[test]
+fn a_clear_that_keeps_failing_is_not_logged_again_after_other_writes() {
+    let mut noting = Noting::new(vec![note_doc("a", "精算")]);
+    let generation = noting.indexer.set_notes(true);
+    failing(Fault::Full, 1, || noting.worker.reset_notes(generation));
+    noting.worker.load_note("a", None);
+    failing(Fault::Full, 1, || noting.worker.retry_notes());
+    assert!(noting.worker.notes_clear_pending);
+    assert_eq!(noting.logged(), [full("remove")]);
+}
+
+// [IDX-129]
+#[test]
+fn clearing_the_note_index_forgets_the_notes_that_failed() {
+    let mut noting = Noting::new(vec![note_doc("a", "精算")]);
+    failing(Fault::Full, 1, || noting.worker.load_note("a", None));
+    for on in [false, true] {
+        let generation = noting.indexer.set_notes(on);
+        noting.worker.reset_notes(generation);
+    }
+    failing(Fault::Full, 1, || noting.worker.load_note("a", None));
+    assert_eq!(noting.logged(), [full("upsert"), full("upsert")]);
+}
+
+// [IDX-129]
 #[test]
 fn notes_skipped_while_the_index_cannot_open_log_their_first_write_failure() {
     let mut noting = Noting::new(vec![note_doc("a", "精算")]);
@@ -180,7 +232,7 @@ fn notes_skipped_while_the_index_cannot_open_log_their_first_write_failure() {
     assert_eq!(noting.logged(), [full("upsert")]);
 }
 
-// [IDX-128]
+// [IDX-129]
 #[test]
 fn erasing_the_index_forgets_the_notes_that_failed() {
     let mut noting = Noting::new(vec![note_doc("a", "精算"), note_doc("b", "精算")]);
