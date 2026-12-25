@@ -25,7 +25,7 @@ use kiroscribe_core::mic_store::{CaptureReport, ChangedMic, MicConsent, MicStore
 use kiroscribe_core::notes::{Note, NotePatch};
 use kiroscribe_core::secrets::require_transcription_api_key;
 use kiroscribe_core::settings::Settings;
-use kiroscribe_core::slack_log::{self, SlackMode, SlackWatcher};
+use kiroscribe_core::slack_log::{self, SlackMode, SlackUpdate, SlackWatcher};
 use kiroscribe_core::time::Moment;
 use serde_json::Value;
 use tauri::{Emitter, Manager};
@@ -866,27 +866,7 @@ pub(crate) fn poll_once(app: &AppHandle, detector: &mut Detector, now: Moment) {
                 tracker.slack_capture_active_live(capture, now),
                 Moment::now,
             );
-            if let Some(reason) = update.switched_to_microphone {
-                crate::debug::record(
-                    app,
-                    LogEvent::MeetingSlackSwitched {
-                        mode: SlackMode::Microphone,
-                        reason: Some(reason),
-                    },
-                );
-            }
-            if update.returned_to_log {
-                crate::debug::record(
-                    app,
-                    LogEvent::MeetingSlackSwitched {
-                        mode: SlackMode::Log,
-                        reason: None,
-                    },
-                );
-            }
-            if let Some(location) = update.switched_log_location {
-                crate::debug::record(app, LogEvent::MeetingSlackLogSwitched { location });
-            }
+            record_slack_update(app, &update);
             observation.slack = Some(update.view);
             let running = list_running_processes();
             let browser = browser_signals.poll(now.wall_ms, &running);
@@ -956,6 +936,31 @@ pub(crate) fn poll_once(app: &AppHandle, detector: &mut Detector, now: Moment) {
         submit(app, event);
     }
     expire_pending_confirm_queued(app, now);
+}
+
+/// Slack の判定方法の切り替えと理由、判定の様子に出すログの場所の変更を、デバッグ用のログに書く。
+pub(crate) fn record_slack_update(app: &AppHandle, update: &SlackUpdate) {
+    if let Some(reason) = update.switched_to_microphone {
+        crate::debug::record(
+            app,
+            LogEvent::MeetingSlackSwitched {
+                mode: SlackMode::Microphone,
+                reason: Some(reason),
+            },
+        );
+    }
+    if update.returned_to_log {
+        crate::debug::record(
+            app,
+            LogEvent::MeetingSlackSwitched {
+                mode: SlackMode::Log,
+                reason: None,
+            },
+        );
+    }
+    if let Some(location) = update.switched_log_location {
+        crate::debug::record(app, LogEvent::MeetingSlackLogSwitched { location });
+    }
 }
 
 /// 実際に調べた様子を、設定の画面へ出す。
