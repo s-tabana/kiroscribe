@@ -115,14 +115,14 @@ struct NotStarted {
 
 impl LogHistory {
     fn readable(&self, restarted_elapsed: Option<i64>) -> bool {
-        // MTG-050。最後が退出で状態もなければ参加者を特定できない。
+        // MTG-228。最後が退出で状態もなければ参加者を特定できない。
         // 未参加の状態を読めるログの参加の行は、状態が読めない場合と違い、候補にしない。
         self.join.is_some_and(|age| age < 2)
             && (!self.peer_left || self.has_state())
             && !self.ended_by_state(restarted_elapsed)
     }
 
-    // MTG-050。Slack の起動時刻以前（同時刻を含む）の状態は未取得とする。
+    // MTG-215。Slack の起動時刻以前（同時刻を含む）の状態は未取得とする。
     fn ended_by_state(&self, restarted_elapsed: Option<i64>) -> bool {
         self.not_started.is_some_and(|state| {
             state.age < 2 && restarted_elapsed.is_none_or(|at| state.elapsed > at)
@@ -213,7 +213,7 @@ impl Model {
             Wait,
             Wait,
         ];
-        // MTG-050。共有ログで参加し、専用ログで退出する順序も重点的に試す。
+        // MTG-270。共有ログで参加し、専用ログで退出する順序も重点的に試す。
         if s.joined && s.joined_in_gap {
             if s.hidden() {
                 choices.extend([Restore, Restore]);
@@ -230,7 +230,7 @@ impl Model {
         self.hidden_since.is_some()
     }
 
-    // MTG-050。時計が戻った結果、ディスク上の時刻順が逆転した状態で Kiroscribe を起動し直すと、
+    // MTG-294。時計が戻った結果、ディスク上の時刻順が逆転した状態で Kiroscribe を起動し直すと、
     // 再起動後の監視は過去の時計変更を知らないため、参加中・退出済み・再起動前の参加を区別できない。
     fn disk_order_inverted(&self) -> bool {
         let inverted = |log: &LogHistory, other: &LogHistory| {
@@ -324,7 +324,7 @@ impl Model {
         if !capture {
             return true;
         }
-        // MTG-050。状態のない他者の参加と有効な録音セッションは区別できない。
+        // MTG-229。状態のない他者の参加と有効な録音セッションは区別できない。
         if self.peer_only && self.joined_in_gap && self.hidden() {
             return false;
         }
@@ -357,7 +357,7 @@ impl ReferenceStateMachine for Model {
             && s.shared.readable(s.restarted_elapsed)
             && s.shared.has_state()
             && !s.shared.peer_left;
-        // MTG-050。古い共有参加が残る間は、4秒連続のマイク使用で開始が確定するため、
+        // MTG-290。古い共有参加が残る間は、4秒連続のマイク使用で開始が確定するため、
         // 確定に達する連続確認だけを除外し、4秒未満の確認は生成する。
         let confirms_stale_mic = stale_shared
             && s.candidate_since
@@ -367,7 +367,7 @@ impl ReferenceStateMachine for Model {
             Hide => !s.hidden(),
             // MTG-090・MTG-125。以前の消失中の共有参加を再検索している場合を除く。
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
-            // MTG-090・MTG-050・MTG-125。再検索中は単発のマイク確認を行う。
+            // MTG-090・MTG-290・MTG-125。再検索中は単発のマイク確認を行う。
             // 古い共有参加が残る場合は4秒未満の連続確認を許す。
             TestMic => {
                 !s.joined
@@ -384,7 +384,7 @@ impl ReferenceStateMachine for Model {
             Join | RestoreAndJoin | JoinAndRotate => {
                 !s.joined && (!matches!(op, RestoreAndJoin) || s.hidden())
             }
-            // MTG-050。時計の戻り後にディスク上の時刻順が逆転した状態での再起動は、
+            // MTG-294。時計の戻り後にディスク上の時刻順が逆転した状態での再起動は、
             // 再起動後の監視が過去の時計変更を知らないため除外する。
             RestartKiroscribe => !s.disk_order_inverted(),
             SilentRestart | Back(_) | Forward | PeerJoinWithoutState | RestartSlack | PeerJoin
@@ -521,7 +521,7 @@ impl ReferenceStateMachine for Model {
                     s.readable_since = None;
                 }
             }
-            // MTG-050。状態が未取得で確定前に退出の行を読むと、本人を区別できない。
+            // MTG-224。状態が未取得で確定前に退出の行を読むと、本人を区別できない。
             PeerLeave => {
                 record.peer_left = true;
                 if (s.unknown_state || (hidden && s.search_started.is_some()))
@@ -534,12 +534,12 @@ impl ReferenceStateMachine for Model {
                 record.join = Some(0);
                 record.peer_left = false;
                 record.disk_join_wall = Some(at);
-                // MTG-050。短い消失中は状態の行がないと共有期間にならない。
+                // MTG-248。短い消失中は状態の行がないと共有期間にならない。
                 if !hidden && !record.ended_by_state(s.restarted_elapsed) {
                     s.readable_since.get_or_insert(s.elapsed);
                 }
             }
-            // MTG-050。本人が未参加でも、追記先のログに参加と状態が残っていれば、
+            // MTG-217。本人が未参加でも、追記先のログに参加と状態が残っていれば、
             // 他者の参加が最後の退出より後の行になる。
             PeerJoinWithoutState if record.join.is_some() && record.has_state() => {
                 record.peer_left = false;
@@ -572,7 +572,7 @@ impl ReferenceStateMachine for Model {
             RestartKiroscribe => {
                 s.restarted_in_gap = hidden.then_some(s.elapsed);
                 if s.joined {
-                    // MTG-050。起動時刻と同じ状態は、ディスクから再取得できない。
+                    // MTG-215。起動時刻と同じ状態は、ディスクから再取得できない。
                     for log in [&mut s.store, &mut s.shared] {
                         if log.disk_started_wall <= s.restarted_at {
                             log.started = None;
@@ -584,7 +584,7 @@ impl ReferenceStateMachine for Model {
                             log.not_started = None;
                         }
                     }
-                    // MTG-050・051。初回に共有期間が分からないときは専用ログを使う。
+                    // MTG-255・MTG-096。初回に共有期間が分からないときは専用ログを使う。
                     let log = if hidden { &s.shared } else { &s.store };
                     s.unknown_state = !log.has_state();
                     s.readable_since = log.readable(s.restarted_elapsed).then_some(s.elapsed);
@@ -966,7 +966,7 @@ fn restore_at_the_end_of_the_missing_log_grace_keeps_the_deadline() {
     assert_eq!(states[13].search_started, None);
 }
 
-// MTG-007・MTG-050。未参加の状態が残る共有ログの他者の参加は再開の起点にせず、
+// MTG-007・MTG-219。未参加の状態が残る共有ログの他者の参加は再開の起点にせず、
 // 本人の参加を確かめた回から 4 秒で録音の再開を求める。
 #[test]
 fn peer_join_after_explicit_end_does_not_start_the_confirmation() {
@@ -1000,7 +1000,7 @@ fn peer_without_state_or_capture() {
     replay_generated(&[PeerJoinWithoutState]);
 }
 
-// MTG-084・MTG-050。Slack 起動後に時計が戻っても、その後の参加は単調時計で起動後と判定し録音が始まる。
+// MTG-084・MTG-230。Slack 起動後に時計が戻っても、その後の参加は単調時計で起動後と判定し録音が始まる。
 #[test]
 fn join_at_slack_start_boundary() {
     for rollback in [3_001, 3_000] {
@@ -1017,7 +1017,7 @@ fn join_at_slack_start_boundary() {
     }
 }
 
-// MTG-050。時計の戻りが無い単一の区間では、起動と同時の参加は無効で、1ミリ秒後なら録音が始まる。
+// MTG-214・MTG-231。時計の戻りが無い単一の区間では、起動と同時の参加は無効で、1ミリ秒後なら録音が始まる。
 #[test]
 fn join_at_slack_start_boundary_without_rollback() {
     for (offset_ms, expected) in [(0i64, false), (1, true)] {
@@ -1092,7 +1092,7 @@ fn join_at_slack_start_boundary_without_rollback() {
     }
 }
 
-// MTG-084・MTG-050。Slack 起動後の参加中に時計が30秒戻り他者が参加しても、録音が途切れない。
+// MTG-084・MTG-230。Slack 起動後の参加中に時計が30秒戻り他者が参加しても、録音が途切れない。
 #[test]
 fn peer_join_after_restart_and_rollback_keeps_recording() {
     replay_generated(&[RestartSlack, Join, Wait, Wait, Back(30_000), PeerJoin]);
@@ -2213,7 +2213,7 @@ fn restore_and_retest_mic_with_stale_shared_join() {
     ]);
 }
 
-// MTG-050。他者の退出の後に状態の行の無い参加が追記されたら、古い共有参加はマイクの確認から
+// MTG-290。他者の退出の後に状態の行の無い参加が追記されたら、古い共有参加はマイクの確認から
 // 4秒で開始が確定する。
 #[test]
 fn peer_join_without_state_after_peer_leave_confirms_stale_shared_join() {
@@ -2249,7 +2249,7 @@ fn retest_mic_after_peer_join_without_state_following_peer_leave() {
     ]);
 }
 
-// MTG-050。専用ログに他者の退出と状態の行の無い他者の参加が残る場合は、
+// MTG-292。専用ログに他者の退出と状態の行の無い他者の参加が残る場合は、
 // 復帰直後のマイクの確認から4秒で開始が確定する。
 #[test]
 fn restored_store_log_with_peer_join_after_peer_leave_confirms_from_mic_test() {

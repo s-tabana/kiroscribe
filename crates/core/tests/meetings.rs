@@ -441,7 +441,7 @@ fn candidate(
 }
 
 /// 信号の源ごとに候補を作り、優先で選んだサービスに開始の確定を当てる。
-// [MTG-040][MTG-081][MTG-082][MTG-050]
+// [MTG-040][MTG-081][MTG-082][MTG-214]
 #[test]
 fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     let both = on_site(
