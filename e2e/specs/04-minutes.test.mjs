@@ -66,7 +66,7 @@ test("[MIN-004][MIN-006][NOTE-019] ［議事録を作成］で、議事録がス
   assert.equal(ctx.server.messages.length, 1, "保存済みの議事録を表示するだけで、API は呼ばない");
 });
 
-test("[MIN-005] 議事録の作成は途中で中止でき、中止したものは保存されない", async (ctx) => {
+test("[MIN-005][MIN-022] 議事録の作成は途中で中止でき、中止したものは保存されない", async (ctx) => {
   const gate = createGate();
   // 前半を送ったあと、AI から何も届かない状態にする（中止は、次のデータを待たずに効く）
   ctx.server.anthropic.reply = () => ({ chunks: ["# 途中のタイトル\n\n", "書きかけの議事録"], hold: gate.promise, silent: true });

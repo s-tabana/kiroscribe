@@ -239,7 +239,7 @@ Kiroscribe の振る舞いは、[仕様一覧](spec/README.md)（`docs/spec/`。
 **テストに仕様の ID を書いて、項目に結び付けます。** 書き方は 1 つだけで、角かっこに入れた ID です。1 つのテストが複数の項目を確かめるときは、続けて書きます。
 
 ```rust
-// [NOTE-004][NOTE-007]
+// [NOTE-004][NOTE-021]
 #[test]
 fn list_notes_newest_first_with_preview() { /* … */ }
 ```

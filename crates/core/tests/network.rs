@@ -73,7 +73,7 @@ async fn stream(client: &ClaudeClient) -> Result<String> {
 
 // ---- 打ち切りと、通信に失敗したときの文 ----
 
-// [TRN-015][MIN-014][HLP-003]
+// [TRN-015][MIN-027][HLP-003]
 #[test]
 fn request_timeouts_are_the_documented_values() {
     assert_eq!(
