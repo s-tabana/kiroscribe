@@ -48,7 +48,7 @@ const ID = /[A-Z]{3,4}-\d{3}/g;
 
 // ---- 前と後のファイル ----
 
-function git(root, args, input) {
+export function git(root, args, input) {
   try {
     return execFileSync("git", ["-C", root, "-c", "core.quotepath=false", ...args], {
       input,
@@ -63,7 +63,7 @@ function git(root, args, input) {
 const names = (output) => output.toString("utf8").split("\0").filter(Boolean);
 
 /** コミットの中のファイルを、まとめて読む。返すのは パス → 中身 */
-function readBlobs(root, rev, paths) {
+export function readBlobs(root, rev, paths) {
   const output = git(root, ["cat-file", "--batch"], paths.map((path) => `${rev}:${path}\n`).join(""));
   const blobs = new Map();
   let at = 0;
@@ -81,14 +81,18 @@ function readBlobs(root, rev, paths) {
 
 const isSpecFile = (file, { specDir }) => dirname(file) === specDir && file.endsWith(".md") && basename(file) !== "README.md";
 
-/** 仕様一覧・テスト（本体を含む）・2 つの一覧を読む。一覧のファイルが無ければ null */
-function readState(files, read, config) {
+/** 仕様一覧だけを読む */
+function specState(files, read, config) {
   const specFiles = files.filter((file) => isSpecFile(file, config)).sort();
   const parsed = specFiles.map((file) => parseSpecFile(file, read(file), config));
+  return { parsed, items: collectSpec(parsed).items };
+}
+
+/** 仕様一覧・テスト（本体を含む）・2 つの一覧を読む。一覧のファイルが無ければ null */
+function readState(files, read, config) {
   const list = (file, parse) => (files.includes(file) ? parse(read(file), config).entries : null);
   return {
-    parsed,
-    items: collectSpec(parsed).items,
+    ...specState(files, read, config),
     tests: scanTestFiles([...files].sort(), read, { bodies: true, config }),
     longItems: list(config.longItemsFile, parseLongItems),
     untested: list(config.untestedFile, parseUntested),
@@ -101,6 +105,13 @@ function stateAt(root, rev, config) {
   const needed = files.filter((file) => isSpecFile(file, config) || testReader(file, config) || lists.includes(file));
   const blobs = readBlobs(root, rev, needed);
   return readState(files, (file) => blobs.get(file), config);
+}
+
+/** コミットの時点の仕様一覧と、もう 1 つのファイルの中身を読む。ファイルが無ければ、text は null */
+export function specAt(root, rev, file, config) {
+  const files = names(git(root, ["ls-tree", "-r", "-z", "--name-only", rev])).filter((path) => path === file || isSpecFile(path, config));
+  const blobs = readBlobs(root, rev, files);
+  return { ...specState(files, (path) => blobs.get(path), config), text: blobs.get(file) ?? null };
 }
 
 function workingState(root, config) {
@@ -148,7 +159,7 @@ const ID_ONLY_PARENS = new RegExp(String.raw`[（(]\s*(${ID_LIST})\s*[）)]`, "g
 const unifyIds = (list) => list.replace(/[[\]\s]/g, "").replace(/[、,]/g, "・").replace(/～/g, "〜");
 
 /** 文を比べる形にする。text は空白・番号の表記の違いと番号だけのかっこを除いた文、refs は除いたかっこの中の番号 */
-function shape(sentence) {
+export function shape(sentence) {
   const refs = [];
   const text = sentence
     .replace(ID_ONLY_PARENS, (_, list) => {
@@ -252,13 +263,19 @@ const inPool = (pool, sentence) => {
 };
 
 /** 前の仕様にある文の形（行の全体と、「。」で区切った文の両方） */
-function sentencePool(state) {
+export function sentencePool(state) {
   const all = [
     ...[...state.items.values()].flatMap((item) => units(itemLines(item))),
     ...state.parsed.flatMap((file) => units([...file.prose, ...file.outside])),
   ];
   return poolOf(all.flatMap(({ text }) => [text, ...splitSentences(text).sentences]));
 }
+
+/** 項目の文のうち、前の仕様のどこにも無いもの。pool は sentencePool の戻り値 */
+export const freshSentences = (item, pool) =>
+  units(itemLines(item))
+    .flatMap(({ text }) => splitSentences(text).sentences)
+    .filter((sentence) => !inPool(pool, sentence));
 
 // ---- 比べる ----
 
@@ -399,9 +416,7 @@ export function listProblems(before, after, { longItemsFile, untestedFile } = lo
         }
         continue;
       }
-      const fresh = units(itemLines(item))
-        .flatMap(({ text }) => splitSentences(text).sentences)
-        .filter((sentence) => !inPool(pool, sentence));
+      const fresh = freshSentences(item, pool);
       if (fresh.length > 0) {
         problems.push(
           `${untestedFile}:${line} ${id} の文「${fresh[0].slice(0, 60)}」（${item.file}:${item.line}）は、変更前の仕様にありません。` +

@@ -8,6 +8,7 @@ import { dirname, join, posix } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkRepository, formatSummary, parsePending, parseUntested, scanTests } from "./check-spec-coverage.mjs";
+import { checkDevices } from "./device-checks.mjs";
 import { completeConfig, loadConfig } from "./lib/spec-settings.mjs";
 import { compareRepository, renderDiff } from "./spec-diff.mjs";
 import { readReport, renderHtml } from "./spec-report.mjs";
@@ -46,6 +47,14 @@ const CONFIG = {
     answer: { kinds: ["回答"], areas: ["answer"], label: "AI の回答の確認", place: "app/answer/" },
   },
   checklistKind: "目視",
+  deviceCheck: {
+    recordFile: "app/device.csv",
+    heading: /^手順 \d+: (.+)$/,
+    specs: /^確かめる番号は (.+)$/,
+    versionTag: /^app-(\d+\.\d+)$/,
+    versionFile: "app/build.gradle.kts",
+    version: /versionName = "([^"]+)"/,
+  },
   testRoots: [
     { dir: "app/unit", area: "unit", readers: [[/\.kt$/, "kotlin"], [/\.sh$/, "bash"]] },
     { dir: "app/device", area: "device", readers: [[/\.kt$/, "kotlin"]] },
@@ -75,7 +84,9 @@ const FILES = {
     "- **CART-003** ［回答］ 品物を提案する。",
     "- **CART-004** ［目視］ 紙に印刷する。",
   ),
-  "app/device.md": lines("# 手順", "", "## 印刷", "", "対応: CART-004"),
+  "app/device.md": lines("# 手順", "", "## 手順 1: 印刷", "", "印刷する。", "", "確かめる番号は CART-004"),
+  "app/device.csv": lines("手順,版,日付,結果"),
+  "app/build.gradle.kts": lines("android {", '    versionName = "1.1"', "}"),
   "app/unit/CartTest.kt": lines("class CartTest {", "    // [CART-001] 品物を足せる。", "    @Test fun add() {}", "}"),
   "app/unit/open.sh": lines("# [CART-002]", "test_open() {", "  :", "}"),
   "app/device/OpenTest.kt": lines("class OpenTest {", "    // [CART-002]", "    @Test fun open() {}", "}"),
@@ -149,6 +160,13 @@ test("このリポジトリの設定の種類と区分は、仕様一覧の「�
 
 // ---- 省ける設定 ----
 
+test("実機で試した記録の設定（deviceCheck）を省くと、手動の番号は手順の文書のどこかにあればよく、一覧は設定が要ることを知らせる", () => {
+  const anywhere = { ...FILES, "app/device.md": lines("# 手順", "", "## 印刷", "", "印刷する（CART-004）。") };
+  assert.deepEqual(checkRepository({ root: makeDir(anywhere), config: completeConfig(without("deviceCheck")) }).problems, []);
+  assert.match(checkRepository({ root: makeDir(anywhere), config }).problems.join(), /^CART-004［目視］が、実機チェックリスト（app\/device\.md）のどの手順の「対応」の行にもありません/);
+  assert.throws(() => checkDevices({ root: makeDir(FILES), config: completeConfig(without("deviceCheck")) }), /設定に deviceCheck がありません/);
+});
+
 test("専用のワークフローの設定（liveApi）を省くと、ワークフローを調べず、#[ignore] のテストをどれも数えない", () => {
   const rust = { ...CONFIG, testRoots: [...CONFIG.testRoots, { dir: "app/core", area: "unit", readers: [[/\.rs$/, "rust"]] }] };
   const root = makeDir({ ...FILES, "app/core/live.rs": lines("// [CART-001]", "#[test]", '#[ignore = "live"]', "fn live() {}") });
@@ -207,6 +225,7 @@ test("設定の誤りは、項目の名前を添えてまとめて知らせる",
     [{ ...CONFIG, skipDirs: ["app/build"] }, /skipDirs の形が違います（フォルダの名前の配列（パスは書けない））/],
     [{ ...CONFIG, uncheckedHeadBranches: ["bundle"] }, /uncheckedHeadBranches の形が違います（正規表現の配列）/],
     [without("checklistFile"), /checklistFile も書いてください/],
+    [without("checklistKind", "checklistFile"), /（1 件）\n- deviceCheck を書くときは、checklistKind と checklistFile も書いてください/],
     [{ ...CONFIG, unverifiedKind: "部品" }, /種類「部品」が 2 回書かれています/],
     [{ ...CONFIG, testGroups: { unit: { kinds: ["部品"], areas: ["web"], label: "テスト" } } }, /testGroups の unit の層 web は、areas にありません/],
     [{ ...CONFIG, testGroups: { unit: { within: "none", areas: ["unit"], label: "テスト" } } }, /testGroups の unit には、kinds（種類の配列）か、within/],
@@ -227,6 +246,8 @@ test("リポジトリからのパスを書く項目は、どれも同じ形を�
     checklistFile: (path) => ({ checklistFile: path }),
     productDirs: (path) => ({ productDirs: ["app/main", path] }),
     sampleTestFiles: (path) => ({ sampleTestFiles: [path] }),
+    "deviceCheck の recordFile": (path) => ({ deviceCheck: { ...CONFIG.deviceCheck, recordFile: path } }),
+    "deviceCheck の versionFile": (path) => ({ deviceCheck: { ...CONFIG.deviceCheck, versionFile: path } }),
     "liveApi の testFile": (path) => ({ liveApi: { ...liveApi, testFile: path } }),
     "liveApi の workflow": (path) => ({ liveApi: { ...liveApi, workflow: path } }),
     "の dir": (path) => ({ testRoots: [{ ...CONFIG.testRoots[0], dir: path }] }),
@@ -254,7 +275,7 @@ test("testGroups の区分の値がオブジェクトでないときは、区分
   }
 });
 
-test("testRoots・liveApi の中の値の型が違うときも、項目の名前を添えて知らせる", () => {
+test("testRoots・liveApi・deviceCheck の中の値の型が違うときも、項目の名前を添えて知らせる", () => {
   const root = CONFIG.testRoots[0];
   const cases = [
     [{ testRoots: [null] }, /testRoots の形が違います/],
@@ -264,6 +285,12 @@ test("testRoots・liveApi の中の値の型が違うときも、項目の名前
     [{ testRoots: [{ ...root, readers: [[/x/]] }] }, /の読み取り方 undefined はありません/],
     [{ liveApi: "live.yml" }, /liveApi の形が違います/],
     [{ liveApi: { testFile: null, workflow: 1, ignoreAttribute: [], testTarget: {} } }, /liveApi の形が違います/],
+    [{ deviceCheck: "app/device.csv" }, /deviceCheck の形が違います/],
+    [{ deviceCheck: { ...CONFIG.deviceCheck, recordFile: undefined } }, /deviceCheck の形が違います/],
+    ...["heading", "specs", "versionTag", "version"].flatMap((key) =>
+      // 文字列、かっこ（キャプチャ）の無い形、読むたびに始める位置が変わるフラグは使えない
+      ["(.+)", /.+/, /(?:.+)/, /(.+)/g, /(.+)/y].map((value) => [{ deviceCheck: { ...CONFIG.deviceCheck, [key]: value } }, /deviceCheck の形が違います/]),
+    ),
   ];
   for (const [change, expected] of cases) assert.throws(() => completeConfig({ ...CONFIG, ...change }), { name: "Error", message: expected });
 });
@@ -296,7 +323,7 @@ function copiedRepo(extra) {
   return root;
 }
 
-test("一覧のファイルだけを写せば、設定ファイルを引数で渡して、3 つのスクリプトが動く", () => {
+test("一覧のファイルだけを写せば、設定ファイルを引数で渡して、4 つのスクリプトが動く", () => {
   const root = copiedRepo({ "ci/spec.config.mjs": configSource(CONFIG) });
   const config = ["--config", "ci/spec.config.mjs"];
   const check = run("ci/spec/check-spec-coverage.mjs", ["--strict", ...config], root);
@@ -307,6 +334,9 @@ test("一覧のファイルだけを写せば、設定ファイルを引数で�
   assert.match(diff.stdout, /足した番号は 0 件/);
   const report = run("ci/spec/spec-report.mjs", ["--out", "report.html", ...config], root);
   assert.equal(report.status, 0, report.stderr);
+  const devices = run("ci/spec/device-checks.mjs", config, root);
+  assert.equal(devices.status, 0, devices.stderr);
+  assert.match(devices.stdout, /\n\| 手順 1: 印刷 \| 一度も試していない \| なし \| CART-004 \|\n/);
 
   // 設定ファイルが無ければ、理由を出して失敗にする
   const missing = run("ci/spec/check-spec-coverage.mjs", [], root);
@@ -319,13 +349,13 @@ test("一覧のファイルだけを写せば、設定ファイルを引数で�
 
 test("--config を省くと、スクリプトの隣の lib/spec-config.mjs を使う", () => {
   const root = copiedRepo({ "ci/spec/lib/spec-config.mjs": configSource(CONFIG) });
-  for (const [script, ...args] of [["check-spec-coverage.mjs"], ["spec-diff.mjs", "--base", "HEAD"], ["spec-report.mjs", "--out", "report.html"]]) {
+  for (const [script, ...args] of [["check-spec-coverage.mjs"], ["spec-diff.mjs", "--base", "HEAD"], ["spec-report.mjs", "--out", "report.html"], ["device-checks.mjs"]]) {
     const result = run(`ci/spec/${script}`, args, root);
     assert.equal(result.status, 0, result.stderr);
   }
 });
 
-test("写す一覧は、3 つのスクリプトが読み込むファイルと同じで、Node.js の標準の部品のほかを使わない", () => {
+test("写す一覧は、4 つのスクリプトが読み込むファイルと同じで、Node.js の標準の部品のほかを使わない", () => {
   const found = new Set();
   const visit = (file) => {
     if (found.has(file)) return;
@@ -336,7 +366,7 @@ test("写す一覧は、3 つのスクリプトが読み込むファイルと同
       else assert.match(name, /^node:/, `${file} の ${name}`);
     }
   };
-  for (const file of ["check-spec-coverage.mjs", "spec-diff.mjs", "spec-report.mjs"]) visit(file);
+  for (const file of ["check-spec-coverage.mjs", "spec-diff.mjs", "spec-report.mjs", "device-checks.mjs"]) visit(file);
   assert.deepEqual([...found].sort(), fileList().sort());
 });
 
@@ -357,4 +387,22 @@ test("変更の前と後の比較も、設定で決めた場所・種類・読�
   const markdown = renderDiff(diff, base, notes, config);
   assert.match(markdown, /- テスト: `app\/unit\/CartTest\.kt:3`/);
   assert.match(markdown, /- テスト: ありません（目視。実機チェックリストで確かめる項目）/);
+});
+
+test("実機で試した記録の一覧も、設定で決めた手順の見出し・「対応」の行・版のタグ・版の番号の形を使う", () => {
+  const root = copiedRepo({ "app/device.csv": lines("手順,版,日付,結果", "手順 1: 印刷,1.0,2026-12-01,合格") });
+  const git = (...args) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+  const entry = () => {
+    const { problems, entries } = checkDevices({ root, config });
+    assert.deepEqual(problems, []);
+    return entries.map(({ procedure, stepsChanged, changedIds }) => [procedure.name, stepsChanged, changedIds]);
+  };
+  assert.match(checkDevices({ root, config }).problems.join(), /^app\/device\.csv:2 版「1\.0」のタグがありません/);
+  git("tag", "v1.0");
+  assert.equal(checkDevices({ root, config }).problems.length, 1);
+  git("tag", "app-1.0");
+  assert.deepEqual(entry(), [["印刷", false, []]]);
+  writeFileSync(join(root, "app/spec/cart.md"), FILES["app/spec/cart.md"].replace("紙に印刷する。", "紙に 2 部印刷する。"));
+  writeFileSync(join(root, "app/device.md"), FILES["app/device.md"].replace("印刷する。", "2 部印刷する。"));
+  assert.deepEqual(entry(), [["印刷", true, ["CART-004"]]]);
 });

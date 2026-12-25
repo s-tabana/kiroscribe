@@ -16,6 +16,8 @@ const isText = (value) => typeof value === "string" && value !== "";
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const isList = (check) => (value) => Array.isArray(value) && value.every(check);
 const isPattern = (value) => value instanceof RegExp;
+/** 1 つめのかっこ（キャプチャ）の中を読む正規表現。g と y のフラグは、読むたびに始める位置が変わるため使えない */
+const isCapture = (value) => isPattern(value) && !/[gy]/.test(value.flags) && new RegExp(`${value.source}|`, value.flags).exec("").length > 1;
 /** リポジトリのルートからのパスの形。先頭と末尾の「/」、「\\」、空の要素、「.」と「..」の要素は書けない */
 const isRepoPath = (value) =>
   isText(value) && !value.includes("\\") && value.split("/").every((part) => !["", ".", ".."].includes(part));
@@ -28,6 +30,7 @@ function pathsOf(config) {
     ...files.map((name) => [name, config[name]]),
     ...["productDirs", "sampleTestFiles"].flatMap((name) => (config[name] ?? []).map((path) => [name, path])),
     ...["testFile", "workflow"].map((key) => [`liveApi の ${key}`, config.liveApi?.[key]]),
+    ...["recordFile", "versionFile"].map((key) => [`deviceCheck の ${key}`, config.deviceCheck?.[key]]),
   ].filter(([, value]) => value !== undefined);
 }
 
@@ -47,6 +50,14 @@ const FIELDS = {
   liveApi: [
     (value) => isObject(value) && ["testFile", "workflow", "ignoreAttribute", "testTarget"].every((key) => isText(value[key])),
     "{ testFile, workflow, ignoreAttribute, testTarget }",
+    null,
+  ],
+  deviceCheck: [
+    (value) =>
+      isObject(value) &&
+      ["recordFile", "versionFile"].every((key) => isText(value[key])) &&
+      ["heading", "specs", "versionTag", "version"].every((key) => isCapture(value[key])),
+    "{ recordFile, heading, specs, versionTag, versionFile, version }。heading・specs・versionTag・version は、かっこ（キャプチャ）のある、g と y のフラグの無い正規表現",
     null,
   ],
   testRoots: [isList(isObject), "[{ dir, area, readers }]"],
@@ -80,6 +91,7 @@ function configProblems(config) {
   };
   for (const [name, value] of pathsOf(config)) checkPath(name, value);
   if (config.checklistKind && !config.checklistFile) problems.push("checklistKind を書くときは、checklistFile も書いてください");
+  if (config.deviceCheck && !config.checklistKind) problems.push("deviceCheck を書くときは、checklistKind と checklistFile も書いてください");
   const isArea = (area) => Object.hasOwn(config.areas, area);
   const groups = Object.entries(config.testGroups);
   for (const [name, group] of groups) {

@@ -7,7 +7,8 @@
 // 確かめること:
 // - 仕様一覧の項目の行が「- **NOTE-001** ［単体・E2E］ 〜」の形で、ID の重複・形の誤り・知らない種類がないこと
 // - 自動テストの種類（単体・結合・E2E）がある項目は、その種類が求める層のテストからの参照が 1 つ以上あること
-// - 種類に「手動」がある項目は、実機チェックリスト（docs/release-checklist.md）に ID が載っていること
+// - 種類に「手動」がある項目は、実機チェックリスト（docs/release-checklist.md）の、どれかの手順の「対応」の行に ID が載っていること
+// - 実機チェックリストの手順の名前が重複していないこと
 // - テストとチェックリストが、仕様一覧にない ID を参照していないこと
 // - 〔実装待ち〕の印の付いた項目が、未対応の一覧に載っていること
 // - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
@@ -391,10 +392,66 @@ export function checklistIds(text) {
   return new Set([...text.matchAll(ID_ANYWHERE)].map((match) => match[1]));
 }
 
+/** 手順の名前。見出しの文（# を除く）から、設定の deviceCheck.heading で取り出す。形が合わなければ null */
+export const procedureName = (title, { deviceCheck }) => deviceCheck.heading.exec(title.trim())?.[1] ?? null;
+
+/**
+ * チェックリストを、手順（「対応」の行がある節）に分ける。「対応」の行の形は、設定の deviceCheck.specs で決める。
+ * 節は、同じ深さか浅い次の見出しの手前まで。「対応」の行の無い小見出しの節は、それを含む手順の文に入れる。
+ * 返すのは [{ name, title, line, ids, body }]。body は手順の文の行で、手順の見出しと「対応」の行を含まない。
+ */
+export function parseProcedures(text, config = loadConfig()) {
+  const sections = [];
+  let section = null;
+  let fence = null;
+  text.split(/\r?\n/).forEach((raw, index) => {
+    const marker = /^\s*(```|~~~)/.exec(raw)?.[1];
+    const inside = fence !== null;
+    if (inside) {
+      if (marker === fence) fence = null;
+    } else if (marker && !raw.trim().slice(marker.length).includes(marker)) {
+      fence = marker;
+    }
+    const heading = inside ? null : /^(#{1,6})\s+(.*?)\s*$/.exec(raw);
+    if (heading) {
+      const level = heading[1].length;
+      let parent = section;
+      while (parent && parent.level >= level) parent = parent.parent;
+      section = { level, parent, title: heading[2], name: procedureName(heading[2], config), line: index + 1, ids: null, body: [] };
+      sections.push(section);
+      return;
+    }
+    if (!section) return;
+    const specs = inside || !section.name ? null : config.deviceCheck.specs.exec(raw);
+    if (specs) section.ids = [...new Set([...(section.ids ?? []), ...checklistIds(specs[1])])];
+    else section.body.push(raw);
+  });
+  for (const { ids, parent, title, body } of sections) {
+    if (ids) continue;
+    let owner = parent;
+    while (owner && !owner.ids) owner = owner.parent;
+    owner?.body.push(title, ...body);
+  }
+  return sections.filter(({ ids }) => ids).map(({ name, title, line, ids, body }) => ({ name, title, line, ids, body }));
+}
+
+/** 名前の重複した手順。記録（deviceCheck.recordFile）の行が、どちらの手順か分からなくなる */
+function procedureProblems(procedures, { checklistFile }) {
+  const lines = new Map();
+  return procedures.flatMap(({ name, line }) => {
+    const first = lines.get(name);
+    if (first === undefined) lines.set(name, line);
+    return first === undefined
+      ? []
+      : [`${checklistFile}:${line} 手順「${name}」が重複しています（${first} 行目にもあります）。どちらかの見出しの文を変えてください`];
+  });
+}
+
 // ---- 検査 ----
 
 /**
  * 仕様一覧・テスト・未対応の一覧・チェックリストを突き合わせる。
+ * checklist はチェックリストにあるすべての ID、procedures はその手順の一覧（設定に deviceCheck が無ければ null）。
  * 返すのは { problems: [文], summary }。problems が空なら合格。
  */
 export function checkCoverage({
@@ -403,6 +460,7 @@ export function checkCoverage({
   pending = [],
   retired = new Set(),
   checklist = new Set(),
+  procedures = null,
   longItems = [],
   untested = [],
   strict = false,
@@ -505,6 +563,7 @@ export function checkCoverage({
     }
   }
 
+  const inProcedures = procedures && new Set(procedures.flatMap(({ ids }) => ids));
   let covered = 0;
   const missing = Object.fromEntries(groups.map(({ name }) => [name, []]));
   for (const item of items.values()) {
@@ -560,6 +619,8 @@ export function checkCoverage({
 
     if (kinds.includes(checklistKind) && !checklist.has(id)) {
       fail(`${id}${kindText}が、実機チェックリスト（${checklistFile}）に載っていません`);
+    } else if (kinds.includes(checklistKind) && inProcedures && !inProcedures.has(id)) {
+      fail(`${id}${kindText}が、実機チェックリスト（${checklistFile}）のどの手順の「対応」の行にもありません。確かめる手順の「対応」の行に足してください`);
     }
 
     if (item.marks.includes("実装待ち") && listed.size === 0) {
@@ -640,7 +701,7 @@ export function formatSummary(summary, config = loadConfig()) {
 
 // ---- コマンド ----
 
-function readText(path) {
+export function readText(path) {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
@@ -697,8 +758,8 @@ function outsideProblems(lines) {
   });
 }
 
-/** リポジトリを調べる。返すのは { problems, summary } */
-export function checkRepository({ root = ".", strict = false, config = loadConfig() } = {}) {
+/** 仕様一覧のフォルダを読む。返すのは { parsed: ファイルごとの読み取り, items, problems } */
+export function readSpec(root, config = loadConfig()) {
   const specDir = join(root, config.specDir);
   let specFiles;
   try {
@@ -710,8 +771,14 @@ export function checkRepository({ root = ".", strict = false, config = loadConfi
   }
   const parsed = specFiles.map((name) => parseSpecFile(`${config.specDir}/${name}`, readText(join(specDir, name)), config));
   const { items, problems } = collectSpec(parsed);
-  problems.push(...outsideProblems(parsed.flatMap((file) => file.outside)));
   if (items.size === 0) throw new UsageError(`${specDir} に仕様の項目がありません`);
+  return { parsed, items, problems };
+}
+
+/** リポジトリを調べる。返すのは { problems, summary } */
+export function checkRepository({ root = ".", strict = false, config = loadConfig() } = {}) {
+  const { parsed, items, problems } = readSpec(root, config);
+  problems.push(...outsideProblems(parsed.flatMap((file) => file.outside)));
 
   const readList = (file, parse) =>
     existsSync(join(root, file)) ? parse(readText(join(root, file)), config) : { entries: [], ids: new Set(), problems: [] };
@@ -720,14 +787,16 @@ export function checkRepository({ root = ".", strict = false, config = loadConfi
   const longItems = readList(config.longItemsFile, parseLongItems);
   const untested = readList(config.untestedFile, parseUntested);
   const checklistPath = config.checklistKind && join(root, config.checklistFile);
-  const checklist = checklistPath && existsSync(checklistPath) ? checklistIds(readText(checklistPath)) : new Set();
+  const checklist = checklistPath && existsSync(checklistPath) ? readText(checklistPath) : "";
+  const procedures = config.deviceCheck && parseProcedures(checklist, config);
 
   const result = checkCoverage({
     items,
     tests: scanTests(root, config),
     pending: pending.entries,
     retired: retired.ids,
-    checklist,
+    checklist: checklistIds(checklist),
+    procedures,
     longItems: longItems.entries,
     untested: untested.entries,
     strict,
@@ -740,6 +809,7 @@ export function checkRepository({ root = ".", strict = false, config = loadConfi
       ...retired.problems,
       ...longItems.problems,
       ...untested.problems,
+      ...procedureProblems(procedures ?? [], config),
       ...result.problems,
       ...checkLiveApiWorkflow(root, config),
     ],
