@@ -511,7 +511,7 @@ fn ready_update() -> Harness {
     h
 }
 
-// [UPD-012][TRY-004]
+// [UPD-012]
 #[test]
 fn manual_install_waits_for_the_tray_save() {
     let h = ready_update();
@@ -521,7 +521,7 @@ fn manual_install_waits_for_the_tray_save() {
     assert!(phases(&h).contains(&json!("installing")));
 }
 
-// [UPD-022][TRY-004]
+// [UPD-022]
 #[test]
 fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
     let h = ready_update();

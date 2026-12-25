@@ -449,7 +449,7 @@ mod tests {
     }
 
     /// 作業フォルダを使っているあいだは、入口を書き忘れてもログを送らない。書いた入口も手元の模擬サーバーに限る。
-    // [SEC-012][SEC-015]
+    // [SEC-012]
     #[test]
     fn log_intake_is_local_and_explicit_inside_a_work_directory() {
         assert_eq!(

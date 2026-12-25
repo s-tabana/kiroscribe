@@ -471,7 +471,7 @@ describe("設定", () => {
 });
 
 describe("トレイのメニューでの切り替えと、開いている設定画面", () => {
-  it("[TRY-004] 設定画面を開いている間にトレイで自動検出を切り替えると、表示も切り替わり、保存しても元に戻らない", async () => {
+  it("[TRY-020] 設定画面を開いている間にトレイで自動検出を切り替えると、表示も切り替わり、保存しても元に戻らない", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend();
     renderWith(backend, <SettingsDialogWithUpdater onClose={() => {}} />);

@@ -525,7 +525,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     );
 }
 
-// [TRY-004][SET-002]
+// [TRY-022][SET-002]
 #[test]
 fn tray_click_during_search_wait_is_saved_before_quit() {
     use crate::background::{on_tray_menu, prepare_quit};

@@ -138,7 +138,7 @@ fn expect_stop(h: &Harness, reason: &str, note: &str, auto: Option<&str>, seen: 
 }
 
 /// 入口ごとに `recording.stopping` の理由が違い、提出する zip にも残る。会話の本文は入れない。
-// [LOG-006][LOG-009][SEC-015][REC-028][REC-040]
+// [LOG-006][LOG-009][REC-028][REC-040]
 #[test]
 fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     let h = Harness::new();
@@ -871,7 +871,7 @@ fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
 
 /// 保存と提出の ZIP 出力は、新旧混在・部分マスク済み・0.4.3 の題・不完全な JSON・未知欄・値上限付近の行を
 /// 原本を変えずに検証・抽出し、画面と ZIP の説明文が旧版の自由記述省略を一致して案内する。
-// [LOG-009][LOG-011][SEC-015]
+// [LOG-009][LOG-011][SEC-024]
 #[test]
 fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutating_originals() {
     let h = Harness::new();
@@ -1003,7 +1003,7 @@ fn known_ui_commands_matches_registered_tauri_commands() {
 
 /// 外部 API のエラー応答にローカルパスや API キー断片が含まれていても、
 /// ログにはサービス名・分類・HTTP ステータスだけを残し、応答本文を残さない。
-// [LOG-007][LOG-009][SEC-014]
+// [LOG-007][LOG-009][SEC-019]
 #[test]
 fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
     let h = Harness::new();

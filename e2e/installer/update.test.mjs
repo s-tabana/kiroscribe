@@ -531,7 +531,7 @@ test("[REL-009] 入っている版の上に新しいインストーラを実行�
   await session.waitForText(sel.settingsDialog, `Kiroscribe ${NEW}`);
 });
 
-test("[REL-011][REL-026][MTG-045] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
+test("[REL-011][REL-026][MTG-045][TRY-019] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
   const info = installed() ?? (await install(build.old.installer));
   const session = await launchInstalled(ctx);
   await openSettings(session);

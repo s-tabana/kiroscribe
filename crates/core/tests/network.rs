@@ -425,7 +425,7 @@ fn assert_no_key(text: &str) {
     assert!(!text.contains("TESTabcd"), "キーの断片が出ています: {text}");
 }
 
-// [SEC-014]
+// [SEC-019]
 #[tokio::test]
 async fn key_fragments_in_api_errors_do_not_reach_messages_or_logs() {
     let server = MockServer::start().await;

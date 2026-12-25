@@ -1916,6 +1916,44 @@ mod tests {
         }
     }
 
+    /// マイクの許可の値は、ログに書くだけで、判定と理由には使わない。
+    // [SEC-018]
+    #[test]
+    fn mic_consent_is_recorded_without_changing_the_judgement() {
+        use kiroscribe_core::mic_store::ConsentToken;
+
+        let observation = observation();
+        let store = store();
+        let tracker = MeetingTracker::default();
+        let fields = |token: ConsentToken| {
+            let consent = MicConsent {
+                hkcu: token,
+                hkcu_non_packaged: token,
+                hklm: token,
+                hklm_non_packaged: token,
+            };
+            let check = Check {
+                observation: &observation,
+                store: Some(&store),
+                own_exe: None,
+                tracker: &tracker,
+                verbose: false,
+                consent: Some(&consent),
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            };
+            let mut fields = check_fields(&check, None);
+            let written = fields.as_object_mut().unwrap().remove("micConsent");
+            (fields, written.unwrap()["hkcu"].clone())
+        };
+        let (allowed, allow) = fields(ConsentToken::Allow);
+        let (denied, deny) = fields(ConsentToken::Deny);
+        assert_eq!((allow, deny), (json!("Allow"), json!("Deny")));
+        assert_eq!(allowed["verdict"], "noMeetingTab");
+        assert_eq!(allowed, denied);
+    }
+
     /// ログに書く判定の様子: マイクを使っているアプリの名前、拡張機能の通知、判定と理由、段階、
     /// マイクの使用状況の記録（開けたか、会議アプリに見える記録の Stop の値と経過秒、名前の分類、置き場所の区分）、
     /// 開始の確定を待ち始めてからのミリ秒。窓やタブの題は入れない。

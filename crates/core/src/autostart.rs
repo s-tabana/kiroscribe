@@ -121,4 +121,38 @@ mod tests {
         // 登録していないものを消しても、エラーにしない
         set_enabled(&name, exe, &["--autostart"], false).unwrap();
     }
+
+    /// タスクマネージャーで無効にした印（StartupApproved の値）は、登録しても解除しても変えない。
+    // [TRY-017]
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_choice_made_in_the_task_manager() {
+        use winreg::enums::{RegType, HKEY_CURRENT_USER};
+        use winreg::{RegKey, RegValue};
+
+        let name = format!("Kiroscribe-test-{}", uuid::Uuid::new_v4());
+        let exe = Path::new(r"C:\Users\Taro Yamada\AppData\Local\Kiroscribe\kiroscribe.exe");
+        let (approved, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            )
+            .unwrap();
+        // 先頭の 3 は、タスクマネージャーで無効にしたことを表す
+        let disabled = RegValue {
+            bytes: vec![3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].into(),
+            vtype: RegType::REG_BINARY,
+        };
+        approved.set_raw_value(&name, &disabled).unwrap();
+        let after: Vec<_> = [true, false]
+            .into_iter()
+            .map(|enabled| {
+                set_enabled(&name, exe, &["--autostart"], enabled)
+                    .map(|()| approved.get_raw_value(&name).map(|value| value.bytes))
+            })
+            .collect();
+        approved.delete_value(&name).unwrap();
+        for value in after {
+            assert_eq!(value.unwrap().unwrap(), disabled.bytes);
+        }
+    }
 }

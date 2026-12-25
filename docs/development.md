@@ -429,8 +429,8 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 - E2E テスト用のビルド（cargo の feature `e2e`）では、実際の会議の検出の代わりに、作業フォルダの `meeting.txt` に書いた会議アプリ（googleMeet・slackHuddle・zoom・teams・discord）の会議中として扱う（ファイルがない・空なら会議中ではない）。`config.json` の `realMeetingDetection` が `true` のときは、`meeting.txt` を使わず、実際の検出を使う。配布するビルドには、この差し替えは入らない（SEC-012）。
 - E2E テスト用のビルド（cargo の feature `e2e`）では、Slack のログの場所を作業フォルダに差し替えられる（配布するビルドには入らない。SEC-012）。差し替え先のログは、作業フォルダの `slack-logs/webapp-console.log`。このログを読むのは実際の会議の検出なので、`config.json` の `realMeetingDetection` を `true` にする。`slack-logs/slack-running.txt` があるときは、その内容を `slack.exe` の起動時刻（UNIX ミリ秒。空なら 0）として使う。作業フォルダのログに `huddleState` が `STARTED` の行と参加の行を足すと録音が始まり、退出の行を足すと猶予のあとで止まる。参加と退出の行は MTG-050、猶予は MTG-008 にある。
 - E2E テスト用のビルド（cargo の feature `e2e`）では、作業フォルダの `config.json` の `updateEndpoint`（latest.json の URL。`http://` でもよい）と `updatePubkey`（公開鍵）で、更新の取得元と公開鍵を差し替えられる。`updateEndpoint` を書かなければ、取得元はどこにもつながらないアドレスになる（本物の配布元には接続しない）。公開鍵を書かなければ、製品の公開鍵のまま。作業フォルダは、環境変数 `KIROSCRIBE_E2E_DIR` がなければ、起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` で指定できる（インストーラが更新のあとにアプリを起動し直すとき、環境変数は引き継がれないことがあるため。引数は引き継がれる）。配布するビルドには、この差し替えは入らない（SEC-012）。追加の署名の公開鍵は、`updateMldsa65Pubkey`（base64 の 1 行）で差し替えられる。書かなければ製品の公開鍵のまま。
-- E2E テスト用のビルドでは、デバッグ用のログを、作業フォルダの `config.json` の `logIntakeUrl` で指定した手元の模擬サーバー（`127.0.0.1`・`localhost`・`[::1]`）にだけ送る。作業フォルダや送り先の指定が使えなければ送らない（SEC-015 の送り先の例外。送らないときに表示する文は SET-019）。
-- E2E テスト用のビルドは、作業フォルダの `config.json` の `registerAutostart` で求めたときだけ、TRY-009 の Windows の自動起動の登録と解除を行う（TRY-009 の「登録するのはリリース用のビルドだけ」の例外）。
+- E2E テスト用のビルドでは、デバッグ用のログを、作業フォルダの `config.json` の `logIntakeUrl` で指定した手元の模擬サーバー（`127.0.0.1`・`localhost`・`[::1]`）にだけ送る。作業フォルダや送り先の指定が使えなければ送らない（SEC-020 の送り先の例外。送らないときに表示する文は SET-019）。
+- E2E テスト用のビルドは、作業フォルダの `config.json` の `registerAutostart` で求めたときだけ、TRY-009 の Windows の自動起動の登録と解除を行う（TRY-018 の「登録するのはリリース用のビルドだけ」の例外）。
 
 ### 本物のブラウザの拡張機能（Linux）
 

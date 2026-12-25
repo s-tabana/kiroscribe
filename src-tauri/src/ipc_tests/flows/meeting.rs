@@ -2591,7 +2591,7 @@ fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
 /// 仕上げ中に保留した会議の開始判定は、capture_only の確認・別根拠での自動録音昇格・
 /// 会議終了や自動検出オフやアプリ終了や API キー誤りでの取り消し・MTG-019 の非再開を正しく扱い、
 /// 保留と取り消しの理由をデバッグ用のログに書く。
-// [MTG-013][MTG-019][LOG-005]
+// [MTG-013][MTG-019][LOG-005][TRY-016]
 #[test]
 fn deferred_start_during_finishing_handles_capture_only_cancellations_and_mtg_019() {
     let h = Harness::new();
