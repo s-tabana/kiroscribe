@@ -205,15 +205,18 @@ fn an_unreadable_note_is_not_logged_as_a_write_failure() {
 #[test]
 fn a_logged_page_failure_does_not_hide_a_note_failure() {
     let mut noting = Noting::new(vec![note_doc("a", "精算")]);
-    assert!(!noting
-        .worker
-        .write_pages(IndexFileOp::Upsert, |_| Err(crate::CoreError::Other(
-            "登録不可".into()
-        ))));
+    failing(Fault::Full, 1, || {
+        assert!(!noting.worker.write_pages(IndexFileOp::Upsert, |index| {
+            index.replace_pages("chrome:Default", PageKind::History, &[])
+        }));
+    });
     failing(Fault::Full, 1, || noting.worker.load_note("a", None));
     assert_eq!(
         noting.logged(),
-        [json!({ "op": "upsert", "kind": "other" }), full("upsert")]
+        [
+            json!({ "op": "upsert", "kind": "diskFull", "sqliteCode": 13 }),
+            full("upsert")
+        ]
     );
 }
 
