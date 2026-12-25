@@ -2,7 +2,7 @@
 // 仕様一覧（docs/spec/）の項目と、それを確かめるテスト・実機の手順の対応の一覧を作る。
 //
 // 使い方:
-//   node scripts/spec-report.mjs [--root <リポジトリのルート>] [--out <HTML の出力先>]
+//   node scripts/spec-report.mjs [--root <リポジトリのルート>] [--out <HTML の出力先>] [--config <設定ファイル>]
 //
 // HTML は target/spec-report.html に書く（外部のファイルを読まない）。
 // 環境変数 GITHUB_STEP_SUMMARY があるときは、同じ内容の Markdown をジョブの Summary に足す。
@@ -13,8 +13,6 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  CHECKLIST_FILE,
-  SPEC_DIR,
   checkRepository,
   checklistIds,
   collectSpec,
@@ -23,8 +21,9 @@ import {
 } from "./check-spec-coverage.mjs";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 import { SUMMARY_LIMIT, escapeMarkdown } from "./lib/markdown.mjs";
+import { loadConfig } from "./lib/spec-settings.mjs";
 
-const USAGE = "node scripts/spec-report.mjs [--root <リポジトリのルート>] [--out <HTML の出力先>]";
+const USAGE = "node scripts/spec-report.mjs [--root <リポジトリのルート>] [--out <HTML の出力先>] [--config <設定ファイル>]";
 
 export { SUMMARY_LIMIT };
 
@@ -36,20 +35,10 @@ const HTML_NAME = "spec-report.html";
 const JAPANESE = /[\u3040-\u30ff\u4e00-\u9fff]/;
 const stripIds = (text) => text.replace(/\[[A-Z]{3,4}-\d{3}\]/g, "").trim();
 
-/** テストの表示名。Rust は直前のコメント（日本語があるもの）、なければ関数名 */
-function describeTest(test, linesOf) {
-  if (!test.file.endsWith(".rs")) {
-    return { label: stripIds(test.name).replace(/\\(["'`\\])/g, "$1"), functionName: false };
-  }
-  const lines = linesOf(test.file);
-  const comment = [];
-  for (let i = test.line - 2; i >= 0; i -= 1) {
-    const above = lines[i].trim();
-    if (above.startsWith("#[")) continue;
-    if (!above.startsWith("//")) break;
-    const body = stripIds(above.replace(/^\/{2,}!?/, ""));
-    if (body && !body.startsWith("仕様:")) comment.unshift(body);
-  }
+/** テストの表示名。直前のコメントに番号を書く言語では、そのコメント（日本語があるもの）、なければ関数名 */
+function describeTest(test) {
+  if (!test.comment) return { label: stripIds(test.name).replace(/\\(["'`\\])/g, "$1"), functionName: false };
+  const comment = test.comment.map(stripIds).filter((body) => body && !body.startsWith("仕様:"));
   // 日本語の行は続けて書き、英単語どうしの行の間には空白を入れる
   const joined = comment.reduce((all, part) => all + (all && !JAPANESE.test(all.slice(-1) + part[0]) ? " " : "") + part, "");
   if (JAPANESE.test(joined)) return { label: joined, functionName: false };
@@ -57,8 +46,8 @@ function describeTest(test, linesOf) {
 }
 
 /** 領域の並びと名前は README の領域の表に合わせる。表に無いファイルは、見出しの名前で末尾に並べる */
-function areaList(files, read) {
-  const readme = files.includes("README.md") ? read(`${SPEC_DIR}/README.md`) : "";
+function areaList(files, read, specDir) {
+  const readme = files.includes("README.md") ? read(`${specDir}/README.md`) : "";
   const table = (readme.split(/^## 領域$/m)[1] ?? "").split("\n## ")[0];
   const areas = new Map();
   for (const [, name, file] of table.matchAll(/^\| [A-Z]+ \| \[([^\]]+)\]\(([^)]+)\) \|$/gm)) {
@@ -66,46 +55,41 @@ function areaList(files, read) {
   }
   for (const file of files) {
     if (file === "README.md" || areas.has(file)) continue;
-    areas.set(file, /^# (?:[A-Z]+: )?(.+)$/m.exec(read(`${SPEC_DIR}/${file}`))?.[1] ?? file);
+    areas.set(file, /^# (?:[A-Z]+: )?(.+)$/m.exec(read(`${specDir}/${file}`))?.[1] ?? file);
   }
-  return [...areas].map(([file, name]) => ({ file: `${SPEC_DIR}/${file}`, name }));
+  return [...areas].map(([file, name]) => ({ file: `${specDir}/${file}`, name }));
 }
 
-/** 「未検証」ではないのに欠けている、テストとチェックリストの記載 */
-function lacksOf(item) {
-  const lacks = [];
-  const needsTest = item.kinds.includes("単体") || item.kinds.includes("結合");
-  if (needsTest && !item.tests.some((test) => test.area !== "e2e")) lacks.push("テストがない");
-  if (item.kinds.includes("E2E") && !item.tests.some((test) => test.area === "e2e")) lacks.push("E2E のテストがない");
-  if (item.kinds.includes("手動") && item.sections.length === 0) lacks.push("チェックリストに載っていない");
+/** 種類が求めているのに欠けている、テストとチェックリストの記載 */
+function lacksOf(item, { testGroups, checklistKind }) {
+  const lacks = Object.values(testGroups)
+    .filter(({ kinds, areas }) => kinds?.some((kind) => item.kinds.includes(kind)) && !item.tests.some((test) => areas.includes(test.area)))
+    .map(({ label }) => `${label}がない`);
+  if (item.kinds.includes(checklistKind) && item.sections.length === 0) lacks.push("チェックリストに載っていない");
   return lacks;
 }
 
 /** 一覧に出す内容を読む。仕様を読めないときと項目が 0 件のときは UsageError */
-export function readReport(root) {
-  const { problems, summary } = checkRepository({ root });
+export function readReport(root, config = loadConfig()) {
+  const { problems, summary } = checkRepository({ root, config });
+  const { specDir, checklistFile, checklistKind, unverifiedKind } = config;
   const read = (file) => readFileSync(join(root, file), "utf8").replaceAll("\r\n", "\n");
-  const cache = new Map();
-  const linesOf = (file) => {
-    if (!cache.has(file)) cache.set(file, read(file).split("\n"));
-    return cache.get(file);
-  };
 
-  const names = readdirSync(join(root, SPEC_DIR))
+  const names = readdirSync(join(root, specDir))
     .filter((name) => name.endsWith(".md"))
     .sort();
-  const areas = areaList(names, read);
-  const { items } = collectSpec(areas.map(({ file }) => parseSpecFile(file, read(file))));
+  const areas = areaList(names, read, specDir);
+  const { items } = collectSpec(areas.map(({ file }) => parseSpecFile(file, read(file), config)));
   for (const item of items.values()) {
     item.paragraphs = [item.text, ...item.body.map((line) => line.text.trim())];
     item.tests = [];
     item.sections = [];
   }
 
-  for (const test of scanTests(root)) {
+  for (const test of scanTests(root, config)) {
     const ids = [...new Set(test.ids)].filter((id) => items.has(id));
     if (ids.length === 0) continue;
-    const entry = { ...test, ...describeTest(test, linesOf) };
+    const entry = { ...test, ...describeTest(test) };
     for (const id of ids) items.get(id).tests.push(entry);
   }
   // 日本語の名前のテストを先に並べる
@@ -113,7 +97,7 @@ export function readReport(root) {
 
   let checklist = "";
   try {
-    checklist = read(CHECKLIST_FILE);
+    if (checklistKind) checklist = read(checklistFile);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
@@ -126,7 +110,7 @@ export function readReport(root) {
     if (!section) return;
     for (const id of checklistIds(line)) {
       const item = items.get(id);
-      if (!item?.kinds.includes("手動")) continue;
+      if (!item?.kinds.includes(checklistKind)) continue;
       const sections = line.startsWith("|") ? (inTables.get(item) ?? []) : item.sections;
       if (!sections.includes(section)) sections.push(section);
       if (line.startsWith("|")) inTables.set(item, sections);
@@ -138,14 +122,15 @@ export function readReport(root) {
   }
 
   const all = [...items.values()];
-  for (const item of all) item.lacks = lacksOf(item);
+  for (const item of all) item.lacks = lacksOf(item, config);
   return {
+    config,
     problemCount: problems.length,
     summary,
     areas: areas.map((area) => ({ ...area, items: all.filter((item) => item.file === area.file) })),
-    manualOnly: all.filter((item) => item.kinds.join() === "手動"),
+    manualOnly: all.filter((item) => item.kinds.join() === checklistKind),
     unchecked: all.filter(
-      (item) => item.kinds.includes("未検証") || item.lacks.length > 0 || item.tests.length + item.sections.length === 0,
+      (item) => item.kinds.includes(unverifiedKind) || item.lacks.length > 0 || item.tests.length + item.sections.length === 0,
     ),
   };
 }
@@ -214,8 +199,6 @@ function firstSentence(text) {
 const problemNote = ({ problemCount }) =>
   problemCount > 0 ? `検査で ${problemCount} 件の問題が見つかりました。一覧に出ていない項目やテストがある可能性があります。` : "";
 
-const testPlace = (test) => (test.area === "e2e" ? "画面操作" : test.area === "tauri" ? "本体の命令" : "内部");
-
 function countRows({ summary, unchecked }) {
   return [
     ["仕様の項目", summary.total],
@@ -250,7 +233,8 @@ details.area>summary{font-size:16px;font-weight:600;padding:10px 0;border-bottom
 `;
 
 export function renderHtml(report, links) {
-  const readmeUrl = blobUrl(links, `${SPEC_DIR}/README.md`);
+  const { specDir, checklistFile, areas: areaNames, reportNote } = report.config;
+  const readmeUrl = blobUrl(links, `${specDir}/README.md`);
   const specText = (text) =>
     inline(text, {
       plain: escapeHtml,
@@ -261,9 +245,9 @@ export function renderHtml(report, links) {
       },
     });
   const anchor = (url, label) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;
-  const testItem = (test) => `<li><span class="kind">${testPlace(test)}</span> ${anchor(blobUrl(links, test.file, test.line), test.label)}</li>`;
+  const testItem = (test) => `<li><span class="kind">${escapeHtml(areaNames[test.area])}</span> ${anchor(blobUrl(links, test.file, test.line), test.label)}</li>`;
   const sectionItem = (section) =>
-    `<li><span class="kind">実機</span> ${anchor(blobUrl(links, CHECKLIST_FILE, section.line), section.title)}</li>`;
+    `<li><span class="kind">実機</span> ${anchor(blobUrl(links, checklistFile, section.line), section.title)}</li>`;
 
   const row = (item, withId) => {
     const first = firstSentence(item.paragraphs[0]);
@@ -291,7 +275,7 @@ export function renderHtml(report, links) {
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${TITLE}</title><style>${CSS}</style></head><body>
 <h1>${TITLE}</h1>${note ? `\n<p class="none">${note}</p>` : ""}
-<p class="note">対象のコミット: ${anchor(`${links.repoUrl}/tree/${links.sha}`, links.sha.slice(0, 8))}。「動き」は最初の 1 文で、押すと全文を表示します。「確かめ方」の単体・結合は内部の自動テスト、E2E は実際の画面を操作する自動テスト、手動は実機での確認です。テストの先頭の語は置き場所で、内部（部品や部品の組み合わせ）・本体の命令（画面からの命令を受ける層）・画面操作（E2E）です。</p>
+<p class="note">対象のコミット: ${anchor(`${links.repoUrl}/tree/${links.sha}`, links.sha.slice(0, 8))}。「動き」は最初の 1 文で、押すと全文を表示します。${escapeHtml(reportNote)}</p>
 <table class="counts">${counts}</table>
 <nav><a href="#manual-only">実機だけで確かめる項目（${manualOnly.length} 件）</a><a href="#unchecked">確かめていない項目（${unchecked.length} 件）</a><a href="#areas">領域ごとの一覧</a></nav>
 <h2 id="manual-only">実機だけで確かめる項目（${manualOnly.length} 件）</h2>
@@ -319,7 +303,7 @@ export function renderSummary(report, links, limit = SUMMARY_LIMIT) {
   const row = (item) => {
     const checks = [
       ...item.tests.map((test) => link(test.label, test.file, test.line)),
-      ...item.sections.map((section) => link(`実機: ${section.title}`, CHECKLIST_FILE, section.line)),
+      ...item.sections.map((section) => link(`実機: ${section.title}`, report.config.checklistFile, section.line)),
     ];
     const more = checks.length > 1 ? `、ほか ${checks.length - 1} 件` : "";
     const how = [...[item.kinds.join("・"), ...item.marks].map(escapeMarkdown), ...item.lacks].join("、");
@@ -359,10 +343,10 @@ export function renderSummary(report, links, limit = SUMMARY_LIMIT) {
 // ---- コマンド ----
 
 function main(argv) {
-  const options = readOptions(argv, { root: {}, out: {} }, USAGE);
+  const options = readOptions(argv, { root: {}, out: {}, config: {} }, USAGE);
   const root = options.root ?? ".";
   const out = options.out ?? join(root, "target", HTML_NAME);
-  const report = readReport(root);
+  const report = readReport(root, loadConfig(options.config));
   const links = commitLinks(root, process.env);
 
   const html = renderHtml(report, links);

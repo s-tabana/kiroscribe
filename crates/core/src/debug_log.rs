@@ -1825,7 +1825,7 @@ mod tests {
 
     /// 調べるたびに変わる経過秒と、拡張機能の通知の時刻だけでは、ログに残る形は変わらない。
     /// 録音セッションの名前が変わったときは、残った形が変わる。
-    // [LOG-042][LOG-065]
+    // [LOG-042]
     #[test]
     fn stable_fields_ignore_elapsed_time_and_keep_session_names() {
         let mut fields = json!({
@@ -1864,7 +1864,7 @@ mod tests {
     }
 
     /// 通知の時刻を除いても、同じフレームのほかの欄の変化は、残った形の変化になる。
-    // [LOG-042][LOG-065]
+    // [LOG-042]
     #[test]
     fn stable_fields_keep_browser_frame_fields() {
         let fields = json!({

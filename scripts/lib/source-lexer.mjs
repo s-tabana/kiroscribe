@@ -1,7 +1,7 @@
 // テストの本体の範囲を読むための、ソースコードの字句の読み取り。
 // 文字列・テンプレートリテラル・正規表現・コメント・JSX の文字の中のかっこは数えない。
 //
-// 返すのは { pairs, comments }。
+// 言語ごとの関数（lexScript・lexRust・lexKotlin・lexBash）が返すのは { pairs, comments }。
 // - pairs: 開きかっこ（( [ {）の位置 → 対応する閉じかっこの位置
 // - comments: コメントの [開始, 終了) の並び
 // 読めない所（閉じていない文字列、対応しないかっこなど）があれば、そこで読み取りをやめる。
@@ -27,7 +27,22 @@ function reader(text) {
     comments.push([start, end]);
     return end;
   };
-  return { pairs, comments, stack, open, close, lineComment };
+  /** 入れ子にできる、複数行のコメント */
+  const nestedComment = (start) => {
+    let depth = 0;
+    let end = start;
+    do {
+      if (end >= text.length) throw new Unreadable();
+      const opens = text.startsWith("/*", end);
+      const closes = text.startsWith("*/", end);
+      if (opens) depth += 1;
+      if (closes) depth -= 1;
+      end += opens || closes ? 2 : 1;
+    } while (depth > 0);
+    comments.push([start, end]);
+    return end;
+  };
+  return { pairs, comments, stack, open, close, lineComment, nestedComment };
 }
 
 /** 読めない所があっても、そこまでの結果を返す */
@@ -209,7 +224,7 @@ export function lexScript(text, { jsx = false } = {}) {
 
 export function lexRust(text) {
   const state = reader(text);
-  const { open, close, lineComment } = state;
+  const { open, close, lineComment, nestedComment } = state;
   let i = 0;
 
   const scan = () => {
@@ -218,21 +233,7 @@ export function lexRust(text) {
       if (text.startsWith("//", i)) {
         i = lineComment(i);
       } else if (text.startsWith("/*", i)) {
-        const start = i;
-        let depth = 0;
-        do {
-          if (i >= text.length) throw new Unreadable();
-          if (text.startsWith("/*", i)) {
-            depth += 1;
-            i += 2;
-          } else if (text.startsWith("*/", i)) {
-            depth -= 1;
-            i += 2;
-          } else {
-            i += 1;
-          }
-        } while (depth > 0);
-        state.comments.push([start, i]);
+        i = nestedComment(i);
       } else if (char === '"') {
         for (i += 1; i < text.length && text[i] !== '"'; i += 1) if (text[i] === "\\") i += 1;
         if (i >= text.length) throw new Unreadable();
@@ -272,6 +273,318 @@ export function lexRust(text) {
   };
 
   return lex(state, scan);
+}
+
+// ---- Kotlin ----
+
+/** 正規表現（y フラグ付き）が at から始まる文字に合えば、合った結果を返す */
+export function matchAt(pattern, text, at) {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+const KOTLIN_WORD = /[\p{L}\p{N}\p{M}_]+@?/uy; // return@label と label@ の「@」は、注釈の始まりではない
+const KOTLIN_CHAR = /'(?:\\.[^'\n]*|[^'\\\n])'/uy;
+const KOTLIN_QUOTED_NAME = /`[^`\n]+`/y;
+const KOTLIN_DOLLARS = /\$+(?=")/y;
+
+/**
+ * 返すのは { pairs, comments, literals, annotations, end }。
+ * - literals: 文字列・文字・バッククォートの名前の、開始 → 終了
+ * - annotations: 注釈の「@」の位置
+ * - end: 読めた範囲の終わり。最後まで読めたときは、text の長さ
+ */
+export function lexKotlin(text) {
+  const state = reader(text);
+  const { stack, open, close, lineComment, nestedComment } = state;
+  const literals = new Map();
+  const annotations = [];
+  let i = 0;
+  let end = 0;
+
+  /** 文字列。dollars は、式の埋め込み（${…}）に要る「$」の数 */
+  const string = (dollars) => {
+    const raw = text.startsWith('"""', i);
+    for (i += raw ? 3 : 1; i < text.length; ) {
+      const char = text[i];
+      if (char === '"') {
+        // """ の文字列は、3 つ以上続く引用符の最後で終わる
+        const quotes = raw ? /^"+/.exec(text.slice(i, i + 9))[0].length : 1;
+        i += quotes;
+        if (!raw || quotes >= 3) return;
+      } else if (char === "\\" && !raw) {
+        i += 2;
+      } else if (char === "\n" && !raw) {
+        break;
+      } else if (char === "$") {
+        const from = i;
+        while (text[i] === "$") i += 1;
+        if (i - from >= dollars && text[i] === "{") {
+          i += 1;
+          code(true);
+        }
+      } else {
+        i += 1;
+      }
+    }
+    throw new Unreadable();
+  };
+
+  /** コードを読む。embedded なら、対応する開きかっこの無い `}` で戻る */
+  const code = (embedded) => {
+    const base = stack.length;
+    while (i < text.length) {
+      if (!embedded) end = i;
+      const char = text[i];
+      const start = i;
+      const word = matchAt(KOTLIN_WORD, text, i);
+      if (word) {
+        i += word[0].length;
+      } else if (text.startsWith("//", i)) {
+        i = lineComment(i);
+      } else if (text.startsWith("/*", i)) {
+        i = nestedComment(i);
+      } else if (char === '"') {
+        string(1);
+        literals.set(start, i);
+      } else if (char === "'" || char === "`") {
+        const literal = matchAt(char === "'" ? KOTLIN_CHAR : KOTLIN_QUOTED_NAME, text, i);
+        if (!literal) throw new Unreadable();
+        i += literal[0].length;
+        literals.set(start, i);
+      } else if (char === "$" && matchAt(KOTLIN_DOLLARS, text, i)) {
+        while (text[i] === "$") i += 1;
+        string(i - start);
+        literals.set(start, i);
+      } else if (char === "@") {
+        annotations.push(i);
+        i += 1;
+      } else if (char === "(" || char === "[" || char === "{") {
+        open(i);
+        i += 1;
+      } else if (char === ")" || char === "]" || char === "}") {
+        if (char === "}" && embedded && stack.length === base) {
+          i += 1;
+          return;
+        }
+        close(i);
+        i += 1;
+      } else {
+        i += 1;
+      }
+    }
+    if (embedded) throw new Unreadable();
+    end = text.length;
+  };
+
+  return { ...lex(state, () => code(false)), literals, annotations, end };
+}
+
+/** 関数と宣言の修飾語 */
+export const KOTLIN_MODIFIERS =
+  "public|private|protected|internal|open|final|abstract|override|suspend|inline|tailrec|operator|infix|external|expect|actual|" +
+  "const|lateinit|data|sealed|enum|annotation|inner|value|companion";
+
+/** 行の先頭にあれば、次の宣言の始まりと言える並び */
+const KOTLIN_DECLARATION = new RegExp(
+  `@[\\p{L}_]|(?:(?:${KOTLIN_MODIFIERS})\\s+)*(?:fun|val|var|class|interface|object|typealias)(?![\\p{L}\\p{N}_])|init\\s*\\{|constructor\\s*\\(`,
+  "uy",
+);
+
+/**
+ * Kotlin の関数の終わりの位置。start は名前の直後。`{ … }` は `}` の位置。
+ * `= 式` は、次の宣言が始まる行か外側の閉じかっこの手前の、最後の字句の位置。読めなければ -1。
+ */
+export function kotlinFunctionEnd(text, start, { pairs, comments, literals, end }) {
+  const commentEnds = new Map(comments);
+  let last = start - 1; // 最後の字句の位置
+  let expression = -1; // `=` の位置
+  let newline = false;
+  for (let i = start; i < text.length; i += 1) {
+    if (i >= end) return -1; // 字句の読み取りが止まった所より後は、読めない
+    const char = text[i];
+    if (commentEnds.has(i)) {
+      i = commentEnds.get(i) - 1;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      newline ||= char === "\n";
+      continue;
+    }
+    if (char === ")" || char === "]" || char === "}" || char === ";") return last;
+    if (newline && last !== expression && matchAt(KOTLIN_DECLARATION, text, i)) return last;
+    newline = false;
+    if (literals.has(i)) {
+      i = literals.get(i) - 1;
+    } else if (char === "(" || char === "[" || char === "{") {
+      if (!pairs.has(i)) return -1;
+      if (char === "{" && expression === -1) return pairs.get(i);
+      i = pairs.get(i);
+    } else if (char === "=" && expression === -1) {
+      expression = i;
+    }
+    last = i;
+  }
+  return last;
+}
+
+// ---- bash ----
+
+/** 後に、コマンドが続く語 */
+const BASH_BEFORE_COMMAND = new Set(["{", "if", "then", "elif", "else", "while", "until", "do", "!", "time"]);
+
+/**
+ * 返すのは { pairs, comments, end }。pairs は、丸かっこと、命令をまとめる `{ … }` だけ。
+ * end は、読めた範囲の終わりか、閉じていない最初のかっこの位置。すべて読めたときは、text の長さ
+ */
+export function lexBash(text) {
+  const state = reader(text);
+  const { pairs, stack, lineComment } = state;
+  const heredocs = []; // 次の改行の後から始まるヒアドキュメントの { mark, tabs }
+  let i = 0;
+  let end = 0;
+
+  /** 引用符の中を、閉じる引用符まで読む。quote が `"` のときは、`$` と「`」の中も読む */
+  const quoted = (quote, escapes) => {
+    for (i += 1; i < text.length; ) {
+      if (text[i] === quote) return void (i += 1);
+      if (text[i] === "\\" && escapes) i += 2;
+      else if (quote === '"' && text[i] === "$") dollar(true);
+      else if (quote === '"' && text[i] === "`") quoted("`", true);
+      else i += 1;
+    }
+    throw new Unreadable();
+  };
+
+  /** 引用符・`\`・`$` のどれかから始まる部分か、1 文字を読む。inString は、二重引用符の中の `${…}` */
+  const piece = (inString = false) => {
+    const char = text[i];
+    if (char === "\\") i += text.startsWith("\r\n", i + 1) ? 3 : 2;
+    else if (char === '"' || char === "`") quoted(char, true);
+    else if (char === "'" && !inString) quoted(char, false);
+    else if (char === "$") dollar(inString);
+    else i += 1;
+  };
+
+  /** 計算式の、二重の丸かっこの中を読む（中の `<<` と `#` は、ヒアドキュメントとコメントではない） */
+  const arithmetic = () => {
+    let depth = 0;
+    do {
+      if (i >= text.length) throw new Unreadable();
+      if (text[i] === "(") depth += 1;
+      else if (text[i] === ")") depth -= 1;
+      piece();
+    } while (depth > 0);
+  };
+
+  const dollar = (inString) => {
+    if (text.startsWith("$((", i)) {
+      i += 1;
+      arithmetic();
+    } else if (text[i + 1] === "(") {
+      i += 2;
+      commands(true);
+    } else if (text[i + 1] === "{") {
+      i += 2;
+      while (text[i] !== "}") {
+        if (i >= text.length) throw new Unreadable();
+        piece(inString);
+      }
+      i += 1;
+    } else if (text[i + 1] === "'" && !inString) {
+      i += 1;
+      quoted("'", true);
+    } else {
+      i += 1;
+    }
+  };
+
+  const word = () => {
+    const from = i;
+    while (i < text.length && !/[\s;|&()<>]/.test(text[i])) piece();
+    return text.slice(from, i);
+  };
+
+  const skipHeredocs = () => {
+    for (const { mark, tabs } of heredocs.splice(0)) {
+      for (let found = false; !found && i < text.length; ) {
+        const next = text.indexOf("\n", i);
+        const line = text.slice(i, next === -1 ? text.length : next).replace(/\r$/, "");
+        i = next === -1 ? text.length : next + 1;
+        found = (tabs ? line.replace(/^\t+/, "") : line) === mark;
+      }
+    }
+  };
+
+  /** 命令の並びを読む。embedded なら、`$(` の後から対応する `)` まで */
+  const commands = (embedded) => {
+    const base = stack.length; // stack は、開きかっこの位置と、case の語（形の後の `)` には、開きかっこが無い）
+    let first = true; // 次の語が、命令の先頭か
+    while (i < text.length) {
+      if (!embedded) end = i;
+      const char = text[i];
+      const top = stack.length > base ? stack.at(-1) : undefined;
+      if (char === "\n") {
+        i += 1;
+        skipHeredocs();
+        first = true;
+      } else if (/\s/.test(char)) {
+        i += 1;
+      } else if (text.startsWith("\\\n", i) || text.startsWith("\\\r\n", i)) {
+        i += text[i + 1] === "\r" ? 3 : 2; // 行の継続は、空白と同じ
+      } else if (char === "#") {
+        i = lineComment(i);
+      } else if (text.startsWith("((", i)) {
+        arithmetic();
+        first = false;
+      } else if (char === "(") {
+        stack.push(i);
+        i += 1;
+        first = true;
+      } else if (char === ")") {
+        if (text[top] === "(") pairs.set(stack.pop(), i);
+        else if (embedded && top === undefined) return void (i += 1);
+        else if (top !== "case") throw new Unreadable();
+        i += 1;
+        first = true;
+      } else if (/^<<(?!<)/.test(text.slice(i, i + 3))) {
+        i += 2;
+        const tabs = text[i] === "-";
+        if (tabs) i += 1;
+        while (text[i] === " " || text[i] === "\t") i += 1;
+        heredocs.push({ mark: word().replace(/\\(.)|["']/g, "$1"), tabs });
+      } else if (char === "<") {
+        i += text.startsWith("<<<", i) ? 3 : 1;
+      } else if (/[;|&>]/.test(char)) {
+        i += 1;
+        first = char !== ">";
+      } else {
+        const start = i;
+        const read = word();
+        if (first && read === "{") {
+          stack.push(start);
+        } else if (first && read === "}") {
+          if (text[top] !== "{") throw new Unreadable();
+          pairs.set(stack.pop(), start);
+        } else if (first && read === "case") {
+          stack.push("case");
+        } else if (first && read === "esac" && top === "case") {
+          stack.pop();
+        } else if (first && read === "function") {
+          while (text[i] === " " || text[i] === "\t") i += 1;
+          word(); // 名前。後の `{` は、命令の先頭と同じに読む
+          continue;
+        }
+        // case の語の後の in からは、形が始まる
+        first = (first && BASH_BEFORE_COMMAND.has(read)) || (read === "in" && top === "case");
+      }
+    }
+    if (embedded) throw new Unreadable();
+    end = text.length;
+  };
+
+  const lexed = lex(state, () => commands(false));
+  return { ...lexed, end: Math.min(end, ...stack.filter(Number.isInteger)) };
 }
 
 /** text の [start, end) から、コメントを除いた文字列 */

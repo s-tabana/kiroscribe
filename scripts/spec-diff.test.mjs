@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadConfig } from "./lib/spec-settings.mjs";
 import { checkBody, compareRepository, fitSummary, isProductChange, renderDiff } from "./spec-diff.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./spec-diff.mjs", import.meta.url));
@@ -439,6 +440,21 @@ test("Dependabot の PR と main への PR は、本文の節を確かめない"
   assert.equal(compare(changed, { body: "", author: "someone", target: "next" }).problems.length, 1);
 });
 
+test("作業ブランチの名前が設定の形に合う PR は、本文の節を確かめない。一覧に足した番号は確かめる", () => {
+  const config = { ...loadConfig(), uncheckedHeadBranches: [/^bundle\//] };
+  const changed = { "docs/spec/note.md": spec("題を 200 文字まで付ける。") };
+  const { problems, notes } = compare(changed, { body: "", head: "bundle/1", config });
+  assert.deepEqual(problems, []);
+  assert.match(notes[0], /確かめていません（bundle\/1 からの PRは対象外）/);
+
+  // 形に合わない名前、名前が渡されないとき、設定に無いときは、本文の節を確かめる
+  for (const options of [{ head: "fix/bundle/1", config }, { config }, { head: "bundle/1" }]) {
+    assert.equal(compare(changed, { body: "", ...options }).problems.length, 1);
+  }
+  const listed = { ...changed, "docs/spec/untested.txt": "NOTE-001 単体\n" };
+  assert.match(compare(listed, { body: "", head: "bundle/1", config }).problems.join("\n"), /^docs\/spec\/untested\.txt:1 NOTE-001/);
+});
+
 // ---- 2 つの一覧に足せる場合 ----
 
 const SPLIT_BASE = {
@@ -614,7 +630,7 @@ test("比べる先に一覧のファイルが無いときと、main への PR �
 // ---- コマンド ----
 
 function cli(root, args = [], env = {}) {
-  const clean = { ...process.env, GITHUB_ACTIONS: "", GITHUB_STEP_SUMMARY: "", PR_AUTHOR: "", PR_BASE: "" };
+  const clean = { ...process.env, GITHUB_ACTIONS: "", GITHUB_STEP_SUMMARY: "", PR_AUTHOR: "", PR_BASE: "", PR_HEAD: "" };
   delete clean.PR_BODY;
   return spawnSync(process.execPath, [SCRIPT, "--base", "HEAD", "--root", root, ...args], {
     encoding: "utf8",
@@ -670,6 +686,21 @@ test("コマンドは、環境変数 PR_AUTHOR と PR_BASE で対象外の PR �
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, note);
   }
+});
+
+test("コマンドは、環境変数 PR_HEAD の作業ブランチの名前を、--config の設定ファイルの形と比べる", () => {
+  const root = repo({ "src/note.ts": "export const note = 2;\n" });
+  const base = new URL("./lib/spec-config.mjs", import.meta.url).href;
+  const file = join(root, ".spec-config.mjs");
+  writeFileSync(
+    file,
+    lines(`import { SPEC_CONFIG as base } from ${JSON.stringify(base)};`, "export const SPEC_CONFIG = { ...base, uncheckedHeadBranches: [/^bundle\\//] };"),
+  );
+  const ok = cli(root, ["--config", file], { PR_BODY: "", PR_HEAD: "bundle/1" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /bundle\/1 からの PRは対象外/);
+  assert.equal(cli(root, ["--config", file], { PR_BODY: "", PR_HEAD: "fix/1" }).status, 1);
+  assert.equal(cli(root, [], { PR_BODY: "", PR_HEAD: "bundle/1" }).status, 1);
 });
 
 test("比べる先のブランチが先に進んでいても、分かれた後のブランチの変更だけを比べる", () => {

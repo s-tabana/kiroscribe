@@ -2644,8 +2644,8 @@ mod tests {
             (&json!("slack.exe"), &json!("exe"), &json!("AppDataLocal"))
         );
         assert_eq!(
-            (&entry["app"], &entry["inUse"]),
-            (&json!("slackHuddle"), &json!(false))
+            (&entry["app"], &entry["browser"], &entry["inUse"]),
+            (&json!("slackHuddle"), &json!(false), &json!(false))
         );
         assert_eq!(
             (&entry["start"], &entry["stop"]),
@@ -2772,8 +2772,115 @@ mod tests {
         assert_eq!(run(false), run(true));
     }
 
+    /// 一覧の記録の名前・置き場所・Start のいずれかが変わったときは、一覧を書く。
+    // [LOG-033]
+    #[test]
+    fn the_mic_list_is_written_when_a_name_location_or_start_changes() {
+        fn check<'a>(
+            current: &'a MicStore,
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: Some(current),
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+        let observation = observation();
+        let tracker = MeetingTracker::default();
+        let mut current = store();
+        let mut log = CheckLog::default();
+        log.next_value(&check(&current, &observation, &tracker), 0)
+            .expect("起動の最初");
+
+        current.entries[0].id =
+            r"C:\Users\山田 太郎\AppData\Local\slack\app-4.53.292\zoom.exe".into();
+        let renamed = log
+            .next_value(&check(&current, &observation, &tracker), 1_000)
+            .expect("名前が変わったら書く");
+        assert_eq!(renamed["micStore"]["entries"][0]["name"], "zoom.exe");
+
+        current.entries[0].id = r"C:\Program Files\Zoom\zoom.exe".into();
+        let moved = log
+            .next_value(&check(&current, &observation, &tracker), 2_000)
+            .expect("置き場所の区分が変わったら書く");
+        assert_eq!(moved["micStore"]["entries"][0]["location"], "ProgramFiles");
+
+        current.entries[0].last_start += 1;
+        let restarted = log
+            .next_value(&check(&current, &observation, &tracker), 3_000)
+            .expect("Start が変わったら書く");
+        assert_eq!(
+            restarted["micStore"]["entries"][0]["start"],
+            "134402000000000001"
+        );
+    }
+
+    /// 値数の上限で行に残らない記録だけが変わっても、様子が変わったことにしない。
+    // [LOG-042][LOG-063]
+    #[test]
+    fn a_change_in_a_value_dropped_by_the_budget_is_not_a_change() {
+        use kiroscribe_core::mic_store::MicEntry;
+
+        fn check<'a>(
+            current: &'a MicStore,
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: Some(current),
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+        let observation = observation();
+        let tracker = MeetingTracker::default();
+        let mut current = MicStore {
+            opened: true,
+            entries: (0..200)
+                .map(|i| MicEntry {
+                    id: format!(r"C:\Program Files\Zoom\zoom-{i:03}.exe"),
+                    last_start: 134_402_000_000_000_000,
+                    last_stop: Some(134_402_100_000_000_000),
+                })
+                .collect(),
+        };
+        let mut log = CheckLog::default();
+        let first = log
+            .next_value(&check(&current, &observation, &tracker), 0)
+            .expect("起動の最初");
+        let kept = first["micStore"]["entries"].as_array().unwrap().len();
+        assert!((1..200).contains(&kept), "上限で一部の記録が落ちる: {kept}");
+
+        current.entries[199].last_stop = Some(1);
+        assert!(
+            log.next_value(&check(&current, &observation, &tracker), 1_000)
+                .is_none(),
+            "行に残らない記録の変化では書かない"
+        );
+
+        current.entries[0].last_stop = Some(1);
+        let edited = log
+            .next_value(&check(&current, &observation, &tracker), 2_000)
+            .expect("行に残る記録が変わったら書く");
+        assert_eq!(edited["changed"], true);
+    }
+
     /// 一覧を除いた 1 行は、一覧を入れた行より小さく、2 KiB を超えない。
-    // [LOG-030][LOG-032]
+    // [LOG-030][LOG-031][LOG-032]
     #[test]
     fn a_line_without_the_mic_list_stays_small() {
         use kiroscribe_core::browser_signals::{

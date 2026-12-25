@@ -4977,7 +4977,7 @@ mod tests {
         pub(super) static CONTENT_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
     }
 
-    // [IDX-110]
+    // [IDX-110][IDX-115]
     #[test]
     fn read_only_index_limits_content_reads_and_resumes_at_next_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -11306,7 +11306,7 @@ mod tests {
         assert_eq!(index.count_folder(&root).unwrap(), 2);
     }
 
-    // [IDX-035][IDX-109][IDX-112]
+    // [IDX-035][IDX-109][IDX-112][IDX-115]
     #[test]
     fn persistent_file_write_failure_allows_other_updates() {
         let dir = tempfile::tempdir().unwrap();
@@ -11418,6 +11418,59 @@ mod tests {
             assert!(!raw.contains(private));
         }
         stop(indexer);
+    }
+
+    // [IDX-115][LOG-077]
+    #[test]
+    fn file_removal_failure_is_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        std::fs::create_dir(&root).unwrap();
+        let removed = root.join("a.txt");
+        std::fs::write(&removed, "資料の内容").unwrap();
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(
+            dir.path().join(INDEX_FILE_FOR_TEST),
+            state.clone(),
+            Arc::default(),
+        );
+        assert!(worker.scan_folder(&root, false, 1, &mut 0, &mut 0));
+        let conn = rusqlite::Connection::open(&worker.index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attempts (id INTEGER);
+             CREATE TRIGGER reject_deletion BEFORE DELETE ON docs BEGIN
+                 INSERT INTO attempts VALUES (NULL);
+                 SELECT RAISE(FAIL, '試験用の削除失敗');
+             END;",
+        )
+        .unwrap();
+        let attempts = || {
+            conn.query_row("SELECT COUNT(*) FROM attempts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let log = DebugLog::open(dir.path().join("logs")).unwrap();
+        worker.debug_log = Some(log.clone());
+
+        std::fs::remove_file(&removed).unwrap();
+        worker.apply_changes(BTreeSet::from([removed.clone()]));
+        assert_eq!(attempts(), 1);
+        for (folder, path) in worker.files_to_retry(1) {
+            worker.retry_file(&folder, &path, 1);
+        }
+
+        assert_eq!(attempts(), 2, "再試行でも削除に失敗する");
+        assert!(state.lock().unwrap().file_retry[&root].contains(&removed));
+        let raw = std::fs::read_to_string(&log.files()[0]).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        let line: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(line["event"], "companion.index.write_failed");
+        assert_eq!(
+            line["fields"],
+            serde_json::json!({ "op": "remove", "kind": "constraint", "sqliteCode": 1811 })
+        );
     }
 
     // [IDX-035]
