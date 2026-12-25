@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
+use kiroscribe_core::meetings::{MeetingApp, MeetingEvent};
 use kiroscribe_core::search::browser::{BrowserKind, BrowserRoots, ProfileRef};
 use kiroscribe_core::search::Indexer;
 use kiroscribe_core::secrets::Provider;
@@ -101,7 +102,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012][CMP-058]
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-075][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012][CMP-058]
 #[test]
 fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let h = Harness::new();
@@ -467,7 +468,7 @@ fn enabling_companion_notifies_the_index_status_at_acceptance() {
     }
 }
 
-// [CMP-038][IDX-008]
+// [CMP-078][IDX-008]
 #[test]
 fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
     const TEXT: &str = "索引の検索中に届いた発言です。";
@@ -573,7 +574,7 @@ fn tray_click_during_search_wait_is_saved_before_quit() {
     search.join().unwrap();
 }
 
-// [CMP-038][SET-005][IDX-008]
+// [CMP-078][SET-005][IDX-008]
 #[test]
 fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
     let h = Harness::new();
@@ -779,7 +780,7 @@ fn companion_bounds_concurrent_searches_and_counts_time_spent_waiting() {
     assert_eq!(view(&h, &note)["results"], json!([]));
 }
 
-// [CMP-008][CMP-010]
+// [CMP-008][CMP-010][CMP-060]
 #[test]
 fn companion_stops_new_calls_after_the_hundredth_judgement() {
     let h = Harness::new();
@@ -829,7 +830,64 @@ fn companion_stops_new_calls_after_the_hundredth_judgement() {
     );
 }
 
-// [CMP-046][CMP-050][CMP-052][CMP-053][LOG-009][LOG-012]
+/// 一時的な失敗のあとの再試行は、同じ 1 回に数える。100 回目の判定で上限に達したら、候補があっても選択を始めず、
+/// そのバッジを「見つかりませんでした」にする。
+// [CMP-010][CMP-061]
+#[test]
+fn a_retried_judgement_counts_once_and_no_selection_starts_after_the_limit() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("再試行と上限", "");
+    let n = AtomicUsize::new(0);
+    h.fixture
+        .api
+        .companion_reply(move |_| match n.fetch_add(1, Ordering::Relaxed) {
+            0 => ResponseTemplate::new(529),
+            100 => judgement("経費精算の手順"),
+            _ => companion_response(json!({ "requested": false })),
+        });
+    h.ok("start_recording", json!({ "noteId": note }));
+    for i in 0..99 {
+        utter(&h, Speaker::Me, &format!("手順の資料 {i} はどこですか？"));
+    }
+    wait_until("99 件の判定結果", || {
+        (h.debug_log_events("companion.finished").len() == 99).then_some(())
+    });
+    assert_eq!(judgements(&h), 100, "再試行を含む要求の数");
+    assert_eq!(view(&h, &note)["live"]["status"], "listening");
+
+    utter(&h, Speaker::Me, REQUEST);
+    let missed = wait_badge(&h, &note, "notFound");
+    assert_eq!(missed["target"], "経費精算の手順");
+    assert_eq!(view(&h, &note)["live"]["status"], "limit");
+    assert_eq!((judgements(&h), selections(&h)), (101, 0));
+    h.ok("stop_recording", json!({}));
+}
+
+/// 会議の検出で自動で始めた録音でも、相棒のウィンドウを帯で表示し、会議のポップアップを閉じても残す。
+// [CMP-046][CMP-048]
+#[test]
+fn companion_window_opens_for_automatic_recording_and_stays_after_the_popup_is_closed() {
+    let h = Harness::new();
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    assert_eq!(h.recording_state(), "recording");
+    let opened = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(opened["mode"], "pill");
+
+    h.close_recording_popup();
+    assert!(h
+        .app
+        .get_webview_window(crate::background::POPUP_LABEL)
+        .is_none());
+    assert_eq!(h.ok("get_companion_window_state", json!({})), opened);
+    assert!(h
+        .app
+        .get_webview_window(crate::companion::COMPANION_LABEL)
+        .is_some());
+    h.ok("stop_recording", json!({}));
+}
+
+// [CMP-046][CMP-094][CMP-095][CMP-052][CMP-098][CMP-053][LOG-009][LOG-012]
 #[test]
 fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_without_content() {
     let h = Harness::new();
@@ -1195,7 +1253,7 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     );
 }
 
-// [CMP-010][CMP-046][CMP-048][CMP-049][LOG-012]
+// [CMP-010][CMP-060][CMP-083][CMP-092][LOG-012]
 #[test]
 fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_searches() {
     let h = Harness::new();
@@ -1438,7 +1496,7 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
 
 /// ブックマークのページは、答えの資料になり、索引にあるあいだだけ既定のブラウザで開ける。
 /// AI には、クエリを除いた URL を送る。
-// [CMP-031][CMP-043][IDX-024][IDX-026]
+// [CMP-031][CMP-079][IDX-024][IDX-026]
 #[test]
 fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     const URL: &str = "http://wiki.example.com/expense?id=EXAMPLE";
@@ -1512,7 +1570,7 @@ fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
 }
 
 /// 一覧にあるモデルの項目に合わせて、相棒の要求を送る。
-// [SET-022][CMP-015]
+// [SET-022][CMP-068]
 #[test]
 fn companion_requests_follow_the_saved_model_list() {
     const MODEL: &str = "claude-new-9";

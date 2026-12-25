@@ -24,7 +24,7 @@ const section = async () => (await screen.findByRole("heading", { name: "会議�
 const companionCheck = () => screen.getByLabelText(/録音中に、聞かれたことに答える資料を探す（会議の相棒）/);
 
 describe("会議の相棒の設定", () => {
-  it("[CMP-036] 相棒は初期値でオン。送り先・送るもの・費用をいつも表示し、切り替えは「設定を保存」で保存する", async () => {
+  it("[CMP-036][CMP-077] 相棒は初期値でオン。送り先・送るもの・費用をいつも表示し、切り替えは「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend, saveSettings } = setup();
     const area = await section();
@@ -50,7 +50,7 @@ describe("会議の相棒の設定", () => {
     expect((await backend.getSettings()).companion).toBe(false);
   });
 
-  it("[CMP-036][CMP-054][CMP-055] 費用の目安は、相棒のモデルの単価で、判定 60 回・選択 15 回から計算する", () => {
+  it("[CMP-077][CMP-054][CMP-055] 費用の目安は、相棒のモデルの単価で、判定 60 回・選択 15 回から計算する", () => {
     // 入力 60×1,500 + 15×4,500 = 157,500 トークン、出力 60×200 + 15×400 = 18,000 トークン
     expect(hourlyCostUsd("claude-haiku-5-5")).toBeCloseTo((157_500 * 0.1 + 18_000 * 0.5) / 1e6, 10);
     expect(hourlyCostUsd("claude-opus-5-5")).toBeCloseTo((157_500 * 4 + 18_000 * 20) / 1e6, 10);
@@ -72,7 +72,7 @@ describe("会議の相棒の設定", () => {
     ]);
   });
 
-  it("[IDX-016][CMP-036] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、切り替えは「設定を保存」で保存する", async () => {
+  it("[IDX-016][CMP-077] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、切り替えは「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
@@ -300,7 +300,7 @@ describe("会議の相棒の設定", () => {
     expect((await backend.getSearchIndexStatus()).revision).toBe(after.revision);
   });
 
-  it("[CMP-036][CMP-055] 料金の分からないモデルでは、多めに見積もった額とは書かない", async () => {
+  it("[CMP-077][CMP-055] 料金の分からないモデルでは、多めに見積もった額とは書かない", async () => {
     setup({ companionModel: "claude-future-9" });
     const area = await section();
     const list = within(area).getByLabelText("会議の相棒が PC の外に送るもの");

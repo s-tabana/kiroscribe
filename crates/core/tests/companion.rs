@@ -114,7 +114,7 @@ fn judged() -> Value {
     json!({ "requested": true, "target": "経費精算のマニュアル", "terms": ["経費精算", "マニュアル", "精算"], "period": "なし" })
 }
 
-// [CMP-015][CMP-006][CMP-056]
+// [CMP-015][CMP-006][CMP-059][CMP-056]
 #[tokio::test]
 async fn judge_is_sent_without_streaming_in_a_fixed_form() {
     let (server, requests) = mock(vec![reply(judged())]).await;
@@ -146,7 +146,7 @@ async fn judge_is_sent_without_streaming_in_a_fixed_form() {
     assert!(user.contains("判定する発言: 相手: 経費精算のマニュアルってどこにありますか"));
 }
 
-// [CMP-015][CMP-013][CMP-056]
+// [CMP-015][CMP-013][CMP-065][CMP-056]
 #[tokio::test]
 async fn select_is_sent_with_candidates_in_the_send_form() {
     let answer = json!({ "choice": 1, "passage": "申請は月末まで。", "clues": ["経費精算"] });

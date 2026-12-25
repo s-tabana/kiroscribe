@@ -2804,7 +2804,7 @@ mod tests {
     }
 
     /// 抜粋の端で URL が切れても、本文の中で見つけた URL のクエリとフラグメントは送らない。
-    // [CMP-043][IDX-015]
+    // [CMP-081][IDX-015]
     #[test]
     fn excerpts_to_send_drop_url_queries_found_in_the_whole_body() {
         let body = format!(

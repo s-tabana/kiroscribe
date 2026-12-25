@@ -127,7 +127,7 @@ it("[IDX-032] 過去のノートは要点と場所をコピーし、該当箇所
   expect(onOpenNote).toHaveBeenCalledWith("source-note");
 });
 
-it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の表示へ戻る", async () => {
+it("[CMP-029][CMP-069][CMP-070][CMP-071][CMP-033] 詳細を切り替え、下書きを残したまま元の表示へ戻る", async () => {
   const user = userEvent.setup();
   const backend = createMemoryBackend();
   const other = await backend.createNote();
@@ -187,7 +187,7 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
   await waitFor(() => expect(screen.queryByRole("article", { name: "相棒が見つけた情報" })).not.toBeInTheDocument());
 });
 
-it("[CMP-034][CMP-035] 録音バーに相棒の状態と件数を表示し、API キーで止まった場合に設定を開く", async () => {
+it("[CMP-034][CMP-035][CMP-076] 録音バーに相棒の状態と件数を表示し、API キーで止まった場合に設定を開く", async () => {
   const user = userEvent.setup();
   const backend = createMemoryBackend();
   const note = await backend.createNote();

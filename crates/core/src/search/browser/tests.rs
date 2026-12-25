@@ -402,7 +402,7 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
     }
 }
 
-// [CMP-012][IDX-024]
+// [CMP-062][IDX-024]
 #[test]
 fn pages_sent_alike_do_not_crowd_out_other_pages() {
     let fixture = Fixture::new();

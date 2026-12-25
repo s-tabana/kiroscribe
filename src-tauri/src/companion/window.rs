@@ -1088,7 +1088,7 @@ mod tests {
 
     /// 相棒のウィンドウの位置は会議のポップアップの真上（下端 202px）に固定され、
     /// ポップアップと重ならず、拡大率・複数画面・作業領域の上端を考慮して収まる。
-    // [CMP-047]
+    // [CMP-047][CMP-084][CMP-085]
     #[test]
     fn companion_window_layout_stacks_above_popup_and_clamps_to_work_area() {
         // 100% 1920x1080、下部タスクバー 48px
@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     /// 録音開始→検索→発見（自動展開）→畳む→新着（帯のまま）→閉じる→新着（帯で再表示）→停止→次の録音で初期化。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-046][CMP-097][CMP-052][CMP-098][CMP-100][LOG-012][CMP-088][CMP-049]
     #[test]
     fn companion_window_state_machine_transitions_and_resets_across_recordings() {
         let mut state = CompanionWindowState::default();
@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     /// 並行する 2 件の検索が逆順に終わっても、新しく見つかった資料が一覧の先頭になる。
-    // [CMP-049]
+    // [CMP-092]
     #[test]
     fn found_list_is_ordered_by_discovery_order_even_when_searches_finish_out_of_order() {
         let mut state = CompanionWindowState::default();
@@ -1628,7 +1628,7 @@ mod tests {
     }
 
     /// 回数上限に達しても実行中の検索が終わるまでは閉じず、0 件なら limit で閉じ、1 件以上なら残す。
-    // [CMP-010][CMP-046][CMP-048][LOG-012]
+    // [CMP-060][CMP-083][LOG-012]
     #[test]
     fn limit_delays_close_until_searches_finish_and_keeps_window_when_found_exists() {
         // 1. 0 件のまま上限に達し、実行中の検索も NotFound で終わると limit で閉じる
@@ -1799,9 +1799,9 @@ mod tests {
     }
 
     /// 回数上限のあとに閉じるボタンで閉じた場合、実行中の検索で見つからなかっただけでは出ず、
-    /// 新着の資料が見つかると CMP-052 に従い新着の帯として再び開く。
+    /// 新着の資料が見つかると CMP-098 に従い新着の帯として再び開く。
     /// 設定のオフや API キーの削除で閉じたあとは、回数上限のままでは再び開かない。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-083][CMP-097][CMP-052][CMP-098][LOG-012]
     #[test]
     fn limit_after_user_close_reopens_as_pill_on_new_found_but_not_after_inactive_close() {
         let mut state = CompanionWindowState::default();
@@ -2018,9 +2018,49 @@ mod tests {
         assert!(log.is_none());
     }
 
+    /// 帯で表示しているときは、調べている間も、資料が見つからなかったときも、ウィンドウの大きさを変えずに内容だけを更新する。
+    // [CMP-088][CMP-089]
+    #[test]
+    fn searching_and_not_found_keep_the_size_of_the_pill() {
+        let mut state = CompanionWindowState::default();
+        let _ = state.apply_snapshot(
+            snapshot_of("note-1", 1, Some(Listening::Listening), vec![]),
+            SyncCause::Start,
+            Moment::simulated(1_000, 1_000),
+            false,
+        );
+        state.opening = false;
+        let target = || "経費精算の手順".to_string();
+        let badges = [
+            Badge::Searching { target: target() },
+            Badge::NotFound { target: target() },
+        ];
+        for (revision, badge) in (2..).zip(badges) {
+            let at = i64::try_from(revision).unwrap() * 1_000;
+            let (action, log) = state.apply_snapshot(
+                snapshot_of(
+                    "note-1",
+                    revision,
+                    Some(Listening::Listening),
+                    vec![(1, badge)],
+                ),
+                SyncCause::Update,
+                Moment::simulated(at, at),
+                true,
+            );
+            assert!(log.is_none());
+            let WindowAction::Emit(payload) = action else {
+                panic!("大きさを変えずに、内容だけを更新するはず");
+            };
+            assert_eq!(payload.mode, CompanionWindowDisplayMode::Pill);
+            assert_eq!(payload.searching.is_some(), revision == 2);
+            assert_eq!(payload.not_found.len(), usize::from(revision == 3));
+        }
+    }
+
     /// OS の閉じる操作で閉じたあとも、回数上限の前後を問わず、見つからなかっただけでは再表示せず、
     /// 新着の資料が見つかると自動展開せずに新着の帯として再び開く。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-083][CMP-097][CMP-052][CMP-098][LOG-012]
     #[test]
     fn external_close_reopens_as_pill_on_new_found_before_and_after_limit() {
         // 回数上限より前に OS の閉じる操作で閉じた場合

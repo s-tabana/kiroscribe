@@ -4036,7 +4036,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-009][IDX-010][IDX-011][IDX-027][CMP-032]
+    // [IDX-001][IDX-009][IDX-010][IDX-011][IDX-027]
     #[cfg(windows)]
     #[test]
     fn case_renames_of_the_root_and_its_parent_keep_the_index_and_watcher() {
@@ -4238,7 +4238,7 @@ mod tests {
         assert_eq!(hits[0].path, file);
     }
 
-    // [IDX-010][IDX-027][CMP-032]
+    // [IDX-010][IDX-027][CMP-072]
     #[cfg(windows)]
     #[test]
     fn a_case_different_replacement_is_missing() {
@@ -4282,7 +4282,7 @@ mod tests {
         assert_eq!(indexer.file_to_open(&path), None);
     }
 
-    // [IDX-027][CMP-032]
+    // [IDX-027]
     #[cfg(windows)]
     #[test]
     fn opening_a_file_retries_saving_the_real_place_without_changing_the_binding() {
@@ -4408,7 +4408,7 @@ mod tests {
         );
     }
 
-    // [CMP-032]
+    // [CMP-074]
     #[test]
     fn unc_paths_use_the_standard_form_when_the_name_and_length_allow_it() {
         for extension in ["docx", "xlsx", "pdf"] {
@@ -4440,7 +4440,7 @@ mod tests {
         assert!(ordinary_unc_path(&format!(r"\\?\UNC\server\share\{stem}a.pdf")).is_none());
     }
 
-    // [CMP-032]
+    // [CMP-032][CMP-072][CMP-074][CMP-075]
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opening_a_companion_file_checks_the_index_and_resolves_only_links_above_the_registered_root()
@@ -6045,6 +6045,33 @@ mod tests {
         indexer.inner.tx.send(Message::Rescan).unwrap();
         indexer.inner.tx.send(Message::Shutdown).unwrap();
         worker.run(rx);
+    }
+
+    /// 同じ場所で作り直したフォルダの資料は、新しい実体から読み直して索引に入ってから開ける。
+    // [CMP-073]
+    #[test]
+    fn a_file_in_a_recreated_folder_is_opened_after_it_is_indexed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = Path::new(&folders[0].path);
+        let file = root.join("a.txt");
+        let (indexer, mut worker, _rx) =
+            queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        assert!(indexer.file_to_open(&file).is_some());
+
+        replace_watched_folder(root);
+        std::fs::write(&file, "改訂版").unwrap();
+        assert!(
+            indexer.file_to_open(&file).is_none(),
+            "索引にあるのは、前の実体の資料"
+        );
+        worker.check_roots();
+        assert_eq!(
+            indexer.search(&["改訂版".into()], None, 8).0.len(),
+            2,
+            "新しい実体から読み直す"
+        );
+        assert!(indexer.file_to_open(&file).is_some());
     }
 
     // [IDX-010][IDX-027][IDX-035]
