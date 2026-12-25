@@ -102,6 +102,10 @@ function configProblems(config) {
     }
     for (const area of group.areas) if (!isArea(area)) problems.push(`${where} の層 ${area} は、areas にありません`);
     const nested = group.within !== undefined;
+    if (group.everyRun !== undefined) {
+      if (typeof group.everyRun !== "boolean") problems.push(`${where} の everyRun は true か false にしてください`);
+      else if (nested) problems.push(`${where} の everyRun は、kinds のある区分にだけ書けます`);
+    }
     if (nested ? group.kinds !== undefined || !config.testGroups[group.within]?.kinds : !isList(isText)(group.kinds) || group.kinds.length === 0) {
       problems.push(`${where} には、kinds（種類の配列）か、within（kinds のある区分の名前）のどちらか一方が要ります`);
     }

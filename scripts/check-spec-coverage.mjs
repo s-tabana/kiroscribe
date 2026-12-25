@@ -10,6 +10,7 @@
 // - 種類に「手動」がある項目は、実機チェックリスト（docs/release-checklist.md）の、どれかの手順の「対応」の行に ID が載っていること
 // - 実機チェックリストの手順の名前が重複していないこと
 // - テストとチェックリストが、仕様一覧にない ID を参照していないこと
+// - テストのファイルに書いた「[NOTE-001]」が、テストに結び付く場所（名前か直前のコメント）かテストの本体にあること
 // - 〔実装待ち〕の印の付いた項目が、未対応の一覧に載っていること
 // - live_api.rs の専用のワークフローで実行するテストがあるときは、live-api.yml の run: の行がそのテストを実行する指定であること
 // - 仕様一覧のすべての行が、項目（続きの行を含む）、見出し、ファイルの先頭の紹介の段落、見出し「説明」の節のどれかであること
@@ -17,6 +18,7 @@
 // - 項目の行と続きの行（コードブロックを除く）で、かっこ（）・かぎかっこ「」・コード（`…`）が行の中で閉じていること
 //
 // テストは、名前（Rust・Kotlin・bash は直前のコメント）に「[NOTE-001]」と書いて項目に結び付ける。
+// 説明で番号を指すときは、角かっこを付けない。
 // 中の ID が見本のテスト（設定の sampleTestFiles）は読まない。
 //
 // まだテストのない項目は、未対応の一覧（docs/spec/pending.txt）に載っているものだけ見逃す。
@@ -31,7 +33,7 @@ import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 import { loadConfig } from "./lib/spec-settings.mjs";
-import { readerOf } from "./lib/test-readers.mjs";
+import { idsOutside, readerOf } from "./lib/test-readers.mjs";
 
 const USAGE =
   "node scripts/check-spec-coverage.mjs [--strict] [--root <リポジトリのルート>] [--config <設定ファイル>]";
@@ -257,7 +259,7 @@ function walk(dir, skipDirs, visit) {
   }
 }
 
-/** そのパスをテストのファイルとして読むときの { scan, bodies, area }。テストとして読まなければ null */
+/** そのパスをテストのファイルとして読むときの { scan, bodies, spans, area }。テストとして読まなければ null */
 export function testReader(file, config = loadConfig()) {
   const root = config.testRoots.find(({ dir }) => file.startsWith(`${dir}/`));
   if (!root || file.split("/").some((part) => config.skipDirs.has(part)) || config.sampleTestFiles.includes(file)) return null;
@@ -271,14 +273,20 @@ export function testReader(file, config = loadConfig()) {
  * ファイルの一覧から、テストをすべて拾う。read はパスから中身を返す関数。
  * 返すのは [{ file, line, name, ids, comment, area }]。comment は、直前のコメントに番号を書く言語だけにある。
  * bodies を指定したときは、本体（body。読めなければ null）も付ける。area は、置き場所か読み取り方の要素に、設定で決めた層。
+ * unbound に配列を渡すと、どのテストにも結び付かない番号 [{ file, line, id }] を足す（設定の読み取りの関数で読むファイルは除く）。
  */
-export function scanTestFiles(files, read, { bodies = false, config = loadConfig() } = {}) {
+export function scanTestFiles(files, read, { bodies = false, config = loadConfig(), unbound } = {}) {
   const tests = [];
   for (const file of files) {
     const reader = testReader(file, config);
     if (!reader) continue;
     const text = read(file);
-    const found = reader.scan(text, file, config);
+    const skipped = [];
+    const found = reader.scan(text, file, config, skipped);
+    if (unbound && reader.spans) {
+      const spans = [...reader.spans(found, text, file), ...skipped];
+      unbound.push(...idsOutside(text, spans).map((entry) => ({ file, ...entry })));
+    }
     const bodyList = bodies ? reader.bodies(found, text, file) : null;
     found.forEach((test, index) => {
       tests.push({ ...test, file, area: reader.area, ...(bodyList && { body: bodyList[index] }) });
@@ -288,12 +296,12 @@ export function scanTestFiles(files, read, { bodies = false, config = loadConfig
 }
 
 /** リポジトリのテストをすべて拾う */
-export function scanTests(root, config = loadConfig()) {
+export function scanTests(root, config = loadConfig(), unbound) {
   const files = new Set();
   for (const { dir } of config.testRoots) {
     walk(join(root, dir), config.skipDirs, (path) => files.add(relative(root, path).split(sep).join("/")));
   }
-  return scanTestFiles(files, (file) => readFileSync(join(root, file), "utf8"), { config });
+  return scanTestFiles(files, (file) => readFileSync(join(root, file), "utf8"), { config, unbound });
 }
 
 // ---- 未対応の一覧・欠番・チェックリスト ----
@@ -459,6 +467,7 @@ function procedureProblems(procedures, { checklistFile }) {
 export function checkCoverage({
   items,
   tests,
+  unbound = [],
   pending = [],
   retired = new Set(),
   checklist = new Set(),
@@ -483,6 +492,16 @@ export function checkCoverage({
       count[test.area] = (count[test.area] ?? 0) + 1;
       refs.set(id, count);
     }
+  }
+  // 角かっこに入れた番号でも、仕様の接頭辞でないもの（SHA-256 など）は ID とみなさない
+  const prefixes = new Set([...items.keys()].map((id) => id.split("-")[0]));
+  for (const { file, line, id } of unbound) {
+    if (!prefixes.has(id.split("-")[0])) continue;
+    problems.push(
+      `${file}:${line} 番号 [${id}] が、どのテストにも結び付いていません。番号をテストの名前（番号を直前のコメントに書く言語では、` +
+        "テストの直前のコメント）へ移してください（describe の名前に書いた番号は、テストに結び付きません）。" +
+        "説明で番号を指すだけなら、角かっこを外してください",
+    );
   }
   /** 区分の層にある、その番号のテストの数 */
   const testsIn = (id, { areas }) => areas.reduce((sum, area) => sum + (refs.get(id)?.[area] ?? 0), 0);
@@ -554,8 +573,7 @@ export function checkCoverage({
     if (items.has(id)) problems.push(`${id} は欠番です（${config.retiredFile}）。項目には新しい番号を使ってください`);
   }
 
-  // チェックリストは角かっこなしで ID を書くので、仕様の接頭辞でないもの（SHA-256 など）は ID とみなさない
-  const prefixes = new Set([...items.keys()].map((id) => id.split("-")[0]));
+  // チェックリストは角かっこなしで ID を書くので、仕様の接頭辞でないものは ID とみなさない
   for (const id of checklist) {
     if (!prefixes.has(id.split("-")[0])) continue;
     if (!items.has(id)) {
@@ -566,7 +584,13 @@ export function checkCoverage({
   }
 
   const inProcedures = procedures && new Set(procedures.flatMap(({ ids }) => ids));
+  /** CI が毎回は動かさない区分の種類 */
+  const occasionalKinds = groups.flatMap(({ kinds, everyRun }) => (everyRun === false ? (kinds ?? []) : []));
+  /** 自動テストの種類が、occasionalKinds だけの項目か */
+  const isOccasional = ({ kinds }) =>
+    kinds.filter((kind) => config.automatedKinds.includes(kind)).every((kind) => occasionalKinds.includes(kind));
   let covered = 0;
+  let occasionalCovered = 0;
   const missing = Object.fromEntries(groups.map(({ name }) => [name, []]));
   for (const item of items.values()) {
     const { id, kinds } = item;
@@ -630,7 +654,10 @@ export function checkCoverage({
     }
 
     for (const kind of lacks) missing[kind].push(id);
-    if (isAutomated && ok && !lacksTest && lacks.length === 0) covered += 1;
+    if (isAutomated && ok && !lacksTest && lacks.length === 0) {
+      covered += 1;
+      if (isOccasional(item)) occasionalCovered += 1;
+    }
   }
 
   if (strict) {
@@ -658,6 +685,9 @@ export function checkCoverage({
     tests: tests.length,
     taggedTests: tests.filter((test) => test.ids.length > 0).length,
     ...(untestedOf.size > 0 && { untested: untestedOf.size }),
+    ...(occasionalKinds.length > 0 && {
+      occasional: { kinds: occasionalKinds, automated: automated.filter(isOccasional).length, covered: occasionalCovered },
+    }),
   };
   return { problems, summary };
 }
@@ -671,12 +701,18 @@ const referring = ({ place, label }) => (place ? `${place} のテストからの
 /** 件数の要約（Markdown の表。ジョブの Summary と標準出力の両方に使う） */
 export function formatSummary(summary, config = loadConfig()) {
   const { automatedKinds, checklistKind, unverifiedKind } = config;
+  const { occasional } = summary;
+  /** 自動テストの件数のうち、CI が毎回は動かさない種類だけの項目の行 */
+  const occasionalRow = (count) =>
+    occasional ? [`| 　うち、自動テストの種類が CI の毎回は動かさないもの（${occasional.kinds.join("・")}）だけの項目 | ${count} |`] : [];
   const lines = [
     "| 仕様とテストの対応 | 件数 |",
     "| --- | ---: |",
     `| 仕様の項目 | ${summary.total} |`,
     `| 自動テストの対象（種類に ${automatedKinds.join("・")} がある項目） | ${summary.automated} |`,
+    ...occasionalRow(occasional?.automated),
     `| テストあり（求めるテストがすべてそろっている項目） | ${summary.covered} |`,
+    ...occasionalRow(occasional?.covered),
     `| 未対応（未対応の一覧に載っている項目） | ${summary.pendingIds} |`,
     ...Object.entries(config.testGroups).map(
       ([name, { place, label }]) => `| 　${place ? label : `参照する${spaced(label)}`}がない（${name}） | ${summary.pendingLines[name]} |`,
@@ -792,9 +828,12 @@ export function checkRepository({ root = ".", strict = false, config = loadConfi
   const checklist = checklistPath && existsSync(checklistPath) ? readText(checklistPath) : "";
   const procedures = config.deviceCheck && parseProcedures(checklist, config);
 
+  const unbound = [];
+  const tests = scanTests(root, config, unbound);
   const result = checkCoverage({
     items,
-    tests: scanTests(root, config),
+    tests,
+    unbound,
     pending: pending.entries,
     retired: retired.ids,
     checklist: checklistIds(checklist),

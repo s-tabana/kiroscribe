@@ -1,10 +1,13 @@
 // テストのソースから、テストの名前・仕様の番号・本体を読む。言語ごとの読み取りを、設定の readers に書いた名前で選ぶ。
 //
-// 読み取りは { scan, bodies }。
-// - scan(text, file, config): テストの配列 [{ name, line, ids, comment }] を返す。
-//   ids は仕様の番号。comment は、宣言の直前に続くコメントの行（番号を名前に書く言語では付けない）
+// 読み取りは { scan, bodies, spans }。
+// - scan(text, file, config, skipped): テストの配列 [{ name, line, ids, comment }] を返す。
+//   ids は仕様の番号。comment は、宣言の直前に続くコメントの行（番号を名前に書く言語では付けない）。
+//   skipped には、数えないと決めている宣言（`.skip`・`@Ignore`・`#[ignore]` など）の [開始, 終了) を足す
 // - bodies(tests, text, file): scan が返したテストごとの本体の配列を返す。
 //   本体は、コメント・空白・改行・テストの名前を除いた文字列で、読めなければ null
+// - spans(tests, text, file): テストごとに、番号を結び付ける場所と本体を合わせた [開始, 終了) の配列を返す。
+//   本体を読めなければ、名前の終わりまで。設定の読み取りの関数には無い
 
 import {
   KOTLIN_MODIFIERS,
@@ -44,6 +47,14 @@ function lineOf(starts, at) {
   return low + 1;
 }
 
+/** text の中の番号のうち、spans（[開始, 終了) の並び）のどれにも入らないものを [{ id, line }] で返す */
+export function idsOutside(text, spans) {
+  const starts = lineStartsOf(text);
+  return [...text.matchAll(ID_IN_BRACKETS)]
+    .filter(({ index }) => !spans.some(([from, to]) => from <= index && index < to))
+    .map((match) => ({ id: match[1], line: lineOf(starts, match.index) }));
+}
+
 /** 本体。宣言の始まりから終わりまでのうち、名前（[開始, 終了)）とコメントを除く */
 const bodyOf = (text, start, [nameStart, nameEnd], end, comments) =>
   compact(withoutComments(text, start, nameStart, comments) + withoutComments(text, nameEnd, end + 1, comments));
@@ -58,7 +69,8 @@ const RUST_FN = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\p{XID_Continue
  * { start: 始まりの行, attributes: 属性の文, at: 属性の後の位置, rest: at から行の終わりまで } で返す。
  */
 function rustLines(text) {
-  const { pairs } = lexRust(text);
+  const lexed = lexRust(text);
+  const { pairs } = lexed;
   const starts = lineStartsOf(text);
   const lineEnd = (i) => (i + 1 < starts.length ? starts[i + 1] - 1 : text.length);
   const attributeAt = /[ \t]*(#\[)/y;
@@ -92,16 +104,16 @@ function rustLines(text) {
   };
 
   const lineAt = (i) => text.slice(starts[i], lineEnd(i)).trim();
-  return { starts, lineAt, headOf };
+  return { starts, lineAt, headOf, lexed };
 }
 
 /**
  * `#[test]`・`#[tokio::test]` の付いた関数ごとに、直前に続くコメント（`//`・`///`）に書かれた ID を参照として返す。
  * `#[ignore]` 付きで数えるのは、専用のワークフローで実行するテストのファイル（設定の liveApi）の、決まった属性のものだけ。
  */
-function scanRust(text, file, { liveApi }) {
+function scanRust(text, file, { liveApi }, skipped = []) {
   const countedIgnore = liveApi && file === liveApi.testFile ? liveApi.ignoreAttribute : null;
-  const { starts, lineAt, headOf } = rustLines(text);
+  const { starts, lineAt, headOf, lexed } = rustLines(text);
   const tests = [];
   for (let index = 0; index < starts.length; index += 1) {
     const head = headOf(index);
@@ -129,8 +141,12 @@ function scanRust(text, file, { liveApi }) {
     let ignored = attributes.some((attribute) => /^#\[ignore\b/.test(attribute));
     // 専用のワークフローの確認（checkLiveApiWorkflow）と同じく、行の全体が決まった属性のものだけを数える
     for (let i = first; ignored && i < index; i += 1) if (lineAt(i) === countedIgnore) ignored = false;
-    if (!isTest || ignored) continue;
+    if (!isTest) continue;
     const nameEnd = head.at + fn[0].length;
+    if (ignored) {
+      skipped.push([starts[first], itemEnd(text, nameEnd, lexed) + 1]);
+      continue;
+    }
     tests.push({
       name: fn[1],
       line: index + 1,
@@ -150,6 +166,12 @@ function rustBodies(tests, text) {
     const end = itemEnd(text, nameRange[1], lexed);
     return end === -1 ? null : bodyOf(text, at, nameRange, end, lexed.comments);
   });
+}
+
+/** Rust のテストの、直前のコメントから関数の終わりまで */
+function rustSpans(tests, text) {
+  const lexed = lexRust(text);
+  return tests.map(({ at, nameRange }) => [at, Math.max(nameRange[1], itemEnd(text, nameRange[1], lexed) + 1)]);
 }
 
 // ---- JavaScript・TypeScript ----
@@ -189,20 +211,72 @@ const TEST_MODIFIERS = new Set(
   "each for only concurrent sequential fails fail expectFailure skipIf runIf".split(" "),
 );
 
+/** テストを実行しないと決める語。この語の付いた宣言は、テストとして数えない */
+const SKIP_MODIFIERS = new Set(["skip", "todo", "fixme"]);
+
+/** 型引数の後の、空白とコメントを挟んだ「(」 */
+const PAREN_AFTER_TYPES = /(?:\s|\/\/.*|\/\*[^]*?\*\/)*\(/y;
+
+/**
+ * 型引数の「<」（start の位置）に対応する「>」の位置を返す。中のかっこは lexed の対応で飛ばし、
+ * 文字列・コメント・「=>」の中の「<」「>」は数えない。型引数として読めなければ -1
+ */
+function typeArgumentsEnd(text, start, { pairs, comments }) {
+  const commentEnds = new Map(comments);
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (commentEnds.has(i)) {
+      i = commentEnds.get(i) - 1;
+    } else if (char === '"' || char === "'" || char === "`") {
+      i = stringEnd(text, i);
+      if (i === -1) return -1;
+    } else if (char === "(" || char === "[" || char === "{") {
+      if (!pairs.has(i)) return -1;
+      i = pairs.get(i);
+    } else if (text.startsWith("=>", i)) {
+      i += 1;
+    } else if (char === "<") {
+      depth += 1;
+    } else if (char === ">") {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (char === ")" || char === "]" || char === "}" || char === ";" || /^(?:&&|\|\|)/.test(text.slice(i, i + 2))) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+const lexScriptFile = (text, file) => lexScript(text, { jsx: /\.[jt]sx$/.test(file) });
+
+/** 呼び出しの「(」に対応する「)」の次の位置。対応が分からなければ 0 */
+const callEnd = (text, open, { pairs }) => (pairs.get(open) ?? closingParen(text, open)) + 1;
+
 /**
  * vitest・node:test・Playwright のテストを拾う。`it("名前", …)`・`test("名前", …)` と、
- * `it.each(表)("名前", …)` の形の名前に書かれた ID を参照として返す。
+ * `it.each(表)("名前", …)`・`it.each<型>(表)("名前", …)` の形の名前に書かれた ID を参照として返す。
  * 実行しないテスト（`.skip`・`.todo`・`.fixme`）と、テストの組（`test.describe`）は数えない。
  */
-function scanScript(text) {
+function scanScript(text, file, config, skipped = []) {
   const tests = [];
-  const call = /(?<![\w.$])(?:it|test)((?:\.\w+)*)\s*\(/g;
+  let lexed = null;
+  const lex = () => (lexed ??= lexScriptFile(text, file));
+  // 型引数の「<」は、名前か修飾の語に続けて書いたものだけを読む（`it < count` は比較）
+  const call = /(?<![\w.$])(?:it|test)((?:\.\w+)*)(?:\s*\(|(?=<))/g;
   for (const match of text.matchAll(call)) {
     const lineStart = text.lastIndexOf("\n", match.index) + 1;
     // コメントにした行は数えない
     if (text.slice(lineStart, match.index).includes("//")) continue;
-    if (!match[1].split(".").filter(Boolean).every((modifier) => TEST_MODIFIERS.has(modifier))) continue;
+    const modifiers = match[1].split(".").filter(Boolean);
+    if (!modifiers.every((modifier) => TEST_MODIFIERS.has(modifier) || SKIP_MODIFIERS.has(modifier))) continue;
     let open = match.index + match[0].length - 1;
+    if (text[open] !== "(") {
+      const end = typeArgumentsEnd(text, open + 1, lex());
+      const paren = end === -1 ? null : matchAt(PAREN_AFTER_TYPES, text, end + 1);
+      if (!paren) continue;
+      open = end + paren[0].length;
+    }
     let name = null;
     let nameRange = null;
     // `it.each(表)("名前")` のように、名前の前に引数のかっこが挟まる形は 1 つ読み飛ばす
@@ -223,6 +297,10 @@ function scanScript(text) {
       open = close + next[0].length;
     }
     if (name === null) continue;
+    if (modifiers.some((modifier) => SKIP_MODIFIERS.has(modifier))) {
+      skipped.push([match.index, callEnd(text, open, lex())]);
+      continue;
+    }
     const line = text.slice(0, match.index).split("\n").length;
     tests.push({ name, line, ids: idsIn(name), at: match.index, paren: open, nameRange });
   }
@@ -231,13 +309,19 @@ function scanScript(text) {
 
 /** JavaScript・TypeScript のテストの本体（`it(` から閉じかっこまで。名前の文字列は除く） */
 function scriptBodies(tests, text, file) {
-  const { pairs, comments } = lexScript(text, { jsx: /\.[jt]sx$/.test(file) });
+  const { pairs, comments } = lexScriptFile(text, file);
   return tests.map(({ at, paren, nameRange }) => {
     const end = pairs.get(paren);
     // 閉じかっこの後が文の区切りでなければ、かっこの対応を読み誤っている
     if (end === undefined || !/^[ \t]*(?:$|[\r\n;,.)\]}]|\/[/*])/.test(text.slice(end + 1, end + 80))) return null;
     return bodyOf(text, at, nameRange, end, comments);
   });
+}
+
+/** JavaScript・TypeScript のテストの、名前から閉じかっこまで（`it.each` の表は含めない） */
+function scriptSpans(tests, text, file) {
+  const lexed = lexScriptFile(text, file);
+  return tests.map(({ paren, nameRange }) => [nameRange[0], Math.max(nameRange[1], callEnd(text, paren, lexed))]);
 }
 
 // ---- Kotlin ----
@@ -257,7 +341,7 @@ const kotlinCommentLines = (text) =>
  * Kotlin（JUnit 4）の `@Test` の付いた関数ごとに、直前に続くコメントに書かれた ID を参照として返す。
  * コメントは、注釈の間に書いてもよい。`@Ignore` の付いた関数と、`@Ignore` の付いたクラスの中のテストは数えない。
  */
-function scanKotlin(text) {
+function scanKotlin(text, file, config, skipped = []) {
   const lexed = lexKotlin(text);
   // 途中から読めないときも、残りの行の先頭にある注釈とコメントから、テストと番号を拾う（本体は読めない扱いになる）
   const rest = (pattern) =>
@@ -316,7 +400,15 @@ function scanKotlin(text) {
     }
     done = Math.max(i, start + 1);
     if (names.includes("Ignore")) {
-      if (/^(?:class|object)\s/.test(text.slice(i, i + 8))) done = Math.max(done, itemEnd(text, i, lexed));
+      let end = -1;
+      if (/^(?:class|object)\s/.test(text.slice(i, i + 8))) {
+        end = itemEnd(text, i, lexed);
+        done = Math.max(done, end);
+      } else {
+        const ignored = matchAt(KOTLIN_FUNCTION, text, i);
+        if (ignored) end = kotlinFunctionEnd(text, i + ignored[0].length, lexed);
+      }
+      if (end !== -1) skipped.push([commentsAbove(start), end + 1]);
       continue;
     }
     const fn = names.includes("Test") && matchAt(KOTLIN_FUNCTION, text, i);
@@ -330,6 +422,7 @@ function scanKotlin(text) {
       line: lineOf(starts, i),
       ids: comment.flatMap(idsIn),
       comment,
+      from,
       at: start,
       nameRange: [nameStart, nameEnd],
     });
@@ -344,6 +437,12 @@ function kotlinBodies(tests, text) {
     const end = kotlinFunctionEnd(text, nameRange[1], lexed);
     return end === -1 ? null : bodyOf(text, at, nameRange, end, lexed.comments);
   });
+}
+
+/** Kotlin のテストの、直前のコメントから関数の終わりまで */
+function kotlinSpans(tests, text) {
+  const lexed = lexKotlin(text);
+  return tests.map(({ from, nameRange }) => [from, Math.max(nameRange[1], kotlinFunctionEnd(text, nameRange[1], lexed) + 1)]);
 }
 
 // ---- bash ----
@@ -368,12 +467,14 @@ function scanBash(text) {
     const line = lineOf(starts, match.index);
     const comment = [];
     for (let i = line - 2; i >= 0 && /^\s*#(?!!)/.test(lines[i]); i -= 1) comment.unshift(lines[i].replace(/^\s*#+/, ""));
+    const from = starts[line - 1 - comment.length];
     const nameStart = match.index + head.length;
     tests.push({
       name,
       line,
       ids: comment.flatMap(idsIn),
       comment,
+      from,
       at: match.index,
       nameRange: [nameStart, nameStart + name.length],
       brace,
@@ -390,13 +491,19 @@ function bashBodies(tests, text) {
   );
 }
 
+/** bash のテストの、直前のコメントから関数の閉じかっこまで */
+function bashSpans(tests, text) {
+  const { pairs } = lexBash(text);
+  return tests.map(({ from, nameRange, brace }) => [from, Math.max(nameRange[1], (pairs.get(brace) ?? -1) + 1)]);
+}
+
 // ---- 読み取りの選択 ----
 
 const READERS = {
-  rust: { scan: scanRust, bodies: rustBodies },
-  script: { scan: scanScript, bodies: scriptBodies },
-  kotlin: { scan: scanKotlin, bodies: kotlinBodies },
-  bash: { scan: scanBash, bodies: bashBodies },
+  rust: { scan: scanRust, bodies: rustBodies, spans: rustSpans },
+  script: { scan: scanScript, bodies: scriptBodies, spans: scriptSpans },
+  kotlin: { scan: scanKotlin, bodies: kotlinBodies, spans: kotlinSpans },
+  bash: { scan: scanBash, bodies: bashBodies, spans: bashSpans },
 };
 
 /** 設定に書かれた読み取りの関数を、READERS と同じ形にする */

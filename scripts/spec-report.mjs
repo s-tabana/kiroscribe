@@ -200,9 +200,13 @@ const problemNote = ({ problemCount }) =>
   problemCount > 0 ? `検査で ${problemCount} 件の問題が見つかりました。一覧に出ていない項目やテストがある可能性があります。` : "";
 
 function countRows({ summary, unchecked }) {
+  const { occasional } = summary;
   return [
     ["仕様の項目", summary.total],
     ["自動テストで確かめるもの", summary.automated],
+    ...(occasional
+      ? [[`　うち、自動テストの種類が CI の毎回は動かさないもの（${occasional.kinds.join("・")}）だけのもの`, occasional.automated]]
+      : []),
     ["実機で確かめるもの", summary.manual],
     ["　うち、実機だけで確かめるもの", summary.manualOnly, "manual-only"],
     ["確かめていないもの", unchecked.length, "unchecked"],

@@ -11,7 +11,7 @@ import { checkRepository, formatSummary, parsePending, parseUntested, scanTests 
 import { checkDevices } from "./device-checks.mjs";
 import { completeConfig, loadConfig } from "./lib/spec-settings.mjs";
 import { compareRepository, renderDiff } from "./spec-diff.mjs";
-import { readReport, renderHtml } from "./spec-report.mjs";
+import { readReport, renderHtml, renderSummary } from "./spec-report.mjs";
 
 const SCRIPTS = fileURLToPath(new URL(".", import.meta.url));
 
@@ -156,6 +156,90 @@ test("このリポジトリの設定の種類と区分は、仕様一覧の「�
   assert.deepEqual(current.kinds, ["単体", "結合", "E2E", "手動", "未検証"]);
   assert.deepEqual(current.automatedKinds, ["単体", "結合", "E2E"]);
   assert.deepEqual(Object.keys(current.testGroups), ["test", "tauri", "e2e"]);
+});
+
+test("Kotlin の @Ignore と bash: 数えないテストの番号は結び付かない番号にせず、離れたコメントと補助の関数の番号は失敗にする", () => {
+  const root = makeDir({
+    ...FILES,
+    "app/unit/IgnoreTest.kt": lines(
+      "class IgnoreTest {",
+      "    // [CART-001]",
+      "    @Ignore",
+      '    @Test fun skipped() { log("[CART-001]") }',
+      "    // [CART-001] 補助の関数",
+      "    fun helper() {}",
+      "    // [CART-001]",
+      "    @Test fun counted() {",
+      '        log("[CART-002]")',
+      "    }",
+      "}",
+      '@Ignore("[CART-001]")',
+      "class Skipped {",
+      "    // [CART-001]",
+      "    @Test fun inside() {}",
+      "}",
+    ),
+    "app/unit/save.sh": lines("# [CART-001] 離れたコメント", "", "# [CART-002]", "test_save() {", '  echo "[CART-003]" # [CART-004]', "}"),
+  });
+  assert.deepEqual(
+    checkRepository({ root, config }).problems.map((problem) => problem.split(" が、")[0]),
+    ["app/unit/IgnoreTest.kt:5 番号 [CART-001]", "app/unit/save.sh:1 番号 [CART-001]"],
+  );
+});
+
+test("読み取りの関数（設定）で読むファイルの番号は、結び付かない番号の確認の対象にしない", () => {
+  const root = makeDir({ ...FILES, "app/answer/cases.txt": lines("[CART-003] 近い品物を選ぶ") + "" });
+  const reader = (text) => (text ? [{ name: "固定の名前", line: 1, ids: ["CART-003"] }] : []);
+  const custom = completeConfig({ ...CONFIG, testRoots: [...CONFIG.testRoots.slice(0, 2), { dir: "app/answer", area: "answer", readers: [[/\.txt$/, reader]] }] });
+  assert.deepEqual(checkRepository({ root, config: custom }).problems, []);
+});
+
+// ---- CI が毎回は動かさない区分 ----
+
+const occasional = (name) => ({ ...CONFIG, testGroups: { ...CONFIG.testGroups, [name]: { ...CONFIG.testGroups[name], everyRun: false } } });
+
+test("CI が毎回は動かさない区分（everyRun: false）の種類だけで確かめる項目を、件数で分けて出す", () => {
+  const root = makeDir({
+    ...FILES,
+    "app/spec/cart.md": lines(
+      "# CART: かご",
+      "",
+      "- **CART-001** ［部品］ 品物を足す。",
+      "- **CART-002** ［部品・端末］ かごを開く。",
+      "- **CART-003** ［回答］ 品物を提案する。",
+      "- **CART-004** ［目視］ 紙に印刷する。",
+      "- **CART-005** ［回答］ 品物を並べる。",
+      "- **CART-006** ［部品・回答］ 品物を消す。",
+    ),
+    "app/unit/CartTest.kt": lines("class CartTest {", "    // [CART-001][CART-006]", "    @Test fun add() {}", "}"),
+    "app/answer/cases.txt": lines("[CART-003] 近い品物を選ぶ", "[CART-006] 品物を消す"),
+    "app/spec/pending.txt": lines("CART-005 answer"),
+  });
+  const settings = completeConfig(occasional("answer"));
+  const { problems, summary } = checkRepository({ root, config: settings });
+  assert.deepEqual(problems, []);
+  const table = formatSummary(summary, settings);
+  assert.match(table, /\| 自動テストの対象（種類に 部品・端末・回答 がある項目） \| 5 \|\n\| 　うち、自動テストの種類が CI の毎回は動かさないもの（回答）だけの項目 \| 2 \|\n/);
+  assert.match(table, /\| テストあり（求めるテストがすべてそろっている項目） \| 4 \|\n\| 　うち、自動テストの種類が CI の毎回は動かさないもの（回答）だけの項目 \| 1 \|\n/);
+
+  const report = readReport(root, settings);
+  const markdown = renderSummary(report, { repoUrl: "https://github.example/o/r", sha: "0".repeat(40) });
+  assert.match(markdown, /\| 自動テストで確かめるもの \| 5 \|\n\| 　うち、自動テストの種類が CI の毎回は動かさないもの（回答）だけのもの \| 2 \|\n/);
+
+  // 区分を書かない設定は、行を足さない
+  const plain = checkRepository({ root, config });
+  assert.doesNotMatch(formatSummary(plain.summary, config), /毎回は動かさない/);
+});
+
+test("everyRun は true か false で書き、kinds のある区分にだけ書ける", () => {
+  assert.throws(
+    () => completeConfig({ ...CONFIG, testGroups: { ...CONFIG.testGroups, answer: { ...CONFIG.testGroups.answer, everyRun: "no" } } }),
+    /testGroups の answer の everyRun は true か false にしてください/,
+  );
+  assert.throws(
+    () => completeConfig({ ...CONFIG, testGroups: { ...CONFIG.testGroups, nested: { within: "unit", areas: ["unit"], label: "テスト", everyRun: false } } }),
+    /testGroups の nested の everyRun は、kinds のある区分にだけ書けます/,
+  );
 });
 
 // ---- 省ける設定 ----

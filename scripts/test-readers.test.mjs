@@ -133,6 +133,74 @@ test("Playwright・vitest: 組・準備・手順の宣言は数えず、テス�
   );
 });
 
+test("vitest: 型引数を付けた it・test のテストを読み、名前の番号を数える", () => {
+  const tests = read("script", [
+    'it.each<[string, unknown]>([["a", 1]])("[NOTE-001] 表 %s", (name) => {});',
+    'test.each<{ a: Map<string, number> }>(cases)("[NOTE-002] 入れ子の型引数", () => {});',
+    "it.each<(value: string) => Promise<void>>(cases)(\"[NOTE-003] 型引数の中の関数の型\", () => {});",
+    'it.each<[">", \'(\', `)${string}`]>(cases)("[NOTE-004] 型引数の中の文字列", () => {});',
+    "it.each<{",
+    "  // > ( のあるコメント",
+    "  a: string; /* > ) */",
+    "  b: (number | string)[];",
+    "}>(cases)(",
+    '  "[NOTE-005] 改行とコメント",',
+    "  () => {},",
+    ");",
+    "it.each<[string]> (cases)",
+    '  ("[NOTE-006] 型引数の後ろの空白と改行", () => {});',
+    "it.each<[string]>",
+    "  // 表",
+    '  (cases)("[NOTE-007] 型引数の後ろのコメント", () => {});',
+    'test<{ page: Page }>("[NOTE-008] 修飾の語が無い", async () => {});',
+    'it.concurrent.only.each<Row>(cases)("[NOTE-009] 修飾の語の組み合わせ", () => {});',
+    'it.for<Row>(cases)("[NOTE-010] for", () => {});',
+    'it<Context>("[NOTE-011] it の型引数", () => {});',
+  ], "a.test.ts");
+  assert.deepEqual(
+    tests.map(({ line, ids }) => [line, ...ids].join(" ")),
+    [
+      "1 NOTE-001",
+      "2 NOTE-002",
+      "3 NOTE-003",
+      "4 NOTE-004",
+      "5 NOTE-005",
+      "13 NOTE-006",
+      "15 NOTE-007",
+      "18 NOTE-008",
+      "19 NOTE-009",
+      "20 NOTE-010",
+      "21 NOTE-011",
+    ],
+  );
+  assert.equal(tests[0].body, 'it.each<[string,unknown]>([["a",1]])(,(name)=>{})');
+  assert.ok(tests.every(({ body }) => body !== null));
+});
+
+test("vitest: 型引数の形は、.tsx と改行が CRLF のファイルでも読む", () => {
+  const tests = read("script", [
+    'it.each<[string, Array<number>]>(cases)("[NOTE-001] 画面", () => {\r',
+    "  render(<List<string> items={[]}>[ (</List>);\r",
+    "});\r",
+    "it.each<[string]>\r",
+    '(cases)("[NOTE-002] 改行", () => {});\r',
+  ], "a.test.tsx");
+  assert.deepEqual(summary(tests), ["1 [NOTE-001] 画面 NOTE-001", "4 [NOTE-002] 改行 NOTE-002"]);
+  assert.ok(tests.every(({ body }) => body !== null));
+});
+
+test("vitest: 型引数の形でも、テストでない宣言と、比較の「<」は数えない", () => {
+  const tests = read("script", [
+    'test.describe.each<Row>(cases)("[NOTE-001] 表の組", () => {});',
+    'it.skip.each<Row>(cases)("[NOTE-002] 動かさない", () => {});',
+    "for (let it = 0; it<limit; it += 1) run(it);",
+    'if (test<limit && rest > ("[NOTE-003]")) {}',
+    'if (test<limit || rest > ("[NOTE-005]")) {}',
+    'it.each<[string](cases)("[NOTE-004] 閉じていない型引数", () => {});',
+  ], "a.test.ts");
+  assert.deepEqual(tests, []);
+});
+
 // ---- Kotlin ----
 
 test("Kotlin: @Test の付いた関数を、注釈の並べ方・名前の書き方によらず読む", () => {
