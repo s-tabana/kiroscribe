@@ -179,7 +179,7 @@ pub struct IndexStatus {
     pub revision: u64,
 }
 
-/// 読めなかったプロファイルの履歴かブックマーク 1 件（IDX-025）。
+/// 読めなかったプロファイルの履歴かブックマーク 1 件（IDX-084）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserFailure {

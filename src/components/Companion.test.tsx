@@ -331,7 +331,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     return { ...rendered, list };
   }
 
-  it("[IDX-020][IDX-029] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
+  it("[IDX-020][IDX-064][IDX-065][IDX-029][IDX-067][IDX-080][IDX-025] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend, list } = setupBrowser();
     await section();
@@ -362,7 +362,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     expect((await backend.getSettings()).browserProfiles).toEqual([{ browser: "chrome", dir: "Default" }]);
   });
 
-  it("[IDX-029] オフにすると一覧を閉じ、もう一度オンにすると同じ選択で表示する", async () => {
+  it("[IDX-068] オフにすると一覧を閉じ、もう一度オンにすると同じ選択で表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setupBrowser({
       companionBrowser: true,
@@ -381,7 +381,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     expect(screen.getByRole("checkbox", { name: "Chrome: 仕事用" })).not.toBeChecked();
   });
 
-  it("[IDX-025] 読めなかった履歴とブックマークの理由を表示し、一覧にないプロファイルは選択を外せる", async () => {
+  it("[IDX-084] 読めなかった履歴とブックマークの理由を表示し、一覧にないプロファイルは選択を外せる", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({
       settings: {

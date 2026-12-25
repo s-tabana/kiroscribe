@@ -788,7 +788,7 @@ mod tests {
         );
     }
 
-    // [IDX-024][CMP-079][CMP-082][CMP-056][CMP-057]
+    // [IDX-024][IDX-076][CMP-079][CMP-082][CMP-056][CMP-057]
     #[test]
     fn browser_pages_send_only_the_title_and_the_url_without_query_and_fragment() {
         let url = "http://wiki.example.com/docs(1)/expense?id=EXAMPLE";
@@ -858,7 +858,7 @@ mod tests {
         assert!(!message.contains("経理 / 申請"), "{message}");
     }
 
-    // [CMP-012][CMP-063][IDX-024]
+    // [CMP-012][CMP-063]
     #[test]
     fn browser_pages_rank_with_the_other_sources_and_keep_excerpts_short() {
         let long = "長".repeat(700);
@@ -881,7 +881,7 @@ mod tests {
     }
 
     /// ブラウザは、題名のないページの題名を、スキームや `www.` を省いた URL にする。
-    // [IDX-024][CMP-079][CMP-082]
+    // [IDX-077][IDX-078][CMP-079][CMP-082]
     #[test]
     fn page_titles_shaped_like_the_url_are_not_sent() {
         for (url, title) in [
@@ -980,7 +980,7 @@ mod tests {
         }
     }
 
-    // [IDX-024][CMP-079]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_keep_their_words_and_drop_queries_of_the_same_host() {
         let sent = |url: &str, title: &str| {
@@ -1065,7 +1065,7 @@ mod tests {
         }
     }
 
-    // [CMP-062][IDX-024]
+    // [CMP-062]
     #[test]
     fn pages_sent_alike_are_merged_into_the_newest_one() {
         let mut pages: Vec<PageHit> = (0..8)
@@ -1114,7 +1114,7 @@ mod tests {
         );
     }
 
-    // [CMP-062][IDX-024]
+    // [CMP-062]
     #[test]
     fn merged_pages_are_ranked_by_their_best_match() {
         // フォルダ「経費精算」のブックマーク（?view=1）は 2 語に一致し、同じページの履歴（?view=2）は 1 語に一致する

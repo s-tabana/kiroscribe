@@ -1,4 +1,4 @@
-//! 見つけた Chrome と Edge のプロファイルの一覧（IDX-029）。
+//! 見つけた Chrome と Edge のプロファイルの一覧（IDX-029・IDX-066）。
 
 use std::path::Path;
 
@@ -127,6 +127,7 @@ mod tests {
         BrowserRoots::from_local_app_data(dir)
     }
 
+    // [IDX-066]
     #[test]
     fn profiles_come_from_info_cache_without_guest_system_and_ephemeral_ones() {
         let dir = tempfile::tempdir().unwrap();
@@ -178,6 +179,7 @@ mod tests {
         assert!(list_profiles(&roots)[0].profiles.is_empty());
     }
 
+    // [IDX-025]
     #[test]
     fn a_missing_or_broken_local_state_is_reported() {
         let dir = tempfile::tempdir().unwrap();

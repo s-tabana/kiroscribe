@@ -5,7 +5,7 @@ use std::time::Instant;
 use super::*;
 
 /// 読み取り元の状態には、`History` の変更カウンターを含める（大きさが同じ書き込みも分かる）。
-// [IDX-021]
+// [IDX-070]
 #[test]
 fn a_write_of_the_same_size_changes_the_state_of_the_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -20,7 +20,7 @@ fn a_write_of_the_same_size_changes_the_state_of_the_source() {
 }
 
 /// 写し直すときは、間をおく。
-// [IDX-021]
+// [IDX-070]
 #[test]
 fn a_history_is_copied_again_after_a_wait() {
     let dir = tempfile::tempdir().unwrap();
@@ -37,7 +37,7 @@ fn a_history_is_copied_again_after_a_wait() {
 }
 
 /// 付随ファイルの状態を確かめられないときは、`History` を写し始めない。
-// [IDX-021][IDX-025]
+// [IDX-084]
 #[cfg(unix)]
 #[test]
 fn a_history_is_not_copied_when_a_side_file_cannot_be_checked() {

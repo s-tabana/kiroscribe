@@ -1,4 +1,4 @@
-//! Chrome と Edge の履歴とブックマーク（IDX-020〜IDX-033）。
+//! Chrome と Edge の履歴とブックマーク（仕様は docs/spec/idx.md の「ブラウザの履歴とブックマーク」）。
 //!
 //! ブラウザのファイルは読むだけで、変えない。ページの本文は読まない。
 //!
@@ -111,7 +111,7 @@ pub fn selected_profiles(settings: &Settings) -> Vec<ProfileRef> {
     profiles
 }
 
-/// 読めなかった理由（IDX-025）。
+/// 読めなかった理由（IDX-084）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReadFailure {
@@ -212,7 +212,6 @@ mod unit_tests {
         assert!(selected_profiles(&settings(true, true, Vec::new())).is_empty());
     }
 
-    // [IDX-022]
     #[test]
     fn rows_with_the_same_url_become_one_page() {
         let entry = |url: &str, title: &str, last_visit, visits| PageEntry {

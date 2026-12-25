@@ -29,7 +29,6 @@ fn pages_are_not_searched_while_suspended_or_after_the_index_files_were_removed(
 }
 
 /// 空白だけの検索語は、検索語がないものとして、何も返さない。
-// [IDX-024]
 #[test]
 fn blank_terms_find_nothing() {
     let index = SearchIndex::open_in_memory().unwrap();

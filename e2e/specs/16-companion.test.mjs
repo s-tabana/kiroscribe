@@ -158,7 +158,7 @@ test("[CMP-021][CMP-022][CMP-027][CMP-029][CMP-034][DAT-001][SEC-011][IPC-005] �
   assert.equal(ctx.server.messages.length, 2, "ノートを開き直しても API を再度呼ばない");
 });
 
-test("[IDX-020][IDX-029][IDX-026] ブラウザの履歴とブックマークは初期値でオフ。オンにしてプロファイルを選ぶと、ブックマークのページが資料になり、ブラウザで開ける", async (ctx) => {
+test("[IDX-020][IDX-065][IDX-029][IDX-026] ブラウザの履歴とブックマークは初期値でオフ。オンにしてプロファイルを選ぶと、ブックマークのページが資料になり、ブラウザで開ける", async (ctx) => {
   const url = "http://wiki.example.com/expense?id=1";
   const title = "経費の申請のページ";
   const userData = path.join(ctx.work.dir, "browser", "Google", "Chrome", "User Data");

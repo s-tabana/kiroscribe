@@ -1433,7 +1433,7 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
 
 /// 「設定を保存」でプロファイルを選んだ時点・録音を始めた時点・「索引を作り直す」で読み直し、オフにすると探さない。
 /// ブックマークは、作業フォルダの中の架空のプロファイルから読む。
-// [IDX-023][IDX-030]
+// [IDX-023][IDX-080][IDX-030]
 #[test]
 fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     let h = Harness::new();
@@ -1496,7 +1496,7 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
 
 /// ブックマークのページは、答えの資料になり、索引にあるあいだだけ既定のブラウザで開ける。
 /// AI には、クエリを除いた URL を送る。
-// [CMP-031][CMP-079][IDX-024][IDX-026]
+// [CMP-031][CMP-079][IDX-024][IDX-026][IDX-086]
 #[test]
 fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     const URL: &str = "http://wiki.example.com/expense?id=EXAMPLE";

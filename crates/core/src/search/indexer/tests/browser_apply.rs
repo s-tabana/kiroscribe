@@ -86,7 +86,6 @@ impl Applying {
     }
 }
 
-// [IDX-023][IDX-030]
 #[test]
 fn pages_are_not_applied_while_a_command_is_waiting() {
     let mut applying = Applying::new();
@@ -98,7 +97,6 @@ fn pages_are_not_applied_while_a_command_is_waiting() {
 }
 
 /// 反映できなかったあとは、時間をおいてから反映する。
-// [IDX-023]
 #[test]
 fn pages_are_applied_again_only_after_the_retry_interval() {
     let mut applying = Applying::new();
@@ -110,7 +108,7 @@ fn pages_are_applied_again_only_after_the_retry_interval() {
 }
 
 /// 検索を止めているときと、ほかの書き込みを止めているときは、反映しない。
-// [IDX-023][IDX-035]
+// [IDX-035]
 #[test]
 fn pages_are_not_applied_while_search_is_suspended_or_writes_are_paused() {
     let mut applying = Applying::new();
@@ -130,7 +128,6 @@ fn pages_are_not_applied_while_search_is_suspended_or_writes_are_paused() {
 }
 
 /// 反映するものがないときは、検索を止めていても、反映のやり直しを予定しない。
-// [IDX-023]
 #[test]
 fn no_retry_is_scheduled_when_there_is_nothing_to_apply() {
     let mut applying = Applying::new();
@@ -139,7 +136,6 @@ fn no_retry_is_scheduled_when_there_is_nothing_to_apply() {
     assert!(applying.worker.browser_retry_at.is_none());
 }
 
-// [IDX-023][IDX-030]
 #[test]
 fn clearing_the_selection_does_not_create_an_index() {
     let mut applying = Applying::new();

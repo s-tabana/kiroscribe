@@ -1,4 +1,4 @@
-//! 履歴（IDX-021・IDX-022）。
+//! 履歴（IDX-021・IDX-069・IDX-070・IDX-022・IDX-072）。
 //!
 //! `History` と付随するファイルを、アプリのデータのフォルダの中の一時フォルダへ写してから読む。
 //! 写しには索引に入れない情報（検索語・ダウンロードの記録など）も含まれるので、読み終えたときも失敗したときも消す。
@@ -298,7 +298,7 @@ pub(crate) mod tests {
         std::fs::read_dir(work).map_or(0, |entries| entries.count())
     }
 
-    // [IDX-021][IDX-022]
+    // [IDX-021][IDX-069][IDX-022][IDX-075]
     #[test]
     fn history_is_read_from_a_copy_which_is_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,7 +340,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
     }
 
-    // [IDX-022]
+    // [IDX-072]
     #[test]
     fn pages_in_the_search_term_table_are_not_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -418,7 +418,7 @@ pub(crate) mod tests {
     }
 
     /// 検査に通らない写しは写し直し、3 回続けて通らなければ「書き込み中」にする。写しは残さない。
-    // [IDX-021]
+    // [IDX-069][IDX-070]
     #[test]
     fn an_inconsistent_copy_is_copied_again_and_given_up_after_three_times() {
         let dir = tempfile::tempdir().unwrap();
@@ -465,7 +465,7 @@ pub(crate) mod tests {
     }
 
     /// 検査がエラーにならず「ok」以外を返す写しも使わない（ここでは、空の値を許さない列に空の値がある）。
-    // [IDX-021]
+    // [IDX-070]
     #[test]
     fn a_copy_that_does_not_pass_the_check_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -494,7 +494,7 @@ pub(crate) mod tests {
         assert_eq!(copies_left(&work), 0);
     }
 
-    // [IDX-021]
+    // [IDX-069][IDX-084]
     #[test]
     fn failures_are_classified_and_leave_no_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -517,7 +517,7 @@ pub(crate) mod tests {
     }
 
     /// 写している間の書き込みは、変更カウンターと大きさが変わらなくても、内容を比べて写し直す。
-    // [IDX-021]
+    // [IDX-070]
     #[test]
     fn a_history_changed_while_copying_is_copied_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -574,7 +574,7 @@ pub(crate) mod tests {
     }
 
     /// 写している間に付随ファイルができたときや、大きさが変わったときは、写し直す。
-    // [IDX-021]
+    // [IDX-070]
     #[test]
     fn a_side_file_changed_while_copying_is_copied_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -603,7 +603,7 @@ pub(crate) mod tests {
         }
     }
 
-    // [IDX-021]
+    // [IDX-070]
     #[test]
     fn failures_of_the_copy_target_are_not_failures_of_the_browser_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     }
 
     /// ほかのプロセスが共有を許さずに開いているファイルは、「書き込み中」にする。
-    // [IDX-021]
+    // [IDX-070][IDX-071]
     #[cfg(windows)]
     #[test]
     fn files_in_use_by_another_process_are_being_written() {
@@ -657,7 +657,7 @@ pub(crate) mod tests {
         assert!(read(&profile, &work, NOW).is_ok());
     }
 
-    // [IDX-021]
+    // [IDX-069]
     #[test]
     fn leftover_copies_are_removed() {
         let dir = tempfile::tempdir().unwrap();
