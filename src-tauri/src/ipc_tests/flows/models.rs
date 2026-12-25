@@ -34,7 +34,7 @@ fn fail_lists(h: &Harness, status: u16) {
 }
 
 /// 取り直しに成功したら保存し、失敗したら保存してある一覧と理由を返す。ログには結果だけを残す。
-// [SET-022][LOG-014]
+// [SET-068][LOG-014]
 #[test]
 fn the_list_is_saved_and_kept_when_a_later_fetch_fails() {
     let h = Harness::new();
@@ -57,7 +57,7 @@ fn the_list_is_saved_and_kept_when_a_later_fetch_fails() {
 }
 
 /// キーを保存し直すと前のキーの一覧は消え、接続先 URL を変えると前の URL の一覧は出ない。
-// [SET-022][SEC-004]
+// [SET-067][SEC-004]
 #[test]
 fn saving_a_key_or_url_drops_the_previous_list() {
     let h = Harness::new();
@@ -88,7 +88,7 @@ fn saving_a_key_or_url_drops_the_previous_list() {
 }
 
 /// 「その他」の接続先が一覧を返さないときは、理由を返し、手で入力したモデル名で保存できる。
-// [SET-022][SET-021]
+// [SET-068][SET-055]
 #[test]
 fn a_custom_endpoint_without_a_list_still_takes_a_typed_model() {
     let h = Harness::new();
@@ -118,7 +118,7 @@ fn a_custom_endpoint_without_a_list_still_takes_a_typed_model() {
 }
 
 /// 一覧の取得を待っている間と、失敗したときも、録音と文字起こしは続く。
-// [SET-022]
+// [SET-065]
 #[test]
 fn recording_continues_while_the_model_list_is_pending_and_when_it_fails() {
     let h = Harness::new();

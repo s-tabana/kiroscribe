@@ -286,7 +286,7 @@ mod tests {
         assert!(!new_db.exists());
     }
 
-    // [DAT-007]
+    // [DAT-007][LOG-017]
     #[test]
     fn failed_copy_leaves_nothing_behind_and_can_be_retried() {
         let root = tempfile::tempdir().unwrap();
@@ -320,7 +320,7 @@ mod tests {
     }
 
     /// 旧ファイルを読めないときは、読む側の失敗にする。新しいファイルは作らない。
-    // [DAT-007][LOG-003]
+    // [DAT-007][LOG-017]
     #[cfg(unix)]
     #[test]
     fn unreadable_legacy_database_is_a_read_failure() {

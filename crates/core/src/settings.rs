@@ -309,7 +309,7 @@ impl Settings {
 }
 
 /// OpenAI 選択時に、保存された文字起こしのモデルが、前後の空白を除いて終了の決まった名前か。
-/// 接続先が OpenRouter または「その他」のときは対象にしない（SET-008）。
+/// 接続先が OpenRouter または「その他」のときは対象にしない（SET-029）。
 /// 項目が無いときと、文字列でないときも対象にしない（読み込み側が既定値にするか、エラーにする）。
 fn stored_transcription_model_is_unsupported(json: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
@@ -537,7 +537,6 @@ mod tests {
         assert_eq!(db.load_settings().unwrap(), updated);
     }
 
-    // [SET-002]
     #[test]
     fn dialog_returns_the_settings_from_before_the_write() {
         let db = Database::open_in_memory().unwrap();
@@ -556,7 +555,7 @@ mod tests {
         }
     }
 
-    // [SET-002]
+    // [IPC-013]
     #[test]
     fn auto_record_revision_advances_only_when_the_stored_value_changes() {
         let db = Database::open_in_memory().unwrap();
@@ -592,6 +591,7 @@ mod tests {
         assert!(!db.load_settings().unwrap().auto_record_meetings);
     }
 
+    // [IPC-013]
     #[test]
     fn a_tray_save_advances_the_revision_even_when_the_value_stays_the_same() {
         let db = Database::open_in_memory().unwrap();
@@ -610,7 +610,7 @@ mod tests {
         }
     }
 
-    // [SET-002]
+    // [IPC-013]
     #[test]
     fn a_failed_write_keeps_the_stored_value_and_the_revision() {
         let db = Database::open_in_memory().unwrap();
@@ -643,7 +643,7 @@ mod tests {
         }
     }
 
-    // [SET-002]
+    // [IPC-012][IPC-013]
     #[test]
     fn the_revised_pair_matches_the_stored_value_after_every_kind_of_save() {
         let db = Database::open_in_memory().unwrap();
@@ -690,6 +690,27 @@ mod tests {
         assert_eq!(pair(&db), (true, 2));
     }
 
+    // [IPC-012]
+    #[test]
+    fn the_revision_starts_from_zero_every_time_the_database_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.db");
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.auto_record_revision(), 0);
+        db.save_tray_settings(Settings {
+            auto_record_meetings: false,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(db.auto_record_revision(), 1);
+        drop(db);
+
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.auto_record_revision(), 0);
+        assert!(!reopened.load_settings().unwrap().auto_record_meetings);
+    }
+
+    // [IPC-012]
     #[test]
     fn the_revised_settings_serialize_the_revision_next_to_the_settings() {
         let db = Database::open_in_memory().unwrap();
@@ -897,7 +918,7 @@ mod tests {
 
     /// 提供を終えるモデルと、知らない名前は、読み込んだときに gpt-transcribe へ移して保存する。
     /// ほかの項目は変えない。設定とは別のキーがあっても、同じように移す。
-    // [SET-008]
+    // [SET-027][SET-028]
     #[test]
     fn unsupported_transcription_models_move_to_gpt_transcribe() {
         for model in [
@@ -953,7 +974,7 @@ mod tests {
     }
 
     /// 廃止の予定が載っていない名前は、接続先の項目が無い古い保存値でも書き換えない。
-    // [SET-008]
+    // [SET-029][SET-030][SET-031]
     #[test]
     fn other_transcription_models_are_kept() {
         for model in ["gpt-transcribe-2", "gpt-6-transcribe", "my-transcriber"] {
@@ -989,7 +1010,7 @@ mod tests {
     }
 
     /// 何も保存していないときは gpt-transcribe を使い、設定の行は作らない。
-    // [SET-001][SET-008]
+    // [SET-001][SET-008][SET-030]
     #[test]
     fn nothing_saved_uses_gpt_transcribe_without_writing() {
         let db = Database::open_in_memory().unwrap();
@@ -1006,7 +1027,7 @@ mod tests {
     }
 
     /// 文字起こしのモデルの項目が無い保存値は、書き換えない。読み込み結果のモデルは gpt-transcribe。
-    // [SET-008]
+    // [SET-030]
     #[test]
     fn missing_transcription_model_is_not_rewritten() {
         let db = Database::open_in_memory().unwrap();
@@ -1023,7 +1044,7 @@ mod tests {
     }
 
     /// 移す書き込みに失敗しても、読み込んだ設定を返して起動を続ける。保存値は変えない。
-    // [SET-008]
+    // [SET-028]
     #[test]
     fn failed_transcription_model_migration_still_returns_settings() {
         let db = Database::open_in_memory().unwrap();
@@ -1075,7 +1096,7 @@ mod tests {
     }
 
     /// すでに gpt-transcribe のときは、保存してある JSON を書き換えない。
-    // [SET-008]
+    // [SET-030]
     #[test]
     fn supported_transcription_model_is_left_unchanged() {
         let db = Database::open_in_memory().unwrap();
@@ -1093,7 +1114,7 @@ mod tests {
     }
 
     /// 保存するときも、gpt-transcribe 以外は gpt-transcribe になる。Claude のモデルは変えない。
-    // [SET-008]
+    // [SET-031]
     #[test]
     fn saving_an_unsupported_transcription_model_stores_gpt_transcribe() {
         let db = Database::open_in_memory().unwrap();
@@ -1119,7 +1140,7 @@ mod tests {
     }
 
     /// 壊れた JSON や型の合わない保存値は書き換えず、読み込みを失敗させる。
-    // [SET-008]
+    // [SET-030]
     #[test]
     fn invalid_settings_json_fails_without_rewriting_stored_value() {
         for raw in [
@@ -1140,8 +1161,8 @@ mod tests {
         }
     }
 
-    /// 接続先の選択肢（openai・openrouter・custom）の保存・読み込みと、SET-008 の対象範囲を確かめる。
-    // [SET-001][SET-004][SET-008][SET-021][IPC-004]
+    /// 接続先の選択肢（openai・openrouter・custom）の保存・読み込みと、モデルを移す対象の範囲（SET-027・SET-029）を確かめる。
+    // [SET-001][SET-004][SET-008][SET-027][SET-029][SET-055][SET-056][IPC-004]
     #[test]
     fn transcription_provider_settings_and_migration_scope() {
         let defaults = Settings::default();
@@ -1164,7 +1185,7 @@ mod tests {
         assert_eq!(loaded.transcription_base_url, "");
         assert_eq!(loaded.transcription_model, "gpt-transcribe");
 
-        // OpenRouter: 空のモデルは初期値 openai/gpt-transcribe、入力したモデルはそのまま保存・読み込みされ SET-008 で書き換わらない
+        // OpenRouter: 空のモデルは初期値 openai/gpt-transcribe、入力したモデルはそのまま保存・読み込みされ、書き換わらない（SET-029）
         let saved = db
             .save_settings(Settings {
                 transcription_provider: TranscriptionProvider::OpenRouter,
@@ -1202,7 +1223,7 @@ mod tests {
             "OpenRouter のモデルは書き換えない"
         );
 
-        // その他（OpenAI 互換）: URL は正規化され、モデル名は SET-008 で書き換わらない
+        // その他（OpenAI 互換）: URL は正規化され、モデル名は書き換わらない（SET-029）
         let saved = db
             .save_settings(Settings {
                 transcription_provider: TranscriptionProvider::Custom,
@@ -1231,7 +1252,7 @@ mod tests {
             "その他のモデルは書き換えない"
         );
 
-        // OpenAI を明示した設定で gpt-transcribe でないモデルは SET-008 で移す
+        // OpenAI を明示した設定で gpt-transcribe でないモデルは移す（SET-027）
         db.set_value(
             SETTINGS_KEY,
             r#"{"transcriptionProvider":"openai","transcriptionModel":"whisper-1"}"#,
@@ -1246,7 +1267,7 @@ mod tests {
     }
 
     /// 「その他（OpenAI 互換）」の接続先 URL とモデル名の検証と正規化を確かめる。
-    // [SET-021][SEC-005]
+    // [SET-056][SEC-005]
     #[test]
     fn custom_base_url_validation_and_normalization() {
         for (input, expected, origin) in [
@@ -1308,6 +1329,7 @@ mod tests {
             );
         }
 
+        assert_eq!(CUSTOM_URL_MAX_LEN, 2048);
         let too_long = format!("https://api.example.com/{}", "a".repeat(CUSTOM_URL_MAX_LEN));
         for invalid in [
             "",
@@ -1367,7 +1389,7 @@ mod tests {
     }
 
     /// 保存された接続先が 3 種以外のときは OpenAI に置き換えず、設定の読み込みの失敗とする。
-    // [SET-021]
+    // [SET-057]
     #[test]
     fn unknown_transcription_provider_fails_to_load_without_fallback() {
         let db = Database::open_in_memory().unwrap();

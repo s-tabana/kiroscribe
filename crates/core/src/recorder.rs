@@ -1947,7 +1947,7 @@ mod tests {
         })
     }
 
-    // [TRN-013][TRN-014][LOG-007]
+    // [TRN-013][TRN-014][LOG-056]
     #[tokio::test]
     async fn worker_reports_attempt_metadata_for_retry_recovery_exhaustion_and_auth_error() {
         let policy = RetryPolicy {

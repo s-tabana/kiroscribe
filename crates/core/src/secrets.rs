@@ -529,6 +529,26 @@ mod tests {
         assert_eq!(store.get(Provider::OpenAi).unwrap(), None);
     }
 
+    /// 読み取りは接続先の名前、書き込みは値を資格情報マネージャーの上限より長くして失敗させる。
+    // [KEY-007]
+    #[cfg(windows)]
+    #[test]
+    fn credential_manager_failures_are_reported_as_store_errors() {
+        let unreadable = CredentialManagerStore::with_service(&"x".repeat(40_000)).unwrap();
+        let service = format!("Kiroscribe-test-{}", uuid::Uuid::new_v4());
+        let store = CredentialManagerStore::with_service(&service).unwrap();
+        for err in [
+            unreadable.get(Provider::OpenAi).unwrap_err(),
+            store.set(Provider::OpenAi, &"x".repeat(4_000)).unwrap_err(),
+        ] {
+            assert!(matches!(err, CoreError::Secret(_)), "{err:?}");
+            assert!(
+                err.to_string().starts_with("資格情報ストアのエラー: "),
+                "{err}"
+            );
+        }
+    }
+
     // [DAT-008]
     #[test]
     fn migrate_copies_only_keys_missing_from_the_current_store() {
@@ -826,7 +846,7 @@ mod tests {
         assert_eq!(Provider::Anthropic.account(), "anthropic-api-key");
     }
 
-    // [KEY-008][KEY-010][SEC-004]
+    // [KEY-008][KEY-010][KEY-015][SEC-004]
     #[test]
     fn transcription_keys_are_isolated_and_custom_key_is_bound_to_origin() {
         let store = MemorySecretStore::default();
@@ -921,7 +941,7 @@ mod tests {
     }
 
     /// 前のホスト用のキーの削除に失敗しても新しいホストへは送らず、次の削除で成功すれば消える。
-    // [KEY-010][SEC-004]
+    // [KEY-015][KEY-016][SEC-004]
     #[test]
     fn failed_custom_key_delete_blocks_new_origin_and_succeeds_on_retry() {
         use std::sync::atomic::{AtomicBool, Ordering};

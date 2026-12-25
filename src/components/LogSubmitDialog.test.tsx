@@ -60,7 +60,7 @@ describe("ログの提出の確認", () => {
     expect(detailsButton()).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("[SET-014] 開いたときは「やめる」を選び、Enter で送らない", async () => {
+  it("[SET-040][SET-041] 開いたときは「やめる」を選び、Enter で送らない", async () => {
     const { user, submit } = setup();
     const button = await openConfirm(user);
     expect(cancelButton()).toHaveFocus();
@@ -76,7 +76,7 @@ describe("ログの提出の確認", () => {
     ["「やめる」", (user: ReturnType<typeof userEvent.setup>) => user.click(cancelButton())],
     ["Esc", (user: ReturnType<typeof userEvent.setup>) => user.keyboard("{Escape}")],
     ["背景のクリック", (user: ReturnType<typeof userEvent.setup>) => user.click(confirmDialog().parentElement!)],
-  ])("[SET-014] %s で取りやめると送らず、設定画面は残り、提出のボタンに戻る", async (_, cancel) => {
+  ])("[SET-041] %s で取りやめると送らず、設定画面は残り、提出のボタンに戻る", async (_, cancel) => {
     const { user, submit, onClose } = setup();
     const button = await openConfirm(user);
 
@@ -93,7 +93,7 @@ describe("ログの提出の確認", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("[SET-010][SET-014] 変換中の Esc では、確認も設定画面も閉じない", async () => {
+  it("[SET-035] 変換中の Esc では、確認も設定画面も閉じない", async () => {
     const { user, onClose } = setup();
     await openConfirm(user);
 
@@ -104,7 +104,7 @@ describe("ログの提出の確認", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("[SET-014] 提出のボタンの Enter を押し続けても、確認は開いたまま残る", async () => {
+  it("[SET-042] 提出のボタンの Enter を押し続けても、確認は開いたまま残る", async () => {
     const { user, submit } = setup();
     const button = await submitButton();
     button.focus();
@@ -116,7 +116,7 @@ describe("ログの提出の確認", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("[SET-014] 「やめる」の Enter を押し続けても、確認を開き直さない", async () => {
+  it("[SET-042] 「やめる」の Enter を押し続けても、確認を開き直さない", async () => {
     const { user, submit } = setup();
     const button = await openConfirm(user);
 
@@ -127,7 +127,7 @@ describe("ログの提出の確認", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("[SET-010][SET-014] Esc を押し続けても、閉じるのは確認だけ", async () => {
+  it("[SET-010][SET-041][SET-042] Esc を押し続けても、閉じるのは確認だけ", async () => {
     const { user, onClose } = setup();
     await openConfirm(user);
 
@@ -138,7 +138,7 @@ describe("ログの提出の確認", () => {
   });
 
   it.each(["Enter", " ", "Escape"])(
-    "[SET-014] 確認を開いている間は、「%s」のくり返しの入力を止める",
+    "[SET-042] 確認を開いている間は、「%s」のくり返しの入力を止める",
     async (key) => {
       const { user, onClose } = setup();
       await openConfirm(user);
@@ -151,7 +151,7 @@ describe("ログの提出の確認", () => {
     },
   );
 
-  it("[SET-014] 取りやめると、前の提出の番号に戻る", async () => {
+  it("[SET-041] 取りやめると、前の提出の番号に戻る", async () => {
     const { user, submit } = setup();
     await openConfirm(user);
     await user.click(sendButton());
@@ -164,7 +164,7 @@ describe("ログの提出の確認", () => {
     expect(submit).toHaveBeenCalledOnce();
   });
 
-  it("[SET-015] 確認は 1 つだけ開き、ダブルクリックの 2 回目の背景クリックでは閉じない", async () => {
+  it("[SET-037][SET-049] 確認は 1 つだけ開き、ダブルクリックの 2 回目の背景クリックでは閉じない", async () => {
     const { user } = setup();
     const button = await openConfirm(user);
     expect(button).toBeDisabled();
@@ -174,7 +174,7 @@ describe("ログの提出の確認", () => {
     expect(screen.getAllByRole("dialog", { name: TITLE })).toHaveLength(1);
   });
 
-  it("[SET-015] 「送る」を続けて押しても 1 回だけ送る", async () => {
+  it("[SET-015][SET-049] 「送る」を続けて押しても 1 回だけ送る", async () => {
     const { user, submit } = setup(() => new Promise(() => undefined));
     await openConfirm(user);
     const send = sendButton();
@@ -188,7 +188,7 @@ describe("ログの提出の確認", () => {
     expect(queryConfirmDialog()).not.toBeInTheDocument();
   });
 
-  it("[SET-014] 「送る」の後は、フォーカスを設定画面に残す", async () => {
+  it("[SET-038] 「送る」の後は、フォーカスを設定画面に残す", async () => {
     const { user } = setup(() => new Promise(() => undefined));
     const button = await openConfirm(user);
 
@@ -198,7 +198,7 @@ describe("ログの提出の確認", () => {
     expect(screen.getByRole("dialog", { name: "設定" })).toHaveFocus();
   });
 
-  it("[SET-014] 確認中に設定画面を閉じると送らず、開き直すと押せる", async () => {
+  it("[SET-041] 確認中に設定画面を閉じると送らず、開き直すと押せる", async () => {
     const { user, submit, setOpen } = setup();
     await openConfirm(user);
 
@@ -227,7 +227,7 @@ describe("ログの提出の確認", () => {
     }
   });
 
-  it("[SET-014] キーボードだけで詳しい内容を開き、送る・やめるができる", async () => {
+  it("[SET-014][SET-036] キーボードだけで詳しい内容を開き、送る・やめるができる", async () => {
     const { user, submit } = setup();
     const button = await submitButton();
     button.focus();
@@ -282,7 +282,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     ["ヘルプ", (user: User) => clickInSettings(user, "使い方")],
     ["拡張機能の入れ方", (user: User) => clickInSettings(user, "拡張機能を入れる")],
   ])(
-    "[SET-010][SET-014] 「%s」の外側をダブルクリックしても、設定画面と保存していない入力が残る",
+    "[SET-010][SET-041] 「%s」の外側をダブルクリックしても、設定画面と保存していない入力が残る",
     async (name, open) => {
       const user = userEvent.setup();
       render(
@@ -310,7 +310,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     },
   );
 
-  it("[SET-014] 確認を開いたまま会議を検出して録音のノートが作られても、確認は残り、送らない", async () => {
+  it("確認を開いたまま会議を検出して録音のノートが作られても、確認は残り、送らない", async () => {
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
     const submit = vi.spyOn(backend, "submitDebugLogs");
@@ -329,7 +329,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("[SET-014] ノートを開く通知で設定画面が閉じると送らず、開き直すと押せる", async () => {
+  it("[SET-041] ノートを開く通知で設定画面が閉じると送らず、開き直すと押せる", async () => {
     const backend = createMemoryBackend({ seed: true });
     const submit = vi.spyOn(backend, "submitDebugLogs");
     const [note] = await backend.listNotes();
@@ -344,7 +344,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("[SET-014] 確認を開いたまま録音が始まって終わっても、確認は残る", async () => {
+  it("確認を開いたまま録音が始まって終わっても、確認は残る", async () => {
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
     const [note] = await backend.listNotes();

@@ -8,7 +8,7 @@ use serde_json::json;
 use super::super::fixture::{wait_until, Harness, ANTHROPIC_KEY, LOG_SUBMISSION_ID, OPENAI_KEY};
 
 /// zip を契約どおりのヘッダーで送り、提出の番号を返す。導入ごとの ID は、2 回目も同じ値を使う。
-// [SET-015][SET-017][SEC-022][SEC-025][IPC-001][IPC-005]
+// [SET-015][SET-043][SET-017][SEC-022][SEC-025][IPC-001][IPC-005]
 #[test]
 fn submits_the_bundle_with_the_contract_headers() {
     let h = Harness::new();
@@ -89,7 +89,7 @@ fn submits_the_bundle_with_the_contract_headers() {
     assert_eq!(done[0]["fields"]["id"], LOG_SUBMISSION_ID);
 }
 
-// [SET-015][IPC-005]
+// [SET-049][SET-050][IPC-005]
 #[test]
 fn concurrent_submission_does_not_send_or_emit_progress() {
     let h = Harness::new();
@@ -117,7 +117,7 @@ fn concurrent_submission_does_not_send_or_emit_progress() {
 }
 
 /// 入口が断ったら、画面向けには入口の説明を添えた文を返し、ログには分類と HTTP ステータスだけを書く。
-// [SET-018][IPC-006][LOG-009]
+// [SET-053][IPC-006][LOG-058][LOG-059]
 #[test]
 fn rejection_from_the_intake_becomes_the_message() {
     let h = Harness::new();

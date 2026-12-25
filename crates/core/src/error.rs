@@ -639,7 +639,7 @@ mod tests {
         }
     }
 
-    // [SEC-014][LOG-009]
+    // [SEC-014][LOG-062]
     #[test]
     fn redact_api_keys_handles_trailing_ellipsis_without_weakening_masking() {
         // 切り詰め記号「…」が直後に付いただけの「sk-」はキー本体が無いため置換しない。
@@ -765,7 +765,7 @@ mod tests {
     }
 
     /// HTTP の状態コードは、画面の文を変えずに診断へ残す。
-    // [LOG-007]
+    // [LOG-059]
     #[test]
     fn http_status_stays_in_the_diagnostic() {
         let err = CoreError::http_with(
@@ -786,7 +786,7 @@ mod tests {
 
     /// 接続拒否は、これまでの文のまま、OS のエラー番号を残す。
     /// 127.0.0.1 を使う。127.0.0.2 は、Windows で拒否がすぐ返らず時間切れになることがある。
-    // [LOG-007][ERR-005]
+    // [LOG-085][ERR-005]
     #[tokio::test]
     async fn connection_refused_keeps_the_os_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -824,7 +824,7 @@ mod tests {
     }
 
     /// 平文を HTTPS として読む失敗は TLS とし、画面の文の形は変えない。
-    // [LOG-007]
+    // [LOG-085]
     #[tokio::test]
     async fn tls_handshake_failure_is_classified_as_tls() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -867,7 +867,7 @@ mod tests {
     }
 
     /// 名前解決の失敗は `dns` にする。画面の文は、これまでの通信の要約のままにする。名前の問い合わせはしない。
-    // [LOG-007]
+    // [LOG-085]
     #[tokio::test]
     async fn dns_failure_is_classified_as_dns() {
         struct FailDns;
