@@ -4378,7 +4378,7 @@ mod tests {
     }
 
     /// 通常版のログしかない間は両方の起動時刻を使い、専用のログができたらその版の起動時刻を除く。
-    // [MTG-241][MTG-050]
+    // [MTG-241][MTG-244]
     #[test]
     fn roaming_log_uses_both_processes_until_the_package_has_its_own_log() {
         let root = dir();
@@ -6403,7 +6403,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-246]
     /// 初めから別々のログを使うときは、片方のログが一時的に消えて戻っても、参加を共有の行とみなさない。
     #[test]
     fn a_returned_log_does_not_turn_a_separate_huddle_into_a_shared_one() {
@@ -6963,7 +6963,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-224]
+    // [MTG-050][MTG-255][MTG-224]
     /// 2 種類の Slack が動いていても、再起動より前の `STARTED` は、その後の参加と退出の行を隠さない。
     #[test]
     fn an_old_started_row_does_not_hide_new_rows_while_both_installs_run() {
@@ -8413,7 +8413,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-245][MTG-249][MTG-050]
     /// 共有の参加が無くても、見つけた回に読んだ専用のログの最初の行は、共有の行としない。
     /// 見つけた回に最初の行の時刻を確かめられないときは、見つけた時刻より前の行を共有の行とする。
     /// このときに Store 版を起動し直すと、次の参加の検出は、マイクを 60 秒使った後になる。
@@ -8444,7 +8444,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-245]
     /// 専用のログの 2 つ目以降の行の時刻が、時計の巻き戻りで前になっても、共有の期間を縮めない。
     #[test]
     fn a_clock_rollback_after_the_split_does_not_shorten_the_shared_period() {
@@ -8462,7 +8462,7 @@ mod tests {
         assert_eq!(s.events, [(8, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-245]
     /// 専用のログの最初の行が後の時刻でも、共有の期間は、見つけた時刻までとする。
     #[test]
     fn a_future_first_row_does_not_extend_the_shared_period() {
@@ -8609,7 +8609,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-245]
     /// 専用のログの最初の行がハドルの行でなくても、その後の、時刻が前の行で、共有の期間を縮めない。
     #[test]
     fn a_clock_rollback_after_a_plain_first_row_does_not_shorten_the_shared_period() {
@@ -8628,7 +8628,7 @@ mod tests {
         assert_eq!(s.events, [(8, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-245]
     /// 専用のログが消えて戻った後に、消える前の時刻の行を読んでも、聞くだけの共有の参加は途切れない。
     #[test]
     fn a_row_before_the_package_log_was_lost_does_not_interrupt_the_shared_huddle() {
@@ -8653,7 +8653,7 @@ mod tests {
         assert_eq!(s.events, [(108, true), (180, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-245]
     /// 専用のログを見つけた後に、前に探した時刻より前の行を読んでも、聞くだけの共有の参加は途切れない。
     #[test]
     fn a_row_before_the_last_search_does_not_interrupt_the_shared_huddle() {
@@ -9169,7 +9169,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-254]
     #[test]
     fn a_shared_leave_during_a_short_absence_ends_a_store_huddle() {
         for both in [false, true] {
@@ -9232,7 +9232,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-246]
     #[test]
     fn a_join_before_the_first_missing_poll_uses_the_shared_log() {
         for both in [false, true] {
@@ -9390,7 +9390,7 @@ mod tests {
         assert!(regular_state(&s).room.is_none());
     }
 
-    // [MTG-050]
+    // [MTG-247]
     #[test]
     fn a_state_in_the_next_poll_confirms_the_join_or_leave_during_a_gap() {
         for join in [true, false] {
@@ -9432,7 +9432,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-247][MTG-248]
     #[test]
     fn a_past_state_does_not_confirm_a_short_gap() {
         for gap in [10, 26] {
@@ -9457,7 +9457,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-255]
     #[test]
     fn rediscovering_both_logs_uses_only_the_matching_launch_time() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9567,7 +9567,7 @@ mod tests {
         assert_eq!(s.events, [(36, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-252][MTG-253]
     #[test]
     fn rotation_keeps_a_regular_state_out_of_the_store_log() {
         let mut s = Installs::running(&[STORE]);
@@ -9584,7 +9584,7 @@ mod tests {
         assert_eq!(s.slack.shared_periods.len(), 1);
     }
 
-    // [MTG-050]
+    // [MTG-251]
     #[test]
     fn a_returned_store_log_closes_the_gap_for_new_regular_rows() {
         let mut s = Installs::running(&[STORE]);
@@ -9618,7 +9618,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (40, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-252][MTG-253]
     #[test]
     fn a_state_read_when_a_rotation_finishes_does_not_open_a_gap() {
         let mut s = Installs::running(&[STORE]);
@@ -9668,7 +9668,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (40, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-255][MTG-050]
     #[test]
     fn a_join_before_the_store_launched_does_not_make_its_next_state_local() {
         let mut s = Installs::running(&[STORE]);
@@ -9695,7 +9695,7 @@ mod tests {
         assert!(s.events.is_empty());
     }
 
-    // [MTG-050]
+    // [MTG-254]
     #[test]
     fn a_store_rejoin_between_polls_ends_in_the_regular_log() {
         let mut s = Installs::running(&[STORE]);
@@ -9724,7 +9724,7 @@ mod tests {
         assert_eq!(s.events, [(76, true), (116, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-249]
     #[test]
     fn a_join_in_the_returned_dedicated_file_does_not_survive_a_store_restart() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9822,7 +9822,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-245]
     #[test]
     fn equal_state_times_in_the_same_shared_period_do_not_end_a_join() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9876,7 +9876,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-249]
     #[test]
     fn a_join_written_in_the_hidden_store_file_is_not_shared() {
         for peer in [true, false] {
@@ -9899,7 +9899,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-246]
     #[test]
     fn a_missing_or_future_last_read_starts_the_gap_at_detection() {
         for last in [0, i64::MAX] {
@@ -9970,7 +9970,7 @@ mod tests {
         assert_eq!(s.events, [(66, true), (200, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-246][MTG-247]
     #[test]
     fn a_state_read_during_the_poll_counts_in_a_short_gap() {
         for join in [false, true] {
@@ -10036,7 +10036,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (84, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-247]
     #[test]
     fn repeated_states_open_only_one_period_per_absence() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10048,7 +10048,7 @@ mod tests {
         assert_eq!(s.slack.shared_periods.len(), 2);
     }
 
-    // [MTG-050]
+    // [MTG-246]
     #[test]
     fn removing_the_missing_log_keeps_the_existing_period() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10078,7 +10078,7 @@ mod tests {
         );
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-250][MTG-094]
     #[test]
     fn moving_the_previous_regular_file_keeps_the_order_of_its_rows() {
         for before in [false, true] {
@@ -10213,7 +10213,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-246][MTG-254]
     #[test]
     fn a_new_regular_file_written_during_the_poll_confirms_the_gap() {
         let mut s = Installs::running(&[STORE]);
@@ -10234,7 +10234,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (62, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-247]
     #[test]
     fn the_first_shared_state_marks_the_regular_file_as_used_in_the_same_poll() {
         let mut s = both_logs(&[STORE]);
@@ -10245,7 +10245,7 @@ mod tests {
         assert_eq!(regular_state(&s).used, Some(true));
     }
 
-    // [MTG-050]
+    // [MTG-254][MTG-050]
     #[test]
     fn an_older_period_does_not_hide_a_shared_leave_after_clock_rollback() {
         let mut s = both_logs(&[STORE]);
@@ -10316,7 +10316,7 @@ mod tests {
         assert_eq!(s.events, [(86, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-250]
     #[test]
     fn a_regular_file_moved_during_a_long_gap_uses_the_gap_period() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10529,7 +10529,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (120, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-250]
     #[test]
     fn a_join_moved_during_a_gap_can_belong_to_the_regular_process() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -11258,7 +11258,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-248]
     #[test]
     fn a_regular_join_before_restart_does_not_interrupt_the_store_huddle() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -12223,7 +12223,7 @@ mod tests {
         assert_eq!(s.events, [(32, true), (60, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-246]
     /// 再検索中に専用ログへ行が書かれ再び消えても、復帰後に通常版の場所の参加が続く。
     #[test]
     fn second_gap_during_search_keeps_regular_join_after_restore() {
@@ -12255,7 +12255,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-248]
     /// 2 回目のログ消失中の他者の参加やマイク停止でも、参加中の録音が途切れない。
     #[test]
     fn peer_rejoin_and_second_gap_without_mic_keep_recording() {
@@ -12341,7 +12341,7 @@ mod tests {
         assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
     }
 
-    // [MTG-050]
+    // [MTG-251][MTG-050]
     /// 起動時に専用ログが無い状態が続いた後の参加は、復帰した専用ログの古い先頭行で分割されない。
     #[test]
     fn startup_gap_tracks_last_absent_before_restore() {
@@ -12384,7 +12384,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (50, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-254]
     /// 起動前の時計の戻りで未来に写った専用ログの参加は、起動後の通常版の終了で終わる。
     #[test]
     fn live_regular_exit_ends_pre_startup_future_store_huddle() {
@@ -12674,7 +12674,7 @@ mod tests {
         }
     }
 
-    // [MTG-084][MTG-050]
+    // [MTG-084][MTG-246][MTG-247]
     #[test]
     fn shared_state_written_during_poll() {
         for change in [0, 30] {
@@ -13427,6 +13427,35 @@ mod tests {
         }
     }
 
+    // [MTG-253]
+    /// 専用のログの切り替えの間に通常版の場所に書かれた退出は、次の状態の行まで反映しない。
+    /// 切り替えの間の再参加も使わないため、録音が途切れる。
+    #[test]
+    fn a_leave_or_rejoin_during_a_store_rotation_is_not_used() {
+        for rejoin in [false, true] {
+            let mut s = both_logs(&[STORE]);
+            s.join(STORE, true);
+            s.to(60);
+            if rejoin {
+                s.leave(STORE);
+            }
+            s.rotate(STORE, STORE);
+            s.to(62);
+            if rejoin {
+                s.join(REGULAR, false);
+            } else {
+                s.leave(REGULAR);
+            }
+            s.to(66);
+            s.write(STORE, &[]);
+            s.to(200);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 200)]);
+            s.to(240);
+            let end = if rejoin { 86 } else { 220 };
+            assert_eq!(s.events, [(26, true), (end, false)], "rejoin={rejoin}");
+        }
+    }
+
     // [MTG-235]
     /// 読み直した終了の行には、時計が変わった後も、最初に読んだときの単調時刻を使う。
     #[test]
@@ -13451,6 +13480,26 @@ mod tests {
         fs::rename(path.with_extension("hidden"), &path).unwrap();
         s.to(100);
         assert_eq!(observed(&s), first);
+    }
+
+    // [MTG-255]
+    /// 起動時に両方のログが見つかった後は、通常版が動いていなければ、通常版の場所に過去の参加が残っていても、
+    /// 専用のログの状態をパッケージ版だけのものとしない。
+    #[test]
+    fn a_past_regular_join_needs_the_regular_slack_to_make_a_store_state_local() {
+        for both in [false, true] {
+            let mut s = Installs::running(if both { &[REGULAR, STORE] } else { &[STORE] });
+            let past = [("sh_room_join,", 11), ("huddleState NOT_STARTED,", 15)];
+            s.write(REGULAR, &past);
+            s.write(STORE, &[("huddleState NOT_STARTED,", 20)]);
+            s.now = 40;
+            s.to(44);
+            s.join(STORE, false);
+            s.to(60);
+            let store = s.slack.logs.iter().find(|l| l.package().is_some());
+            assert_eq!(store.unwrap().local_state, both);
+            assert_eq!(s.events, [(50, true)], "both={both}");
+        }
     }
 
     mod observation_boundaries {
@@ -13779,6 +13828,7 @@ mod tests {
             assert_eq!(s.slack.mode, SlackMode::Log);
         }
 
+        // [MTG-251]
         #[test]
         fn a_returning_package_uses_the_last_absent_time() {
             let mut s = both_logs(&[STORE]);
@@ -13936,6 +13986,7 @@ mod tests {
             assert_eq!(s.slack.logs[0].state_ticks, Some(5_000));
         }
 
+        // [MTG-251]
         #[test]
         fn a_returning_file_cannot_close_the_gap_with_a_previously_read_row() {
             let mut s = Installs::running(&[STORE]);
