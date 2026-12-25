@@ -12204,7 +12204,7 @@ mod tests {
         assert_eq!(s.events, [(30, true), (50, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-290]
     /// ログ消失中に参加したまま再起動したときは、録音が再開する。
     #[test]
     fn restart_in_gap_resumes_active_huddle() {
@@ -12440,7 +12440,7 @@ mod tests {
         assert_eq!(s.events, [(42, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-290]
     /// 起動前の時計の戻りで未来に写った共有の参加は、音声使用で再開した後に復帰後の別版の再起動で途切れず、本人の再起動では止まる。
     #[test]
     fn pre_startup_future_regular_huddle_survives_restore_and_regular_restart() {
@@ -14547,7 +14547,7 @@ mod tests {
             (s, path, kept)
         }
 
-        // [MTG-050][MTG-133]
+        // [MTG-289][MTG-290][MTG-133]
         /// 専用ログ消失中の起動で共有ログの以前の参加しか無いとき、マイク単独または録音セッション単独の使用で 4 秒後に開始する。
         #[test]
         fn startup_gap_shared_join_starts_with_mic_or_capture_and_continues_after_confirm() {
@@ -14600,7 +14600,7 @@ mod tests {
             }
         }
 
-        // [MTG-050]
+        // [MTG-289][MTG-290][MTG-291]
         /// 専用ログ消失中の起動でマイクも録音セッションも未使用なら録音を始めず、他者の参加行だけでも始めない。
         #[test]
         fn startup_gap_shared_join_does_not_start_without_audio() {
@@ -14619,7 +14619,7 @@ mod tests {
             }
         }
 
-        // [MTG-050][MTG-133]
+        // [MTG-289][MTG-290][MTG-293][MTG-133]
         /// 未使用の状態からマイクか録音セッションの使用が始まったら、その時点から 4 秒で開始を判定する。
         #[test]
         fn startup_gap_shared_join_starts_when_audio_begins_later() {
@@ -14648,7 +14648,7 @@ mod tests {
             }
         }
 
-        // [MTG-050]
+        // [MTG-291]
         /// 起動し直した後に新しい参加の行が書かれたら、音声未使用でも新しい参加から 4 秒で確定する。
         #[test]
         fn startup_gap_new_join_after_restart_confirms_in_four_seconds() {
@@ -14703,7 +14703,7 @@ mod tests {
             assert!(first.view.in_huddle_with_capture(false));
         }
 
-        // [MTG-050]
+        // [MTG-292]
         /// 専用のログが戻って参加中と分かった場合は 復帰の決まり（MTG-236・MTG-237）で開始し、空の復帰では開始しない。
         #[test]
         fn startup_gap_restored_dedicated_log_follows_mt050_rules() {
@@ -14791,7 +14791,7 @@ mod tests {
             assert_eq!(s.events, [(32, true)]);
         }
 
-        // [MTG-050][MTG-167]
+        // [MTG-290][MTG-167]
         /// 専用ログ消失中の起動で音声使用が始まる前後の記録を再生しても、実測と同じ結果になる。
         #[test]
         fn startup_gap_audio_start_matches_record_replay() {
@@ -14805,7 +14805,7 @@ mod tests {
             assert_eq!(s.replayed(), [true]);
         }
 
-        // [MTG-050]
+        // [MTG-291]
         /// 起動時に参加の行が無く状態の行だけがあった場合は、起動後の最初の参加の行から 4 秒で開始する。
         /// 起動前に古い参加が残っていた場合は、他者の参加の行だけでは開始しない。
         #[test]
@@ -14885,7 +14885,7 @@ mod tests {
             }
         }
 
-        // [MTG-050][MTG-167]
+        // [MTG-291][MTG-167]
         /// 未参加状態や状態未取得の間に他者の参加と退出があった後、状態と本人の参加の間で起動し直しても開始する。
         #[test]
         fn startup_gap_idle_peer_join_before_split_start_still_starts() {
@@ -14998,7 +14998,7 @@ mod tests {
             assert_eq!(s.events, [(38, true)]);
         }
 
-        // [MTG-233][MTG-050]
+        // [MTG-233][MTG-291]
         /// 初回の確認中に追記された状態と参加は、所要時間が 0・1・80 ミリ秒のいずれでも 4 秒後に開始する。
         #[test]
         fn startup_gap_append_during_initial_poll_starts_regardless_of_delay() {
@@ -15098,7 +15098,7 @@ mod tests {
             assert_eq!(s.events, [(32, true)]);
         }
 
-        // [MTG-050]
+        // [MTG-292]
         /// 復帰した専用ログの新しい参加だけで開始を確定しても、共有ログの古い参加には確定済みの印を付けない。
         #[test]
         fn startup_gap_restored_package_confirm_does_not_confirm_shared_log() {
