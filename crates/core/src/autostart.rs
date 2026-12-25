@@ -101,6 +101,28 @@ mod tests {
         assert_eq!(command_line(Path::new("/opt/k"), &[]), r#""/opt/k""#);
     }
 
+    /// テスト用の名前でレジストリに書いた値を、テストの終了時（失敗やパニックを含む）に消す。
+    #[cfg(windows)]
+    struct RemoveTestValues<'a>(&'a str);
+
+    #[cfg(windows)]
+    impl Drop for RemoveTestValues<'_> {
+        fn drop(&mut self) {
+            use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+            use winreg::RegKey;
+
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            for path in [
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            ] {
+                if let Ok(key) = hkcu.open_subkey_with_flags(path, KEY_WRITE) {
+                    let _ = key.delete_value(self.0);
+                }
+            }
+        }
+    }
+
     /// 本物のレジストリ（利用者ごとの場所）に登録・解除する。テスト用の名前を使う。
     // [TRY-009]
     #[cfg(windows)]
@@ -109,14 +131,10 @@ mod tests {
         let name = format!("Kiroscribe-test-{}", uuid::Uuid::new_v4());
         let exe = Path::new(r"C:\Users\Taro Yamada\AppData\Local\Kiroscribe\kiroscribe.exe");
         assert_eq!(registered(&name), None);
+        let _cleanup = RemoveTestValues(&name);
         set_enabled(&name, exe, &["--autostart"], true).unwrap();
-        let checked = std::panic::catch_unwind(|| {
-            assert_eq!(registered(&name), Some(command_line(exe, &["--autostart"])));
-        });
+        assert_eq!(registered(&name), Some(command_line(exe, &["--autostart"])));
         set_enabled(&name, exe, &["--autostart"], false).unwrap();
-        if let Err(panic) = checked {
-            std::panic::resume_unwind(panic);
-        }
         assert_eq!(registered(&name), None);
         // 登録していないものを消しても、エラーにしない
         set_enabled(&name, exe, &["--autostart"], false).unwrap();
@@ -142,17 +160,11 @@ mod tests {
             bytes: vec![3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].into(),
             vtype: RegType::REG_BINARY,
         };
+        let _cleanup = RemoveTestValues(&name);
         approved.set_raw_value(&name, &disabled).unwrap();
-        let after: Vec<_> = [true, false]
-            .into_iter()
-            .map(|enabled| {
-                set_enabled(&name, exe, &["--autostart"], enabled)
-                    .map(|()| approved.get_raw_value(&name).map(|value| value.bytes))
-            })
-            .collect();
-        approved.delete_value(&name).unwrap();
-        for value in after {
-            assert_eq!(value.unwrap().unwrap(), disabled.bytes);
+        for enabled in [true, false] {
+            set_enabled(&name, exe, &["--autostart"], enabled).unwrap();
+            assert_eq!(approved.get_raw_value(&name).unwrap().bytes, disabled.bytes);
         }
     }
 }

@@ -246,7 +246,7 @@ it("[POP-022] 画面の時計が止まった後に本体から残り時間を取
   expect(result.current).toBe(55_000);
 });
 
-it("[REC-011] 画面の時計が止まった後に本体の録音時間に合わせる", async () => {
+it("[POP-022] 画面の時計が止まった後に本体の録音時間に合わせる", async () => {
   const backend = createMemoryBackend();
   const initial = recording("a", 0, start);
   vi.spyOn(backend, "getRecordingStatus").mockResolvedValue(recording("a", 0, start - 60_000));
