@@ -186,7 +186,7 @@ test("[MTG-043][MTG-046] 拡張機能 0.5.1 の送信時刻とマイク数が会
   assert.deepEqual(cases, JSON.parse(readFileSync(join(dir, "signals.json"), "utf8")));
 });
 
-test("[MTG-043] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {
+test("[MTG-043][SEC-016] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   const posts = [];
   let port = null;

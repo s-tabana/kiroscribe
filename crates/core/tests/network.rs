@@ -73,7 +73,7 @@ async fn stream(client: &ClaudeClient) -> Result<String> {
 
 // ---- 打ち切りと、通信に失敗したときの文 ----
 
-// [TRN-015][MIN-014][HLP-003]
+// [TRN-015][MIN-027][HLP-003]
 #[test]
 fn request_timeouts_are_the_documented_values() {
     assert_eq!(
@@ -425,7 +425,7 @@ fn assert_no_key(text: &str) {
     assert!(!text.contains("TESTabcd"), "キーの断片が出ています: {text}");
 }
 
-// [SEC-014]
+// [SEC-019]
 #[tokio::test]
 async fn key_fragments_in_api_errors_do_not_reach_messages_or_logs() {
     let server = MockServer::start().await;
@@ -577,7 +577,7 @@ fn speechlike(seconds: f32) -> Vec<f32> {
         .collect()
 }
 
-// [REC-012]
+// [REC-012][REC-030]
 #[test]
 fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop() {
     let paused = Arc::new(AtomicBool::new(false));
