@@ -448,7 +448,7 @@ test("[REL-015] 署名の鍵を読むジョブは依存関係の取得もビル�
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
 });
 
-test("[REL-029][REL-013] 公開の前後に両方の署名を確かめ、公開後に確かめられなければプレリリースに戻す", () => {
+test("[REL-012][REL-029][REL-013] 公開の前後に両方の署名を確かめ、公開後に確かめられなければプレリリースに戻す", () => {
   const publish = block(block(workflow("release"), "jobs"), "release");
   const latest = requiredStep(publish, /node scripts\/make-latest-json\.mjs/);
   const github = requiredStep(publish, /gh release create/);

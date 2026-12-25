@@ -614,7 +614,7 @@ fn an_auth_error_turns_the_question_to_stopped() {
 
 /// 長い録音の確認による停止の仕上げ中に HTTP 401・403 が返ったときは、
 /// 自動で始めた録音ではエラーのポップアップを出し、手動の録音では停止の表示にする。
-// [TRN-014][POP-006][POP-015][REC-025]
+// [TRN-014][POP-006][POP-015][REC-025][REC-026]
 #[test]
 fn auth_error_during_check_finishing_shows_error_for_auto_and_stopped_for_manual() {
     // 1. 自動で始めた録音が確認の無回答で止まる仕上げ中に HTTP 401 が返る
