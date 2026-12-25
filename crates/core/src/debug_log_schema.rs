@@ -1459,6 +1459,8 @@ pub enum LogEvent {
     },
     IndexFileWriteFailed {
         op: IndexFileOp,
+        /// 過去のノートの失敗だけに付ける。
+        source: Option<IndexSource>,
         diagnostic: ErrorDiagnostic,
     },
     BrowserReadStarted {
@@ -1653,6 +1655,13 @@ pub enum CompanionWindowTrigger {
 pub enum IndexFileOp {
     Upsert,
     Remove,
+}
+
+/// 索引に書き込めなかった資料の種類（`companion.index.write_failed` の `source`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexSource {
+    Note,
 }
 
 /// 相棒のウィンドウを作成できなかった失敗の分類（`companion.window.failed` の `kind`）。
@@ -2417,8 +2426,15 @@ impl LogEvent {
                     fields.insert("osError".into(), json!(code));
                 }
             }
-            Self::IndexFileWriteFailed { op, diagnostic } => {
+            Self::IndexFileWriteFailed {
+                op,
+                source,
+                diagnostic,
+            } => {
                 fields.insert("op".into(), json!(op));
+                if let Some(source) = source {
+                    fields.insert("source".into(), json!(source));
+                }
                 fields.insert("kind".into(), json!(diagnostic.kind));
                 if let Some(code) = diagnostic.sqlite_code {
                     fields.insert("sqliteCode".into(), json!(code));
@@ -3210,6 +3226,7 @@ fn validate_event_fields(
         }
         "companion.index.write_failed" => {
             copy_typed::<IndexFileOp>(raw, &mut out, "op");
+            copy_typed::<IndexSource>(raw, &mut out, "source");
             copy_typed::<ErrorKind>(raw, &mut out, "kind");
             copy_i32(raw, &mut out, "sqliteCode");
         }
@@ -4225,6 +4242,33 @@ mod tests {
         );
     }
 
+    // [LOG-077][IDX-128]
+    #[test]
+    fn note_index_write_failure_adds_only_a_known_source() {
+        let event = LogEvent::IndexFileWriteFailed {
+            op: IndexFileOp::Upsert,
+            source: Some(IndexSource::Note),
+            diagnostic: ErrorDiagnostic {
+                sqlite_code: Some(13),
+                ..ErrorDiagnostic::new(ErrorKind::DiskFull)
+            },
+        };
+        let key = event.event_name();
+        let expected =
+            json!({ "op": "upsert", "source": "note", "kind": "diskFull", "sqliteCode": 13 });
+        let mut fields = event.into_fields();
+        assert_eq!(fields, *expected.as_object().unwrap());
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            expected
+        );
+        fields.insert("source".into(), json!("sample/file.txt"));
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            json!({ "op": "upsert", "kind": "diskFull", "sqliteCode": 13 })
+        );
+    }
+
     // [LOG-077][IDX-115]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
@@ -4234,6 +4278,7 @@ mod tests {
         ] {
             let event = LogEvent::IndexFileWriteFailed {
                 op,
+                source: None,
                 diagnostic: ErrorDiagnostic {
                     sqlite_code: Some(13),
                     os_error: Some(5),
@@ -4922,6 +4967,7 @@ mod tests {
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Upsert,
+                source: None,
                 diagnostic: ErrorDiagnostic {
                     sqlite_code: Some(5),
                     ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)

@@ -21,8 +21,8 @@ use super::store::{
     NoteDoc, NoteHit, PageHit, PageKind, PageScope, SearchIndex,
 };
 use super::walk::{is_online_only, is_outside, FileEntry, FileId, Limits, Place, Root};
-use crate::debug_log::{DebugLog, IndexFileOp, LogEvent};
-use crate::error::ErrorKind;
+use crate::debug_log::{DebugLog, IndexFileOp, IndexSource, LogEvent};
+use crate::error::{ErrorDiagnostic, ErrorKind};
 use crate::time::now_ms;
 
 /// 見張れないフォルダ（ネットワークのドライブなど）を見直す間隔。
@@ -574,6 +574,8 @@ impl Worker {
             browser: None,
             browser_retry_at: None,
             browser_write_failed: false,
+            note_write_failed: false,
+            failed_note_writes: BTreeSet::new(),
             index_path,
         }
     }
@@ -1208,6 +1210,10 @@ struct Worker {
     browser_retry_at: Option<Instant>,
     /// 反映の失敗を記録した（反映できるまで、記録を繰り返さない）
     browser_write_failed: bool,
+    /// ノートの索引の書き込みの失敗を記録した（書き込みに成功するまで、記録を繰り返さない）
+    note_write_failed: bool,
+    /// 書き込みに失敗し、まだ書き込めていないノート（None はノートの索引の消去）
+    failed_note_writes: BTreeSet<Option<String>>,
 }
 
 /// 探すフォルダの行を、どの実体から読むかの記録（足したときの実体と、開いたフォルダの識別子）。
@@ -1874,6 +1880,7 @@ impl Worker {
         self.note_retry.clear();
         self.note_queue.clear();
         self.note_queue_paused = false;
+        self.failed_note_writes.clear();
         self.queue_generation = 0;
         self.list_pending = None;
         let mut shared = self.shared.lock().unwrap();
@@ -1908,7 +1915,7 @@ impl Worker {
             self.notes_erased();
             return;
         }
-        if !self.write_notes(SearchIndex::clear_notes) {
+        if !self.clear_note_index() {
             self.notes_clear_pending = true;
             self.last_note_retry = Instant::now();
             self.set_notes_stale(true);
@@ -1923,9 +1930,17 @@ impl Worker {
         self.list_notes(generation);
     }
 
+    /// ノートの索引をすべて消す。
+    fn clear_note_index(&mut self) -> bool {
+        self.write_notes(IndexFileOp::Remove, None, SearchIndex::clear_notes)
+    }
+
     /// 索引を開けないときと、ロックで書き込めないときだけ残りのノートを見送る。
+    /// `note_id` は書き込むノート（None はノートの索引の消去）。
     fn write_notes(
         &mut self,
+        op: IndexFileOp,
+        note_id: Option<&str>,
         write: impl FnOnce(&SearchIndex) -> crate::error::Result<()>,
     ) -> bool {
         if self.note_queue_paused {
@@ -1936,13 +1951,43 @@ impl Worker {
             return false;
         };
         if let Err(err) = write(index) {
-            if Self::index_locked(err.diagnostic().kind) {
+            let diagnostic = err.diagnostic();
+            if Self::index_locked(diagnostic.kind) {
                 self.pause_note_queue();
             }
             eprintln!("過去のノートの索引を更新できません（あとで再試行します）: {err}");
+            self.log_note_write_failure(op, note_id, diagnostic);
             return false;
         }
+        match note_id {
+            Some(id) => {
+                self.failed_note_writes.remove(&Some(id.to_string()));
+            }
+            None => self.failed_note_writes.clear(),
+        }
+        self.note_write_failed = false;
         true
+    }
+
+    /// 最初の失敗だけを記録し、書き込みに成功するまで繰り返さない。書き込めていないノートの再試行は、
+    /// ほかの書き込みに成功した後も記録しない。
+    fn log_note_write_failure(
+        &mut self,
+        op: IndexFileOp,
+        note_id: Option<&str>,
+        diagnostic: ErrorDiagnostic,
+    ) {
+        if !self.failed_note_writes.insert(note_id.map(str::to_string)) || self.note_write_failed {
+            return;
+        }
+        self.note_write_failed = true;
+        if let Some(log) = &self.debug_log {
+            log.record(LogEvent::IndexFileWriteFailed {
+                op,
+                source: Some(IndexSource::Note),
+                diagnostic,
+            });
+        }
     }
 
     /// `generation` の入れ直しを始める: 原本からすべてのノートの ID を読み、1 件ずつ読む列に並べる
@@ -2000,7 +2045,9 @@ impl Worker {
             )),
         };
         let stored = match loaded {
-            Ok(Some(doc)) => self.write_notes(|index| index.upsert_note(&doc)),
+            Ok(Some(doc)) => self.write_notes(IndexFileOp::Upsert, Some(note_id), |index| {
+                index.upsert_note(&doc)
+            }),
             Ok(None) => {
                 self.shared
                     .lock()
@@ -2040,7 +2087,9 @@ impl Worker {
         if self.index.is_none() && !self.index_path.exists() {
             return;
         }
-        if !self.write_notes(|index| index.remove_note(&note_id)) {
+        if !self.write_notes(IndexFileOp::Remove, Some(&note_id), |index| {
+            index.remove_note(&note_id)
+        }) {
             self.pending_removals.insert(note_id);
         }
     }
@@ -2124,7 +2173,7 @@ impl Worker {
                 return;
             }
         }
-        if self.notes_clear_pending && self.write_notes(SearchIndex::clear_notes) {
+        if self.notes_clear_pending && self.clear_note_index() {
             // 空にし直すあいだに入れたノートも消えたので、いまの世代のまま入れ直す
             self.notes_clear_pending = false;
             {
@@ -2385,6 +2434,7 @@ impl Worker {
                     if let Some(log) = &self.debug_log {
                         log.record(LogEvent::IndexFileWriteFailed {
                             op,
+                            source: None,
                             diagnostic: err.diagnostic(),
                         });
                     }
@@ -3378,7 +3428,11 @@ impl Worker {
             self.last_file_retry = Instant::now();
         }
         if let Some(log) = self.debug_log.as_ref().filter(|_| added) {
-            log.record(LogEvent::IndexFileWriteFailed { op, diagnostic });
+            log.record(LogEvent::IndexFileWriteFailed {
+                op,
+                source: None,
+                diagnostic,
+            });
         }
     }
 
@@ -3776,6 +3830,7 @@ mod tests {
 
     mod browser_apply;
     mod changes;
+    mod note_log;
     mod recovery;
 
     const INDEX_WAIT: Duration = Duration::from_secs(20);
