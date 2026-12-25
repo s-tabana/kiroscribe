@@ -2261,6 +2261,7 @@ impl Worker {
             if !cleared && self.index_path.exists() {
                 cleared = SearchIndex::open(&self.index_path)
                     .and_then(|index| {
+                        self.open_failures.succeeded(&());
                         index.clear()?;
                         index.close()
                     })

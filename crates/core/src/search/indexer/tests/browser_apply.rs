@@ -8,6 +8,7 @@ use crate::search::fault::{Fault, Plan};
 use crate::search::store::PageKind;
 
 const PROFILE_KEY: &str = "chrome:Default";
+const SECOND_DIR: &str = "Profile 1";
 
 /// 作業用のスレッドを起こさずに、反映の処理を 1 回ずつ呼ぶ。
 struct Applying {
@@ -21,10 +22,12 @@ impl Applying {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let roots = BrowserRoots::from_local_app_data(dir.path());
-        write_history(
-            &roots.chrome.clone().unwrap().join("Default"),
-            &[("https://a.example/", "ページ A", crate::time::now_ms(), 1)],
-        );
+        for profile in ["Default", SECOND_DIR] {
+            write_history(
+                &roots.chrome.clone().unwrap().join(profile),
+                &[("https://a.example/", "ページ A", crate::time::now_ms(), 1)],
+            );
+        }
         let (read, ready) = channel();
         let browser = Arc::new(BrowserSync::spawn(
             dir.path().join(COPY_DIR),
@@ -54,12 +57,25 @@ impl Applying {
         self.dir.path().join(INDEX_FILE_FOR_TEST)
     }
 
+    fn select(&self, dirs: &[&str]) {
+        self.browser.select(
+            dirs.iter()
+                .map(|dir| ProfileRef {
+                    browser: BrowserKind::Chrome,
+                    dir: (*dir).into(),
+                })
+                .collect(),
+        );
+    }
+
     /// プロファイルを選び、読み終えるまで待つ（反映はしない）。
     fn read(&self) {
-        self.browser.select(vec![ProfileRef {
-            browser: BrowserKind::Chrome,
-            dir: "Default".into(),
-        }]);
+        self.read_profiles(&["Default"]);
+    }
+
+    #[track_caller]
+    fn read_profiles(&self, dirs: &[&str]) {
+        self.select(dirs);
         self.ready.recv_timeout(INDEX_WAIT).unwrap();
     }
 
@@ -205,8 +221,12 @@ struct Failing {
 
 impl Failing {
     fn new() -> Self {
+        Self::reading(&["Default"])
+    }
+
+    fn reading(dirs: &[&str]) -> Self {
         let mut applying = Applying::new();
-        applying.read();
+        applying.read_profiles(dirs);
         let log = DebugLog::open(applying.dir.path().join("logs")).unwrap();
         applying.worker.debug_log = Some(log.clone());
         applying.worker.intervals.purge_retry = Duration::ZERO;
@@ -287,4 +307,47 @@ fn erasing_the_index_forgets_the_page_failures() {
         failing.fail(2, "replace_pages");
         assert_eq!(failing.logged(), 2);
     }
+}
+
+/// 2 つ目のプロファイルだけが失敗し続けても、1 つ目の書き込みの成功をはさんで繰り返し書かない。
+// [IDX-131][LOG-077]
+#[test]
+fn a_failing_second_profile_is_not_logged_again() {
+    let mut failing = Failing::reading(&["Default", SECOND_DIR]);
+    // 1 回目は、行を選択に合わせて消したあと、プロファイルごとに履歴・ブックマークの順に書く。
+    failing.fail(5, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+    for _ in 0..3 {
+        failing.fail(4, "replace_pages");
+    }
+    assert_eq!(failing.logged(), 1);
+}
+
+/// 別のプロファイルの選択を外しても、残したプロファイルの同じ失敗は、繰り返し書かない。
+// [IDX-131]
+#[test]
+fn removing_another_profile_keeps_the_failure() {
+    let mut failing = Failing::reading(&["Default", SECOND_DIR]);
+    failing.fail(5, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+    failing.applying.select(&[SECOND_DIR]);
+    // 行を選択に合わせて消す・残したプロファイルの履歴・ブックマークの順に書く。
+    failing.fail(3, "replace_pages");
+    failing.fail(2, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+}
+
+/// 失敗していた種類を書き込めたあとに、同じ種類がまた失敗したときは、書く。
+// [IDX-127]
+#[test]
+fn a_written_page_kind_that_fails_again_is_logged() {
+    let mut failing = Failing::new();
+    failing.fail(2, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+    failing.applying.assert_applied();
+    failing.applying.browser.reload();
+    failing.applying.ready.recv_timeout(INDEX_WAIT).unwrap();
+    // 読み直した結果は、履歴・ブックマークの順に書く。
+    failing.fail(1, "replace_pages");
+    assert_eq!(failing.logged(), 2);
 }

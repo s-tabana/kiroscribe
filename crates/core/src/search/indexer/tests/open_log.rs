@@ -161,6 +161,27 @@ fn open_failure_is_logged_again_after_the_index_opened() {
     assert_eq!(opening.logged(), [open_failed(), open_failed()]);
 }
 
+/// オフの処理で索引のファイルを消せず、開き直して中身を消せたあとに、また開けなければ記録する。
+// [IDX-130]
+#[cfg(unix)]
+#[test]
+fn open_failure_is_logged_again_after_the_purge_opened_the_index() {
+    use crate::search::store::test_hooks::DENY_REMOVAL;
+
+    let mut opening = Opening::new();
+    SearchIndex::open(&opening.dir.path().join(INDEX_FILE_FOR_TEST))
+        .unwrap()
+        .close()
+        .unwrap();
+    failing_to_open(|| opening.use_all_sources());
+    DENY_REMOVAL.set(true);
+    opening.worker.handle(2, Command::Disable);
+    DENY_REMOVAL.set(false);
+    assert_eq!(opening.worker.erasure, Erasure::Erased);
+    failing_to_open(|| opening.retry());
+    assert_eq!(opening.logged(), [open_failed(), open_failed()]);
+}
+
 // [IDX-130]
 #[test]
 fn open_failure_before_the_log_is_set_is_logged_later() {
