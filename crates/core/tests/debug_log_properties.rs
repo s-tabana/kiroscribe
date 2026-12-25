@@ -914,14 +914,14 @@ proptest! {
 }
 
 // =============================================================================
-// 5. 値数上限（1,024）・保護配列・差分比較 stable_fields（LOG-041・LOG-042・LOG-063〜LOG-065）
+// 5. 値数上限（1,024）・保護配列・差分比較 stable_fields（LOG-041・LOG-042・LOG-063・LOG-064）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0205))]
 
-    // [LOG-041][LOG-042][LOG-063][LOG-064][LOG-065]
-    // 仕様: docs/spec/log.md LOG-041・LOG-042・LOG-063〜LOG-065（値数 1024 上限、保護配列、差分比較の揮発欄除外と micStore.changed 保持）
+    // [LOG-041][LOG-042][LOG-063][LOG-064]
+    // 仕様: docs/spec/log.md LOG-041・LOG-042・LOG-063・LOG-064（値数 1024 上限、保護配列、差分比較の揮発欄除外と micStore.changed 保持）
     #[test]
     fn meeting_check_value_budget_protected_arrays_and_stable_fields(
         entry_count in 1usize..140,
@@ -1058,7 +1058,7 @@ proptest! {
         let val_b = fields_b.prepare().as_value();
         prop_assert_eq!(stable_fields(&val_a), stable_fields(&val_b));
 
-        // 4. 一方で入れ子の micStore.changed の中身が変わったときは stable_fields も変わる（LOG-042・LOG-065）。
+        // 4. 一方で入れ子の micStore.changed の中身が変わったときは stable_fields も変わる（LOG-042）。
         let mut changed_mics_diff = changed_mics.clone();
         changed_mics_diff[0].start = "999999".to_string();
         let fields_c = MeetingCheckFields {

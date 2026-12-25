@@ -292,7 +292,7 @@ it("[NOTE-009] 重なった両方の取得に作成と題の変更を順に反�
   }
 });
 
-it("新しい一覧を表示した後に届いた古い失敗は知らせない", async () => {
+it("[NOTE-027] 新しい一覧を表示した後に届いた古い失敗は知らせない", async () => {
   const backend = createMemoryBackend({ seed: true });
   const [note] = await backend.listNotes();
   let fail!: (reason: string) => void;
