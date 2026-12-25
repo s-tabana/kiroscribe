@@ -1,4 +1,4 @@
-// 仕様の検査（check-spec-coverage.mjs・spec-diff.mjs・spec-report.mjs）の、このリポジトリの設定。
+// 仕様の検査（check-spec-coverage.mjs・spec-diff.mjs・spec-report.mjs・device-checks.mjs）の、このリポジトリの設定。
 // 決められることと、ほかのリポジトリでの使い方は、docs/development.md の「検査の設定」と「ほかのリポジトリでの利用」にある。
 
 export const SPEC_CONFIG = {
@@ -26,6 +26,22 @@ export const SPEC_CONFIG = {
   },
   /** checklistFile に手順を書いて、実機で確かめる種類 */
   checklistKind: "手動",
+  /**
+   * 実機で試した記録と、試していない手順の一覧（device-checks.mjs）。正規表現は、1 つめのかっこ（キャプチャ）の中を読む。
+   * - recordFile: 試した結果の記録
+   * - heading: checklistFile の見出しの文（# を除く）のうち、手順の名前にする部分。先頭の番号と末尾の時間は、名前に入れない
+   * - specs: 手順に対応する仕様の番号を書く行。「対応する仕様は」は、v0.5.19 までのタグの文書にある形
+   * - versionTag: 版のタグの名前のうち、版の番号の部分
+   * - versionFile・version: 今の版の番号を書いたファイルと、その中の番号の部分
+   */
+  deviceCheck: {
+    recordFile: "docs/device-checks.csv",
+    heading: /^(?:[A-Z]-\d+\. )?(.+?)(?:（[^（）]*\d ?分[^（）]*）)?$/,
+    specs: /^対応(?:: |する仕様は )(.+)$/,
+    versionTag: /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)$/,
+    versionFile: "package.json",
+    version: /^ {2}"version": "([^"]+)"/m,
+  },
   /** 何も求めない種類。ほかの種類と一緒には書けない */
   unverifiedKind: "未検証",
 
@@ -65,6 +81,7 @@ export const SPEC_CONFIG = {
   /** 中の番号が検査に渡す見本のため、テストとして読まないファイル */
   sampleTestFiles: [
     "scripts/check-spec-coverage.test.mjs",
+    "scripts/device-checks.test.mjs",
     "scripts/spec-diff.test.mjs",
     "scripts/spec-settings.test.mjs",
     "scripts/test-readers.test.mjs",

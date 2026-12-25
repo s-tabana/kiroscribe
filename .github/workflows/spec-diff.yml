@@ -17,11 +17,13 @@ jobs:
       group: spec-diff-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
-      # 取り込み先の先端（HEAD^1）と、取り込んだ後の状態（HEAD）を比べるため、2 コミットを取得する
+      # 取り込み先の先端（HEAD^1）と、取り込んだ後の状態（HEAD）を比べるため、2 コミットを取得する。
+      # 実機で試した版の時点の文書を読むため、タグも取得する（fetch-depth だけでは、タグは取得されない）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
+          fetch-tags: true
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -30,8 +32,15 @@ jobs:
       # 依存関係はインストールしない（このスクリプトは Node.js の標準の部品だけを使う）。
       # PR の本文は、コマンドとして解釈されないように環境変数で渡す
       - name: 仕様とテストの差分の一覧と、PR の本文の確認
+        id: spec-diff
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_BASE: ${{ github.base_ref }}
         run: node scripts/spec-diff.mjs --base HEAD^1
+
+      # 版の番号が変わった PR では、実機で試していない仕様の一覧を Summary に出す（一覧があっても失敗にしない）。
+      # 失敗にするのは、実機で試した記録（docs/device-checks.csv）の書き方の誤りだけ
+      - name: 実機で試していない仕様の一覧と、記録の確認
+        if: ${{ !cancelled() && steps.spec-diff.outcome != 'skipped' }}
+        run: node scripts/device-checks.mjs --base HEAD^1

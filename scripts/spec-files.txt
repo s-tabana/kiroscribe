@@ -2,6 +2,7 @@
 # 設定ファイル（lib/spec-config.mjs）は写さず、写し先のリポジトリの設定を書く。
 # 写し方は、docs/development.md の「ほかのリポジトリでの利用」にある。
 check-spec-coverage.mjs
+device-checks.mjs
 spec-diff.mjs
 spec-report.mjs
 lib/cli.mjs
