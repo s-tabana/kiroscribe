@@ -23,12 +23,12 @@ use kiroscribe_core::debug_log::{
     AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome, CompanionStopReason,
     CompanionWindowFailureKind, CompanionWindowStateKind, CompanionWindowTrigger,
     ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus, DebugLog,
-    DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
-    LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind, RecordingCheckAction,
-    RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind, SessionEndPhase, SlackLogFields,
-    StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason, UiCommandErrorKind, UiErrorKind,
-    UiView, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason, KNOWN_UI_COMMANDS,
-    LINE_VERSION, MAX_TEXT_CHARS,
+    DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp,
+    IndexSource, Level, LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind,
+    RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
+    SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
+    UiCommandErrorKind, UiErrorKind, UiView, UpdateFailureCause, UpdateFailureKind,
+    UpdatePostponeReason, KNOWN_UI_COMMANDS, LINE_VERSION, MAX_TEXT_CHARS,
 };
 use kiroscribe_core::error::{
     api_error_message, redact_api_keys, AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic,
@@ -1735,10 +1735,17 @@ proptest! {
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Upsert,
+                source: None,
                 diagnostic: diag.clone(),
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Remove,
+                source: None,
+                diagnostic: diag.clone(),
+            },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Upsert,
+                source: Some(IndexSource::Note),
                 diagnostic: diag.clone(),
             },
             LogEvent::BrowserReadStarted { profiles: 2 },
