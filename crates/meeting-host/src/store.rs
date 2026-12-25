@@ -346,7 +346,7 @@ mod tests {
         .unwrap()
     }
 
-    // [MTG-044]
+    // [MTG-182]
     #[test]
     fn rotates_when_the_file_exceeds_one_megabyte_and_keeps_the_last_hello() {
         let root = crate::test_dir("rotate");

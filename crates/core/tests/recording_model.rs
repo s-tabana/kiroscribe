@@ -1,6 +1,6 @@
 //! Store 版 Slack の操作履歴と、自動録音の開始・終了の照合。
 //! 1操作ごとに2秒進める。ログには確認の1秒前から行を追記する。
-//! PC の時計を変えても、参加履歴から求める経過時間は変えない（MTG-040）。
+//! PC の時計を変えても、参加履歴から求める経過時間は変えない（MTG-083・MTG-084）。
 //! PROPTEST_CASES と PROPTEST_RNG_SEED で件数と乱数の種を指定できる。
 
 use chrono::{DateTime, Local};
@@ -88,7 +88,7 @@ impl Action {
     }
 }
 
-// MTG-051。起動時に読めるのは現在と1つ前の世代だけ。
+// MTG-096。起動時に読めるのは現在と1つ前の世代だけ。
 #[derive(Clone, Debug, Default)]
 struct LogHistory {
     join: Option<u32>,
@@ -251,7 +251,7 @@ impl Model {
         inverted(&self.store, &self.shared) || inverted(&self.shared, &self.store)
     }
 
-    // MTG-049・052。ログが見つからない間は60秒ごとに探し直す。
+    // MTG-089。ログが見つからない間は60秒ごとに探し直す。
     fn update_search(&mut self, op: Action) {
         let hidden = self.hidden();
         if hidden && (!op.rows(self.joined).is_empty() || matches!(op, Rotate)) {
@@ -282,10 +282,10 @@ impl Model {
                 .mic_confirmed_since
                 .is_some_and(|at| self.elapsed - at > CONFIRM)
         {
-            // MTG-049。マイクで開始が確定した会議は 2 秒ごとに専用ログの復帰を調べる。
+            // MTG-090。マイクで開始が確定した会議は 2 秒ごとに専用ログの復帰を調べる。
             self.search_started = None;
         }
-        // MTG-051・052。起動時か20秒以上の消失で、書き込み先を再検索する。
+        // MTG-052。起動時か20秒以上の消失で、書き込み先を再検索する。
         if matches!(op, RestartKiroscribe) {
             self.removed = false;
             // 再起動時にはディスクの更新時刻と Slack の起動時刻だけが残る。
@@ -299,7 +299,7 @@ impl Model {
                 && self
                     .restarted_elapsed
                     .is_some_and(|at| self.elapsed - at < 20_000);
-            // MTG-051。20 秒に達する回にログが戻った場合は、消失として扱わない。
+            // MTG-095。20 秒に達する回にログが戻った場合は、消失として扱わない。
             let restored = matches!(op, Restore | RestoreAndTestMic);
             let missing = if let Some(start) = self.restarted_in_gap {
                 // 起動前の共有ログは、次の Slack の起動か更新まで再評価しない。
@@ -328,7 +328,7 @@ impl Model {
         if self.peer_only && self.joined_in_gap && self.hidden() {
             return false;
         }
-        // MTG-052。専用ログを外した会議は録音セッションだけでも継続する。
+        // MTG-106。専用ログを外した会議は録音セッションだけでも継続する。
         !(self.removed && !self.joined_in_gap)
     }
 }
@@ -365,9 +365,9 @@ impl ReferenceStateMachine for Model {
         match op {
             Restore => s.hidden(),
             Hide => !s.hidden(),
-            // MTG-049・052。以前の消失中の共有参加を再検索している場合を除く。
+            // MTG-090・MTG-125。以前の消失中の共有参加を再検索している場合を除く。
             ToggleMic => s.joined && !(previous_gap && s.mic && s.search_started.is_some()),
-            // MTG-049・050・052。再検索中は単発のマイク確認を行う。
+            // MTG-090・MTG-050・MTG-125。再検索中は単発のマイク確認を行う。
             // 古い共有参加が残る場合は4秒未満の連続確認を許す。
             TestMic => {
                 !s.joined
@@ -592,7 +592,7 @@ impl ReferenceStateMachine for Model {
             }
             _ => {}
         }
-        // MTG-049・052。再検索中はマイクの使用だけが開始の根拠になる。
+        // MTG-092・MTG-052。再検索中はマイクの使用だけが開始の根拠になる。
         if s.joined && s.search_started.is_some() && !s.mic {
             s.readable_since = None;
         }
@@ -615,7 +615,7 @@ impl ReferenceStateMachine for Model {
         if search_mic {
             s.mic_confirmed_since.get_or_insert(s.elapsed);
         } else if s.search_started.is_none()
-            // MTG-007・MTG-049。4 秒の回にもマイクの使用が続かなければ、開始は確定しない。
+            // MTG-007・MTG-090。4 秒の回にもマイクの使用が続かなければ、開始は確定しない。
             || s.mic_confirmed_since
                 .is_some_and(|at| s.elapsed - at <= CONFIRM)
         {
@@ -740,7 +740,7 @@ impl Desktop {
             Restore | RestoreAndTestMic => fs::rename(hidden, &self.log).unwrap(),
             _ => {}
         }
-        // MTG-051。参加の追記と次の読み取りの間にもログを切り替える。
+        // MTG-094。参加の追記と次の読み取りの間にもログを切り替える。
         if matches!(op, Rotate | JoinAndRotate) {
             let path = if s.hidden() { &self.shared } else { &self.log };
             fs::rename(path, path.with_file_name("webapp-console1.log")).unwrap();
@@ -921,7 +921,7 @@ fn replay_generated(actions: &[Action]) -> Vec<Model> {
     states
 }
 
-// MTG-007・MTG-049。マイクの使用が 4 秒の回に途切れたら開始は確定せず、ログの探索が続く。
+// MTG-007・MTG-089。マイクの使用が 4 秒の回に途切れたら開始は確定せず、ログの探索が続く。
 #[test]
 fn mic_interrupted_at_the_confirmation_poll_does_not_confirm() {
     let states = replay_generated(&[
@@ -941,7 +941,7 @@ fn mic_interrupted_at_the_confirmation_poll_does_not_confirm() {
     assert!(states[8].search_started.is_some());
 }
 
-// MTG-008・MTG-051。消失が 20 秒に達する回に戻ったログは消失として扱わず、
+// MTG-008・MTG-095。消失が 20 秒に達する回に戻ったログは消失として扱わず、
 // 最後の参加の確認から 20 秒後の停止を期限どおりと判定する。
 #[test]
 fn restore_at_the_end_of_the_missing_log_grace_keeps_the_deadline() {
@@ -1000,7 +1000,7 @@ fn peer_without_state_or_capture() {
     replay_generated(&[PeerJoinWithoutState]);
 }
 
-// MTG-040・050。Slack 起動後に時計が戻っても、その後の参加は単調時計で起動後と判定し録音が始まる。
+// MTG-084・MTG-050。Slack 起動後に時計が戻っても、その後の参加は単調時計で起動後と判定し録音が始まる。
 #[test]
 fn join_at_slack_start_boundary() {
     for rollback in [3_001, 3_000] {
@@ -1092,7 +1092,7 @@ fn join_at_slack_start_boundary_without_rollback() {
     }
 }
 
-// MTG-040・050。Slack 起動後の参加中に時計が30秒戻り他者が参加しても、録音が途切れない。
+// MTG-084・MTG-050。Slack 起動後の参加中に時計が30秒戻り他者が参加しても、録音が途切れない。
 #[test]
 fn peer_join_after_restart_and_rollback_keeps_recording() {
     replay_generated(&[RestartSlack, Join, Wait, Wait, Back(30_000), PeerJoin]);

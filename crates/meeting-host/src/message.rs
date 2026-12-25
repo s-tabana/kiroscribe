@@ -248,7 +248,7 @@ mod tests {
         }
     }
 
-    // [MTG-043][MTG-044][MTG-066]
+    // [MTG-044][MTG-066]
     #[test]
     fn keeps_only_messages_with_the_expected_shape() {
         let cases = [
@@ -281,7 +281,7 @@ mod tests {
         }
     }
 
-    // [MTG-044]
+    // [MTG-044][MTG-183]
     #[test]
     fn writes_accepted_messages_and_does_not_touch_stdout() {
         let dir = tempfile_dir();

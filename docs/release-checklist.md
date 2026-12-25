@@ -95,7 +95,7 @@
 5. 通話を抜け、約 5 分後に録音が自動で止まることを確かめる。
 6. 結果をリリースの記録に残す。
 
-対応: MTG-064
+対応: MTG-064・MTG-136・MTG-137・MTG-138・MTG-149
 
 ### A-5. 長い録音の確認（操作 3 分、待ち時間 約 65 分）
 
@@ -187,7 +187,7 @@ Anthropic のテスト用の資格情報を登録した状態で、Actions の `
 7. 作り替えのあと最初の 1 回は、Brave の `brave://extensions` でデベロッパー モードをオンにし、インストール先の `browser-extension` を「パッケージ化されていない拡張機能」として読み込む。ID が `ldlikfibapfckllmljjnjomcjpjhiilh` であることを確かめる。Brave を終了して起動し直し、拡張機能が残るかと、`browser-signals\signals.jsonl` に `hello` が届くかを記録する。
 8. ブラウザを閉じ、アンインストールする。4 つのキーと `browser-host` が消え、`browser-signals` は残ることを確かめる。
 
-対応: MTG-045
+対応: MTG-045・MTG-184・MTG-191
 
 ## 作り替え後の初回確認
 

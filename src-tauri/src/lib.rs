@@ -386,7 +386,7 @@ mod tests {
 
     /// 待ち時間の本来の値。E2E テスト用のビルド（feature `e2e`）では設定で縮められるので、
     /// 製品の値はここで確かめておく（会議の開始・終了の確定は meetings、API の再試行は retry のテストにある）。
-    // [UPD-001][MTG-007][MTG-008][ERR-006][TRY-012]
+    // [UPD-001][MTG-007][ERR-006][TRY-012]
     #[cfg(not(feature = "e2e"))]
     #[test]
     fn waits_have_their_product_values() {

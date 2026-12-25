@@ -122,7 +122,7 @@ async function waitForUpdatedLaunch(ctx, { oldPid, launchesBefore }) {
   });
 }
 
-test("[REL-001][REL-010][MTG-045] インストーラで入れると、アプリと機能の一覧・スタートメニューに出て、そのバージョンのアプリが起動する", { config: { registerNativeHost: true } }, async (ctx) => {
+test("[REL-001][REL-010][MTG-045][MTG-184] インストーラで入れると、アプリと機能の一覧・スタートメニューに出て、そのバージョンのアプリが起動する", { config: { registerNativeHost: true } }, async (ctx) => {
   // 管理者の権限を求めない作り（UAC の確認が出ない）: インストーラのマニフェストが asInvoker
   const manifest = /<requestedExecutionLevel\s+level=["']([A-Za-z]+)["']/.exec(fs.readFileSync(build.old.installer).toString("latin1"));
   assert.equal(manifest?.[1], "asInvoker", "インストーラが管理者の権限を求める作りになっている");
@@ -531,7 +531,7 @@ test("[REL-009] 入っている版の上に新しいインストーラを実行�
   await session.waitForText(sel.settingsDialog, `Kiroscribe ${NEW}`);
 });
 
-test("[REL-011][MTG-045] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
+test("[REL-011][MTG-191] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
   const info = installed() ?? (await install(build.old.installer));
   const session = await launchInstalled(ctx);
   await openSettings(session);

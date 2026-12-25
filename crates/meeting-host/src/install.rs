@@ -478,7 +478,7 @@ mod tests {
         path
     }
 
-    // [MTG-045]
+    // [MTG-045][MTG-184][MTG-185]
     #[test]
     fn registers_two_manifests_and_four_keys_without_rewriting_the_same_values() {
         let root = crate::test_dir("register");
@@ -519,7 +519,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187][MTG-191]
     #[test]
     fn removes_old_versions_and_temps_and_keeps_the_signal_file_on_uninstall() {
         let root = crate::test_dir("uninstall");
@@ -548,7 +548,6 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
     #[test]
     fn deletes_the_temp_file_when_replacing_the_host_fails() {
         let root = crate::test_dir("temp");
@@ -564,7 +563,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187][MTG-189]
     #[test]
     fn a_busy_old_host_is_left_and_removed_on_the_next_cleanup() {
         let root = crate::test_dir("busy-host");
@@ -633,7 +632,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187]
     #[test]
     fn cleanup_does_not_ask_to_delete_the_current_version() {
         let root = crate::test_dir("keep-current");

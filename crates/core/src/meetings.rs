@@ -2476,7 +2476,7 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Active(MeetingApp::Zoom));
     }
 
-    // [MTG-055][MTG-056][MTG-052]
+    // [MTG-055][MTG-056][MTG-052][MTG-092]
     #[test]
     fn desktop_apps_using_mic_are_meetings() {
         let obs = |id: &str| Observation {
@@ -2551,7 +2551,7 @@ mod tests {
     }
 
     /// 拡張機能のタブのマイクで会議にし、マイクだけでは会議にしない。
-    // [MTG-046][MTG-048][MTG-040]
+    // [MTG-046][MTG-048]
     #[test]
     fn browser_meetings_come_from_extension_tabs() {
         assert_eq!(
@@ -2613,7 +2613,7 @@ mod tests {
     }
 
     /// ブラウザの会議は、そのタブの候補がある間だけ続く。ブラウザがマイクを使っているだけでは続かない。
-    // [MTG-041][MTG-046]
+    // [MTG-085][MTG-087]
     #[test]
     fn a_browser_meeting_continues_only_while_that_tab_is_a_candidate() {
         let meet = Detection::in_browser(MeetingApp::GoogleMeet, tab_key());
@@ -2701,7 +2701,7 @@ mod tests {
         );
     }
 
-    // [MTG-010][MTG-058]
+    // [MTG-010][MTG-069]
     #[test]
     fn tracker_handles_timestamp_limits_during_a_switch() {
         let discord = Some(Detection::capture_only(MeetingApp::Discord));
@@ -2768,7 +2768,7 @@ mod tests {
         );
     }
 
-    // [MTG-008][MTG-040]
+    // [MTG-008][MTG-083]
     #[test]
     fn clock_rollback_after_leaving_ends_recording_after_20_seconds() {
         for app in [MeetingApp::SlackHuddle, MeetingApp::Zoom] {
@@ -2794,7 +2794,7 @@ mod tests {
         }
     }
 
-    // [MTG-008][MTG-064]
+    // [MTG-083][MTG-145]
     #[test]
     fn wall_change_alone_does_not_end_a_meeting() {
         let mut live = MeetingTracker::default();
@@ -2825,7 +2825,7 @@ mod tests {
         assert_eq!(tracker.tick_live(None, false, now), None);
     }
 
-    // [MTG-008][MTG-064]
+    // [MTG-008][MTG-083]
     #[test]
     fn sleep_counts_toward_end_grace() {
         for (meeting, jump) in [
@@ -2843,7 +2843,7 @@ mod tests {
         }
     }
 
-    // [MTG-008][MTG-064]
+    // [MTG-008][MTG-137]
     #[test]
     fn clock_rollback_preserves_each_grace_period_without_marking_the_meeting_active() {
         let zoom = Observation {
@@ -2876,7 +2876,7 @@ mod tests {
         }
     }
 
-    // [MTG-007][MTG-010]
+    // [MTG-007][MTG-010][MTG-069]
     #[test]
     fn clock_rollback_preserves_start_and_switch_confirmation() {
         // 開始、終了猶予中の切り替え、録音していない会議からの切り替え。
@@ -2906,7 +2906,7 @@ mod tests {
         }
     }
 
-    // [MTG-064][MTG-040]
+    // [MTG-143][MTG-144][MTG-145]
     #[test]
     fn clock_rollback_preserves_only_an_unexpired_capture_hold() {
         let active = opened(vec![snap("slack.exe", "active")]);
@@ -2928,7 +2928,7 @@ mod tests {
         assert!(tracker.judged(&failed).capture.is_none());
     }
 
-    // [MTG-008][MTG-010][MTG-040]
+    // [MTG-008]
     #[test]
     fn clock_rollback_without_capture_keeps_grace_during_a_switch() {
         let mut tracker = MeetingTracker::default();
@@ -2955,7 +2955,7 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Confirming(MeetingApp::Teams));
     }
 
-    // [MTG-040][MTG-064]
+    // [MTG-143][MTG-144][MTG-145]
     #[test]
     fn clock_rollback_keeps_elapsed_time_when_capture_reads_fail() {
         let mut tracker = MeetingTracker::default();
@@ -2968,7 +2968,7 @@ mod tests {
         assert!(!tracker.slack_capture_active(Some(&failed), 60_001));
     }
 
-    // [MTG-007][MTG-010][MTG-064]
+    // [MTG-007][MTG-069][MTG-145]
     #[test]
     fn clock_advance_counts_toward_confirmation_and_capture_expiry() {
         let mut tracker = MeetingTracker::default();
@@ -2994,7 +2994,7 @@ mod tests {
         assert!(!tracker.slack_capture_active(Some(&CaptureSignal::failed()), 3_664_000));
     }
 
-    // [MTG-008]
+    // [MTG-008][MTG-068]
     #[test]
     fn tracker_ends_after_grace_period() {
         let mut t = MeetingTracker::default();
@@ -3019,7 +3019,7 @@ mod tests {
     /// Zoom の会議の窓のクラス名だけ。窓の題は読まない。
     /// 録音セッションの列挙は監視側が行い、この関数は足さない。
     /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
-    // [SEC-013][MTG-065]
+    // [SEC-013][MTG-057][MTG-065][MTG-204]
     #[test]
     fn detection_reads_mic_users_extension_signals_slack_log_and_zoom_window_class() {
         let Observation {
@@ -3071,7 +3071,7 @@ mod tests {
     }
 
     /// 見えている zoom.exe の会議のクラス名だけを候補にする。題では会議にしない。
-    // [MTG-057][MTG-040]
+    // [MTG-041][MTG-057][MTG-081][MTG-150]
     #[test]
     fn zoom_meeting_window_class_is_a_candidate_without_a_title() {
         assert!(is_zoom_meeting_window_class("ZPContentViewWndClass"));
@@ -3210,7 +3210,7 @@ mod tests {
     /// ConsentStore が使用中を示さなくても、Active の録音セッションで会議を始める。
     /// Inactive のまま残るセッションでは始めない。録音セッションだけを根拠にした会議は、
     /// 録音していないあいだは 20 秒で終わり、録音中だけ 5 分の終了猶予を使う（5 分未満のミュートでは終わらない）。
-    // [MTG-064][MTG-007][MTG-008][MTG-055]
+    // [MTG-008][MTG-064][MTG-134][MTG-137][MTG-138][MTG-007][MTG-055]
     #[test]
     fn an_active_capture_session_starts_a_meeting_without_consent_store() {
         assert_eq!(DEFAULT_END_GRACE_MS, 20_000);
@@ -3353,7 +3353,7 @@ mod tests {
     /// 録音セッション以外の根拠（ConsentStore、Zoom の会議の窓、Slack のログ）がある会議は、
     /// 録音中であっても終了の猶予を 20 秒のままにする。
     /// 録音セッションだけの会議でも、終了の猶予のあいだに別のアプリの会議が始まれば 4 秒で切り替わる。
-    // [MTG-008][MTG-010][MTG-064]
+    // [MTG-008][MTG-067][MTG-069][MTG-139]
     #[test]
     fn non_capture_only_meetings_keep_the_twenty_second_grace() {
         // Discord でも ConsentStore が使用中なら、録音中でも通常の 20 秒の猶予
@@ -3487,7 +3487,7 @@ mod tests {
 
     /// 録音セッションだけを根拠にして始まった会議へ別の根拠（ConsentStore・Zoom の会議の窓・拡張機能の通知）が加わると、
     /// `CaptureOnlyCleared` を 1 回だけ返し、進行中の会議の `capture_only` を外す。
-    // [MTG-064][MTG-008]
+    // [MTG-140]
     #[test]
     fn adding_non_capture_grounds_emits_capture_only_cleared_once() {
         let discord_capture = Observation {
@@ -3581,7 +3581,7 @@ mod tests {
     /// 録音していない録音セッションだけの会議が続いているあいだに、別のアプリの録音セッション以外の
     /// デスクトップ候補（Slack のログ・Zoom の会議の窓など）が 4 秒続いたら切り替わる。
     /// Zoom の会議の窓は録音セッションより先に選び、録音中の会議や 4 秒未満の検出・別の録音セッションだけの候補では切り替えない。
-    // [MTG-010][MTG-057][MTG-064]
+    // [MTG-010][MTG-142]
     #[test]
     fn unrecorded_capture_only_meeting_yields_to_another_desktop_meeting() {
         let discord_capture = Observation {
@@ -3699,7 +3699,7 @@ mod tests {
     /// 一方で、確定根拠のあるデスクトップの会議（マイクの使用・Zoom の会議の窓）は引き続きブラウザより優先する。
     /// 録音していない録音セッションだけの会議が続いているあいだにブラウザの会議が 4 秒続いたら切り替わり、
     /// 録音中なら切り替えない。
-    // [MTG-006][MTG-010][MTG-064]
+    // [MTG-006][MTG-010][MTG-142]
     #[test]
     fn browser_meeting_takes_priority_over_capture_only_and_preempts_unrecorded_one() {
         let meet_tab = |at_ms: i64| crate::browser_signals::BrowserView {
@@ -3800,7 +3800,7 @@ mod tests {
 
     /// 一覧が読めないことは、会議が無いことではない。録音中の会議は終わらない。
     /// 読み残しで今回の一覧に無いアプリは、直前の状態を残す。
-    // [MTG-064]
+    // [MTG-134][MTG-143][MTG-144][MTG-146]
     #[test]
     fn a_failed_capture_read_does_not_end_or_start_a_meeting() {
         let mut tracker = MeetingTracker::default();
@@ -3861,7 +3861,7 @@ mod tests {
     /// 読み取りの失敗を 60 秒を超えて続けると、直前の Active は使わない。
     /// 録音セッションだけを根拠にした会議は、録音中ならそのあと 5 分、録音していなければ 20 秒で終わる。
     /// 失敗の瞬間は、会議が無いことにはしない。
-    // [MTG-064][MTG-008]
+    // [MTG-143][MTG-144][MTG-145]
     #[test]
     fn a_capture_hold_expires_after_sixty_seconds() {
         assert_eq!(CAPTURE_HOLD_MS, 60_000);
@@ -3912,7 +3912,7 @@ mod tests {
 
     /// 読み残しで Discord が見えなくても、また Inactive と読めなくても、会議は終わらない。
     /// 読み残しの中の Active は、開始に使える。
-    // [MTG-064]
+    // [MTG-143][MTG-144][MTG-147]
     #[test]
     fn an_incomplete_capture_read_does_not_end_the_meeting() {
         let mut tracker = MeetingTracker::default();
@@ -3954,7 +3954,7 @@ mod tests {
 
     /// 読み残しが 60 秒を超えて続くと、直前の Active は使わない。
     /// 期限の判定を外すと、この会議は終わらない。
-    // [MTG-064][MTG-008]
+    // [MTG-143][MTG-144][MTG-145]
     #[test]
     fn an_incomplete_capture_past_the_hold_ends_the_meeting() {
         let mut tracker = MeetingTracker::default();
@@ -4010,7 +4010,7 @@ mod tests {
 
     /// 4 秒続く前に Active でなくなれば、会議にしない。
     /// 4 秒続けば、設定の音声入力の確認でも録音セッションだけの会議として検出する。
-    // [MTG-064][MTG-007]
+    // [MTG-148][MTG-007]
     #[test]
     fn a_short_capture_is_not_a_meeting_and_four_seconds_is() {
         let active = with_capture(opened(vec![snap("discord.exe", "active")]));
@@ -4032,7 +4032,7 @@ mod tests {
 
     /// 録音セッションで候補にするのは、マイクの使用と同じデスクトップの会議アプリである。
     /// Slack、ブラウザ、自分自身、Expired は候補にしない。
-    // [MTG-064][MTG-005][MTG-052][MTG-056]
+    // [MTG-064][MTG-132][MTG-133][MTG-134][MTG-135][MTG-005][MTG-056]
     #[test]
     fn capture_sessions_use_the_same_desktop_apps_as_the_microphone() {
         assert_eq!(
@@ -4144,7 +4144,7 @@ mod tests {
 
     /// 退出の行だけで、huddleState が STARTED かつ slack.exe が Active のハドルを終えない。
     /// そのあと参加の行が戻っても、同じ会議のままにする。
-    // [MTG-050][MTG-053][MTG-008]
+    // [MTG-050][MTG-068][MTG-130]
     #[test]
     fn a_slack_leave_while_started_and_capturing_does_not_end_the_meeting() {
         use crate::slack_log::SlackLineKind;
@@ -4197,7 +4197,7 @@ mod tests {
 
     /// 本当の終了（huddleState が STARTED 以外で、録音セッションが Active でない）は猶予のあとで終える。
     /// STARTED だけ、または Active だけでは、退出の行を残さない。
-    // [MTG-050][MTG-053][MTG-008][MTG-064]
+    // [MTG-050][MTG-008][MTG-130][MTG-133]
     #[test]
     fn a_real_slack_huddle_end_still_ends_the_meeting() {
         use crate::slack_log::SlackLineKind;
@@ -4295,7 +4295,7 @@ mod tests {
     /// 他人の参加の行（NOT_STARTED・PENDING・ENDING・SURVEY、または huddleState 未取得で非 Active・一覧取得不可）では
     /// 会議を開始せず、本人が参加（STARTED、または huddleState 未取得かつ Active）したときだけ開始する。
     /// 本人退出後に他人の参加の行が出ても再開しない。
-    // [MTG-050][MTG-053][MTG-007][MTG-008][MTG-064]
+    // [MTG-050][MTG-008][MTG-130][MTG-133][MTG-143][MTG-144][MTG-145][MTG-007]
     #[test]
     fn other_participant_join_does_not_start_and_missing_state_uses_active_capture() {
         use crate::slack_log::SlackLineKind;
@@ -4544,7 +4544,7 @@ mod tests {
 
     /// 読み残しと、60 秒以内の読み取り失敗では、退出を保留したハドルを終えない。
     /// 60 秒を過ぎて信号が無ければ、退出の行で終える。
-    // [MTG-050][MTG-064][MTG-008]
+    // [MTG-050][MTG-008][MTG-143][MTG-144][MTG-145]
     #[test]
     fn a_failed_capture_read_does_not_end_a_held_slack_leave_until_the_hold_expires() {
         use crate::slack_log::SlackLineKind;
@@ -4622,7 +4622,7 @@ mod tests {
     /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の `.exe` で終わる ASCII 名と
     /// ストアアプリのパッケージ名（既知の発行元 ID 以外は `publisher` へ置換）だけを残し、
     /// 別ドライブ・ドライブ直下の WindowsApps・利用者のフォルダ配下・非 ASCII/空白/記号を含む名前・不正なパスは `other` にまとめる。
-    // [LOG-005][LOG-009][MTG-058]
+    // [LOG-005][LOG-009][MTG-155][MTG-160]
     #[test]
     fn safe_app_name_keeps_installed_ascii_and_store_packages_only() {
         let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));
@@ -4951,7 +4951,7 @@ mod tests {
         );
     }
 
-    // [MTG-064]
+    // [MTG-133]
     #[test]
     fn slack_capture_after_log_loss_does_not_extend_zoom() {
         let mut tracker = MeetingTracker::default();
@@ -4976,7 +4976,7 @@ mod tests {
         );
     }
 
-    // [MTG-052][MTG-064]
+    // [MTG-133]
     #[test]
     fn slack_capture_does_not_extend_a_huddle_with_an_unreadable_start_or_timestamp() {
         for reason in [

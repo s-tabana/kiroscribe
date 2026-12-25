@@ -3917,7 +3917,7 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
-    // [LOG-005][MTG-052]
+    // [LOG-005]
     #[test]
     fn slack_check_accepts_only_known_reasons() {
         for reason in [

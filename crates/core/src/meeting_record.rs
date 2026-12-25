@@ -939,7 +939,7 @@ mod tests {
     /// 記録には、フルパス（利用者の名前を含む）や、窓やタブの題を残さない。
     /// 拡張機能の通知は、ホスト名とマイクの数だけを残す。
     /// Slack のログからは、行の種類と時刻と状態の名前だけを残す。
-    // [MTG-058][MTG-053]
+    // [MTG-053][MTG-155][MTG-157][MTG-158][MTG-161]
     #[test]
     fn the_record_keeps_only_what_detection_uses() {
         let mut seen = observation(
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     /// Zoom の会議の窓は、あるかないかだけを残す。欄の無い記録は、窓が無かったものとして再生する。
-    // [MTG-058][MTG-057]
+    // [MTG-159][MTG-161][MTG-167][MTG-169]
     #[test]
     fn a_zoom_meeting_window_is_recorded_as_a_flag_and_replays() {
         let mut seen = observation(&[], &[]);
@@ -1043,7 +1043,7 @@ mod tests {
 
     /// 録音セッションは、名前と状態だけを残す。フルパスは残さない。
     /// 欄の無い記録は、この信号が無かったものとして再生する。
-    // [MTG-058][MTG-064]
+    // [MTG-160][MTG-161][MTG-169]
     #[test]
     fn a_capture_session_is_recorded_without_a_path() {
         let mut seen = observation(&[("discord.exe", false)], &[]);
@@ -1082,7 +1082,7 @@ mod tests {
     }
 
     /// 読み取りに失敗した回は、信号には失敗を残し、候補には判定に使った会議を残す。
-    // [MTG-058][MTG-064]
+    // [MTG-154][MTG-160]
     #[test]
     fn a_failed_read_records_the_failure_and_the_judged_candidate() {
         let raw = Observation {
@@ -1109,7 +1109,7 @@ mod tests {
     }
 
     /// 様子が変わったときと、出来事があったときだけ残し、古いものから捨てる。
-    // [MTG-058]
+    // [MTG-058][MTG-153][MTG-154]
     #[test]
     fn only_changes_and_events_are_kept_up_to_the_capacity() {
         let mut recorder = MeetingRecorder::default();
@@ -1146,7 +1146,7 @@ mod tests {
 
     /// 書き出した記録を再生すると、製品と同じ判定で、同じ出来事が起きる。
     /// 欄の無い源は、信号が無かったものとして再生する。
-    // [MTG-058]
+    // [MTG-167][MTG-169]
     #[test]
     fn a_record_replays_with_the_product_timing() {
         let mut recorder = MeetingRecorder::default();
@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     /// Slack のログの参加と退出は、マイクを使っていなくても再生できる。ログが無いときのマイク使用も再生できる。
-    // [MTG-050][MTG-052][MTG-058]
+    // [MTG-050][MTG-092][MTG-167]
     #[test]
     fn slack_log_and_microphone_fallback_replay() {
         let mut recorder = MeetingRecorder::default();
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     /// 形が違う記録と、知らない源の欄がある記録は、再生しない。
-    // [MTG-058]
+    // [MTG-168]
     #[test]
     fn a_different_format_or_an_unknown_source_is_not_replayed() {
         let old = r#"{"format":"kiroscribe-meeting-record/1","appVersion":"0.3.0","entries":[]}"#;
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     /// 書き出す記録には、窓やタブの題を入れない。伏せる前とあとの再生は同じ。
-    // [MTG-059]
+    // [MTG-172][MTG-174]
     #[test]
     fn a_redacted_record_has_no_window_titles_and_replays_the_same() {
         let mut recorder = MeetingRecorder::default();
@@ -1298,7 +1298,7 @@ mod tests {
 
     /// 各アプリの Start と Stop を残す。再生の判定は in_use のまま。フルパスは残さない。
     /// 欄の無い記録も読める。
-    // [MTG-058][LOG-005]
+    // [MTG-155][MTG-156][MTG-161][MTG-166][LOG-005]
     #[test]
     fn the_record_keeps_raw_start_and_stop_without_changing_replay() {
         use crate::mic_store::{MicEntry, MicStore};
@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     /// 未知のアプリ名・ブラウザ名は other、Zoom サブドメインは *.zoom.us に正規化され、再生結果が変わらない。
-    // [LOG-009][MTG-058][MTG-059]
+    // [LOG-009][MTG-155][MTG-157][MTG-161][MTG-172][MTG-174]
     #[test]
     fn unknown_names_and_zoom_subdomains_are_normalized_and_replay_identically() {
         let mut recorder = MeetingRecorder::default();
@@ -1424,7 +1424,7 @@ mod tests {
     /// 録音セッションだけを根拠にした記録では、録音中の会議アプリ（`recording`）を記録して再生に反映する。
     /// 録音中なら 5 分の終了猶予で再生し、録音していない記録（`recording` 無し）は 20 秒の終了猶予で再生する。
     /// 未知のプロセス名やフルパスは正規化され、伏せる前と同じに再生できる。
-    // [MTG-058][MTG-059][MTG-064]
+    // [MTG-058][MTG-154][MTG-166][MTG-171][MTG-172][MTG-174]
     #[test]
     fn capture_only_record_normalizes_unknown_sessions_and_replays_with_five_minute_grace() {
         let with_sessions = |state: &str| Observation {
@@ -1618,7 +1618,7 @@ mod tests {
     /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は meeting-detection.json の
     /// microphone.users と captureSessions.sessions に残り、redacted() を通しても維持される。
     /// 利用者のフォルダ配下や空白・日本語を含む名前、フルパスは残らない。
-    // [MTG-058][MTG-059][LOG-009]
+    // [MTG-155][MTG-160][MTG-172][LOG-009]
     #[test]
     fn installed_app_names_and_store_packages_survive_recording_and_redaction() {
         use crate::mic_store::CaptureSample;
@@ -1761,7 +1761,7 @@ mod tests {
     }
 
     /// マイクを使うアプリの並び順を記録と伏せ字化で維持し、再生で製品と同じ会議アプリになる。
-    // [MTG-058][MTG-059]
+    // [MTG-167][MTG-174]
     #[test]
     fn microphone_user_order_is_preserved_in_record_and_replay() {
         let mut live = MeetingTracker::default();
@@ -1820,7 +1820,7 @@ mod tests {
         assert_eq!(replay(&record.redacted()).unwrap(), live_events);
     }
 
-    // [MTG-058][MTG-059]
+    // [MTG-167][MTG-172]
     #[test]
     fn masked_zoom_hosts_in_one_tab_can_be_loaded_and_replayed() {
         let mut obs = with_tab(Observation::default(), "alpha.zoom.us", 1, 0);
@@ -1841,7 +1841,7 @@ mod tests {
     }
 
     /// 記録の再生中でもブラウザ拡張機能の鮮度期限（75 秒）が進み、製品と同じ出来事になる。
-    // [MTG-046][MTG-058]
+    // [MTG-164][MTG-167][MTG-194]
     #[test]
     fn browser_notification_staleness_advances_during_replay() {
         let mut live = MeetingTracker::default();
@@ -1939,7 +1939,7 @@ mod tests {
     }
 
     /// 通知の時刻だけが約 5 秒ごとに変わる会議が 60 分続いても、会議の開始の行が残り、再生が一致する。
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-152][MTG-174]
     #[test]
     fn an_hour_of_notification_refreshes_keeps_the_start_row() {
         let (record, live) = record_observations(poll_times(0..3_600_000).map(|at| {
@@ -1963,7 +1963,7 @@ mod tests {
 
     /// 会議のタブが 2 つあるとき、片方の通知だけが途切れて候補が減った回は行を足し、
     /// 調査が 2 秒より遅れても、再生が実行中の判定と一致する。
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-152][MTG-174]
     #[test]
     fn a_candidate_change_keeps_a_row_while_another_tab_keeps_notifying() {
         let (record, live) =
@@ -1984,7 +1984,7 @@ mod tests {
 
     /// 通知の期限が切れた回にほかのタブの通知が届かず、様子が前の回と同じでも、
     /// 候補が減った行を足し、再生が実行中の判定と一致する。
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-152][MTG-174]
     #[test]
     fn a_candidate_change_adds_a_row_while_the_signals_stay() {
         let (record, live) =
@@ -2028,7 +2028,7 @@ mod tests {
     }
 
     /// 前の時刻と新しい時刻のどちらかが期限（75 秒）を過ぎていれば、行を足す。
-    // [MTG-046][MTG-058]
+    // [MTG-152]
     #[test]
     fn a_notification_time_is_replaced_only_while_both_times_are_fresh() {
         // (2 回目の調査の時刻, 2 回目に見える通知の時刻, 行数)。1 回目の通知の時刻は 0。
@@ -2050,7 +2050,7 @@ mod tests {
 
     /// 通知が続くフレームがあって会議の候補が変わらなくても、
     /// 別のフレームの新しい時刻が期限を過ぎていれば、行を足す。
-    // [MTG-046][MTG-058]
+    // [MTG-152]
     #[test]
     fn a_stale_new_notification_time_adds_a_row_while_the_candidate_stays() {
         let two_frames = |first: i64, second: i64| {
@@ -2073,7 +2073,7 @@ mod tests {
     }
 
     /// 調査間隔が 2,500 ミリ秒を超えた回は、通知の時刻だけの変化でも行を足して直前の調査時刻を残す。
-    // [MTG-046][MTG-058]
+    // [MTG-151][MTG-152]
     #[test]
     fn a_delayed_poll_keeps_a_row_for_a_notification_refresh() {
         let mut recorder = MeetingRecorder::default();
@@ -2089,7 +2089,7 @@ mod tests {
     }
 
     /// 時計が戻った回は、通知の時刻だけの変化でも行を足して直前の調査時刻を残す。
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-151][MTG-152][MTG-174]
     #[test]
     fn a_clock_rollback_keeps_a_row_for_a_notification_refresh() {
         let base = 4_000_000;
@@ -2117,7 +2117,7 @@ mod tests {
     }
 
     /// 通知の時刻と一緒にほかの値が変わった回と、出来事がある回は、行を足す。
-    // [MTG-046][MTG-058]
+    // [MTG-058]
     #[test]
     fn a_notification_refresh_with_another_change_or_an_event_adds_a_row() {
         let mut more_mics = meet_tab(POLL_MS);
@@ -2146,7 +2146,7 @@ mod tests {
 
     /// 片方のフレームだけ通知が続くとき、止まったフレームの時刻は置き換わらず、
     /// 再生でも 75 秒で期限が切れる。
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-152][MTG-174][MTG-194]
     #[test]
     fn a_silent_frame_expires_while_another_frame_keeps_notifying() {
         let (record, live) = record_observations(poll_times(0..120_000).map(|at| {
@@ -2175,7 +2175,7 @@ mod tests {
         assert_eq!(replay(&record.redacted()).unwrap(), live);
     }
 
-    // [MTG-058][MTG-059]
+    // [MTG-058][MTG-151][MTG-173]
     #[test]
     fn unchanged_polls_add_a_row_only_after_a_suspension() {
         let mut recorder = MeetingRecorder::default();
@@ -2191,7 +2191,7 @@ mod tests {
         assert_eq!(load_record(&json.to_string()), Err(ReplayError::Invalid));
     }
 
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-164][MTG-173][MTG-174]
     #[test]
     fn replay_skips_suspended_polls() {
         for (refresh_at, expected) in [
@@ -2232,7 +2232,7 @@ mod tests {
         }
     }
 
-    // [MTG-007][MTG-058]
+    // [MTG-007][MTG-163]
     #[test]
     fn replay_does_not_add_a_third_zoom_poll() {
         for interval in [2_001, 2_050, 2_100] {
@@ -2249,7 +2249,7 @@ mod tests {
         }
     }
 
-    // [MTG-007][MTG-058]
+    // [MTG-007][MTG-151][MTG-164]
     #[test]
     fn two_delayed_zoom_polls_do_not_start_a_meeting() {
         for interval in [3_000, 3_500, 3_999] {
@@ -2262,7 +2262,7 @@ mod tests {
         }
     }
 
-    // [MTG-007][MTG-058]
+    // [MTG-007][MTG-151][MTG-164]
     #[test]
     fn one_zoom_poll_before_a_delay_does_not_start_a_meeting() {
         for gap in [6_000, 8_000, 10_000] {
@@ -2277,7 +2277,7 @@ mod tests {
         }
     }
 
-    // [MTG-058][MTG-059]
+    // [MTG-151][MTG-173]
     #[test]
     fn delays_up_to_ten_seconds_do_not_add_rows() {
         for gap in [2_000, 2_500, 2_501, 3_999, 6_000, 10_000] {
@@ -2303,7 +2303,7 @@ mod tests {
         }
     }
 
-    // [MTG-008][MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_follows_clock_changes_during_a_meeting() {
         for shift in [-60_000, -3_600_000, -3_000, -10_000, -30_000, 3_600_000] {
@@ -2320,7 +2320,7 @@ mod tests {
         }
     }
 
-    // [MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_keeps_a_meeting_started_after_a_clock_rollback() {
         let (record, live) = record_observations((0..50).map(|step| {
@@ -2332,7 +2332,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-007][MTG-058][MTG-059]
+    // [MTG-007][MTG-151][MTG-164][MTG-173][MTG-174]
     #[test]
     fn clock_rollback_during_start_replays_the_confirmed_meeting() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2354,7 +2354,7 @@ mod tests {
         }
     }
 
-    // [MTG-008][MTG-058][MTG-064]
+    // [MTG-165][MTG-171]
     #[test]
     fn clock_rollback_during_grace_replays_the_end_before_rejoining() {
         let discord = Observation {
@@ -2399,7 +2399,7 @@ mod tests {
         }
     }
 
-    // [MTG-010][MTG-058]
+    // [MTG-165]
     #[test]
     fn clock_rollback_during_switch_replays_both_meetings() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2448,14 +2448,14 @@ mod tests {
         }
     }
 
-    // [MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_uses_the_last_poll_after_a_clock_rollback() {
         let (record, live) = zoom_rollback_record();
         assert_zoom_rollback_replay(record, live);
     }
 
-    // [MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_supports_legacy_records_without_the_clock_rollback_row() {
         let (mut record, live) = zoom_rollback_record();
@@ -2463,7 +2463,7 @@ mod tests {
         assert_zoom_rollback_replay(record, live);
     }
 
-    // [MTG-008][MTG-058]
+    // [MTG-164]
     #[test]
     fn legacy_clock_rollback_without_previous_time_keeps_one_meeting() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2484,7 +2484,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), ["started:zoom"]);
     }
 
-    // [MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_handles_rollback_immediately_after_zoom_ends() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2505,7 +2505,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-007][MTG-058]
+    // [MTG-007][MTG-164]
     #[test]
     fn replay_restarts_confirmation_on_legacy_rollback() {
         let zoom = |other| observation(&[("zoom.exe", true), ("chrome.exe", other)], &[]);
@@ -2524,7 +2524,7 @@ mod tests {
         }
     }
 
-    // [MTG-046][MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_preserves_grace_when_notifications_expire_before_rollback() {
         let tab = with_tab(Observation::default(), "meet.google.com", 1, 0);
@@ -2539,7 +2539,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-058][MTG-064]
+    // [MTG-165][MTG-170]
     #[test]
     fn replay_preserves_grace_when_capture_expires_before_rollback() {
         let discord = Observation {
@@ -2571,7 +2571,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-058]
+    // [MTG-162]
     #[test]
     fn replay_long_interval_keeps_the_grace_start_before_a_short_drop() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2588,7 +2588,7 @@ mod tests {
         }
     }
 
-    // [MTG-058][MTG-064]
+    // [MTG-162][MTG-170]
     #[test]
     fn replay_long_discord_recording_survives_one_capture_failure() {
         let discord = Observation {
@@ -2630,7 +2630,7 @@ mod tests {
         }
     }
 
-    // [MTG-046][MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_long_rollback_keeps_meet_active_when_notifications_resume() {
         let tab = with_tab(Observation::default(), "meet.google.com", 1, 840_000);
@@ -2647,7 +2647,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-058]
+    // [MTG-164]
     #[test]
     fn replay_rollback_stops_at_the_previous_poll() {
         let zoom = observation(&[("zoom.exe", true)], &[]);
@@ -2661,7 +2661,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-046][MTG-058]
+    // [MTG-163][MTG-165]
     #[test]
     fn replay_rollback_row_uses_only_its_own_signals() {
         let tab = with_tab(Observation::default(), "meet.google.com", 1, 0);
@@ -2683,7 +2683,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-058]
+    // [MTG-162][MTG-163]
     #[test]
     fn replay_interval_polls_the_first_and_last_ten_minutes() {
         for (until, tail, count) in [
@@ -2707,7 +2707,7 @@ mod tests {
         }
     }
 
-    // [MTG-058]
+    // [MTG-164]
     #[test]
     fn replay_finishes_with_a_gap_near_the_timestamp_limit() {
         let mut recorder = MeetingRecorder::default();
@@ -2720,7 +2720,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), ["started:zoom", "ended:zoom"]);
     }
 
-    // [MTG-058]
+    // [MTG-165]
     #[test]
     fn replay_handles_rollback_and_final_poll_at_timestamp_limits() {
         let mut recorder = MeetingRecorder::default();
@@ -2733,7 +2733,7 @@ mod tests {
         assert!(replay(&record).unwrap().is_empty());
     }
 
-    // [MTG-058]
+    // [MTG-163]
     #[test]
     fn replay_does_not_repeat_the_previous_signals_at_the_next_row_time() {
         let (mut record, live) = record_observations([
@@ -2746,7 +2746,7 @@ mod tests {
         assert_eq!(replay(&record).unwrap(), live);
     }
 
-    // [MTG-058]
+    // [MTG-164]
     #[test]
     fn replay_finishes_with_repeated_times_and_out_of_range_previous_at() {
         let (mut record, live) = record_observations([

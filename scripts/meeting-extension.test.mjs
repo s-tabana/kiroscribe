@@ -102,7 +102,7 @@ function page() {
   return pageWindow;
 }
 
-test("[MTG-042] ミュートの音声トラックを数え、stop のあとの確認と接続中の数を出す", async () => {
+test("[MTG-042][MTG-175][MTG-176] ミュートの音声トラックを数え、stop のあとの確認と接続中の数を出す", async () => {
   const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
   const win = page();
   const track = audioTrack();
@@ -143,7 +143,7 @@ test("[MTG-042] ミュートの音声トラックを数え、stop のあとの�
   assert.equal(win.posts.at(-1).micCount, 1);
 });
 
-test("[MTG-043] 時計が30秒または10分戻っても5秒ごとにマイクの数を送る", async () => {
+test("[MTG-177] 時計が30秒または10分戻っても5秒ごとにマイクの数を送る", async () => {
   for (const rollback of [30_000, 600_000]) {
     const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true });
     const win = page();
@@ -161,7 +161,7 @@ test("[MTG-043] 時計が30秒または10分戻っても5秒ごとにマイク�
   }
 });
 
-test("[MTG-043][MTG-046] 拡張機能 0.5.1 の送信時刻とマイク数が会議検出のテストデータと一致する", async () => {
+test("拡張機能 0.5.1 の送信時刻とマイク数が会議検出のテストデータと一致する", async () => {
   const dir = join(root, "scripts/fixtures/meeting-extension-0.5.1");
   const source = readFileSync(join(dir, "content-main.js"), "utf8");
   const cases = [];
@@ -186,7 +186,7 @@ test("[MTG-043][MTG-046] 拡張機能 0.5.1 の送信時刻とマイク数が会
   assert.deepEqual(cases, JSON.parse(readFileSync(join(dir, "signals.json"), "utf8")));
 });
 
-test("[MTG-043] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {
+test("[MTG-043][MTG-177][MTG-178][MTG-179][MTG-180] ページから使うのはマイクの数と接続中の数だけで、ホスト名は送り元から付ける", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   const posts = [];
   let port = null;
@@ -263,7 +263,7 @@ test("[MTG-043] ページから使うのはマイクの数と接続中の数だ�
   assert.equal(posts.length, beforeOpaque);
 });
 
-test("[MTG-043] 会議のサイトから移った通知（tab-left）に、移ったタブの番号と移る前のホスト名を付ける", () => {
+test("[MTG-178][MTG-179] 会議のサイトから移った通知（tab-left）に、移ったタブの番号と移る前のホスト名を付ける", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   const posts = [];
   const api = {
@@ -288,7 +288,7 @@ test("[MTG-043] 会議のサイトから移った通知（tab-left）に、移�
   assert.equal(left.host, "meet.google.com");
 });
 
-test("[MTG-043] sendMessage の失敗では、ページからの通知を止めない", () => {
+test("sendMessage の失敗では、ページからの通知を止めない", () => {
   let reads = 0;
   const runtime = {
     sendMessage(_message, callback) {
@@ -310,7 +310,7 @@ test("[MTG-043] sendMessage の失敗では、ページからの通知を止め�
   vm.runInContext(call, sandbox);
 });
 
-test("[MTG-043] ホストとの接続が切れたときは lastError を読む", () => {
+test("ホストとの接続が切れたときは lastError を読む", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   let reads = 0;
   let lastError = { message: "ホストが無い" };
@@ -348,7 +348,7 @@ test("[MTG-043] ホストとの接続が切れたときは lastError を読む",
   assert.equal(reads, 2);
 });
 
-test("[MTG-043] Firefox の content script では、window で受けた mics を背景へ渡す", async () => {
+test("[MTG-177] Firefox の content script では、window で受けた mics を背景へ渡す", async () => {
   const sent = [];
   const win = messagingPage();
   const track = audioTrack();
@@ -382,7 +382,7 @@ test("[MTG-043] Firefox の content script では、window で受けた mics を
   assert.equal(sent.at(-1).connectionCount, 0);
 });
 
-test("[MTG-043] Chromium では globalThis と window が同じでも、mics を背景へ渡す", async () => {
+test("[MTG-177] Chromium では globalThis と window が同じでも、mics を背景へ渡す", async () => {
   const sent = [];
   const win = messagingPage();
   win.window = win;
@@ -443,7 +443,7 @@ test("[MTG-042] ほかのスクリプトが先に getUserMedia を包んでい�
   assert.equal(win.posts.filter((post) => post.micCount === 1).length, 1);
 });
 
-test("[MTG-042] 自分が包んだ関数の再入では、マイクと接続を二重に数えない", async () => {
+test("[MTG-042][MTG-176] 自分が包んだ関数の再入では、マイクと接続を二重に数えない", async () => {
   const sandbox = load("content-main.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, WeakRef, Reflect, URL });
   const win = page();
   const tracks = [audioTrack(), audioTrack()];
