@@ -1450,7 +1450,7 @@ fn regular_slack_processes(started_ms: Option<i64>) -> Vec<SlackProcess> {
 proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0105))]
 
-    // [MTG-050][MTG-053][MTG-095][MTG-096][MTG-117][MTG-120]
+    // [MTG-214][MTG-215][MTG-217][MTG-218][MTG-219][MTG-220][MTG-222][MTG-224][MTG-228][MTG-050][MTG-053][MTG-095][MTG-096][MTG-117][MTG-120]
     // 仕様: docs/spec/mtg.md MTG-050・MTG-095・MTG-096・MTG-117・MTG-120・MTG-053（Slack ログの判定・ローテーション再起動・マイク切替・機密除去）
     #[test]
     fn slack_watcher_huddle_rotation_fallback_and_privacy(
@@ -1757,7 +1757,7 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0108))]
 
-    // [MTG-050][MTG-052][MTG-094][MTG-095][MTG-096][MTG-105][MTG-111]
+    // [MTG-052][MTG-094][MTG-095][MTG-096][MTG-105][MTG-111]
     #[test]
     fn slack_rotation_preserves_unread_lines_until_missing_timeout(
         gap_ms in prop_oneof![0i64..40_000, Just(19_999), Just(20_000)],

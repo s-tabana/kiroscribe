@@ -3466,7 +3466,7 @@ mod tests {
     }
 
     /// 参加の行より前から slack.exe が動いていなければ、候補にしない。招待（参加の行が無い）もしない。
-    // [MTG-050]
+    // [MTG-214][MTG-223]
     #[test]
     fn a_join_without_an_earlier_slack_process_is_not_a_huddle() {
         let folder = dir();
@@ -3537,7 +3537,7 @@ mod tests {
     /// 起動時は、今のファイルに参加の行が無いとき、前のファイルの参加と STARTED も読む。
     /// 今のファイルの退出は残し、STARTED で録音セッションが Active の間は参加中のままにする。
     /// 今のファイルのあとの状態の名前が STARTED でなければ、前のファイルの STARTED では残さない。
-    // [MTG-050][MTG-096][MTG-097]
+    // [MTG-220][MTG-222][MTG-096][MTG-097]
     #[test]
     fn startup_holds_a_leave_when_join_and_started_are_only_in_the_previous_file() {
         let folder = dir();
@@ -3579,7 +3579,7 @@ mod tests {
 
     /// 起動時は、今のファイルに参加の行と huddleState の行の両方があれば前のファイルを読まない。
     /// 前のファイルの不正な行や古い STARTED を拾わず、今のファイルの退出を録音セッション Active で保留しない。
-    // [MTG-050][MTG-096]
+    // [MTG-096]
     #[test]
     fn startup_skips_previous_file_when_current_file_has_join_and_huddle_state() {
         let folder = dir();
@@ -3909,7 +3909,7 @@ mod tests {
         );
     }
 
-    // [MTG-050][MTG-118]
+    // [MTG-118]
     #[test]
     fn own_join_clears_the_mic_timer_before_the_next_huddle() {
         use std::io::Write;
@@ -3940,7 +3940,7 @@ mod tests {
 
     /// 退出の行だけでは、huddleState が STARTED で録音セッションが Active の間は参加中のままにする。
     /// STARTED でなくなると、録音セッションが Active でも参加中をやめる。
-    // [MTG-050][MTG-117][MTG-130]
+    // [MTG-220][MTG-222][MTG-117][MTG-130]
     #[test]
     fn a_leave_line_keeps_the_huddle_only_while_started_and_capturing() {
         let folder = dir();
@@ -4000,7 +4000,7 @@ mod tests {
 
     /// 退出の行が無くても、slack.exe が居なくなれば参加中をやめる。
     /// 同じ起動のプロセスがすぐ戻れば、参加中に戻す。
-    // [MTG-050]
+    // [MTG-214]
     #[test]
     fn a_stopped_slack_process_ends_the_huddle_without_a_leave_line() {
         let folder = dir();
@@ -4488,28 +4488,28 @@ mod tests {
     }
 
     /// 前のログと新しいログが専用の場所に移っても、会議は続く。
-    // [MTG-050][MTG-093][MTG-094]
+    // [MTG-093][MTG-094]
     #[test]
     fn package_rotation_moves_both_files_without_interrupting_the_meeting() {
         check_package_rotation(true, true);
     }
 
     /// 前のログが元の場所に残り、専用のログに参加の行がある場合も会議は続く。
-    // [MTG-050][MTG-093][MTG-094]
+    // [MTG-093][MTG-094]
     #[test]
     fn package_rotation_moves_only_the_new_log_with_a_join() {
         check_package_rotation(false, true);
     }
 
     /// 新しいログも元の場所にある場合は、判定の様子に出すログの場所を変えない。
-    // [MTG-050][MTG-094]
+    // [MTG-094]
     #[test]
     fn package_rotation_keeps_both_files_in_roaming() {
         check_package_rotation(false, false);
     }
 
     /// 専用のログが一時的に消えても、通常版の終了の猶予を延ばさない。
-    // [MTG-050][MTG-008]
+    // [MTG-008]
     #[test]
     fn package_rotation_does_not_extend_the_regular_meeting() {
         use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, Observation};
@@ -4562,7 +4562,7 @@ mod tests {
     }
 
     /// 退出後の猶予を過ぎたら、再起動前の STARTED と他の人の参加行を根拠にしない。
-    // [MTG-050]
+    // [MTG-215]
     #[test]
     fn unreadable_process_does_not_keep_the_previous_start_after_grace() {
         use std::io::Write;
@@ -4624,7 +4624,7 @@ mod tests {
     /// 本人が未参加のまま他人の参加の行だけが出た場合（NOT_STARTED・PENDING・ENDING・SURVEY・未取得）は
     /// 候補にしない。後から本人が参加して STARTED になれば候補になり、本人退出後に他人の参加の行が出ても
     /// 候補にしない。huddleState が未取得の参加の行は、slack.exe の録音セッションが Active のときだけ候補にする。
-    // [MTG-050][MTG-130]
+    // [MTG-217][MTG-218][MTG-219][MTG-222][MTG-130]
     #[test]
     fn other_joins_and_missing_huddle_state_follow_local_huddle_state() {
         use std::io::Write;
@@ -4696,7 +4696,7 @@ mod tests {
     /// Slack の再起動より前の huddleState は未取得（None）として扱う。
     /// 再起動前に古い STARTED が残っていても、再起動後の他人の参加の行だけでは候補にしない。
     /// 再起動後に録音セッションが Active なら未取得の補完で候補にし、新しい STARTED が来れば録音セッション無しでも候補にする。
-    // [MTG-050][MTG-130]
+    // [MTG-215][MTG-217][MTG-218][MTG-222][MTG-130]
     #[test]
     fn stale_huddle_state_before_slack_restart_is_treated_as_missing() {
         use std::io::Write;
@@ -4743,7 +4743,7 @@ mod tests {
 
     /// 起動時は、今のファイルに参加の行か huddleState のどちらかが無いとき 1 つ前のファイルも読む。
     /// 今のファイルに両方あるときは 1 つ前のファイルを読まない。
-    // [MTG-050][MTG-096][MTG-097]
+    // [MTG-096][MTG-097]
     #[test]
     fn catch_up_reads_previous_file_when_either_join_or_huddle_state_is_missing() {
         let folder = dir();
@@ -5511,7 +5511,7 @@ mod tests {
         assert_eq!(s.events, [(106, true), (220, false)]);
     }
 
-    // [MTG-050][MTG-088]
+    // [MTG-088]
     /// 参加していない側の専用のログが消えても、参加中の会議は続く。
     #[test]
     fn a_missing_log_of_the_other_install_does_not_affect_the_huddle() {
@@ -5740,7 +5740,7 @@ mod tests {
         }
     }
 
-    // [MTG-088][MTG-093][MTG-094][MTG-050]
+    // [MTG-088][MTG-093][MTG-094]
     /// 別々のログは独立に読む。聞くだけの参加も、どちらの場所のログでも同じ時間に検出する。
     #[test]
     fn separate_logs_are_read_independently() {
@@ -5859,7 +5859,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-120]
+    // [MTG-120]
     /// 自分の参加の行を読んだらログでの判定に戻り、マイクを使い続けても退出の行で終わる。
     #[test]
     fn own_join_returns_the_mic_meeting_to_log() {
@@ -5874,7 +5874,7 @@ mod tests {
         assert_eq!(s.events, [(70, true), (420, false)]);
     }
 
-    // [MTG-050][MTG-007]
+    // [MTG-224][MTG-227][MTG-007]
     /// 自分の参加と `huddleState` の行を読めないハドルは、ほかの人の退出の行では終わらず、
     /// 録音セッションが Active でなくなると終わる。
     #[test]
@@ -5906,7 +5906,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-007]
+    // [MTG-228][MTG-007]
     /// `huddleState` の行を読めず、最後の行が退出のときは、ハドルの外の短い録音では始まらない。
     /// 参加中に Kiroscribe を起動し直した場合は、マイクを 60 秒使うと始まる。
     #[test]
@@ -5928,7 +5928,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-007]
+    // [MTG-224][MTG-007]
     /// ハドルの外の録音が始まり、会議の開始が確定する前に退出の行が出たら、会議は始まらない。
     #[test]
     fn a_leave_row_before_the_start_is_confirmed_cancels_the_meeting() {
@@ -5947,7 +5947,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-227][MTG-228][MTG-094]
     /// ほかの人の退出の後も続けた参加は、その後の出来事で終わり、次の短い録音では始まらない。
     #[test]
     fn a_huddle_kept_after_a_leave_row_does_not_remain_after_it_ends() {
@@ -6016,7 +6016,7 @@ mod tests {
         }
     }
 
-    // [MTG-088][MTG-050]
+    // [MTG-088]
     /// もう一方のログに、ほかの人の参加の行が続いても、参加中の会議は途切れない。
     #[test]
     fn peer_joins_in_the_other_log_do_not_interrupt_the_huddle() {
@@ -6041,7 +6041,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-089][MTG-096]
+    // [MTG-089][MTG-096]
     /// 参加中にログが回り、新しいファイルが 24 秒見つからなくても、戻ってから検出する。
     #[test]
     fn a_missing_log_is_detected_again_while_another_install_is_running() {
@@ -6131,7 +6131,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-218]
     /// 使っていない Slack の古いログがあっても、Slack の再起動より前の `STARTED` の後の参加を検出する。
     #[test]
     fn an_old_started_row_does_not_hide_a_new_join_next_to_an_unused_log() {
@@ -6198,7 +6198,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-114][MTG-120]
+    // [MTG-114][MTG-120]
     /// 使っていない Slack の古いログがあっても、時刻の無い行の後の参加の行で、ログでの判定に戻る。
     #[test]
     fn a_join_returns_to_log_next_to_an_unused_log() {
@@ -6240,7 +6240,7 @@ mod tests {
         set_mtime_secs(&s.path(store), 10);
     }
 
-    // [MTG-091][MTG-098][MTG-050]
+    // [MTG-091][MTG-098]
     /// 使っていない Slack の古いログに残る行は、どの種類でも、開始と終了の時刻を変えない。
     #[test]
     fn old_rows_of_an_unused_slack_do_not_change_detection() {
@@ -6596,7 +6596,7 @@ mod tests {
         }
     }
 
-    // [MTG-088][MTG-050]
+    // [MTG-088]
     /// 共有のログが分かれた後に、もう一方の Slack で続けて参加しても、同じ時間で検出する。
     #[test]
     fn the_other_slack_can_join_next_after_the_logs_split() {
@@ -6623,7 +6623,6 @@ mod tests {
         }
     }
 
-    // [MTG-050]
     /// 通常版で退出した後、終了の猶予の間に専用のログができても、終わった参加は参加中に戻らない。
     #[test]
     fn a_log_created_during_the_end_grace_does_not_resume_the_huddle() {
@@ -6941,7 +6940,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-217]
     /// 別々のログを使うとき、ほかの人の退出の後に Kiroscribe を再起動しても、次の参加の行で検出する。
     #[test]
     fn a_join_after_a_leave_is_used_when_both_installs_have_logs() {
@@ -6964,7 +6963,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-050][MTG-224]
     /// 2 種類の Slack が動いていても、再起動より前の `STARTED` は、その後の参加と退出の行を隠さない。
     #[test]
     fn an_old_started_row_does_not_hide_new_rows_while_both_installs_run() {
@@ -6993,7 +6992,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-120]
+    // [MTG-120]
     /// 共有の行による参加があっても、マイクでの判定からは、次の参加の行でログでの判定に戻る。
     #[test]
     fn a_join_returns_to_log_while_both_installs_run() {
@@ -7312,7 +7311,7 @@ mod tests {
         assert_eq!(join_at, Some(s.base_ms + 90_000));
     }
 
-    // [MTG-050]
+    // [MTG-214]
     /// 起動より後の参加の行があれば、ログの分割の前に会議を開始する。
     /// 起動と同じ時刻か前の参加の行では開始せず、分割の後の参加の行で開始する。
     #[test]
@@ -7337,7 +7336,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-217]
     /// ほかの人の退出の後に Kiroscribe を再起動し、マイクを使って参加しても、次の参加の行を使う。
     #[test]
     fn a_join_after_a_leave_is_used_while_the_mic_is_on() {
@@ -7681,7 +7680,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-143][MTG-144][MTG-145]
+    // [MTG-221][MTG-227][MTG-143][MTG-144][MTG-145]
     /// 録音セッションの一覧を読み切れない回があっても、60 秒の間は、ほかの人の退出の後も途切れない。
     /// 60 秒を過ぎるか、Slack が終了すると、参加中をやめる。記録の再生でも、同じ結果になる。
     #[test]
@@ -7800,7 +7799,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-126]
+    // [MTG-126]
     /// ログが見つからない間に始まった会議は、再び読めたログで自分が参加中なら、ログでの判定に戻り、退出の行で終わる。
     #[test]
     fn a_mic_meeting_started_without_a_log_ends_on_the_leave_row_of_its_own_huddle() {
@@ -7907,7 +7906,7 @@ mod tests {
         );
     }
 
-    // [MTG-050][MTG-007]
+    // [MTG-226][MTG-007]
     /// 会議の開始が確定した後に PC の時計が戻っても、ほかの人の退出の行では終わらない。
     #[test]
     fn a_clock_rollback_does_not_interrupt_the_huddle_after_a_peer_leave() {
@@ -7926,7 +7925,7 @@ mod tests {
         assert_eq!(s.events, [(104, true), (122, false)]);
     }
 
-    // [MTG-050][MTG-120][MTG-007]
+    // [MTG-225][MTG-120][MTG-007]
     /// マイクでの判定で確定した会議は、ログでの判定に戻った直後の、ほかの人の退出の行では終わらない。
     #[test]
     fn a_mic_meeting_returned_to_log_is_not_interrupted_by_a_peer_leave() {
@@ -7946,7 +7945,7 @@ mod tests {
         assert_eq!(s.events, [(68, true), (220, false)]);
     }
 
-    // [MTG-050][MTG-007]
+    // [MTG-224][MTG-007]
     /// 会議の開始が確定した次の回から、退出の行で途切れない。次のハドルでは、確定するまで数え直す。
     #[test]
     fn a_leave_row_is_kept_only_after_each_meeting_start_is_confirmed() {
@@ -7971,7 +7970,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-218]
     /// ほかの人の退出の後に参加の行が出たら、保留した退出の行は使わない。
     #[test]
     fn a_join_after_a_kept_leave_row_replaces_it() {
@@ -8481,7 +8480,7 @@ mod tests {
         s.to(140);
         assert_eq!(s.events, [(8, true), (120, false)]);
     }
-    // [MTG-091][MTG-050]
+    // [MTG-091]
     /// 使っていない古いログに `STARTED` の行があっても、Kiroscribe の起動より前の、
     /// 動いている Slack の状態の行の扱いは変わらない。
     #[test]
@@ -8886,7 +8885,7 @@ mod tests {
         assert_eq!(s.events, [(8, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-222]
     #[test]
     fn a_store_leave_ends_the_next_listen_only_huddle() {
         let mut s = split_with_state_rows(true, true, None);
@@ -8896,7 +8895,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (84, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-222]
     #[test]
     fn a_store_leave_written_just_after_polling_ends_the_recording_in_twenty_seconds() {
         let mut s = split_with_state_rows(true, true, None);
@@ -9006,7 +9005,7 @@ mod tests {
         assert_eq!(s.slack.logs[0].used, None);
     }
 
-    // [MTG-050]
+    // [MTG-215]
     #[test]
     fn a_state_at_the_exact_launch_time_is_unavailable() {
         let mut s = Installs::running(&[REGULAR]);
@@ -9020,7 +9019,7 @@ mod tests {
         assert!(s.events.is_empty());
     }
 
-    // [MTG-091][MTG-100][MTG-050]
+    // [MTG-091][MTG-100]
     #[test]
     fn an_old_msix_log_does_not_hide_a_store_join_in_the_regular_log() {
         let mut s = Installs::running(&[STORE]);
@@ -10059,7 +10058,6 @@ mod tests {
         assert_eq!(s.slack.shared_periods.len(), 2);
     }
 
-    // [MTG-050]
     #[test]
     fn a_regular_join_after_an_end_does_not_make_a_store_state_local() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10116,7 +10114,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-094]
     #[test]
     fn the_store_can_append_a_join_to_the_moved_file() {
         for first in [false, true] {
@@ -10144,7 +10142,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-106][MTG-110]
+    // [MTG-223][MTG-106][MTG-110]
     #[test]
     fn capture_alone_keeps_only_an_existing_meeting_after_the_log_is_removed() {
         use crate::meetings::{CaptureSignal, CaptureSnap, Observation};
@@ -10192,7 +10190,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-094]
     #[test]
     fn a_regular_rotation_finds_the_last_store_location_after_the_store_exits() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10279,7 +10277,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (220, false)]);
     }
 
-    // [MTG-050][MTG-111]
+    // [MTG-111]
     #[test]
     fn ending_the_mic_fallback_keeps_a_join_in_the_returned_store_log() {
         let mut s = both_logs(&[STORE]);
@@ -10508,7 +10506,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (90, false)]);
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-094]
     #[test]
     fn a_moved_leave_does_not_end_a_different_regular_join() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -10619,7 +10617,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (100, false)]);
     }
 
-    // [MTG-050][MTG-106][MTG-108][MTG-118]
+    // [MTG-106][MTG-108][MTG-118]
     #[test]
     fn a_confirmed_return_to_the_dedicated_log_stops_the_mic_timer() {
         let mut s = Installs::running(&[STORE]);
@@ -11618,7 +11616,6 @@ mod tests {
         }
     }
 
-    // [MTG-050]
     #[test]
     fn the_capture_must_outlast_the_microphone_to_be_pending() {
         let mut s = both_logs(&[STORE]);
@@ -11635,7 +11632,6 @@ mod tests {
         assert!(!s.slack.lingering_capture);
     }
 
-    // [MTG-050]
     #[test]
     fn the_store_exit_is_retained_only_until_the_next_state() {
         for capture in [false, true] {
@@ -11657,7 +11653,6 @@ mod tests {
         }
     }
 
-    // [MTG-050]
     #[test]
     fn only_resumed_mic_use_carries_the_start_across_a_store_end() {
         for mic in [true, false] {
@@ -11812,7 +11807,6 @@ mod tests {
         }
     }
 
-    // [MTG-050]
     #[test]
     fn a_dedicated_end_is_discarded_only_for_a_confirmed_store_rejoin() {
         for (both, rejoin) in [(false, false), (false, true), (true, true)] {
@@ -12008,7 +12002,7 @@ mod tests {
         }
     }
 
-    // [MTG-084][MTG-050][MTG-007]
+    // [MTG-224][MTG-084][MTG-007]
     /// 状態の行を読めず参加の直後に時計が戻っても、開始の確定後は他者の退出で録音が途切れない。
     #[test]
     fn rollback_before_start_confirmation_keeps_huddle_across_peer_leave() {
@@ -12312,7 +12306,7 @@ mod tests {
         }
     }
 
-    // [MTG-084][MTG-102][MTG-050]
+    // [MTG-050][MTG-084][MTG-102]
     /// 起動前の時計の戻りで未来に写った Slack の起動時刻は、時計が進んだ後の参加と起動猶予で回復する。
     #[test]
     fn future_launch_recovers_after_rollback_and_restart() {
@@ -12527,7 +12521,7 @@ mod tests {
         assert!(s.events.is_empty(), "{:?}", s.events);
     }
 
-    // [MTG-050]
+    // [MTG-214][MTG-050]
     /// 時計が変わらない単一の区間では、Slack の起動と同じ時刻の参加は無効で、1 ミリ秒後なら録音が始まる。
     #[test]
     fn join_at_exact_slack_launch_boundary_without_rollback() {
@@ -12641,7 +12635,7 @@ mod tests {
         assert_eq!(s.events, [(34, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-214][MTG-050]
     #[test]
     fn launch_boundary_with_clock_skew() {
         for skew in [-1, 0, 1] {
@@ -13129,7 +13123,6 @@ mod tests {
         }
     }
 
-    // [MTG-050]
     #[test]
     fn retained_clock_epochs_and_file_positions_are_bounded() {
         let mut w = SlackWatcher::system();
@@ -13199,7 +13192,6 @@ mod tests {
         assert_eq!(parsed(&rows)[0], ("前".into(), false, None, false));
     }
 
-    // [MTG-050]
     #[test]
     fn absence_ends_only_for_the_observed_package() {
         let store = SlackInstall::from_image_path(STORE_EXE);
@@ -13375,7 +13367,43 @@ mod tests {
             [(8, true), (80, false), (136, true), (180, false)]
         );
     }
-    // [MTG-050]
+    // [MTG-216]
+    /// 先頭に時刻の無い `huddleState` の行は、未取得とせず、その状態を参加の判定に使う。
+    #[test]
+    fn a_state_row_without_a_time_is_used_as_the_huddle_state() {
+        for (state, capture, events) in [
+            ("STARTED", false, vec![(16, true)]),
+            ("NOT_STARTED", true, vec![]),
+        ] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(4);
+            s.write_without_time(REGULAR, &format!("huddleState {state}"));
+            s.to(10);
+            s.capture_only = capture;
+            s.write(REGULAR, &[("sh_room_join,", 10)]);
+            s.to(60);
+            assert_eq!(s.events, events, "{state}");
+        }
+    }
+
+    // [MTG-229]
+    /// 状態の行が無く、最後の行がほかの人の参加のときは、ハドルの外の録音で会議が始まり、録音が終わると止まる。
+    #[test]
+    fn a_recording_after_a_peer_join_without_a_state_starts_and_stops_a_meeting() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.capture = true;
+        s.write(REGULAR, &[("sh_room_join,", 0)]);
+        s.to(100);
+        assert!(s.events.is_empty());
+        s.capture_only = true;
+        s.to(150);
+        s.capture_only = false;
+        s.to(200);
+        assert_eq!(s.events, [(106, true), (170, false)]);
+    }
+
     mod observation_boundaries {
         use super::*;
 
@@ -14443,7 +14471,7 @@ mod tests {
         }
 
         // [MTG-050]
-        /// 専用のログが戻って参加中と分かった場合は MTG-050 の復帰の決まりで開始し、空の復帰では開始しない。
+        /// 専用のログが戻って参加中と分かった場合は 復帰の決まり（MTG-050）で開始し、空の復帰では開始しない。
         #[test]
         fn startup_gap_restored_dedicated_log_follows_mt050_rules() {
             // 専用ログに参加が残っていて復帰した場合は、音声未使用でも 4 秒で開始する。
@@ -14480,7 +14508,7 @@ mod tests {
             assert!(s.events.is_empty());
         }
 
-        // [MTG-050]
+        // [MTG-217]
         /// 専用ログが存在する起動、専用ログのフォルダが無い起動、通常版だけの起動は音声未使用でも開始する。
         #[test]
         fn non_gap_restarts_continue_to_start_without_audio() {
@@ -14816,7 +14844,7 @@ mod tests {
             assert!(events.is_empty(), "{events:?}");
         }
 
-        // [MTG-050]
+        // [MTG-217]
         /// 起動時に専用フォルダが無かった場合は、起動後に専用フォルダと空の専用ログができても開始判定を保つ。
         #[test]
         fn startup_without_dedicated_folder_keeps_starting_after_folder_appears() {

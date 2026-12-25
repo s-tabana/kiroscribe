@@ -1215,7 +1215,7 @@ mod tests {
     }
 
     /// Slack のログの参加と退出は、マイクを使っていなくても再生できる。ログが無いときのマイク使用も再生できる。
-    // [MTG-050][MTG-092][MTG-167]
+    // [MTG-092][MTG-167]
     #[test]
     fn slack_log_and_microphone_fallback_replay() {
         let mut recorder = MeetingRecorder::default();
