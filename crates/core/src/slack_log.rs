@@ -10839,7 +10839,7 @@ mod tests {
         assert_eq!(invited.events, [(116, true)]);
     }
 
-    // [MTG-281]
+    // [MTG-281][MTG-133]
     #[test]
     fn restart_defers_the_exit_until_capture_stops() {
         let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
@@ -11653,6 +11653,8 @@ mod tests {
         }
     }
 
+    /// 参加の終わりを反映した後にマイクの使用が始まった回は、起動時刻を読めなくても、新しい参加を候補にする。
+    // [MTG-243][MTG-133]
     #[test]
     fn only_resumed_mic_use_carries_the_start_across_a_store_end() {
         for mic in [true, false] {
@@ -13528,7 +13530,223 @@ mod tests {
         }
     }
 
-    // [MTG-288][MTG-292]
+    // [MTG-272][MTG-281][MTG-133]
+    /// 消失中に起動し直した後の退出の反映は、Store 版だけならマイクの使用だけで決め、
+    /// 通常版も動いていれば録音セッションの使用も待つ。
+    #[test]
+    fn a_restart_in_the_gap_waits_for_capture_only_when_both_versions_run() {
+        for (stores, audio, resumes) in [
+            (&[STORE][..], "none", false),
+            (&[STORE], "capture", false),
+            (&[STORE], "mic", true),
+            (&[REGULAR, STORE], "none", false),
+            (&[REGULAR, STORE], "capture", true),
+            (&[REGULAR, STORE], "mic", true),
+        ] {
+            let mut s = both_logs(stores);
+            s.capture = true;
+            s.join(STORE, false);
+            s.to(26);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(30);
+            s.leave(REGULAR);
+            s.to(32);
+            s.restart_app();
+            s.to(36);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.capture_only = audio == "capture";
+            s.mic = audio == "mic";
+            s.to(56);
+            s.capture_only = false;
+            s.mic = false;
+            s.to(120);
+            let expected: &[(i64, bool)] = if resumes {
+                &[(42, true), (76, false)]
+            } else {
+                &[]
+            };
+            assert_eq!(s.events, expected, "{stores:?} {audio}");
+        }
+    }
+
+    // [MTG-256][MTG-266][MTG-278]
+    /// 起動時に残る `SURVEY` と `PENDING` は、共有の行による参加だけを終わらせる。
+    /// 専用のログで再参加した参加は、終わらせない。
+    #[test]
+    fn an_invitation_or_survey_at_startup_ends_only_a_shared_join() {
+        for state in ["SURVEY", "PENDING"] {
+            for rejoined in [false, true] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                let state = format!("huddleState {state},");
+                s.write(
+                    REGULAR,
+                    &[
+                        ("huddleState STARTED,", 10),
+                        ("sh_room_join,", 11),
+                        (&state, 103),
+                    ],
+                );
+                if rejoined {
+                    s.write(STORE, &[("huddleState NOT_STARTED,", 60)]);
+                }
+                s.write(
+                    STORE,
+                    &[("huddleState STARTED,", 61), ("sh_room_join,", 62)],
+                );
+                modify_at(&s, REGULAR, 103);
+                modify_at(&s, STORE, 106);
+                s.now = 110;
+                s.to(160);
+                let expected: &[(i64, bool)] = if rejoined { &[(116, true)] } else { &[] };
+                assert_eq!(s.events, expected, "{state} rejoined={rejoined}");
+            }
+        }
+    }
+
+    // [MTG-219][MTG-287][MTG-291][MTG-133]
+    /// 起動し直した後に、専用のログへ状態の行の無い参加が書かれた場合。以前の終了が起動時の共有の参加より
+    /// 古ければ、録音セッションの使用中だけ候補にする。共有の参加が無ければ、以前の終了のまま候補にしない。
+    #[test]
+    fn a_store_join_after_an_old_exit_needs_a_shared_join_and_capture() {
+        for (shared, capture, starts) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, false);
+            s.to(24);
+            s.leave(STORE);
+            s.to(26);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(30);
+            if shared {
+                s.join(REGULAR, false);
+            }
+            s.to(34);
+            s.restart_app();
+            s.to(38);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.write(STORE, &[("sh_room_join,", 37)]);
+            s.capture_only = capture;
+            s.to(40);
+            // 共有のログの参加とは別に、専用のログの参加だけを見る。
+            let store = s.slack.logs.iter().find(|log| log.package().is_some());
+            let in_huddle = store.unwrap().view().in_huddle_with_capture(capture);
+            assert_eq!(in_huddle, starts, "shared={shared} capture={capture}");
+            s.to(60);
+            let expected: &[(i64, bool)] = if starts { &[(44, true)] } else { &[] };
+            assert_eq!(s.events, expected, "shared={shared} capture={capture}");
+        }
+    }
+
+    // [MTG-291]
+    /// 起動し直した後の新しい参加は、状態の行が `STARTED` なら録音セッションを問わず、
+    /// 状態の行が無ければ録音セッションの使用中だけ、4 秒で開始を確定する。
+    #[test]
+    fn a_new_join_after_a_restart_in_the_gap_is_judged_by_its_state() {
+        for (started, capture, starts) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.to(22);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(26);
+            s.restart_app();
+            s.to(30);
+            if started {
+                s.write(REGULAR, &[("huddleState STARTED,", 31)]);
+            }
+            s.write(REGULAR, &[("sh_room_join,", 31)]);
+            s.capture_only = capture;
+            s.to(50);
+            let expected: &[(i64, bool)] = if starts { &[(36, true)] } else { &[] };
+            assert_eq!(s.events, expected, "started={started} capture={capture}");
+        }
+    }
+
+    // [MTG-252][MTG-253][MTG-254]
+    /// 不在の間に通常版の場所へ書かれた退出は、20 秒未満のログの切り替えの間だけ使わない。
+    #[test]
+    fn a_leave_during_the_absence_is_ignored_only_in_a_short_rotation() {
+        for (rotated, absent, ended) in [
+            (true, 18, None),
+            (true, 24, Some(100)),
+            (false, 18, Some(82)),
+            (false, 24, Some(82)),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.join(STORE, false);
+            s.to(60);
+            let path = s.path(STORE);
+            if rotated {
+                s.rotate(STORE, STORE);
+            } else {
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+            }
+            s.to(62);
+            s.leave(REGULAR);
+            s.to(60 + absent);
+            if rotated {
+                s.write(STORE, &[]);
+            } else {
+                fs::rename(path.with_extension("kept"), path).unwrap();
+            }
+            s.to(160);
+            let mut expected = vec![(26, true)];
+            expected.extend(ended.map(|at| (at, false)));
+            assert_eq!(s.events, expected, "rotated={rotated} absent={absent}");
+        }
+    }
+
+    // [MTG-243][MTG-133]
+    /// 通常版の場所の行で参加の終わりを反映した後は、参加の行が残り、マイクと録音セッションの両方を
+    /// 使っている間だけ、最後に読めた起動時刻を補う。
+    #[test]
+    fn the_start_is_carried_after_a_shared_end_only_while_mic_and_capture_are_in_use() {
+        for (mic, capture, leave, carried) in [
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, true, true, false),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.mic = false;
+            s.capture_only = true;
+            regular_rows(&s, 99_000, &["sh_room_join,", "huddleState NOT_STARTED,"]);
+            if leave {
+                regular_rows(&s, 99_002, &["sh_room_leave,"]);
+            }
+            s.to(128);
+            s.join(REGULAR, false);
+            let started = Some(s.base_ms - 100_000);
+            let unknown = SlackProcess::from_image_path(Some(STORE_EXE), None);
+            let known = SlackProcess::from_image_path(Some(STORE_EXE), started);
+            assert!(s.slack.starts.contains(&known));
+            let now = s.base_ms + 130_000;
+            let update = s.slack.poll_with_processes(now, mic, &[unknown], capture);
+            assert_eq!(
+                update.view.slack_running_before_join, carried,
+                "mic={mic} capture={capture} leave={leave}"
+            );
+        }
+    }
+
+    // [MTG-288][MTG-292][MTG-133]
     /// 消失中に通常版の場所のログが切り替わって状態の行が残らないとき、専用ログの古い参加だけでは再開しない。
     #[test]
     fn a_store_join_older_than_the_rotated_shared_log_needs_audio_to_resume() {
@@ -14041,7 +14259,7 @@ mod tests {
             }
         }
 
-        // [MTG-287]
+        // [MTG-287][MTG-219][MTG-133]
         #[test]
         fn a_store_exit_before_a_shared_join_is_kept_without_capture() {
             for capture in [false, true] {
@@ -14577,7 +14795,7 @@ mod tests {
             }
         }
 
-        // [MTG-236][MTG-237][MTG-292]
+        // [MTG-236][MTG-237][MTG-292][MTG-133]
         #[test]
         fn single_poll_audio_on_restore_reverts_provisional_join_and_keeps_confirmed_audio() {
             use std::io::Write;
