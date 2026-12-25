@@ -1651,7 +1651,7 @@ mod tests {
             .unwrap()
     }
 
-    // [IDX-101][IDX-017]
+    // [IDX-101][IDX-123]
     #[test]
     fn substring_index_tracks_updates_and_removals_after_clearing() {
         for clear_all in [false, true] {
@@ -2016,7 +2016,7 @@ mod tests {
     }
 
     /// 過去のノートも、資料と同じく、消去待ちの索引と、ファイルを消す前に開いた検索用の接続からは探さない。
-    // [IDX-017][IDX-118]
+    // [IDX-118]
     #[test]
     fn notes_are_not_searched_from_a_suspended_or_removed_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -2423,7 +2423,7 @@ mod tests {
         assert_docs_secure_delete(&index);
     }
 
-    // [IDX-017]
+    // [IDX-123]
     #[test]
     fn deleting_one_document_or_note_erases_its_terms() {
         let dir = tempfile::tempdir().unwrap();

@@ -83,7 +83,7 @@ test(
   },
 );
 
-test("[IDX-016] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、「設定を保存」で保存する", async (ctx) => {
+test("[IDX-016][IDX-120][IDX-121] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、「設定を保存」で保存する", async (ctx) => {
   const notes = settingsCheck("Kiroscribe の過去のノート");
   let session = await ctx.launch();
   await openSettings(session);

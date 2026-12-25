@@ -776,7 +776,7 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
 
 /// 過去のノートの索引は、相棒と「Kiroscribe の過去のノート」の両方がオンで保存したときに作り、
 /// ノートを保存するたびに更新し、ノートを削除したら消す。
-// [IDX-017][NOTE-015]
+// [IDX-017][IDX-122][IDX-123][NOTE-015][IDX-121]
 #[test]
 fn past_notes_are_indexed_while_both_settings_are_on() {
     #[cfg(feature = "e2e")]
@@ -844,7 +844,7 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
 /// 録音を始めたノートは、すぐに検索から外す（索引にある前の中身も出さない）。止め終えたら、止めたノートを入れ直す。
 /// 止めた直後に別のノートの録音が始まり、A を止める処理の知らせ（録音なし）が B の開始のあとに届いても、
 /// B を検索に戻さない（索引の状態は、録音の開始と、止めたノートを指定した完了の処理だけで変える）。
-// [IDX-016][IDX-017]
+// [IDX-016][IDX-123]
 #[test]
 fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     #[cfg(feature = "e2e")]

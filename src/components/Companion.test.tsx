@@ -72,7 +72,7 @@ describe("会議の相棒の設定", () => {
     ]);
   });
 
-  it("[IDX-016][CMP-077] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、切り替えは「設定を保存」で保存する", async () => {
+  it("[IDX-016][IDX-120][IDX-121][CMP-077] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、切り替えは「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();

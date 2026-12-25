@@ -239,7 +239,7 @@ async fn refused_selection_is_none() {
     );
 }
 
-// [CMP-012][IDX-017]
+// [CMP-012]
 #[test]
 fn folders_and_past_notes_are_searched_together() {
     let dir = tempfile::tempdir().unwrap();
@@ -309,7 +309,7 @@ fn folders_and_past_notes_are_searched_together() {
 
 /// 削除したノートと録音中のノートは、すぐに検索から外す。索引に書けずに消せなかったノートは、消し直す。
 /// 消す前に読んだ古い中身が、あとから届いても入れない。
-// [NOTE-015][IDX-016][IDX-017]
+// [NOTE-015][IDX-016]
 #[test]
 fn deleted_and_recording_notes_leave_search_at_once() {
     let dir = tempfile::tempdir().unwrap();

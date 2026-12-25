@@ -5294,20 +5294,20 @@ mod tests {
         }
     }
 
-    // [IDX-102][IDX-104][IDX-017]
+    // [IDX-102][IDX-104]
     #[test]
     fn rebuild_search_during_scan() {
         check_rebuild_search(None, false);
     }
 
-    // [IDX-102][IDX-104][IDX-017]
+    // [IDX-102][IDX-104]
     #[test]
     fn rebuild_search_after_folder_change() {
         check_rebuild_search(Some(true), false);
         check_rebuild_search(Some(false), false);
     }
 
-    // [IDX-102][IDX-104][IDX-106][IDX-017]
+    // [IDX-102][IDX-104][IDX-106]
     #[test]
     fn rebuild_search_after_queued_folder_change() {
         check_rebuild_search(Some(true), true);
@@ -5410,7 +5410,7 @@ mod tests {
         assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn rebuild_search_defers_notes_while_locked() {
         // 全件を読み直す場合と、フォルダ変更後に変更のない資料だけが残った場合。
@@ -5463,13 +5463,13 @@ mod tests {
         }
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn rebuild_lock_retries_note_during_scan() {
         check_note_retry_during_scan(false);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-122]
     #[test]
     fn rebuild_lock_retries_clear_during_scan() {
         check_note_retry_during_scan(true);
@@ -5511,7 +5511,7 @@ mod tests {
         );
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn rebuild_lock_waits_once_across_note_retry_interval() {
         let dir = tempfile::tempdir().unwrap();
@@ -5546,7 +5546,7 @@ mod tests {
         assert_eq!(indexer.search(&["精算".into()], None, 8).1.len(), 2);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn rebuild_lock_resumes_notes_on_new_request() {
         for rebuild in [true, false] {
@@ -5584,7 +5584,7 @@ mod tests {
         }
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn rebuild_lock_defers_deleted_notes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5696,7 +5696,7 @@ mod tests {
         assert_eq!(indexer.search(&["改訂版".into()], None, 8).0.len(), 2);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105]
     #[test]
     fn rebuild_lock_waits_for_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -5714,19 +5714,19 @@ mod tests {
         assert!(worker.receive_timeout(ROOT_CHECK_INTERVAL, true).is_zero());
     }
 
-    // [IDX-056][IDX-111][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_at_startup_keeps_other_sources() {
         check_folder_lock(true, false);
     }
 
-    // [IDX-056][IDX-111][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_on_change_keeps_other_sources() {
         check_folder_lock(false, false);
     }
 
-    // [IDX-056][IDX-111][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_after_file_failure_keeps_other_sources() {
         check_folder_lock(false, true);
@@ -5824,7 +5824,7 @@ mod tests {
         }
     }
 
-    // [IDX-017][IDX-111]
+    // [IDX-111]
     #[test]
     fn rebuild_lock_skips_deletions_and_note_reset_after_deferred_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -5850,7 +5850,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105]
     #[test]
     fn rebuild_lock_restores_timeout_after_scan_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -5911,13 +5911,13 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-125]
     #[test]
     fn full_index_keeps_small_notes_during_retry() {
         check_full_note(false);
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-125]
     #[test]
     fn full_index_keeps_small_notes_during_rebuild() {
         check_full_note(true);
@@ -6393,7 +6393,7 @@ mod tests {
         assert!(!indexer.status().folders[1].unconfirmed);
     }
 
-    // [IDX-039][IDX-017]
+    // [IDX-039]
     #[test]
     fn folder_status_queued_rebuild_then_reselection() {
         let dir = tempfile::tempdir().unwrap();
@@ -6642,7 +6642,7 @@ mod tests {
         });
     }
 
-    // [IDX-095][IDX-017]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_rebuild() {
         check_return_notifications(false, |indexer, worker, rx, _| {
@@ -8679,7 +8679,7 @@ mod tests {
         });
     }
 
-    // [IDX-042][IDX-017][IDX-056]
+    // [IDX-042][IDX-056]
     #[test]
     fn folder_status_counts_reopen_before_change_by_note() {
         check_reopened_binding(|_, worker, _, folders| {
@@ -9756,7 +9756,7 @@ mod tests {
         assert_eq!(indexer.search(&["改訂版".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-003][IDX-095][IDX-017]
+    // [IDX-003][IDX-095]
     #[test]
     fn folder_status_kept_for_unchanged_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -9944,7 +9944,7 @@ mod tests {
         assert!(!indexer.inner.shared.lock().unwrap().file_retry.is_empty());
     }
 
-    // [IDX-017][IDX-109]
+    // [IDX-109]
     #[test]
     fn file_error_keeps_note_writes_and_folder_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -10106,7 +10106,7 @@ mod tests {
         assert_eq!(indexer.status().files, 3);
     }
 
-    // [IDX-108][IDX-017]
+    // [IDX-108][IDX-126]
     #[test]
     fn note_lock_opens_once_for_five_saves() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10143,7 +10143,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 3);
     }
 
-    // [IDX-108][IDX-017]
+    // [IDX-108][IDX-126]
     #[test]
     fn note_lock_retries_open_once_per_interval() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10163,7 +10163,7 @@ mod tests {
         assert_eq!(OPEN_WAITS.take(), Some(1));
     }
 
-    // [IDX-017]
+    // [IDX-126]
     #[test]
     fn missing_index_restores_all_notes() {
         check_missing_index(true);
@@ -10226,7 +10226,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 3);
     }
 
-    // [IDX-108][IDX-017]
+    // [IDX-108][IDX-126]
     #[test]
     fn note_lock_opens_once_for_pending_deletions() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10249,7 +10249,7 @@ mod tests {
         assert!(worker.pending_removals.is_empty());
     }
 
-    // [IDX-105][IDX-017]
+    // [IDX-105][IDX-126]
     #[test]
     fn note_lock_waits_once_per_retry() {
         for rebuild in [true, false] {
@@ -10303,7 +10303,7 @@ mod tests {
         }
     }
 
-    // [IDX-017]
+    // [IDX-126]
     #[test]
     fn note_lock_defers_saves_and_deletions_until_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -10343,7 +10343,7 @@ mod tests {
         assert!(indexer.search(&["旧版".into()], None, 8).1.is_empty());
     }
 
-    // [IDX-017]
+    // [IDX-126]
     #[test]
     fn note_lock_handles_commands_after_one_wait() {
         for disable in [false, true] {
@@ -10386,7 +10386,7 @@ mod tests {
         }
     }
 
-    // [IDX-017]
+    // [IDX-125]
     #[test]
     fn note_lock_keeps_retrying_after_local_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -10961,7 +10961,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().status.state, IndexState::Ready);
     }
 
-    // [IDX-102][IDX-106][IDX-017]
+    // [IDX-102][IDX-106]
     #[test]
     fn queued_rebuild_keeps_notes_and_finishes_after_another_folder_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -11572,7 +11572,7 @@ mod tests {
 
     /// 索引を検索から外せず、空にして作り直したときは、過去のノートも入れ直す（フォルダだけを読み直さない）。
     /// 入れ直すときは設定を書き換えず、いまの世代のまま原本から読む（オフにされていたら、入れ直さない）。
-    // [IDX-016][IDX-017]
+    // [IDX-122]
     #[test]
     fn notes_are_refilled_after_the_index_is_reset_by_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -11618,7 +11618,7 @@ mod tests {
 
     /// ノートの索引をオンにしたら、その世代の索引を空にし終えるまで、ノートを探さない
     /// （前回の起動で消せなかった削除済みのノートの行を、起動直後の全フォルダの走査のあいだに出さない）。
-    // [NOTE-015][IDX-017]
+    // [NOTE-015][IDX-124]
     #[test]
     fn notes_from_before_the_reset_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
@@ -11737,7 +11737,7 @@ mod tests {
     }
 
     /// 一覧やノートを原本から読めないときは、読み直す。読めない・書けないノートは、読み直せるまで検索に出さない。
-    // [IDX-017]
+    // [IDX-125]
     #[test]
     fn notes_that_cannot_be_read_are_read_again() {
         let dir = tempfile::tempdir().unwrap();
