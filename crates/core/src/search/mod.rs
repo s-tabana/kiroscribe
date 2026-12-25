@@ -11,6 +11,7 @@ pub mod browser;
 pub mod extract;
 #[cfg(test)]
 mod fault;
+mod first_failure;
 pub mod indexer;
 pub mod normalize;
 pub mod store;

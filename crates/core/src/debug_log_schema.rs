@@ -1463,6 +1463,9 @@ pub enum LogEvent {
         source: Option<IndexSource>,
         diagnostic: ErrorDiagnostic,
     },
+    IndexOpenFailed {
+        diagnostic: ErrorDiagnostic,
+    },
     BrowserReadStarted {
         profiles: usize,
     },
@@ -1765,6 +1768,7 @@ impl LogEvent {
             | Self::ModelsFetchFailed { .. }
             | Self::CompanionFailed { .. }
             | Self::IndexFileWriteFailed { .. }
+            | Self::IndexOpenFailed { .. }
             | Self::CompanionWindowFailed { .. }
             | Self::CompanionWindowProtection {
                 status: ContentProtectionStatus::Failed,
@@ -1847,6 +1851,7 @@ impl LogEvent {
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
             Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
+            Self::IndexOpenFailed { .. } => "companion.index.open_failed",
             Self::BrowserReadStarted { .. } => "companion.browser.started",
             Self::BrowserReadFinished { .. } => "companion.browser.finished",
             Self::CompanionSuggested => "companion.suggested",
@@ -2440,6 +2445,15 @@ impl LogEvent {
                     fields.insert("sqliteCode".into(), json!(code));
                 }
             }
+            Self::IndexOpenFailed { diagnostic } => {
+                fields.insert("kind".into(), json!(diagnostic.kind));
+                if let Some(code) = diagnostic.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
+                if let Some(code) = diagnostic.os_error {
+                    fields.insert("osError".into(), json!(code));
+                }
+            }
             Self::BrowserReadStarted { profiles } => {
                 fields.insert("profiles".into(), json!(profiles));
             }
@@ -2790,6 +2804,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.finished"
             | "companion.failed"
             | "companion.index.write_failed"
+            | "companion.index.open_failed"
             | "companion.browser.started"
             | "companion.browser.finished"
             | "companion.suggested"
@@ -3229,6 +3244,11 @@ fn validate_event_fields(
             copy_typed::<IndexSource>(raw, &mut out, "source");
             copy_typed::<ErrorKind>(raw, &mut out, "kind");
             copy_i32(raw, &mut out, "sqliteCode");
+        }
+        "companion.index.open_failed" => {
+            copy_typed::<ErrorKind>(raw, &mut out, "kind");
+            copy_i32(raw, &mut out, "sqliteCode");
+            copy_i32(raw, &mut out, "osError");
         }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
@@ -4269,6 +4289,32 @@ mod tests {
         );
     }
 
+    // [LOG-086][IDX-130]
+    #[test]
+    fn index_open_failure_only_keeps_kind_and_numbers() {
+        let event = LogEvent::IndexOpenFailed {
+            diagnostic: ErrorDiagnostic {
+                sqlite_code: Some(14),
+                os_error: Some(5),
+                ..ErrorDiagnostic::new(ErrorKind::CannotOpen)
+            },
+        };
+        let key = event.event_name();
+        assert_eq!(key, "companion.index.open_failed");
+        assert!(is_known_event(key));
+        assert_eq!(event.level(), Level::Error);
+        let expected = json!({ "kind": "cannotOpen", "sqliteCode": 14, "osError": 5 });
+        let mut fields = event.into_fields();
+        assert_eq!(fields, *expected.as_object().unwrap());
+        fields.insert("path".into(), json!("sample/search-index.db"));
+        fields.insert("op".into(), json!("upsert"));
+        fields.insert("source".into(), json!("note"));
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            expected
+        );
+    }
+
     // [LOG-077][IDX-115]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
@@ -4973,6 +5019,12 @@ mod tests {
                     ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
                 },
             },
+            LogEvent::IndexOpenFailed {
+                diagnostic: ErrorDiagnostic {
+                    sqlite_code: Some(5),
+                    ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
+                },
+            },
             LogEvent::BrowserReadStarted { profiles: 2 },
             LogEvent::BrowserReadFinished {
                 history: 3,
@@ -5152,6 +5204,7 @@ mod tests {
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
                 LogEvent::IndexFileWriteFailed { .. } => "IndexFileWriteFailed",
+                LogEvent::IndexOpenFailed { .. } => "IndexOpenFailed",
                 LogEvent::BrowserReadStarted { .. } => "BrowserReadStarted",
                 LogEvent::BrowserReadFinished { .. } => "BrowserReadFinished",
                 LogEvent::CompanionSuggested => "CompanionSuggested",
