@@ -9197,7 +9197,7 @@ mod tests {
 
     /// 専用ログが消えている間に退出の行だけが書かれ、状態の行が無いと、消えていた長さにかかわらず退出とみなさない。
     /// 専用ログの復帰が終了の猶予に間に合えば録音が続き、間に合わなければ復帰後に再開する。
-    // [MTG-050]
+    // [MTG-276]
     #[test]
     fn a_leave_without_a_state_row_does_not_end_the_huddle_for_any_length_of_absence() {
         // 消失は 60 秒に始まる。20 秒未満で戻れば、読み取り位置を保って判定を続ける（MTG-095）。
@@ -10641,7 +10641,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (170, false)]);
     }
 
-    // [MTG-050][MTG-108][MTG-133]
+    // [MTG-270][MTG-272][MTG-108][MTG-133]
     #[test]
     fn store_exit_after_a_gap_ends_even_with_a_lingering_capture() {
         for mic in [false, true] {
@@ -10672,7 +10672,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-270][MTG-272]
     #[test]
     fn store_exit_during_a_gap_ends_even_with_a_lingering_capture() {
         let mut s = both_logs(&[STORE]);
@@ -10691,7 +10691,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (120, false)]);
     }
 
-    // [MTG-263][MTG-050][MTG-133]
+    // [MTG-263][MTG-275][MTG-133]
     #[test]
     fn another_install_cannot_end_the_captured_huddle_after_a_gap() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -11165,7 +11165,7 @@ mod tests {
         assert_eq!(s.events, [(82, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-272]
     #[test]
     fn a_store_end_in_the_regular_log_still_has_a_known_state() {
         for join in [99, 101] {
@@ -11217,7 +11217,7 @@ mod tests {
         assert_eq!(s.events, [(24, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-275]
     #[test]
     fn an_uncertain_writer_during_a_huddle_keeps_the_end_pending() {
         for (process, from, until) in [
@@ -11277,7 +11277,7 @@ mod tests {
         assert_eq!(s.events, [(76, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-272]
     #[test]
     fn only_the_exit_and_its_application_require_known_store_processes() {
         for process in [(None, Some(-100)), (Some(STORE_EXE), None)] {
@@ -11343,7 +11343,7 @@ mod tests {
         assert_eq!(s.events, [(56, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-272]
     #[test]
     fn an_unknown_process_cannot_revive_a_join_after_a_store_end() {
         let mut s = both_logs(&[STORE]);
@@ -11456,7 +11456,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (120, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-272]
     #[test]
     fn only_known_store_processes_can_identify_the_writer_of_an_end() {
         for (image, second, known) in [
@@ -11752,7 +11752,7 @@ mod tests {
         }
     }
 
-    // [MTG-263][MTG-050]
+    // [MTG-263][MTG-272]
     #[test]
     fn a_pending_store_exit_cannot_erase_a_join_while_capture_continues() {
         let mut s = both_logs(&[STORE]);
@@ -12149,7 +12149,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-271][MTG-050]
     /// ログ消失中の再起動後に通常版の場所で退出したら、復帰した専用ログの古い参加で録音しない。
     #[test]
     fn restart_in_gap_ends_old_store_join_after_regular_exit() {
@@ -12341,7 +12341,7 @@ mod tests {
         assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
     }
 
-    // [MTG-251][MTG-050]
+    // [MTG-251][MTG-271]
     /// 起動時に専用ログが無い状態が続いた後の参加は、復帰した専用ログの古い先頭行で分割されない。
     #[test]
     fn startup_gap_tracks_last_absent_before_restore() {
@@ -12937,7 +12937,7 @@ mod tests {
 
     /// 戻った専用ログで本人の退出が分かれば、状態の無い共有の参加の行と、残った録音セッションでは、
     /// 会議を続けず、始めもしない。
-    // [MTG-108]
+    // [MTG-273][MTG-108]
     #[test]
     fn an_own_leave_in_the_returned_log_beats_a_shared_join_and_a_lingering_capture() {
         for shared_join in [false, true] {
@@ -13322,7 +13322,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-271]
     #[test]
     fn each_missing_package_has_its_own_search_interval() {
         let s = Installs::running(&[STORE]);
@@ -13456,6 +13456,29 @@ mod tests {
         }
     }
 
+    // [MTG-276]
+    /// 共有ログで参加し、専用ログの作成後か復帰後に退出の行だけが書かれても、録音が続く。
+    #[test]
+    fn a_leave_without_a_state_row_in_the_store_log_does_not_end_a_shared_huddle() {
+        for restored in [false, true] {
+            let mut s = Installs::running(&[STORE]);
+            s.write(REGULAR, &[]);
+            if restored {
+                s.write(STORE, &[]);
+                s.to(10);
+                fs::remove_file(s.path(STORE)).unwrap();
+            }
+            s.to(40);
+            s.join(REGULAR, false);
+            s.to(60);
+            s.write(STORE, &[]);
+            s.to(100);
+            s.write(STORE, &[("sh_room_leave,", 100)]);
+            s.to(300);
+            assert_eq!(s.events, [(46, true)], "restored={restored}");
+        }
+    }
+
     // [MTG-269]
     /// 専用のログを初めて読んだ回の参加と退出の行は、参加の判定に使う。次の回からの行は使わない。
     #[test]
@@ -13472,6 +13495,36 @@ mod tests {
             let store = s.slack.logs.iter().find(|l| l.package().is_some());
             let in_huddle = store.unwrap().view().in_huddle_with_capture(false);
             assert_eq!(in_huddle, !first, "first={first}");
+        }
+    }
+
+    // [MTG-274]
+    /// 状態の行が無い専用のログの参加にも、消失中に通常版の場所で確認した本人の終了を反映する。
+    #[test]
+    fn a_store_join_without_a_state_ends_with_the_exit_read_during_the_gap() {
+        for exit in [true, false] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.mic = true;
+            s.write(STORE, &[("sh_room_join,", 20)]);
+            s.to(60);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(62);
+            s.mic = false;
+            s.capture_only = true;
+            if exit {
+                regular_rows(&s, 63_000, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+            }
+            s.to(64);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(120);
+            let expected: &[(i64, bool)] = if exit {
+                &[(26, true), (82, false)]
+            } else {
+                &[(26, true)]
+            };
+            assert_eq!(s.events, expected, "exit={exit}");
         }
     }
 
@@ -13577,6 +13630,7 @@ mod tests {
             (w, process)
         }
 
+        // [MTG-273]
         #[test]
         fn only_an_older_state_allows_a_stateless_join_to_end() {
             let (mut w, p) = pair();
