@@ -27,7 +27,7 @@ function bundledGuideHeading() {
   return /^#\s+(.+)$/m.exec(guide)[1].trim();
 }
 
-test("[HLP-003][HLP-004][HLP-005][HLP-011][HLP-014] ヘルプに、オンラインの使い方とリリースノートが表示される。リンクは外部ブラウザで開く", async (ctx) => {
+test("[HLP-003][HLP-004][HLP-005][HLP-007][HLP-011][HLP-014] ヘルプに、オンラインの使い方とリリースノートが表示される。リンクは外部ブラウザで開く", async (ctx) => {
   ctx.server.github.guide = "# 模擬の使い方\n\n模擬サーバーから取得した内容です。\n\n[公式サイト](https://example.com/kiroscribe)\n";
   const session = await ctx.launch();
 
@@ -61,12 +61,13 @@ test("[HLP-003][HLP-004][HLP-005][HLP-011][HLP-014] ヘルプに、オンライ�
   await openHelp(session);
   await session.waitForText(panel, "模擬サーバーから取得した内容です。");
   await session.waitForText(notice, "オンラインの最新版を取得できないため、保存済みの内容を表示しています");
+  assert.match(await session.text(notice), /（\d{1,2}\/\d{1,2} \d{1,2}:\d{2} に取得）/, "前回の取得日時を出す");
   await session.click(tab("リリースノート"));
   await session.waitForText(panel, "模擬サーバーのリリースノート");
   await session.waitForText(notice, "保存済みの内容を表示しています");
 });
 
-test("[HLP-005][HLP-007] 初回の取得に失敗したときは、同梱の使い方とリリース一覧へのリンクが表示される", async (ctx) => {
+test("[HLP-005][HLP-016][HLP-017] 初回の取得に失敗したときは、同梱の使い方とリリース一覧へのリンクが表示される", async (ctx) => {
   ctx.server.github.guide = null;
   ctx.server.github.releases = null;
   const session = await ctx.launch();

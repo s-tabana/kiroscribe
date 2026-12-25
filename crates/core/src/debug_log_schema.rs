@@ -562,7 +562,7 @@ pub enum RestartKind {
     Auto,
 }
 
-/// 更新失敗の大分類（LOG-004 の 5 区分）。
+/// 更新失敗の大分類（LOG-020 の 5 区分）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpdateFailureKind {
@@ -633,7 +633,7 @@ pub enum UpdatePostponeReason {
     AiBusy,
 }
 
-/// 自動更新の判断理由（LOG-004）。
+/// 自動更新の判断理由（LOG-024）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AutoDecisionReason {
@@ -698,7 +698,7 @@ pub enum StopReasonKind {
     TestHarness,
 }
 
-/// ストリーム作り直しの理由（LOG-006）。
+/// ストリーム作り直しの理由（LOG-052）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StreamRebuildReason {
@@ -3917,7 +3917,7 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
-    // [LOG-005]
+    // [LOG-048]
     #[test]
     fn slack_check_accepts_only_known_reasons() {
         for reason in [
@@ -3981,7 +3981,7 @@ mod tests {
         }
     }
 
-    // [LOG-009][LOG-012]
+    // [LOG-012][LOG-079]
     #[test]
     fn companion_zip_fields_accept_only_fixed_values_and_numbers() {
         let raw = json!({
@@ -4000,7 +4000,7 @@ mod tests {
         assert_eq!(Value::Object(fields), json!({ "outcome": "found" }));
     }
 
-    // [LOG-009][LOG-013]
+    // [LOG-081]
     #[test]
     fn sanitize_app_source_file_accepts_only_app_rust_sources() {
         assert_eq!(
@@ -4029,7 +4029,7 @@ mod tests {
         }
     }
 
-    // [LOG-009][LOG-013]
+    // [LOG-081]
     #[test]
     fn panic_thread_kind_classifies_known_threads_only() {
         assert_eq!(PanicThreadKind::classify(None, true), PanicThreadKind::Main);
@@ -4071,7 +4071,7 @@ mod tests {
         );
     }
 
-    // [LOG-003][LOG-009][LOG-013]
+    // [LOG-003][LOG-073][LOG-080][LOG-081][LOG-083]
     #[test]
     fn lifecycle_events_validate_strictly_for_zip_bundle() {
         let exit_ok = validate_event_fields(
@@ -4225,7 +4225,7 @@ mod tests {
         );
     }
 
-    // [LOG-009][LOG-012][IDX-115]
+    // [LOG-077][IDX-115]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
         for (op, name) in [
@@ -4259,7 +4259,7 @@ mod tests {
 
     /// 相棒のウィンドウのログは状態・きっかけ・件数・失敗分類・保護結果だけを通し、
     /// 資料名・パス・発言・探した言葉を含めない。
-    // [LOG-008][LOG-009][LOG-012][CMP-053]
+    // [LOG-008][LOG-075][LOG-076][LOG-079][CMP-053]
     #[test]
     fn companion_window_log_events_validate_strictly_and_drop_content() {
         assert_eq!(UiView::from_raw(Some("companion")), UiView::Companion);
@@ -4349,7 +4349,7 @@ mod tests {
 
     /// 文字起こしの再試行・回復・停止時統計のログは定義済み欄だけを検証して通し、
     /// 本文・エラー文・API キー断片を含めない。
-    // [LOG-007][LOG-009]
+    // [LOG-007][LOG-009][LOG-056]
     #[test]
     fn transcription_retry_and_recovery_log_events_validate_strictly() {
         let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
@@ -4489,7 +4489,7 @@ mod tests {
     }
 
     /// 置き場所を検証していない単体名を MeetingCheckFields に渡しても other になる。
-    // [LOG-005][LOG-009]
+    // [LOG-025]
     #[test]
     fn unverified_bare_app_name_becomes_other_in_meeting_check() {
         let fields = MeetingCheckFields {
@@ -4523,7 +4523,7 @@ mod tests {
 
     /// すべての `LogEvent` 種別の代表値と主要な列挙値が ZIP に残ることを確かめる。
     /// 新しい `LogEvent` 種別を追加したとき、網羅 match でコンパイルエラーになり追加漏れを防げる。
-    // [LOG-009][LOG-011]
+    // [LOG-059][LOG-073]
     #[test]
     fn every_log_event_variant_round_trips_through_v2_validation() {
         use std::io::{BufRead, BufReader, Cursor};
@@ -5327,7 +5327,7 @@ mod tests {
         }
     }
 
-    // [LOG-009]
+    // [LOG-014][LOG-061]
     #[test]
     fn only_public_names_from_the_saved_list_are_logged() {
         use crate::secrets::Provider;
@@ -5427,7 +5427,7 @@ mod tests {
         );
     }
 
-    // [LOG-009]
+    // [LOG-014][LOG-073]
     #[test]
     fn exported_lines_check_the_shape_of_model_names() {
         let model = |raw: &str, legacy: bool| {
@@ -5461,7 +5461,7 @@ mod tests {
         }
     }
 
-    // [LOG-004]
+    // [LOG-020]
     #[test]
     fn a_refused_update_is_logged_with_its_kind_and_version_only() {
         for (cause, name) in [
@@ -5507,7 +5507,7 @@ mod tests {
         }
     }
 
-    // [LOG-004][UPD-037]
+    // [LOG-021][UPD-037]
     #[test]
     fn the_self_check_result_is_logged_with_the_version() {
         for (refusal, expected) in [
@@ -5529,6 +5529,287 @@ mod tests {
                 validate_event_fields(&line.event, &line.fields, false),
                 line.fields
             );
+        }
+    }
+
+    /// 自動更新の判断は、理由と、判断に使った値をすべて書く。理由の名前は固定する。
+    // [LOG-024]
+    #[test]
+    fn an_auto_update_decision_is_logged_with_its_reason_and_inputs() {
+        for (reason, name) in [
+            (AutoDecisionReason::AutoOff, "autoOff"),
+            (AutoDecisionReason::NotDownloaded, "notDownloaded"),
+            (AutoDecisionReason::Downloading, "downloading"),
+            (
+                AutoDecisionReason::WaitingAfterFailure,
+                "waitingAfterFailure",
+            ),
+            (AutoDecisionReason::VersionSkipped, "versionSkipped"),
+            (AutoDecisionReason::Recording, "recording"),
+            (AutoDecisionReason::AiBusy, "aiBusy"),
+            (AutoDecisionReason::WindowVisible, "windowVisible"),
+            (AutoDecisionReason::WindowUnknown, "windowUnknown"),
+            (AutoDecisionReason::PopupOpen, "popupOpen"),
+            (AutoDecisionReason::Ready, "ready"),
+        ] {
+            let line = LogEvent::UpdateAutoDecision {
+                install: false,
+                reason,
+                auto: true,
+                downloaded: true,
+                downloading: false,
+                recording: true,
+                ai_busy: false,
+                window_known: true,
+                window_visible: Some(false),
+                popup_open: false,
+                version_skipped: false,
+                version: Some("0.6.0".into()),
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.auto_decision");
+            assert_eq!(
+                Value::Object(line.fields),
+                json!({
+                    "install": false,
+                    "reason": name,
+                    "auto": true,
+                    "downloaded": true,
+                    "downloading": false,
+                    "recording": true,
+                    "aiBusy": false,
+                    "windowKnown": true,
+                    "windowVisible": false,
+                    "popupOpen": false,
+                    "versionSkipped": false,
+                    "version": "0.6.0",
+                })
+            );
+        }
+    }
+
+    // [LOG-022]
+    #[test]
+    fn a_postponed_update_is_logged_with_a_fixed_reason() {
+        for (reason, name) in [
+            (UpdatePostponeReason::Recording, "recording"),
+            (UpdatePostponeReason::AiBusy, "aiBusy"),
+        ] {
+            let line = LogEvent::UpdateInstallPostponed {
+                auto: false,
+                reason,
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.install_postponed");
+            assert_eq!(
+                Value::Object(line.fields),
+                json!({ "auto": false, "reason": name })
+            );
+        }
+    }
+
+    /// 自動録音の保留の取り消し、確認の取り下げ、答えの破棄、見送りの理由は、固定の名前で書き、ZIP の検証でも残す。
+    // [LOG-045][LOG-046][LOG-047]
+    #[test]
+    fn auto_record_reasons_have_fixed_names() {
+        let app = MeetingApp::Discord;
+        let mut cases: Vec<(LogEvent, &str, &str)> = Vec::new();
+        for (reason, name) in [
+            (DeferCancelReason::AutoRecordOff, "autoRecordOff"),
+            (DeferCancelReason::AutoRecordEnabled, "autoRecordEnabled"),
+            (DeferCancelReason::MeetingStarted, "meetingStarted"),
+            (DeferCancelReason::MeetingEnded, "meetingEnded"),
+            (
+                DeferCancelReason::ManualRecordingStarted,
+                "manualRecordingStarted",
+            ),
+            (DeferCancelReason::AppQuit, "appQuit"),
+            (DeferCancelReason::AuthError, "authError"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordDeferCancelled { app, reason };
+            cases.push((event, "meeting.auto_record.defer_cancelled", name));
+        }
+        for (reason, name) in [
+            (ConfirmWithdrawReason::AutoRecordOff, "autoRecordOff"),
+            (
+                ConfirmWithdrawReason::AutoRecordEnabled,
+                "autoRecordEnabled",
+            ),
+            (ConfirmWithdrawReason::MeetingStarted, "meetingStarted"),
+            (ConfirmWithdrawReason::MeetingEnded, "meetingEnded"),
+            (
+                ConfirmWithdrawReason::CaptureOnlyCleared,
+                "captureOnlyCleared",
+            ),
+            (ConfirmWithdrawReason::PopupClosed, "popupClosed"),
+            (ConfirmWithdrawReason::WindowClosed, "windowClosed"),
+            (ConfirmWithdrawReason::WindowDestroyed, "windowDestroyed"),
+            (
+                ConfirmWithdrawReason::ManualRecordingStarted,
+                "manualRecordingStarted",
+            ),
+            (ConfirmWithdrawReason::Timeout, "timeout"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordConfirmWithdrawn {
+                request_id: 1,
+                reason,
+            };
+            cases.push((event, "meeting.auto_record.confirm_withdrawn", name));
+        }
+        for (reason, name) in [
+            (ConfirmIgnoreReason::StaleRequest, "staleRequest"),
+            (ConfirmIgnoreReason::MeetingChanged, "meetingChanged"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordConfirmIgnored {
+                request_id: 1,
+                reason,
+            };
+            cases.push((event, "meeting.auto_record.confirm_ignored", name));
+        }
+        for (reason, name) in [
+            (AutoRecordSkipReason::AutoRecordOff, "autoRecordOff"),
+            (AutoRecordSkipReason::AlreadyRecording, "alreadyRecording"),
+            (AutoRecordSkipReason::AppQuit, "appQuit"),
+            (AutoRecordSkipReason::NoApiKey, "noApiKey"),
+            (AutoRecordSkipReason::NoOpenAiKey, "noOpenAiKey"),
+            (
+                AutoRecordSkipReason::InvalidTranscriptionSettings,
+                "invalidTranscriptionSettings",
+            ),
+            (AutoRecordSkipReason::UserDeclined, "userDeclined"),
+            (AutoRecordSkipReason::ConfirmSuppressed, "confirmSuppressed"),
+            (AutoRecordSkipReason::ConfirmTimedOut, "confirmTimedOut"),
+            (AutoRecordSkipReason::NoteFailed, "noteFailed"),
+            (AutoRecordSkipReason::StartFailed, "startFailed"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordSkipped {
+                app,
+                reason,
+                diagnostic: None,
+            };
+            cases.push((event, "meeting.auto_record.skipped", name));
+        }
+        for (reason, name) in [
+            (AutoStopSkipReason::NoAutoRecording, "noAutoRecording"),
+            (AutoStopSkipReason::OtherMeeting, "otherMeeting"),
+        ] {
+            let event = LogEvent::MeetingAutoStopSkipped {
+                app,
+                reason,
+                recording: None,
+            };
+            cases.push((event, "meeting.auto_stop.skipped", name));
+        }
+        for (event, event_name, reason) in cases {
+            let line = event.into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, event_name);
+            assert_eq!(line.fields["reason"], reason, "{event_name}");
+            let bundled = validate_event_fields(event_name, &line.fields, false);
+            assert_eq!(bundled["reason"], reason, "{event_name}");
+        }
+    }
+
+    /// Slack の判定方法の切り替えは専用の出来事に書き、ログでの判定に戻った回は理由を付けない。
+    // [LOG-049]
+    #[test]
+    fn a_slack_mode_switch_is_logged_as_its_own_event() {
+        for (mode, reason, expected) in [
+            (
+                SlackMode::Microphone,
+                Some(SlackFallbackReason::NotFound),
+                json!({ "mode": "microphone", "reason": "notFound" }),
+            ),
+            (SlackMode::Log, None, json!({ "mode": "log" })),
+        ] {
+            let line = LogEvent::MeetingSlackSwitched { mode, reason }
+                .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "meeting.slack.switched");
+            let mut fields = Value::Object(line.fields);
+            if reason.is_none() {
+                assert!(fields.get("reason").is_none_or(Value::is_null), "{fields}");
+                fields.as_object_mut().unwrap().remove("reason");
+            }
+            assert_eq!(fields, expected);
+        }
+    }
+
+    /// 判定の様子の Slack の欄には、判定の方法と理由、読んだ行の種類と時刻、状態の名前、
+    /// 参加の行より前から slack.exe が動いているかだけを書く。
+    // [LOG-048]
+    #[test]
+    fn slack_check_fields_have_only_the_listed_values() {
+        for before_join in [true, false] {
+            let fields = MeetingCheckFields {
+                mic_in_use: Vec::new(),
+                verdict: Verdict::NoMicUse,
+                app: None,
+                phase: PhaseName::Idle,
+                phase_app: None,
+                confirming_ms: None,
+                store: None,
+                now_ms: None,
+                changed_mics: &[],
+                changed_total: 0,
+                consent: None,
+                capture: None,
+                browser: None,
+                slack: Some(SlackLogFields {
+                    mode: "microphone",
+                    reason: Some("startUnavailable"),
+                    line_kind: Some("join"),
+                    line_at: Some("2026-12-16T09:00:00.000+09:00".into()),
+                    huddle_state: Some("STARTED".into()),
+                    room: Some("join"),
+                    slack_running_before_join: before_join,
+                }),
+                changed: true,
+            };
+            assert_eq!(
+                fields.prepare().as_value()["slack"],
+                json!({
+                    "mode": "microphone",
+                    "reason": "startUnavailable",
+                    "lineKind": "join",
+                    "lineAt": "2026-12-16T09:00:00.000+09:00",
+                    "huddleState": "STARTED",
+                    "room": "join",
+                    "slackRunningBeforeJoin": before_join,
+                })
+            );
+        }
+    }
+
+    /// 相棒のウィンドウの作成の失敗と、画面の取り込みからの除外の結果は、固定の名前で書く。
+    // [LOG-076]
+    #[test]
+    fn companion_window_results_have_fixed_names() {
+        let at = "2026-12-24T09:00:00.000+09:00";
+        for (kind, name) in [
+            (CompanionWindowFailureKind::AlreadyExists, "alreadyExists"),
+            (CompanionWindowFailureKind::Io, "io"),
+            (CompanionWindowFailureKind::Runtime, "runtime"),
+            (CompanionWindowFailureKind::Other, "other"),
+        ] {
+            let line = LogEvent::CompanionWindowFailed {
+                kind,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.failed");
+            assert_eq!(line.fields["kind"], name);
+        }
+        for (status, name) in [
+            (ContentProtectionStatus::Applied, "applied"),
+            (ContentProtectionStatus::Failed, "failed"),
+            (ContentProtectionStatus::Unsupported, "unsupported"),
+        ] {
+            let line = LogEvent::CompanionWindowProtection {
+                status,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.protection");
+            assert_eq!(line.fields["status"], name);
         }
     }
 }

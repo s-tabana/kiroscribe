@@ -6,7 +6,7 @@ describe("installDebugLogging", () => {
   let uninstall: (() => void) | null = null;
   afterEach(() => uninstall?.());
 
-  it("[LOG-008][LOG-009] 画面を開いたことと、捕捉されなかったエラーの固定分類・同梱アセット名だけをログに書く", async () => {
+  it("[LOG-008][LOG-059] 画面を開いたことと、捕捉されなかったエラーの固定分類・同梱アセット名だけをログに書く", async () => {
     const backend = createMemoryBackend();
     uninstall = installDebugLogging(backend, window, "main");
 
@@ -55,7 +55,7 @@ describe("installDebugLogging", () => {
     expect(backend.debugLog).toHaveLength(4);
   });
 
-  it("[LOG-009] 同梱アセット以外の URL・ローカルパス・API キー風の名前は file から除外する", () => {
+  it("[LOG-009][LOG-060][LOG-061] 同梱アセット以外の URL・ローカルパス・API キー風の名前は file から除外する", () => {
     expect(bundledAssetFile("tauri://localhost/assets/index-Ab12_34.js?token=secret")).toBe("assets/index-Ab12_34.js");
     expect(bundledAssetFile("https://tauri.localhost/assets/chunk-1.mjs")).toBe("assets/chunk-1.mjs");
     expect(bundledAssetFile("file:///C:/Users/taro/assets/index-1.js")).toBeUndefined();

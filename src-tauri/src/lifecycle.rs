@@ -575,7 +575,7 @@ mod tests {
         }
     }
 
-    // [LOG-013]
+    // [LOG-081]
     #[test]
     fn active_work_guards_count_concurrent_tasks_and_clean_up_on_drop() {
         let state = LifecycleState::default();
@@ -601,7 +601,7 @@ mod tests {
         assert!(state.active_work().is_empty());
     }
 
-    // [LOG-003][LOG-013]
+    // [LOG-003]
     #[test]
     fn exit_reason_resolution_respects_priority_and_session_cancel() {
         let state = LifecycleState::default();
@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(state.resolve_exit_reason(false), ExitReason::Update);
     }
 
-    // [LOG-009][LOG-013]
+    // [LOG-081]
     #[test]
     fn build_panic_event_keeps_only_app_source_location_and_thread_kind() {
         let app_event = build_panic_event(
@@ -703,7 +703,7 @@ mod tests {
         }
     }
 
-    // [LOG-013]
+    // [LOG-082][LOG-084]
     #[test]
     fn evaluate_previous_exit_distinguishes_clean_update_and_missing_exits() {
         let prev_started_ms = 1_770_000_000_000_i64;
@@ -887,7 +887,7 @@ mod tests {
     }
 
     /// 版の欄が無い実行状態も読める。
-    // [LOG-013]
+    // [LOG-082]
     #[test]
     fn run_state_without_app_version_is_readable() {
         let run: RunState = serde_json::from_str(

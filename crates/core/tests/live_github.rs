@@ -257,7 +257,7 @@ async fn fetch_from(server: &wiremock::MockServer) -> Result<Releases, String> {
     fetch_releases_unless_rate_limited(&client, &server.uri(), Duration::from_millis(500)).await
 }
 
-// [HLP-015]
+// [HLP-019]
 #[tokio::test]
 async fn only_a_refusal_with_no_remaining_api_calls_is_treated_as_the_rate_limit() {
     for status in [403, 429] {
@@ -270,7 +270,7 @@ async fn only_a_refusal_with_no_remaining_api_calls_is_treated_as_the_rate_limit
     }
 }
 
-// [HLP-015]
+// [HLP-019]
 #[tokio::test]
 async fn other_refusals_and_failures_fail_the_check() {
     // 利用回数が残っているのに断られた
@@ -314,7 +314,7 @@ fn emits_the_rate_limit_warning_when_asked() {
 }
 
 /// 警告は、`--nocapture` のない通常の `cargo test` でも、成功したテストから実行記録に出る
-// [HLP-015]
+// [HLP-019]
 #[test]
 fn the_rate_limit_warning_reaches_the_actions_log_without_nocapture() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
