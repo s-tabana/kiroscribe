@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::browser::sync::{Batch, BrowserSync};
 use super::browser::{history::COPY_DIR, BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use super::extract::{extract_within, Extracted};
+use super::first_failure::FirstFailure;
 use super::store::{
     erase_marker, index_files, inherit_suspension, is_search_suspended, remove_index_files,
     resume_search, search_during_rebuild, stamp_of_file, stop_search, suspend_search, Binding, Hit,
@@ -573,9 +574,9 @@ impl Worker {
             debug_log: None,
             browser: None,
             browser_retry_at: None,
-            browser_write_failed: false,
-            note_write_failed: false,
-            failed_note_writes: BTreeSet::new(),
+            open_failures: FirstFailure::default(),
+            page_write_failures: FirstFailure::default(),
+            note_write_failures: FirstFailure::default(),
             index_path,
         }
     }
@@ -1125,6 +1126,9 @@ fn remove_suspension(path: &Path) -> bool {
     }
 }
 
+/// ブラウザの資料の書き込みの単位（プロファイルと、履歴かブックマーク。None は選択から外した行の削除）。
+type PageKey = Option<(String, PageKind)>;
+
 struct Worker {
     index_path: PathBuf,
     limits: Limits,
@@ -1208,12 +1212,12 @@ struct Worker {
     browser: Option<Arc<BrowserSync>>,
     /// 読み直した内容を索引に反映できず、あとで反映する（反映を試みた時刻）
     browser_retry_at: Option<Instant>,
-    /// 反映の失敗を記録した（反映できるまで、記録を繰り返さない）
-    browser_write_failed: bool,
-    /// ノートの索引の書き込みの失敗を記録した（書き込みに成功するまで、記録を繰り返さない）
-    note_write_failed: bool,
-    /// 書き込みに失敗し、まだ書き込めていないノート（None はノートの索引の消去）
-    failed_note_writes: BTreeSet<Option<String>>,
+    /// 索引を開けない失敗の記録
+    open_failures: FirstFailure<()>,
+    /// ブラウザの資料の書き込みの失敗の記録
+    page_write_failures: FirstFailure<PageKey>,
+    /// 過去のノートの書き込みの失敗の記録（None はノートの索引の消去）
+    note_write_failures: FirstFailure<Option<String>>,
 }
 
 /// 探すフォルダの行を、どの実体から読むかの記録（足したときの実体と、開いたフォルダの識別子）。
@@ -1711,10 +1715,21 @@ impl Worker {
             // 開くと、索引のファイルができる・前の中身が見える。消し終えたとはいえなくなる
             self.erasure = Erasure::Unknown;
             match SearchIndex::open(&self.index_path) {
-                Ok(index) => self.index = Some(index),
+                Ok(index) => {
+                    self.open_failures.succeeded(&());
+                    self.index = Some(index);
+                }
                 Err(err) => {
                     // 壊れていない索引は消さずに、あとで開き直す（[`SearchIndex::open`]）
                     eprintln!("資料の索引を開けません（あとで開き直します）: {err}");
+                    // 記録先を受け取る前の失敗は、記録したことにしない
+                    if let Some(log) = &self.debug_log {
+                        if self.open_failures.failed(()) {
+                            log.record(LogEvent::IndexOpenFailed {
+                                diagnostic: err.diagnostic(),
+                            });
+                        }
+                    }
                     self.reopen_pending = true;
                     self.last_reopen = Instant::now();
                 }
@@ -1880,7 +1895,7 @@ impl Worker {
         self.note_retry.clear();
         self.note_queue.clear();
         self.note_queue_paused = false;
-        self.failed_note_writes.clear();
+        self.note_write_failures.retain(|_| false);
         self.queue_generation = 0;
         self.list_pending = None;
         let mut shared = self.shared.lock().unwrap();
@@ -1959,28 +1974,24 @@ impl Worker {
             self.log_note_write_failure(op, note_id, diagnostic);
             return false;
         }
-        match note_id {
-            Some(id) => {
-                self.failed_note_writes.remove(&Some(id.to_string()));
-            }
-            None => self.failed_note_writes.clear(),
+        if note_id.is_none() {
+            self.note_write_failures.retain(|_| false);
         }
-        self.note_write_failed = false;
+        self.note_write_failures
+            .succeeded(&note_id.map(str::to_string));
         true
     }
 
-    /// 最初の失敗だけを記録し、書き込みに成功するまで繰り返さない。書き込めていないノートの再試行は、
-    /// ほかの書き込みに成功した後も記録しない。
+    /// 最初の失敗だけを記録する（[`FirstFailure`]）。
     fn log_note_write_failure(
         &mut self,
         op: IndexFileOp,
         note_id: Option<&str>,
         diagnostic: ErrorDiagnostic,
     ) {
-        if !self.failed_note_writes.insert(note_id.map(str::to_string)) || self.note_write_failed {
+        if !self.note_write_failures.failed(note_id.map(str::to_string)) {
             return;
         }
-        self.note_write_failed = true;
         if let Some(log) = &self.debug_log {
             log.record(LogEvent::IndexFileWriteFailed {
                 op,
@@ -2225,6 +2236,7 @@ impl Worker {
         if self.erasure == Erasure::Erased {
             self.reopen_pending = false;
             self.notes_erased();
+            self.page_write_failures.retain(|_| false);
             self.shared.lock().unwrap().hidden_folders.clear();
         }
     }
@@ -2294,6 +2306,7 @@ impl Worker {
         if reset {
             self.reopen_pending = false;
             self.notes_erased();
+            self.page_write_failures.retain(|_| false);
             {
                 let mut shared = self.shared.lock().unwrap();
                 shared.hidden_folders.clear();
@@ -2343,10 +2356,14 @@ impl Worker {
             let keys: Vec<String> = profiles.iter().map(ProfileRef::key).collect();
             // 読むプロファイルがなく、索引もまだなければ、消す行はない
             let empty = keys.is_empty() && self.index.is_none() && !self.index_path.exists();
-            if !empty && !self.write_pages(IndexFileOp::Remove, |index| index.retain_pages(&keys)) {
+            if !empty
+                && !self.write_pages(IndexFileOp::Remove, None, |index| index.retain_pages(&keys))
+            {
                 browser.prune_again();
                 return;
             }
+            self.page_write_failures
+                .retain(|page| page.as_ref().is_some_and(|(key, _)| keys.contains(key)));
         }
         while let Some(batch) = browser.take_batch() {
             if !self.write_batch(&batch) {
@@ -2403,7 +2420,8 @@ impl Worker {
                 let Some(pages) = pages else {
                     continue;
                 };
-                if !self.write_pages(IndexFileOp::Upsert, |index| {
+                let page = Some((profile.clone(), kind));
+                if !self.write_pages(IndexFileOp::Upsert, page, |index| {
                     index.replace_pages(&profile, kind, pages)
                 }) {
                     return false;
@@ -2417,6 +2435,7 @@ impl Worker {
     fn write_pages(
         &mut self,
         op: IndexFileOp,
+        page: PageKey,
         write: impl FnOnce(&SearchIndex) -> crate::error::Result<()>,
     ) -> bool {
         let Some(index) = self.open_index() else {
@@ -2425,12 +2444,12 @@ impl Worker {
         };
         match write(index) {
             Ok(()) => {
-                self.browser_write_failed = false;
+                self.page_write_failures.succeeded(&page);
                 true
             }
             Err(err) => {
                 eprintln!("ブラウザの資料を索引に反映できません（あとで反映します）: {err}");
-                if !std::mem::replace(&mut self.browser_write_failed, true) {
+                if self.page_write_failures.failed(page) {
                     if let Some(log) = &self.debug_log {
                         log.record(LogEvent::IndexFileWriteFailed {
                             op,
@@ -3831,6 +3850,7 @@ mod tests {
     mod browser_apply;
     mod changes;
     mod note_log;
+    mod open_log;
     mod recovery;
 
     const INDEX_WAIT: Duration = Duration::from_secs(20);

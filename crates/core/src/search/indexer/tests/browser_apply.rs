@@ -196,3 +196,95 @@ fn a_write_failure_is_logged_once_until_a_write_succeeds() {
     fail(&mut applying);
     assert_eq!(logged(), 2);
 }
+
+/// 書き込めない種類があるプロファイルを読み、反映の 1 回目で、ブックマークの書き込みだけを失敗させる。
+struct Failing {
+    applying: Applying,
+    log: DebugLog,
+}
+
+impl Failing {
+    fn new() -> Self {
+        let mut applying = Applying::new();
+        applying.read();
+        let log = DebugLog::open(applying.dir.path().join("logs")).unwrap();
+        applying.worker.debug_log = Some(log.clone());
+        applying.worker.intervals.purge_retry = Duration::ZERO;
+        Self { applying, log }
+    }
+
+    /// 反映の `call` 回目の書き込みだけを失敗させる。
+    #[track_caller]
+    fn fail(&mut self, call: usize, site: &str) {
+        let plan = Plan::new(Fault::Full, call, 1).run(|| self.applying.worker.apply_browser());
+        assert_eq!(plan.failed, [site]);
+    }
+
+    fn logged(&self) -> usize {
+        self.log.files().first().map_or(0, |file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .matches("\"companion.index.write_failed\"")
+                .count()
+        })
+    }
+}
+
+/// 手前の書き込みに成功しても、失敗し続ける種類は、繰り返して書かない。
+// [IDX-127][LOG-077]
+#[test]
+fn a_failing_page_kind_is_not_logged_again_after_other_writes() {
+    let mut failing = Failing::new();
+    // 1 回目は、行を選択に合わせて消す・履歴・ブックマークの順に書く。
+    failing.fail(3, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+    for _ in 0..3 {
+        // 2 回目からは、履歴・ブックマークの順に書く。
+        failing.fail(2, "replace_pages");
+    }
+    assert_eq!(failing.logged(), 1);
+    failing.applying.assert_applied();
+}
+
+/// 失敗していた種類を書き込めたあとに、別の種類がはじめて失敗したときは、書く。
+// [IDX-127]
+#[test]
+fn another_page_kind_that_starts_failing_is_logged() {
+    let mut failing = Failing::new();
+    failing.fail(2, "replace_pages");
+    assert_eq!(failing.logged(), 1);
+    failing.fail(2, "replace_pages");
+    assert_eq!(failing.logged(), 2);
+}
+
+/// 選択を外して行を消したプロファイルは、選び直して失敗すると、新しい失敗として書く。
+// [IDX-131]
+#[test]
+fn removing_a_profile_forgets_its_failures() {
+    let mut failing = Failing::new();
+    failing.fail(3, "replace_pages");
+    failing.applying.browser.select(Vec::new());
+    failing.applying.worker.apply_browser();
+    assert!(!failing.applying.browser.has_pending());
+    failing.applying.read();
+    failing.fail(3, "replace_pages");
+    assert_eq!(failing.logged(), 2);
+}
+
+/// 索引ごと消したあと（作り直し・相棒のオフ）は、失敗していた種類の失敗も、新しい失敗として扱う。
+// [IDX-131]
+#[test]
+fn erasing_the_index_forgets_the_page_failures() {
+    let erasures: [fn(&mut Worker); 2] = [
+        |worker| assert!(worker.reset_index()),
+        |worker| worker.purge(),
+    ];
+    for erase in erasures {
+        let mut failing = Failing::new();
+        failing.fail(3, "replace_pages");
+        erase(&mut failing.applying.worker);
+        // 反映していない結果を、履歴・ブックマークの順に書く。
+        failing.fail(2, "replace_pages");
+        assert_eq!(failing.logged(), 2);
+    }
+}

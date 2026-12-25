@@ -1312,6 +1312,7 @@ log_event_names!(
     CompanionFinished,
     CompanionFailed,
     IndexFileWriteFailed,
+    IndexOpenFailed,
     BrowserReadStarted,
     BrowserReadFinished,
     CompanionSuggested,
@@ -1748,6 +1749,7 @@ proptest! {
                 source: Some(IndexSource::Note),
                 diagnostic: diag.clone(),
             },
+            LogEvent::IndexOpenFailed { diagnostic: diag },
             LogEvent::BrowserReadStarted { profiles: 2 },
             LogEvent::BrowserReadFinished {
                 history: 120,
