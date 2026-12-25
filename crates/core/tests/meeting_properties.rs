@@ -843,7 +843,7 @@ proptest! {
             }
         }
 
-        // Slack の録音セッションが Active であることだけでは、Slack ハドルの候補を作らない（MTG-050・MTG-133）。
+        // Slack の録音セッションが Active であることだけでは、Slack ハドルの候補を作らない（MTG-223・MTG-133）。
         let slack_capture_only_obs = Observation {
             capture: Some(CaptureSignal {
                 opened: true,
@@ -1216,7 +1216,7 @@ proptest! {
 enum SlackStartTiming {
     /// 参加の行より 60 秒前に起動（通常の参加中シナリオ）。
     BeforeJoin,
-    /// 直近の huddleState の行と同じ時刻に起動（MTG-050「起動時刻以前」の境界）。
+    /// 直近の huddleState の行と同じ時刻に起動（MTG-215「起動時刻以前」の境界）。
     AtLastHuddleState,
     /// 参加の行より後に起動（Slack 再起動後の古い参加行）。
     AfterJoin,
@@ -1363,7 +1363,7 @@ fn arb_slack_actions() -> impl Strategy<Value = Vec<SlackLogAction>> {
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
 
-/// MTG-050 の退出の行の扱いを決めるための、テスト側の参加中の履歴。
+/// MTG-220・MTG-224 の退出の行の扱いを決めるための、テスト側の参加中の履歴。
 struct SpecParticipation {
     /// 参加中が続き始めた調査の時刻。
     since_ms: Option<i64>,
@@ -1394,7 +1394,7 @@ impl SpecParticipation {
         self.unread_leave = false;
     }
 
-    /// ログを読んだ調査。MTG-050: `huddleState` が未取得で、参加中が 4 秒続いていた場合に限り、
+    /// ログを読んだ調査。MTG-224: `huddleState` が未取得で、参加中が 4 秒続いていた場合に限り、
     /// 退出の行の後も、録音セッションが Active の間は候補を残す。
     /// 状態を取得できた場合、録音セッションが Active でない場合、Slack が終了した場合は残さない。
     fn read(&mut self, state_unknown: bool, capture_active: bool, running: bool) {
@@ -1417,7 +1417,7 @@ impl SpecParticipation {
     }
 }
 
-/// MTG-050: 参加中かどうか。参加の行より前から slack.exe が動いていない場合は参加中にしない。
+/// MTG-214〜MTG-222: 参加中かどうか。参加の行より前から slack.exe が動いていない場合は参加中にしない。
 /// 参加の行は `huddleState` が `STARTED`、未取得なら録音セッションが Active の場合、
 /// 退出の行は両方がそろう場合に参加中とする。
 fn spec_in_huddle(
@@ -1451,7 +1451,7 @@ proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0105))]
 
     // [MTG-214][MTG-215][MTG-217][MTG-218][MTG-219][MTG-220][MTG-222][MTG-224][MTG-228][MTG-239][MTG-053][MTG-095][MTG-096][MTG-117][MTG-120]
-    // 仕様: docs/spec/mtg.md MTG-050・MTG-095・MTG-096・MTG-117・MTG-120・MTG-053（Slack ログの判定・ローテーション再起動・マイク切替・機密除去）
+    // 仕様: docs/spec/mtg.md MTG-214〜MTG-228・MTG-239・MTG-095・MTG-096・MTG-117・MTG-120・MTG-053（Slack ログの判定・ローテーション再起動・マイク切替・機密除去）
     #[test]
     fn slack_watcher_huddle_rotation_fallback_and_privacy(
         actions in arb_slack_actions(),
@@ -1606,7 +1606,7 @@ proptest! {
                     );
                     let view = &update.view;
 
-                    // MTG-050: 別の場所の Slack だけが再起動しても判定は同じ。
+                    // MTG-239: 別の場所の Slack だけが再起動しても判定は同じ。
                     other_started_ms = now_ms;
                     let other_restarted = watcher.poll_with_processes(
                         now_ms, false, &both_installs(started_ms, other_started_ms), slack_capture_active,
@@ -1620,7 +1620,7 @@ proptest! {
                     prop_assert!(!debug_text.contains(SYNTH_CHANNEL_ID), "{debug_text}");
                     prop_assert!(!debug_text.contains(SYNTH_SECRET_TEXT), "{debug_text}");
 
-                    // MTG-050: huddleState の時刻が起動時刻以前（同時刻を含む）なら未取得とする。
+                    // MTG-215: huddleState の時刻が起動時刻以前（同時刻を含む）なら未取得とする。
                     let effective_huddle_state = match (last_huddle_state, started_ms) {
                         (Some((state, state_at)), Some(started)) if started < state_at => {
                             Some(state)
@@ -1629,7 +1629,7 @@ proptest! {
                     };
                     prop_assert_eq!(view.huddle_state.as_deref(), effective_huddle_state);
 
-                    // MTG-050: 参加の行が無い、または参加より前から動く slack.exe が無ければ参加中にしない。
+                    // MTG-214: 参加の行が無い、または参加より前から動く slack.exe が無ければ参加中にしない。
                     let running_before = last_join_ms
                         .is_some_and(|join_ms| started_ms.is_some_and(|s| s < join_ms));
                     participation.read(
@@ -1637,7 +1637,7 @@ proptest! {
                         slack_capture_active,
                         running_before,
                     );
-                    // MTG-050: 退出の行の後も候補を残す間は、参加の行と同じに判定する。
+                    // MTG-224: 退出の行の後も候補を残す間は、参加の行と同じに判定する。
                     let shown_room = if participation.retained {
                         Some(SlackLineKind::Join)
                     } else {
@@ -1683,7 +1683,7 @@ proptest! {
             }
         }
 
-        // 最終状態を同期してから、再起動（新しい SlackWatcher）した場合と比べる（MTG-050・MTG-096）。
+        // 最終状態を同期してから、再起動（新しい SlackWatcher）した場合と比べる（MTG-228・MTG-096）。
         let processes = both_installs(last_poll_started, other_started_ms);
         let final_update = watcher.poll_with_processes(now_ms, false, &processes, last_poll_capture);
         let mut restarted = SlackWatcher::with_roots(local, roaming);
@@ -1696,10 +1696,10 @@ proptest! {
         let running_before = last_join_ms
             .is_some_and(|join_ms| last_poll_started.is_some_and(|s| s < join_ms));
         participation.read(final_state.is_none(), last_poll_capture, running_before);
-        // MTG-050: 起動し直した場合は、最後の行が退出なら候補を残さない。
+        // MTG-228: 起動し直した場合は、最後の行が退出なら候補を残さない。
         let expected_restarted =
             spec_in_huddle(last_room, final_state, running_before, last_poll_capture);
-        // MTG-050: 読み続けた場合は、退出の行の後も候補を残すことがある。
+        // MTG-224: 読み続けた場合は、退出の行の後も候補を残すことがある。
         let expected_live = participation.retained || expected_restarted;
         prop_assert_eq!(
             final_update.view.in_huddle_with_capture(last_poll_capture),
