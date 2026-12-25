@@ -1542,7 +1542,7 @@ mod tests {
     /// 録音セッションの名前・状態・件数・時刻は、ログのファイルと提出の zip の両方に残る。
     /// 会議の検出の記録に書いた Start と Stop も、zip に残る。
     /// 利用者の名前を含むパスや未知のアプリ名は残らない。
-    // [LOG-029][LOG-034][LOG-035][LOG-036][LOG-037][LOG-060][LOG-073][MTG-059]
+    // [LOG-029][LOG-034][LOG-035][LOG-036][LOG-037][LOG-060][LOG-073][MTG-172]
     #[test]
     fn mic_diagnostics_survive_the_log_file_and_the_bundle() {
         use std::io::{Cursor, Read};
@@ -2033,7 +2033,7 @@ mod tests {
         assert!(!written.contains("os error"), "{written}");
     }
 
-    // [TRY-004][LOG-059][LOG-060]
+    // [LOG-059][LOG-060]
     #[test]
     fn tray_save_failure_logs_one_line_without_the_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2464,7 +2464,7 @@ mod tests {
         assert!((before..=after).contains(&written), "{written}");
     }
 
-    // [SEC-014][LOG-062]
+    // [LOG-062]
     #[test]
     fn sanitize_text_and_os_description_are_idempotent_at_truncation_boundary() {
         let raw_text = format!("{}sk- end", " ".repeat(MAX_TEXT_CHARS - 3));

@@ -202,7 +202,7 @@ test("[MTG-012][MTG-019] 設定の「会議の自動検出」がオフのとき�
   await session.$(`${sel.noteItems} [aria-label="録音中"]`);
 });
 
-test("[MTG-010] 会議が終わってすぐ別のアプリの会議が始まったら、前の録音を止めて、新しいノートで録音を始める", async (ctx) => {
+test("[MTG-069] 会議が終わってすぐ別のアプリの会議が始まったら、前の録音を止めて、新しいノートで録音を始める", async (ctx) => {
   const session = await ctx.launch();
   ctx.work.setMeeting("googleMeet");
   await ctx.app.popup();
@@ -304,7 +304,7 @@ test(
 );
 
 test(
-  "[MTG-058][MTG-059][LOG-011] 設定の［デバッグ用のログを保存…］で、ログ・会議の検出の記録・環境の情報を zip で保存できる",
+  "[MTG-059][MTG-161][LOG-011] 設定の［デバッグ用のログを保存…］で、ログ・会議の検出の記録・環境の情報を zip で保存できる",
   { config: { realMeetingDetection: true } },
   async (ctx) => {
     const session = await ctx.launch();

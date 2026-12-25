@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiroscribe_core::companion::ai::JUDGE_MAX_TOKENS;
+use kiroscribe_core::meetings::{MeetingApp, MeetingEvent};
 use kiroscribe_core::search::browser::{BrowserKind, BrowserRoots, ProfileRef};
 use kiroscribe_core::search::Indexer;
 use kiroscribe_core::secrets::Provider;
@@ -101,7 +102,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-012][LOG-069][LOG-074][LOG-079][CMP-058]
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-075][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-012][LOG-069][LOG-074][LOG-079][CMP-058]
 #[test]
 fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let h = Harness::new();
@@ -227,7 +228,7 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     }
 }
 
-// [CMP-001][CMP-002][CMP-038][SET-005][LOG-074]
+// [CMP-001][CMP-002][CMP-038][SET-005][LOG-074][CMP-076]
 #[test]
 fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_change() {
     let h = Harness::without_keys();
@@ -434,7 +435,7 @@ fn hold_note_search(indexer: &Indexer, terms: &[String]) -> (mpsc::Sender<()>, J
     (release_search, search)
 }
 
-// [IDX-008]
+// [IDX-089]
 #[test]
 fn enabling_companion_notifies_the_index_status_at_acceptance() {
     let h = Harness::without_keys();
@@ -467,7 +468,7 @@ fn enabling_companion_notifies_the_index_status_at_acceptance() {
     }
 }
 
-// [CMP-038][IDX-008]
+// [CMP-078][IDX-087]
 #[test]
 fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
     const TEXT: &str = "索引の検索中に届いた発言です。";
@@ -525,7 +526,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     );
 }
 
-// [TRY-004]
+// [TRY-022]
 #[test]
 fn tray_click_during_search_wait_is_saved_before_quit() {
     use crate::background::{on_tray_menu, prepare_quit};
@@ -573,7 +574,7 @@ fn tray_click_during_search_wait_is_saved_before_quit() {
     search.join().unwrap();
 }
 
-// [CMP-038][SET-005][IDX-008]
+// [CMP-078][SET-005]
 #[test]
 fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
     let h = Harness::new();
@@ -783,7 +784,7 @@ fn companion_bounds_concurrent_searches_and_counts_time_spent_waiting() {
     assert_eq!(view(&h, &note)["results"], json!([]));
 }
 
-// [CMP-008][CMP-010][LOG-074]
+// [CMP-008][CMP-010][LOG-074][CMP-060]
 #[test]
 fn companion_stops_new_calls_after_the_hundredth_judgement() {
     let h = Harness::new();
@@ -833,7 +834,109 @@ fn companion_stops_new_calls_after_the_hundredth_judgement() {
     );
 }
 
-// [CMP-046][CMP-050][CMP-052][CMP-053][LOG-075][LOG-076][LOG-079]
+/// 一時的な失敗のあとの再試行は、同じ 1 回に数える。100 回目の判定で上限に達したら、候補があっても選択を始めず、
+/// そのバッジを「見つかりませんでした」にする。
+// [CMP-010][CMP-061]
+#[test]
+fn a_retried_judgement_counts_once_and_no_selection_starts_after_the_limit() {
+    let h = Harness::new();
+    let (_dir, _file) = folder(&h);
+    let note = h.note("再試行と上限", "");
+    let n = AtomicUsize::new(0);
+    h.fixture
+        .api
+        .companion_reply(move |_| match n.fetch_add(1, Ordering::Relaxed) {
+            0 => ResponseTemplate::new(529),
+            100 => judgement("経費精算の手順"),
+            _ => companion_response(json!({ "requested": false })),
+        });
+    h.ok("start_recording", json!({ "noteId": note }));
+    for i in 0..99 {
+        utter(&h, Speaker::Me, &format!("手順の資料 {i} はどこですか？"));
+    }
+    wait_until("99 件の判定結果", || {
+        (h.debug_log_events("companion.finished").len() == 99).then_some(())
+    });
+    assert_eq!(judgements(&h), 100, "再試行を含む要求の数");
+    assert_eq!(view(&h, &note)["live"]["status"], "listening");
+
+    utter(&h, Speaker::Me, REQUEST);
+    let missed = wait_badge(&h, &note, "notFound");
+    assert_eq!(missed["target"], "経費精算の手順");
+    assert_eq!(view(&h, &note)["live"]["status"], "limit");
+    assert_eq!((judgements(&h), selections(&h)), (101, 0));
+    h.ok("stop_recording", json!({}));
+}
+
+/// 会議の検出で自動で始めた録音でも、相棒のウィンドウを帯で表示し、会議のポップアップを閉じても残す。
+// [CMP-046][CMP-048]
+#[test]
+fn companion_window_opens_for_automatic_recording_and_stays_after_the_popup_is_closed() {
+    let h = Harness::new();
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    assert_eq!(h.recording_state(), "recording");
+    let opened = h.ok("get_companion_window_state", json!({}));
+    assert_eq!(opened["mode"], "pill");
+
+    h.close_recording_popup();
+    assert!(h
+        .app
+        .get_webview_window(crate::background::POPUP_LABEL)
+        .is_none());
+    assert_eq!(h.ok("get_companion_window_state", json!({})), opened);
+    assert!(h
+        .app
+        .get_webview_window(crate::companion::COMPANION_LABEL)
+        .is_some());
+    h.ok("stop_recording", json!({}));
+}
+
+/// 相棒のウィンドウの「ノートを開く」と「詳細」は、メインウィンドウを表示し、会議のポップアップと相棒のウィンドウを閉じない。
+// [CMP-094][CMP-095]
+#[test]
+fn opening_the_main_window_from_the_companion_keeps_the_popup_and_the_companion_window() {
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.save_settings(|settings| settings.companion = true);
+    h.note("交通費の規程", "交通費の上限は 5000 円。");
+    let index = &h.app.state::<CompanionState>().indexer;
+    wait_until("過去ノートの索引", || {
+        (!index.search(&["交通費".into()], None, 1).1.is_empty()).then_some(())
+    });
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            companion_response(json!({
+                "requested": true, "target": "交通費の上限", "terms": ["交通費", "上限", "規程"], "period": "なし"
+            }))
+        } else {
+            companion_response(json!({ "choice": 1, "passage": "交通費の上限は 5000 円。", "clues": ["交通費"] }))
+        }
+    });
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    let status = h.ok("get_recording_status", json!({}));
+    let note = status["noteId"].as_str().unwrap();
+    utter(&h, Speaker::Me, "交通費の上限の資料はどこですか？");
+    let segment = wait_badge(&h, note, "found")["result"]["segmentId"].clone();
+
+    for (command, event) in [
+        ("open_companion_note_in_main", "open-note"),
+        ("open_companion_detail", "open-companion-detail"),
+    ] {
+        h.clear_events();
+        h.ok(command, json!({ "noteId": note, "segmentId": segment }));
+        assert_eq!(h.events("main-shown"), [Value::Null], "{command}");
+        assert_eq!(h.events(event).len(), 1, "{command}");
+        for label in [
+            crate::background::POPUP_LABEL,
+            crate::companion::COMPANION_LABEL,
+        ] {
+            assert!(h.app.get_webview_window(label).is_some(), "{label}");
+        }
+    }
+    h.ok("stop_recording", json!({}));
+}
+
+// [CMP-046][CMP-094][CMP-095][CMP-052][CMP-098][CMP-053][LOG-075][LOG-076][LOG-079]
 #[test]
 fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_without_content() {
     let h = Harness::new();
@@ -870,6 +973,13 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
         .app
         .get_webview_window(crate::companion::COMPANION_LABEL)
         .is_some());
+    // 本体のコマンドは、標準機能とプラグインの権限が少ない相棒のウィンドウからも呼べる
+    let from_companion = h.ok_from(
+        crate::companion::COMPANION_LABEL,
+        "get_companion_window_state",
+        json!({}),
+    );
+    assert_eq!(from_companion["mode"], "pill");
 
     // 1 件目が見つかり自動展開する
     h.fixture.api.companion_reply(|body| {
@@ -1050,7 +1160,7 @@ fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     );
 }
 
-// [CMP-046][CMP-052][LOG-075]
+// [CMP-046][CMP-052][LOG-075][REC-032]
 #[test]
 fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error(
 ) {
@@ -1199,7 +1309,7 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     );
 }
 
-// [CMP-010][CMP-046][CMP-048][CMP-049][LOG-075]
+// [CMP-010][CMP-060][CMP-083][CMP-092][LOG-075]
 #[test]
 fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_searches() {
     let h = Harness::new();
@@ -1379,7 +1489,7 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
 
 /// 「設定を保存」でプロファイルを選んだ時点・録音を始めた時点・「索引を作り直す」で読み直し、オフにすると探さない。
 /// ブックマークは、作業フォルダの中の架空のプロファイルから読む。
-// [IDX-023][IDX-030]
+// [IDX-023][IDX-080][IDX-030][IDX-102]
 #[test]
 fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     let h = Harness::new();
@@ -1440,9 +1550,88 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     assert!(!indexer.has_page("https://rebuilt.example/"));
 }
 
+/// 捨てるときに、ファイルとフォルダを消す。
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+    }
+}
+
+/// 画面は、ブラウザの欄のチェックを入れるとプロファイルの一覧を取得する。この時点では履歴とブックマークを読まず、
+/// 設定を保存した時点から読む。読み直しを始めたことは、デバッグ用のログで確かめる。
+// [IDX-080]
+#[test]
+fn listing_browser_profiles_reads_nothing_until_the_settings_are_saved() {
+    const BEFORE: &str = "https://before-save.example/";
+    const AFTER: &str = "https://after-save.example/";
+    let h = Harness::new();
+    let user_data = BrowserRoots::from_local_app_data(&h.fixture.file("browser"))
+        .chrome
+        .unwrap();
+    let profile = user_data.join("IpcToggle");
+    std::fs::create_dir_all(&profile).unwrap();
+    // ブラウザの置き場所はテストで共有するので、失敗したときも消す。
+    let _files = RemoveOnDrop(vec![profile.clone(), user_data.join("Local State")]);
+    std::fs::write(
+        user_data.join("Local State"),
+        json!({ "profile": { "info_cache": { "IpcToggle": { "name": "架空の仕事用" } } } })
+            .to_string(),
+    )
+    .unwrap();
+    let write = |url: &str| {
+        std::fs::write(
+            profile.join("Bookmarks"),
+            json!({ "version": 1, "roots": { "other": { "type": "folder", "name": "other", "children": [
+                { "type": "url", "name": "架空の経費のページ", "url": url }
+            ] } } })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write(BEFORE);
+    h.save_settings(|settings| settings.companion = false);
+    // 以前に選んだプロファイルが残っていて、ブラウザの欄だけがオフの状態
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_browser = false;
+        settings.browser_profiles = vec![ProfileRef {
+            browser: BrowserKind::Chrome,
+            dir: "IpcToggle".into(),
+        }];
+    });
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+
+    let listed = h.ok("get_browser_profiles", json!({}));
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|browser| browser["profiles"].as_array().unwrap())
+        .any(|profile| profile["dir"] == "IpcToggle"));
+    assert!(h.debug_log_events("companion.browser.started").is_empty());
+    assert!(!indexer.has_page(BEFORE));
+
+    // 一覧の取得で読み直していると、保存しても同じ選択は読み直さず、書き換えた後のページは索引に入らない
+    write(AFTER);
+    h.save_settings(|settings| settings.companion_browser = true);
+    wait_until("保存した後の読み直し", || {
+        indexer.has_page(AFTER).then_some(())
+    });
+    assert!(!indexer.has_page(BEFORE));
+    assert_eq!(h.debug_log_events("companion.browser.started").len(), 1);
+}
+
 /// ブックマークのページは、答えの資料になり、索引にあるあいだだけ既定のブラウザで開ける。
 /// AI には、クエリを除いた URL を送る。
-// [CMP-031][CMP-043][IDX-024][IDX-026]
+// [CMP-031][CMP-079][IDX-024][IDX-026][IDX-086]
 #[test]
 fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     const URL: &str = "http://wiki.example.com/expense?id=EXAMPLE";
@@ -1547,7 +1736,7 @@ fn ai_work_does_not_wait_for_a_pending_model_list() {
 }
 
 /// 一覧にあるモデルの項目に合わせて、相棒の要求を送る。
-// [SET-022][CMP-015]
+// [SET-022][CMP-068]
 #[test]
 fn companion_requests_follow_the_saved_model_list() {
     const MODEL: &str = "claude-new-9";

@@ -46,7 +46,7 @@ pub const EVENT_NOTE_CREATED: &str = "note-created";
 pub const EVENT_NOTE_DELETED: &str = "note-deleted";
 pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// 録音前の確認（POP-016）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
+/// 録音前の確認（POP-024）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
 pub(crate) const CONFIRM_TIMEOUT_MS: i64 = 60_000;
 
 /// いま続いている会議（開始を確定してから、終了を確定するまで）。
@@ -1527,7 +1527,7 @@ async fn on_started(
             }
             return;
         }
-        // 保留した仕上げが終わったあとに別の録音が始まっていたときは、見送る（MTG-013・MTG-019）
+        // 保留した仕上げが終わったあとに別の録音が始まっていたときは、見送る（MTG-013・MTG-076）
         RecordingActivity::Finishing { .. } if expected_idle_generation.is_some() => {
             log_skipped(app, meeting, AutoRecordSkipReason::AlreadyRecording, None);
             if let Some(request_id) = withdrawn_confirm {
@@ -1544,7 +1544,7 @@ async fn on_started(
             }
             return;
         }
-        // 停止後の仕上げ中は、仕上げが終わってから開始の判定をやり直す（MTG-010・MTG-013）
+        // 停止後の仕上げ中は、仕上げが終わってから開始の判定をやり直す（MTG-069・MTG-013）
         RecordingActivity::Finishing {
             generation,
             allows_deferred_start: true,
@@ -1914,6 +1914,44 @@ mod tests {
                 last_stop: Some(134_402_100_000_000_000),
             }],
         }
+    }
+
+    /// マイクの許可の値は、ログに書くだけで、判定と理由には使わない。
+    // [SEC-018]
+    #[test]
+    fn mic_consent_is_recorded_without_changing_the_judgement() {
+        use kiroscribe_core::mic_store::ConsentToken;
+
+        let observation = observation();
+        let store = store();
+        let tracker = MeetingTracker::default();
+        let fields = |token: ConsentToken| {
+            let consent = MicConsent {
+                hkcu: token,
+                hkcu_non_packaged: token,
+                hklm: token,
+                hklm_non_packaged: token,
+            };
+            let check = Check {
+                observation: &observation,
+                store: Some(&store),
+                own_exe: None,
+                tracker: &tracker,
+                verbose: false,
+                consent: Some(&consent),
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            };
+            let mut fields = check_fields(&check, None);
+            let written = fields.as_object_mut().unwrap().remove("micConsent");
+            (fields, written.unwrap()["hkcu"].clone())
+        };
+        let (allowed, allow) = fields(ConsentToken::Allow);
+        let (denied, deny) = fields(ConsentToken::Deny);
+        assert_eq!((allow, deny), (json!("Allow"), json!("Deny")));
+        assert_eq!(allowed["verdict"], "noMeetingTab");
+        assert_eq!(allowed, denied);
     }
 
     /// ログに書く判定の様子: マイクを使っているアプリの名前、拡張機能の通知、判定と理由、段階、
@@ -2968,7 +3006,7 @@ mod tests {
 
     /// 録音セッション確認の抑止は、20 秒未満の非 Active や時刻の飛び（Active 継続）で維持され、
     /// 20 秒以上の非 Active・自動検出オフ・終了処理で片づく。
-    // [MTG-019]
+    // [MTG-078]
     #[test]
     fn capture_suppression_tracks_grace_timeout_and_cleanup() {
         let mut sup = CaptureSuppression::default();
@@ -3053,7 +3091,7 @@ mod tests {
     /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、
     /// 時計が戻っても確認を出した時点を基準にする。
     /// 60 秒の時間切れによる取り下げは、ポップアップの閉鎖と同じく同じ会議の再確認を抑止する対象に含める。
-    // [POP-016][MTG-011][MTG-019]
+    // [POP-024][POP-029][MTG-074][MTG-078]
     #[test]
     fn pending_start_expires_at_sixty_seconds_and_suppresses_reconfirm() {
         let pending = PendingStart {
@@ -3135,7 +3173,7 @@ mod tests {
         );
     }
 
-    // [MTG-019]
+    // [MTG-078][MTG-080]
     #[test]
     fn rollback_allows_the_next_discord_call() {
         let app = MeetingApp::Discord;
@@ -3155,7 +3193,7 @@ mod tests {
         }
     }
 
-    // [MTG-019]
+    // [MTG-078]
     #[test]
     fn capture_returning_at_the_grace_limit_expires_suppression() {
         let app = MeetingApp::Discord;
@@ -3168,7 +3206,7 @@ mod tests {
         assert!(sup.suppressed_reason(app).is_none());
     }
 
-    // [MTG-019]
+    // [MTG-080]
     #[test]
     fn rollback_keeps_a_declined_call_suppressed() {
         let app = MeetingApp::Discord;

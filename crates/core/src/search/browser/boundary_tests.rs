@@ -9,7 +9,6 @@ use super::{merge_by_url, BrowserKind, PageEntry, ProfileRef, ReadFailure, RETRY
 use crate::search::url::is_display_url;
 
 /// フォルダの名前が 1 つの名前でないプロファイルは、選んでも読む対象にしない。
-// [IDX-029]
 #[test]
 fn profiles_outside_the_user_data_folder_are_not_selected() {
     let dir = tempfile::tempdir().unwrap();
@@ -28,7 +27,7 @@ fn profiles_outside_the_user_data_folder_are_not_selected() {
 }
 
 /// 共有違反とロック違反の番号は、Windows でだけ「書き込み中」にする。
-// [IDX-021][IDX-025]
+// [IDX-070]
 #[test]
 fn file_errors_are_classified_by_platform() {
     use std::io::{Error, ErrorKind};
@@ -49,7 +48,7 @@ fn file_errors_are_classified_by_platform() {
 }
 
 /// 内容がそろわないブックマークは、間をおいて 3 回まで読む。
-// [IDX-021]
+// [IDX-071]
 #[test]
 fn incomplete_bookmarks_are_read_again_after_a_wait() {
     let dir = tempfile::tempdir().unwrap();
@@ -60,7 +59,6 @@ fn incomplete_bookmarks_are_read_again_after_a_wait() {
 }
 
 /// 最後に見た日時が同じ行は、先の行の題名を使う。
-// [IDX-022]
 #[test]
 fn rows_visited_at_the_same_time_keep_the_first_title() {
     let entry = |title: &str, visits| PageEntry {
@@ -88,7 +86,7 @@ fn a_page_url_up_to_the_length_limit_is_opened() {
 }
 
 /// ページと違うホスト名の題名は、値を持つ形だけを URL の形にする。
-// [IDX-024]
+// [IDX-078]
 #[test]
 fn titles_of_another_host_are_url_shaped_only_with_values() {
     let shaped = |title: &str| is_display_url(title, "https://page.example/");

@@ -25,7 +25,7 @@ function openApp(backend: MemoryBackend) {
   return within(screen.getByRole("navigation", { name: "ノート一覧" }));
 }
 
-it.each([false, true])("[NOTE-020][NOTE-004] 起動時に届いた自動録音のノートを先頭に 1 件だけ表示する（応答に含む %s）", async (included) => {
+it.each([false, true])("[NOTE-024][NOTE-004] 起動時に届いた自動録音のノートを先頭に 1 件だけ表示する（応答に含む %s）", async (included) => {
   const backend = createMemoryBackend({ seed: true });
   const old = await backend.listNotes();
   const respond = delayList(backend, true);
@@ -143,7 +143,7 @@ it.each([
 });
 
 it.each(["空の一覧", "最後の削除後", "別のノートを表示中"])(
-  "[NOTE-020] 自動録音が始まったときの選択（%s）", async (mode) => {
+  "[NOTE-024] 自動録音が始まったときの選択（%s）", async (mode) => {
     const backend = createMemoryBackend({ confirm: () => true });
     await backend.setApiKey("openai", "sk-test");
     if (mode !== "空の一覧") backend.simulateMeetingNote("既存の会議");
@@ -164,7 +164,7 @@ it.each(["空の一覧", "最後の削除後", "別のノートを表示中"])(
   },
 );
 
-it("[NOTE-020] 作成の通知を登録する前のノートも登録後に一度だけ表示する", async () => {
+it("[NOTE-024] 作成の通知を登録する前のノートも登録後に一度だけ表示する", async () => {
   const backend = createMemoryBackend();
   let register!: () => void;
   const subscribe = backend.onNoteCreated;
@@ -218,7 +218,7 @@ it.each([0, 1])("[NOTE-004] 自動作成の通知が手動作成の後に届く�
   expect(screen.getByLabelText("タイトル")).toHaveValue("");
 });
 
-it("[NOTE-009][NOTE-007] 議事録より遅い保存の応答を一覧の再取得前後とも反映しない", async () => {
+it("[NOTE-009] 議事録より遅い保存の応答を一覧の再取得前後とも反映しない", async () => {
   const backend = createMemoryBackend({ seed: true });
   const [note] = await backend.listNotes();
   const list = openApp(backend);
@@ -275,7 +275,7 @@ it("[NOTE-020] 相棒の詳細で読み直した一覧を先の応答の後に�
   expect(screen.getByLabelText("タイトル")).toHaveValue("詳細を開いた会議");
 });
 
-it("[NOTE-020][NOTE-009] 重なった両方の取得に作成と題の変更を順に反映する", async () => {
+it("[NOTE-009] 重なった両方の取得に作成と題の変更を順に反映する", async () => {
   const backend = createMemoryBackend({ seed: true });
   const old = await backend.listNotes();
   const first = delayList(backend, true);
@@ -292,7 +292,7 @@ it("[NOTE-020][NOTE-009] 重なった両方の取得に作成と題の変更を�
   }
 });
 
-it("[NOTE-020] 新しい一覧を表示した後に届いた古い失敗は知らせない", async () => {
+it("新しい一覧を表示した後に届いた古い失敗は知らせない", async () => {
   const backend = createMemoryBackend({ seed: true });
   const [note] = await backend.listNotes();
   let fail!: (reason: string) => void;
@@ -304,7 +304,7 @@ it("[NOTE-020] 新しい一覧を表示した後に届いた古い失敗は知�
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("[NOTE-020] 削除の通知の登録前に消えたノートは登録後に一覧と選択から外す", async () => {
+it("削除の通知の登録前に消えたノートは登録後に一覧と選択から外す", async () => {
   const backend = createMemoryBackend({ seed: true });
   const [first, second] = await backend.listNotes();
   let ready: () => void = () => {};
@@ -435,7 +435,7 @@ it("[NOTE-009] 更新日時が同じ保存の応答では一覧を上書きし�
   expect(list.getByText(first.title)).toBeInTheDocument();
 });
 
-it("[NOTE-020] 一覧を閉じた後に作成が完了してもノートを開かない", async () => {
+it("一覧を閉じた後に作成が完了してもノートを開かない", async () => {
   const backend = createMemoryBackend();
   const report = vi.fn();
   const { result, unmount } = renderHook(() => useNoteList(backend, report));
@@ -444,7 +444,7 @@ it("[NOTE-020] 一覧を閉じた後に作成が完了してもノートを開�
   expect(await created).toBeNull();
 });
 
-it("[NOTE-020] 登録後の取得が一度失敗しても、登録前の作成を反映する", async () => {
+it("[NOTE-025] 登録後の取得が一度失敗しても、登録前の作成を反映する", async () => {
   const backend = createMemoryBackend();
   let register!: () => void;
   backend.onNoteCreated = (_, ready) => {
@@ -512,7 +512,7 @@ it("[NOTE-014] 直下のノートも消えていれば、削除確認時の直�
   expect(screen.getByLabelText("タイトル")).toHaveValue(first.title);
 });
 
-it("[NOTE-020] 一覧にあるノートも録音バーから開くと読み直す", async () => {
+it("一覧にあるノートも録音バーから開くと読み直す", async () => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   const [first, other] = await backend.listNotes();
@@ -560,7 +560,7 @@ it("[NOTE-014] 登録前に上から 3 件目が消えたら 4 件目を開く",
   expect(screen.getByLabelText("タイトル")).toHaveValue("次の会議");
 });
 
-it("[NOTE-020] 起動時の取得が先に失敗しても登録後の取得だけで回復する", async () => {
+it("[NOTE-025][NOTE-026] 起動時の取得が先に失敗しても登録後の取得だけで回復する", async () => {
   const backend = createMemoryBackend({ seed: true });
   const notes = await backend.listNotes();
   const fail = delayListFailure(backend);
@@ -574,7 +574,7 @@ it("[NOTE-020] 起動時の取得が先に失敗しても登録後の取得だ�
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("[NOTE-020] 起動時の再試行中は空の案内もエラーも表示しない", async () => {
+it("[NOTE-025][NOTE-026] 起動時の再試行中は空の案内もエラーも表示しない", async () => {
   const backend = createMemoryBackend({ seed: true });
   const notes = await backend.listNotes();
   backend.onNoteDeleted = () => () => {};
@@ -590,7 +590,7 @@ it("[NOTE-020] 起動時の再試行中は空の案内もエラーも表示し�
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("[NOTE-020] 起動時と登録後の取得が失敗したら再試行の失敗だけを知らせる", async () => {
+it("[NOTE-025][NOTE-026] 起動時と登録後の取得が失敗したら再試行の失敗だけを知らせる", async () => {
   const backend = createMemoryBackend();
   const first = delayListFailure(backend);
   const second = delayListFailure(backend);
@@ -609,7 +609,7 @@ it("[NOTE-020] 起動時と登録後の取得が失敗したら再試行の失�
   expect(screen.getByText("最初の会議ノートを作りましょう")).toBeInTheDocument();
 });
 
-it("[NOTE-020] 再試行の失敗後も先に始めた取得を待ち、成功したら知らせを出さない", async () => {
+it("[NOTE-026] 再試行の失敗後も先に始めた取得を待ち、成功したら知らせを出さない", async () => {
   const backend = createMemoryBackend({ seed: true });
   const notes = await backend.listNotes();
   const first = delayList(backend);
@@ -764,7 +764,7 @@ it("[NOTE-014] 再取得中に前後のノートが消えて新しい会議が�
   expect(screen.getByLabelText("タイトル")).toHaveValue(last.title);
 });
 
-it("[NOTE-020] 登録後の再試行中に起動時の空の一覧が届いても案内を出さない", async () => {
+it("[NOTE-026] 登録後の再試行中に起動時の空の一覧が届いても案内を出さない", async () => {
   const backend = createMemoryBackend();
   let register!: () => void;
   backend.onNoteCreated = (_, ready) => {
@@ -786,7 +786,7 @@ it("[NOTE-020] 登録後の再試行中に起動時の空の一覧が届いて�
   expect(screen.getByLabelText("タイトル")).toHaveValue("登録前の会議");
 });
 
-it("[NOTE-020] 登録後の再試行も失敗した後に起動時の取得が失敗したら再試行せずに知らせる", async () => {
+it("[NOTE-025][NOTE-026] 登録後の再試行も失敗した後に起動時の取得が失敗したら再試行せずに知らせる", async () => {
   const backend = createMemoryBackend();
   const initial = delayListFailure(backend);
   const registered = delayListFailure(backend);
@@ -804,7 +804,7 @@ it("[NOTE-020] 登録後の再試行も失敗した後に起動時の取得が�
   expect(screen.getByText("最初の会議ノートを作りましょう")).toBeInTheDocument();
 });
 
-it.each([true, false])("[NOTE-020] 起動時の読み込みが終わるまで一覧に空の案内を出さない（ノートあり %s）", async (seed) => {
+it.each([true, false])("[NOTE-026] 起動時の読み込みが終わるまで一覧に空の案内を出さない（ノートあり %s）", async (seed) => {
   const backend = createMemoryBackend({ seed });
   const notes = await backend.listNotes();
   backend.onNoteDeleted = () => () => {};

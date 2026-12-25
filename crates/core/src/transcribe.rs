@@ -522,7 +522,7 @@ mod tests {
         }
     }
 
-    // [TRN-008][TRN-009][SEC-004]
+    // [TRN-008][TRN-025][TRN-009][SEC-004]
     #[tokio::test]
     async fn sends_multipart_and_returns_text() {
         let server = server_with_probe(ROUTE).await;
@@ -581,7 +581,7 @@ mod tests {
     }
 
     /// gpt-transcribe は言語を `languages[]` で送り、応答の `text` 以外の項目は読まない。
-    // [TRN-008][TRN-009][TRN-010]
+    // [TRN-008][TRN-025][TRN-009][TRN-010]
     #[tokio::test]
     async fn gpt_transcribe_sends_languages_and_reads_text() {
         let server = server_with_probe(ROUTE).await;
@@ -659,6 +659,39 @@ mod tests {
         );
     }
 
+    // [TRN-012]
+    #[test]
+    fn every_fixed_phrase_is_dropped_only_when_it_is_the_whole_result() {
+        let phrases = [
+            "ご視聴ありがとうございました",
+            "ご視聴ありがとうございます",
+            "チャンネル登録よろしくお願いします",
+            "チャンネル登録お願いします",
+            "最後までご視聴いただきありがとうございました",
+            "Thank you for watching",
+            "Thanks for watching",
+        ];
+        assert_eq!(HALLUCINATIONS.len(), phrases.len());
+        for phrase in phrases {
+            for text in [
+                phrase.to_string(),
+                format!(" {phrase}。 "),
+                format!("♪{}！", phrase.to_uppercase()),
+            ] {
+                assert_eq!(
+                    decide_transcript(&text, "ja", "", 5_000),
+                    Err(TranscriptDrop::Hallucination),
+                    "{text}"
+                );
+            }
+            let longer = format!("{phrase}と、田中さんが言いました");
+            assert_eq!(
+                decide_transcript(&longer, "ja", "", 5_000).as_deref(),
+                Ok(longer.as_str())
+            );
+        }
+    }
+
     // [TRN-010]
     #[test]
     fn context_tail_keeps_last_chars() {
@@ -666,7 +699,7 @@ mod tests {
         assert_eq!(context_tail("abc", 10), "abc");
     }
 
-    // [TRN-012]
+    // [TRN-028]
     #[test]
     fn short_repeat_is_dropped_but_long_or_different_text_is_kept() {
         let previous = "見積もりは来週です。";
@@ -697,7 +730,7 @@ mod tests {
         );
     }
 
-    // [TRN-012]
+    // [TRN-027]
     #[test]
     fn unexpected_script_is_dropped_only_when_language_is_japanese() {
         for (text, reason) in [
@@ -946,7 +979,7 @@ mod tests {
         );
     }
 
-    // [SEC-004][TRN-008]
+    // [SEC-004]
     #[tokio::test]
     async fn redirects_with_api_key_are_not_followed() {
         let target = MockServer::start().await;
@@ -990,7 +1023,7 @@ mod tests {
 
     /// 応答が JSON でないときは、接続先名入りの文（「その他」は URL 確認案内付き）にし、
     /// 診断に接続先の区分を付け、URL・ホスト名・応答の本文は文にもログにも入れない。再試行もしない。
-    // [ERR-013][ERR-006][TRN-008][LOG-056][LOG-061][LOG-085]
+    // [ERR-013][ERR-006][TRN-026][LOG-056][LOG-061][LOG-085]
     #[tokio::test]
     async fn non_json_response_reports_provider_without_leaking_url_or_body() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};

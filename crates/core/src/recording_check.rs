@@ -253,7 +253,7 @@ mod tests {
     }
 
     /// 時間の値は、設定では変えない決まった値。
-    // [REC-023][REC-024][REC-025][REC-026]
+    // [REC-023][REC-024][REC-043][REC-025][REC-026]
     #[test]
     fn timings_have_their_product_values() {
         assert_eq!(
@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// 会議が続いている様子なら、1 時間を超えても確認は出さず、5 分ごとに確かめ直す。
-    // [REC-023][REC-024]
+    // [REC-023][REC-024][REC-043]
     #[test]
     fn a_meeting_that_goes_on_is_checked_every_five_minutes() {
         let mut check = RecordingCheck::default();
@@ -320,7 +320,7 @@ mod tests {
 
     /// この録音の間に検出していた会議が消えていれば、話し声があっても、終わったとみなす。
     /// 会議を一度も検出していない録音（対面の会議など）は、検出がないことだけでは終わったとみなさない。
-    // [REC-024]
+    // [REC-024][REC-045]
     #[test]
     fn a_meeting_that_was_seen_and_is_gone_counts_as_ended() {
         let mut check = RecordingCheck::default();
@@ -416,7 +416,7 @@ mod tests {
         );
     }
 
-    // [REC-026]
+    // [REC-046]
     #[test]
     fn rollback_preserves_the_answer_wait_and_deadline() {
         for rollback in [30_000, 10 * MIN] {
@@ -445,7 +445,7 @@ mod tests {
         }
     }
 
-    // [POP-014][REC-026]
+    // [POP-021][REC-046]
     #[test]
     fn opening_after_rollback_uses_the_remaining_answer_time() {
         for rollback in [30_000, 10 * MIN] {
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(time.elapsed_ms(at(T0 + 2 * MIN)), 2 * MIN);
     }
 
-    // [POP-014][REC-026]
+    // [POP-021][REC-046]
     #[test]
     fn opening_before_the_next_poll_accounts_for_rollback() {
         for rollback in [30_000, 10 * MIN] {
@@ -494,7 +494,7 @@ mod tests {
         }
     }
 
-    // [POP-014][REC-026]
+    // [REC-026]
     #[test]
     fn reading_zero_remaining_time_leaves_the_stop_to_the_next_poll() {
         let mut check = RecordingCheck::default();
@@ -508,7 +508,7 @@ mod tests {
         );
     }
 
-    // [REC-024]
+    // [REC-049]
     #[test]
     fn speech_immediately_after_rollback_restarts_silence() {
         let mut silence = Silence::new(at(T0));
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(time.elapsed_ms(sample(T0, T0 + 15 * MIN)), 9 * MIN);
     }
 
-    // [REC-024]
+    // [REC-044][REC-049]
     #[test]
     fn rollback_preserves_silence_until_the_next_speech() {
         let mut silence = Silence::new(at(T0));
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(silence.quiet_ms(sample(T0 + 2 * MIN, T0 + 12 * MIN)), MIN);
     }
 
-    // [REC-023][REC-024][REC-026]
+    // [REC-023][REC-024][REC-046]
     #[test]
     fn rollback_before_or_during_the_question_keeps_the_exact_stop_time() {
         for rollback in [30_000, 600_000] {
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(stopped, Some(120_000));
     }
 
-    // [REC-026]
+    // [REC-046]
     #[test]
     fn restored_thirty_seconds_keeps_answer_wait() {
         unanswered(|ms| {
@@ -634,7 +634,7 @@ mod tests {
         });
     }
 
-    // [REC-026]
+    // [REC-046]
     #[test]
     fn restored_ten_minutes_keeps_answer_wait() {
         unanswered(|ms| {
@@ -646,13 +646,13 @@ mod tests {
         });
     }
 
-    // [REC-026]
+    // [REC-046]
     #[test]
     fn forward_change_keeps_answer_wait() {
         unanswered(|ms| if ms >= 20_000 { 600_000 } else { 0 });
     }
 
-    // [REC-023][REC-024]
+    // [REC-023][REC-049]
     #[test]
     fn restored_clock_during_a_meeting_does_not_trigger_a_question() {
         let mut time = RecordingTime::start(sample(T0, T0));
@@ -677,7 +677,7 @@ mod tests {
         }
     }
 
-    // [REC-023][REC-026]
+    // [REC-023][REC-026][REC-046]
     #[test]
     fn sleep_counts_but_adjusting_the_clock_does_not() {
         let mut time = RecordingTime::start(sample(T0, T0));
@@ -694,7 +694,7 @@ mod tests {
         );
     }
 
-    // [REC-025][POP-014]
+    // [REC-025]
     #[test]
     fn repeated_wall_time_does_not_reuse_an_answer_deadline() {
         let mut check = RecordingCheck::default();

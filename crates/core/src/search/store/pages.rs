@@ -354,7 +354,7 @@ mod tests {
         hits.iter().map(|hit| hit.url.as_str()).collect()
     }
 
-    // [IDX-022]
+    // [IDX-024]
     #[test]
     fn pages_are_found_by_title_url_and_folder() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -416,7 +416,7 @@ mod tests {
         assert!(search(&index, &["経費"], &[]).is_empty());
     }
 
-    // [IDX-030]
+    // [IDX-083]
     #[test]
     fn removing_a_profile_keeps_pages_of_the_other_profiles() {
         let dir = tempfile::tempdir().unwrap();
@@ -460,7 +460,6 @@ mod tests {
         );
     }
 
-    // [IDX-022]
     #[test]
     fn replacing_pages_updates_and_removes_rows() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -491,7 +490,6 @@ mod tests {
         assert!(search(&index, &["新しい"], &[profile]).is_empty());
     }
 
-    // [IDX-012]
     #[test]
     fn version_five_index_gains_the_page_table_and_keeps_documents() {
         let dir = tempfile::tempdir().unwrap();
@@ -521,7 +519,6 @@ mod tests {
     }
 
     /// 前の版（版 5）は、版 6 の索引を開くと、ページの表を残したまま版を 5 に戻す。
-    // [IDX-012]
     #[test]
     fn version_five_index_with_a_leftover_page_table_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
@@ -568,7 +565,6 @@ mod tests {
         }
     }
 
-    // [IDX-023]
     #[test]
     fn replacing_pages_leaves_no_removed_contents_in_the_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -591,7 +587,6 @@ mod tests {
     }
 
     /// 検索の接続が読んでいて `-wal` を空にできない消去は、エラーにする。やり直すと、消し終える。
-    // [IDX-023][IDX-030]
     #[test]
     fn removal_that_cannot_truncate_the_wal_fails_until_it_is_retried() {
         type Removal = fn(&SearchIndex) -> Result<()>;
@@ -644,7 +639,7 @@ mod tests {
     }
 
     /// 多くのページの消去は、`secure-delete` を 0 にして消してから統合する。途中で失敗したら、行も設定も元のまま。
-    // [IDX-030]
+    // [IDX-083]
     #[test]
     fn many_pages_are_removed_by_merging_segments_and_restore_secure_delete() {
         type Removal = fn(&SearchIndex) -> Result<()>;

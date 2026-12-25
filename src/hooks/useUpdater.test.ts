@@ -17,7 +17,7 @@ function setup() {
   return { result: hook.result, unmount: hook.unmount, backend, notify };
 }
 
-it("[UPD-015][UPD-031] 失敗の通知後に読み直しの応答が届いてもインストール中に戻らない", async () => {
+it("[UPD-031] 失敗の通知後に読み直しの応答が届いてもインストール中に戻らない", async () => {
   const { backend, result, notify } = setup();
   const installing: UpdateStatus = { ...NO_UPDATE, available, phase: "installing", revision: 1 };
   act(() => notify(installing));
@@ -92,7 +92,7 @@ it("[UPD-006][UPD-031] 新しい版がない通知が手動の確認の応答よ
   expect(result.current.message?.text).toBe("最新のバージョンです");
 });
 
-it("[UPD-006][UPD-032] 手動の確認に通知と同じ状態が返ると「確認中…」の表示が終わる", async () => {
+it("[UPD-006][UPD-058] 手動の確認に通知と同じ状態が返ると「確認中…」の表示が終わる", async () => {
   const { backend, result, notify } = setup();
   const current = { ...NO_UPDATE, available, revision: 1, checkedAt: 2_000 };
   vi.spyOn(backend, "checkForUpdate").mockResolvedValueOnce(current);

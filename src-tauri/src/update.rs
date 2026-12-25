@@ -1715,7 +1715,7 @@ mod tests {
         assert_eq!(tracker.begin_install(), Err(MSG_NO_UPDATE.to_string()));
     }
 
-    // [UPD-032][UPD-001]
+    // [UPD-032][UPD-058][UPD-039]
     #[test]
     fn older_check_cannot_clear_a_newly_found_update() {
         let mut tracker = Tracker::default();
@@ -1749,7 +1749,7 @@ mod tests {
         assert_eq!(tracker.status().checked_at, Some(3_000));
     }
 
-    // [UPD-032][UPD-001]
+    // [UPD-032][UPD-039]
     #[test]
     fn retries_after_a_later_check_fails_despite_an_earlier_success() {
         let mut tracker = Tracker::<&str>::default();
@@ -1764,7 +1764,7 @@ mod tests {
         assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
     }
 
-    // [UPD-032][UPD-001]
+    // [UPD-032][UPD-039]
     #[test]
     fn failed_later_check_does_not_block_an_earlier_result() {
         let mut tracker = Tracker::default();
@@ -1779,7 +1779,7 @@ mod tests {
         assert!(tracker.check_due(2_000 + RETRY_INTERVAL_MS));
     }
 
-    // [UPD-032][UPD-021]
+    // [UPD-058]
     #[test]
     fn ignored_check_returns_the_current_downloaded_status() {
         let mut tracker = Tracker::new(true, None);
@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", Some(package()))));
     }
 
-    // [UPD-032][UPD-001][UPD-021]
+    // [UPD-058][UPD-039][UPD-049]
     #[test]
     fn ignored_check_preserves_retry_delays_after_failures() {
         let mut tracker = Tracker::new(true, None);
@@ -1879,7 +1879,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-023]
+    // [UPD-053]
     #[test]
     fn manual_install_uses_the_downloaded_package() {
         let mut tracker = downloaded();
@@ -1907,7 +1907,7 @@ mod tests {
         assert_eq!(tracker.begin_install(), Ok(("更新の本体", None)));
     }
 
-    // [UPD-026]
+    // [UPD-055]
     #[test]
     fn turning_auto_update_off_stops_the_pending_install_without_a_restart() {
         let mut tracker = downloaded();
@@ -1941,7 +1941,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-021][UPD-027][UPD-030]
+    // [UPD-049][UPD-027][UPD-056]
     #[test]
     fn a_failed_automatic_attempt_waits_for_the_next_check() {
         let mut tracker = Tracker::<&str>::new(true, None);
@@ -1970,6 +1970,11 @@ mod tests {
         assert!(!tracker.fail_auto().ready);
         assert_eq!(tracker.begin_background_download(), None);
         assert_eq!(tracker.begin_auto_install(), None);
+        assert_eq!(
+            tracker.begin_install(),
+            Ok(("更新の本体", None)),
+            "利用者の操作では試せる"
+        );
     }
 
     // [UPD-021]
@@ -2006,7 +2011,7 @@ mod tests {
         assert_eq!(tracker.begin_background_download(), Some("差し替えた本体"));
     }
 
-    // [UPD-037][UPD-001]
+    // [UPD-037][UPD-039]
     #[test]
     fn the_self_check_result_does_not_change_the_status_or_the_next_check() {
         for self_check in [None, Some(Ok(())), Some(Err(Refusal::Signature))] {
@@ -2140,6 +2145,12 @@ mod tests {
 
     // [UPD-022]
     #[test]
+    fn waits_one_minute_before_checking_the_conditions_again() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(60));
+    }
+
+    // [UPD-022]
+    #[test]
     fn installs_automatically_only_when_nothing_is_in_use() {
         let quiet = AutoInstallInput {
             has_update: true,
@@ -2229,7 +2240,7 @@ mod tests {
         }
     }
 
-    // [UPD-022][LOG-023][LOG-024]
+    // [UPD-050][UPD-051][LOG-023][LOG-024]
     #[test]
     fn an_automatic_install_is_skipped_with_a_reason_that_the_log_can_show() {
         let ready = AutoInstallInput {
@@ -2372,7 +2383,7 @@ mod tests {
         assert_eq!(tracker.begin_auto_install(), None);
     }
 
-    // [UPD-001]
+    // [UPD-001][UPD-039][UPD-041]
     #[test]
     fn checks_every_six_hours_and_retries_sooner_after_a_failure() {
         let mut tracker = Tracker::<&str>::default();
@@ -2394,7 +2405,7 @@ mod tests {
         assert!(tracker.check_due(0), "時計が戻されても確認が止まらない");
     }
 
-    // [UPD-001][UPD-014][UPD-015][UPD-032]
+    // [UPD-040][UPD-014][UPD-015][UPD-057]
     #[test]
     fn install_needs_a_found_update_and_runs_one_at_a_time() {
         let mut tracker = Tracker::<&str>::default();
@@ -2542,7 +2553,7 @@ mod tests {
         );
     }
 
-    // [UPD-006][UPD-010][UPD-015]
+    // [UPD-042][UPD-010][UPD-015]
     #[test]
     fn check_errors_are_explained_in_japanese() {
         use tauri_plugin_updater::Error;
@@ -2572,7 +2583,7 @@ mod tests {
             .starts_with("更新をインストールできませんでした: "));
     }
 
-    // [UPD-013]
+    // [UPD-013][UPD-054]
     #[test]
     fn manual_restart_marker_is_used_once_and_expires() {
         let db = Database::open_in_memory().unwrap();
@@ -2636,7 +2647,7 @@ mod tests {
         assert_eq!(take_restart(&db, "0.4.0", 3_000), Some(Restart::Manual));
     }
 
-    // [UPD-015][UPD-030][LOG-015]
+    // [UPD-030][LOG-015][UPD-044]
     #[test]
     fn failed_installer_launch_preserves_resources_and_clears_restart_markers() {
         use crate::lifecycle::{self, LifecycleState};
@@ -2726,7 +2737,7 @@ mod tests {
         assert!(!show_window_on_launch(true, Some(Restart::Auto)));
     }
 
-    // [UPD-025]
+    // [UPD-025][UPD-054]
     #[test]
     fn automatic_update_leaves_a_notice_that_is_shown_once() {
         let db = Database::open_in_memory().unwrap();

@@ -201,7 +201,7 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
 
 /// 起動時の失敗は、理由と、データを変えていないことを、利用者に知らせる文にする。
 /// 同じ失敗のログ出力には、パスや SQLite の自由記述エラー本文を入れず、操作・対象・固定ファイル名・コードだけを書く。
-// [DAT-007][LOG-016]
+// [DAT-011][LOG-016]
 #[test]
 fn a_startup_failure_is_explained_to_the_user() {
     let root = root("explained-山田太郎");
@@ -210,7 +210,7 @@ fn a_startup_failure_is_explained_to_the_user() {
     std::fs::write(data_dir.join(DB_FILE), "データベースではない内容").unwrap();
     let failure = open_data(&data_dir).err().expect("起動を止める");
 
-    // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-007）
+    // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-011）
     let message = crate::startup::failure_message(&failure.user_message);
     assert!(
         message.starts_with("Kiroscribe を起動できませんでした。"),

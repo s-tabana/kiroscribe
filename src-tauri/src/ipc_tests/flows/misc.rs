@@ -261,7 +261,7 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
 
 /// 自動録音の保存値が変わったときと、トレイで保存したときに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
 /// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
-// [TRY-004][IPC-012][IPC-013][IPC-002][IPC-005]
+// [IPC-012][IPC-013][IPC-002][IPC-005]
 #[test]
 fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
     let h = Harness::new();
@@ -415,7 +415,7 @@ fn a_failed_move_does_not_stop_the_entries() {
 
 /// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
 /// 録音中なら録音を止め、話している途中の発話まで文字起こし・保存してから終了を記録する。
-// [TRY-012][LOG-003][LOG-006]
+// [TRY-012][TRY-014][TRY-016][LOG-003][LOG-006]
 #[test]
 fn session_ending_stops_recording_and_saves_last_transcript() {
     use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
@@ -495,7 +495,7 @@ fn session_ending_stops_recording_and_saves_last_transcript() {
 
 /// すでに停止して仕上げ中の状態で RunEvent::Exit が直接発火しても、
 /// 残りの文字起こしが保存されるまで待ってから終了する。
-// [TRY-012]
+// [TRY-014]
 #[test]
 fn session_ending_during_finishing_waits_for_last_transcript() {
     use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
@@ -564,7 +564,7 @@ fn session_ending_while_paused_stops_recording_cleanly() {
 
 /// 終了時の待機上限を超えたときは、保存できた文字起こしを残したまま待機を打ち切って終了する
 /// （録音中・仕上げ中の両方）。
-// [TRY-012][LOG-006]
+// [TRY-014][LOG-006]
 #[test]
 fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
     use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
@@ -681,7 +681,7 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
 
 /// トレイの終了（prepare_quit）後に RunEvent::Exit が来ても、二重停止や終了理由の上書きが起きない。
 /// また、起動失敗で録音状態が未登録のときも RunEvent::Exit でパニックせず終了を記録する。
-// [TRY-005][TRY-012][LOG-003]
+// [TRY-005][LOG-003]
 #[test]
 fn exit_after_tray_quit_or_startup_failure_is_consistent() {
     use kiroscribe_core::debug_log::DebugLog;
@@ -744,7 +744,7 @@ fn tray_checked(h: &Harness) -> bool {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
-// [TRY-004][IPC-002]
+// [TRY-020][IPC-002]
 #[test]
 fn saving_other_fields_preserves_the_tray_choice() {
     let h = Harness::new();
@@ -765,7 +765,7 @@ fn saving_other_fields_preserves_the_tray_choice() {
     );
 }
 
-// [TRY-004]
+// [TRY-022]
 #[test]
 fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     use crate::background::{apply_settings, save_tray_choice};
@@ -797,7 +797,7 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     );
 }
 
-// [TRY-004][LOG-059]
+// [TRY-023][LOG-059]
 #[test]
 fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     let h = Harness::new();
@@ -824,7 +824,7 @@ fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     assert_eq!(events[0]["fields"]["kind"], "readOnly");
 }
 
-// [TRY-004]
+// [TRY-022]
 #[test]
 fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in_reverse() {
     use crate::background::save_tray_choice;
@@ -858,7 +858,7 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     );
 }
 
-// [TRY-004][IPC-013][IPC-005]
+// [IPC-013][IPC-005]
 #[test]
 fn a_tray_save_of_the_stored_value_advances_the_revision() {
     let h = Harness::new();
@@ -900,7 +900,7 @@ pub(super) fn register_auto_item(
     item
 }
 
-// [TRY-004]
+// [TRY-023]
 #[test]
 fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
     use crate::background::on_tray_menu;
@@ -927,7 +927,7 @@ fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
     );
 }
 
-// [TRY-004]
+// [TRY-023]
 #[test]
 fn two_clicks_then_a_read_error_restore_the_last_saved_check() {
     use crate::background::on_tray_menu;
@@ -1001,14 +1001,14 @@ pub(super) fn assert_waits_for_tray_save<T>(
     })
 }
 
-// [TRY-004][TRY-005]
+// [TRY-005]
 #[test]
 fn tray_quit_resumes_when_the_save_completes() {
     let h = Harness::new();
     assert_waits_for_tray_save(&h, crate::background::prepare_quit(h.app.handle()));
 }
 
-// [TRY-005][TRY-012][UPD-012][UPD-022]
+// [TRY-005][TRY-013][UPD-043][UPD-052]
 #[test]
 fn settings_wait_times_out_after_two_seconds() {
     use std::time::Duration;
@@ -1036,7 +1036,7 @@ fn settings_wait_times_out_after_two_seconds() {
         });
 }
 
-// [TRY-004][TRY-012]
+// [TRY-013]
 #[test]
 fn windows_exit_waits_for_the_pending_tray_save() {
     use crate::background::{on_tray_menu, BackgroundState};
@@ -1074,7 +1074,7 @@ fn windows_exit_waits_for_the_pending_tray_save() {
     assert!(!background.is_exit_waiting());
 }
 
-// [TRY-004]
+// [TRY-004][TRY-023]
 #[test]
 fn read_failure_restores_the_check_saved_after_startup() {
     let h = Harness::new();

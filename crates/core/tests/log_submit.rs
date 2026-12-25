@@ -42,7 +42,7 @@ async fn send(server: &MockServer, body: Vec<u8>) -> kiroscribe_core::Result<Sub
     .await
 }
 
-// [SET-017][SET-048][SET-052]
+// [SET-017][SET-048][SET-052][SEC-027]
 #[tokio::test]
 async fn sends_the_zip_as_is_and_returns_the_submission() {
     const ROUTE: &str = "/v1/logs/kiroscribe";
@@ -206,7 +206,7 @@ async fn unreachable_intake_says_to_check_the_connection() {
 }
 
 /// 入口がリダイレクトを返しても従わず、ほかの場所には送らない。
-// [SEC-015][SET-053]
+// [SEC-021][SET-053]
 #[tokio::test]
 async fn redirects_are_not_followed() {
     let server = MockServer::start().await;

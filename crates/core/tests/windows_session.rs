@@ -199,7 +199,7 @@ fn unique_class(prefix: &str) -> String {
 }
 
 /// Win32 サブクラスの登録・元のウィンドウプロシージャへの転送・戻り値の維持・再登録および破棄時の解放を確かめる。
-// [LOG-080]
+// [LOG-080][TRY-015]
 #[test]
 fn subclass_forwards_messages_preserves_return_values_and_cleans_up() {
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));

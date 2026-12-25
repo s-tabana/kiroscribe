@@ -513,7 +513,7 @@ impl Database {
 mod tests {
     use super::*;
 
-    // [TRY-004][SET-002]
+    // [TRY-020][SET-002]
     #[test]
     fn dialog_preserves_the_tray_value_unless_applying_an_explicit_change() {
         let db = Database::open_in_memory().unwrap();
@@ -537,7 +537,6 @@ mod tests {
         assert_eq!(db.load_settings().unwrap(), updated);
     }
 
-    // [TRY-004]
     #[test]
     fn dialog_returns_the_settings_from_before_the_write() {
         let db = Database::open_in_memory().unwrap();
@@ -556,7 +555,7 @@ mod tests {
         }
     }
 
-    // [TRY-004][IPC-013]
+    // [IPC-013]
     #[test]
     fn auto_record_revision_advances_only_when_the_stored_value_changes() {
         let db = Database::open_in_memory().unwrap();
@@ -592,7 +591,7 @@ mod tests {
         assert!(!db.load_settings().unwrap().auto_record_meetings);
     }
 
-    // [TRY-004][IPC-013]
+    // [IPC-013]
     #[test]
     fn a_tray_save_advances_the_revision_even_when_the_value_stays_the_same() {
         let db = Database::open_in_memory().unwrap();
@@ -611,7 +610,7 @@ mod tests {
         }
     }
 
-    // [TRY-004][IPC-013]
+    // [IPC-013]
     #[test]
     fn a_failed_write_keeps_the_stored_value_and_the_revision() {
         let db = Database::open_in_memory().unwrap();
@@ -644,7 +643,7 @@ mod tests {
         }
     }
 
-    // [TRY-004][IPC-012][IPC-013]
+    // [IPC-012][IPC-013]
     #[test]
     fn the_revised_pair_matches_the_stored_value_after_every_kind_of_save() {
         let db = Database::open_in_memory().unwrap();
@@ -711,7 +710,7 @@ mod tests {
         assert!(!reopened.load_settings().unwrap().auto_record_meetings);
     }
 
-    // [TRY-004][IPC-012]
+    // [IPC-012]
     #[test]
     fn the_revised_settings_serialize_the_revision_next_to_the_settings() {
         let db = Database::open_in_memory().unwrap();
@@ -867,7 +866,7 @@ mod tests {
     }
 
     /// 送り先は設定に持たない。設定に送り先を書いても使わず、ほかの値はそのまま読める
-    // [SET-004][SET-019][SEC-015]
+    // [SET-004][SET-019][SEC-020]
     #[test]
     fn log_intake_is_not_a_setting() {
         let json = serde_json::to_value(Settings::default()).unwrap();

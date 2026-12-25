@@ -123,7 +123,7 @@ test("[UPD-010][SEC-010] 信頼していない鍵で署名された更新は、�
   await session.$(sel.title);
 });
 
-test("[UPD-006][SET-011] 更新を手動で確認できる: 最新なら「最新のバージョンです」、配布元に届かなければ理由が出る", async (ctx) => {
+test("[UPD-006][UPD-042][SET-011] 更新を手動で確認できる: 最新なら「最新のバージョンです」、配布元に届かなければ理由が出る", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   publishUpdate(ctx.server, ctx.work.dir, { version: current, signedBy: trusted });
   trustKey(ctx, trusted);
@@ -190,7 +190,7 @@ test("[UPD-006][SET-074] モデルの一覧の取得の前後で［更新を確�
   await pressAndConfirm(3);
 });
 
-test("[UPD-021][UPD-022][UPD-023][UPD-026] 自動インストールをオンにすると、ダウンロードして署名を確かめておき、ウィンドウを表示している間は待つ。［今すぐ更新］で進み、オフにすると待つのをやめる", async (ctx) => {
+test("[UPD-021][UPD-022][UPD-023][UPD-053][UPD-026][UPD-055] 自動インストールをオンにすると、ダウンロードして署名を確かめておき、ウィンドウを表示している間は待つ。［今すぐ更新］で進み、オフにすると待つのをやめる", async (ctx) => {
   publishUpdate(ctx.server, ctx.work.dir, { version: NEW_VERSION, signedBy: trusted });
   trustKey(ctx, trusted);
   const session = await ctx.launch();

@@ -312,7 +312,7 @@ describe("ノートの編集と自動保存", () => {
 });
 
 describe("失敗の知らせ", () => {
-  it("[NOTE-020] 一覧を読み込めなかったら、理由を知らせる", async () => {
+  it("[NOTE-026] 一覧を読み込めなかったら、理由を知らせる", async () => {
     const backend = createMemoryBackend();
     vi.spyOn(backend, "listNotes").mockRejectedValue("データベースエラー: unable to open database file");
     renderApp(backend);
@@ -408,7 +408,24 @@ describe("検索", () => {
     expect(await backend.searchNotes("予算")).not.toContain(untitled.id);
   });
 
-  it("[NOTE-008] 本文まで含めた検索ができないときも、タイトルとプレビューでは絞り込める", async () => {
+  it("[NOTE-023] タイトルとプレビューは問い合わせを待たずに絞り込み、問い合わせの結果が届いたら一覧に加える", async () => {
+    const user = userEvent.setup();
+    const { backend, titles, search, untitled } = await searchable();
+    let resolve: (ids: string[]) => void = () => undefined;
+    const searchNotes = vi
+      .spyOn(backend, "searchNotes")
+      .mockImplementation(() => new Promise((done) => { resolve = done; }));
+
+    await user.type(search, "採用");
+    expect(titles()).toEqual(["採用面談（バックエンド）"]);
+
+    await waitFor(() => expect(searchNotes).toHaveBeenCalledWith("採用"));
+    expect(titles()).toEqual(["採用面談（バックエンド）"]);
+    await act(async () => resolve([untitled.id]));
+    expect(titles().sort()).toEqual(["採用面談（バックエンド）", "無題のノート"]);
+  });
+
+  it("[NOTE-023] 本文まで含めた検索ができないときも、タイトルとプレビューでは絞り込める", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({ seed: true });
     vi.spyOn(backend, "searchNotes").mockRejectedValue("コマンドを呼び出せません");

@@ -10,7 +10,7 @@ import { MeetingPopup } from "./MeetingPopup";
 
 afterEach(() => vi.useRealTimers());
 
-it("[REC-016] 停止の応答より先に次の自動録音が始まると、新しい録音を表示する", async () => {
+it("[REC-033] 停止の応答より先に次の自動録音が始まると、新しい録音を表示する", async () => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   const [note] = await backend.listNotes();
@@ -32,7 +32,7 @@ it("[REC-016] 停止の応答より先に次の自動録音が始まると、新
 });
 
 it.each(["本体", "ポップアップ", "相棒の窓"])(
-  "[REC-016] %sで登録前の一時停止を反映し、再開の通知より遅い取得の応答を無視する",
+  "[REC-016][REC-032][REC-033] %sで登録前の一時停止を反映し、再開の通知より遅い取得の応答を無視する",
   async (view) => {
     vi.useFakeTimers();
     const backend = createMemoryBackend({ seed: true });
@@ -81,7 +81,7 @@ it.each(["本体", "ポップアップ", "相棒の窓"])(
 it.each([
   ["paused", "別のノートで一時停止中 5:00"],
   ["finishing", "別のノートの文字起こしを仕上げています…"],
-] as const)("[REC-013] %s の表示から対象のノートを開ける", async (state, label) => {
+] as const)("[REC-013][REC-031] %s の表示から対象のノートを開ける", async (state, label) => {
   const backend = createMemoryBackend({ seed: true });
   const [note, other] = await backend.listNotes();
   vi.spyOn(backend, "getRecordingStatus").mockResolvedValue({
@@ -94,6 +94,37 @@ it.each([
   expect(screen.getByLabelText("録音中")).not.toHaveClass("is-live");
   fireEvent.click(screen.getByRole("button", { name: "そのノートを開く" }));
   expect(await screen.findByDisplayValue(other.title)).toBeInTheDocument();
+});
+
+it("[REC-031] 別のノートの録音は、一時停止中は経過時間の更新を止め、仕上げ中は録音の点と経過時間を出さない", async () => {
+  vi.useFakeTimers();
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [, other] = await backend.listNotes();
+  await backend.startRecording(other.id);
+  let container!: HTMLElement;
+  await act(async () => {
+    ({ container } = render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>));
+  });
+  const bar = container.querySelector(".recording-bar")!;
+  act(() => { vi.advanceTimersByTime(5_000); });
+  expect(bar).toHaveTextContent("別のノートで録音中 0:05");
+  expect(bar.querySelector(".rec-dot")).toHaveClass("is-live");
+
+  await act(async () => { await backend.pauseRecording(); });
+  act(() => { vi.advanceTimersByTime(60_000); });
+  expect(bar).toHaveTextContent("別のノートで一時停止中 0:05");
+  expect(bar.querySelector(".rec-dot")).not.toHaveClass("is-live");
+
+  let stopping!: Promise<RecordingStatus>;
+  act(() => { stopping = backend.stopRecording(); });
+  expect(bar).toHaveTextContent("別のノートの文字起こしを仕上げています…");
+  expect(bar).not.toHaveTextContent(/\d:\d\d/);
+  expect(bar.querySelector(".rec-dot")).toBeNull();
+  await act(async () => {
+    vi.advanceTimersByTime(0);
+    await stopping;
+  });
 });
 
 it.each([
@@ -125,7 +156,7 @@ it.each([
   expect(screen.getByRole("button", { name: next })).toBeEnabled();
 });
 
-it.each([false, true])("[REC-016] 停止中に登録が完了したら次の録音を保つ（取得が先 %s）", async (first) => {
+it.each([false, true])("[REC-033] 停止中に登録が完了したら次の録音を保つ（取得が先 %s）", async (first) => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   const [note, other] = await backend.listNotes();
@@ -152,7 +183,7 @@ it.each([false, true])("[REC-016] 停止中に登録が完了したら次の録�
   expect(get).toHaveBeenCalledTimes(2);
 });
 
-it("[REC-016] 一時停止中に前の通知が届いたら、応答後に状態を読み直す", async () => {
+it("[REC-033] 一時停止中に前の通知が届いたら、応答後に状態を読み直す", async () => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   const [note] = await backend.listNotes();
@@ -173,7 +204,7 @@ it("[REC-016] 一時停止中に前の通知が届いたら、応答後に状態
   expect(screen.getByRole("button", { name: "再開" })).toBeEnabled();
 });
 
-it("[REC-016] 開始の応答より遅れた初回取得で録音中の表示を戻さない", async () => {
+it("[REC-033] 開始の応答より遅れた初回取得で録音中の表示を戻さない", async () => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   backend.onRecordingStatus = () => () => {};
@@ -186,7 +217,7 @@ it("[REC-016] 開始の応答より遅れた初回取得で録音中の表示を
   expect(screen.getByRole("button", { name: "一時停止" })).toBeEnabled();
 });
 
-it.each([false, true])("[REC-016] 新しいノートの作成中に停止の通知が届く（作成後に削除 %s）", async (deleted) => {
+it.each([false, true])("[REC-047] 新しいノートの作成中に停止の通知が届く（作成後に削除 %s）", async (deleted) => {
   const backend = createMemoryBackend({ seed: true });
   await backend.setApiKey("openai", "sk-test");
   const [note] = await backend.listNotes();
@@ -220,7 +251,7 @@ it.each([false, true])("[REC-016] 新しいノートの作成中に停止の通�
   }
 });
 
-it("[REC-016] 窓を閉じた後の操作の応答では状態を再取得しない", async () => {
+it("窓を閉じた後の操作の応答では状態を再取得しない", async () => {
   const backend = createMemoryBackend();
   const get = vi.spyOn(backend, "getRecordingStatus");
   const { result, unmount } = renderHook(() => useRecordingController(backend));

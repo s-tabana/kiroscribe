@@ -11,7 +11,7 @@
 
 - **LOG-003** ［結合・E2E］ アプリの起動（アプリのバージョン、OS の名前とバージョン、Windows のビルド番号、CPU の種類、Windows の起動時の起動か）と終了（終了理由 `reason`: `trayQuit`・`sessionEnding`・`startupFailed`・`update`・`other`）を書く。アプリの起動に失敗して終了する場合も、終了を書く。
 - **LOG-015** ［結合］ Windows では、手動・自動ともインストーラの起動直前に `app.exit`（`reason: update`）を書き、正常終了を記録する。インストーラを起動できなかったときは、実行中の状態に戻し、`update.install_failed` を書く。アプリは動き続ける。
-- **LOG-016** ［結合・E2E］ 起動時にデータを開けなかったときは、操作段階（`op`）・対象種別（`target`）・アプリが定めた固定ファイル名（`file`）・エラーの分類と番号（`kind`・`sqliteCode`・`ioKind`・`osError`）を書く。ログにローカルのパス・利用者名・外部ライブラリのエラー本文は書かない（LOG-059・LOG-060）。起動できなかったことの画面の説明には、どのファイルかを残す（DAT-007）。
+- **LOG-016** ［結合・E2E］ 起動時にデータを開けなかったときは、操作段階（`op`）・対象種別（`target`）・アプリが定めた固定ファイル名（`file`）・エラーの分類と番号（`kind`・`sqliteCode`・`ioKind`・`osError`）を書く。ログにローカルのパス・利用者名・外部ライブラリのエラー本文は書かない（LOG-059・LOG-060）。起動できなかったことの画面の説明には、どのファイルかを残す（DAT-011）。
 - **LOG-017** ［単体・結合］ 起動時にデータを開けなかった記録（LOG-016）では、Kiroku からの引き継ぎで、旧ファイルを読むのに失敗したときは対象を `legacyDatabase`、ファイルを `kiroku.db` にする。新しい場所へ書くのに失敗したときは対象を `database`、ファイルを `kiroscribe.db` にする。
 - **LOG-018** ［結合］ 設定の読み込み時に OpenAI の文字起こしモデルの移行書き込みに失敗したときは、エラーの分類と番号（`kind`・`sqliteCode`・`ioKind`・`osError`）を `settings.migration_failed`（`level: error`）として書き、保存値の中身は書かない（SET-028）。
 - **LOG-004** ［結合］ 更新の確認の結果（いまのバージョンと、見つけた新しいバージョン）を書く。
@@ -50,12 +50,12 @@
 - **LOG-047** ［単体・結合］ 会議の開始を受けて録音を始めなかった理由（`autoRecordOff`・`alreadyRecording`・`appQuit`・`noApiKey`・`invalidTranscriptionSettings`・`userDeclined`・`confirmSuppressed`・`confirmTimedOut`・`noteFailed`・`startFailed`。失敗時はエラー分類と番号を付け、録音の操作（`audioOp`）と cpal が分けたエラーの種類（`audioErrorKind`）が分かれば書く）、会議の終了を受けて録音を止めなかった理由（`noAutoRecording`・`otherMeeting`）も書く。旧版の `noOpenAiKey` も ZIP 検証では受け入れる。
 - **LOG-048** ［単体］ Slack については、ログで判定しているかマイクの使用で判定しているか、マイクに切り替えた理由（ログが見つからない、Slack の起動時刻を確認できない、参加か退出の行の先頭が時刻の形に合わない、参加中でないのに 60 秒マイクを使っている）、読んだ行の種類と時刻、`huddleState` の状態の名前、参加の行の時刻より前から slack.exe が動いているかを書く。切り替えたときは、そのことと理由を書く。ログの行の本文、チームやチャンネルの ID は書かない。
 - **LOG-049** ［単体］ Slack の判定方法の切り替えは `meeting.slack.switched` に記録する。マイクでの判定を続ける間は、理由が変わったときだけ記録する。ログでの判定に戻った回は、切り替えの理由を付けない。
-- **LOG-050** ［単体］ 判定の様子に出す Slack のログの場所が変わった回に `meeting.slack.log_switched` を書く（MTG-049）。この出来事の欄は、新しい場所の種類（`location`）だけとする。種類は、読んだログの保存場所で決める。
+- **LOG-050** ［単体］ 判定の様子に出す Slack のログの場所が変わった回に `meeting.slack.log_switched` を書く（MTG-093）。この出来事の欄は、新しい場所の種類（`location`）だけとする。種類は、読んだログの保存場所で決める。
 - **LOG-051** ［単体］ `meeting.slack.log_switched` の `location` は、Slack の Microsoft Store 版は `store`、MSIX 版は `msix`、通常版は `regular` とする。保存と提出の ZIP では、この 3 つの値だけを `location` に残す（LOG-073）。
 
 ### 録音・文字起こし・AI の処理
 
-- **LOG-006** ［結合］ 録音の開始（検証済みのノート ID〔UUID 以外は `invalid`〕、自動で始めたならその会議アプリ、マイクを選んであるか、相手の声を取り込むか、文字起こしの接続先の区分〔`openai`・`openrouter`・`custom`〕とモデル・言語の既知区分。「その他」の URL・ホスト名・自由入力のモデル名は書かない）、一時停止、再開、停止（止めた理由、録音の時間、残りの文字起こしの仕上げにかかった時間。終了時の待機上限〔TRY-012〕を超えて打ち切ったときは `recording.stopped` を書かずに終了する）を書く。止めた理由は `recording.stopping` の `reason` で、メイン画面の「停止」は `userMain`、トレイの「録音を停止」は `userTray`、ポップアップの「停止」は `userPopup`、そのほかの画面からの停止は `userOther`、会議の終了による自動停止は `meetingEnded`、1 時間を超えた確認で「止める」と答えたときは `checkStop`、その確認に答えがなかったときは `checkUnanswered`、文字起こしの API が HTTP 401 または 403 を返して止めたときは `authError`、マイクを開き直せなかったときは `deviceLost`、アプリの終了は `appQuit`。
+- **LOG-006** ［結合］ 録音の開始（検証済みのノート ID〔UUID 以外は `invalid`〕、自動で始めたならその会議アプリ、マイクを選んであるか、相手の声を取り込むか、文字起こしの接続先の区分〔`openai`・`openrouter`・`custom`〕とモデル・言語の既知区分。「その他」の URL・ホスト名・自由入力のモデル名は書かない）、一時停止、再開、停止（止めた理由、録音の時間、残りの文字起こしの仕上げにかかった時間。終了時の待機上限〔TRY-014〕を超えて打ち切ったときは `recording.stopped` を書かずに終了する）を書く。止めた理由は `recording.stopping` の `reason` で、メイン画面の「停止」は `userMain`、トレイの「録音を停止」は `userTray`、ポップアップの「停止」は `userPopup`、そのほかの画面からの停止は `userOther`、会議の終了による自動停止は `meetingEnded`、1 時間を超えた確認で「止める」と答えたときは `checkStop`、その確認に答えがなかったときは `checkUnanswered`、文字起こしの API が HTTP 401 または 403 を返して止めたときは `authError`、マイクを開き直せなかったときは `deviceLost`、アプリの終了は `appQuit`。
 - **LOG-052** ［単体・結合］ ストリームを作り直したときと、作り直せずにその音源をやめたときは `recording.stream_rebuilt` に、音源（`me` または `them`）、理由（`streamInvalidated`、`deviceUnavailable`、`defaultDeviceChanged`、`streamError`）、続けられたか（`ok`）を書く。cpal の異常から作り直したときは、その通知の `audioErrorKind` と、文末から取れた `osError` も書く。既定の装置が変わったときは、cpal のエラーが無いのでこの二つは書かない。
 - **LOG-053** ［単体・結合］ 録音を始められなかったとき（`recording.start_failed`）は操作段階・エラーの分類・取得できた番号を書き、録音中のエラー（`recording.error`）は問題の分類・音源・原因の分類と番号（`ioKind` を含む）を書く。マイクの一覧の取得に失敗したとき（`recording.devices_failed`）も、エラーの分類と取得できた番号を書く。いずれのときも、録音の操作（`audioOp`）と、cpal が分けたエラーの種類（`audioErrorKind`。`deviceBusy`・`deviceChanged`・`deviceNotAvailable`・`hostUnavailable`・`invalidInput`・`permissionDenied`・`realtimeDenied`・`resourceExhausted`・`streamInvalidated`・`unsupportedConfig`・`unsupportedOperation`・`xrun`・`backendError`・`other`）が分かれば書く。
 - **LOG-054** ［単体］ 録音の記録（LOG-052・LOG-053）の `osError` は、cpal のエラーの文末が ` (os error N)` のときだけ書く。

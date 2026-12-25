@@ -483,7 +483,7 @@ mod tests {
 
     /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
     /// 設定は秘密でないものだけで、API キーは設定済みかどうか、呼び名とマイクは決めてあるかどうかだけ。
-    // [LOG-011][LOG-069][LOG-071][MTG-059]
+    // [LOG-011][LOG-069][LOG-071][MTG-059][MTG-173]
     #[test]
     fn the_bundle_holds_logs_record_and_environment() {
         let dir = tempfile::tempdir().unwrap();
@@ -604,7 +604,7 @@ mod tests {
 
     /// 0.4.3 の meeting.check に残った窓やタブの題・未知イベント・未知欄・読めない行は ZIP に入れない。
     /// 新形式（v: 2）と旧形式（版なし）が混在したログも 1 行ごとに処理し、原本は変えない。
-    // [LOG-073][SET-043][SEC-015]
+    // [LOG-073][SET-043][SEC-022][SEC-024]
     #[test]
     fn old_log_titles_and_unknown_events_stay_out_of_the_saved_and_submitted_bundle() {
         let dir = tempfile::tempdir().unwrap();
@@ -718,7 +718,7 @@ mod tests {
 
     /// 旧版のログに残ったローカルパスや部分マスク済みの断片は
     /// 自由記述の欄ごと除外し、検証できた欄だけを取り出す。2 回通しても結果は変わらない。
-    // [LOG-059][LOG-060][LOG-073][SEC-015]
+    // [LOG-059][LOG-060][LOG-073][SEC-024]
     #[test]
     fn old_log_lines_with_raw_or_partial_masked_paths_omit_free_text_and_stay_idempotent() {
         let lines = [
@@ -991,7 +991,7 @@ mod tests {
         );
     }
 
-    // [LOG-048][LOG-049][LOG-073][MTG-052]
+    // [LOG-048][LOG-049][LOG-073]
     #[test]
     fn slack_fallback_reasons_survive_bundle_validation_and_replay() {
         use crate::meeting_record::{load_record, replay};
@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
-    // [LOG-050][LOG-051][LOG-060][LOG-073][MTG-049]
+    // [LOG-050][LOG-051][LOG-060][LOG-073][MTG-049][MTG-093]
     #[test]
     fn slack_log_switches_survive_zip_without_paths_or_user_names() {
         use crate::debug_log::{DebugLog, LogEvent};
@@ -1153,7 +1153,7 @@ mod tests {
     /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
     /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
     /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
-    // [LOG-025][LOG-029][LOG-034][LOG-037][LOG-060][LOG-073][MTG-058][MTG-059]
+    // [LOG-025][LOG-029][LOG-034][LOG-037][LOG-060][LOG-073][MTG-155][MTG-160][MTG-172]
     #[test]
     fn installed_app_names_survive_v2_log_and_bundle_without_leaking_user_paths() {
         use crate::debug_log::{DebugLog, LogEvent, MeetingCheckFields};

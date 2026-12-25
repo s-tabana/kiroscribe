@@ -1145,7 +1145,7 @@ mod tests {
     }
 
     /// 参加前の画面でも、フレームのマイクの合計が 1 以上なら候補にし、0・移動・閉じる・再読み込み・75 秒で消す。
-    // [MTG-046]
+    // [MTG-046][MTG-193][MTG-194]
     #[test]
     fn a_tab_is_active_while_its_frames_hold_a_microphone() {
         let start = parse_time(STARTED).unwrap();
@@ -1219,7 +1219,7 @@ mod tests {
         );
     }
 
-    // [MTG-047][LOG-026]
+    // [MTG-201][LOG-026]
     #[test]
     fn hello_versions_survive_startup_and_incremental_reads() {
         for len in std::iter::once(1).chain(33..=64) {
@@ -1240,7 +1240,7 @@ mod tests {
 
     /// 起動時の復元と、続きからの読みは、同じ行の適用で同じタブの状態になる。
     /// 古い行は起動時だけ捨て、`hello` は時刻によらず戻す。形の合わない行と、動いていないプロセスは捨てる。
-    // [MTG-047]
+    // [MTG-047][MTG-199][MTG-201][MTG-202]
     #[test]
     fn startup_and_incremental_reads_apply_the_same_lines() {
         let start = parse_time(STARTED).unwrap();
@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     /// プロセスが終わったら、そのタブの候補を消す。
-    // [MTG-046]
+    // [MTG-193]
     #[test]
     fn a_tab_ends_when_its_browser_process_ends() {
         let start = parse_time(STARTED).unwrap();
@@ -1384,7 +1384,7 @@ mod tests {
 
     /// 拡張機能の `hello` が無いブラウザがマイクを使ったら、起動してからブラウザごとに 1 回だけ知らせる。
     /// 知らせない条件のあいだは、1 回に数えない。
-    // [MTG-048]
+    // [MTG-203]
     #[test]
     fn a_browser_without_the_extension_is_announced_once() {
         let mut notices = ExtensionNotices::default();
@@ -1452,7 +1452,7 @@ mod tests {
         .is_empty()
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-195][MTG-196][MTG-200]
     #[test]
     fn rollback_preserves_notification_age_for_monotonic_heartbeats() {
         for version in ["0.5.2", "0.5.10", "1.0.0"] {
@@ -1471,7 +1471,7 @@ mod tests {
         }
     }
 
-    // [MTG-046]
+    // [MTG-197]
     #[test]
     fn rollback_keeps_legacy_and_unknown_senders_active_until_their_next_heartbeat() {
         for version in [None, Some("0.5.1"), Some("0.5.2-beta"), Some("0.4.99")] {
@@ -1493,7 +1493,7 @@ mod tests {
         }
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-195][MTG-196][MTG-200]
     #[test]
     fn rollback_gives_a_new_notification_its_full_lifetime() {
         let dir = tempfile::tempdir().unwrap();
@@ -1512,7 +1512,7 @@ mod tests {
         assert!(!poll_mic(&mut watcher, -309_999, 290_001));
     }
 
-    // [MTG-047]
+    // [MTG-200]
     #[test]
     fn rollback_limits_future_timestamps_but_allows_concurrent_writes() {
         // 調査中の追記は受信時刻以降に読み、時計が戻る前の通知は調査開始時に読む。
@@ -1541,7 +1541,7 @@ mod tests {
         }
     }
 
-    // [MTG-046]
+    // [MTG-195]
     #[test]
     fn rollback_preserves_age_across_reconnects_and_multiple_clock_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1558,7 +1558,7 @@ mod tests {
         assert!(!poll_mic(&mut watcher, -554_999, 75_001));
     }
 
-    // [MTG-046]
+    // [MTG-197]
     #[test]
     fn rollback_keeps_legacy_pages_after_reinstall() {
         for (first, second) in [
@@ -1581,7 +1581,7 @@ mod tests {
         }
     }
 
-    // [MTG-046]
+    // [MTG-196]
     #[test]
     fn rollback_then_restore_keeps_a_recent_notification() {
         let dir = tempfile::tempdir().unwrap();
@@ -1593,7 +1593,7 @@ mod tests {
         assert!(poll_mic(&mut watcher, 14_000, 14_000));
     }
 
-    // [MTG-046]
+    // [MTG-196]
     #[test]
     fn rollback_after_a_forward_jump_restores_a_recent_notification() {
         let dir = tempfile::tempdir().unwrap();
@@ -1605,7 +1605,7 @@ mod tests {
         assert!(poll_mic(&mut watcher, 4_000, 4_000));
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-196][MTG-200]
     #[test]
     fn rollback_during_a_poll_keeps_the_concurrent_notification() {
         let dir = tempfile::tempdir().unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
 
     const WAITING_ROOM: &str = r#"{"kind":"mics","tabId":3,"frameId":0,"host":"meet.google.com","micCount":1,"connectionCount":0}"#;
 
-    // [MTG-046][MTG-047]
+    // [MTG-200]
     #[test]
     fn startup_with_a_fast_clock_keeps_the_meeting_when_the_clock_recovers() {
         use crate::meetings::{MeetingEvent, MeetingTracker, Observation};
@@ -1667,7 +1667,7 @@ mod tests {
         );
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-199][MTG-200]
     #[test]
     fn startup_after_receipt_limits_waiting_room_lifetime_after_rollback() {
         let dir = tempfile::tempdir().unwrap();
@@ -1680,7 +1680,7 @@ mod tests {
         assert!(!poll_mic(&mut watcher, -494_999, 75_001));
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-196][MTG-199]
     #[test]
     fn startup_after_receipt_preserves_wall_clock_expiry() {
         let dir = tempfile::tempdir().unwrap();
@@ -1703,7 +1703,7 @@ mod tests {
         assert!(poll_mic(watcher, -500_000, 100_000));
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-197][MTG-201]
     #[test]
     fn startup_after_reinstall_keeps_legacy_pages() {
         let dir = tempfile::tempdir().unwrap();
@@ -1713,7 +1713,7 @@ mod tests {
         assert_legacy_lifetime(&mut BrowserSignalWatcher::with_dir(dir.path()));
     }
 
-    // [MTG-044][MTG-046][MTG-047]
+    // [MTG-197][MTG-201]
     #[test]
     fn startup_after_rotation_uses_legacy_hello_from_previous_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1724,7 +1724,7 @@ mod tests {
         assert_legacy_lifetime(&mut BrowserSignalWatcher::with_dir(dir.path()));
     }
 
-    // [MTG-044][MTG-046][MTG-047]
+    // [MTG-197]
     #[test]
     fn rotation_after_reinstall_keeps_legacy_pages() {
         let dir = tempfile::tempdir().unwrap();
@@ -1738,7 +1738,7 @@ mod tests {
         assert_legacy_lifetime(&mut watcher);
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-195][MTG-198][MTG-202]
     #[test]
     fn browser_restart_with_the_same_pid_clears_legacy_version() {
         use std::io::Write;
@@ -1775,7 +1775,7 @@ mod tests {
         assert!(!active(-522_999, 77_001));
     }
 
-    // [MTG-047][MTG-062]
+    // [MTG-201]
     #[test]
     fn startup_after_reinstall_displays_the_last_version() {
         let dir = tempfile::tempdir().unwrap();
@@ -1786,7 +1786,7 @@ mod tests {
         assert_eq!(view.processes[0].hello_version.as_deref(), Some("0.5.2"));
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-200]
     #[test]
     fn rollback_during_file_creation_keeps_the_first_notification() {
         let dir = tempfile::tempdir().unwrap();
@@ -1797,7 +1797,7 @@ mod tests {
         assert_concurrent_notification(&mut watcher);
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-047][MTG-200]
     #[test]
     fn rollback_during_rotation_keeps_notifications_in_either_file() {
         for in_previous in [true, false] {
@@ -1816,7 +1816,7 @@ mod tests {
         }
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-196]
     #[test]
     fn rollback_checks_expiry_at_the_start_of_the_poll() {
         let dir = tempfile::tempdir().unwrap();
@@ -1831,7 +1831,7 @@ mod tests {
         assert!(!poll_mic(&mut watcher, -524_899, 75_101));
     }
 
-    // [MTG-043][MTG-046][MTG-047]
+    // [MTG-194][MTG-197]
     #[test]
     fn legacy_extension_signals_preserve_meeting_start_and_end() {
         use crate::meetings::{MeetingEvent, MeetingTracker, Observation};
@@ -1955,7 +1955,7 @@ mod tests {
             .collect()
     }
 
-    // [MTG-046]
+    // [MTG-195][MTG-196]
     #[test]
     fn rollback_expires_every_frame_in_every_tab() {
         assert!(
@@ -1963,7 +1963,7 @@ mod tests {
         );
     }
 
-    // [MTG-046]
+    // [MTG-197]
     #[test]
     fn rollback_keeps_only_the_legacy_browser_active() {
         assert_eq!(
@@ -1972,7 +1972,7 @@ mod tests {
         );
     }
 
-    // [MTG-046]
+    // [MTG-195]
     #[test]
     fn rollback_expires_both_updated_browsers() {
         assert!(
@@ -1980,7 +1980,7 @@ mod tests {
         );
     }
 
-    // [MTG-046][MTG-047]
+    // [MTG-047][MTG-196][MTG-200]
     #[test]
     fn rollback_during_rotation_keeps_each_notification_deadline() {
         let dir = tempfile::tempdir().unwrap();

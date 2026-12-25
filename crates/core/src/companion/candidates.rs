@@ -217,7 +217,7 @@ fn plain(text: &str) -> Vec<char> {
         .collect()
 }
 
-/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-012）と同じ。
+/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-023）と同じ。
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let grams = |chars: &[char]| -> std::collections::HashSet<(char, char)> {
         let mut set: std::collections::HashSet<(char, char)> =
@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    // [CMP-043]
+    // [CMP-043][CMP-082]
     #[test]
     fn send_forms_drop_full_paths_and_url_queries() {
         let folder = Path::new("/home/tabana/共有資料");
@@ -525,7 +525,7 @@ mod tests {
         }]
     }
 
-    // [CMP-013][IDX-034][CMP-056]
+    // [CMP-064][CMP-056]
     #[test]
     fn no_content_folders_send_no_excerpt() {
         let candidates = merge(
@@ -543,7 +543,6 @@ mod tests {
     }
 
     /// 外したフォルダの資料は、索引から消える前に探しても候補にしない（「中身を送らない」だったかを確かめられない）。
-    // [CMP-012][IDX-010][IDX-034]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
         let candidates = merge(
@@ -574,7 +573,7 @@ mod tests {
     }
 
     /// 送るのは、抜粋の元の本文で URL を見つけて整えたもの。題名と場所の中の URL も整える。
-    // [CMP-043]
+    // [CMP-079]
     #[test]
     fn every_field_to_send_drops_url_queries() {
         let mut hit = note_hit("n", "https://Docs.example.com/d?usp=sharing の確認", 1, 1);
@@ -597,7 +596,7 @@ mod tests {
         );
     }
 
-    // [CMP-012]
+    // [CMP-012][CMP-063]
     #[test]
     fn merges_sources_into_the_top_eight() {
         let hits: Vec<Hit> = (0..6)
@@ -788,7 +787,7 @@ mod tests {
         );
     }
 
-    // [IDX-024][CMP-012][CMP-043][CMP-056][CMP-057]
+    // [IDX-024][IDX-076][CMP-079][CMP-082][CMP-056][CMP-057]
     #[test]
     fn browser_pages_send_only_the_title_and_the_url_without_query_and_fragment() {
         let url = "http://wiki.example.com/docs(1)/expense?id=EXAMPLE";
@@ -858,7 +857,7 @@ mod tests {
         assert!(!message.contains("経理 / 申請"), "{message}");
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-012][CMP-063]
     #[test]
     fn browser_pages_rank_with_the_other_sources_and_keep_excerpts_short() {
         let long = "長".repeat(700);
@@ -881,7 +880,7 @@ mod tests {
     }
 
     /// ブラウザは、題名のないページの題名を、スキームや `www.` を省いた URL にする。
-    // [IDX-024][CMP-043]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_shaped_like_the_url_are_not_sent() {
         for (url, title) in [
@@ -980,7 +979,7 @@ mod tests {
         }
     }
 
-    // [IDX-024][CMP-043]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_keep_their_words_and_drop_queries_of_the_same_host() {
         let sent = |url: &str, title: &str| {
@@ -1065,7 +1064,7 @@ mod tests {
         }
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-062]
     #[test]
     fn pages_sent_alike_are_merged_into_the_newest_one() {
         let mut pages: Vec<PageHit> = (0..8)
@@ -1114,7 +1113,7 @@ mod tests {
         );
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-062]
     #[test]
     fn merged_pages_are_ranked_by_their_best_match() {
         // フォルダ「経費精算」のブックマーク（?view=1）は 2 語に一致し、同じページの履歴（?view=2）は 1 語に一致する

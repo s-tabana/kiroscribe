@@ -103,7 +103,7 @@ fn run_auto_update_step(h: &Harness) {
 }
 
 /// 手動の確認: 見つかれば状態に出し、確認できなければ理由を返す。
-// [UPD-006][UPD-020]
+// [UPD-006][UPD-042][UPD-020]
 #[test]
 fn checking_by_hand_reports_the_result_or_the_reason() {
     let h = Harness::new();
@@ -286,7 +286,7 @@ fn a_recording_started_during_the_download_stops_the_install() {
 
 /// 自動インストールの設定: オフなら知らせるだけ。オンにすると、すぐダウンロードして署名を確かめておく。
 /// オフに戻すと、ダウンロード済みのファイルを捨てて、知らせるだけに戻る。
-// [UPD-020][UPD-021][UPD-022][UPD-026][IPC-008][LOG-019][LOG-023][LOG-024]
+// [UPD-020][UPD-021][UPD-022][UPD-051][UPD-026][UPD-055][IPC-008][LOG-019][LOG-023][LOG-024]
 #[test]
 fn automatic_download_follows_the_setting_without_a_restart() {
     let h = Harness::with_endpoint("/update-signed/latest.json");
@@ -381,7 +381,7 @@ fn automatic_download_follows_the_setting_without_a_restart() {
 }
 
 /// 手動で取得したファイルの署名が合わないときは、次の確認が成功するまで自動で再取得しない。
-// [UPD-010][UPD-015][UPD-021]
+// [UPD-010][UPD-047]
 #[test]
 fn failed_manual_download_waits_for_a_successful_check_before_downloading_again() {
     let h = Harness::new();
@@ -404,7 +404,7 @@ fn failed_manual_download_waits_for_a_successful_check_before_downloading_again(
 }
 
 /// 手動でのインストールに失敗した後は、次の更新確認が成功するまで自動では再試行しない。
-// [UPD-015][UPD-021][UPD-023][UPD-026]
+// [UPD-047][UPD-053][UPD-026]
 #[test]
 fn failed_manual_install_waits_for_a_successful_check_before_downloading_again() {
     let h = Harness::with_endpoint("/update-signed/latest.json");
@@ -440,7 +440,7 @@ fn failed_manual_install_waits_for_a_successful_check_before_downloading_again()
 }
 
 /// 自動インストールがオンでも、署名の合わない更新は持たない。そのことは画面に知らせず、すぐには試し直さない。
-// [UPD-021][UPD-027]
+// [UPD-049][UPD-027]
 #[test]
 fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
     let h = Harness::new();
@@ -520,7 +520,7 @@ fn ready_update() -> Harness {
     h
 }
 
-// [UPD-012][TRY-004]
+// [UPD-043]
 #[test]
 fn manual_install_waits_for_the_tray_save() {
     let h = ready_update();
@@ -530,7 +530,7 @@ fn manual_install_waits_for_the_tray_save() {
     assert!(phases(&h).contains(&json!("installing")));
 }
 
-// [UPD-022][TRY-004]
+// [UPD-052]
 #[test]
 fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
     let h = ready_update();
@@ -541,7 +541,7 @@ fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
 }
 
 /// 追加の署名が合格しない更新は知らせず、手動の確認には理由を返す。記録には種類と版だけを書く。
-// [UPD-034][LOG-020][LOG-021][SEC-010]
+// [UPD-034][LOG-020][LOG-021][UPD-042][SEC-010]
 #[test]
 fn an_update_without_a_valid_additional_signature_is_not_offered() {
     let h = Harness::with_endpoint(CHANGING);
@@ -912,7 +912,7 @@ fn an_http_endpoint_is_refused_unless_the_setting_allows_it() {
 }
 
 /// 読めない `latest.json` と、取得できない配布物は、応答の本文を記録せずに失敗にする。
-// [UPD-006][UPD-015][UPD-033][LOG-020]
+// [UPD-042][UPD-015][UPD-033][LOG-020]
 #[test]
 fn an_unreadable_latest_json_or_package_fails_without_logging_the_response() {
     let h = Harness::with_endpoint(CHANGING);

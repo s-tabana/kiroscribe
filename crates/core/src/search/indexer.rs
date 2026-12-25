@@ -179,7 +179,7 @@ pub struct IndexStatus {
     pub revision: u64,
 }
 
-/// 読めなかったプロファイルの履歴かブックマーク 1 件（IDX-025）。
+/// 読めなかったプロファイルの履歴かブックマーク 1 件（IDX-084）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserFailure {
@@ -3792,7 +3792,7 @@ mod tests {
             .collect()
     }
 
-    // [IDX-009]
+    // [IDX-091]
     #[test]
     fn watch_errors_and_dropped_notifications_rescan_every_folder() {
         use notify::event::{EventKind, Flag};
@@ -3814,6 +3814,41 @@ mod tests {
             ["見張り直す"],
             "見張りに失敗した"
         );
+    }
+
+    /// 見張りの知らせを取りこぼしたときと見張りに失敗したときは、すべてのフォルダの変更を反映する。
+    /// 見張りに失敗したときは、見張り直す。
+    // [IDX-091]
+    #[test]
+    fn lost_notifications_and_watch_failures_reflect_changes_in_every_folder() {
+        for (message, watched) in [(Message::Rescan, 0), (Message::WatchFailed, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = rebuild_folders(dir.path());
+            let (indexer, mut worker, rx) =
+                queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders);
+            // 見張りが止まり、変更の知らせが届かない状態にする
+            worker.watcher = None;
+            worker.watched.clear();
+            for folder in &folders {
+                std::fs::write(Path::new(&folder.path).join("b.txt"), "追加資料").unwrap();
+            }
+
+            let (tx, seen) = channel();
+            for message in [
+                message,
+                Message::TestFlush,
+                Message::TestInspect(Box::new(move |worker| {
+                    tx.send(worker.watched.len()).unwrap();
+                })),
+                Message::Shutdown,
+            ] {
+                indexer.inner.tx.send(message).unwrap();
+            }
+            worker.run(rx);
+            let status = indexer.status();
+            assert!(status.folders.iter().all(|folder| folder.files == 2));
+            assert_eq!(seen.recv().unwrap(), watched);
+        }
     }
 
     impl Worker {
@@ -3859,7 +3894,7 @@ mod tests {
         drop(connection);
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-009][IDX-100][IDX-043]
     #[test]
     fn watched_file_deletions_are_batched_before_additions() {
         for rescan in [false, true] {
@@ -3931,7 +3966,7 @@ mod tests {
         }
     }
 
-    // [IDX-003][IDX-009]
+    // [IDX-009]
     #[test]
     fn watched_rename_at_file_limit_keeps_the_file_indexed() {
         let dir = tempfile::tempdir().unwrap();
@@ -3962,7 +3997,7 @@ mod tests {
         assert!(!state.lock().unwrap().status.folders[0].truncated);
     }
 
-    // [IDX-003][IDX-009]
+    // [IDX-094]
     #[cfg(windows)]
     #[test]
     fn watched_case_only_rename_uses_the_name_on_disk() {
@@ -4013,6 +4048,43 @@ mod tests {
         }
     }
 
+    // [IDX-094]
+    #[cfg(windows)]
+    #[test]
+    fn watched_case_only_rename_of_a_parent_directory_uses_the_name_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        let before_dir = root.join("Sub");
+        let after_dir = root.join("sub");
+        std::fs::create_dir_all(&before_dir).unwrap();
+        let before = before_dir.join("a.txt");
+        let after = after_dir.join("a.txt");
+        std::fs::write(&before, "予算の資料").unwrap();
+
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(
+            dir.path().join(INDEX_FILE_FOR_TEST),
+            state.clone(),
+            Arc::default(),
+        );
+        let (mut done, mut total) = (0, 0);
+        assert!(worker.scan_folder(&root, false, 1, &mut done, &mut total));
+        assert!(worker.index.as_ref().unwrap().contains(&before).unwrap());
+
+        std::fs::rename(&before_dir, &after_dir).unwrap();
+        // 改名前のパスの知らせだけが届いた場合も、フォルダを調べ直す。
+        worker.apply_changes(BTreeSet::from([before.clone()]));
+
+        let index = worker.index.as_ref().unwrap();
+        assert!(index.contains(&after).unwrap());
+        assert!(!index.contains(&before).unwrap());
+        assert_eq!(index.stored_rows(&root).unwrap(), 1);
+        let hits = index.search(&["予算".into()], 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, after);
+    }
+
     fn wait_for(indexer: &Indexer, what: &str, check: impl Fn(&IndexStatus) -> bool) {
         wait_for_status(|| indexer.status(), what, check);
     }
@@ -4036,7 +4108,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-009][IDX-010][IDX-011][IDX-027][CMP-032]
+    // [IDX-010][IDX-098][IDX-050][IDX-052]
     #[cfg(windows)]
     #[test]
     fn case_renames_of_the_root_and_its_parent_keep_the_index_and_watcher() {
@@ -4163,10 +4235,23 @@ mod tests {
         assert_eq!(index.stored_rows(&root).unwrap(), 0);
     }
 
-    // [IDX-010][IDX-027]
+    // [IDX-097][IDX-050][IDX-056]
     #[cfg(windows)]
     #[test]
     fn replacement_at_the_registered_place_is_indexed_after_confirming_a_case_rename() {
+        check_replacement_after_a_case_rename("Docs");
+    }
+
+    // [IDX-097]
+    #[cfg(windows)]
+    #[test]
+    fn replacement_at_the_last_confirmed_place_is_indexed() {
+        check_replacement_after_a_case_rename("docs");
+    }
+
+    /// 大文字と小文字だけの改名を確認したあとで、`spelling` の表記でフォルダを作り直す。
+    #[cfg(windows)]
+    fn check_replacement_after_a_case_rename(spelling: &str) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Docs");
         let file = root.join("a.txt");
@@ -4209,7 +4294,7 @@ mod tests {
         assert_eq!(saved(), [confirmed]);
 
         std::fs::rename(&renamed, dir.path().join("退避")).unwrap();
-        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(dir.path().join(spelling)).unwrap();
         // パス・大きさ・更新日時が同じでも、新しいフォルダの資料を読み直す。
         std::fs::write(&file, "予算の資料").unwrap();
         std::fs::File::options()
@@ -4238,7 +4323,7 @@ mod tests {
         assert_eq!(hits[0].path, file);
     }
 
-    // [IDX-010][IDX-027][CMP-032]
+    // [IDX-095][IDX-050][CMP-072]
     #[cfg(windows)]
     #[test]
     fn a_case_different_replacement_is_missing() {
@@ -4282,7 +4367,7 @@ mod tests {
         assert_eq!(indexer.file_to_open(&path), None);
     }
 
-    // [IDX-027][CMP-032]
+    // [IDX-052]
     #[cfg(windows)]
     #[test]
     fn opening_a_file_retries_saving_the_real_place_without_changing_the_binding() {
@@ -4363,7 +4448,7 @@ mod tests {
         assert_eq!(binding(), original_binding);
     }
 
-    // [IDX-001][IDX-034]
+    // [IDX-038][IDX-052]
     #[cfg(windows)]
     #[test]
     fn folder_options_update_the_place_only_for_the_same_registration() {
@@ -4408,7 +4493,7 @@ mod tests {
         );
     }
 
-    // [CMP-032]
+    // [CMP-074]
     #[test]
     fn unc_paths_use_the_standard_form_when_the_name_and_length_allow_it() {
         for extension in ["docx", "xlsx", "pdf"] {
@@ -4440,7 +4525,7 @@ mod tests {
         assert!(ordinary_unc_path(&format!(r"\\?\UNC\server\share\{stem}a.pdf")).is_none());
     }
 
-    // [CMP-032]
+    // [CMP-032][CMP-072][CMP-074][CMP-075]
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opening_a_companion_file_checks_the_index_and_resolves_only_links_above_the_registered_root()
@@ -4512,7 +4597,7 @@ mod tests {
     /// 開いたときに実際の場所が取れず、足したときと同じ場所かを確かめられないフォルダは、識別子と作成日時が同じでも
     /// 中身を読まない。それまでの索引も消し、「確認が必要」にする（選び直しても、確かめられなければ足せない）。
     /// 実際の場所を確かめられるようになったら、読み直す。
-    // [IDX-027]
+    // [IDX-053]
     #[test]
     fn a_folder_whose_real_place_cannot_be_confirmed_is_not_read() {
         use super::super::walk::test_hooks;
@@ -4584,7 +4669,7 @@ mod tests {
 
     /// オフにしたときに索引を消せなければ、すぐに検索を止め、消去待ちを記録する（起動し直しても続く）。
     /// 消し終える前にオンに戻しても、消去待ちのまま消し直し、消し終えてから検索を再開して、いまの中身を読み直す。
-    // [IDX-028]
+    // [IDX-117]
     #[test]
     fn an_index_that_could_not_be_erased_when_turned_off_stays_out_of_search() {
         let dir = tempfile::tempdir().unwrap();
@@ -4643,7 +4728,7 @@ mod tests {
 
     /// 消去待ちのままオンに戻したあと、消せるようになってから「索引を作り直す」を押したときも、空にし終えたら
     /// 消去待ちを解いて検索を再開する（作り直し終えたあとに、検索が止まったまま残らない）。
-    // [IDX-011][IDX-028]
+    // [IDX-104][IDX-117]
     #[test]
     fn rebuilding_an_index_waiting_to_be_erased_resumes_search() {
         let dir = tempfile::tempdir().unwrap();
@@ -4680,7 +4765,7 @@ mod tests {
 
     /// オフにしたときに中身を空にできず、ファイルも消せないときは、ファイルを消す前に検索を止める
     /// （消せなかった直後に開いた接続からも、残った中身を検索させない）。
-    // [IDX-028]
+    // [IDX-117]
     #[test]
     fn search_is_suspended_before_the_index_files_fail_to_be_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4700,7 +4785,7 @@ mod tests {
     }
 
     /// オフのまま起動したときも、前回の起動から消去待ちの索引は、命令を待たずに消し、消去待ちを解く。
-    // [IDX-028]
+    // [IDX-117]
     #[test]
     fn an_index_waiting_to_be_erased_is_erased_after_starting_while_off() {
         let dir = tempfile::tempdir().unwrap();
@@ -4892,7 +4977,7 @@ mod tests {
         pub(super) static CONTENT_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
     }
 
-    // [IDX-035]
+    // [IDX-110]
     #[test]
     fn read_only_index_limits_content_reads_and_resumes_at_next_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -4945,7 +5030,6 @@ mod tests {
         );
     }
 
-    // [IDX-035]
     #[test]
     fn file_updates_report_counts_before_the_last_file() {
         for retry in [true, false] {
@@ -5058,13 +5142,13 @@ mod tests {
         assert_eq!(state.lock().unwrap().status.files, 2);
     }
 
-    // [IDX-008][IDX-009][IDX-011]
+    // [IDX-089]
     #[test]
     fn pending_rebuild_includes_file_changes_before_reporting_ready() {
         check_pending_commands(|_, _| vec![Command::Rebuild]);
     }
 
-    // [IDX-008][IDX-009]
+    // [IDX-089]
     #[test]
     fn pending_folder_addition_includes_file_changes_before_reporting_ready() {
         check_pending_commands(|folders, dir| {
@@ -5075,7 +5159,7 @@ mod tests {
         });
     }
 
-    // [IDX-008][IDX-009][IDX-028]
+    // [IDX-089]
     #[test]
     fn pending_disable_and_enable_include_file_changes_before_reporting_ready() {
         check_pending_commands(|folders, _| {
@@ -5083,7 +5167,7 @@ mod tests {
         });
     }
 
-    // [IDX-009][IDX-035]
+    // [IDX-088]
     #[test]
     fn file_updates_preserve_build_progress_until_completion() {
         let dir = tempfile::tempdir().unwrap();
@@ -5107,7 +5191,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), (IndexState::Ready, 0, 0, 2));
     }
 
-    // [IDX-008][IDX-009][IDX-035]
+    // [IDX-043]
     #[test]
     fn file_updates_preserve_build_progress_after_deletion_and_between_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -5161,7 +5245,7 @@ mod tests {
         check(BTreeSet::from(files), 1, 2, 3);
     }
 
-    // [IDX-008][IDX-011][IDX-035]
+    // [IDX-089]
     #[test]
     fn file_retry_due_before_rebuild_does_not_report_ready() {
         let dir = tempfile::tempdir().unwrap();
@@ -5294,20 +5378,20 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-102][IDX-104]
     #[test]
     fn rebuild_search_during_scan() {
         check_rebuild_search(None, false);
     }
 
-    // [IDX-011][IDX-017][IDX-027]
+    // [IDX-102][IDX-104]
     #[test]
     fn rebuild_search_after_folder_change() {
         check_rebuild_search(Some(true), false);
         check_rebuild_search(Some(false), false);
     }
 
-    // [IDX-011][IDX-017][IDX-027]
+    // [IDX-102][IDX-104][IDX-106]
     #[test]
     fn rebuild_search_after_queued_folder_change() {
         check_rebuild_search(Some(true), true);
@@ -5410,7 +5494,38 @@ mod tests {
         assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
     }
 
-    // [IDX-011][IDX-017][IDX-035]
+    // [IDX-102]
+    #[test]
+    fn rebuild_reloads_every_note_except_the_one_being_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let indexer = Indexer::spawn(path.clone(), |_| {});
+        indexer.set_note_source(MemoryNotes::with(
+            ["a", "b", "c"].map(|id| note_doc(id, "精算")).to_vec(),
+        ));
+        indexer.enable(Vec::new());
+        indexer.set_recording_note(Some("b"));
+        indexer.set_notes(true);
+        // 録音中のノートは検索にも出ないので、索引の行を読んで確かめる。
+        let stored = || {
+            let index = SearchIndex::open_existing(&path).unwrap();
+            let mut ids = index.note_ids().unwrap();
+            ids.sort();
+            ids
+        };
+        let found = || indexer.search(&["精算".into()], None, 8).1.len();
+        wait_for(&indexer, "ノートの索引", |_| found() == 2);
+        assert_eq!(stored(), ["a", "c"]);
+
+        // 「索引を作り直す」のコマンドと同じ順で呼ぶ。
+        indexer.rebuild().unwrap();
+        indexer.set_notes(true);
+        wait_for(&indexer, "ノートの入れ直し", |_| found() == 2);
+        assert_eq!(stored(), ["a", "c"]);
+        stop(indexer);
+    }
+
+    // [IDX-105][IDX-125]
     #[test]
     fn rebuild_search_defers_notes_while_locked() {
         // 全件を読み直す場合と、フォルダ変更後に変更のない資料だけが残った場合。
@@ -5463,13 +5578,13 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-105][IDX-125]
     #[test]
     fn rebuild_lock_retries_note_during_scan() {
         check_note_retry_during_scan(false);
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-105][IDX-122]
     #[test]
     fn rebuild_lock_retries_clear_during_scan() {
         check_note_retry_during_scan(true);
@@ -5511,7 +5626,7 @@ mod tests {
         );
     }
 
-    // [IDX-011][IDX-017][IDX-035]
+    // [IDX-105][IDX-125]
     #[test]
     fn rebuild_lock_waits_once_across_note_retry_interval() {
         let dir = tempfile::tempdir().unwrap();
@@ -5546,7 +5661,7 @@ mod tests {
         assert_eq!(indexer.search(&["精算".into()], None, 8).1.len(), 2);
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-125]
     #[test]
     fn rebuild_lock_resumes_notes_on_new_request() {
         for rebuild in [true, false] {
@@ -5584,7 +5699,7 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-105][IDX-125]
     #[test]
     fn rebuild_lock_defers_deleted_notes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5608,7 +5723,7 @@ mod tests {
         lock.execute_batch("ROLLBACK").unwrap();
     }
 
-    // [IDX-011][IDX-035]
+    // [IDX-111][IDX-112]
     #[test]
     fn rebuild_lock_defers_folder_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -5674,7 +5789,7 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // [IDX-011][IDX-035]
+    // [IDX-109]
     #[test]
     fn rebuild_lock_keeps_registering_after_local_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -5696,7 +5811,6 @@ mod tests {
         assert_eq!(indexer.search(&["改訂版".into()], None, 8).0.len(), 2);
     }
 
-    // [IDX-011][IDX-017]
     #[test]
     fn rebuild_lock_waits_for_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -5714,19 +5828,19 @@ mod tests {
         assert!(worker.receive_timeout(ROOT_CHECK_INTERVAL, true).is_zero());
     }
 
-    // [IDX-027][IDX-035][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_at_startup_keeps_other_sources() {
         check_folder_lock(true, false);
     }
 
-    // [IDX-027][IDX-035][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_on_change_keeps_other_sources() {
         check_folder_lock(false, false);
     }
 
-    // [IDX-027][IDX-035][IDX-017]
+    // [IDX-056][IDX-111]
     #[test]
     fn folder_lock_after_file_failure_keeps_other_sources() {
         check_folder_lock(false, true);
@@ -5794,7 +5908,7 @@ mod tests {
         assert_eq!(source.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
-    // [IDX-011][IDX-028][IDX-035]
+    // [IDX-111][IDX-114]
     #[test]
     fn rebuild_lock_resumes_folders_on_new_request() {
         for rebuild in [true, false] {
@@ -5824,7 +5938,7 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-017][IDX-035]
+    // [IDX-111]
     #[test]
     fn rebuild_lock_skips_deletions_and_note_reset_after_deferred_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -5850,7 +5964,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-105]
     #[test]
     fn rebuild_lock_restores_timeout_after_scan_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -5873,7 +5987,7 @@ mod tests {
         assert_eq!(worker.index.as_ref().unwrap().lock_wait_ms(), 2000);
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-111]
     #[test]
     fn folder_lock_defers_erasing_unbound_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -5911,13 +6025,13 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-126]
     #[test]
     fn full_index_keeps_small_notes_during_retry() {
         check_full_note(false);
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-126]
     #[test]
     fn full_index_keeps_small_notes_during_rebuild() {
         check_full_note(true);
@@ -5952,19 +6066,19 @@ mod tests {
         assert_eq!(worker.note_retry, BTreeSet::from(["a".into()]));
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-056]
     #[test]
     fn full_index_keeps_changes_after_folder_removal() {
         check_full_folder(true, false);
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-056]
     #[test]
     fn full_index_keeps_changes_after_folder_replacement() {
         check_full_folder(false, false);
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-056]
     #[test]
     fn full_index_registers_another_folder_during_replacement() {
         check_full_folder(false, true);
@@ -6047,7 +6161,34 @@ mod tests {
         worker.run(rx);
     }
 
-    // [IDX-010][IDX-027][IDX-035]
+    /// 同じ場所で作り直したフォルダの資料は、新しい実体から読み直して索引に入ってから開ける。
+    // [CMP-073]
+    #[test]
+    fn a_file_in_a_recreated_folder_is_opened_after_it_is_indexed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let root = Path::new(&folders[0].path);
+        let file = root.join("a.txt");
+        let (indexer, mut worker, _rx) =
+            queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        assert!(indexer.file_to_open(&file).is_some());
+
+        replace_watched_folder(root);
+        std::fs::write(&file, "改訂版").unwrap();
+        assert!(
+            indexer.file_to_open(&file).is_none(),
+            "索引にあるのは、前の実体の資料"
+        );
+        worker.check_roots();
+        assert_eq!(
+            indexer.search(&["改訂版".into()], None, 8).0.len(),
+            2,
+            "新しい実体から読み直す"
+        );
+        assert!(indexer.file_to_open(&file).is_some());
+    }
+
+    // [IDX-097][IDX-056][IDX-111]
     #[test]
     fn recreated_folder_waits_for_retry_after_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -6111,7 +6252,7 @@ mod tests {
         (indexer, worker, rx, root)
     }
 
-    // [IDX-003][IDX-027][IDX-035]
+    // [IDX-097]
     #[test]
     fn truncated_folder_recreated_during_lock_shows_only_zero() {
         let dir = tempfile::tempdir().unwrap();
@@ -6131,7 +6272,7 @@ mod tests {
         assert!(!indexer.status().folders[0].truncated);
     }
 
-    // [IDX-003][IDX-027][IDX-035]
+    // [IDX-097]
     #[test]
     fn truncated_folder_recreated_on_full_disk_shows_only_zero() {
         let dir = tempfile::tempdir().unwrap();
@@ -6144,13 +6285,13 @@ mod tests {
         assert!(!indexer.status().folders[0].truncated);
     }
 
-    // [IDX-001][IDX-003][IDX-027][IDX-035]
+    // [IDX-042]
     #[test]
     fn truncated_folder_reselected_on_full_disk_shows_only_zero() {
         check_truncated_folder_reselection(false);
     }
 
-    // [IDX-001][IDX-003][IDX-027][IDX-035]
+    // [IDX-042]
     #[test]
     fn truncated_folder_reselected_while_index_is_locked_shows_only_zero() {
         check_truncated_folder_reselection(true);
@@ -6188,7 +6329,7 @@ mod tests {
         }
     }
 
-    // [IDX-003][IDX-027][IDX-035]
+    // [IDX-003]
     #[test]
     fn truncated_folder_over_limit_again_after_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -6206,7 +6347,7 @@ mod tests {
         assert!(indexer.status().folders[0].truncated);
     }
 
-    // [IDX-003][IDX-010][IDX-027]
+    // [IDX-003][IDX-097]
     #[test]
     fn truncated_folder_keeps_limit_until_replaced_while_index_is_locked() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -6230,13 +6371,13 @@ mod tests {
         assert!(!indexer.status().folders[0].truncated);
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003][IDX-097]
     #[test]
     fn folder_status_after_recreation_while_index_is_locked() {
         check_return_while_locked(false);
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[test]
     fn folder_status_after_original_returns_while_index_is_locked() {
         check_return_while_locked(true);
@@ -6277,7 +6418,7 @@ mod tests {
         assert_eq!(row.truncated, original);
     }
 
-    // [IDX-003][IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_after_disappearance_during_scan() {
         let dir = tempfile::tempdir().unwrap();
@@ -6288,19 +6429,19 @@ mod tests {
         assert!(!indexer.status().folders[0].truncated);
     }
 
-    // [IDX-001][IDX-003]
+    // [IDX-038]
     #[test]
     fn folder_status_after_reselecting_truncated_during_rebuild() {
         check_reselection_during_scan(true, false);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-038][IDX-039]
     #[test]
     fn folder_status_after_reselecting_missing_during_rebuild() {
         check_reselection_during_scan(true, true);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-038][IDX-039]
     #[test]
     fn folder_status_after_reselecting_missing_before_next_check() {
         check_reselection_during_scan(false, true);
@@ -6313,7 +6454,7 @@ mod tests {
         worker.handle_queued(generation, command);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_pending_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -6334,7 +6475,7 @@ mod tests {
         assert!(indexer.status().folders[1].missing);
     }
 
-    // [IDX-001][IDX-003][IDX-027]
+    // [IDX-003]
     #[test]
     fn folder_status_pending_limit_and_confirmation() {
         use super::super::walk::test_hooks;
@@ -6366,7 +6507,7 @@ mod tests {
         assert!(!indexer.status().folders[1].unconfirmed);
     }
 
-    // [IDX-001][IDX-003][IDX-010][IDX-017]
+    // [IDX-038][IDX-039]
     #[test]
     fn folder_status_queued_rebuild_then_reselection() {
         let dir = tempfile::tempdir().unwrap();
@@ -6407,25 +6548,25 @@ mod tests {
             .all(|row| row.files == 1));
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[test]
     fn folder_status_locked_on_folder_change() {
         check_locked_scan_results(false, Command::SetFolders(Vec::new()));
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[test]
     fn folder_status_locked_on_enable() {
         check_locked_scan_results(false, Command::Enable(Vec::new()));
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[test]
     fn folder_status_locked_on_rebuild() {
         check_locked_scan_results(false, Command::Rebuild);
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[cfg(unix)]
     #[test]
     fn folder_status_locked_on_network() {
@@ -6487,13 +6628,13 @@ mod tests {
         assert!(status.folders[1].truncated);
     }
 
-    // [IDX-010]
+    // [IDX-095][IDX-096]
     #[test]
     fn folder_status_two_returning_roots() {
         check_two_roots(false);
     }
 
-    // [IDX-010]
+    // [IDX-097]
     #[test]
     fn folder_status_two_recreated_roots() {
         check_two_roots(true);
@@ -6606,7 +6747,7 @@ mod tests {
         assert_eq!(indexer.search(&["追加資料".into()], None, 8).0.len(), 2);
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_add() {
         check_return_notifications(false, |indexer, worker, rx, folders| {
@@ -6615,7 +6756,7 @@ mod tests {
         });
     }
 
-    // [IDX-010][IDX-017]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_rebuild() {
         check_return_notifications(false, |indexer, worker, rx, _| {
@@ -6624,7 +6765,7 @@ mod tests {
         });
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_enable() {
         check_return_notifications(false, |indexer, worker, rx, folders| {
@@ -6633,7 +6774,7 @@ mod tests {
         });
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_file_change() {
         check_return_notifications(false, |_, worker, _, folders| {
@@ -6641,7 +6782,7 @@ mod tests {
         });
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_reopen() {
         check_return_notifications(false, |_, worker, _, folders| {
@@ -6658,7 +6799,7 @@ mod tests {
         });
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_return_on_watcher_failure() {
         check_return_notifications(false, |_, worker, _, folders| {
@@ -6672,7 +6813,7 @@ mod tests {
         });
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[cfg(unix)]
     #[test]
     fn folder_status_return_on_network_poll() {
@@ -6681,7 +6822,7 @@ mod tests {
         });
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[cfg(unix)]
     #[test]
     fn folder_status_return_on_network_build() {
@@ -6698,7 +6839,7 @@ mod tests {
         events
     }
 
-    // [IDX-001]
+    // [IDX-045]
     #[test]
     fn progress_notifications_follow_the_emit_interval() {
         let dir = tempfile::tempdir().unwrap();
@@ -6716,7 +6857,26 @@ mod tests {
         assert_eq!(events.try_iter().count(), 1);
     }
 
-    // [IDX-001][IDX-010][IDX-028]
+    /// 既定の間隔では、前の進捗の通知から 0.3 秒たつまで、次の進捗を知らせない。
+    // [IDX-045]
+    #[test]
+    fn progress_is_not_notified_again_within_three_hundred_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = rebuild_folders(dir.path());
+        let (_indexer, mut worker, _rx) =
+            queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+        assert_eq!(worker.intervals.emit, Duration::from_millis(300));
+        let events = folder_notifications(&mut worker);
+        // 実行の速さに左右されないよう、前の通知の時刻をいまより後にする
+        worker.last_emit = Instant::now() + Duration::from_secs(60);
+        worker.emit(1, IndexState::Building, (1, 5), false, None);
+        assert_eq!(events.try_iter().count(), 0);
+        worker.last_emit = Instant::now() - Duration::from_millis(300);
+        worker.emit(1, IndexState::Building, (2, 5), false, None);
+        assert_eq!(events.recv().unwrap().done, 2);
+    }
+
+    // [IDX-095]
     #[test]
     fn folder_status_counts_clear_on_remove_and_disable() {
         let dir = tempfile::tempdir().unwrap();
@@ -6751,25 +6911,25 @@ mod tests {
         assert!(worker.awaiting_scan.is_empty());
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-096]
     #[test]
     fn folder_status_counts_return_during_scan() {
         check_counts_during_scan(false, 3);
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-096][IDX-097]
     #[test]
     fn folder_status_counts_recreated_during_scan() {
         check_counts_during_scan(true, 3);
     }
 
-    // [IDX-003][IDX-010]
+    // [IDX-003][IDX-096]
     #[test]
     fn folder_status_counts_return_over_limit() {
         check_counts_during_scan(false, 2);
     }
 
-    // [IDX-003][IDX-010]
+    // [IDX-003]
     #[test]
     fn folder_status_counts_replaced_index_shows_new_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -6873,7 +7033,7 @@ mod tests {
         assert_eq!(last.folders[1].truncated, !recreated && limit == 2);
     }
 
-    // [IDX-001][IDX-027][IDX-035]
+    // [IDX-042][IDX-056]
     #[test]
     fn folder_status_counts_hidden_until_retry() {
         use super::super::walk::test_hooks::hide_real;
@@ -6923,13 +7083,13 @@ mod tests {
         assert_eq!(retried.last().unwrap().1, 2);
     }
 
-    // [IDX-001][IDX-010][IDX-012]
+    // [IDX-039][IDX-096][IDX-108]
     #[test]
     fn folder_status_counts_reselected_after_lock() {
         check_counts_after_lock(false);
     }
 
-    // [IDX-001][IDX-010][IDX-012]
+    // [IDX-096][IDX-108]
     #[test]
     fn folder_status_counts_two_additions_after_lock() {
         check_counts_after_lock(true);
@@ -7013,31 +7173,31 @@ mod tests {
         );
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn folder_status_counts_before_next_on_add() {
         check_before_next_scan(ScanAction::Add, 2);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn folder_status_counts_before_next_on_rescan() {
         check_before_next_scan(ScanAction::Rescan, 2);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn folder_status_counts_before_next_on_late_return() {
         check_before_next_scan(ScanAction::LateReturn, 2);
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-044]
     #[test]
     fn folder_status_counts_before_next_on_reselection() {
         check_before_next_scan(ScanAction::Reselect, 2);
     }
 
-    // [IDX-003][IDX-010][IDX-027]
+    // [IDX-003][IDX-044]
     #[test]
     fn folder_status_counts_before_next_over_limit() {
         for action in [ScanAction::Add, ScanAction::Rescan, ScanAction::Reselect] {
@@ -7045,7 +7205,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn folder_status_counts_during_next_list_change() {
         check_before_next_scan(ScanAction::Interrupt, 2);
@@ -7128,7 +7288,7 @@ mod tests {
         assert_eq!(indexer.status().state, IndexState::Ready);
     }
 
-    // [IDX-001][IDX-009][IDX-010]
+    // [IDX-043]
     #[test]
     fn folder_status_counts_removals_before_read() {
         for returning in [true, false] {
@@ -7187,13 +7347,13 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-003][IDX-011]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_rebuild_result() {
         check_command_counts(true);
     }
 
-    // [IDX-001][IDX-028]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_disable_result() {
         check_command_counts(false);
@@ -7238,7 +7398,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-009][IDX-027]
+    // [IDX-041][IDX-057]
     #[test]
     fn folder_status_counts_stop_during_scan() {
         for build in [true, false] {
@@ -7277,7 +7437,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_stop_on_erase_retry() {
         for locked in [false, true] {
@@ -7325,7 +7485,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-012][IDX-027]
+    // [IDX-058]
     #[test]
     fn folder_status_counts_retry_empty_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -7351,7 +7511,7 @@ mod tests {
         assert_eq!(indexer.status().state, IndexState::Ready);
     }
 
-    // [IDX-001][IDX-010][IDX-027]
+    // [IDX-095][IDX-056]
     #[test]
     fn folder_status_counts_retry_readded_drive() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -7426,13 +7586,13 @@ mod tests {
         assert_eq!((row.files, hits(&r)), (5, 5));
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-041][IDX-057]
     #[test]
     fn folder_status_counts_retry_resume_build() {
         check_resume_before_walk(true);
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-041][IDX-057]
     #[test]
     fn folder_status_counts_retry_resume_changes() {
         check_resume_before_walk(false);
@@ -7475,7 +7635,7 @@ mod tests {
         assert!(!worker.suspended && worker.rescan && ON_WALK.take().is_none());
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-057]
     #[test]
     fn folder_status_counts_retry_resume_erase() {
         let dir = tempfile::tempdir().unwrap();
@@ -7501,7 +7661,7 @@ mod tests {
         assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
     }
 
-    // [IDX-001][IDX-012][IDX-027]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_retry_resume_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -7522,7 +7682,7 @@ mod tests {
         assert!(indexer.search(&["初回版".into()], None, 8).0.is_empty());
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044][IDX-096]
     #[test]
     fn folder_update_return_during_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -7559,13 +7719,13 @@ mod tests {
         assert!(ON_WALK.take().is_none());
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn folder_update_empty_return() {
         check_empty_return(false);
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-044][IDX-053]
     #[test]
     fn folder_update_location_confirmed() {
         check_empty_return(true);
@@ -7607,13 +7767,13 @@ mod tests {
         assert!(ON_WALK.take().is_none());
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044][IDX-095]
     #[test]
     fn folder_update_missing_before_large_file() {
         check_before_large_file(true);
     }
 
-    // [IDX-001][IDX-003]
+    // [IDX-044][IDX-003]
     #[test]
     fn folder_update_limit_before_large_file() {
         check_before_large_file(false);
@@ -7649,13 +7809,13 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-035]
+    // [IDX-044]
     #[test]
     fn folder_update_retry_before_new_directory() {
         check_retry_before_new_directory(true);
     }
 
-    // [IDX-001][IDX-035]
+    // [IDX-044]
     #[test]
     fn folder_update_retry_without_count_change() {
         check_retry_before_new_directory(false);
@@ -7694,7 +7854,7 @@ mod tests {
         assert!(ON_WALK.take().is_none());
     }
 
-    // [IDX-001]
+    // [IDX-044]
     #[test]
     fn folder_update_same_total() {
         let dir = tempfile::tempdir().unwrap();
@@ -7712,7 +7872,7 @@ mod tests {
         check_notified_count(&indexer, &second, 0);
     }
 
-    // [IDX-001]
+    // [IDX-045]
     #[test]
     fn folder_update_keeps_progress_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -7734,7 +7894,7 @@ mod tests {
         assert_eq!(worker.last_emit, last_emit);
     }
 
-    // [IDX-003][IDX-035]
+    // [IDX-111]
     #[test]
     fn folder_update_replaced_while_writes_paused() {
         let dir = tempfile::tempdir().unwrap();
@@ -7758,7 +7918,7 @@ mod tests {
         assert_eq!((row.files, row.truncated), (0, false));
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-044]
     #[test]
     fn folder_update_stops_before_next_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -7787,7 +7947,7 @@ mod tests {
         assert!(ON_OPEN.take().is_some());
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-044]
     #[test]
     fn folder_update_stops_before_rebound_walk() {
         let dir = tempfile::tempdir().unwrap();
@@ -7810,7 +7970,7 @@ mod tests {
         assert!(ON_WALK.take().is_some());
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-044]
     #[test]
     fn folder_update_stops_before_large_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -7834,7 +7994,7 @@ mod tests {
         assert_eq!(CONTENT_READS.take().unwrap(), [small]);
     }
 
-    // [IDX-001][IDX-003][IDX-027]
+    // [IDX-044][IDX-003]
     #[test]
     fn folder_update_status_in_both_directions() {
         let dir = tempfile::tempdir().unwrap();
@@ -7868,7 +8028,7 @@ mod tests {
         assert_eq!(indexer.status().folders, before.folders);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044][IDX-096]
     #[test]
     fn folder_update_return_while_starting_watcher() {
         let dir = tempfile::tempdir().unwrap();
@@ -7897,7 +8057,7 @@ mod tests {
         assert_eq!(indexer.status().folders[1].files, 1);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044][IDX-096]
     #[test]
     fn folder_update_return_before_directory_removal_scan() {
         let dir = tempfile::tempdir().unwrap();
@@ -7943,13 +8103,13 @@ mod tests {
         );
     }
 
-    // [IDX-001][IDX-035]
+    // [IDX-044]
     #[test]
     fn count_update_after_write_failure() {
         check_failed_writes(false);
     }
 
-    // [IDX-001][IDX-035]
+    // [IDX-044]
     #[test]
     fn count_update_after_deferred_writes() {
         check_failed_writes(true);
@@ -7982,7 +8142,7 @@ mod tests {
         assert_eq!(waits.try_iter().count(), usize::from(locked));
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-044]
     #[test]
     fn count_update_after_unconfirmed_location() {
         use super::super::walk::test_hooks::hide_real;
@@ -8011,7 +8171,7 @@ mod tests {
         assert!(ON_OPEN.take().is_none() && ON_WALK.take().is_none());
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-044]
     #[test]
     fn count_update_before_recreated_folder_walk() {
         let dir = tempfile::tempdir().unwrap();
@@ -8029,7 +8189,7 @@ mod tests {
         assert!(ON_WALK.take().is_none());
     }
 
-    // [IDX-001]
+    // [IDX-044]
     #[test]
     fn count_update_on_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -8058,7 +8218,7 @@ mod tests {
         );
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-044]
     #[test]
     fn count_update_before_large_file_after_rename() {
         let dir = tempfile::tempdir().unwrap();
@@ -8081,7 +8241,7 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-044]
     #[test]
     fn count_update_before_late_return() {
         let dir = tempfile::tempdir().unwrap();
@@ -8107,7 +8267,6 @@ mod tests {
         assert!(ON_WALK.take().is_none() && ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-035]
     #[test]
     fn count_update_between_retried_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -8144,7 +8303,7 @@ mod tests {
         assert_eq!(indexer.status().files, 2);
     }
 
-    // [IDX-001]
+    // [IDX-044]
     #[test]
     fn count_update_before_large_file_on_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -8164,7 +8323,7 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-012]
+    // [IDX-044][IDX-108]
     #[test]
     fn count_update_before_reopened_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -8183,7 +8342,7 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-043]
     #[test]
     fn count_update_after_partial_progress_and_deletion() {
         for rescan in [false, true] {
@@ -8214,7 +8373,7 @@ mod tests {
         }
     }
 
-    // [IDX-001]
+    // [IDX-044]
     #[test]
     fn count_update_skips_unchanged_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -8228,7 +8387,6 @@ mod tests {
         assert_eq!(events.try_iter().count(), 0);
     }
 
-    // [IDX-001][IDX-009]
     #[test]
     fn folder_status_stays_ready_between_file_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -8265,13 +8423,13 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none());
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-043]
     #[test]
     fn folder_status_counts_retry_before_read() {
         check_individual_removals(false);
     }
 
-    // [IDX-001][IDX-009]
+    // [IDX-043]
     #[test]
     fn folder_status_counts_retry_before_walk() {
         check_individual_removals(true);
@@ -8321,7 +8479,7 @@ mod tests {
         assert!(ON_CONTENT_READ.take().is_none() && ON_WALK.take().is_none());
     }
 
-    // [IDX-001][IDX-012][IDX-027]
+    // [IDX-041][IDX-057]
     #[test]
     fn folder_status_counts_stop_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -8346,7 +8504,7 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 
-    // [IDX-001][IDX-009][IDX-010][IDX-027]
+    // [IDX-042][IDX-095][IDX-056]
     #[test]
     fn folder_status_counts_reopen_preserves_other_folders() {
         for case in [
@@ -8359,7 +8517,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-010][IDX-027][IDX-028]
+    // [IDX-042]
     #[test]
     fn folder_status_counts_reopen_restores_hidden_folders() {
         for case in [
@@ -8546,19 +8704,19 @@ mod tests {
         assert!(worker.shared.lock().unwrap().hidden_folders.is_empty());
     }
 
-    // [IDX-001][IDX-011][IDX-027]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_suspended_at_startup() {
         check_suspended_counts(Suspension::Startup);
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-041][IDX-057]
     #[test]
     fn folder_status_counts_suspended_on_replacement() {
         check_suspended_counts(Suspension::Replacement);
     }
 
-    // [IDX-001][IDX-011]
+    // [IDX-041]
     #[test]
     fn folder_status_counts_suspended_on_rebuild() {
         check_suspended_counts(Suspension::Rebuild);
@@ -8641,7 +8799,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-009][IDX-027]
+    // [IDX-042]
     #[test]
     fn folder_status_counts_reopen_on_change() {
         check_reopen_on_change(Reopen::WatchFailed);
@@ -8652,7 +8810,7 @@ mod tests {
         });
     }
 
-    // [IDX-001][IDX-009][IDX-017][IDX-027]
+    // [IDX-042][IDX-056]
     #[test]
     fn folder_status_counts_reopen_before_change_by_note() {
         check_reopened_binding(|_, worker, _, folders| {
@@ -8662,7 +8820,7 @@ mod tests {
         });
     }
 
-    // [IDX-001][IDX-012][IDX-027]
+    // [IDX-042][IDX-108][IDX-056]
     #[test]
     fn folder_status_counts_reopen_on_retry() {
         check_reopened_binding(|_, worker, _, folders| {
@@ -8673,7 +8831,7 @@ mod tests {
         });
     }
 
-    // [IDX-001][IDX-008][IDX-027]
+    // [IDX-042][IDX-056]
     #[test]
     fn folder_status_counts_reopen_on_add() {
         check_reopened_binding(reopen_on_add);
@@ -8733,7 +8891,7 @@ mod tests {
         assert_eq!(events.last(), Some(&(2, 2)));
     }
 
-    // [IDX-009][IDX-012]
+    // [IDX-108]
     #[test]
     fn folder_status_counts_change_while_locked() {
         check_startup_reopen_with_event(
@@ -8744,7 +8902,7 @@ mod tests {
         );
     }
 
-    // [IDX-009][IDX-012]
+    // [IDX-108]
     #[test]
     fn folder_status_counts_watcher_failure_while_locked() {
         check_startup_reopen_with_event(
@@ -8804,7 +8962,7 @@ mod tests {
         assert!(indexer.status().updated_at.is_some());
     }
 
-    // [IDX-008][IDX-012]
+    // [IDX-108][IDX-046]
     #[test]
     fn folder_status_startup_reopen_on_retry() {
         check_startup_reopen(|_, worker, _, folders| {
@@ -8819,7 +8977,7 @@ mod tests {
         });
     }
 
-    // [IDX-008][IDX-012]
+    // [IDX-108][IDX-046]
     #[test]
     fn folder_status_startup_reopen_on_add() {
         check_startup_reopen(|indexer, worker, rx, folders| {
@@ -8828,7 +8986,7 @@ mod tests {
         });
     }
 
-    // [IDX-008][IDX-012]
+    // [IDX-108][IDX-046]
     #[test]
     fn folder_status_startup_reopen_on_enable() {
         check_startup_reopen(|indexer, worker, rx, folders| {
@@ -8837,7 +8995,7 @@ mod tests {
         });
     }
 
-    // [IDX-008][IDX-009][IDX-012]
+    // [IDX-108][IDX-046]
     #[test]
     fn folder_status_startup_reopen_on_watcher_failure() {
         check_startup_reopen(|_, worker, _, folders| {
@@ -8851,7 +9009,7 @@ mod tests {
         });
     }
 
-    // [IDX-008]
+    // [IDX-008][IDX-046]
     #[test]
     fn folder_status_restart_with_existing_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -8912,7 +9070,83 @@ mod tests {
         }
     }
 
-    // [IDX-027]
+    /// 見張れないネットワークのドライブのフォルダは、30 分ごとに見直して変更を反映する。
+    // [IDX-090]
+    #[cfg(unix)]
+    #[test]
+    fn a_network_folder_is_rescanned_every_thirty_minutes() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        for (elapsed, files) in [(29 * MINUTE, 1), (30 * MINUTE, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = network_folders(dir.path());
+            let root = PathBuf::from(&folders[0].path);
+            let (indexer, mut worker, rx) =
+                queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+            assert!(worker.polled.contains(&root) && !worker.watched.contains_key(&root));
+            std::fs::write(root.join("b.txt"), "追加資料").unwrap();
+
+            worker.last_poll -= elapsed;
+            indexer.inner.tx.send(Message::Browser).unwrap();
+            indexer.inner.tx.send(Message::Shutdown).unwrap();
+            worker.run(rx);
+            assert_eq!(indexer.status().files, files, "{elapsed:?}");
+        }
+    }
+
+    /// 中を読めないフォルダのファイルは索引に残し、30 分たったら調べ直して変更を反映する。
+    // [IDX-092]
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_rescanned_every_thirty_minutes() {
+        use std::os::unix::fs::PermissionsExt;
+        const MINUTE: Duration = Duration::from_secs(60);
+        for (elapsed, files) in [(29 * MINUTE, 2), (30 * MINUTE, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let folders = rebuild_folders(dir.path());
+            let root = PathBuf::from(&folders[0].path);
+            let locked = root.join("人事");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("b.txt"), "経費").unwrap();
+            let (indexer, mut worker, rx) =
+                queued_indexer(&dir.path().join(INDEX_FILE_FOR_TEST), &folders[..1]);
+            let allow = |mode| {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o000);
+            if std::fs::read_dir(&locked).is_ok() {
+                allow(0o755);
+                eprintln!("読み取りを禁じられない（管理者で動かしている）ため、確かめません");
+                return;
+            }
+            worker.apply_changes(BTreeSet::from([root.clone()]));
+            allow(0o755);
+            assert!(worker.incomplete.contains_key(&root));
+            assert_eq!(indexer.status().files, 2, "読めない間も索引に残す");
+            std::fs::write(locked.join("c.txt"), "追加資料").unwrap();
+
+            worker.last_poll -= elapsed;
+            indexer.inner.tx.send(Message::Browser).unwrap();
+            indexer.inner.tx.send(Message::Shutdown).unwrap();
+            worker.run(rx);
+            assert_eq!(indexer.status().files, files, "{elapsed:?}");
+        }
+    }
+
+    /// クラウドにだけあるファイルは、中身を読まずに名前だけで探す。
+    // [IDX-060]
+    #[test]
+    fn a_file_only_in_the_cloud_is_indexed_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "経費の資料").unwrap();
+        let root = Root::open(dir.path()).unwrap();
+        let mut file = root.walk(Limits::default()).files.remove(0);
+        let read = |file: &FileEntry| read_content(&root, file, 1_024).unwrap();
+        assert_eq!(read(&file).body, "経費の資料");
+        file.online_only = true;
+        assert_eq!(read(&file), Extracted::name_only());
+    }
+
+    // [IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_network_confirmation_on_add() {
@@ -8922,7 +9156,7 @@ mod tests {
         });
     }
 
-    // [IDX-027]
+    // [IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_network_confirmation_on_rebuild() {
@@ -8932,7 +9166,7 @@ mod tests {
         });
     }
 
-    // [IDX-027]
+    // [IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_network_confirmation_on_enable() {
@@ -8942,7 +9176,7 @@ mod tests {
         });
     }
 
-    // [IDX-009][IDX-027]
+    // [IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_network_confirmation_on_rescan() {
@@ -8956,7 +9190,7 @@ mod tests {
         });
     }
 
-    // [IDX-010][IDX-027]
+    // [IDX-095][IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_unconfirmed_network_disconnects() {
@@ -8988,7 +9222,7 @@ mod tests {
         }
     }
 
-    // [IDX-010]
+    // [IDX-095]
     #[cfg(unix)]
     #[test]
     fn folder_status_missing_network_checked_once_per_build() {
@@ -9014,7 +9248,7 @@ mod tests {
         assert!(!indexer.status().folders[1].missing);
     }
 
-    // [IDX-009][IDX-010][IDX-027]
+    // [IDX-095][IDX-053]
     #[cfg(unix)]
     #[test]
     fn folder_status_return_without_confirmed_location() {
@@ -9057,7 +9291,7 @@ mod tests {
         }
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-096]
     #[test]
     fn folder_status_return_without_watcher_on_file_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -9088,7 +9322,7 @@ mod tests {
         assert_eq!(indexer.search(&["追加資料".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-010]
+    // [IDX-096]
     #[test]
     fn folder_status_return_during_build_progress() {
         let dir = tempfile::tempdir().unwrap();
@@ -9117,7 +9351,7 @@ mod tests {
         assert_eq!(indexer.status().folders[1].files, 1);
     }
 
-    // [IDX-003][IDX-012]
+    // [IDX-003][IDX-108]
     #[test]
     fn folder_status_unchanged_limit_on_reopen() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -9158,7 +9392,7 @@ mod tests {
         assert_eq!(first.folders[1].files, 1);
     }
 
-    // [IDX-010][IDX-012]
+    // [IDX-096][IDX-108]
     #[test]
     fn folder_status_startup_reopen_with_returning_folder() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -9195,7 +9429,7 @@ mod tests {
         }
     }
 
-    // [IDX-010][IDX-027]
+    // [IDX-095]
     #[test]
     fn folder_status_unconfirmed_then_missing() {
         use super::super::walk::test_hooks;
@@ -9214,13 +9448,13 @@ mod tests {
         assert!(status.folders[0].missing && !status.folders[0].unconfirmed);
     }
 
-    // [IDX-001][IDX-027][IDX-034]
+    // [IDX-039][IDX-055]
     #[test]
     fn folder_status_reselected_unconfirmed_notifications() {
         check_reselected_notifications(false);
     }
 
-    // [IDX-001][IDX-010][IDX-034]
+    // [IDX-039][IDX-055]
     #[test]
     fn folder_status_reselected_missing_notifications() {
         check_reselected_notifications(true);
@@ -9289,7 +9523,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-095]
     #[test]
     fn folder_status_reselected_still_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -9308,7 +9542,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // [IDX-003][IDX-010]
+    // [IDX-003]
     #[test]
     fn folder_status_limit_until_scan_on_add() {
         let dir = tempfile::tempdir().unwrap();
@@ -9344,7 +9578,7 @@ mod tests {
         std::fs::write(root.join("extra.txt"), "追加資料").unwrap();
     }
 
-    // [IDX-003][IDX-035]
+    // [IDX-003]
     #[cfg(unix)]
     #[test]
     fn folder_status_limit_until_scan_on_file_retry() {
@@ -9369,7 +9603,7 @@ mod tests {
         assert!(indexer.status().folders[1].truncated);
     }
 
-    // [IDX-003][IDX-010]
+    // [IDX-003]
     #[test]
     fn folder_status_limit_until_scan_without_watcher() {
         let dir = tempfile::tempdir().unwrap();
@@ -9386,7 +9620,7 @@ mod tests {
         assert!(indexer.status().folders[1].truncated);
     }
 
-    // [IDX-003][IDX-010][IDX-035]
+    // [IDX-003]
     #[test]
     fn folder_status_limit_on_reopen_after_recreation() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -9429,7 +9663,7 @@ mod tests {
         assert!(indexer.status().folders[1].truncated);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-096]
     #[test]
     fn folder_status_return_on_add_keeps_old_count_hidden() {
         let dir = tempfile::tempdir().unwrap();
@@ -9456,7 +9690,7 @@ mod tests {
             .all(|s| !s.folders[1].missing && s.folders[1].files != 2));
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-038]
     #[test]
     fn folder_status_same_folder_reselected() {
         use super::super::walk::test_hooks;
@@ -9486,7 +9720,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // [IDX-001][IDX-003][IDX-010][IDX-028]
     #[test]
     fn folder_status_removed_and_added_before_processing() {
         let dir = tempfile::tempdir().unwrap();
@@ -9522,7 +9755,6 @@ mod tests {
         assert_eq!(indexer.status().files, 3);
     }
 
-    // [IDX-003][IDX-010]
     #[test]
     fn folder_status_watcher_reset_checks_scan_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -9548,7 +9780,7 @@ mod tests {
         assert!(worker.incomplete.contains_key(&unchanged));
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-038]
     #[cfg(windows)]
     #[test]
     fn folder_status_case_rename_reselected() {
@@ -9647,7 +9879,7 @@ mod tests {
         }
     }
 
-    // [IDX-001][IDX-027]
+    // [IDX-038][IDX-039][IDX-055]
     #[test]
     fn folder_status_after_reselecting_unconfirmed() {
         use super::super::walk::test_hooks;
@@ -9668,7 +9900,7 @@ mod tests {
         check_reselection_notifications(&indexer, &mut worker, folders);
     }
 
-    // [IDX-001][IDX-010]
+    // [IDX-039][IDX-095]
     #[test]
     fn folder_status_after_reselected_folder_disappears_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -9694,7 +9926,7 @@ mod tests {
         assert_eq!(indexer.search(&["改訂版".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-001][IDX-003][IDX-010][IDX-017]
+    // [IDX-003][IDX-095]
     #[test]
     fn folder_status_kept_for_unchanged_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -9726,7 +9958,7 @@ mod tests {
         worker.handle_queued(6, Command::SetFolders(folders.to_vec()));
     }
 
-    // [IDX-010][IDX-027][IDX-035]
+    // [IDX-097]
     #[test]
     fn recreated_folder_waits_for_retry_after_disk_full() {
         let dir = tempfile::tempdir().unwrap();
@@ -9758,7 +9990,7 @@ mod tests {
         assert_eq!(indexer.search(&["改訂版".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-010][IDX-027][IDX-035]
+    // [IDX-097]
     #[test]
     fn recreated_folder_waits_for_index_to_reopen() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -9784,7 +10016,7 @@ mod tests {
         assert_eq!(indexer.search(&["追記".into()], None, 8).0.len(), 1);
     }
 
-    // [IDX-010][IDX-027][IDX-035]
+    // [IDX-097]
     #[test]
     fn recreated_folder_tracks_disappearance_return_and_removal_before_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -9827,7 +10059,7 @@ mod tests {
         );
     }
 
-    // [IDX-010][IDX-035]
+    // [IDX-010]
     #[test]
     fn disk_full_file_allows_immediate_folder_removal() {
         let dir = tempfile::tempdir().unwrap();
@@ -9849,7 +10081,7 @@ mod tests {
         assert!(worker.file_writes_paused_at.is_some());
     }
 
-    // [IDX-010][IDX-027][IDX-035]
+    // [IDX-010][IDX-056]
     #[test]
     fn disk_full_file_allows_folder_removal_on_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -9882,7 +10114,6 @@ mod tests {
         assert!(!indexer.inner.shared.lock().unwrap().file_retry.is_empty());
     }
 
-    // [IDX-017][IDX-035]
     #[test]
     fn file_error_keeps_note_writes_and_folder_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -9911,19 +10142,19 @@ mod tests {
         assert!(worker.deferred_folders.is_empty());
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-057]
     #[test]
     fn folder_lock_resumes_after_removal() {
         check_immediate_reset(true, false);
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-057]
     #[test]
     fn folder_lock_resumes_after_replacement_at_startup() {
         check_immediate_reset(false, true);
     }
 
-    // [IDX-027][IDX-035]
+    // [IDX-057]
     #[test]
     fn folder_lock_resumes_after_replacement_on_change() {
         check_immediate_reset(false, false);
@@ -9995,7 +10226,7 @@ mod tests {
         (indexer, worker)
     }
 
-    // [IDX-009][IDX-012]
+    // [IDX-108]
     #[test]
     fn folder_lock_reopens_on_addition() {
         let dir = tempfile::tempdir().unwrap();
@@ -10008,7 +10239,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 3);
     }
 
-    // [IDX-009][IDX-012]
+    // [IDX-108]
     #[test]
     fn folder_lock_reopens_on_deletion() {
         let dir = tempfile::tempdir().unwrap();
@@ -10022,7 +10253,7 @@ mod tests {
         assert_eq!(indexer.status().files, 2);
     }
 
-    // [IDX-009][IDX-012][IDX-027]
+    // [IDX-108]
     #[test]
     fn folder_lock_reopens_on_replacement() {
         let dir = tempfile::tempdir().unwrap();
@@ -10044,7 +10275,7 @@ mod tests {
         assert_eq!(indexer.status().files, 3);
     }
 
-    // [IDX-012][IDX-017]
+    // [IDX-108][IDX-125]
     #[test]
     fn note_lock_opens_once_for_five_saves() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10067,7 +10298,6 @@ mod tests {
         assert_eq!(indexer.search(&["精算".into()], None, 8).1.len(), 5);
     }
 
-    // [IDX-012][IDX-028]
     #[test]
     fn folder_lock_cancels_reopen_on_disable() {
         let dir = tempfile::tempdir().unwrap();
@@ -10082,7 +10312,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 3);
     }
 
-    // [IDX-012][IDX-017]
+    // [IDX-108][IDX-125]
     #[test]
     fn note_lock_retries_open_once_per_interval() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10102,13 +10332,13 @@ mod tests {
         assert_eq!(OPEN_WAITS.take(), Some(1));
     }
 
-    // [IDX-012][IDX-017]
+    // [IDX-125]
     #[test]
     fn missing_index_restores_all_notes() {
         check_missing_index(true);
     }
 
-    // [IDX-012][IDX-017]
+    // [IDX-017]
     #[test]
     fn missing_index_keeps_notes_off() {
         check_missing_index(false);
@@ -10137,7 +10367,7 @@ mod tests {
         assert!(!worker.notes_clear_pending);
     }
 
-    // [IDX-012][IDX-035]
+    // [IDX-108]
     #[test]
     fn folder_lock_opens_once_per_command_and_change_batch() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10165,7 +10395,7 @@ mod tests {
         assert_eq!(indexer.search(&["初回版".into()], None, 8).0.len(), 3);
     }
 
-    // [IDX-012][IDX-017]
+    // [IDX-108][IDX-125]
     #[test]
     fn note_lock_opens_once_for_pending_deletions() {
         use crate::search::store::test_hooks::OPEN_WAITS;
@@ -10188,7 +10418,7 @@ mod tests {
         assert!(worker.pending_removals.is_empty());
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-125]
     #[test]
     fn note_lock_waits_once_per_retry() {
         for rebuild in [true, false] {
@@ -10242,7 +10472,7 @@ mod tests {
         }
     }
 
-    // [IDX-017]
+    // [IDX-125]
     #[test]
     fn note_lock_defers_saves_and_deletions_until_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -10282,7 +10512,7 @@ mod tests {
         assert!(indexer.search(&["旧版".into()], None, 8).1.is_empty());
     }
 
-    // [IDX-001][IDX-017][IDX-028]
+    // [IDX-125]
     #[test]
     fn note_lock_handles_commands_after_one_wait() {
         for disable in [false, true] {
@@ -10325,7 +10555,7 @@ mod tests {
         }
     }
 
-    // [IDX-017]
+    // [IDX-126]
     #[test]
     fn note_lock_keeps_retrying_after_local_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -10351,7 +10581,7 @@ mod tests {
         assert_eq!(indexer.search(&["精算".into()], None, 8).1.len(), 2);
     }
 
-    // [IDX-011][IDX-035]
+    // [IDX-111]
     #[test]
     fn rebuild_lock_excludes_previous_folder_contents() {
         let dir = tempfile::tempdir().unwrap();
@@ -10392,7 +10622,7 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // [IDX-011][IDX-035]
+    // [IDX-111]
     #[test]
     fn rebuild_lock_defers_writes_to_registered_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -10424,7 +10654,7 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // [IDX-011]
+    // [IDX-011][IDX-104]
     #[test]
     fn rebuild_search_at_ready() {
         let dir = tempfile::tempdir().unwrap();
@@ -10446,7 +10676,7 @@ mod tests {
         assert_eq!(ready.try_recv().unwrap(), folders.len());
     }
 
-    // [IDX-011][IDX-028]
+    // [IDX-104]
     #[test]
     fn rebuild_search_releases_only_the_accepted_blocks() {
         for disable in [false, true] {
@@ -10470,7 +10700,7 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-027]
+    // [IDX-104][IDX-058]
     #[test]
     fn rebuild_search_stays_suspended_if_clear_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -10494,7 +10724,7 @@ mod tests {
         assert!(worker.suspended && is_search_suspended(&path));
     }
 
-    // [IDX-011][IDX-027]
+    // [IDX-104]
     #[test]
     fn rebuild_search_stops_again_until_the_next_reset() {
         let dir = tempfile::tempdir().unwrap();
@@ -10536,7 +10766,7 @@ mod tests {
         assert!(!erase_marker(&path).exists());
     }
 
-    // [IDX-011]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_before_start_rereads_all_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -10557,7 +10787,7 @@ mod tests {
         restart_and_check(&path, folders, 2);
     }
 
-    // [IDX-011]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_after_folder_change_or_second_request() {
         for count in [1, 3, 2] {
@@ -10583,7 +10813,7 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-028]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_after_disable_uses_saved_setting() {
         for stopped_early in [false, true] {
@@ -10639,7 +10869,7 @@ mod tests {
         }
     }
 
-    // [IDX-011]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_during_scan_outlasts_shutdown_wait() {
         let dir = tempfile::tempdir().unwrap();
@@ -10675,7 +10905,7 @@ mod tests {
         restart_and_check(&path, &folders, folders.len());
     }
 
-    // [IDX-009][IDX-011][IDX-027]
+    // [IDX-093]
     #[test]
     fn rebuild_exit_after_completion_or_normal_start_skips_unchanged_files() {
         for (rebuild, invalidate) in [(false, false), (true, false), (true, true)] {
@@ -10713,7 +10943,7 @@ mod tests {
         }
     }
 
-    // [IDX-011][IDX-027]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_due_retry_waits_for_queued_rebuild() {
         let dir = tempfile::tempdir().unwrap();
@@ -10740,7 +10970,7 @@ mod tests {
         restart_and_check(&path, &folders, folders.len());
     }
 
-    // [IDX-011][IDX-028]
+    // [IDX-107]
     #[test]
     fn rebuild_exit_older_disable_keeps_new_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -10759,7 +10989,7 @@ mod tests {
         restart_and_check(&path, &folders, folders.len());
     }
 
-    // [IDX-011][IDX-027]
+    // [IDX-011]
     #[test]
     fn rebuild_exit_marker_write_failure_still_rebuilds() {
         let dir = tempfile::tempdir().unwrap();
@@ -10781,7 +11011,7 @@ mod tests {
         );
     }
 
-    // [IDX-011]
+    // [IDX-011][IDX-106]
     #[test]
     fn queued_rebuild_rereads_remaining_files_after_folder_changes() {
         for counts in [&[2, 3][..], &[3, 2], &[2, 3, 2]] {
@@ -10841,7 +11071,7 @@ mod tests {
         }
     }
 
-    // [IDX-009][IDX-011][IDX-028]
+    // [IDX-093]
     #[test]
     fn queued_rebuild_is_cleared_by_disable_before_enabling_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -10900,7 +11130,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().status.state, IndexState::Ready);
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-102][IDX-106]
     #[test]
     fn queued_rebuild_keeps_notes_and_finishes_after_another_folder_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -10948,7 +11178,7 @@ mod tests {
         assert_eq!(index.note_ids().unwrap(), ["a"]);
     }
 
-    // [IDX-011][IDX-027]
+    // [IDX-058]
     #[test]
     fn queued_rebuild_suspends_search_when_the_index_cannot_be_cleared() {
         let dir = tempfile::tempdir().unwrap();
@@ -10965,7 +11195,6 @@ mod tests {
         assert!(!worker.rebuild_pending);
     }
 
-    // [IDX-011]
     #[test]
     fn queued_rebuild_releases_its_reader_block_on_shutdown() {
         let dir = tempfile::tempdir().unwrap();
@@ -11016,7 +11245,7 @@ mod tests {
         assert!(state.lock().unwrap().file_retry[&root].contains(&file));
     }
 
-    // [IDX-035]
+    // [IDX-035][IDX-110]
     #[test]
     fn blocked_deletion_defers_changes_until_the_index_is_writable() {
         let dir = tempfile::tempdir().unwrap();
@@ -11077,7 +11306,7 @@ mod tests {
         assert_eq!(index.count_folder(&root).unwrap(), 2);
     }
 
-    // [IDX-035]
+    // [IDX-035][IDX-109][IDX-112]
     #[test]
     fn persistent_file_write_failure_allows_other_updates() {
         let dir = tempfile::tempdir().unwrap();
@@ -11153,7 +11382,7 @@ mod tests {
         );
     }
 
-    // [IDX-035][LOG-060][LOG-077]
+    // [IDX-115][LOG-060][LOG-077]
     #[test]
     fn file_write_failure_log_omits_path_and_contents() {
         let dir = tempfile::tempdir().unwrap();
@@ -11273,7 +11502,7 @@ mod tests {
         assert_eq!(index.count_folder(&root).unwrap(), 2);
     }
 
-    // [IDX-003][IDX-035]
+    // [IDX-062][IDX-113]
     #[test]
     fn a_retried_file_removal_frees_space_for_an_addition() {
         let dir = tempfile::tempdir().unwrap();
@@ -11304,7 +11533,7 @@ mod tests {
         assert_eq!(index.count_folder(&root).unwrap(), 1);
     }
 
-    // [IDX-035]
+    // [IDX-114]
     #[test]
     fn file_retries_end_when_folders_are_removed_or_the_index_is_reset() {
         for command in [
@@ -11389,7 +11618,7 @@ mod tests {
 
     /// オンかと世代を別々に読むと、あいだにオフにされたとき、新しい世代で消す前の「オフ」を知らせてしまう。
     /// 知らせる状態は、鍵の中で、いまのオンとオフに合うものだけにする。
-    // [IDX-028]
+    // [IDX-119]
     #[test]
     fn statuses_that_do_not_match_on_or_off_are_not_reported() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -11450,7 +11679,7 @@ mod tests {
 
     /// 消し終えたあとに作り直した索引の中身は、消し終えたことにしない。オンにする命令が古くなって飛ばされ、
     /// 作り直しだけをしたあとで、オフにして消せなかったときも、一覧を変えたときに「オフ」を知らせない。
-    // [IDX-028]
+    // [IDX-119]
     #[test]
     fn a_past_erase_does_not_report_off_after_the_index_was_recreated() {
         let dir = tempfile::tempdir().unwrap();
@@ -11512,7 +11741,6 @@ mod tests {
 
     /// 索引を検索から外せず、空にして作り直したときは、過去のノートも入れ直す（フォルダだけを読み直さない）。
     /// 入れ直すときは設定を書き換えず、いまの世代のまま原本から読む（オフにされていたら、入れ直さない）。
-    // [IDX-016][IDX-017]
     #[test]
     fn notes_are_refilled_after_the_index_is_reset_by_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -11558,7 +11786,7 @@ mod tests {
 
     /// ノートの索引をオンにしたら、その世代の索引を空にし終えるまで、ノートを探さない
     /// （前回の起動で消せなかった削除済みのノートの行を、起動直後の全フォルダの走査のあいだに出さない）。
-    // [NOTE-015][IDX-017]
+    // [NOTE-015][IDX-124]
     #[test]
     fn notes_from_before_the_reset_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
@@ -11677,7 +11905,7 @@ mod tests {
     }
 
     /// 一覧やノートを原本から読めないときは、読み直す。読めない・書けないノートは、読み直せるまで検索に出さない。
-    // [IDX-017]
+    // [IDX-125]
     #[test]
     fn notes_that_cannot_be_read_are_read_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -11735,7 +11963,7 @@ mod tests {
     }
 
     /// 同じパスに別の実体を登録し直したら、索引の行を外す前でも、前の実体の行は探さない。
-    // [IDX-027][IDX-034]
+    // [IDX-056]
     #[test]
     fn rows_of_a_previous_place_at_the_same_path_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
@@ -11758,7 +11986,7 @@ mod tests {
     }
 
     /// 索引を空にする・消すあいだは、検索用の接続を開かない（作り直す命令を出してから、作業用のスレッドが空にし終えるまで）。
-    // [IDX-011][IDX-028]
+    // [IDX-104]
     #[test]
     fn search_does_not_reopen_the_index_while_it_is_being_reset() {
         let dir = tempfile::tempdir().unwrap();

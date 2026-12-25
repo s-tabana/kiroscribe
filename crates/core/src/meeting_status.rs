@@ -324,7 +324,7 @@ mod tests {
     use crate::slack_log::SlackFallbackReason;
     use std::fs;
 
-    // [MTG-062][IPC-004]
+    // [MTG-207][IPC-004]
     #[test]
     fn slack_start_unavailable_has_a_distinct_status() {
         let view = SlackView::microphone(SlackFallbackReason::StartUnavailable);
@@ -354,7 +354,7 @@ mod tests {
         }
     }
 
-    // [MTG-062]
+    // [MTG-205][MTG-206]
     #[test]
     fn extension_status_is_connected_missing_or_outdated_per_browser() {
         assert_eq!(STATUS_BROWSERS.len(), NOTICE_BROWSERS.len());
@@ -426,7 +426,7 @@ mod tests {
         );
     }
 
-    // [MTG-062]
+    // [MTG-119][MTG-207][MTG-208][MTG-209][MTG-210]
     #[test]
     fn slack_zoom_and_microphone_are_separate_signal_sources() {
         let missing = Observation {
@@ -505,7 +505,7 @@ mod tests {
 
     /// 録音セッションが Active の Zoom・Teams・Discord も、マイクを使っている表示にする。
     /// Slack の録音セッションだけでは表示しない。
-    // [MTG-062][MTG-064]
+    // [MTG-209]
     #[test]
     fn an_active_capture_session_shows_the_desktop_meeting_app() {
         let discord = Observation {
@@ -535,7 +535,6 @@ mod tests {
         );
     }
 
-    // [MTG-062]
     #[test]
     fn manifest_version_reads_the_bundled_extension() {
         assert_eq!(
@@ -550,7 +549,7 @@ mod tests {
         assert_eq!(manifest_version("not json"), None);
     }
 
-    // [MTG-062]
+    // [MTG-206]
     #[test]
     fn version_compare_uses_numbers_and_ignores_unparsed_text() {
         assert!(version_older("0.4.2", "0.4.3"));
@@ -564,7 +563,7 @@ mod tests {
         assert!(!version_older("0.4.2", "latest"));
     }
 
-    // [MTG-063]
+    // [MTG-063][MTG-212]
     #[test]
     fn opening_install_folders_tries_both_and_leaves_no_files() {
         let root = std::env::temp_dir().join(format!("kiroscribe-ext-{}", std::process::id()));

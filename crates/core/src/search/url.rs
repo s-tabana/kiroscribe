@@ -227,7 +227,7 @@ pub fn strip_queries(text: &str) -> String {
 mod tests {
     use super::*;
 
-    // [CMP-043]
+    // [CMP-079]
     #[test]
     fn queries_are_found_regardless_of_case_and_width() {
         assert_eq!(
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(strip_queries("<https://a.jp/x#y>"), "<https://a.jp/x>");
     }
 
-    // [CMP-043]
+    // [CMP-079]
     #[test]
     fn queries_are_removed_from_urls_of_every_scheme() {
         assert_eq!(
@@ -269,7 +269,7 @@ mod tests {
 
     /// 日本語のパス・クエリの値、アポストロフィを含む URL も、クエリとフラグメントを残さない。
     /// URL と後ろの文の境界を判別できないときは、後ろの文ごと省く。
-    // [CMP-043]
+    // [CMP-080]
     #[test]
     fn queries_after_non_ascii_or_apostrophes_are_dropped() {
         assert_eq!(

@@ -108,3 +108,14 @@ pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&path).unwrap();
     path
 }
+
+/// 値を捨てるときに、フォルダを消す。テストが失敗した場合も、一時フォルダを残さない。
+#[cfg(test)]
+pub(crate) struct RemoveDir(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

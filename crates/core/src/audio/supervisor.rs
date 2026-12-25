@@ -455,7 +455,7 @@ mod tests {
 
     use crate::audio::capture::OpenedSource;
 
-    // [REC-021]
+    // [REC-021][REC-035]
     #[test]
     fn cpal_stream_invalidation_asks_for_a_rebuild_and_a_glitch_does_not() {
         let invalidated = CpalError::new(ErrorKind::StreamInvalidated);
@@ -486,7 +486,6 @@ mod tests {
         );
     }
 
-    // [REC-021]
     #[test]
     fn audclnt_hresults_name_the_rebuild_and_ignore_com_apartment_mismatch() {
         // AUDCLNT_E_DEVICE_INVALIDATED
@@ -516,7 +515,7 @@ mod tests {
         assert!(!is_com_changed_mode(0));
     }
 
-    // [REC-021]
+    // [REC-038][REC-039]
     #[test]
     fn product_retries_three_times_and_checks_the_default_about_twice_a_second() {
         let timing = CaptureTiming::product();
@@ -854,7 +853,7 @@ mod tests {
         }
     }
 
-    // [REC-021][LOG-052]
+    // [REC-035][REC-036][REC-037][LOG-052]
     #[test]
     fn default_output_change_reopens_loopback_on_the_same_recording() {
         let running = Running::start(Fake::new(), true, None);
@@ -907,7 +906,57 @@ mod tests {
         }
     }
 
-    // [REC-021]
+    // [REC-035]
+    #[test]
+    fn a_rebuild_opens_the_endpoint_that_is_current_at_that_time() {
+        // 既定のマイクが変わった。
+        let running = Running::start(Fake::new(), false, None);
+        let sources = running.ready();
+        assert_eq!(running.opens()[0].endpoint, "mic-default");
+        running.shared.state.lock().unwrap().default_mic = "mic-next".into();
+        expect_reopened_mic(running, &sources, "defaultDeviceChanged");
+
+        // 選んだマイクのストリームが無効になるか、マイクが使えなくなり、そのマイクはもう無い。
+        for (reason, name) in [
+            (RebuildReason::StreamInvalidated, "streamInvalidated"),
+            (RebuildReason::DeviceUnavailable, "deviceUnavailable"),
+        ] {
+            let running = Running::start(Fake::new(), false, Some("mic-chosen"));
+            let sources = running.ready();
+            assert_eq!(running.opens()[0].endpoint, "mic-chosen");
+            {
+                let mut state = running.shared.state.lock().unwrap();
+                state.mics = vec!["mic-next".into()];
+                state.default_mic = "mic-next".into();
+                let (_, fault) = state.faults.last().unwrap();
+                fault.send(StreamFault::reason_only(reason)).unwrap();
+            }
+            expect_reopened_mic(running, &sources, name);
+        }
+    }
+
+    /// 同じ録音のまま、いまの既定のマイク `mic-next` で開き直したことを確かめる。
+    fn expect_reopened_mic(running: Running, sources: &[OpenedSource], reason: &str) {
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("作り直しの知らせ", || {
+            !sink.rebuilt.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            sink.rebuilt.lock().unwrap().as_slice(),
+            &[(Speaker::Me, reason.into(), true, None, None)]
+        );
+        let opens = running.opens();
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert!(opens[1].ok);
+        assert_eq!(opens[1].endpoint, "mic-next");
+        assert!(matches!(
+            sources[0].frames.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(sink.failed.lock().unwrap().is_empty());
+        running.stop();
+    }
+
     #[test]
     fn chosen_mic_does_not_follow_the_default_mic() {
         let running = Running::start(Fake::new(), false, Some("mic-chosen"));
@@ -924,7 +973,7 @@ mod tests {
         running.stop();
     }
 
-    // [REC-018][REC-021]
+    // [REC-018][REC-041]
     #[test]
     fn loopback_that_cannot_reopen_keeps_the_microphone() {
         let fake = Fake::new();
@@ -979,7 +1028,7 @@ mod tests {
         assert_eq!(shared.live.load(Ordering::SeqCst), 0);
     }
 
-    // [REC-021]
+    // [REC-040]
     #[test]
     fn microphone_that_cannot_reopen_stops_the_recording_and_drops_streams() {
         let running = Running::start(Fake::new(), true, None);
@@ -1013,7 +1062,7 @@ mod tests {
     }
 
     /// 作り直しの理由に畳む前の、cpal の種類と OS の番号を知らせまで残す。
-    // [REC-021][LOG-052]
+    // [REC-036][REC-037][LOG-052]
     #[test]
     fn a_stream_fault_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), false, None);
@@ -1046,7 +1095,86 @@ mod tests {
         running.stop();
     }
 
-    // [REC-021][LOG-052]
+    /// 開き直せたときは、理由が異常でも既定の装置の変更でも、画面へ送る知らせを出さない。
+    // [REC-036]
+    #[test]
+    fn a_rebuilt_stream_is_not_shown_on_the_screen() {
+        let running = Running::start(Fake::new(), true, None);
+        let _ = running.ready();
+        Fake {
+            shared: Arc::clone(&running.shared),
+        }
+        .push_fault(Speaker::Me, RebuildReason::StreamInvalidated);
+        running.lock_default_out("out-fast");
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("2 つの音源の作り直しの知らせ", || {
+            sink.rebuilt.lock().unwrap().len() == 2
+        });
+        assert!(sink
+            .rebuilt
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, restored, _, _)| *restored));
+        let shared = Arc::clone(&running.shared);
+        assert_eq!(shared.live.load(Ordering::SeqCst), 2, "録音を続けている");
+        running.stop();
+        assert!(sink.errors.lock().unwrap().is_empty());
+        assert!(sink.failed.lock().unwrap().is_empty());
+        assert!(sink.lost.lock().unwrap().is_empty());
+    }
+
+    /// 録音の開始は、手動か自動かを受け取らない。直前の開始が失敗していても、その時点の端点を指定して開く。
+    // [REC-042]
+    #[test]
+    fn a_start_after_a_failed_start_opens_the_current_endpoints() {
+        let crate::session::SessionOptions {
+            mic_device_id,
+            capture_system_audio: _,
+        } = crate::session::SessionOptions::default();
+        assert_eq!(mic_device_id, None);
+
+        let fake = Fake::new();
+        let shared = Arc::clone(&fake.shared);
+        shared.state.lock().unwrap().mic_failures = 1;
+        let failed = Running::start(fake, true, mic_device_id.as_deref());
+        assert!(failed
+            .ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_err());
+        failed.stop();
+
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.default_mic = "mic-next".into();
+            state.default_out = "out-next".into();
+            state.opens.clear();
+        }
+        let again = Running::start(
+            Fake {
+                shared: Arc::clone(&shared),
+            },
+            true,
+            mic_device_id.as_deref(),
+        );
+        let _ = again.ready();
+        let opens: Vec<_> = again
+            .opens()
+            .into_iter()
+            .map(|open| (open.speaker, open.endpoint, open.ok))
+            .collect();
+        assert_eq!(
+            opens,
+            [
+                (Speaker::Me, "mic-next".to_string(), true),
+                (Speaker::Them, "out-next".to_string(), true),
+            ]
+        );
+        again.stop();
+    }
+
+    // [REC-037][LOG-052]
     #[test]
     fn a_microphone_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), false, None);
@@ -1081,7 +1209,7 @@ mod tests {
         running.stop();
     }
 
-    // [REC-018][REC-021][LOG-052]
+    // [REC-018][REC-037][LOG-052]
     #[test]
     fn a_loopback_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), true, None);
@@ -1132,7 +1260,7 @@ mod tests {
         running.stop();
     }
 
-    // [REC-021]
+    // [REC-038]
     #[test]
     fn stopping_during_a_retry_does_not_report_that_the_microphone_was_lost() {
         let fake = Fake::new();

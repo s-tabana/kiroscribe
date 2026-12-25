@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use super::bookmarks::tests::write_bookmarks;
 use super::history::tests::write_history;
 use super::history::COPY_DIR;
-use super::{BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
+use super::{selected_profiles, BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use crate::debug_log::DebugLog;
 use crate::search::{BrowserFailure, IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
+use crate::settings::Settings;
 use crate::time::now_ms;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -129,7 +130,7 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-// [IDX-021][IDX-023]
+// [IDX-021][IDX-069][IDX-023]
 #[test]
 fn selected_profiles_are_read_at_startup_and_leftover_copies_are_removed() {
     let fixture = Fixture::new();
@@ -154,7 +155,7 @@ fn selected_profiles_are_read_at_startup_and_leftover_copies_are_removed() {
     });
 }
 
-// [IDX-023]
+// [IDX-023][IDX-079]
 #[test]
 fn nothing_is_read_without_a_selected_profile_or_the_companion() {
     let fixture = Fixture::new();
@@ -177,7 +178,53 @@ fn nothing_is_read_without_a_selected_profile_or_the_companion() {
     assert!(!fixture.data().join(COPY_DIR).exists());
 }
 
-// [IDX-011][IDX-023]
+/// 相棒がオフの設定では、プロファイルを選んでいても、起動・設定の変更・録音の開始と録音中・作り直しのどの時点でも読まない。
+// [IDX-079][IDX-102]
+#[test]
+fn nothing_is_read_at_any_time_while_the_companion_is_off() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    fixture.history(&edge(), &[("https://b.example/", "ページ B")]);
+    let mut settings = Settings {
+        companion: false,
+        companion_browser: true,
+        browser_profiles: vec![chrome()],
+        ..Settings::default()
+    };
+    let indexer = fixture.spawn(Intervals::default());
+    let apply = |settings: &Settings| indexer.set_browser_profiles(selected_profiles(settings));
+    let unread = |when: &str| {
+        settle();
+        assert!(indexer.is_browser_idle(), "{when}");
+        assert!(found(&indexer).is_empty(), "{when}");
+        assert!(!fixture.data().join(COPY_DIR).exists(), "{when}");
+        assert!(!fixture.data().join(INDEX_FILE).exists(), "{when}");
+    };
+    apply(&settings);
+    unread("起動");
+    settings.browser_profiles.push(edge());
+    apply(&settings);
+    settings.companion_browser = false;
+    apply(&settings);
+    settings.companion_browser = true;
+    apply(&settings);
+    unread("設定の変更");
+    indexer.set_recording_note(Some("note"));
+    unread("録音の開始");
+    indexer.set_browser_period(Duration::from_millis(20));
+    unread("録音中の間隔");
+    indexer.set_recording_note(None);
+    let _ = indexer.rebuild();
+    unread("作り直し");
+
+    // 相棒をオンにすると、同じ設定のプロファイルを読む
+    settings.companion = true;
+    indexer.enable(Vec::new());
+    apply(&settings);
+    wait_found(&indexer, &["https://a.example/", "https://b.example/"]);
+}
+
+// [IDX-102][IDX-023]
 #[test]
 fn pages_are_read_again_when_recording_starts_while_recording_and_on_rebuild() {
     let fixture = Fixture::new();
@@ -219,7 +266,7 @@ fn pages_are_read_again_when_recording_starts_while_recording_and_on_rebuild() {
     );
 }
 
-// [IDX-023][IDX-030]
+// [IDX-023][IDX-030][IDX-083]
 #[test]
 fn removing_a_profile_or_turning_off_removes_its_pages() {
     let fixture = Fixture::new();
@@ -283,7 +330,7 @@ fn removing_a_profile_or_turning_off_removes_its_pages() {
 
 /// 書き込み中で読めないときは前の内容を残し、ほかの理由では消す。ほかのプロファイルは読む。
 /// 理由は、索引の状態にも添える。
-// [IDX-023]
+// [IDX-082][IDX-025][IDX-084]
 #[test]
 fn a_profile_being_written_keeps_its_previous_pages() {
     let fixture = Fixture::new();
@@ -332,7 +379,6 @@ fn a_profile_being_written_keeps_its_previous_pages() {
 }
 
 /// 索引に書けないあいだは反映せず、書けるようになったら反映する。
-// [IDX-023]
 #[test]
 fn pages_are_stored_after_the_index_becomes_writable() {
     let fixture = Fixture::new();
@@ -406,7 +452,7 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
     }
 }
 
-// [CMP-012][IDX-024]
+// [CMP-062]
 #[test]
 fn pages_sent_alike_do_not_crowd_out_other_pages() {
     let fixture = Fixture::new();
@@ -437,7 +483,7 @@ fn pages_sent_alike_do_not_crowd_out_other_pages() {
 }
 
 /// 画面は、読めなかった理由を、項目の名前と値で読み分ける。
-// [IDX-025][IPC-003][IPC-004]
+// [IPC-003][IPC-004]
 #[test]
 fn browser_failures_are_serialized_with_the_names_the_screen_reads() {
     for (browser, browser_name) in [(BrowserKind::Chrome, "chrome"), (BrowserKind::Edge, "edge")] {
@@ -477,7 +523,7 @@ fn copies_left(fixture: &Fixture) -> usize {
     std::fs::read_dir(fixture.data().join(COPY_DIR)).map_or(0, |entries| entries.count())
 }
 
-// [IDX-021]
+// [IDX-069]
 #[test]
 fn shutting_down_while_reading_waits_until_the_copy_is_removed() {
     let fixture = Fixture::new();
@@ -496,8 +542,35 @@ fn shutting_down_while_reading_waits_until_the_copy_is_removed() {
     assert_eq!(copies_left(&fixture), 0);
 }
 
+/// 履歴を写している間も、録音の開始・索引の作り直し・検索は、読み終えるのを待たずに戻る。
+// [IDX-081]
+#[test]
+fn reading_in_the_background_does_not_block_commands() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    let indexer = fixture.spawn(Intervals::default());
+    let (copied, waiting) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    indexer.on_browser_copy(move |_| {
+        let _ = copied.send(());
+        let _ = released.lock().unwrap().recv_timeout(WAIT);
+    });
+    indexer.enable(Vec::new());
+    select(&indexer, &[&chrome()]);
+    waiting.recv_timeout(WAIT).unwrap();
+
+    indexer.set_recording_note(Some("note"));
+    indexer.set_recording_note(None);
+    assert!(indexer.rebuild().is_some());
+    assert!(found(&indexer).is_empty());
+    assert!(!indexer.is_browser_idle(), "まだ読み終えていない");
+    drop(release);
+    wait_found(&indexer, &["https://a.example/"]);
+}
+
 /// 写しを作れないときは、前に読めた内容を残す。
-// [IDX-023]
+// [IDX-082]
 #[test]
 fn a_profile_that_cannot_be_copied_keeps_its_previous_pages() {
     let fixture = Fixture::new();
@@ -518,7 +591,7 @@ fn a_profile_that_cannot_be_copied_keeps_its_previous_pages() {
 }
 
 /// 検索が索引を読んでいて消し終えられないときは、読み終えた後に消し直す。
-// [IDX-030]
+// [IDX-083]
 #[test]
 fn removal_is_retried_until_the_removed_pages_leave_the_files() {
     let fixture = Fixture::new();

@@ -163,7 +163,6 @@ mod tests {
         assert_eq!(downmix(&[0.3, 0.1], 1), vec![0.3, 0.1]);
     }
 
-    // [REC-012]
     #[test]
     fn rms_of_sine_is_amplitude_over_sqrt2() {
         let s = sine(440.0, 16_000, 1.0, 0.5);
@@ -201,7 +200,7 @@ mod tests {
         assert!((rms(&out[200..]) - 0.4 / 2f32.sqrt()).abs() < 0.02);
     }
 
-    // [TRN-007][TRN-016]
+    // [TRN-007]
     #[test]
     fn draining_the_tail_keeps_the_resampling_position_without_replaying_audio() {
         // 44.1 kHz では、1,000 サンプルの後は `pending` が空で、1,001 サンプルの後は 1 つ残る。

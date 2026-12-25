@@ -975,6 +975,14 @@ mod tests {
         assert!(!can_stop_from_tray(RecordingState::Idle));
     }
 
+    /// 開発用のビルドは、Windows の自動起動に登録しない。
+    // [TRY-018]
+    #[cfg(not(feature = "e2e"))]
+    #[test]
+    fn only_release_builds_register_the_autostart() {
+        assert_eq!(registers_autostart(), !cfg!(debug_assertions));
+    }
+
     /// トレイからの終了で録音の仕上げに入ると、「録音を停止」は選べなくなる。
     // [TRY-011]
     #[test]
@@ -1000,7 +1008,6 @@ mod tests {
     }
 
     /// メインスレッドが終了処理を待つ間は、同期する UI 操作を抑止する。
-    // [TRY-012]
     #[test]
     fn exit_wait_suppresses_menu_updates_and_popup_creation() {
         let app = tauri::test::mock_app();
@@ -1030,7 +1037,6 @@ mod tests {
         assert!(!stop.is_enabled().unwrap());
     }
 
-    // [TRY-012]
     #[test]
     fn exit_skips_new_tray_checks() {
         let app = tauri::test::mock_app();
@@ -1046,7 +1052,6 @@ mod tests {
         });
     }
 
-    // [TRY-012]
     #[test]
     fn exit_releases_the_pending_tray_check() {
         let app = tauri::test::mock_app();
@@ -1111,7 +1116,7 @@ mod tests {
     }
 
     /// 終了時の録音停止待機の上限と、後続の索引停止待ちの予算が 5 秒未満に収まること。
-    // [TRY-012]
+    // [TRY-013][TRY-014]
     #[test]
     fn exit_wait_budget_stays_below_windows_shutdown_limit() {
         use std::time::Duration;

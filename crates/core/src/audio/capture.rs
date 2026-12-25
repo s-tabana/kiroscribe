@@ -763,8 +763,41 @@ mod tests {
         assert!(stream_fault(&cpal::Error::new(cpal::ErrorKind::Xrun)).is_none());
     }
 
+    /// 既定の装置は、端点を指定した装置に置き換えてから開く。仮想の既定装置をそのまま開かない。
+    // [REC-035]
+    #[test]
+    fn default_devices_are_replaced_with_their_endpoints_before_opening() {
+        // Windows では改行が CRLF で取り出されることがあるので、そろえてから探す
+        let source = include_str!("capture.rs").replace("\r\n", "\n");
+        let body = |start: &str| {
+            let from = source.find(start).expect(start);
+            let end = source[from..].find("\n}\n").expect("関数の終わり");
+            &source[from..from + end]
+        };
+        for (function, device) in [
+            ("fn default_input(", ".default_input_device()"),
+            ("fn default_output(", ".default_output_device()"),
+        ] {
+            let body = body(function);
+            assert!(body.contains(device), "{function}");
+            assert!(
+                body.contains("concrete_default(host, device, "),
+                "{function}"
+            );
+        }
+        assert!(body("fn concrete_default(").contains(".device_by_id(&id)"));
+
+        let backend = body("impl CaptureBackend for CpalBackend {");
+        let opening = &backend[..backend.find("fn default_endpoint(").unwrap()];
+        for forbidden in ["default_input_device", "default_output_device"] {
+            assert!(
+                !opening.contains(forbidden),
+                "{forbidden} をそのまま開いている"
+            );
+        }
+    }
+
     /// 作り直した装置のレートが違っても、録音を始めたときのレートへ戻してから渡す。
-    // [REC-021]
     #[test]
     fn rebuilt_audio_is_resampled_to_the_rate_at_start() {
         let mut resampler = Resampler::new(48_000, 48_000);
@@ -789,7 +822,6 @@ mod windows_tests {
 
     /// 新しいスレッドを先に MTA にすると、あとの STA 初期化は `RPC_E_CHANGED_MODE` になる。
     /// cpal はその戻り値では `CoUninitialize` しない。
-    // [REC-021]
     #[test]
     fn mta_thread_rejects_a_later_sta_initialization() {
         std::thread::spawn(|| {

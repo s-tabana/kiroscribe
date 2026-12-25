@@ -159,7 +159,7 @@ fn check_contract_file(rendered: &str) {
     );
 }
 
-// [IPC-002][IPC-003][IPC-009][IPC-010][IPC-004][IPC-005][IPC-006][IPC-008]
+// [IPC-002][IPC-003][IPC-009][IPC-010][IPC-004][IPC-005][IPC-006][IPC-008][IDX-001][IDX-038][IDX-040][IDX-061]
 #[test]
 fn ipc_contract_matches_the_frontend() {
     let (fixture, _serial) = exclusive();
@@ -759,7 +759,7 @@ fn ipc_contract_matches_the_frontend() {
     ));
     assert_eq!(s.ok("close_popup", json!({})), Value::Null);
 
-    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
+    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][MTG-072][POP-016] ----
     meeting_event(
         kiroscribe_core::meetings::MeetingEvent::started_capture_only(
             kiroscribe_core::meetings::MeetingApp::Discord,
