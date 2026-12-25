@@ -354,7 +354,7 @@ ID を伏せた例です。
 
 ## 記録とログ
 
-動きの決まり: [MTG-058](spec/mtg.md)、[MTG-059](spec/mtg.md)、[LOG-005](spec/log.md)
+動きの決まり: [MTG-058](spec/mtg.md)、[MTG-059](spec/mtg.md)、[LOG-026](spec/log.md)、[LOG-042](spec/log.md)、[LOG-048](spec/log.md)
 
 - 拡張機能の通知の時刻は、記録の `notifiedAtMs` に残す。
 - 通知の時刻だけの変化では行を増やさずに置き換える（MTG-058）ため、行の `notifiedAtMs` は、その行の様子が続いた間の最後の通知の時刻であり、行の時刻（`at`）より後になる場合がある。
