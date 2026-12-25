@@ -776,7 +776,7 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
 
 /// 過去のノートの索引は、相棒と「Kiroscribe の過去のノート」の両方がオンで保存したときに作り、
 /// ノートを保存するたびに更新し、ノートを削除したら消す。
-// [IDX-017][IDX-122][IDX-123][NOTE-015][IDX-121]
+// [IDX-017][IDX-122][IDX-123][NOTE-015][IDX-121][IDX-102]
 #[test]
 fn past_notes_are_indexed_while_both_settings_are_on() {
     #[cfg(feature = "e2e")]
@@ -832,8 +832,18 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
     settings["companionNotes"] = json!(false);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
     assert!(search("交通費").is_empty());
+    // オフのあいだは、「索引を作り直す」でもノートを入れ直さない
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
+    assert!(!app
+        .state::<crate::companion::CompanionState>()
+        .indexer
+        .notes_enabled());
     settings["companionNotes"] = json!(true);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    wait_for("交通費", vec![id.clone()]);
+
+    // 両方がオンなら、「索引を作り直す」でノートを入れ直す
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
     wait_for("交通費", vec![id.clone()]);
 
     // ノートを削除したら消す

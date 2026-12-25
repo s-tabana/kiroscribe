@@ -282,7 +282,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText("索引に入っています: 7 件（9:00 に更新）")).toBeInTheDocument();
   });
 
-  it("「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
+  it("[IDX-034] 「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
@@ -356,7 +356,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     return { ...rendered, list };
   }
 
-  it("[IDX-020][IDX-064][IDX-065][IDX-029][IDX-067][IDX-025] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
+  it("[IDX-020][IDX-064][IDX-065][IDX-029][IDX-067][IDX-025][IDX-080] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend, list } = setupBrowser();
     await section();

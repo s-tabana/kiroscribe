@@ -969,6 +969,13 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
         .app
         .get_webview_window(crate::companion::COMPANION_LABEL)
         .is_some());
+    // 本体のコマンドは、標準機能とプラグインの権限が少ない相棒のウィンドウからも呼べる
+    let from_companion = h.ok_from(
+        crate::companion::COMPANION_LABEL,
+        "get_companion_window_state",
+        json!({}),
+    );
+    assert_eq!(from_companion["mode"], "pill");
 
     // 1 件目が見つかり自動展開する
     h.fixture.api.companion_reply(|body| {
@@ -1537,6 +1544,85 @@ fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     wait_page("https://rebuilt.example/");
     h.save_settings(|settings| settings.companion = false);
     assert!(!indexer.has_page("https://rebuilt.example/"));
+}
+
+/// 捨てるときに、ファイルとフォルダを消す。
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+    }
+}
+
+/// 画面は、ブラウザの欄のチェックを入れるとプロファイルの一覧を取得する。この時点では履歴とブックマークを読まず、
+/// 設定を保存した時点から読む。読み直しを始めたことは、デバッグ用のログで確かめる。
+// [IDX-080]
+#[test]
+fn listing_browser_profiles_reads_nothing_until_the_settings_are_saved() {
+    const BEFORE: &str = "https://before-save.example/";
+    const AFTER: &str = "https://after-save.example/";
+    let h = Harness::new();
+    let user_data = BrowserRoots::from_local_app_data(&h.fixture.file("browser"))
+        .chrome
+        .unwrap();
+    let profile = user_data.join("IpcToggle");
+    std::fs::create_dir_all(&profile).unwrap();
+    // ブラウザの置き場所はテストで共有するので、失敗したときも消す。
+    let _files = RemoveOnDrop(vec![profile.clone(), user_data.join("Local State")]);
+    std::fs::write(
+        user_data.join("Local State"),
+        json!({ "profile": { "info_cache": { "IpcToggle": { "name": "架空の仕事用" } } } })
+            .to_string(),
+    )
+    .unwrap();
+    let write = |url: &str| {
+        std::fs::write(
+            profile.join("Bookmarks"),
+            json!({ "version": 1, "roots": { "other": { "type": "folder", "name": "other", "children": [
+                { "type": "url", "name": "架空の経費のページ", "url": url }
+            ] } } })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write(BEFORE);
+    h.save_settings(|settings| settings.companion = false);
+    // 以前に選んだプロファイルが残っていて、ブラウザの欄だけがオフの状態
+    h.save_settings(|settings| {
+        settings.companion = true;
+        settings.companion_browser = false;
+        settings.browser_profiles = vec![ProfileRef {
+            browser: BrowserKind::Chrome,
+            dir: "IpcToggle".into(),
+        }];
+    });
+    let indexer = h.app.state::<CompanionState>().indexer.clone();
+
+    let listed = h.ok("get_browser_profiles", json!({}));
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|browser| browser["profiles"].as_array().unwrap())
+        .any(|profile| profile["dir"] == "IpcToggle"));
+    assert!(h.debug_log_events("companion.browser.started").is_empty());
+    assert!(!indexer.has_page(BEFORE));
+
+    // 一覧の取得で読み直していると、保存しても同じ選択は読み直さず、書き換えた後のページは索引に入らない
+    write(AFTER);
+    h.save_settings(|settings| settings.companion_browser = true);
+    wait_until("保存した後の読み直し", || {
+        indexer.has_page(AFTER).then_some(())
+    });
+    assert!(!indexer.has_page(BEFORE));
+    assert_eq!(h.debug_log_events("companion.browser.started").len(), 1);
 }
 
 /// ブックマークのページは、答えの資料になり、索引にあるあいだだけ既定のブラウザで開ける。

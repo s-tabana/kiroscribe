@@ -179,7 +179,7 @@ fn nothing_is_read_without_a_selected_profile_or_the_companion() {
 }
 
 /// 相棒がオフの設定では、プロファイルを選んでいても、起動・設定の変更・録音の開始と録音中・作り直しのどの時点でも読まない。
-// [IDX-079]
+// [IDX-079][IDX-102]
 #[test]
 fn nothing_is_read_at_any_time_while_the_companion_is_off() {
     let fixture = Fixture::new();

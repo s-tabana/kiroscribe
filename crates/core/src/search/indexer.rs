@@ -4048,6 +4048,43 @@ mod tests {
         }
     }
 
+    // [IDX-094]
+    #[cfg(windows)]
+    #[test]
+    fn watched_case_only_rename_of_a_parent_directory_uses_the_name_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("資料");
+        let before_dir = root.join("Sub");
+        let after_dir = root.join("sub");
+        std::fs::create_dir_all(&before_dir).unwrap();
+        let before = before_dir.join("a.txt");
+        let after = after_dir.join("a.txt");
+        std::fs::write(&before, "予算の資料").unwrap();
+
+        let state = shared(true, 1);
+        state.lock().unwrap().folders = vec![SearchFolder::register(&root).unwrap()];
+        let mut worker = worker(
+            dir.path().join(INDEX_FILE_FOR_TEST),
+            state.clone(),
+            Arc::default(),
+        );
+        let (mut done, mut total) = (0, 0);
+        assert!(worker.scan_folder(&root, false, 1, &mut done, &mut total));
+        assert!(worker.index.as_ref().unwrap().contains(&before).unwrap());
+
+        std::fs::rename(&before_dir, &after_dir).unwrap();
+        // 改名前のパスの知らせだけが届いた場合も、フォルダを調べ直す。
+        worker.apply_changes(BTreeSet::from([before.clone()]));
+
+        let index = worker.index.as_ref().unwrap();
+        assert!(index.contains(&after).unwrap());
+        assert!(!index.contains(&before).unwrap());
+        assert_eq!(index.stored_rows(&root).unwrap(), 1);
+        let hits = index.search(&["予算".into()], 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, after);
+    }
+
     fn wait_for(indexer: &Indexer, what: &str, check: impl Fn(&IndexStatus) -> bool) {
         wait_for_status(|| indexer.status(), what, check);
     }
@@ -4202,6 +4239,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn replacement_at_the_registered_place_is_indexed_after_confirming_a_case_rename() {
+        check_replacement_after_a_case_rename("Docs");
+    }
+
+    // [IDX-097]
+    #[cfg(windows)]
+    #[test]
+    fn replacement_at_the_last_confirmed_place_is_indexed() {
+        check_replacement_after_a_case_rename("docs");
+    }
+
+    /// 大文字と小文字だけの改名を確認したあとで、`spelling` の表記でフォルダを作り直す。
+    #[cfg(windows)]
+    fn check_replacement_after_a_case_rename(spelling: &str) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Docs");
         let file = root.join("a.txt");
@@ -4244,7 +4294,7 @@ mod tests {
         assert_eq!(saved(), [confirmed]);
 
         std::fs::rename(&renamed, dir.path().join("退避")).unwrap();
-        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(dir.path().join(spelling)).unwrap();
         // パス・大きさ・更新日時が同じでも、新しいフォルダの資料を読み直す。
         std::fs::write(&file, "予算の資料").unwrap();
         std::fs::File::options()
@@ -5444,6 +5494,37 @@ mod tests {
         assert_eq!(indexer.inner.reader.lock().unwrap().blocks, 0);
     }
 
+    // [IDX-102]
+    #[test]
+    fn rebuild_reloads_every_note_except_the_one_being_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE_FOR_TEST);
+        let indexer = Indexer::spawn(path.clone(), |_| {});
+        indexer.set_note_source(MemoryNotes::with(
+            ["a", "b", "c"].map(|id| note_doc(id, "精算")).to_vec(),
+        ));
+        indexer.enable(Vec::new());
+        indexer.set_recording_note(Some("b"));
+        indexer.set_notes(true);
+        // 録音中のノートは検索にも出ないので、索引の行を読んで確かめる。
+        let stored = || {
+            let index = SearchIndex::open_existing(&path).unwrap();
+            let mut ids = index.note_ids().unwrap();
+            ids.sort();
+            ids
+        };
+        let found = || indexer.search(&["精算".into()], None, 8).1.len();
+        wait_for(&indexer, "ノートの索引", |_| found() == 2);
+        assert_eq!(stored(), ["a", "c"]);
+
+        // 「索引を作り直す」のコマンドと同じ順で呼ぶ。
+        indexer.rebuild().unwrap();
+        indexer.set_notes(true);
+        wait_for(&indexer, "ノートの入れ直し", |_| found() == 2);
+        assert_eq!(stored(), ["a", "c"]);
+        stop(indexer);
+    }
+
     // [IDX-105][IDX-125]
     #[test]
     fn rebuild_search_defers_notes_while_locked() {
@@ -6210,6 +6291,7 @@ mod tests {
         check_truncated_folder_reselection(false);
     }
 
+    // [IDX-042]
     #[test]
     fn truncated_folder_reselected_while_index_is_locked_shows_only_zero() {
         check_truncated_folder_reselection(true);
