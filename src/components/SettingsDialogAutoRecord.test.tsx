@@ -78,7 +78,7 @@ function holdRead(backend: MemoryBackend) {
 
 describe("設定画面の自動録音: 課題の事象の順番", () => {
   it.each([true, false])(
-    "[TRY-004] 保存より前の切り替えの通知が、開き直した後の読み直しの途中に届いても、保存値とトレイのチェックに合わせる（初期値 %s）",
+    "[TRY-021] 保存より前の切り替えの通知が、開き直した後の読み直しの途中に届いても、保存値とトレイのチェックに合わせる（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -116,7 +116,7 @@ describe("設定画面の自動録音: 課題の事象の順番", () => {
   );
 
   it.each([true, false])(
-    "[TRY-004] 読み直しの途中に、保存より後の切り替えの通知が届いたときは、その値を表示する（初期値 %s）",
+    "[TRY-021] 読み直しの途中に、保存より後の切り替えの通知が届いたときは、その値を表示する（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -140,7 +140,7 @@ describe("設定画面の自動録音: 課題の事象の順番", () => {
     },
   );
 
-  it("[TRY-004] 読み直しの途中に通知が届かないときの動きは変わらない", async () => {
+  it("[TRY-021] 読み直しの途中に通知が届かないときの動きは変わらない", async () => {
     const backend = createMemoryBackend();
     const first = open(backend);
     await screen.findByLabelText("議事録での自分の呼び名");
@@ -158,7 +158,7 @@ describe("設定画面の自動録音: 課題の事象の順番", () => {
 
 describe("設定画面の自動録音: 開いた直後と保存の失敗", () => {
   it.each([true, false])(
-    "[TRY-004] 最初の読み込みの途中に、前の切り替えの通知が届いても、保存値とトレイのチェックに合わせる（初期値 %s）",
+    "[TRY-021] 最初の読み込みの途中に、前の切り替えの通知が届いても、保存値とトレイのチェックに合わせる（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -187,7 +187,7 @@ describe("設定画面の自動録音: 開いた直後と保存の失敗", () =>
   );
 
   it.each([true, false])(
-    "[TRY-004] 最初の読み込みより前に届いた通知のほうが新しいときは、通知の値を表示する（初期値 %s）",
+    "[TRY-021] 最初の読み込みより前に届いた通知のほうが新しいときは、通知の値を表示する（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const read = backend.getSettings;
@@ -215,7 +215,7 @@ describe("設定画面の自動録音: 開いた直後と保存の失敗", () =>
     { when: "読み直しの後", initial: true },
     { when: "読み直しの後", initial: false },
   ])(
-    "[TRY-004] 保存が失敗し、$when に古い通知が届いても、保存値に合わせ、保存し直しても値が変わらない（初期値 $initial）",
+    "[TRY-021] 保存が失敗し、$when に古い通知が届いても、保存値に合わせ、保存し直しても値が変わらない（初期値 $initial）",
     async ({ when, initial }) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -251,7 +251,7 @@ describe("設定画面の自動録音: 開いた直後と保存の失敗", () =>
   );
 
   it.each([true, false])(
-    "[TRY-004] 保存が失敗したとき、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",
+    "[TRY-021] 保存が失敗したとき、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       open(backend);
@@ -273,7 +273,7 @@ describe("設定画面の自動録音: 開いた直後と保存の失敗", () =>
   );
 
   it.each([true, false])(
-    "[TRY-004] 画面で変えた後に古い通知が届いても変えた値が残り、新しい切り替えの通知が届いたときは切り替えた値を表示する（初期値 %s）",
+    "[TRY-021] 画面で変えた後に古い通知が届いても変えた値が残り、新しい切り替えの通知が届いたときは切り替えた値を表示する（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -315,7 +315,7 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     { initial: false, failure: true, early: false },
     { initial: false, failure: true, early: true },
   ])(
-    "[TRY-004] 古い通知のあとに画面で変えても、最後のトレイの切り替えを表示し、保存し直しても戻さない（初期値 $initial、保存の失敗 $failure、最後の通知が応答より先 $early）",
+    "[TRY-021][TRY-022] 古い通知のあとに画面で変えても、最後のトレイの切り替えを表示し、保存し直しても戻さない（初期値 $initial、保存の失敗 $failure、最後の通知が応答より先 $early）",
     async ({ initial, failure, early }) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -349,7 +349,7 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     },
   );
 
-  it("[TRY-004] 保存を始める前の同じ画面で、保存の応答より前にトレイで切り替えても、保存し直しで戻さない", async () => {
+  it("[TRY-022] 保存を始める前の同じ画面で、保存の応答より前にトレイで切り替えても、保存し直しで戻さない", async () => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
     const notices = holdNotices(backend);
     open(backend);
@@ -374,7 +374,7 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     expect(await stored(backend)).toBe(false);
   });
 
-  it("[TRY-004] 開き直した後に、画面で変えて元に戻し、トレイでオフにしても、前の保存の応答の後の再保存で戻さない", async () => {
+  it("[TRY-022] 開き直した後に、画面で変えて元に戻し、トレイでオフにしても、前の保存の応答の後の再保存で戻さない", async () => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
     const first = open(backend);
     await screen.findByLabelText("議事録での自分の呼び名");
@@ -401,7 +401,7 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
     expect(await stored(backend)).toBe(false);
   });
 
-  it("[TRY-004] 保存の失敗の後に、画面で元に戻してからトレイでオフにしても、読み直しの後の再保存で戻さない", async () => {
+  it("[TRY-022] 保存の失敗の後に、画面で元に戻してからトレイでオフにしても、読み直しの後の再保存で戻さない", async () => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
     const notices = holdNotices(backend);
     open(backend);
@@ -424,7 +424,7 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
   });
 
   it.each([true, false])(
-    "[TRY-004] 画面で変えた後、保存の前にトレイで 2 回切り替えて保存に失敗しても、切り替えた値を表示し、保存し直しで戻さない（初期値 %s）",
+    "[TRY-021] 画面で変えた後、保存の前にトレイで 2 回切り替えて保存に失敗しても、切り替えた値を表示し、保存し直しで戻さない（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -449,9 +449,35 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
   );
 });
 
+describe("設定画面の自動録音: トレイでの保存の失敗", () => {
+  it.each([true, false])(
+    "[TRY-023] 失敗した後の通知では保存値を表示し、画面で変えて保存していない値は残す（初期値 %s）",
+    async (initial) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: !initial } });
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      await toggle(backend);
+      await notices.send(notices.queue[0]);
+      expect(auto().checked).toBe(initial);
+      // 保存に失敗したときの通知は、保存値と、変わっていない番号を持つ。
+      const failed = await backend.getSettings();
+      await notices.send(failed);
+      expect(auto().checked).toBe(initial);
+
+      click();
+      await notices.send(failed);
+      expect(auto().checked).toBe(!initial);
+      expect(await stored(backend)).toBe(initial);
+      await act(async () => { save(); });
+      expect(await stored(backend)).toBe(!initial);
+    },
+  );
+});
+
 describe("設定画面の自動録音: 保存の失敗が続くとき", () => {
   it.each([true, false])(
-    "[TRY-004] 保存の後の処理が失敗し、次の保存も失敗しても、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",
+    "[TRY-021] 保存の後の処理が失敗し、次の保存も失敗しても、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",
     async (initial) => {
       const failKeyDelete = vi.fn(() => false).mockReturnValueOnce(true);
       const backend = createMemoryBackend({
@@ -532,7 +558,7 @@ describe("設定画面の自動録音: 保存の受付後と、保存値が変�
     { initial: false, early: false },
     { initial: false, early: true },
   ])(
-    "[TRY-004] 保存の受付後にトレイを 2 回押したときは、画面も保存値にする（初期値 $initial、通知が応答より先 $early）",
+    "[TRY-022] 保存の受付後にトレイを 2 回押したときは、画面も保存値にする（初期値 $initial、通知が応答より先 $early）",
     async ({ initial, early }) => {
       const { backend, release } = gatedBackend(initial);
       const notices = holdNotices(backend);
@@ -560,7 +586,7 @@ describe("設定画面の自動録音: 保存の受付後と、保存値が変�
   );
 
   it.each([true, false])(
-    "[TRY-004] 前の保存が失敗した後の読み直しが通知より先に届いても、最後のトレイの切り替えを表示する（初期値 %s）",
+    "[TRY-021][TRY-022] 前の保存が失敗した後の読み直しが通知より先に届いても、最後のトレイの切り替えを表示する（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const first = open(backend);
@@ -591,7 +617,7 @@ describe("設定画面の自動録音: 保存の受付後と、保存値が変�
     { initial: false, early: false },
     { initial: false, early: true },
   ])(
-    "[TRY-004] 画面で変えた後に、保存値と同じ値になるトレイの切り替えがあれば、その値を表示する（初期値 $initial、通知が応答より先 $early）",
+    "[TRY-022] 画面で変えた後に、保存値と同じ値になるトレイの切り替えがあれば、その値を表示する（初期値 $initial、通知が応答より先 $early）",
     async ({ initial, early }) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -614,7 +640,7 @@ describe("設定画面の自動録音: 保存の受付後と、保存値が変�
   );
 
   it.each([true, false])(
-    "[TRY-004] 通知の後の保存値の確かめの途中に古い通知が届き、保存が失敗しても、保存値に合わせる（初期値 %s）",
+    "[TRY-021] 通知の後の保存値の確かめの途中に古い通知が届き、保存が失敗しても、保存値に合わせる（初期値 %s）",
     async (initial) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
       const notices = holdNotices(backend);
@@ -842,7 +868,7 @@ function unsavedEdit(operations: Operation[]) {
 const ROUNDS = 240;
 
 describe("設定画面の自動録音: 通知と応答の届く順番を入れ替える", () => {
-  it("[TRY-004] 固定した乱数の種で順番を入れ替えても、保存していない画面の値があればその値、無ければ本体の値と同じになる", async () => {
+  it("[TRY-021] 固定した乱数の種で順番を入れ替えても、保存していない画面の値があればその値、無ければ本体の値と同じになる", async () => {
     const next = random(20261222);
     let withEdit = 0;
     const total = { unapplied: 0, failed: 0, clickWhileSaving: 0, sameValueTray: 0 };

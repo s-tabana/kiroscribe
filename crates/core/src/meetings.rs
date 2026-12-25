@@ -3045,7 +3045,7 @@ mod tests {
     /// Zoom の会議の窓のクラス名だけ。窓の題は読まない。
     /// 録音セッションの列挙は監視側が行い、この関数は足さない。
     /// 調べるものを増やすときは、仕様（SEC-013）と一緒に見直す。
-    // [SEC-013][MTG-057][MTG-065][MTG-204]
+    // [SEC-013][SEC-016][SEC-018][MTG-057][MTG-065][MTG-204]
     #[test]
     fn detection_reads_mic_users_extension_signals_slack_log_and_zoom_window_class() {
         let Observation {
@@ -3094,6 +3094,35 @@ mod tests {
                 "信号の読み取りが {forbidden} を使っている"
             );
         }
+    }
+
+    /// 録音セッションから判定へ渡すのは、実行ファイルの名前と状態だけ。
+    /// 表示名とデバイスの ID は受け取らず、フルパスは名前にしてから使う。
+    // [SEC-016]
+    #[test]
+    fn capture_sessions_are_judged_by_the_process_name_and_state() {
+        use crate::mic_store::CaptureSample;
+
+        let signal = |process: &str| {
+            let sample = CaptureSample {
+                process: process.into(),
+                pid: Some(9),
+                state: 1,
+            };
+            // 項目を足したら、ここでコンパイルが止まる
+            let CaptureSample {
+                process: _,
+                pid: _,
+                state: _,
+            } = &sample;
+            CaptureSignal::from_samples(&[sample], false)
+        };
+        let from_path = signal(r"C:\Users\山田 太郎\AppData\Local\Discord\Discord.exe");
+        assert_eq!(from_path, signal("Discord.exe"));
+        let [CaptureSnap { name, state }] = from_path.sessions.as_slice() else {
+            panic!("{:?}", from_path.sessions);
+        };
+        assert_eq!((name.as_str(), state.as_str()), ("discord.exe", "active"));
     }
 
     /// 見えている zoom.exe の会議のクラス名だけを候補にする。題では会議にしない。

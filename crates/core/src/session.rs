@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(super::IDLE_INTERVAL, Duration::from_millis(250));
     }
 
-    // [TRN-006][TRN-016][REC-012]
+    // [TRN-006][TRN-016][REC-030]
     #[test]
     fn recording_source_uses_the_current_clock_while_waiting() {
         use super::{spawn_recording_source, AudioFrame, RecorderSink, SourceProcessor, Speaker};
@@ -277,7 +277,7 @@ mod tests {
     }
 
     /// 上限時間内に取り込みスレッドと文字起こしワーカーが終われば true を返し、完了した処理の結果が残る。
-    // [TRY-012]
+    // [TRY-014]
     #[tokio::test]
     async fn finish_session_handles_completes_within_timeout() {
         let saved = Arc::new(AtomicUsize::new(0));
@@ -301,7 +301,7 @@ mod tests {
     }
 
     /// 文字起こしワーカーが上限時間を超えたら待機を打ち切って false を返し、残りのワーカーを中断する。
-    // [TRY-012]
+    // [TRY-014]
     #[tokio::test]
     async fn finish_session_handles_aborts_workers_after_timeout() {
         let saved = Arc::new(AtomicUsize::new(0));
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// 処理スレッドの終了待ち自体が上限を超えたときも、待機を打ち切ってワーカーを中断する。
-    // [TRY-012]
+    // [TRY-014]
     #[tokio::test]
     async fn finish_session_handles_aborts_when_threads_exceed_timeout() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();

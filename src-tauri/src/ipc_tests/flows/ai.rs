@@ -14,7 +14,7 @@ fn set_reply(h: &Harness, reply: ClaudeReply) {
 }
 
 /// 議事録は、先頭のタイトル行を除いて保存する。Anthropic へ送る内容も確かめる。
-// [MIN-006][MIN-007][MIN-014][MIN-017]
+// [MIN-006][MIN-007][MIN-014][MIN-027][MIN-017]
 #[test]
 fn minutes_are_saved_without_the_title_line() {
     let h = Harness::new();
@@ -118,7 +118,7 @@ fn minutes_are_saved_without_the_title_line() {
 }
 
 /// 同じノートの議事録は同時に 1 つだけ。中止すると止まり、何も保存しない。
-// [MIN-005][MIN-008]
+// [MIN-005][MIN-022][MIN-008]
 #[test]
 fn minutes_run_one_at_a_time_and_can_be_cancelled() {
     let h = Harness::new();

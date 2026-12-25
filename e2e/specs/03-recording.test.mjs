@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const timer = `${sel.recordingBar} [role="timer"]`;
 const transcriptList = ".transcript-list";
 
-test("[REC-001][REC-009][REC-015][TRN-016][TRN-024][NOTE-019][SEC-011] 録音を開始すると文字起こしが「自分」「相手」で表示され、停止・再開でき、再起動後も残る。録音中のノートは削除できない", async (ctx) => {
+test("[REC-001][REC-009][REC-015][TRN-029][TRN-024][NOTE-019][SEC-011] 録音を開始すると文字起こしが「自分」「相手」で表示され、停止・再開でき、再起動後も残る。録音中のノートは削除できない", async (ctx) => {
   let session = await ctx.launch();
   await createNote(session, { title: "録音のテスト" });
 
@@ -272,7 +272,7 @@ test("[TRN-013] 文字起こしの API の一時的なエラー（429・500）�
   assert.equal(await session.exists(sel.toast), false, "再試行で直ったエラーは知らせない");
 });
 
-test("[REC-027][TRN-024][MIN-021] 議事録のあるノートで録音を再開すると、同じ会議の続きか新しいノートかを聞き、続きなら区切りを付けて録音する", async (ctx) => {
+test("[REC-027][REC-047][REC-048][TRN-024][MIN-021] 議事録のあるノートで録音を再開すると、同じ会議の続きか新しいノートかを聞き、続きなら区切りを付けて録音する", async (ctx) => {
   ctx.server.anthropic.reply = () => ({ chunks: ["# 再開のテスト\n\n", "## 決定事項\n", "- 一回目の内容\n"] });
   const session = await ctx.launch();
   await createNote(session, { title: "再開のテスト" });

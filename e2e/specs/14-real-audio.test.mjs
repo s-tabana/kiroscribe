@@ -135,7 +135,7 @@ test("[REC-019][SET-006] 選んだマイクが見つからないときは、既�
   await pressBarButton(session, "停止");
 });
 
-test("[REC-021] 録音中に音声デバイスが無効になったら、開き直せなければ録音を止めて知らせる", options, async (ctx) => {
+test("[REC-040] 録音中に音声デバイスが無効になったら、開き直せなければ録音を止めて知らせる", options, async (ctx) => {
   const session = await ctx.launch();
   await createNote(session, { title: "デバイスの問題" });
   await pressBarButton(session, "録音を開始");

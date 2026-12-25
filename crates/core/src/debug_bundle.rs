@@ -604,7 +604,7 @@ mod tests {
 
     /// 0.4.3 の meeting.check に残った窓やタブの題・未知イベント・未知欄・読めない行は ZIP に入れない。
     /// 新形式（v: 2）と旧形式（版なし）が混在したログも 1 行ごとに処理し、原本は変えない。
-    // [LOG-011][SEC-015]
+    // [LOG-011][SEC-022][SEC-024]
     #[test]
     fn old_log_titles_and_unknown_events_stay_out_of_the_saved_and_submitted_bundle() {
         let dir = tempfile::tempdir().unwrap();
@@ -718,7 +718,7 @@ mod tests {
 
     /// 旧版のログに残ったローカルパスや部分マスク済みの断片は
     /// 自由記述の欄ごと除外し、検証できた欄だけを取り出す。2 回通しても結果は変わらない。
-    // [LOG-009][LOG-011][SEC-015]
+    // [LOG-009][LOG-011][SEC-024]
     #[test]
     fn old_log_lines_with_raw_or_partial_masked_paths_omit_free_text_and_stay_idempotent() {
         let lines = [

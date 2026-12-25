@@ -121,7 +121,7 @@ test("[REL-008][REL-012] 利用者のアプリと同じ道筋で、latest.json�
   assert.ok(requested.includes(`/${REPO}/releases/latest/download/latest.json`));
 });
 
-test("[REL-012] 利用者のアプリが見る latest.json が古いままなら、確かめ直し、追いつけば通す", async () => {
+test("[REL-028] 利用者のアプリが見る latest.json が古いままなら、確かめ直し、追いつけば通す", async () => {
   const { own } = publish();
   const stale = latestJson(PREVIOUS, signForTest(key, Buffer.from("前の版"), { file: "x", version: PREVIOUS }));
   let calls = 0;
@@ -131,7 +131,7 @@ test("[REL-012] 利用者のアプリが見る latest.json が古いままなら
   assert.ok(report.some((line) => line.includes(`latest.json は ${VERSION}`)));
 });
 
-test("[REL-012] 時間内に追いつかなければ、理由を書いて失敗にする", async () => {
+test("[REL-028] 時間内に追いつかなければ、理由を書いて失敗にする", async () => {
   const stale = latestJson(PREVIOUS, signForTest(key, Buffer.from("前の版"), { file: "x", version: PREVIOUS }));
   publish({ latest: stale });
   await assert.rejects(verify(), /利用者のアプリが見る latest\.json.*まだ 1\.1\.0 を指しています/);
@@ -164,7 +164,7 @@ test("[REL-012] 公開した SHA256SUMS.txt や .sig がビルドのときと違
   await assert.rejects(verify(), /\.sig と、latest\.json の signature が違います/);
 });
 
-test("[REL-012] 公開したファイルどうしが一時的に食い違っても（配信のキャッシュに新旧が混ざる）、確かめ直し、そろえば通す", async () => {
+test("[REL-028] 公開したファイルどうしが一時的に食い違っても（配信のキャッシュに新旧が混ざる）、確かめ直し、そろえば通す", async () => {
   // .sig だけが古い
   const { signature } = publish();
   let sigCalls = 0;
@@ -187,7 +187,7 @@ test("[REL-012] 公開したファイルどうしが一時的に食い違って�
   assert.equal(report.filter((line) => line.startsWith("署名を")).length, 2);
 });
 
-test("[REL-012] 公開したファイルどうしの食い違いが時間内に解けなければ、理由を書いて失敗にする", async () => {
+test("[REL-028] 公開したファイルどうしの食い違いが時間内に解けなければ、理由を書いて失敗にする", async () => {
   publish({ signedBy: otherKey });
   await assert.rejects(verify(), /確かめられませんでした.*アプリに埋め込む公開鍵で検証できません/);
 });
@@ -201,7 +201,7 @@ test("[REL-012] 手元の SHA256SUMS.txt がビルドしたインストーラと
   assert.equal(requested.length, 0);
 });
 
-test("[REL-008][REL-012] プレリリースは、利用者のアプリが見る latest.json に出ていないことを確かめる", async () => {
+test("[REL-008][REL-027] プレリリースは、利用者のアプリが見る latest.json に出ていないことを確かめる", async () => {
   const stale = latestJson(PREVIOUS, signForTest(key, Buffer.from("前の版"), { file: "x", version: PREVIOUS }));
   publish({ latest: stale });
   const report = await verify({ prerelease: true });
