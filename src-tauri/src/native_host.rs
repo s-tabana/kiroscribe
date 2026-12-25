@@ -1,7 +1,7 @@
 //! 起動のたびに、同梱の Native Messaging のホストを登録する。
 //! 失敗しても起動は続ける。デバッグビルドは、利用者の登録を書き換えない。
 //!
-//! 実行中で消せなかった古い版は、起動したまま 1 分ごとに消し直す。
+//! 実行中で消せなかった古い版があるあいだは、起動したまま 1 分ごとに消し直す。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -15,6 +15,9 @@ use crate::runtime::AppHandle;
 
 /// 消し残したホストを、もう一度消すまでの間隔。
 const CLEANUP_RETRY: Duration = Duration::from_secs(60);
+
+/// 登録に失敗した操作、失敗の種類、エラーの文。
+type RegisterFailure = (HostOp, HostFailureKind, String);
 
 pub fn register_on_startup(app: &AppHandle) {
     if !enabled() {
@@ -34,11 +37,23 @@ pub fn register_on_startup(app: &AppHandle) {
             return;
         }
     };
-    match try_register(app, &version, &local) {
+    let registered = try_register(app, &version, &local);
+    handle_registration(app, registered, |cleanup| {
+        spawn_cleanup_retry(app.clone(), version, local, cleanup);
+    });
+}
+
+/// 登録の結果をログに書く。実行中で消せなかった古い版があるときだけ、`retry` を呼ぶ。
+pub(crate) fn handle_registration(
+    app: &AppHandle,
+    registered: Result<HostCleanup, RegisterFailure>,
+    retry: impl FnOnce(HostCleanup),
+) {
+    match registered {
         Ok(cleanup) => {
             log_cleanup(app, &HostCleanup::default(), &cleanup);
             if !cleanup.deferred.is_empty() {
-                spawn_cleanup_retry(app.clone(), version, local, cleanup);
+                retry(cleanup);
             }
         }
         Err((op, kind, detail)) => {
@@ -68,7 +83,7 @@ fn try_register(
     app: &AppHandle,
     version: &str,
     local: &std::path::Path,
-) -> Result<HostCleanup, (HostOp, HostFailureKind, String)> {
+) -> Result<HostCleanup, RegisterFailure> {
     let resource = app.path().resource_dir().map_err(|_| {
         (
             HostOp::LocateResourceDir,
@@ -85,34 +100,46 @@ fn try_register(
     })
 }
 
-fn spawn_cleanup_retry(app: AppHandle, version: String, local: PathBuf, mut previous: HostCleanup) {
+fn spawn_cleanup_retry(app: AppHandle, version: String, local: PathBuf, previous: HostCleanup) {
     tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(CLEANUP_RETRY).await;
-            match kiroscribe_meeting_host::cleanup_old_hosts(&local, &version) {
-                Ok(cleanup) => {
-                    let done = cleanup.deferred.is_empty();
-                    log_cleanup(&app, &previous, &cleanup);
-                    if done {
-                        break;
-                    }
-                    previous = cleanup;
-                }
-                Err(err) => {
-                    let (op, kind) = host_error_codes(&err);
-                    debug::record(
-                        &app,
-                        LogEvent::MeetingHostCleanupFailed {
-                            version: None,
-                            op: Some(op),
-                            kind,
-                        },
-                    );
+        retry_cleanup(&app, previous, || {
+            kiroscribe_meeting_host::cleanup_old_hosts(&local, &version)
+        })
+        .await;
+    });
+}
+
+/// 実行中で消せない古い版が無くなるか、ホストのフォルダを読めなくなるまで、`cleanup` を 1 分ごとに呼ぶ。
+pub(crate) async fn retry_cleanup(
+    app: &AppHandle,
+    mut previous: HostCleanup,
+    mut cleanup: impl FnMut() -> Result<HostCleanup, HostError>,
+) {
+    loop {
+        tokio::time::sleep(CLEANUP_RETRY).await;
+        match cleanup() {
+            Ok(cleanup) => {
+                let done = cleanup.deferred.is_empty();
+                log_cleanup(app, &previous, &cleanup);
+                if done {
                     break;
                 }
+                previous = cleanup;
+            }
+            Err(err) => {
+                let (op, kind) = host_error_codes(&err);
+                debug::record(
+                    app,
+                    LogEvent::MeetingHostCleanupFailed {
+                        version: None,
+                        op: Some(op),
+                        kind,
+                    },
+                );
+                break;
             }
         }
-    });
+    }
 }
 
 /// 消した版、まだ消せない版、別の理由で失敗した版を、前回と違うときだけ書く。パスは書かない。
