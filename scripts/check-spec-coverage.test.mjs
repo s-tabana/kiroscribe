@@ -14,6 +14,7 @@ import {
   itemSentences,
   parseLongItems,
   parsePending,
+  parseProcedures,
   parseRetired,
   parseSpecFile,
   parseUntested,
@@ -299,6 +300,64 @@ test("欠番の一覧とチェックリストから ID を読む", () => {
   assert.deepEqual([...ids], ["REL-001", "REL-002", "KEY-004", "SHA-256"]);
 });
 
+const CHECKLIST = [
+  "# チェックリスト",
+  "",
+  "## 準備（10 分）",
+  "",
+  "PC を用意する。",
+  "",
+  "### A-1. 起動（操作 3 分、待ち時間 約 65 分）",
+  "",
+  "1. 起動する（NOTE-009）。",
+  "",
+  "対応: NOTE-001、NOTE-002",
+  "対応: NOTE-002・NOTE-003",
+  "",
+  "#### 後片付け",
+  "",
+  "消す。",
+  "",
+  "#### 索引の作り直し",
+  "",
+  "```text",
+  "## 見出しではない",
+  "対応: NOTE-008",
+  "```",
+  "",
+  "対応: NOTE-004",
+  "",
+  "#### 控え",
+  "",
+  "残す。",
+  "",
+  "## 公開の直後",
+  "",
+  "見る。",
+  "",
+];
+
+test("チェックリストを、「対応」の行がある節ごとに、名前・番号・文に分ける", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const procedures = parseProcedures(CHECKLIST.join(newline));
+    assert.deepEqual(
+      procedures.map(({ name, title, line, ids }) => ({ name, title, line, ids })),
+      [
+        { name: "起動", title: "A-1. 起動（操作 3 分、待ち時間 約 65 分）", line: 7, ids: ["NOTE-001", "NOTE-002", "NOTE-003"] },
+        { name: "索引の作り直し", title: "索引の作り直し", line: 18, ids: ["NOTE-004"] },
+      ],
+    );
+    // 「対応」の行の無い小見出しの節は、それを含む手順の文にする。「対応」の行のある小見出しの節は、別の手順にする
+    assert.deepEqual(
+      procedures.map(({ body }) => body.filter(Boolean)),
+      [
+        ["1. 起動する（NOTE-009）。", "後片付け", "消す。", "控え", "残す。"],
+        ["```text", "## 見出しではない", "対応: NOTE-008", "```"],
+      ],
+    );
+  }
+});
+
 // ---- 検査 ----
 
 test("すべての項目にテストとチェックリストがそろっていれば合格し、件数を数える", () => {
@@ -540,6 +599,22 @@ test("リポジトリを調べる: 仕様一覧・テスト・未対応の一覧
   // 一覧もチェックリストもなければ、足りないものをすべて知らせる
   const bare = coveredRepo({ "docs/spec/pending.txt": "", "docs/release-checklist.md": "" });
   assert.equal(checkRepository({ root: bare }).problems.length, 2);
+});
+
+test("種類「手動」の番号が、チェックリストにあっても、どの手順の「対応」の行にも無ければ不合格", () => {
+  const missing = "REL-001［手動］が、実機チェックリスト（docs/release-checklist.md）のどの手順の「対応」の行にもありません。確かめる手順の「対応」の行に足してください";
+  const problemsOf = (...checklist) => checkRepository({ root: coveredRepo({ "docs/release-checklist.md": checklist.join("\n") }) }).problems;
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "起動する（REL-001）。"), [missing]);
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "```", "対応: REL-001", "```"), [missing]);
+  assert.deepEqual(problemsOf("対応: REL-001", "", "## 起動"), [missing]);
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "起動する。", "", "対応: REL-001"), []);
+});
+
+test("チェックリストの手順の名前が重複していれば不合格", () => {
+  const checklist = ["## A-1. 起動（5 分）", "", "対応: REL-001", "", "## A-2. 起動", "", "対応: REL-001"].join("\n");
+  assert.deepEqual(checkRepository({ root: coveredRepo({ "docs/release-checklist.md": checklist }) }).problems, [
+    "docs/release-checklist.md:5 手順「起動」が重複しています（1 行目にもあります）。どちらかの見出しの文を変えてください",
+  ]);
 });
 
 test("コマンドとして実行すると、要約を標準出力に書き、未対応の一覧は減らすだけにするよう伝える", () => {
