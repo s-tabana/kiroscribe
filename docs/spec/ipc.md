@@ -12,7 +12,6 @@
 - **IPC-011** ［単体・結合］ `save_settings` で前のホスト用のキーを削除したときは、戻り値に `deletedCustomKey: true` を加える。
 - **IPC-012** ［単体・結合］ 設定の読み取り（`get_settings`）と保存（`save_settings`）の戻り値、および `settings-changed` の通知には、自動録音の保存値の通し番号 `autoRecordRevision`（数値）を、設定と組にして加える。
   起動のたびに 0 から始まる。
-  値と番号は、同じ排他の中で読み書きする。
 - **IPC-013** ［単体・結合］ 自動録音の保存値の通し番号（`autoRecordRevision`）は、トレイの切り替えの保存に成功するたびに（値が前と同じでも）1 つ進み、設定画面の保存では自動録音の保存値が変わるときに 1 つ進む。書き込みに失敗したときは進まない。
 - **IPC-014** ［単体］ 画面は、持っている番号（`autoRecordRevision`）より新しい値だけを自動録音の表示に使う。
 - **IPC-004** ［単体・結合］ 決まった値の書き方は、画面と本体で一致する: キーの種類は openai・openrouter・custom・anthropic、文字起こしの接続先は openai・openrouter・custom、話者は me・them、チャットの役は user・assistant、録音の状態は idle・recording・paused・finishing、更新の段階は idle・downloading・installing、ヘルプの出どころは network・cache・bundled、ポップアップの種類は recording・finishing・stopped・error・confirmStart・confirmEnd・stoppedUnanswered、AI の種類は enhance・chat、資料の索引の状態は off・erasing・building・ready、ブラウザの拡張機能の状態は connected・missing・outdated、Slack の検出は log・logMissing・startUnavailable・logShapeChanged、相棒の探し先の種類は folder・note・browser、ブラウザは chrome・edge、ブラウザの資料を読めなかった理由は missing・unopenable・writing・copyFailed・unsupported、読めなかった内容の種類は history・bookmark、相棒の状態は listening・apiKey・limit、バッジの状態は searching・notFound・found、相棒のウィンドウの表示状態は pill・expanded。
@@ -22,3 +21,7 @@
 - **IPC-008** ［単体・結合］ 自動インストールのための取り決め: 設定に autoUpdate（真偽値）がある。更新の状態（update-status）に ready（真偽値。ダウンロードと署名の確認が済んでいる）がある。
 - **IPC-015** ［結合］ コマンド take_update_notice は、自動で更新したあとの知らせ（更新後のバージョンの文字列）を 1 回だけ返し、メインウィンドウを表示していないとき・知らせるものがないときは null を返す。
 - **IPC-016** ［結合］ イベント main-shown は、閉じていたメインウィンドウを表示したときに送る。
+
+## 説明
+
+自動録音の保存値と通し番号（IPC-012）は、組が食い違わないように、同じ排他の中で読み書きする。

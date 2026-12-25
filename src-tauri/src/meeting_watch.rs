@@ -2644,8 +2644,8 @@ mod tests {
             (&json!("slack.exe"), &json!("exe"), &json!("AppDataLocal"))
         );
         assert_eq!(
-            (&entry["app"], &entry["inUse"]),
-            (&json!("slackHuddle"), &json!(false))
+            (&entry["app"], &entry["browser"], &entry["inUse"]),
+            (&json!("slackHuddle"), &json!(false), &json!(false))
         );
         assert_eq!(
             (&entry["start"], &entry["stop"]),

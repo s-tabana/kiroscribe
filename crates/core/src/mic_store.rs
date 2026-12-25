@@ -721,6 +721,40 @@ mod tests {
         );
     }
 
+    /// 一覧の行には、会議アプリとして当たるかと、ブラウザとして当たるかを、別の欄に書く。
+    // [LOG-031]
+    #[test]
+    fn report_tells_browsers_from_meeting_apps() {
+        let store = MicStore {
+            opened: true,
+            entries: vec![
+                entry(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    1,
+                    Some(0),
+                ),
+                entry(
+                    r"C:\Users\x\AppData\Local\slack\app-4.53.292\slack.exe",
+                    1,
+                    Some(0),
+                ),
+            ],
+        };
+        let report = report(&store, None);
+        let rows: Vec<_> = report
+            .entries
+            .iter()
+            .map(|row| (row.name.as_str(), row.browser, row.app))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("chrome.exe", true, None),
+                ("slack.exe", false, Some(MeetingApp::SlackHuddle)),
+            ]
+        );
+    }
+
     #[test]
     fn locations_and_name_kinds() {
         let location = |id: &str| super::location(id).as_str();

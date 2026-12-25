@@ -342,6 +342,19 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(calls(refresh).filter((p) => p === "custom")).toHaveLength(1);
   });
 
+  it("[SET-072] OpenAI の文字起こしの一覧には、取得中も取得した後も絞り込みの欄を出さない", async () => {
+    let finish: (value: ModelListView) => void = () => {};
+    const { backend } = await prepare({ fetched: { openai: new Promise((resolve) => (finish = resolve)) } }, ["openai"]);
+    open(backend);
+
+    const select = await screen.findByLabelText("モデル", { selector: "select" });
+    expect(await screen.findByText("モデルの一覧を取得しています。")).toBeInTheDocument();
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+    await act(async () => finish(view([choice("gpt-transcribe"), choice("gpt-next-transcribe")])));
+    await waitFor(() => expect(ids(select)).toEqual(["gpt-transcribe", "gpt-next-transcribe"]));
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+  });
+
   it("[SET-061] 「その他」の URL を変えて保存すると、キーがあるときは取り直す", async () => {
     const user = userEvent.setup();
     const { backend, refresh } = await prepare({ fetched: { custom: view([choice("one")]) } }, [], {
@@ -507,7 +520,7 @@ describe("SettingsDialog: モデルの一覧", () => {
   );
 
   it.each(["openrouter", "custom"] as const)(
-    "[SET-076] 保存してある一覧がある %s は、取り直しの間も絞り込みと選択ができる",
+    "[SET-072][SET-076] 保存してある一覧がある %s は、取り直しの間も絞り込みと選択ができる",
     async (provider) => {
       const user = userEvent.setup();
       const { backend } = await prepare(
@@ -563,7 +576,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     },
   );
 
-  it("[SET-034][SET-073] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
+  it("[SET-034] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     const { backend } = await prepare({ fetched: { custom: view([choice("beta-speech")]) } }, [], {

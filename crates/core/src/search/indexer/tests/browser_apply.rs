@@ -170,7 +170,7 @@ fn clearing_the_selection_removes_the_pages_of_an_index_that_is_not_open() {
 }
 
 /// 索引に書けない失敗は、書けるようになるまで 1 回だけログに書く。
-// [LOG-077]
+// [IDX-127][LOG-077]
 #[test]
 fn a_write_failure_is_logged_once_until_a_write_succeeds() {
     let mut applying = Applying::new();

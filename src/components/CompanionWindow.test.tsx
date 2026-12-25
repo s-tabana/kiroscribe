@@ -344,7 +344,7 @@ describe("CompanionWindow", () => {
     await waitFor(() => expect(backend.companionWindowClosed).toBe(true));
   });
 
-  it("[CMP-089][CMP-090][CMP-096] 帯の「見つかりませんでした」は 10 秒表示して消し、聞き取り中または回数上限の停止中へ戻す", async () => {
+  it("[CMP-090][CMP-096] 帯の「見つかりませんでした」は 10 秒表示して消し、聞き取り中または回数上限の停止中へ戻す", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     backend.setCompanionWindow(

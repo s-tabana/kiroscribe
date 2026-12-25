@@ -4977,7 +4977,7 @@ mod tests {
         pub(super) static CONTENT_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
     }
 
-    // [IDX-110]
+    // [IDX-110][IDX-115]
     #[test]
     fn read_only_index_limits_content_reads_and_resumes_at_next_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -11306,7 +11306,7 @@ mod tests {
         assert_eq!(index.count_folder(&root).unwrap(), 2);
     }
 
-    // [IDX-035][IDX-109][IDX-112]
+    // [IDX-035][IDX-109][IDX-112][IDX-115]
     #[test]
     fn persistent_file_write_failure_allows_other_updates() {
         let dir = tempfile::tempdir().unwrap();
