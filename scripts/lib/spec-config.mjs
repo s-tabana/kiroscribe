@@ -60,7 +60,7 @@ export const SPEC_CONFIG = {
 
   /**
    * テストの置き場所。area は層。
-   * readers は [ファイルのパスの形, 読み取り方] で、先に合ったものを使う。
+   * readers は [ファイルのパスの形, 読み取り方, 層] で、先に合ったものだけを使う。層は省けて、省くと area の層になる。
    * 読み取り方は、"rust"・"script"・"kotlin"・"bash" か、読み取りの関数（形は test-readers.mjs の readerOf）。
    */
   testRoots: [
