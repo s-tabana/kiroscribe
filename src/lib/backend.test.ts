@@ -66,7 +66,7 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     tauri.save.mockReset();
   });
 
-  it("[LOG-008][LOG-009] 本体のコマンドが失敗したら、コマンド名と固定のエラー分類だけをデバッグ用のログに書き、画面には元の失敗を返す", async () => {
+  it("[LOG-008][LOG-059] 本体のコマンドが失敗したら、コマンド名と固定のエラー分類だけをデバッグ用のログに書き、画面には元の失敗を返す", async () => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === "start_recording") throw "マイクが見つかりません: C:\\Users\\taro\\device";
       return undefined;
@@ -84,7 +84,7 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     });
   });
 
-  it("[LOG-008][LOG-009] パスを含むフォルダエラーも固定のエラー分類だけを記録し、元の文面をログに送らない", async () => {
+  it("[LOG-008][LOG-059][LOG-060] パスを含むフォルダエラーも固定のエラー分類だけを記録し、元の文面をログに送らない", async () => {
     tauri.invoke.mockImplementation(async (command: string) => {
       if (command === "add_search_folder") {
         throw "すでに追加してあるフォルダと中身が重なるため、追加できません。中のフォルダや、それを含むフォルダは、どちらか一方だけを追加してください。登録してあるフォルダは、一覧で確認できます";
@@ -101,7 +101,7 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     });
   });
 
-  it("[LOG-008][LOG-009] マイクが無い録音開始は音声の失敗にし、文の途中の「接続」では通信にしない", async () => {
+  it("[LOG-008][LOG-059] マイクが無い録音開始は音声の失敗にし、文の途中の「接続」では通信にしない", async () => {
     const missingMic =
       "音声デバイスのエラー: マイクが見つかりません。接続と Windows のプライバシー設定（マイクへのアクセス）を確認してください";
     tauri.invoke.mockImplementation(async (command: string) => {
@@ -204,7 +204,7 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     expect(classifyCommandError("データの変換に失敗しました: expected value")).toBe("commandError");
   });
 
-  it("[LOG-008][LOG-009] 保存失敗の後ろに続くパスの「接続」は、入出力の失敗のままにする", async () => {
+  it("[LOG-008][LOG-059][LOG-060] 保存失敗の後ろに続くパスの「接続」は、入出力の失敗のままにする", async () => {
     const failed = "ファイルを保存できませんでした: D:\\接続\\notes.txt";
     tauri.save.mockResolvedValue("D:\\out.md");
     tauri.invoke.mockImplementation(async (command: string) => {
@@ -233,7 +233,7 @@ describe("デバッグ用のログ（Tauri 上）", () => {
     expect(tauri.invoke).toHaveBeenCalledOnce();
   });
 
-  it("[LOG-011] 保存先のダイアログで選べる種類は ZIP（.zip）だけで、選んだ場所を本体に渡す。取り消したら何もしない", async () => {
+  it("[LOG-070] 保存先のダイアログで選べる種類は ZIP（.zip）だけで、選んだ場所を本体に渡す。取り消したら何もしない", async () => {
     tauri.save.mockResolvedValue("C:\\Users\\me\\Desktop\\debug.zip");
 
     const saved = await createTauriBackend().saveDebugBundle("kiroscribe-debug-20261127-1904.zip");

@@ -13,7 +13,7 @@
 - **TRN-007** ［単体］ 48kHz や 44.1kHz の入力は 16kHz に変換し、16kHz で表せない高い音は取り除く（別の音として混ざらない）。複数チャンネルの入力は平均して 1 チャンネルにする。
 - **TRN-008** ［単体・結合］ 設定した文字起こしの接続先（OpenAI は `https://api.openai.com/v1`、OpenRouter は `https://openrouter.ai/api/v1`、「その他（OpenAI 互換）」は設定したベース URL）の `POST /audio/transcriptions` に、16kHz・16bit・モノラルの WAV（ファイル名 audio.wav）、設定のモデル、`response_format=json` を送る。認証は `Authorization: Bearer <キー>`。
 - **TRN-025** ［単体］ 文字起こしの接続先の応答の JSON からは `text` を読む。`languages` や `usage` が付いていても、結果は `text` とする。
-- **TRN-026** ［単体］ 文字起こしの接続先の応答が JSON として読み取れないときの扱いは ERR-003 に従う。
+- **TRN-026** ［単体］ 文字起こしの接続先の応答が JSON として読み取れないときの扱いは ERR-013 に従う。
 - **TRN-009** ［結合］ OpenAI では、設定の言語（ja・en など）を `languages[]` に 1 件だけ送り、`language` は送らない。OpenRouter と「その他（OpenAI 互換）」では、設定の言語を `language` で 1 件だけ送り、`languages[]` は送らない。「自動判定」（auto）のときは、`languages[]` も `language` も送らない。
 - **TRN-010** ［単体・結合］ 無音で区切った発話には `prompt` を送らない。25 秒を超えて話し続け、時間で分割した同じ発話の続き（TRN-004）にだけ、保存した直前のチャンクの末尾 200 文字を `prompt` として送る。その直前のチャンクを保存していないときと、最初のチャンクでは送らない。
 - **TRN-011** ［単体］ 自分（マイク）と相手（PC の音声）は別々に文字起こしし、同じ音源の発話は話した順に処理する。結果は発話の開始時刻の順に並べる（後から届いた結果も、時刻の位置に入る）。

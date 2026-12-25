@@ -1054,20 +1054,20 @@ mod tests {
         assert_eq!(log.expire_verbose_at(end), Some(adjusted));
     }
 
-    // [LOG-010]
+    // [LOG-067]
     #[test]
     fn verbose_rollback_30s() {
         check_verbose_rollback(30_000);
     }
 
-    // [LOG-010]
+    // [LOG-067]
     #[test]
     fn verbose_rollback_10m() {
         check_verbose_rollback(600_000);
     }
 
     /// 「詳しい記録」がオンの間だけ detail を書き、期限が過ぎたら自動でオフに戻して記録する。
-    // [LOG-010]
+    // [LOG-010][LOG-068]
     #[test]
     fn detail_is_written_only_until_the_verbose_deadline() {
         let dir = tempfile::tempdir().unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     /// アプリを止めている間に期限が過ぎても、起動時にオフへ戻し、今日のファイルに 1 回だけ書く。
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn a_deadline_passed_while_stopped_is_ended_once_in_todays_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1200,7 +1200,7 @@ mod tests {
 
     /// 値の数が 1,024 を超えるときは、保護外の大きい配列の末尾から落とし、空のオブジェクトを残さない。
     /// `changed` と `sessions` は、保護外の配列を短くできるあいだは落とさない。
-    // [LOG-005][LOG-009]
+    // [LOG-041][LOG-063][LOG-064]
     #[test]
     fn bulky_arrays_are_shortened_without_empty_objects() {
         let entries: Vec<Value> = (0..180)
@@ -1255,8 +1255,50 @@ mod tests {
         );
     }
 
+    /// 保護する配列は、ほかの配列を削り終えてから削る。配列を削り終えても超えるときは、オブジェクトの欄を削る。
+    // [LOG-063][LOG-064]
+    #[test]
+    fn protected_arrays_shrink_last_and_object_fields_after_them() {
+        let source = json!({
+            "changed": [1, 2, 3, 4, 5],
+            "others": [1, 2, 3],
+            "sessions": [1, 2, 3, 4, 5],
+            "users": [1, 2, 3, 4, 5]
+        });
+        let len = |fields: &Value, key: &str| {
+            fields
+                .get(key)
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+        let total = count_values(&source);
+        let protected = |fields: &Value| {
+            ["changed", "sessions", "users"]
+                .iter()
+                .map(|key| len(fields, key))
+                .sum::<usize>()
+        };
+
+        let mut fields = source.clone();
+        shrink_to_budget(&mut fields, total - 2);
+        assert_eq!(fields["others"], json!([1]), "末尾から削る");
+        assert_eq!(protected(&fields), 15);
+
+        let mut fields = source.clone();
+        shrink_to_budget(&mut fields, total - 5);
+        assert_eq!(len(&fields, "others"), 0, "ほかの配列を先に削る");
+        assert!(protected(&fields) < 15, "{fields}");
+        assert!(count_values(&fields) <= total - 5);
+
+        let mut fields = json!({ "a": 1, "b": 2, "c": [1], "changed": [1] });
+        shrink_to_budget(&mut fields, 2);
+        assert_eq!(len(&fields, "c") + len(&fields, "changed"), 0);
+        assert!(count_values(&fields) <= 2, "{fields}");
+        assert!(fields.as_object().unwrap().len() < 4, "{fields}");
+    }
+
     /// API キーの書式は文字数上限（300 文字）で切る前にマスク処理し、パス推測や誤変換を行わない。
-    // [LOG-009]
+    // [LOG-062]
     #[test]
     fn sanitize_text_redacts_api_keys_before_truncating_without_path_guessing() {
         // 300 文字境界をまたぐ API キーも、先にマスク処理してから切る。
@@ -1282,7 +1324,7 @@ mod tests {
 
     /// 各種ローカルパス・利用者名・外部エラー文が、構造化イベントや IPC 許可リスト経由でログに一切入らない。
     /// 混在区切り・空白末尾・二重エスケープ・後続エラー文などの書式が、出どころで除外されることを確かめる。
-    // [LOG-008][LOG-009]
+    // [LOG-008][LOG-009][LOG-059][LOG-060][LOG-061]
     #[test]
     fn structured_events_and_ui_ipc_never_persist_paths_users_or_free_text() {
         let sensitive_samples = [
@@ -1431,7 +1473,7 @@ mod tests {
     }
 
     /// `ui.error` の `file` / `line` はアプリ同梱アセット名だけを残し、ローカルパスや外部 URL は落とす。
-    // [LOG-008][LOG-009]
+    // [LOG-008][LOG-060]
     #[test]
     fn ui_error_keeps_only_bundled_asset_file_and_line() {
         let valid = LogEvent::from_ui_ipc(
@@ -1466,7 +1508,7 @@ mod tests {
     }
 
     /// `CoreError::diagnostic` は HTTP ステータス・SQLite 拡張コード・OS エラー番号を抽出し、元の文字列を保持しない。
-    // [LOG-009]
+    // [LOG-059]
     #[test]
     fn core_error_diagnostic_extracts_codes_without_messages() {
         let api = ErrorDiagnostic::from_core(&CoreError::Api {
@@ -1500,7 +1542,7 @@ mod tests {
     /// 録音セッションの名前・状態・件数・時刻は、ログのファイルと提出の zip の両方に残る。
     /// 会議の検出の記録に書いた Start と Stop も、zip に残る。
     /// 利用者の名前を含むパスや未知のアプリ名は残らない。
-    // [LOG-005][LOG-009][LOG-011][MTG-172]
+    // [LOG-029][LOG-034][LOG-035][LOG-036][LOG-037][LOG-060][LOG-073][MTG-172]
     #[test]
     fn mic_diagnostics_survive_the_log_file_and_the_bundle() {
         use std::io::{Cursor, Read};
@@ -1783,7 +1825,7 @@ mod tests {
 
     /// 調べるたびに変わる経過秒と、拡張機能の通知の時刻だけでは、ログに残る形は変わらない。
     /// 録音セッションの名前が変わったときは、残った形が変わる。
-    // [LOG-005][LOG-009]
+    // [LOG-042][LOG-065]
     #[test]
     fn stable_fields_ignore_elapsed_time_and_keep_session_names() {
         let mut fields = json!({
@@ -1822,7 +1864,7 @@ mod tests {
     }
 
     /// 通知の時刻を除いても、同じフレームのほかの欄の変化は、残った形の変化になる。
-    // [LOG-005][LOG-009]
+    // [LOG-042][LOG-065]
     #[test]
     fn stable_fields_keep_browser_frame_fields() {
         let fields = json!({
@@ -1850,7 +1892,7 @@ mod tests {
     }
 
     /// 録音開始の失敗は、操作と OS の番号だけを残し、装置のパスは残さない。
-    // [LOG-006][LOG-009]
+    // [LOG-053][LOG-060]
     #[test]
     fn recording_start_failure_keeps_the_audio_op_and_the_os_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1885,7 +1927,7 @@ mod tests {
     }
 
     /// cpal が分けたエラーは、種類と文末の OS の番号を残し、装置のパスは残さない。
-    // [LOG-006][LOG-009]
+    // [LOG-053][LOG-059][LOG-060]
     #[test]
     fn classified_audio_error_keeps_the_kind_and_the_os_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1940,7 +1982,7 @@ mod tests {
 
     /// ストリームの作り直しは、畳む前の cpal の種類と OS の番号を残し、装置のパスは残さない。
     /// 既定の装置が変わったときは、cpal のエラーが無いのでこの二つを書かない。
-    // [LOG-006][LOG-009]
+    // [LOG-052][LOG-059][LOG-060]
     #[test]
     fn a_stream_rebuild_keeps_the_cpal_kind_and_the_os_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1991,7 +2033,7 @@ mod tests {
         assert!(!written.contains("os error"), "{written}");
     }
 
-    // [LOG-009]
+    // [LOG-059][LOG-060]
     #[test]
     fn tray_save_failure_logs_one_line_without_the_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2017,7 +2059,7 @@ mod tests {
     }
 
     /// 録音中の入出力エラーは、入出力の種類を残し、パスは残さない。
-    // [LOG-006][LOG-009]
+    // [LOG-053][LOG-059][LOG-060]
     #[test]
     fn recording_error_keeps_the_io_kind() {
         let dir = tempfile::tempdir().unwrap();
@@ -2052,7 +2094,7 @@ mod tests {
     }
 
     /// 仕上げ中の開始判定の保留と取り消し、および終了中の見送りは、定義済みの型付きの欄だけで記録する。
-    // [LOG-005][LOG-009]
+    // [LOG-045][LOG-047][LOG-059]
     #[test]
     fn deferred_auto_record_events_write_typed_fields_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -2128,7 +2170,7 @@ mod tests {
         );
     }
 
-    // [LOG-013]
+    // [LOG-082]
     #[test]
     fn detect_os_reboot_covers_reboot_sleep_and_clock_jumps() {
         let t0 = 1_770_000_000_000_i64;
@@ -2173,7 +2215,7 @@ mod tests {
         assert_eq!(detect_os_reboot(t0, Some(60_000), t0 + 60_000, None), None);
     }
 
-    // [LOG-013]
+    // [LOG-082]
     #[test]
     fn inspect_previous_session_reconstructs_exit_active_work_and_signals() {
         let dir = tempfile::tempdir().unwrap();
@@ -2327,7 +2369,7 @@ mod tests {
         assert!(!after_failed_update.ended_with_update_installing);
     }
 
-    // [LOG-013]
+    // [LOG-082]
     #[test]
     fn previous_exit_missing_omits_unknown_os_reboot() {
         let dir = tempfile::tempdir().unwrap();
@@ -2352,7 +2394,7 @@ mod tests {
         assert_eq!(entries[0].fields.get("versionChanged"), None);
     }
 
-    // [LOG-013]
+    // [LOG-081]
     #[test]
     fn record_panic_writes_without_deadlock_even_when_locked_or_poisoned() {
         let dir = tempfile::tempdir().unwrap();
@@ -2394,7 +2436,7 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
     }
 
-    // [LOG-013]
+    // [LOG-081]
     #[test]
     fn record_panic_writes_the_panic_line_at_the_current_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -2422,7 +2464,7 @@ mod tests {
         assert!((before..=after).contains(&written), "{written}");
     }
 
-    // [LOG-009]
+    // [LOG-062]
     #[test]
     fn sanitize_text_and_os_description_are_idempotent_at_truncation_boundary() {
         let raw_text = format!("{}sk- end", " ".repeat(MAX_TEXT_CHARS - 3));

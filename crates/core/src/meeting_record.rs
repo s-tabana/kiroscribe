@@ -1324,7 +1324,7 @@ mod tests {
 
     /// 各アプリの Start と Stop を残す。再生の判定は in_use のまま。フルパスは残さない。
     /// 欄の無い記録も読める。
-    // [MTG-155][MTG-156][MTG-161][MTG-166][LOG-005]
+    // [MTG-155][MTG-156][MTG-161][MTG-166]
     #[test]
     fn the_record_keeps_raw_start_and_stop_without_changing_replay() {
         use crate::mic_store::{MicEntry, MicStore};
@@ -1460,7 +1460,7 @@ mod tests {
     }
 
     /// 未知のアプリ名・ブラウザ名は other、Zoom サブドメインは *.zoom.us に正規化され、再生結果が変わらない。
-    // [LOG-009][MTG-155][MTG-157][MTG-161][MTG-172][MTG-174]
+    // [LOG-060][LOG-061][MTG-155][MTG-157][MTG-161][MTG-172][MTG-174]
     #[test]
     fn unknown_names_and_zoom_subdomains_are_normalized_and_replay_identically() {
         let mut recorder = MeetingRecorder::default();
@@ -1689,7 +1689,7 @@ mod tests {
     /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は meeting-detection.json の
     /// microphone.users と captureSessions.sessions に残り、redacted() を通しても維持される。
     /// 利用者のフォルダ配下や空白・日本語を含む名前、フルパスは残らない。
-    // [MTG-155][MTG-160][MTG-172][LOG-009]
+    // [MTG-155][MTG-160][MTG-172][LOG-060]
     #[test]
     fn installed_app_names_and_store_packages_survive_recording_and_redaction() {
         use crate::mic_store::CaptureSample;

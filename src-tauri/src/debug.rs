@@ -72,7 +72,7 @@ pub fn record(app: &AppHandle, event: LogEvent) {
 }
 
 /// 設定を読み込む。OpenAI の文字起こしモデルの移行書き込みに失敗したときは、
-/// 読み込みを続けつつエラー分類だけをデバッグ用のログに記録する（SET-008）。
+/// 読み込みを続けつつエラー分類だけをデバッグ用のログに記録する（SET-028）。
 pub fn load_settings(
     app: &AppHandle,
     db: &Database,

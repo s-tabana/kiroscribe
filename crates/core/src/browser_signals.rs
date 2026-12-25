@@ -1219,7 +1219,7 @@ mod tests {
         );
     }
 
-    // [MTG-201][LOG-005]
+    // [MTG-201][LOG-026]
     #[test]
     fn hello_versions_survive_startup_and_incremental_reads() {
         for len in std::iter::once(1).chain(33..=64) {
