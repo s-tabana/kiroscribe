@@ -387,6 +387,10 @@ fn search_and_check(indexer: &Indexer, log: &DebugLog, data: &Path) {
     let raw = std::fs::read_to_string(&log.files()[0]).unwrap();
     assert!(raw.contains("\"companion.browser.started\""), "{raw}");
     assert!(raw.contains("\"companion.browser.finished\""), "{raw}");
+    assert!(raw.contains("\"profiles\":2"), "{raw}");
+    for reason in ["unopenable", "writing", "copyFailed", "unsupported"] {
+        assert!(raw.contains(&format!("\"{reason}\":0")), "{raw}");
+    }
     assert!(raw.contains("\"history\":1"), "{raw}");
     assert!(raw.contains("\"bookmarks\":1"), "{raw}");
     // Edge のプロファイルは見つからない（履歴とブックマーク）

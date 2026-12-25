@@ -174,7 +174,7 @@ describe("ログの提出の確認", () => {
     expect(screen.getAllByRole("dialog", { name: TITLE })).toHaveLength(1);
   });
 
-  it("[SET-049] 「送る」を続けて押しても 1 回だけ送る", async () => {
+  it("[SET-015][SET-049] 「送る」を続けて押しても 1 回だけ送る", async () => {
     const { user, submit } = setup(() => new Promise(() => undefined));
     await openConfirm(user);
     const send = sendButton();

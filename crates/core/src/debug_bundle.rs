@@ -1575,6 +1575,8 @@ mod tests {
             .unwrap();
         assert!(
             readme_text.contains("パニックのメッセージ")
+                && readme_text.contains("終了理由")
+                && readme_text.contains("Windows のセッション終了通知")
                 && readme_text.contains("前回終了記録の欠落")
                 && readme_text
                     .contains("パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分"),

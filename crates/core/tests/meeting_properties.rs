@@ -1067,6 +1067,44 @@ proptest! {
     }
 }
 
+/// 録音のセッションは Active のものだけで会議と判定する。
+/// 読み残した回は直前に読み切れた結果を 60 秒使い、60 秒を過ぎたら使わない。
+// [LOG-040]
+#[test]
+fn only_active_sessions_start_and_an_incomplete_read_holds_for_sixty_seconds() {
+    let app = MeetingApp::Discord;
+    let mut inactive = MeetingTracker::default();
+    let inactive_obs = capture_only_obs(app, false);
+    assert_eq!(inactive.observe(&inactive_obs, None, 0), None);
+    assert_eq!(
+        inactive.observe(&inactive_obs, None, SPEC_START_CONFIRM_MS),
+        None
+    );
+    assert!(inactive.active().is_none());
+
+    let mut tracker = MeetingTracker::default();
+    let active_obs = capture_only_obs(app, true);
+    assert_eq!(tracker.observe(&active_obs, None, 0), None);
+    assert_eq!(
+        tracker.observe(&active_obs, None, SPEC_START_CONFIRM_MS),
+        Some(MeetingEvent::started_capture_only(app))
+    );
+
+    let incomplete = Observation {
+        capture: Some(CaptureSignal {
+            opened: true,
+            complete: false,
+            sessions: Vec::new(),
+        }),
+        ..Observation::default()
+    };
+    let held_until = SPEC_START_CONFIRM_MS + SPEC_CAPTURE_HOLD_MS;
+    assert_eq!(tracker.observe(&incomplete, None, held_until), None);
+    assert_eq!(tracker.phase(), Phase::Active(app));
+    assert_eq!(tracker.observe(&incomplete, None, held_until + 1), None);
+    assert_eq!(tracker.phase(), Phase::Fading(app));
+}
+
 // =============================================================================
 // 4. 録音セッションの 60 秒保持・期限切れ・サンプル集約の順序非依存性
 // =============================================================================

@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     /// 録音開始→検索→発見（自動展開）→畳む→新着（帯のまま）→閉じる→新着（帯で再表示）→停止→次の録音で初期化。
-    // [CMP-046][CMP-051][CMP-052][LOG-075]
+    // [CMP-046][CMP-051][CMP-052][LOG-075][IPC-010]
     #[test]
     fn companion_window_state_machine_transitions_and_resets_across_recordings() {
         let mut state = CompanionWindowState::default();
@@ -1259,7 +1259,14 @@ mod tests {
             WindowAction::Emit(payload) => {
                 assert_eq!(payload.found.len(), 1);
                 assert_eq!(payload.not_found.len(), 1);
-                assert_eq!(payload.not_found[0].remaining_ms, 10_000);
+                assert_eq!(
+                    serde_json::to_value(&payload.not_found).unwrap(),
+                    serde_json::json!([{
+                        "segmentId": 2,
+                        "target": "出張の日当の規程",
+                        "remainingMs": 10_000,
+                    }])
+                );
             }
             _ => panic!("見つからなかった通知が含まれるはず"),
         }
@@ -1476,7 +1483,7 @@ mod tests {
     }
 
     /// 並行する 2 件の検索が逆順に終わっても、新しく見つかった資料が一覧の先頭になる。
-    // [CMP-049]
+    // [CMP-049][IPC-010]
     #[test]
     fn found_list_is_ordered_by_discovery_order_even_when_searches_finish_out_of_order() {
         let mut state = CompanionWindowState::default();

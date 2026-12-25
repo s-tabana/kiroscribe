@@ -396,7 +396,10 @@ fn update_checks_are_logged() {
     let checked = h.debug_log_events("update.checked");
     assert_eq!(checked.len(), 1);
     assert_eq!(checked[0]["fields"]["available"], "99.0.0");
-    assert!(checked[0]["fields"]["current"].as_str().is_some());
+    assert_eq!(
+        checked[0]["fields"]["current"],
+        h.app.package_info().version.to_string().as_str()
+    );
     drop(h);
 
     let h = Harness::with_endpoint("/update-none/latest.json");

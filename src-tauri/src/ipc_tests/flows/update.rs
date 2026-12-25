@@ -286,7 +286,7 @@ fn a_recording_started_during_the_download_stops_the_install() {
 
 /// 自動インストールの設定: オフなら知らせるだけ。オンにすると、すぐダウンロードして署名を確かめておく。
 /// オフに戻すと、ダウンロード済みのファイルを捨てて、知らせるだけに戻る。
-// [UPD-020][UPD-021][UPD-022][UPD-026][IPC-008][LOG-023][LOG-024]
+// [UPD-020][UPD-021][UPD-022][UPD-026][IPC-008][LOG-019][LOG-023][LOG-024]
 #[test]
 fn automatic_download_follows_the_setting_without_a_restart() {
     let h = Harness::with_endpoint("/update-signed/latest.json");
@@ -350,6 +350,10 @@ fn automatic_download_follows_the_setting_without_a_restart() {
         (&json!("idle"), &json!(true))
     );
     assert!(!phases(&h).contains(&json!("installing")));
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "インストールを見送った回は update.installing を書かない"
+    );
     // 「更新を確認」をもう一度押しても、同じバージョンならダウンロードし直さない
     let checked = h.ok("check_for_update", json!({}));
     assert_eq!(

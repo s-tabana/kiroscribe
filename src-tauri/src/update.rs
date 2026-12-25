@@ -2688,6 +2688,10 @@ mod tests {
             let summary = log.inspect_previous_session().unwrap();
             assert!(summary.ended_with_exit);
             assert_eq!(summary.last_event.as_deref(), Some("app.exit"));
+            let text = std::fs::read_to_string(log.files().last().unwrap()).unwrap();
+            let exit: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(exit["fields"]["reason"], "update");
 
             handle_install_failure(app.handle(), restart, &error);
 

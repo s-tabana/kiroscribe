@@ -2296,6 +2296,97 @@ mod tests {
         );
     }
 
+    /// 読めなかった回と読み残した回は、直前に読み切れた結果で判定し、
+    /// `captureSessions` にはその回に読んだ結果を書く。
+    // [LOG-039]
+    #[test]
+    fn a_held_verdict_still_logs_the_current_capture_read() {
+        use kiroscribe_core::meetings::{CaptureSignal, CaptureSnap};
+        use kiroscribe_core::mic_store::{capture_report, capture_unavailable, CaptureSample};
+
+        fn observed(signal: CaptureSignal) -> Observation {
+            Observation {
+                capture: Some(signal),
+                ..Observation::default()
+            }
+        }
+        fn check<'a>(
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+            capture: &'a CaptureReport,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: None,
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: Some(capture),
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+
+        let complete = observed(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![CaptureSnap {
+                name: "discord.exe".into(),
+                state: "active".into(),
+            }],
+        });
+        let complete_report = capture_report(
+            &[CaptureSample {
+                process: "Discord.exe".into(),
+                pid: Some(9),
+                state: 1,
+            }],
+            false,
+            false,
+        );
+        let failed = (
+            observed(CaptureSignal::failed()),
+            capture_unavailable("com"),
+        );
+        let incomplete = (
+            observed(CaptureSignal {
+                opened: true,
+                complete: false,
+                sessions: Vec::new(),
+            }),
+            capture_report(&[], false, true),
+        );
+
+        for (observation, report) in [failed, incomplete] {
+            let mut tracker = MeetingTracker::default();
+            tracker.observe(&complete, None, 0);
+            tracker.observe(&complete, None, 4_000);
+            let mut log = CheckLog::default();
+            let first = log
+                .next_value(&check(&complete, &tracker, &complete_report), 4_000)
+                .expect("最初は書く");
+            assert_eq!(
+                (&first["verdict"], &first["app"]),
+                (&json!("captureSession"), &json!("discord"))
+            );
+
+            tracker.observe(&observation, None, 6_000);
+            let line = log
+                .next_value(&check(&observation, &tracker, &report), 6_000)
+                .expect("読んだ結果が変わったら書く");
+            assert_eq!(
+                (&line["verdict"], &line["app"]),
+                (&first["verdict"], &first["app"])
+            );
+            assert_eq!(
+                line["captureSessions"],
+                serde_json::to_value(&report).unwrap()
+            );
+            assert_ne!(line["captureSessions"], first["captureSessions"]);
+        }
+    }
+
     /// マイクの許可の値が変わったときは、次の定期の行を待たずに書く。判定は変わらない。
     // [LOG-036]
     #[test]
@@ -2454,6 +2545,19 @@ mod tests {
             .is_none(),
             "同じ値のあいだは行を足さない"
         );
+
+        // Start だけ、Stop だけが変わったときも書く
+        for (at_ms, store) in [(13_000, voice_store(60, 0)), (15_000, voice_store(60, 70))] {
+            changes.observe(&store);
+            let (total, changed) = changes.changed_entries(&store);
+            let line = log
+                .next_value(
+                    &check(&observation, &tracker, &store, &changed, total),
+                    at_ms,
+                )
+                .expect("片方の値の変化も、その時点で書く");
+            assert_eq!(line["changed"], true);
+        }
     }
 
     fn local_millis(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
@@ -2496,6 +2600,19 @@ mod tests {
             .next_value(&check(false, &store, &observation, &tracker), evening)
             .expect("起動の最初");
         assert!(first["micStore"]["entries"].is_array());
+        let entry = &first["micStore"]["entries"][0];
+        assert_eq!(
+            (&entry["name"], &entry["nameKind"], &entry["location"]),
+            (&json!("slack.exe"), &json!("exe"), &json!("AppDataLocal"))
+        );
+        assert_eq!(
+            (&entry["app"], &entry["inUse"]),
+            (&json!("slackHuddle"), &json!(false))
+        );
+        assert_eq!(
+            (&entry["start"], &entry["stop"]),
+            (&json!("134402000000000000"), &json!("134402100000000000"))
+        );
         assert_eq!(first["changed"], true);
         assert!(
             log.next_value(
