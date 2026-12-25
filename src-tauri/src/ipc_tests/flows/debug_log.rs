@@ -1539,7 +1539,7 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
 
 /// OpenAI の文字起こしモデルの移行書き込みに失敗したとき、読み込みを続けつつ
 /// エラー分類だけをデバッグ用のログ（settings.migration_failed）に記録し、保存値の中身は書かない。
-// [SET-008][LOG-003][LOG-009]
+// [SET-028][LOG-003][LOG-009]
 #[test]
 fn settings_migration_write_failure_is_logged_without_stored_values() {
     let h = Harness::new();

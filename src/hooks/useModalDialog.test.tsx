@@ -28,7 +28,7 @@ const inSettings = (name: string | RegExp) =>
   within(screen.getByRole("dialog", { name: "設定" })).getByRole("button", { name });
 const LOG_TITLE = "デバッグ用のログを開発者に送ります";
 
-const CASES: [string, DialogCase][] = [
+const CASES: [string, DialogCase] = [
   ["設定", { name: "設定", lower: null, opener: () => button("設定") }],
   ["ヘルプ", { name: "ヘルプ", lower: null, opener: () => button("ヘルプ") }],
   ["録音の再開", { name: "録音の再開", lower: null, opener: () => button("録音を再開") }],
@@ -86,7 +86,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     if (target.lower) expect(dialog(target.lower)).toBeInTheDocument();
   };
 
-  it("[SET-023] Esc で一番上のダイアログだけを閉じ、開いたボタンに戻る", async () => {
+  it("[SET-035][SET-038] Esc で一番上のダイアログだけを閉じ、開いたボタンに戻る", async () => {
     const stage = await start();
     const opener = await open(stage, target);
 
@@ -96,7 +96,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     expect(opener).toHaveFocus();
   });
 
-  it("[SET-023] 変換中と、くり返しの入力の Esc では閉じない", async () => {
+  it("[SET-035] 変換中と、くり返しの入力の Esc では閉じない", async () => {
     const stage = await start();
     await open(stage, target);
     const panel = dialog(target.name);
@@ -109,7 +109,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     if (target.lower) expect(dialog(target.lower)).toBeInTheDocument();
   });
 
-  it("[SET-023] Esc を押し続けても、閉じるのは 1 つだけ", async () => {
+  it("[SET-035] Esc を押し続けても、閉じるのは 1 つだけ", async () => {
     const stage = await start();
     await open(stage, target);
 
@@ -118,7 +118,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     expectClosed();
   });
 
-  it("[SET-023] Tab と Shift+Tab は、ダイアログの中で循環する", async () => {
+  it("[SET-036] Tab と Shift+Tab は、ダイアログの中で循環する", async () => {
     const stage = await start();
     await open(stage, target);
     const panel = dialog(target.name);
@@ -138,7 +138,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     expect(document.activeElement).toBe(order[order.length - 1]);
   });
 
-  it("[SET-023] 開いた直後の Shift+Tab と、外に出たフォーカスからの Tab は、ダイアログの中に移る", async () => {
+  it("[SET-036] 開いた直後の Shift+Tab と、外に出たフォーカスからの Tab は、ダイアログの中に移る", async () => {
     const stage = await start();
     await open(stage, target);
     const panel = dialog(target.name);
@@ -151,7 +151,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     expect(panel).toContainElement(document.activeElement as HTMLElement);
   });
 
-  it("[SET-023] 外側のクリックは、一番上のダイアログだけを閉じ、開いたボタンに戻る", async () => {
+  it("[SET-037][SET-038] 外側のクリックは、一番上のダイアログだけを閉じ、開いたボタンに戻る", async () => {
     const stage = await start();
     const opener = await open(stage, target);
 
@@ -161,7 +161,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     expect(opener).toHaveFocus();
   });
 
-  it("[SET-023] 外側のダブルクリックの 2 回目の押下は、下の画面に効かない", async () => {
+  it("[SET-037] 外側のダブルクリックの 2 回目の押下は、下の画面に効かない", async () => {
     const stage = await start();
     const selected = () => within(screen.getByRole("navigation", { name: "ノート一覧" })).getByRole("button", { current: "page" });
     const before = selected().textContent;
@@ -189,7 +189,7 @@ describe.each(CASES)("ダイアログのキーとクリック: %s", (_, target) 
     }
   });
 
-  it("[SET-023] ダブルクリックで開いたときの 2 回目の押下では閉じない", async () => {
+  it("[SET-037] ダブルクリックで開いたときの 2 回目の押下では閉じない", async () => {
     const stage = await start();
     await open(stage, target);
 
@@ -210,7 +210,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
         secondPress(settings);
       },
     ],
-  ])("[SET-023] 「拡張機能の入れ方」を %s で閉じても、設定画面と保存していない入力が残る", async (_, close) => {
+  ])("[SET-035][SET-037] 「拡張機能の入れ方」を %s で閉じても、設定画面と保存していない入力が残る", async (_, close) => {
     const stage = await start();
     await stage.user.click(button("設定"));
     const myName = await screen.findByLabelText(/議事録での自分の呼び名/);
@@ -224,7 +224,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(myName).toHaveValue("保存していない名前");
   });
 
-  it("[SET-023] Esc を 2 回押すと、上から順に閉じる", async () => {
+  it("[SET-035][SET-038] Esc を 2 回押すと、上から順に閉じる", async () => {
     const stage = await start();
     await open(stage, CASES[4][1]);
 
@@ -235,7 +235,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(button("設定")).toHaveFocus();
   });
 
-  it("[SET-023] 2 つが同時に閉じた後も、次に開くダイアログに Esc が効く", async () => {
+  it("[SET-035] 2 つが同時に閉じた後も、次に開くダイアログに Esc が効く", async () => {
     const stage = await start();
     await open(stage, CASES[4][1]);
     const [note] = await stage.backend.listNotes();
@@ -248,7 +248,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("[SET-023] ヘルプを開いた後に設定画面が開いたときは、画面で上に出るヘルプから閉じる", async () => {
+  it("[SET-023][SET-035][SET-036][SET-039] ヘルプを開いた後に設定画面が開いたときは、画面で上に出るヘルプから閉じる", async () => {
     const stage = await start();
     await stage.user.click(button("ヘルプ"));
     await act(() => stage.backend.openSettingsFromPopup());
@@ -266,7 +266,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("[SET-023] 2 つが同時に閉じたときは、開いたボタンに戻る", async () => {
+  it("[SET-038] 2 つが同時に閉じたときは、開いたボタンに戻る", async () => {
     const stage = await start();
     await open(stage, CASES[4][1]);
     const [note] = await stage.backend.listNotes();
@@ -277,7 +277,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(button("設定")).toHaveFocus();
   });
 
-  it("[SET-023] 通知で開いた設定を閉じてメモに戻るときは、表示位置を動かさない", async () => {
+  it("[SET-038] 通知で開いた設定を閉じてメモに戻るときは、表示位置を動かさない", async () => {
     const stage = await start();
     await stage.user.click(screen.getByRole("tab", { name: "自分のメモ" }));
     const memo = screen.getByLabelText("自分のメモ");
@@ -294,7 +294,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
   it.each([
     ["1 回押す", "{Escape}"],
     ["押し続ける", "{Escape>4/}"],
-  ])("[SET-023][SHR-003] 設定の Esc を%sとき、後ろの共有のメニューは残る", async (_, keys) => {
+  ])("[SET-035][SHR-003] 設定の Esc を%sとき、後ろの共有のメニューは残る", async (_, keys) => {
     const stage = await start();
     await stage.user.click(button("共有"));
     await act(() => stage.backend.openSettingsFromPopup());
@@ -307,7 +307,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(queryDialog("共有")).not.toBeInTheDocument();
   });
 
-  it("[SET-023][SHR-003] ログの提出の確認の Esc では、後ろの共有のメニューは残る", async () => {
+  it("[SET-035][SHR-003] ログの提出の確認の Esc では、後ろの共有のメニューは残る", async () => {
     const stage = await start();
     await stage.user.click(button("共有"));
     await act(() => stage.backend.openSettingsFromPopup());
@@ -323,7 +323,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(dialog("共有")).toBeInTheDocument();
   });
 
-  it("[SET-023] ヘルプの本文には、Tab で移れる", async () => {
+  it("[SET-036] ヘルプの本文には、Tab で移れる", async () => {
     const stage = await start();
     await stage.user.click(button("ヘルプ"));
     const body = within(dialog("ヘルプ")).getByRole("tabpanel");
@@ -345,7 +345,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(fireEvent.keyDown(search, { key: "Enter", repeat: true })).toBe(true);
   });
 
-  it("[SET-023] 開いたボタンが使えないときは、下のダイアログにフォーカスを置く", async () => {
+  it("[SET-038] 開いたボタンが使えないときは、下のダイアログにフォーカスを置く", async () => {
     const stage = await start();
     vi.spyOn(stage.backend, "openMeetingExtension").mockReturnValue(new Promise(() => undefined));
     await open(stage, CASES[4][1]);
@@ -444,7 +444,7 @@ describe("useModalDialog", () => {
     return userEvent.setup();
   }
 
-  it("[SET-023] 循環の対象は、使えるもの、表示しているものだけ", async () => {
+  it("[SET-036] 循環の対象は、使えるもの、表示しているものだけ", async () => {
     const user = renderHarness();
     await user.click(button("開く"));
     const input = screen.getByLabelText("1 枚目の入力");
@@ -464,7 +464,7 @@ describe("useModalDialog", () => {
     expect(fireEvent.keyDown(screen.getByLabelText("1 枚目の入力"), { key: " ", repeat: true })).toBe(true);
   });
 
-  it("[SET-023] 下のダイアログを先に閉じても、残ったダイアログに Esc が効き、後に残らない", async () => {
+  it("[SET-035] 下のダイアログを先に閉じても、残ったダイアログに Esc が効き、後に残らない", async () => {
     const user = renderHarness();
     await user.click(button("開く"));
     // 外側のダイアログに覆われたボタンは、画面では押せない。順番の入れ替わりを作るために押す
@@ -481,7 +481,7 @@ describe("useModalDialog", () => {
     expect(button("開く")).toHaveFocus();
   });
 
-  it("[SET-023] 外側の押下で閉じた後、次のクリックからは 2 回目の押下も届く", async () => {
+  it("[SET-037] 外側の押下で閉じた後、次のクリックからは 2 回目の押下も届く", async () => {
     const user = renderHarness();
     await user.click(button("開く"));
     fireEvent.mouseDown(screen.getByRole("dialog", { name: "1 枚目" }).parentElement!, { detail: 1 });
@@ -495,7 +495,7 @@ describe("useModalDialog", () => {
     expect(onMouseDown).toHaveBeenCalledTimes(2);
   });
 
-  it("[SET-023] 閉じたときに、ほかの欄へ移ったフォーカスは動かさない", async () => {
+  it("[SET-038] 閉じたときに、ほかの欄へ移ったフォーカスは動かさない", async () => {
     const user = renderHarness();
     await user.click(button("重ねる"));
 

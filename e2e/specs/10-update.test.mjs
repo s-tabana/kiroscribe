@@ -129,7 +129,7 @@ test("[UPD-006][SET-011] 更新を手動で確認できる: 最新なら「最�
   await session.waitForText(`${sel.settingsDialog} .about-status`, "更新の情報を取得できませんでした");
 });
 
-test("[UPD-006][SET-022] モデルの一覧の取得の前後で［更新を確認］の位置が変わらず、取得が終わる前後のどちらに押しても確かめられる", async (ctx) => {
+test("[UPD-006][SET-074] モデルの一覧の取得の前後で［更新を確認］の位置が変わらず、取得が終わる前後のどちらに押しても確かめられる", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   publishUpdate(ctx.server, ctx.work.dir, { version: current, signedBy: trusted });
   trustKey(ctx, trusted);

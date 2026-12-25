@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT, test } from "../lib/app.mjs";
-import { ANTHROPIC_KEY, OPENAI_KEY } from "../lib/mock-server.mjs";
+import { ANTHROPIC_KEY, OPENAI_KEY, createGate } from "../lib/mock-server.mjs";
 import {
   apiKeyBadge,
   barButton,
@@ -179,7 +179,7 @@ test("[SET-002][SET-004][SET-008][SET-009] 設定は「設定を保存」で保�
   );
 });
 
-test("[SET-022][MIN-014] 議事録・チャットと相棒のモデルの選択に接続先の一覧が新しい順に出て、一覧から選んだモデルで議事録を作る", async (ctx) => {
+test("[SET-022][SET-060][SET-069][SET-078][MIN-014] 議事録・チャットと相棒のモデルの選択に接続先の一覧が新しい順に出て、一覧から選んだモデルで議事録を作る", async (ctx) => {
   const session = await ctx.launch();
   const claudeModel = settingsField("Claude のモデル", "select");
   const companionModel = settingsField("相棒のモデル", "select");
@@ -216,6 +216,40 @@ test("[SET-022][MIN-014] 議事録・チャットと相棒のモデルの選択�
   await pressBarButton(session, "議事録を作成");
   await session.waitForText(`${sel.minutes}[aria-busy="false"]`, "リリースは 12/5");
   assert.equal(ctx.server.messages[0].json.model, "claude-e2e-next-9");
+});
+
+test("[SET-074] モデルの欄の幅が足りないときは、取得中の知らせを項目名に重ねず、末尾を省略する", async (ctx) => {
+  const gate = createGate();
+  ctx.server.modelsHold = gate.promise;
+  try {
+    const session = await ctx.launch();
+    await openSettings(session);
+    const measure = (width) =>
+      session.execute(`
+        return Array.from(document.querySelectorAll(".model-list-loading")).map((notice) => {
+          const field = notice.closest(".model-field");
+          field.style.maxWidth = ${JSON.stringify(width)};
+          // 選択の欄の最小の幅で欄が広がらないようにして、幅の足りない状態を作る
+          field.querySelectorAll(".field > :not(:first-child)").forEach((el) => { el.style.minWidth = ${JSON.stringify(width && "0")}; });
+          const name = field.querySelector(".field > :first-child").getBoundingClientRect();
+          const rect = notice.getBoundingClientRect();
+          return {
+            cut: notice.scrollWidth > notice.clientWidth,
+            overlaps: rect.left < name.right,
+            sameRow: rect.top < name.bottom && rect.bottom > name.top,
+            overflow: getComputedStyle(notice).textOverflow,
+          };
+        });
+      `);
+    await session.waitUntil(async () => (await measure("")).length === 3, {
+      message: "文字起こし・議事録・会議の相棒の欄に、取得中の知らせが出る",
+    });
+    for (const notice of await measure("180px")) {
+      assert.deepEqual(notice, { cut: true, overlaps: false, sameRow: true, overflow: "ellipsis" });
+    }
+  } finally {
+    gate.open();
+  }
 });
 
 test("[KEY-009][SET-011] 設定画面にバージョンが表示され、［キーを発行する］は発行のページを外部ブラウザで開く", async (ctx) => {

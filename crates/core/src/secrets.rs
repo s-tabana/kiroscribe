@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(Provider::Anthropic.account(), "anthropic-api-key");
     }
 
-    // [KEY-008][KEY-010][SEC-004]
+    // [KEY-008][KEY-010][KEY-015][SEC-004]
     #[test]
     fn transcription_keys_are_isolated_and_custom_key_is_bound_to_origin() {
         let store = MemorySecretStore::default();
@@ -921,7 +921,7 @@ mod tests {
     }
 
     /// 前のホスト用のキーの削除に失敗しても新しいホストへは送らず、次の削除で成功すれば消える。
-    // [KEY-010][SEC-004]
+    // [KEY-015][KEY-016][SEC-004]
     #[test]
     fn failed_custom_key_delete_blocks_new_origin_and_succeeds_on_retry() {
         use std::sync::atomic::{AtomicBool, Ordering};

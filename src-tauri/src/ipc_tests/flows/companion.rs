@@ -525,7 +525,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     );
 }
 
-// [TRY-004][SET-002]
+// [TRY-004]
 #[test]
 fn tray_click_during_search_wait_is_saved_before_quit() {
     use crate::background::{on_tray_menu, prepare_quit};
@@ -1509,6 +1509,37 @@ fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     let opened = std::fs::read_to_string(h.fixture.file("opened-urls.log")).unwrap();
     assert_eq!(opened.trim(), URL, "索引にないページは開かない");
     assert_eq!(view(&h, &note)["results"][0]["location"], URL);
+}
+
+/// 一覧の取得を待っている間も、議事録・AI チャット・相棒の判定は進む。
+// [SET-065]
+#[test]
+fn ai_work_does_not_wait_for_a_pending_model_list() {
+    let h = Harness::new();
+    let note = h.note("一覧の取得中の AI", "- メモ");
+    h.record_until_transcribed(&note);
+    *h.fixture.api.models_delay.lock().unwrap() = Duration::from_secs(12);
+    let pending = h.spawn("refresh_model_list", json!({ "provider": "anthropic" }));
+    wait_until("一覧の要求", || {
+        (!h.requests("/anthropic/v1/models").is_empty()).then_some(())
+    });
+
+    let before = judgements(&h);
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("相棒の判定のリクエスト", || {
+        (judgements(&h) > before).then_some(())
+    });
+    h.ok("stop_recording", json!({}));
+    h.ok("enhance_note", json!({ "noteId": note }));
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": "決まったことは？" }),
+    );
+    assert!(
+        !pending.is_finished(),
+        "一覧の取得を待たずに AI の処理が終わる"
+    );
+    pending.join().unwrap().unwrap();
 }
 
 /// 一覧にあるモデルの項目に合わせて、相棒の要求を送る。

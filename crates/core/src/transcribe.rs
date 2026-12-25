@@ -990,7 +990,7 @@ mod tests {
 
     /// 応答が JSON でないときは、接続先名入りの文（「その他」は URL 確認案内付き）にし、
     /// 診断に接続先の区分を付け、URL・ホスト名・応答の本文は文にもログにも入れない。再試行もしない。
-    // [ERR-003][ERR-006][TRN-008][LOG-007][LOG-009]
+    // [ERR-013][ERR-006][TRN-008][LOG-007][LOG-009]
     #[tokio::test]
     async fn non_json_response_reports_provider_without_leaking_url_or_body() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};

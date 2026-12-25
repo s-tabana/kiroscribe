@@ -469,7 +469,7 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
 }
 
 /// 自動で更新したあとの知らせは、メインウィンドウを表示しているときに 1 回だけ渡す。
-// [IPC-008]
+// [IPC-015][IPC-016]
 #[test]
 fn the_notice_after_an_automatic_update_is_handed_over_once() {
     let h = Harness::new();

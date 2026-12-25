@@ -301,3 +301,21 @@ fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {
     assert!(!written.contains("山田太郎"), "{written}");
     assert!(!written.contains("kiroscribe.db"), "{written}");
 }
+
+/// 起動時の読み込みも、対象の文字起こしのモデルを移して保存する。
+// [SET-032]
+#[test]
+fn opening_the_data_moves_a_retired_transcription_model() {
+    let dir = root("retired-model").join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    Database::open(&dir.join(DB_FILE))
+        .unwrap()
+        .set_value("app", r#"{"transcriptionModel":"whisper-1"}"#)
+        .unwrap();
+
+    let opened = open_data(&dir).expect("起動できる");
+    assert_eq!(opened.settings.transcription_model, "gpt-transcribe");
+    assert!(opened.settings_migration_error.is_none());
+    let stored = opened.db.get_value("app").unwrap().unwrap();
+    assert!(!stored.contains("whisper-1"), "{stored}");
+}

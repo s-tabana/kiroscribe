@@ -547,7 +547,7 @@ async fn prompt_is_sent_only_for_a_time_split_continuation() {
     assert_eq!(sink.transcripts.lock().unwrap().len(), 3);
 }
 
-// [TRN-013][ERR-006][MIN-016]
+// [TRN-013][ERR-014][MIN-016]
 #[test]
 fn default_retry_policy_is_four_attempts_starting_at_one_second() {
     let policy = RetryPolicy::default();

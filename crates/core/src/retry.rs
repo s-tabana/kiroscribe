@@ -129,7 +129,7 @@ mod tests {
         }
     }
 
-    // [ERR-006]
+    // [ERR-014]
     #[test]
     fn delays_grow_exponentially_up_to_max() {
         let p = RetryPolicy::default();
@@ -151,6 +151,17 @@ mod tests {
         assert!(!is_retryable(&api(401)));
         assert!(!is_retryable(&api(400)));
         assert!(!is_retryable(&CoreError::MissingApiKey("OpenAI")));
+    }
+
+    // [ERR-006]
+    #[test]
+    fn timeouts_and_every_server_error_are_retried_but_other_client_errors_are_not() {
+        for status in [408, 429, 500, 502, 529, 599] {
+            assert!(is_retryable(&api(status)), "HTTP {status}");
+        }
+        for status in [400, 401, 403, 404, 413, 422, 499] {
+            assert!(!is_retryable(&api(status)), "HTTP {status}");
+        }
     }
 
     // [ERR-006]
@@ -176,7 +187,7 @@ mod tests {
         assert_eq!(retries, [1, 2]);
     }
 
-    // [ERR-006]
+    // [ERR-014]
     #[tokio::test]
     async fn gives_up_after_max_attempts() {
         let calls = AtomicU32::new(0);
@@ -210,7 +221,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    // [ERR-006]
+    // [ERR-006][ERR-014]
     #[tokio::test]
     async fn retry_async_with_attempt_reports_attempt_numbers_and_will_retry() {
         // 503 を 1 回返した後に成功する

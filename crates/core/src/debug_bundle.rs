@@ -386,7 +386,7 @@ mod tests {
     }
 
     /// SafeSettings は既知外の言語・モデル名を "other" に置き換え、秘密・個人情報を入れない。
-    // [LOG-009][LOG-011][SET-014]
+    // [LOG-009][LOG-011][SET-043]
     #[test]
     fn safe_settings_normalizes_unknown_language_and_models_to_other() {
         let raw = Settings {
@@ -445,7 +445,7 @@ mod tests {
     }
 
     /// README は、ZIP に入るものと入らないものを、確認の画面と同じ種類まで書く。
-    // [LOG-011][SET-014]
+    // [LOG-011][SET-043]
     #[test]
     fn the_readme_names_every_kind_of_information() {
         let text = readme(&Environment {
@@ -1946,7 +1946,7 @@ mod tests {
 
     /// 接続先の区分（openai・openrouter・custom）だけを残し、
     /// 「その他」の URL・ホスト名・モデルの自由入力は環境情報にもログにも残さない。
-    // [LOG-006][LOG-009][LOG-011][SET-014]
+    // [LOG-006][LOG-009][LOG-011][SET-043]
     #[test]
     fn transcription_endpoint_logs_keep_only_provider_category_without_custom_url_or_free_model() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};

@@ -78,7 +78,7 @@ describe("ヘルプ画面", () => {
     expect(screen.queryByRole("dialog", { name: "ヘルプ" })).not.toBeInTheDocument();
   });
 
-  it("[HLP-007] 取得できなかったときは、表示している内容の出どころを知らせる", async () => {
+  it("[HLP-007][HLP-016][HLP-017] 取得できなかったときは、表示している内容の出どころを知らせる", async () => {
     const user = userEvent.setup();
     const backend = helpBackend();
     backend.setHelpSource("cache");
@@ -112,7 +112,7 @@ describe("ヘルプ画面", () => {
     expect(screen.getByRole("article", { name: "v0.2.0" })).toBeInTheDocument();
   });
 
-  it("[HLP-011] リンクは外部ブラウザで開くコマンドを呼び、アプリの画面は遷移させない", async () => {
+  it("[HLP-011][HLP-018] リンクは外部ブラウザで開くコマンドを呼び、アプリの画面は遷移させない", async () => {
     const user = userEvent.setup();
     const backend = helpBackend();
     const openExternal = vi.spyOn(backend, "openExternal");
@@ -179,7 +179,7 @@ describe("ヘルプ画面", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("ブラウザを開けませんでした");
   });
 
-  it("[HLP-001][SET-010] 設定画面のリンクからタブを指定して開く。Esc はヘルプだけを閉じる", async () => {
+  it("[HLP-001][SET-033] 設定画面のリンクからタブを指定して開く。Esc はヘルプだけを閉じる", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     renderWith(helpBackend(), <SettingsDialogWithUpdater onClose={onClose} />);
