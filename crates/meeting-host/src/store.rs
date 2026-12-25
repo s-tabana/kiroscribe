@@ -346,6 +346,38 @@ mod tests {
         .unwrap()
     }
 
+    /// ほかのホストが書いている間は待ち、終わってから書く。
+    // [MTG-181]
+    #[test]
+    fn a_host_waits_until_another_host_finishes_writing() {
+        let root = crate::test_dir("lock");
+        let store = SignalStore::open(&root);
+        let path = store.path();
+        let writing = SignalLock::acquire(path.parent().unwrap()).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            store
+                .append(
+                    &browser("zen.exe", 1),
+                    &hello("0.5.2"),
+                    "2026-11-29T00:00:01.000Z",
+                )
+                .unwrap();
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "ほかのホストが書いている間に書いている"
+        );
+        assert!(!path.exists());
+        drop(writing);
+        waiting.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
     // [MTG-182]
     #[test]
     fn rotates_when_the_file_exceeds_one_megabyte_and_keeps_the_last_hello() {

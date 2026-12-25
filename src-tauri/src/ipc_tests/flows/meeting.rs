@@ -1254,6 +1254,38 @@ fn capture_only_confirmation_cleans_up_on_start_failure_and_missing_key() {
     h.meeting(MeetingEvent::Ended(MeetingApp::Discord));
 }
 
+/// 拡張機能が無いブラウザの知らせは、自動検出がオフのときと、録音中と、会議が終わったかの確認を
+/// 出している間は出さず、1 回にも数えない。
+// [MTG-203]
+#[test]
+fn extension_notice_waits_while_disabled_recording_or_confirming_the_end() {
+    use crate::meeting_watch::extension_notice_allowed;
+    use kiroscribe_core::browser_signals::{BrowserView, ExtensionNotices};
+
+    let h = Harness::new();
+    let mut notices = ExtensionNotices::default();
+    let mut next = || {
+        notices.next(&["chrome.exe"], &BrowserView::default(), || {
+            extension_notice_allowed(h.app.handle())
+        })
+    };
+
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    assert!(next().is_none(), "自動検出がオフのときに知らせている");
+    h.save_settings(|settings| settings.auto_record_meetings = true);
+
+    let note = h.note("手動の録音", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    assert!(next().is_none(), "録音中に知らせている");
+    h.check_at(kiroscribe_core::time::now_ms() + 61 * 60_000);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    assert!(next().is_none(), "会議が終わったかの確認中に知らせている");
+    h.ok("stop_recording", json!({}));
+
+    let notice = next().expect("録音が終わったら知らせる");
+    assert_eq!(notice.label, "Chrome");
+}
+
 /// 録音前の確認を出しているあいだは、拡張機能が無いブラウザの知らせを抑える。
 // [POP-016]
 #[test]

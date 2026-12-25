@@ -6651,6 +6651,41 @@ mod tests {
         }
     }
 
+    /// 参加中のログが無いときは、更新の時刻が新しいログより、最後に行を読んだログを判定の様子に出す。
+    // [MTG-093]
+    #[test]
+    fn the_last_log_with_a_row_is_shown_before_a_newer_file() {
+        let mut s = both_logs(&[REGULAR, STORE]);
+        for (last, newer) in [(REGULAR, STORE), (STORE, REGULAR)] {
+            s.write(last, &[("sh_room_leave,", s.now + 1)]);
+            modify_at(&s, newer, s.now + 600);
+            s.to(s.now + 2);
+            assert_eq!(s.slack.shown.as_ref(), Some(&s.path(last)), "{last}");
+            s.to(s.now + 10);
+            assert_eq!(s.slack.shown.as_ref(), Some(&s.path(last)), "{last}");
+        }
+    }
+
+    /// 動いている Slack のログは 2 秒ごとに、ほかの場所のログは 60 秒ごとに探す。
+    // [MTG-089]
+    #[test]
+    fn a_log_in_another_place_is_searched_every_sixty_seconds() {
+        for (running, found) in [(false, 60), (true, 24)] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, &[]);
+            s.to(20);
+            if running {
+                s.running.push((Some(STORE_EXE), Some(-100)));
+            }
+            s.to(22);
+            s.write(STORE, &[]);
+            s.to(found - 2);
+            assert_eq!(s.slack.logs.len(), 1, "{running}");
+            s.to(found);
+            assert_eq!(s.slack.logs.len(), 2, "{running}");
+        }
+    }
+
     // [MTG-093]
     /// 参加中のログも最後に行を読んだログも無いときは、更新の時刻が最も新しいログを判定の様子に出す。
     #[test]
@@ -12761,6 +12796,192 @@ mod tests {
                 "create={create} skew={skew} join={join}"
             );
         }
+    }
+
+    /// Slack がログを開いたままでも読む。前回の続きから最後の改行までを読み、途中の行は次の回に読む。
+    // [MTG-051]
+    #[test]
+    fn a_log_kept_open_by_slack_is_read_up_to_the_last_newline() {
+        use std::io::Write;
+
+        let folder = dir();
+        let path = folder.path().join(LOG_FILE_NAME);
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_APPEND_DATA};
+            // 書き込みと削除の権限で開いたハンドルがある間は、同じ共有を許さないと開けない。
+            options.access_mode(FILE_APPEND_DATA | DELETE);
+        }
+        let mut writer = options.open(&path).unwrap();
+        writer.write_all(started_join_lines().as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut slack = watcher(folder.path());
+        let first = slack.poll(0, false, Some(0));
+        assert_eq!(first.view.mode, SlackMode::Log);
+        assert_eq!(first.view.room.unwrap().kind, SlackLineKind::Join);
+
+        let leave = leave_line();
+        let (head, tail) = leave.split_at(leave.len() - 5);
+        writer.write_all(head.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let partial = slack.poll(2_000, false, Some(0));
+        assert_eq!(partial.view.mode, SlackMode::Log);
+        assert_eq!(
+            partial.view.room.unwrap().kind,
+            SlackLineKind::Join,
+            "改行の無い行を読んでいる"
+        );
+        writer.write_all(tail.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let complete = slack.poll(4_000, false, Some(0));
+        assert_eq!(complete.view.room.unwrap().kind, SlackLineKind::Leave);
+    }
+
+    /// マイクを切った回に専用ログが戻ったら、その回のうちにログを読み、参加中なら会議を続ける。
+    // [MTG-090]
+    #[test]
+    fn the_poll_that_ends_the_mic_reads_the_returned_dedicated_log_first() {
+        let mut s = Installs::running(&[STORE]);
+        s.write(STORE, &[]);
+        s.to(20);
+        s.capture = true;
+        let path = s.path(STORE);
+        fs::rename(&path, path.with_extension("kept")).unwrap();
+        s.to(50);
+        s.mic = true;
+        s.to(80);
+        assert_eq!(s.events, [(56, true)]);
+        fs::rename(path.with_extension("kept"), &path).unwrap();
+        s.join(STORE, false);
+        s.to(82);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        assert_eq!(
+            s.slack.view().room.unwrap().kind,
+            SlackLineKind::Join,
+            "マイクを切った回に、戻ったログを読んでいない"
+        );
+        s.to(200);
+        assert_eq!(s.events, [(56, true)]);
+        s.leave(STORE);
+        s.to(260);
+        assert_eq!(s.events, [(56, true), (220, false)]);
+    }
+
+    /// 専用のログが無い Store 版の起動の直後にマイクを使うと、使っていない通常版のログが残る PC だけ、
+    /// 開始が最大 20 秒遅れる。
+    // [MTG-099]
+    #[test]
+    fn an_unused_regular_log_delays_only_the_first_store_huddle() {
+        for (unused_log, started) in [(false, 16), (true, 34)] {
+            let mut s = Installs::running(&[]);
+            if unused_log {
+                s.write(REGULAR, &[]);
+                set_mtime_secs(&s.path(REGULAR), 10);
+            }
+            s.to(10);
+            s.running.push((Some(STORE_EXE), Some(10)));
+            s.mic = true;
+            s.to(60);
+            assert_eq!(s.events, [(started, true)], "{unused_log}");
+        }
+    }
+
+    /// ログが見つからない間に始まった会議を続けている間に、時刻の無い行で切り替えても、
+    /// 次の参加の行では終わらせず、マイクの使用が終わるまで続ける。
+    // [MTG-128]
+    #[test]
+    fn a_row_without_time_does_not_shorten_a_mic_meeting_started_without_a_log() {
+        let mut s = Installs::running(&[REGULAR]);
+        s.to(40);
+        s.mic = true;
+        s.to(50);
+        assert_eq!(s.events, [(46, true)]);
+        s.write(REGULAR, &[("huddleState NOT_STARTED,", 1)]);
+        s.to(64);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::MicWhileIdle));
+        s.write_without_time(REGULAR, "sh_room_leave");
+        s.to(68);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::BadTimestamp));
+        s.write(REGULAR, &[("sh_room_join,", 69)]);
+        s.to(100);
+        assert_eq!(s.slack.mode, SlackMode::Microphone);
+        assert_eq!(s.events, [(46, true)]);
+        s.mic = false;
+        s.to(140);
+        assert_eq!(s.slack.mode, SlackMode::Log);
+        assert_eq!(s.events, [(46, true), (120, false)]);
+    }
+
+    /// 専用ログの消失中に Kiroscribe を起動し直し、マイクで始まった会議も、
+    /// マイクと録音セッションの使用が両方終わるまで続ける。
+    // [MTG-106]
+    #[test]
+    fn a_mic_meeting_started_after_a_restart_without_the_dedicated_log_continues_with_capture() {
+        let mut s = Installs::running(&[STORE]);
+        s.capture = true;
+        s.write(STORE, &[]);
+        s.to(20);
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(40);
+        s.restart_app();
+        s.mic = true;
+        s.to(60);
+        assert_eq!(s.events, [(46, true)]);
+        s.mic = false;
+        s.capture_only = true;
+        s.to(120);
+        assert_eq!(s.events, [(46, true)]);
+        s.capture_only = false;
+        s.to(160);
+        assert_eq!(s.events, [(46, true), (140, false)]);
+    }
+
+    /// 戻った専用ログで本人の退出が分かれば、状態の無い共有の参加の行と、残った録音セッションでは、
+    /// 会議を続けず、始めもしない。
+    // [MTG-108]
+    #[test]
+    fn an_own_leave_in_the_returned_log_beats_a_shared_join_and_a_lingering_capture() {
+        for shared_join in [false, true] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(60);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(62);
+            if shared_join {
+                s.write(REGULAR, &[("sh_room_join,", 63)]);
+            }
+            s.to(90);
+            assert_eq!(s.events, [(26, true)], "{shared_join}");
+            fs::rename(path.with_extension("kept"), &path).unwrap();
+            s.leave(STORE);
+            s.capture_only = true;
+            s.to(200);
+            assert_eq!(s.events, [(26, true), (110, false)], "{shared_join}");
+        }
+    }
+
+    /// Store 版だけが動き、録音セッションが続く間は、共有のログの退出の行だけでは、
+    /// マイクでの判定をやめない。
+    // [MTG-107]
+    #[test]
+    fn a_leave_row_alone_does_not_cancel_the_mic_judgement_while_capture_continues() {
+        let mut s = both_logs(&[STORE]);
+        s.capture = true;
+        fs::remove_file(s.path(STORE)).unwrap();
+        s.to(60);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.mic = true;
+        s.to(62);
+        s.write(REGULAR, &[("sh_room_leave,", 63)]);
+        s.to(64);
+        assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
+        s.to(100);
+        assert_eq!(s.events, [(66, true)]);
     }
 
     // [MTG-090]

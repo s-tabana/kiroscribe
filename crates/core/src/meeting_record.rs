@@ -1081,6 +1081,32 @@ mod tests {
         assert!(missing.to_observation(0).unwrap().capture.is_none());
     }
 
+    /// 録音セッションの記録の欄は、列挙の結果と、区分名と状態だけ。表示名とデバイスの ID の欄は無い。
+    // [MTG-160][MTG-161]
+    #[test]
+    fn a_capture_record_has_only_the_result_name_and_state() {
+        let seen = Observation {
+            capture: Some(CaptureSignal {
+                opened: true,
+                complete: false,
+                sessions: vec![CaptureSnap {
+                    name: "discord.exe".into(),
+                    state: "active".into(),
+                }],
+            }),
+            ..Observation::default()
+        };
+        let json = serde_json::to_value(RecordedSignals::from_observation(&seen)).unwrap();
+        assert_eq!(
+            json["captureSessions"],
+            serde_json::json!({
+                "opened": true,
+                "complete": false,
+                "sessions": [{"name": "discord.exe", "state": "active"}],
+            })
+        );
+    }
+
     /// 読み取りに失敗した回は、信号には失敗を残し、候補には判定に使った会議を残す。
     // [MTG-154][MTG-160]
     #[test]
@@ -1386,6 +1412,51 @@ mod tests {
                 .unwrap();
         assert!(old.microphone.as_ref().unwrap().users[0].start.is_none());
         assert_eq!(old.to_observation(0).unwrap().mic_users[0].in_use, true);
+    }
+
+    /// 終了の値が無いアプリには、Stop の欄を書かない。
+    // [MTG-156]
+    #[test]
+    fn the_record_omits_stop_when_there_is_no_stop_value() {
+        use crate::mic_store::{MicEntry, MicStore};
+
+        let store = MicStore {
+            opened: true,
+            entries: vec![MicEntry {
+                id: "zoom.exe".into(),
+                last_start: 50,
+                last_stop: None,
+            }],
+        };
+        let mut recorder = MeetingRecorder::default();
+        recorder.record_with_store(
+            0,
+            &observation(&[("zoom.exe", true)], &[]),
+            None,
+            Some(&store),
+        );
+        let json = serde_json::to_value(recorder.export("0.5.1", None)).unwrap();
+        let user = json["entries"][0]["signals"]["microphone"]["users"][0]
+            .as_object()
+            .unwrap();
+        assert_eq!(user["start"], "50");
+        assert!(!user.contains_key("stop"), "{user:?}");
+    }
+
+    /// 記録の部品は、ファイルを読み書きしない。
+    // [MTG-153]
+    #[test]
+    fn the_recorder_does_not_touch_the_disk() {
+        let source = include_str!("meeting_record.rs").replace("\r\n", "\n");
+        let code = &source[..source
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("テストの手前まで")];
+        for forbidden in ["std::fs", "fs::", "File::", "OpenOptions", "std::io"] {
+            assert!(
+                !code.contains(forbidden),
+                "会議の検出の記録が {forbidden} を使っている"
+            );
+        }
     }
 
     /// 未知のアプリ名・ブラウザ名は other、Zoom サブドメインは *.zoom.us に正規化され、再生結果が変わらない。
@@ -2569,6 +2640,37 @@ mod tests {
         );
         assert_eq!(live, ["started:discord"]);
         assert_eq!(replay(&record).unwrap(), live);
+    }
+
+    /// 録音セッションの一覧を読めないまま 60 秒を過ぎると、再生でも直前の一覧を使わず、会議が終わる。
+    // [MTG-170]
+    #[test]
+    fn replay_stops_using_the_capture_list_after_sixty_seconds() {
+        let signal = |capture: CaptureSignal| Observation {
+            capture: Some(capture),
+            ..Observation::default()
+        };
+        let discord = signal(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![CaptureSnap {
+                name: "discord.exe".into(),
+                state: "active".into(),
+            }],
+        });
+        for (failed_until, expected) in [
+            (70_000, vec!["started:discord"]),
+            (120_000, vec!["started:discord", "ended:discord"]),
+        ] {
+            let (record, live) = record_observations(
+                poll_times(0..12_000).map(|at| (at, discord.clone())).chain(
+                    poll_times(12_000..failed_until)
+                        .map(|at| (at, signal(CaptureSignal::failed()))),
+                ),
+            );
+            assert_eq!(live, expected);
+            assert_eq!(replay(&record).unwrap(), expected);
+        }
     }
 
     // [MTG-162]

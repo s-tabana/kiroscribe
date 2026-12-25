@@ -263,6 +263,38 @@ test("[MTG-043][MTG-177][MTG-178][MTG-179][MTG-180] ページから使うのは�
   assert.equal(posts.length, beforeOpaque);
 });
 
+test("[MTG-179] タブが別の会議のサイトへ移った後は、tab-left と tab-closed に、移った後のホスト名とタブの番号を付ける", () => {
+  const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
+  const posts = [];
+  const api = {
+    runtime: {
+      getManifest: () => ({ version: "0.5.2" }),
+      connectNative: () => ({ postMessage: (message) => posts.push(message), onDisconnect: { addListener() {} } }),
+      onMessage: { addListener(fn) { api.onMessage = fn; } },
+    },
+    tabs: {
+      onUpdated: { addListener(fn) { api.onUpdated = fn; } },
+      onRemoved: { addListener(fn) { api.onRemoved = fn; } },
+    },
+  };
+  sandbox.startMeetingSignals(api);
+  for (const id of [5, 6]) {
+    api.onMessage({ type: "page-start" }, { url: "https://meet.google.com/abc", frameId: 0, tab: { id } });
+    assert.equal(posts.at(-1).tabId, id);
+    api.onUpdated(id, { url: "https://discord.com/channels/1" }, {});
+  }
+  api.onUpdated(5, { url: "https://example.com/" }, {});
+  assert.deepEqual(
+    [posts.at(-1).kind, posts.at(-1).tabId, posts.at(-1).host],
+    ["tab-left", 5, "discord.com"],
+  );
+  api.onRemoved(6);
+  assert.deepEqual(
+    [posts.at(-1).kind, posts.at(-1).tabId, posts.at(-1).host],
+    ["tab-closed", 6, "discord.com"],
+  );
+});
+
 test("[MTG-178][MTG-179] 会議のサイトから移った通知（tab-left）に、移ったタブの番号と移る前のホスト名を付ける", () => {
   const sandbox = load("service-worker.js", { KIROSCRIBE_MEETING_SIGNALS_TEST: true, URL, Map, Number });
   const posts = [];

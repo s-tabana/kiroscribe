@@ -519,6 +519,32 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Chrome・Edge・Chromium のキーには chromium.json、Mozilla のキーには firefox.json のフルパスを書く。
+    // [MTG-184]
+    #[test]
+    fn each_browser_key_points_to_its_manifest() {
+        let root = crate::test_dir("keys");
+        let local = root.join("local");
+        let mut registry = MemoryRegistry::default();
+        register(&bundled(&root), "0.5.2", &local, &mut registry).unwrap();
+        let host = local.join(DATA_DIR).join(HOST_DIR);
+        for (vendor, manifest) in [
+            (r"Google\Chrome", CHROMIUM_MANIFEST),
+            (r"Microsoft\Edge", CHROMIUM_MANIFEST),
+            ("Chromium", CHROMIUM_MANIFEST),
+            ("Mozilla", FIREFOX_MANIFEST),
+        ] {
+            let key =
+                format!(r"Software\{vendor}\NativeMessagingHosts\dev.kiroscribe.meeting_signals");
+            assert_eq!(
+                registry.read_default(&key).unwrap(),
+                Some(host.join(manifest).display().to_string()),
+                "{key}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     // [MTG-187][MTG-191]
     #[test]
     fn removes_old_versions_and_temps_and_keeps_the_signal_file_on_uninstall() {
@@ -545,6 +571,42 @@ mod tests {
         assert!(!local.join(DATA_DIR).join(HOST_DIR).exists());
         assert_eq!(fs::read(&signals).unwrap(), b"keep\n");
         uninstall(&local, &mut registry).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// マニフェストは一時ファイルから置き換える。マニフェストもホストも、成功しても失敗しても一時ファイルを残さない。
+    // [MTG-186]
+    #[test]
+    fn registration_leaves_no_temporary_files() {
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let root = crate::test_dir("manifest-temp");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(CHROMIUM_MANIFEST);
+        fs::write(&path, b"old").unwrap();
+        write_if_changed(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(&root), [CHROMIUM_MANIFEST]);
+
+        // 一時ファイルを書いた後の置き換えだけを失敗させる
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let parent = blocked.join("..");
+        assert!(write_if_changed(&parent, b"new").is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let source = blocked.join("source.exe");
+        fs::write(&source, b"host").unwrap();
+        assert!(copy_exe(&source, &parent).is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let host = blocked.join("host.exe");
+        copy_exe(&source, &host).unwrap();
+        assert_eq!(names(&blocked), ["host.exe", "source.exe"]);
         let _ = fs::remove_dir_all(root);
     }
 

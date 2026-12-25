@@ -2825,6 +2825,32 @@ mod tests {
         assert_eq!(tracker.tick_live(None, false, now), None);
     }
 
+    /// 時計が戻っても、別のアプリの会議への切り替えは、単調時計で 4 秒続いたときに確定する。
+    // [MTG-069][MTG-083]
+    #[test]
+    fn a_switch_is_confirmed_by_the_monotonic_clock() {
+        let zoom = found(MeetingApp::Zoom, false);
+        let teams = found(MeetingApp::Teams, false);
+        let mut tracker = MeetingTracker::default();
+        tracker.tick(zoom, false, 0);
+        assert_eq!(
+            tracker.tick(zoom, false, 4_000),
+            Some(MeetingEvent::started(MeetingApp::Zoom))
+        );
+        // Zoom が終わり Teams が始まった後に、PC の時計だけが 30 秒戻る。
+        let live = |wall: i64, ticks: i64| Moment::simulated(wall, ticks);
+        assert_eq!(tracker.tick_live(teams, false, live(6_000, 6_000)), None);
+        assert_eq!(tracker.tick_live(teams, false, live(-22_000, 8_000)), None);
+        assert_eq!(
+            tracker.tick_live(teams, false, live(-20_000, 10_000)),
+            Some(MeetingEvent::Ended(MeetingApp::Zoom))
+        );
+        assert_eq!(
+            tracker.tick_live(teams, false, live(-18_000, 12_000)),
+            Some(MeetingEvent::started(MeetingApp::Teams))
+        );
+    }
+
     // [MTG-008][MTG-083]
     #[test]
     fn sleep_counts_toward_end_grace() {
@@ -3205,6 +3231,55 @@ mod tests {
             Some(MeetingEvent::started(MeetingApp::SlackHuddle))
         );
         tracker
+    }
+
+    /// 録音セッションから作る候補は、マイクの使用で作る候補と同じ識別にする。
+    // [MTG-081][MTG-131]
+    #[test]
+    fn a_capture_candidate_has_the_same_identity_as_the_microphone_candidate() {
+        for (exe, app) in [
+            ("zoom.exe", MeetingApp::Zoom),
+            ("ms-teams.exe", MeetingApp::Teams),
+            ("discord.exe", MeetingApp::Discord),
+        ] {
+            let by_mic = Observation {
+                mic_users: vec![mic(exe, true)],
+                ..Observation::default()
+            };
+            let by_capture = with_capture(opened(vec![snap(exe, "active")]));
+            let by_mic = meeting_candidates(&by_mic, None);
+            let by_capture = meeting_candidates(&by_capture, None);
+            assert_eq!(by_mic.len(), 1, "{exe}");
+            assert_eq!(by_capture.len(), 1, "{exe}");
+            assert_eq!(by_mic[0].source, SignalSource::Microphone);
+            assert_eq!(by_capture[0].source, SignalSource::Capture);
+            assert_eq!(by_capture[0].service, app);
+            assert_eq!(by_capture[0].identity, by_mic[0].identity, "{exe}");
+        }
+    }
+
+    /// Slack のマイクの使用とみなすのは、slack.exe と、Slack のパッケージ名だけ。
+    // [MTG-117]
+    #[test]
+    fn only_slack_and_its_packages_count_as_slack_mic_use() {
+        for (id, expected) in [
+            (r"C:\Users\sample-user\AppData\Local\slack\slack.exe", true),
+            ("91750D7E.Slack_8she8kybcnzg4", true),
+            ("com.tinyspeck.slackdesktop_8yrtsj140pw4g", true),
+            (
+                r"C:\Users\sample-user\AppData\Local\slack\update.exe",
+                false,
+            ),
+            ("91750D7E.SlackBeta_8she8kybcnzg4", false),
+            ("discord.exe", false),
+        ] {
+            let seen = |in_use| Observation {
+                mic_users: vec![mic(id, in_use)],
+                ..Observation::default()
+            };
+            assert_eq!(slack_mic_in_use(&seen(true), None), expected, "{id}");
+            assert!(!slack_mic_in_use(&seen(false), None), "{id}");
+        }
     }
 
     /// ConsentStore が使用中を示さなくても、Active の録音セッションで会議を始める。
