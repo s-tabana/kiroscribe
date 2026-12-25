@@ -9668,7 +9668,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (40, false)]);
     }
 
-    // [MTG-255][MTG-050]
+    // [MTG-255][MTG-286]
     #[test]
     fn a_join_before_the_store_launched_does_not_make_its_next_state_local() {
         let mut s = Installs::running(&[STORE]);
@@ -10381,7 +10381,7 @@ mod tests {
         assert_eq!(s.events, [(64, true), (120, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-285]
     #[test]
     fn restart_after_store_log_returns_does_not_revive_a_departed_huddle() {
         let mut s = Installs::running(&[STORE]);
@@ -10552,7 +10552,7 @@ mod tests {
         assert_eq!(s.events, [(52, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-281][MTG-283][MTG-050]
     #[test]
     fn startup_checks_the_regular_exit_even_without_a_previous_started_state() {
         for exit in [59, 103] {
@@ -10712,7 +10712,7 @@ mod tests {
         assert_eq!(s.events, [(28, true), (160, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-283][MTG-285][MTG-286]
     #[test]
     fn restart_checks_the_last_exit_before_and_after_the_store_log_returns() {
         for both in [false, true] {
@@ -10763,7 +10763,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-283][MTG-285]
     #[test]
     fn restart_checks_the_exit_after_multiple_store_joins() {
         for both in [false, true] {
@@ -10830,7 +10830,7 @@ mod tests {
         s
     }
 
-    // [MTG-050]
+    // [MTG-277][MTG-278]
     #[test]
     fn restart_distinguishes_ending_from_an_invitation() {
         let ended = restart_with_regular_end("huddleState ENDING,", false);
@@ -10839,7 +10839,7 @@ mod tests {
         assert_eq!(invited.events, [(116, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-281]
     #[test]
     fn restart_defers_the_exit_until_capture_stops() {
         let mut s = restart_with_regular_end("huddleState NOT_STARTED,", true);
@@ -10848,7 +10848,7 @@ mod tests {
         assert_eq!(s.events, [(116, true), (144, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-282]
     #[test]
     fn a_join_or_mic_use_does_not_cancel_the_deferred_startup_exit() {
         for mic in [false, true] {
@@ -10869,7 +10869,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-284]
     #[test]
     fn a_later_store_started_supersedes_the_deferred_startup_exit() {
         for started in [102, 103, 125] {
@@ -10919,7 +10919,7 @@ mod tests {
         s
     }
 
-    // [MTG-050]
+    // [MTG-278]
     #[test]
     fn startup_keeps_the_end_before_a_survey_or_invitation() {
         for both in [false, true] {
@@ -10934,7 +10934,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-278][MTG-279]
     #[test]
     fn startup_updates_the_end_until_the_store_log_returns() {
         for both in [false, true] {
@@ -10954,7 +10954,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-279]
     #[test]
     fn startup_uses_the_first_end_written_while_the_store_log_is_missing() {
         for both in [false, true] {
@@ -10981,7 +10981,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-280]
     #[test]
     fn restart_ignores_an_exit_before_a_clock_rollback_detected_by_a_survey() {
         for (state, at, expected_end) in [
@@ -11055,7 +11055,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (240, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-286]
     #[test]
     fn restart_preserves_an_active_store_rejoin() {
         for both in [false, true] {
@@ -11138,7 +11138,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-278]
     #[test]
     fn a_survey_in_the_regular_log_does_not_cancel_the_store_join_at_restart() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -11371,7 +11371,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-277][MTG-281]
     #[test]
     fn either_audio_signal_protects_the_store_rejoin_at_startup() {
         for mic in [false, true] {
@@ -11483,7 +11483,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-277][MTG-278]
     #[test]
     fn only_the_regular_log_can_supply_a_previous_exit_at_startup() {
         for last in ["SURVEY", "STARTED"] {
@@ -11516,7 +11516,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-278]
     #[test]
     fn a_survey_after_an_earlier_leave_does_not_end_a_later_join() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -11547,7 +11547,7 @@ mod tests {
         assert_eq!(s.events, [(136, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-277][MTG-281]
     #[test]
     fn startup_compares_the_join_with_both_exit_times() {
         for (rejoin, exit, started) in [
@@ -11585,7 +11585,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-277][MTG-281]
     #[test]
     fn the_startup_exit_applies_only_to_the_first_read_of_each_log() {
         for startup in [false, true] {
@@ -11674,7 +11674,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-050][MTG-281]
     #[test]
     fn a_later_regular_end_prevents_restart_even_if_a_join_mentions_started() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -11776,7 +11776,7 @@ mod tests {
         assert_eq!(s.events, [(26, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-281]
     #[test]
     fn an_earlier_or_simultaneous_regular_exit_keeps_the_store_rejoin_local() {
         for exit in [78, 79] {
@@ -12149,7 +12149,7 @@ mod tests {
         }
     }
 
-    // [MTG-271][MTG-050]
+    // [MTG-271][MTG-285]
     /// ログ消失中の再起動後に通常版の場所で退出したら、復帰した専用ログの古い参加で録音しない。
     #[test]
     fn restart_in_gap_ends_old_store_join_after_regular_exit() {
@@ -13004,7 +13004,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-286]
     #[test]
     fn historical_exit_orders_future_rows_at_startup() {
         let mut s = Installs::running(&[STORE]);
@@ -13528,6 +13528,38 @@ mod tests {
         }
     }
 
+    // [MTG-288]
+    /// 消失中に通常版の場所のログが切り替わって状態の行が残らないとき、専用ログの古い参加だけでは再開しない。
+    #[test]
+    fn a_store_join_older_than_the_rotated_shared_log_needs_audio_to_resume() {
+        for (audio, rotated, starts) in [
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, false);
+            modify_at(&s, STORE, 20);
+            s.to(30);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            if rotated {
+                s.rotate(REGULAR, REGULAR);
+                s.write(REGULAR, &[]);
+                modify_at(&s, REGULAR, 32);
+            }
+            s.to(34);
+            s.restart_app();
+            s.capture_only = audio;
+            s.to(38);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(120);
+            let expected: &[(i64, bool)] = if starts { &[(44, true)] } else { &[] };
+            assert_eq!(s.events, expected, "audio={audio} rotated={rotated}");
+        }
+    }
+
     // [MTG-235]
     /// 読み直した終了の行には、時計が変わった後も、最初に読んだときの単調時刻を使う。
     #[test]
@@ -13659,6 +13691,7 @@ mod tests {
             }
         }
 
+        // [MTG-288]
         #[test]
         fn only_a_closed_initial_period_for_the_same_package_invalidates_a_join() {
             for (same, from, until, drop_join) in [
@@ -13686,6 +13719,7 @@ mod tests {
             }
         }
 
+        // [MTG-288]
         #[test]
         fn the_shared_log_must_have_rotated_and_changed_after_the_join() {
             for (previous, updated, drop_join) in
@@ -13705,6 +13739,7 @@ mod tests {
             }
         }
 
+        // [MTG-287]
         #[test]
         fn the_shared_start_must_fall_between_the_store_exit_and_join() {
             for (at, clear) in [
@@ -13724,6 +13759,25 @@ mod tests {
                 w.logs[1].huddle_state = Some("NOT_STARTED".into());
                 w.reconcile_store_startup(&poll(&[p]));
                 assert_eq!(w.logs[1].huddle_state.is_none(), clear);
+            }
+        }
+
+        // [MTG-287]
+        #[test]
+        fn a_store_exit_before_a_shared_join_is_kept_without_capture() {
+            for capture in [false, true] {
+                let (mut w, p) = pair();
+                w.logs[0].state_read_ticks = Some(10);
+                w.logs[0].initial_state = true;
+                w.logs[0].state_ticks = Some(60);
+                w.logs[0].huddle_state = Some("STARTED".into());
+                w.logs[1].state_ticks = Some(50);
+                w.logs[1].huddle_state = Some("NOT_STARTED".into());
+                let ps = [p];
+                let mut input = poll(&ps);
+                input.slack_capture_active = capture;
+                w.reconcile_store_startup(&input);
+                assert_eq!(w.logs[1].huddle_state.is_none(), capture);
             }
         }
 
