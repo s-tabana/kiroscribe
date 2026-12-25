@@ -204,7 +204,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     return { register, unsubscribe };
   }
 
-  it("[TRY-004] 通知の登録前に切り替えた値を読み込んで保存する", async () => {
+  it("[TRY-021] 通知の登録前に切り替えた値を読み込んで保存する", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     const read = vi.spyOn(backend, "getSettings");
@@ -219,7 +219,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
-  it("[TRY-004] 読み込み開始前の古い通知より、読み込んだ値を優先する", async () => {
+  it("[TRY-021] 読み込み開始前の古い通知より、読み込んだ値を優先する", async () => {
     const backend = createMemoryBackend();
     await backend.toggleAutoRecordFromTray();
     await backend.toggleAutoRecordFromTray();
@@ -232,7 +232,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(screen.getByLabelText(/会議を検出したら自動で録音/)).toBeChecked();
   });
 
-  it("[TRY-004] 登録中に閉じたときは登録後に通知を解除し、読み込みを開始しない", async () => {
+  it("登録中に閉じたときは登録後に通知を解除し、読み込みを開始しない", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     const read = vi.spyOn(backend, "getSettings");
@@ -242,7 +242,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("[TRY-004][SET-013] 読み込みに失敗したら通知を解除し、設定を保存できない状態を保つ", async () => {
+  it("[SET-013] 読み込みに失敗したら通知を解除し、設定を保存できない状態を保つ", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     vi.spyOn(backend, "getApiKeyStatus").mockRejectedValue("キーの状態を取得できませんでした");
@@ -259,7 +259,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
   it.each([
     { count: 1, expected: false },
     { count: 2, expected: true },
-  ])("[TRY-004] 応答前に $count 回切り替えると、最後の値を表示して保存する", async ({ count, expected }) => {
+  ])("[TRY-021] 応答前に $count 回切り替えると、最後の値を表示して保存する", async ({ count, expected }) => {
     const backend = createMemoryBackend();
     const save = vi.spyOn(backend, "saveSettings");
     let respond!: (settings: RevisedSettings) => void;
@@ -334,7 +334,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   }
 
 
-  it("[TRY-004] 開き直した後に前の書き込みより先にトレイでオフにすると再保存でもオフを保つ", async () => {
+  it("[TRY-022] 開き直した後に前の書き込みより先にトレイでオフにすると再保存でもオフを保つ", async () => {
     const { backend, finish, unmount, request } = await startSave();
     unmount();
     await act(async () => { openSettingsDialog(backend); });
@@ -350,7 +350,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   });
 
   it.each(["保存", "開き直した後の読み直し", "保存失敗後の読み直し"])(
-    "[TRY-004] %sの応答よりトレイの通知が遅れても再保存で自動録音を戻さない",
+    "[TRY-021][TRY-022] %sの応答よりトレイの通知が遅れても再保存で自動録音を戻さない",
     async (step) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
       const listen = backend.onSettingsChanged;
@@ -393,7 +393,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     },
   );
 
-  it("[TRY-004] 開き直す前のトレイの変更を読み直し失敗後も画面と次の保存に反映する", async () => {
+  it("[TRY-022] 開き直す前のトレイの変更を読み直し失敗後も画面と次の保存に反映する", async () => {
     const { backend, finish, unmount, request } = await startSave();
     expect(request).toHaveBeenCalledWith(expect.objectContaining({ autoRecordMeetings: true }), false);
     unmount();
@@ -439,7 +439,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   );
 
   it.each(["キー削除"])(
-    "[TRY-004] 書き込み後に%sが失敗しても古い通知で保存開始後の編集を失わない",
+    "[TRY-021] 書き込み後に%sが失敗しても古い通知で保存開始後の編集を失わない",
     async (failure) => {
       const backend = createMemoryBackend({
         settings: {
@@ -476,7 +476,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     },
   );
 
-  it("[TRY-004] 確認済みの通知を次の保存で読み直さない", async () => {
+  it("確認済みの通知を次の保存で読み直さない", async () => {
     const backend = createMemoryBackend();
     await act(async () => { openSettingsDialog(backend); });
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
@@ -497,7 +497,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("saved");
   });
 
-  it("[TRY-004] 保存中に届いたトレイの通知は、保存の応答の後も表示し、読み直しを待たずに次の保存ができる", async () => {
+  it("[TRY-022] 保存中に届いたトレイの通知は、保存の応答の後も表示し、読み直しを待たずに次の保存ができる", async () => {
     const { backend, finish } = await startSave();
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
     const read = vi.spyOn(backend, "getSettings");
@@ -525,7 +525,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.getByRole("button", { name: "設定を保存" })).toBeEnabled();
   });
 
-  it("[TRY-004] 開き直して保存結果を読み直した後に古い通知が届いても、保存値を表示する", async () => {
+  it("[TRY-021] 開き直して保存結果を読み直した後に古い通知が届いても、保存値を表示する", async () => {
     const { backend, finish, unmount } = await startSave(() => fireEvent.click(auto()));
     unmount();
     const notify = captureNotice(backend);
@@ -537,7 +537,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(auto()).not.toBeChecked();
   });
 
-  it.each([false, true])("[TRY-004] 新しい番号の通知は、画面で変えた値より後なら通知の値を表示する（通知 %s）", async (value) => {
+  it.each([false, true])("[TRY-021] 新しい番号の通知は、画面で変えた値より後なら通知の値を表示する（通知 %s）", async (value) => {
     const backend = createMemoryBackend();
     const notify = captureNotice(backend);
     await act(async () => { openSettingsDialog(backend); });
@@ -546,7 +546,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(auto()).toHaveProperty("checked", value);
   });
 
-  it.each([true])("[TRY-004] 開き直して編集した後は前の保存とトレイの変更を区別する（トレイ操作 %s）", async (tray) => {
+  it.each([true])("[TRY-022] 開き直して編集した後は前の保存とトレイの変更を区別する（トレイ操作 %s）", async (tray) => {
     const backend = createMemoryBackend();
     const write = backend.saveSettings;
     let finish!: () => void;
@@ -574,7 +574,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 通知の直後に再描画を待たず保存しても、トレイのオフを保つ", async () => {
+  it("[TRY-020] 通知の直後に再描画を待たず保存しても、トレイのオフを保つ", async () => {
     const { backend, saveSettings } = setup();
     await screen.findByLabelText("議事録での自分の呼び名");
     await act(async () => {
@@ -586,7 +586,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it.each([false, true])("[TRY-004] 保存中の古い通知の後は読み直した値か、その後の編集を表示する（編集 %s）", async (edit) => {
+  it.each([false, true])("[TRY-021] 保存中の古い通知の後は読み直した値か、その後の編集を表示する（編集 %s）", async (edit) => {
     const backend = createMemoryBackend();
     let notify!: (settings: RevisedSettings) => void;
     vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
@@ -613,7 +613,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(edit);
   });
 
-  it("[TRY-004] 保存完了の応答より後に古い通知が届いても保存値を表示する", async () => {
+  it("[TRY-021] 保存完了の応答より後に古い通知が届いても保存値を表示する", async () => {
     const backend = createMemoryBackend();
     let notify!: (settings: RevisedSettings) => void;
     vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
@@ -629,7 +629,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 書き込みの前にトレイでオフにすると、保存後もオフになる", async () => {
+  it("[TRY-022] 書き込みの前にトレイでオフにすると、保存後もオフになる", async () => {
     const { backend, finish } = await startSave();
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
     await act(async () => finish());
@@ -637,7 +637,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 画面でオフにした場合は変更を指定し、保存中にオンに戻した編集も残す", async () => {
+  it("[TRY-021] 画面でオフにした場合は変更を指定し、保存中にオンに戻した編集も残す", async () => {
     const { backend, finish, request } = await startSave(() => fireEvent.click(auto()));
     fireEvent.click(auto());
     await act(async () => finish());
@@ -662,7 +662,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(await backend.getSettings()).toMatchObject({ myName: "試験用", transcriptionModel: "second" });
   });
 
-  it.each([{ toggle: false }, { toggle: true }])("[SET-002][TRY-004] 保存中に開き直してから設定とキーの状態を読む（トレイ操作 $toggle）", async ({ toggle }) => {
+  it.each([{ toggle: false }, { toggle: true }])("[SET-002][TRY-022] 保存中に開き直してから設定とキーの状態を読む（トレイ操作 $toggle）", async ({ toggle }) => {
     const { backend, finish, unmount } = await startSave(() =>
       fireEvent.change(name(), { target: { value: "試験用" } }),
     );
@@ -749,7 +749,7 @@ describe("SettingsDialog: 保存中の操作", () => {
 
   it.each([
     { initial: true, late: false },
-  ])("[TRY-004] 開き直した後の読み直し中にトレイの通知が届く（初期値 $initial、保存前の通知 $late）", async ({ initial, late }) => {
+  ])("[TRY-021] 開き直した後の読み直し中にトレイの通知が届く（初期値 $initial、保存前の通知 $late）", async ({ initial, late }) => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
     const events: RevisedSettings[] = [];
     // トレイのチェックは切り替えと画面の保存に合わせて更新し、画面への通知だけを遅らせる。
@@ -814,7 +814,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("draft");
   });
 
-  it("[SET-002][TRY-004] 開き直した後に自動録音を元に戻した編集を次の保存に反映する", async () => {
+  it("[SET-002][TRY-021] 開き直した後に自動録音を元に戻した編集を次の保存に反映する", async () => {
     const { backend, finish, unmount } = await startSave(() => fireEvent.click(auto()));
     unmount();
     await act(async () => { openSettingsDialog(backend); });
@@ -946,7 +946,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.queryByText("保存失敗")).not.toBeInTheDocument();
   });
 
-  it("[TRY-004] 書き込み後のトレイの変更を古い保存応答で戻さない", async () => {
+  it("[TRY-022] 書き込み後のトレイの変更を古い保存応答で戻さない", async () => {
     const backend = createMemoryBackend();
     const write = backend.saveSettings;
     let respond!: () => void;
@@ -1432,7 +1432,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     return within(list).getAllByRole("listitem").map((item) => item.textContent ?? "");
   }
 
-  it("[SET-014][SEC-015] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
+  it("[SET-014][SEC-015][SEC-017] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
     const user = userEvent.setup();
     const { submit } = setupSubmit();
 
@@ -1535,7 +1535,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(headings.map((heading) => itemsUnder(submitted, heading))).toEqual(savedItems);
   });
 
-  it("[SET-015] 確認中に閉じると取りやめ、送信中に設定を開き直しても提出を重ねない", async () => {
+  it("[SET-015][SEC-015] 確認中に閉じると取りやめ、送信中に設定を開き直しても提出を重ねない", async () => {
     const user = userEvent.setup();
     let finish: (submission: LogSubmission) => void = () => undefined;
     const { submit, setOpen } = setupSubmit(() => new Promise((resolve) => { finish = resolve; }));

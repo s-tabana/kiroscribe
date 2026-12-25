@@ -143,7 +143,7 @@ fn recording_continues_while_the_model_list_is_pending_and_when_it_fails() {
 
 /// 一覧にあるモデルの項目に合わせて、議事録と AI チャットの要求を送る。
 /// コードに書いていない ID のモデルでも送れる。
-// [SET-022][MIN-014][CHT-008]
+// [SET-022][MIN-026][CHT-008]
 #[test]
 fn ai_requests_follow_the_saved_model_list() {
     let h = Harness::new();

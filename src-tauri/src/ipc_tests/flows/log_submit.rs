@@ -8,7 +8,7 @@ use serde_json::json;
 use super::super::fixture::{wait_until, Harness, ANTHROPIC_KEY, LOG_SUBMISSION_ID, OPENAI_KEY};
 
 /// zip を契約どおりのヘッダーで送り、提出の番号を返す。導入ごとの ID は、2 回目も同じ値を使う。
-// [SET-015][SET-017][SEC-015][IPC-001][IPC-005]
+// [SET-015][SET-017][SEC-022][SEC-025][IPC-001][IPC-005]
 #[test]
 fn submits_the_bundle_with_the_contract_headers() {
     let h = Harness::new();
@@ -144,7 +144,7 @@ fn rejection_from_the_intake_becomes_the_message() {
 }
 
 /// 入口がリダイレクトを返しても、ほかの場所には送らない。
-// [SEC-015]
+// [SEC-021]
 #[test]
 fn redirects_from_the_intake_are_not_followed() {
     let h = Harness::new();
@@ -165,7 +165,7 @@ fn redirects_from_the_intake_are_not_followed() {
 }
 
 /// 画面から設定に送り先や提出用の値を書いても、送り先は変わらず、設定にも残らない。
-// [SEC-015][SET-019]
+// [SEC-020][SET-019]
 #[test]
 fn the_screen_cannot_change_the_destination() {
     let h = Harness::new();

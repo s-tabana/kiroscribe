@@ -217,7 +217,7 @@ fn plain(text: &str) -> Vec<char> {
         .collect()
 }
 
-/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-012）と同じ。
+/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-023）と同じ。
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let grams = |chars: &[char]| -> std::collections::HashSet<(char, char)> {
         let mut set: std::collections::HashSet<(char, char)> =

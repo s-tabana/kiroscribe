@@ -453,7 +453,7 @@ mod tests {
         assert!(!is_submission_id(&"A".repeat(65)));
     }
 
-    // [SET-019][SEC-015]
+    // [SET-019][SEC-020]
     #[test]
     fn production_intake_is_the_embedded_https_host() {
         #[cfg(feature = "e2e")]
@@ -473,7 +473,7 @@ mod tests {
         );
     }
 
-    // [SEC-015]
+    // [SEC-021]
     #[test]
     fn production_intake_refuses_other_destinations() {
         let host = "log-intake.seita-tabana.workers.dev";
@@ -508,7 +508,6 @@ mod tests {
         }
     }
 
-    // [SEC-015]
     #[test]
     fn local_intake_is_loopback_only() {
         assert_eq!(

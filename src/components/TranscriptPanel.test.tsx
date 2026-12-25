@@ -152,7 +152,7 @@ describe("TranscriptList の自動スクロール", () => {
     expect(list.scrollTop).toBe(1_080);
   });
 
-  it("[TRN-019][REC-018] 相手の声を取り込んでいない注記が下部に追加されたときも、末尾を見ている場合だけ末尾へ追従する", () => {
+  it("[TRN-019][REC-018][REC-041] 相手の声を取り込んでいない注記が下部に追加されたときも、末尾を見ている場合だけ末尾へ追従する", () => {
     const segments = [makeSegment(1, 0, "me", "最初の発言"), makeSegment(2, 10_000, "me", "次の発言")];
     const { list, rerenderProps } = renderList({ segments, live: true, sources: ["me", "them"] });
 

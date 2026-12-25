@@ -241,7 +241,7 @@ Windows の確認用ユーザーでサインインし、配布した版のイン
    サインイン後にノートを開いて最後の発話が残っていることを確認し、保存した ZIP の `logs/` で `recording.stopping` → `app.session_ending`（`phase` が `query`）→ `recording.stopped` → `app.exit` の順に記録されていることを確認する。
    `recording.stopped` が `app.session_ending` より先に出ていた場合は、仕上げ完了後のサインアウトになっているため手順 5 をやり直す。
 
-対応する仕様は TRY-012。
+対応する仕様は TRY-012・TRY-014。
 
 ## 公開の直後
 

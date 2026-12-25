@@ -622,7 +622,7 @@ mod tests {
         })
     }
 
-    // [MIN-014]
+    // [MIN-026]
     #[test]
     fn effort_and_max_tokens_follow_the_saved_list() {
         let list = saved_list(vec![
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(result.model.as_deref(), Some("claude-opus-4-8"));
     }
 
-    // [MIN-015]
+    // [MIN-028]
     #[tokio::test]
     async fn refusal_is_an_error() {
         let server = MockServer::start().await;
@@ -792,6 +792,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Refused));
+        assert_eq!(
+            err.to_string(),
+            "Claude がこの内容への回答を控えました。メモや文字起こしの内容を確認して、もう一度お試しください"
+        );
     }
 
     /// 1 回目は過負荷（529）、2 回目は成功
@@ -953,7 +957,7 @@ mod tests {
     }
 
     /// 中止は、AI からの次のデータを待たずに、すぐ効く: 応答が始まるのを待っているあいだでも。
-    // [MIN-005][CHT-006]
+    // [MIN-022][CHT-006]
     #[tokio::test]
     async fn cancel_takes_effect_while_waiting_for_the_response() {
         let server = MockServer::start().await;
@@ -977,7 +981,7 @@ mod tests {
     }
 
     /// 文章の途中で AI からのデータが止まっているあいだでも、中止はすぐ効く。
-    // [MIN-005][CHT-006]
+    // [MIN-022][CHT-006]
     #[tokio::test]
     async fn cancel_takes_effect_while_the_stream_is_silent() {
         use tokio::io::AsyncWriteExt;
@@ -1017,7 +1021,7 @@ mod tests {
     }
 
     /// 一時的な失敗のあと、再試行を待っているあいだでも、中止はすぐ効く。
-    // [MIN-005][CHT-006]
+    // [MIN-022][CHT-006]
     #[tokio::test]
     async fn cancel_takes_effect_while_waiting_to_retry() {
         let server = MockServer::start().await;

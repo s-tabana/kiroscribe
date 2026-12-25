@@ -1991,7 +1991,7 @@ mod tests {
         assert!(!written.contains("os error"), "{written}");
     }
 
-    // [TRY-004][LOG-009]
+    // [LOG-009]
     #[test]
     fn tray_save_failure_logs_one_line_without_the_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2422,7 +2422,7 @@ mod tests {
         assert!((before..=after).contains(&written), "{written}");
     }
 
-    // [SEC-014][LOG-009]
+    // [LOG-009]
     #[test]
     fn sanitize_text_and_os_description_are_idempotent_at_truncation_boundary() {
         let raw_text = format!("{}sk- end", " ".repeat(MAX_TEXT_CHARS - 3));
