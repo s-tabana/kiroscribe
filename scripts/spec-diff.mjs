@@ -2,7 +2,7 @@
 // 変更の前と後の仕様一覧とテストを比べて、人が確かめる項目を一覧にする。PR の本文の節「## 変わった動き」も確かめる。
 //
 // 使い方:
-//   node scripts/spec-diff.mjs --base <比べる先のブランチかコミット> [--body <PR の本文のファイル>] [--root <リポジトリのルート>]
+//   node scripts/spec-diff.mjs --base <比べる先のブランチかコミット> [--body <PR の本文のファイル>] [--root <リポジトリのルート>] [--config <設定ファイル>]
 //
 // 前は比べる先との merge-base、後は作業ツリー（コミットしていない変更と、未追跡のファイルを含む）。
 //
@@ -20,15 +20,13 @@
 //   文が減った、残った文はすべて前の同じ番号にあった、前のテストの中身がすべて後のテストに残っている
 // - 文の多い項目の一覧に、番号を足したか、数を増やした
 //
-// 環境変数 PR_AUTHOR（PR の作成者）と PR_BASE（取り込み先のブランチ）で、対象外の PR を見分ける。
+// 環境変数 PR_AUTHOR（PR の作成者）、PR_BASE（取り込み先のブランチ）、PR_HEAD（作業ブランチ）で、対象外の PR を見分ける。
+// 対象外にする値は、設定ファイル（省いたときは lib/spec-config.mjs）で決める。
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
-  LONG_ITEMS_FILE,
-  SPEC_DIR,
-  UNTESTED_FILE,
   collectSpec,
   parseLongItems,
   parseSpecFile,
@@ -40,9 +38,10 @@ import {
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 import { SUMMARY_LIMIT, escapeMarkdown } from "./lib/markdown.mjs";
 import { withoutRustTests } from "./lib/source-lexer.mjs";
-import { SPEC_CONFIG } from "./lib/spec-config.mjs";
+import { loadConfig } from "./lib/spec-settings.mjs";
 
-const USAGE = "node scripts/spec-diff.mjs --base <比べる先> [--body <PR の本文のファイル>] [--root <リポジトリのルート>]";
+const USAGE =
+  "node scripts/spec-diff.mjs --base <比べる先> [--body <PR の本文のファイル>] [--root <リポジトリのルート>] [--config <設定ファイル>]";
 const HEADING = "## 変わった動き";
 const COLUMNS = ["変わった動き", "仕様の番号"];
 const ID = /[A-Z]{3,4}-\d{3}/g;
@@ -80,45 +79,47 @@ function readBlobs(root, rev, paths) {
   return blobs;
 }
 
-const isSpecFile = (file) => dirname(file) === SPEC_DIR && file.endsWith(".md") && basename(file) !== "README.md";
+const isSpecFile = (file, { specDir }) => dirname(file) === specDir && file.endsWith(".md") && basename(file) !== "README.md";
 
 /** 仕様一覧・テスト（本体を含む）・2 つの一覧を読む。一覧のファイルが無ければ null */
-export function readState(files, read) {
-  const parsed = files.filter(isSpecFile).sort().map((file) => parseSpecFile(file, read(file)));
-  const list = (file, parse) => (files.includes(file) ? parse(read(file)).entries : null);
+function readState(files, read, config) {
+  const specFiles = files.filter((file) => isSpecFile(file, config)).sort();
+  const parsed = specFiles.map((file) => parseSpecFile(file, read(file), config));
+  const list = (file, parse) => (files.includes(file) ? parse(read(file), config).entries : null);
   return {
     parsed,
     items: collectSpec(parsed).items,
-    tests: scanTestFiles(files.filter(testReader).sort(), read, { bodies: true }),
-    longItems: list(LONG_ITEMS_FILE, parseLongItems),
-    untested: list(UNTESTED_FILE, parseUntested),
+    tests: scanTestFiles([...files].sort(), read, { bodies: true, config }),
+    longItems: list(config.longItemsFile, parseLongItems),
+    untested: list(config.untestedFile, parseUntested),
   };
 }
 
-function stateAt(root, rev) {
+function stateAt(root, rev, config) {
   const files = names(git(root, ["ls-tree", "-r", "-z", "--name-only", rev]));
-  const needed = files.filter((file) => isSpecFile(file) || testReader(file) || file === LONG_ITEMS_FILE || file === UNTESTED_FILE);
+  const lists = [config.longItemsFile, config.untestedFile];
+  const needed = files.filter((file) => isSpecFile(file, config) || testReader(file, config) || lists.includes(file));
   const blobs = readBlobs(root, rev, needed);
-  return readState(files, (file) => blobs.get(file));
+  return readState(files, (file) => blobs.get(file), config);
 }
 
-function workingState(root) {
+function workingState(root, config) {
   const files = names(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).filter((file) =>
     existsSync(join(root, file)),
   );
-  return readState([...new Set(files)], (file) => readFileSync(join(root, file), "utf8"));
+  return readState([...new Set(files)], (file) => readFileSync(join(root, file), "utf8"), config);
 }
 
 /** 製品のコードのうち、テストでない部分が変わったか。前か後が無いときは undefined を渡す */
-export function isProductChange(file, before, after) {
-  if (!SPEC_CONFIG.productDirs.some((dir) => file.startsWith(`${dir}/`))) return false;
-  if (SPEC_CONFIG.testOnlyPaths.some((pattern) => pattern.test(file))) return false;
+export function isProductChange(file, before, after, { productDirs, testOnlyPaths } = loadConfig()) {
+  if (!productDirs.some((dir) => file.startsWith(`${dir}/`))) return false;
+  if (testOnlyPaths.some((pattern) => pattern.test(file))) return false;
   if (!file.endsWith(".rs")) return true;
   const product = (text) => withoutRustTests((text ?? "").replaceAll("\r\n", "\n")).trim();
   return product(before) !== product(after);
 }
 
-function changes(root, base) {
+function changes(root, base, config) {
   const files = [
     ...names(git(root, ["diff", "--name-only", "--no-renames", "-z", base])),
     ...names(git(root, ["ls-files", "-z", "--others", "--exclude-standard"])),
@@ -128,9 +129,11 @@ function changes(root, base) {
   const current = (file) => (existsSync(join(root, file)) ? readFileSync(join(root, file), "utf8") : undefined);
   return {
     product: files.some((file) =>
-      file.endsWith(".rs") ? isProductChange(file, before.get(file), current(file)) : isProductChange(file),
+      file.endsWith(".rs")
+        ? isProductChange(file, before.get(file), current(file), config)
+        : isProductChange(file, undefined, undefined, config),
     ),
-    spec: files.some((file) => file.startsWith(`${SPEC_DIR}/`)),
+    spec: files.some((file) => file.startsWith(`${config.specDir}/`)),
   };
 }
 
@@ -365,12 +368,12 @@ function splitProblems(before, after, id) {
 }
 
 /** 2 つの一覧に足した番号の問題 */
-export function listProblems(before, after) {
+export function listProblems(before, after, { longItemsFile, untestedFile } = loadConfig()) {
   const problems = [];
   if (before.longItems && after.longItems) {
     const old = new Map(before.longItems.map((entry) => [entry.id, entry.count]));
     for (const { id, count, line } of after.longItems) {
-      const where = `${LONG_ITEMS_FILE}:${line} ${id}`;
+      const where = `${longItemsFile}:${line} ${id}`;
       if (!old.has(id)) {
         problems.push(`${where} を一覧に足すことはできません。項目を 3 文以下に分けて、この行を消してください`);
       } else if (count > old.get(id)) {
@@ -390,7 +393,7 @@ export function listProblems(before, after) {
         const reasons = splitProblems(before, after, id);
         if (reasons.length > 0) {
           problems.push(
-            `${UNTESTED_FILE}:${line} ${id}（${item.file}:${item.line}）は、変更前の仕様にある番号で、一覧に足せる条件を満たしていません: ` +
+            `${untestedFile}:${line} ${id}（${item.file}:${item.line}）は、変更前の仕様にある番号で、一覧に足せる条件を満たしていません: ` +
               `${reasons.join("。")}。テストを戻すか足して、この行を消してください`,
           );
         }
@@ -401,7 +404,7 @@ export function listProblems(before, after) {
         .filter((sentence) => !inPool(pool, sentence));
       if (fresh.length > 0) {
         problems.push(
-          `${UNTESTED_FILE}:${line} ${id} の文「${fresh[0].slice(0, 60)}」（${item.file}:${item.line}）は、変更前の仕様にありません。` +
+          `${untestedFile}:${line} ${id} の文「${fresh[0].slice(0, 60)}」（${item.file}:${item.line}）は、変更前の仕様にありません。` +
             "テストを足して、この行を消してください（一覧に足せるのは、今ある文を分けた番号だけです）",
         );
       }
@@ -440,7 +443,7 @@ const cells = (row) =>
  * PR の本文の節を確かめる。items は後の仕様の項目、touched は足した番号と文が変わった番号の一覧、removed は消した番号の一覧。
  * 返すのは { problems, none }。none は「なし」の理由（表を書いたときと、問題があるときは null）。
  */
-export function checkBody(body, items, touched, removed = []) {
+export function checkBody(body, items, touched, removed = [], { specDir } = loadConfig()) {
   const problems = [];
   const result = { problems, none: null };
   const where = (line) => `PR の本文の ${line} 行目（節「${HEADING}」）`;
@@ -459,7 +462,7 @@ export function checkBody(body, items, touched, removed = []) {
 
   const lines = sectionLines(body);
   if (!lines || lines.length === 0) {
-    problems.push(`PR の本文に、中身のある節「${HEADING}」がありません。製品のコードか ${SPEC_DIR}/ を変えた PR には必要です。${form}`);
+    problems.push(`PR の本文に、中身のある節「${HEADING}」がありません。製品のコードか ${specDir}/ を変えた PR には必要です。${form}`);
     return result;
   }
 
@@ -500,7 +503,7 @@ export function checkBody(body, items, touched, removed = []) {
       listed.add(id);
       if (gone.has(id)) continue;
       if (!items.has(id)) {
-        problems.push(`${where(line)}の ${id} は ${SPEC_DIR}/ にありません。番号を直してください`);
+        problems.push(`${where(line)}の ${id} は ${specDir}/ にありません。番号を直してください`);
       } else if (!required.includes(id)) {
         problems.push(
           `${where(line)}の ${id}（${items.get(id).file}:${items.get(id).line}）は、この PR で足した番号でも、文が変わった番号でもありません。` +
@@ -519,10 +522,11 @@ export function checkBody(body, items, touched, removed = []) {
 // ---- 一覧 ----
 
 const code = (test) => `\`${test.file}:${test.line}\``;
-const testList = (tests, item) =>
+/** テストの場所の並び。checklistKind は、実機で確かめる種類の名前 */
+const testList = (tests, item, checklistKind) =>
   tests.length > 0
     ? tests.map(code).join("、")
-    : `ありません${item?.kinds.includes("手動") ? "（手動。実機チェックリストで確かめる項目）" : ""}`;
+    : `ありません${item?.kinds.includes(checklistKind) ? `（${checklistKind}。実機チェックリストで確かめる項目）` : ""}`;
 const sentencesOf = (item) => units(itemLines(item)).map(({ text }) => text);
 
 /** 前後の文。どちらかが 4 文以上のときは、違う文だけにする（違う文を取り出せないときは全部） */
@@ -544,7 +548,7 @@ function section(title, entries, render) {
 }
 
 /** 一覧の Markdown。base は比べる先のコミット、notes は先頭に添える文 */
-export function renderDiff(diff, base, notes = []) {
+export function renderDiff(diff, base, notes = [], { checklistKind } = loadConfig()) {
   const place = (item) => `\`${item.file}:${item.line}\``;
   return [
     "## 仕様とテストの差分",
@@ -559,12 +563,12 @@ export function renderDiff(diff, base, notes = []) {
         "",
         ...old.map((text) => `- 前: ${escapeMarkdown(text)}`),
         ...now.map((text) => `- 後: ${escapeMarkdown(text)}`),
-        `- テスト: ${testList(afterTests, after)}`,
+        `- テスト: ${testList(afterTests, after, checklistKind)}`,
         "",
       ];
     }),
     ...section("結び付いたテストの数が減った番号", diff.fewerTests, ({ id, after, beforeTests, afterTests }) => [
-      `- ${id} ${place(after)}: ${beforeTests.length} 件から ${afterTests.length} 件。前は ${testList(beforeTests)}。後は ${testList(afterTests, after)}`,
+      `- ${id} ${place(after)}: ${beforeTests.length} 件から ${afterTests.length} 件。前は ${testList(beforeTests)}。後は ${testList(afterTests, after, checklistKind)}`,
     ]),
     ...section("仕様から消した番号", diff.removed, ({ id, before, beforeTests, sentences }) => [
       `#### ${id}（変更前の場所 ${place(before)}）`,
@@ -573,7 +577,7 @@ export function renderDiff(diff, base, notes = []) {
         ({ text, movedTo }) =>
           `- 前: ${escapeMarkdown(text)}${movedTo.length > 0 ? `（同じ文がある番号: ${movedTo.join("、")}）` : ""}`,
       ),
-      `- 前のテスト: ${testList(beforeTests, before)}`,
+      `- 前のテスト: ${testList(beforeTests, before, checklistKind)}`,
       "",
     ]),
     ...section("「説明」の節と紹介の段落に増えた文", diff.newProse, (sentence) => [
@@ -583,7 +587,7 @@ export function renderDiff(diff, base, notes = []) {
       `#### ${id}（${added ? "足した" : "文が変わった"}） ${place(after)}`,
       "",
       ...sentencesOf(after).map((text) => `- 文: ${escapeMarkdown(text)}`),
-      `- テスト: ${testList(afterTests, after)}`,
+      `- テスト: ${testList(afterTests, after, checklistKind)}`,
       "",
     ]),
     ...(diff.unreadable.length
@@ -608,37 +612,46 @@ export function fitSummary(markdown, limit = SUMMARY_LIMIT) {
 
 // ---- コマンド ----
 
+/** PR の本文の節を確かめない PR なら、その PR の説明を返す */
+function uncheckedPr({ author, target, head }, config) {
+  if (config.uncheckedBaseBranches.includes(target)) return `${target} への PR`;
+  if (config.uncheckedAuthors.includes(author)) return `${author} の PR`;
+  if (head && config.uncheckedHeadBranches.some((pattern) => pattern.test(head))) return `${head} からの PR`;
+  return null;
+}
+
 /**
- * リポジトリを比べる。body は PR の本文（無ければ確かめない）。
+ * リポジトリを比べる。body は PR の本文（無ければ確かめない）。author・target・head は、PR の作成者・取り込み先・作業ブランチ。
  * 返すのは { base, diff, problems, notes }。
  */
-export function compareRepository({ root = ".", base: ref, body, author, target }) {
+export function compareRepository({ root = ".", base: ref, body, author, target, head, config = loadConfig() }) {
   const base = git(root, ["merge-base", ref, "HEAD"]).toString("utf8").trim();
-  const before = stateAt(root, base);
-  const after = workingState(root);
+  const before = stateAt(root, base, config);
+  const after = workingState(root, config);
   const diff = diffStates(before, after);
-  const releaseTarget = SPEC_CONFIG.uncheckedBaseBranches.includes(target);
-  const problems = releaseTarget ? [] : listProblems(before, after);
+  const problems = config.uncheckedBaseBranches.includes(target) ? [] : listProblems(before, after, config);
   const notes = [];
-  if (releaseTarget || SPEC_CONFIG.uncheckedAuthors.includes(author)) {
-    notes.push(`PR の本文の節「${HEADING}」は確かめていません（${releaseTarget ? `${target} への PR` : `${author} の PR`}は対象外）。`);
+  const unchecked = uncheckedPr({ author, target, head }, config);
+  if (unchecked) {
+    notes.push(`PR の本文の節「${HEADING}」は確かめていません（${unchecked}は対象外）。`);
   } else if (body === undefined) {
     notes.push(`PR の本文が渡されていないため、節「${HEADING}」は確かめていません。`);
   } else {
-    const changed = changes(root, base);
+    const changed = changes(root, base, config);
     if (changed.product || changed.spec) {
-      const checked = checkBody(body, after.items, diff.touched, diff.removed);
+      const checked = checkBody(body, after.items, diff.touched, diff.removed, config);
       problems.push(...checked.problems);
       if (checked.none) notes.push(`変わった動きは「なし」。理由: ${checked.none}`);
     } else {
-      notes.push(`製品のコードと ${SPEC_DIR}/ を変えていないため、節「${HEADING}」は要りません。`);
+      notes.push(`製品のコードと ${config.specDir}/ を変えていないため、節「${HEADING}」は要りません。`);
     }
   }
   return { base, diff, problems, notes };
 }
 
 function main(argv) {
-  const options = readOptions(argv, { base: { required: true }, body: {}, root: {} }, USAGE);
+  const options = readOptions(argv, { base: { required: true }, body: {}, root: {}, config: {} }, USAGE);
+  const config = loadConfig(options.config);
   let body = process.env.PR_BODY;
   if (options.body !== undefined) {
     try {
@@ -653,9 +666,11 @@ function main(argv) {
     body,
     author: process.env.PR_AUTHOR,
     target: process.env.PR_BASE,
+    head: process.env.PR_HEAD,
+    config,
   });
 
-  const markdown = renderDiff(diff, base, notes);
+  const markdown = renderDiff(diff, base, notes, config);
   process.stdout.write(`${markdown}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${fitSummary(markdown)}\n`);
   if (problems.length > 0) {
