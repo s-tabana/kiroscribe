@@ -443,6 +443,26 @@ describe("CompanionWindow", () => {
     expect(container.querySelector(".cw-pill")).not.toHaveClass("is-hasnew");
   });
 
+  it("[CMP-101] 広げた一覧は、調べている間、先頭に回る印付きの「調べています」の行を出し、調べ終えると消す", async () => {
+    const backend = createMemoryBackend();
+    const expanded = {
+      mode: "expanded" as const,
+      found: [R1],
+      notFound: [{ segmentId: 20, target: "交通費の上限", remainingMs: 10_000 }],
+    };
+    backend.setCompanionWindow(payload({ ...expanded, revision: 1, searching: "交通費の申請" }));
+    const { container } = renderWindow(backend);
+
+    const row = (await screen.findByText("調べています：交通費の申請")).closest(".cw-row");
+    const list = container.querySelector(".cw-list-inner");
+    expect(list?.firstElementChild).toBe(row);
+    expect(row?.querySelector(".spinner")).toBeInTheDocument();
+    expect(screen.getByText("見つかりませんでした：交通費の上限")).toBeInTheDocument();
+
+    act(() => backend.setCompanionWindow(payload({ ...expanded, revision: 2 })));
+    await waitFor(() => expect(screen.queryByText(/調べています：/)).not.toBeInTheDocument());
+  });
+
   it("[CMP-087][CMP-088][CMP-096] 帯で調べていると見つからなかったが重なるときは調べていますを優先する", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
