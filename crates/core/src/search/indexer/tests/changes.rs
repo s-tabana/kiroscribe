@@ -5,7 +5,6 @@ use crate::search::fault::{Fault, Plan};
 use std::cell::Cell;
 use std::rc::Rc;
 
-// [IDX-009][IDX-010]
 #[test]
 fn folder_lost_during_a_scan_is_unwatched_on_the_next_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -25,7 +24,7 @@ fn folder_lost_during_a_scan_is_unwatched_on_the_next_change() {
     assert!(worker.polled.contains(&root), "戻るまで見直す");
 }
 
-// [IDX-001][IDX-035]
+// [IDX-044]
 #[test]
 fn counts_are_reported_before_applying_a_change_between_retries() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,7 +58,7 @@ fn counts_are_reported_before_applying_a_change_between_retries() {
     assert!(ON_WALK.take().is_none());
 }
 
-// [IDX-001][IDX-003][IDX-035]
+// [IDX-044][IDX-062][IDX-113]
 #[test]
 fn counts_are_reported_before_rescanning_a_full_folder_after_a_retried_removal() {
     let dir = tempfile::tempdir().unwrap();
@@ -135,7 +134,7 @@ fn indexed_files(indexer: &Indexer) -> Vec<PathBuf> {
     files
 }
 
-// [IDX-003][IDX-009]
+// [IDX-003][IDX-062][IDX-043]
 #[test]
 fn a_removal_from_a_full_folder_indexes_a_remaining_file() {
     for (total, truncated) in [(3, false), (4, true)] {
@@ -178,7 +177,7 @@ fn check_removal_with_a_failed_count(apply: impl FnOnce(&mut Worker, &Path, &Pat
     assert!(!files.contains(&indexed[0]));
 }
 
-// [IDX-003][IDX-009]
+// [IDX-062]
 #[test]
 fn a_removal_indexes_a_remaining_file_when_the_count_fails() {
     check_removal_with_a_failed_count(|worker, _root, removed| {
@@ -186,7 +185,7 @@ fn a_removal_indexes_a_remaining_file_when_the_count_fails() {
     });
 }
 
-// [IDX-003]
+// [IDX-062][IDX-113]
 #[test]
 fn a_retried_removal_indexes_a_remaining_file_when_the_count_fails() {
     check_removal_with_a_failed_count(|worker, root, removed| {
@@ -195,7 +194,7 @@ fn a_retried_removal_indexes_a_remaining_file_when_the_count_fails() {
     });
 }
 
-// [IDX-003][IDX-009]
+// [IDX-062]
 #[test]
 fn many_removals_from_a_full_folder_list_it_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -223,7 +222,7 @@ fn many_removals_from_a_full_folder_list_it_once() {
     assert!(indexed[..3].iter().all(|file| !files.contains(file)));
 }
 
-// [IDX-003][IDX-009]
+// [IDX-062]
 #[test]
 fn a_full_folder_is_not_listed_while_its_file_count_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();

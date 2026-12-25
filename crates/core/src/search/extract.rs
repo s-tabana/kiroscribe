@@ -710,7 +710,7 @@ pub(crate) mod tests {
         );
     }
 
-    // [IDX-004][IDX-006]
+    // [IDX-004][IDX-063][IDX-006]
     #[test]
     fn office_pdf_and_html_contents_and_titles() {
         let word = extract_bytes(
@@ -794,7 +794,7 @@ pub(crate) mod tests {
         );
     }
 
-    // [IDX-004]
+    // [IDX-063]
     #[test]
     fn excel_skips_furigana_and_reads_cell_values() {
         let sheet = zip_of(&[

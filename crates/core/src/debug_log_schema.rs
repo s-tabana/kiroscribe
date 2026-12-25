@@ -4225,7 +4225,7 @@ mod tests {
         );
     }
 
-    // [LOG-009][LOG-012][IDX-035]
+    // [LOG-009][LOG-012][IDX-115]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
         for (op, name) in [

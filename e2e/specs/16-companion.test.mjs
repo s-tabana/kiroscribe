@@ -25,7 +25,7 @@ const row = (folder) => `xpath:${SECTION}//li[.//span[normalize-space(.)="${fold
 const noContent = (folder) => `${row(folder)}//label[span[normalize-space(.)="中身を送らない"]]/input`;
 
 test(
-  "[CMP-036][IDX-001][IDX-034][IDX-011] 相棒は初期値でオン。フォルダを足すとその場で保存して索引に入れ、作り直せる。オフにして保存すると索引を空にする",
+  "[CMP-036][CMP-077][IDX-001][IDX-037][IDX-034][IDX-011][IDX-103] 相棒は初期値でオン。フォルダを足すとその場で保存して索引に入れ、作り直せる。オフにして保存すると索引を空にする",
   async (ctx) => {
     const folder = path.join(ctx.work.dir, "共有資料");
     fs.mkdirSync(path.join(folder, "経理"), { recursive: true });
@@ -83,7 +83,7 @@ test(
   },
 );
 
-test("[IDX-016] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、「設定を保存」で保存する", async (ctx) => {
+test("[IDX-016][IDX-120][IDX-121] 「Kiroscribe の過去のノート」は初期値でオン。送るものを表示し、「設定を保存」で保存する", async (ctx) => {
   const notes = settingsCheck("Kiroscribe の過去のノート");
   let session = await ctx.launch();
   await openSettings(session);
@@ -158,7 +158,7 @@ test("[CMP-021][CMP-022][CMP-027][CMP-029][CMP-034][DAT-001][SEC-011][IPC-005] �
   assert.equal(ctx.server.messages.length, 2, "ノートを開き直しても API を再度呼ばない");
 });
 
-test("[IDX-020][IDX-029][IDX-026] ブラウザの履歴とブックマークは初期値でオフ。オンにしてプロファイルを選ぶと、ブックマークのページが資料になり、ブラウザで開ける", async (ctx) => {
+test("[IDX-020][IDX-065][IDX-029][IDX-026] ブラウザの履歴とブックマークは初期値でオフ。オンにしてプロファイルを選ぶと、ブックマークのページが資料になり、ブラウザで開ける", async (ctx) => {
   const url = "http://wiki.example.com/expense?id=1";
   const title = "経費の申請のページ";
   const userData = path.join(ctx.work.dir, "browser", "Google", "Chrome", "User Data");
