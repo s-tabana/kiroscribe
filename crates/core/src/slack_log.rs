@@ -5699,7 +5699,7 @@ mod tests {
     /// 参加中に専用ログが切り替わり、次の専用ログができる前に再参加し、専用ログができた後に
     /// Kiroscribe を起動し直すと、切り替え前の参加の行だけでは録音を再開しない。
     /// 録音セッションが Active なら再開する。
-    // [MTG-050]
+    // [MTG-296][MTG-297]
     #[test]
     fn restart_does_not_resume_from_the_join_before_the_package_log_switch_without_audio() {
         let started: &[&str] = &["huddleState STARTED,", "sh_room_join,"];
@@ -8413,7 +8413,7 @@ mod tests {
         }
     }
 
-    // [MTG-245][MTG-249][MTG-050]
+    // [MTG-245][MTG-249][MTG-309][MTG-310]
     /// 共有の参加が無くても、見つけた回に読んだ専用のログの最初の行は、共有の行としない。
     /// 見つけた回に最初の行の時刻を確かめられないときは、見つけた時刻より前の行を共有の行とする。
     /// このときに Store 版を起動し直すと、次の参加の検出は、マイクを 60 秒使った後になる。
@@ -9134,7 +9134,7 @@ mod tests {
         join_before_store_log_creation(false, false, false);
     }
 
-    // [MTG-050][MTG-096]
+    // [MTG-296][MTG-297][MTG-096]
     #[test]
     fn a_restart_after_a_move_uses_only_the_store_log() {
         join_before_store_log_creation(false, true, false);
@@ -9955,7 +9955,7 @@ mod tests {
         check_active_mic_during_absence(3000);
     }
 
-    // [MTG-050]
+    // [MTG-299][MTG-305]
     #[test]
     fn a_silent_regular_exit_just_before_a_gap_ends_when_the_store_exits() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10552,7 +10552,7 @@ mod tests {
         assert_eq!(s.events, [(52, true)]);
     }
 
-    // [MTG-281][MTG-283][MTG-050]
+    // [MTG-281][MTG-283][MTG-295]
     #[test]
     fn startup_checks_the_regular_exit_even_without_a_previous_started_state() {
         for exit in [59, 103] {
@@ -11101,7 +11101,7 @@ mod tests {
         );
     }
 
-    // [MTG-050][MTG-117]
+    // [MTG-295][MTG-307][MTG-117]
     #[test]
     fn a_new_join_or_mic_use_after_a_silent_restart_starts_recording() {
         for mic in [false, true] {
@@ -13560,6 +13560,234 @@ mod tests {
         }
     }
 
+    // [MTG-294]
+    /// 時計が戻って行の時刻と Slack の起動時刻の順が逆転した後に Kiroscribe を起動し直すと、
+    /// 退出済みの参加と、Slack の再起動前の参加を、続いている参加と区別できない。
+    #[test]
+    fn a_restart_after_a_rollback_cannot_tell_a_finished_huddle_from_an_active_one() {
+        let cases = ["joined", "left", "relaunched"];
+        for (case, back) in cases.iter().flat_map(|case| [(*case, 0), (*case, 50)]) {
+            let mut s = both_logs(&[STORE]);
+            s.join(STORE, false);
+            s.to(60);
+            s.clock_shift -= back;
+            s.to(62);
+            if case == "left" {
+                let path = s.path(STORE);
+                fs::rename(&path, path.with_extension("kept")).unwrap();
+                s.to(64);
+                let at = s.wall() * 1_000;
+                regular_rows(&s, at, &["huddleState NOT_STARTED,", "sh_room_leave,"]);
+                s.to(66);
+                fs::rename(path.with_extension("kept"), path).unwrap();
+            } else if case == "relaunched" {
+                s.running = vec![(Some(STORE_EXE), Some(s.wall()))];
+            }
+            s.to(100);
+            s.restart_app();
+            s.to(160);
+            let resumed = case == "joined" || back > 0;
+            let expected: &[(i64, bool)] = if resumed { &[(106, true)] } else { &[] };
+            assert_eq!(s.events, expected, "{case} back={back}");
+        }
+    }
+
+    // [MTG-298]
+    /// 両方の Slack が共有ログに書く間は、参加していない側の `NOT_STARTED` で、マイクの使用中でも録音が途切れる。
+    #[test]
+    fn a_state_of_the_other_slack_in_the_shared_log_interrupts_the_recording() {
+        for mic in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, mic);
+            s.to(60);
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", 60)]);
+            s.to(100);
+            assert_eq!(s.events, [(8, true), (80, false)], "mic={mic}");
+        }
+    }
+
+    // [MTG-299][MTG-300]
+    /// 共有ログで参加した側が何も書かずに終了すると、もう一方の Slack が終了するまで録音が続く。
+    /// 参加してすぐに終了したときは、終了の後に録音が始まる。
+    #[test]
+    fn a_silent_exit_after_a_shared_join_records_until_the_other_slack_exits() {
+        for exit in [4, 60] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            s.join(REGULAR, false);
+            s.to(exit);
+            s.exit(REGULAR);
+            s.to(200);
+            s.exit(STORE);
+            s.to(240);
+            assert_eq!(s.events, [(8, true), (220, false)], "exit={exit}");
+        }
+    }
+
+    // [MTG-301]
+    /// 別々のログで、片方に Slack の起動の後の状態の行が無いときは、ほかの人の参加の後の短い録音でも候補になる。
+    #[test]
+    fn a_short_recording_is_a_candidate_after_a_peer_join_in_a_log_without_a_state() {
+        for state in [false, true] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(STORE, &[("huddleState NOT_STARTED,", 0)]);
+            let at = if state { 0 } else { -500 };
+            s.write(REGULAR, &[("huddleState NOT_STARTED,", at)]);
+            s.to(50);
+            s.write(REGULAR, &[("sh_room_join,", 50)]);
+            s.to(100);
+            s.capture_only = true;
+            s.to(110);
+            s.capture_only = false;
+            s.to(200);
+            let expected: &[(i64, bool)] = if state {
+                &[]
+            } else {
+                &[(106, true), (130, false)]
+            };
+            assert_eq!(s.events, expected, "state={state}");
+        }
+    }
+
+    // [MTG-302][MTG-303]
+    /// もう一方のログに `STARTED` 以外の状態が出ると、マイクを使わない参加の録音が終わるか、始まらない。
+    /// 共有の行による参加、専用ログの一時的な消失、Kiroscribe の起動前からの参加が当てはまる。
+    #[test]
+    fn a_state_in_the_other_log_ends_or_prevents_a_recording_without_the_mic() {
+        for case in [
+            "shared",
+            "gap",
+            "before_restart",
+            "after_restart",
+            "separate",
+        ] {
+            for mic in [false, true] {
+                let mut s = Installs::running(&[REGULAR, STORE]);
+                s.capture = true;
+                s.write(REGULAR, &[]);
+                if case != "shared" {
+                    s.write(STORE, &[]);
+                }
+                s.to(20);
+                let joined = if case == "gap" { STORE } else { REGULAR };
+                s.join(joined, mic);
+                s.to(60);
+                let path = s.path(STORE);
+                match case {
+                    "shared" => s.write(STORE, &[]),
+                    "gap" => fs::rename(&path, path.with_extension("kept")).unwrap(),
+                    "before_restart" => {
+                        s.write(!joined, &[("huddleState NOT_STARTED,", 60)]);
+                        s.to(62);
+                        s.restart_app();
+                    }
+                    "after_restart" => s.restart_app(),
+                    _ => {}
+                }
+                s.to(68);
+                s.write(!joined, &[("huddleState NOT_STARTED,", 68)]);
+                s.to(70);
+                if case == "gap" {
+                    fs::rename(path.with_extension("kept"), path).unwrap();
+                }
+                // マイクを使っていれば、使用をやめた後に録音が終わる。
+                s.to(100);
+                s.mic = false;
+                s.to(200);
+                let start = match case {
+                    "before_restart" => 68,
+                    "after_restart" => 66,
+                    _ => 26,
+                };
+                let expected = match (case, mic) {
+                    ("separate", _) => vec![(start, true)],
+                    ("before_restart", false) => vec![],
+                    (_, mic) => vec![(start, true), (if mic { 120 } else { 88 }, false)],
+                };
+                assert_eq!(s.events, expected, "{case} mic={mic}");
+            }
+        }
+    }
+
+    /// 専用ログの消失か作成の前後 2 秒間（`case`）に、通常版で 61 秒に参加する。
+    fn regular_join_near_a_store_log_change(case: &str, mic: bool) -> Installs {
+        let mut s = Installs::running(&[REGULAR, STORE]);
+        s.capture = true;
+        s.write(REGULAR, &[]);
+        if case != "created" {
+            s.write(STORE, &[]);
+        }
+        s.to(60);
+        match case {
+            "after_removal" => fs::remove_file(s.path(STORE)).unwrap(),
+            "created" => append(&s, STORE, LOG_FILE_NAME, "info: ready\n"),
+            _ => {}
+        }
+        regular_rows(&s, 61_000, &["huddleState STARTED,", "sh_room_join,"]);
+        s.mic = mic;
+        if case == "before_removal" {
+            fs::remove_file(s.path(STORE)).unwrap();
+        }
+        s
+    }
+
+    // [MTG-304][MTG-305]
+    /// 専用ログの消失か作成の前後 2 秒間に通常版で参加し、何も書かずに終了するか再起動すると、
+    /// パッケージ版を終了するまで録音が続く。
+    #[test]
+    fn a_silent_regular_exit_near_a_store_log_change_records_until_the_store_exits() {
+        for case in ["before_removal", "after_removal", "created"] {
+            for relaunches in [false, true] {
+                let mut s = regular_join_near_a_store_log_change(case, false);
+                s.to(100);
+                s.write(STORE, &[]);
+                s.to(120);
+                if relaunches {
+                    s.running[0].1 = Some(120);
+                } else {
+                    s.exit(REGULAR);
+                }
+                s.to(200);
+                s.exit(STORE);
+                s.to(260);
+                let expected = [(66, true), (220, false)];
+                assert_eq!(s.events, expected, "{case} relaunches={relaunches}");
+            }
+        }
+    }
+
+    // [MTG-304][MTG-306]
+    /// 専用ログの消失か作成の前後 2 秒間に通常版で参加すると、マイクを使っていない間は、
+    /// パッケージ版の状態の行で録音が途切れるか始まらない。
+    #[test]
+    fn a_store_state_interrupts_a_regular_join_near_a_store_log_change() {
+        for case in ["before_removal", "after_removal", "created"] {
+            for mic in [false, true] {
+                let mut s = regular_join_near_a_store_log_change(case, mic);
+                s.to(100);
+                s.write(STORE, &[]);
+                s.to(120);
+                s.write(STORE, &[("huddleState NOT_STARTED,", 120)]);
+                s.to(200);
+                s.mic = false;
+                s.to(260);
+                let end = if mic { 220 } else { 140 };
+                assert_eq!(s.events, [(66, true), (end, false)], "{case} mic={mic}");
+            }
+        }
+        let mut s = regular_join_near_a_store_log_change("created", false);
+        s.to(62);
+        s.write(STORE, &[("huddleState NOT_STARTED,", 63)]);
+        s.to(120);
+        assert!(s.events.is_empty(), "{:?}", s.events);
+    }
+
     // [MTG-235]
     /// 読み直した終了の行には、時計が変わった後も、最初に読んだときの単調時刻を使う。
     #[test]
@@ -13606,6 +13834,57 @@ mod tests {
         }
     }
 
+    // [MTG-309][MTG-310]
+    /// 専用のログの最初の行の時刻を見つけた回に確かめられないと、共有の参加が無くても、
+    /// パッケージ版を再起動した後の次のハドルの開始が約 60 秒遅れる。
+    #[test]
+    fn an_unreadable_first_row_delays_the_next_huddle_after_a_package_relaunch() {
+        for (case, start) in [
+            (FirstRow::Readable, 106),
+            (FirstRow::Unfinished, 166),
+            (FirstRow::Empty, 166),
+            (FirstRow::Rotated, 166),
+            (FirstRow::BeforeSearch, 166),
+        ] {
+            let mut s = Installs::running(&[REGULAR, STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            let before = case == FirstRow::BeforeSearch;
+            s.to(if before { 60 } else { 10 });
+            let row = row_at(
+                &s,
+                if before { 59_500 } else { 11_000 },
+                "huddleState NOT_STARTED,",
+            ) + "\n";
+            match case {
+                FirstRow::Readable | FirstRow::BeforeSearch => {
+                    append(&s, STORE, LOG_FILE_NAME, &row);
+                }
+                FirstRow::Unfinished | FirstRow::Empty => {
+                    let half = if case == FirstRow::Empty {
+                        0
+                    } else {
+                        row.len() / 2
+                    };
+                    append(&s, STORE, LOG_FILE_NAME, &row[..half]);
+                    s.to(12);
+                    append(&s, STORE, LOG_FILE_NAME, &row[half..]);
+                }
+                FirstRow::Rotated => {
+                    append(&s, STORE, ROTATED_FILE_NAME, &row);
+                    let next = row_at(&s, 11_500, "ready") + "\n";
+                    append(&s, STORE, LOG_FILE_NAME, &next);
+                }
+            }
+            s.to(80);
+            s.running[1].1 = Some(80);
+            s.to(100);
+            s.mic = true;
+            s.write(STORE, &[("sh_room_join,", 100)]);
+            s.to(220);
+            assert_eq!(s.events, [(start, true)], "{case:?}");
+        }
+    }
     mod observation_boundaries {
         use super::*;
 
