@@ -9,6 +9,7 @@ mod meeting;
 mod meeting_signals;
 mod misc;
 mod models;
+mod native_host;
 mod recording;
 mod recording_check;
 mod startup;

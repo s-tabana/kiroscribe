@@ -9,6 +9,9 @@ use kiroscribe_core::meetings::{
     CaptureSignal, CaptureSnap, MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation,
     CAPTURE_ONLY_END_GRACE_MS, DEFAULT_END_GRACE_MS,
 };
+use kiroscribe_core::slack_log::{
+    SlackFallbackReason, SlackLogLocation, SlackProcess, SlackUpdate, SlackWatcher,
+};
 use serde_json::{json, Value};
 use tauri::Manager;
 
@@ -497,6 +500,118 @@ fn a_meeting_in_another_app_is_recorded_into_a_new_note() {
     );
     h.meeting(MeetingEvent::Ended(MeetingApp::Zoom));
     assert_eq!(h.recording_state(), "idle");
+}
+
+/// 差し替えたフォルダの Slack のログを読む。`mic` は、Slack がマイクを使っているか。
+fn poll_slack(slack: &mut SlackWatcher, now: i64, mic: bool) -> SlackUpdate {
+    slack.poll_with_processes(now, mic, &[SlackProcess::simulated(-60_000)], mic)
+}
+
+/// Slack の判定方法が切り替わった回だけ、切り替えと理由をデバッグ用のログに書く。
+// [MTG-129][LOG-049][LOG-050]
+#[test]
+fn slack_judgement_switches_are_logged_with_their_reason() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("webapp-console.log");
+    let mut slack = SlackWatcher::override_dir(dir.path());
+    let mut step = |now: i64| {
+        let update = poll_slack(&mut slack, now, false);
+        crate::meeting_watch::record_slack_update(h.app.handle(), &update);
+        h.debug_log_events("meeting.slack.switched")
+            .into_iter()
+            .map(|line| line["fields"].clone())
+            .collect::<Vec<_>>()
+    };
+    let to_microphone = json!({ "mode": "microphone", "reason": "notFound" });
+    assert_eq!(step(0), [to_microphone.clone()]);
+    assert_eq!(
+        step(2_000),
+        [to_microphone.clone()],
+        "同じ判定の回に書いている"
+    );
+
+    // ログが見つかった回は、理由を付けずに戻ったことだけを書く
+    std::fs::write(&log, "info: ready\n").unwrap();
+    let switches = step(60_000);
+    assert_eq!(switches.len(), 2);
+    assert_eq!(switches[0], to_microphone);
+    assert_eq!(switches[1]["mode"], "log");
+    assert!(switches[1].get("reason").is_none_or(Value::is_null));
+    assert_eq!(step(62_000).len(), 2, "同じ判定の回に書いている");
+
+    // 場所の変更は、切り替えの後に書く
+    let mut update = poll_slack(&mut slack, 64_000, false);
+    update.switched_to_microphone = Some(SlackFallbackReason::MicWhileIdle);
+    update.switched_log_location = Some(SlackLogLocation::Store);
+    crate::meeting_watch::record_slack_update(h.app.handle(), &update);
+    let lines = h.debug_log_text();
+    let last: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| {
+            line["event"]
+                .as_str()
+                .unwrap()
+                .starts_with("meeting.slack.")
+        })
+        .skip(2)
+        .map(|line| json!([line["event"], line["fields"]]))
+        .collect();
+    assert_eq!(
+        last,
+        [
+            json!(["meeting.slack.switched", { "mode": "microphone", "reason": "micWhileIdle" }]),
+            json!(["meeting.slack.log_switched", { "location": "store" }]),
+        ]
+    );
+}
+
+/// Slack のログに新しい参加の記録が無いままマイクを使っている間も、手動ではすぐに録音を始められる。
+// [MTG-308][MTG-307]
+#[test]
+fn a_manual_recording_starts_at_once_while_slack_only_uses_the_microphone() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("webapp-console.log"), "info: ready\n").unwrap();
+    let mut slack = SlackWatcher::override_dir(dir.path());
+    let mut tracker = MeetingTracker::default();
+    let mut poll = |now: i64| {
+        let observation = Observation {
+            slack: Some(poll_slack(&mut slack, now, true).view),
+            mic_users: vec![MicUser {
+                id: "slack.exe".into(),
+                in_use: true,
+            }],
+            ..Observation::default()
+        };
+        observe_meeting(&h, &mut tracker, &observation, now)
+    };
+    for now in (0..=30_000).step_by(2_000) {
+        assert_eq!(poll(now), None, "{now}");
+    }
+    assert!(note_ids(&h).is_empty() && h.recording_state() == "idle");
+
+    let note = h.note("手動の録音", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    assert_eq!(h.recording_state(), "recording");
+
+    // 60 秒後にマイクでの判定に切り替わり、4 秒後に会議の開始が確定しても、手動の録音を続ける
+    let started: Vec<_> = (32_000..=66_000)
+        .step_by(2_000)
+        .filter_map(|now| poll(now).map(|event| (now, event)))
+        .collect();
+    assert_eq!(
+        started,
+        [(64_000, MeetingEvent::started(MeetingApp::SlackHuddle))]
+    );
+    h.meeting(started[0].1);
+    let status = h.ok("get_recording_status", json!({}));
+    assert_eq!(
+        (&status["state"], &status["noteId"]),
+        (&json!("recording"), &json!(note))
+    );
+    assert_eq!(note_ids(&h), [note]);
 }
 
 fn discord_capture_observation(state: &str) -> Observation {
