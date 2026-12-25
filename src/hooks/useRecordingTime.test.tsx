@@ -78,7 +78,7 @@ it("[REC-007] 時計が戻って本体の起点が変わっても、同じ時間
 
 const question = { noteId: "a", deadline: start + 120_000 };
 
-it.each([30_000, 600_000])("[POP-014] 時計が %i ミリ秒戻ってから開いても本体の残り時間を表示する", async (back) => {
+it.each([30_000, 600_000])("[POP-021] 時計が %i ミリ秒戻ってから開いても本体の残り時間を表示する", async (back) => {
   vi.setSystemTime(start + 33_000 - back);
   const backend = { getRecordingCheckRemaining: vi.fn().mockResolvedValue(87_000) };
   const { result } = renderHook(() => useRemaining(backend, question));
@@ -87,7 +87,7 @@ it.each([30_000, 600_000])("[POP-014] 時計が %i ミリ秒戻ってから開�
   expect(backend.getRecordingCheckRemaining).toHaveBeenCalledWith("a", start + 120_000);
 });
 
-it("[POP-014] 表示中に時計が戻っても残り時間を増やさず、0 で止める", async () => {
+it("[POP-021] 表示中に時計が戻っても残り時間を増やさず、0 で止める", async () => {
   const backend = { getRecordingCheckRemaining: async () => 1_500 };
   const { result } = renderHook(() => useRemaining(backend, question));
   await act(async () => {});
@@ -154,7 +154,7 @@ it("[REC-011] 表示の再開時にすぐ更新し、非表示と終了時にタ
 it.each([
   ["確認が終了済み", async (): Promise<null> => null],
   ["取得に失敗", async () => { throw new Error("取得失敗"); }],
-] as const)("[POP-014] %sの場合は残り時間を表示しない", async (_, getRecordingCheckRemaining) => {
+] as const)("%sの場合は残り時間を表示しない", async (_, getRecordingCheckRemaining) => {
   const backend = { getRecordingCheckRemaining };
   const { result } = renderHook(() => useRemaining(backend, question));
   await act(async () => {});
@@ -227,7 +227,7 @@ it("[REC-011] 折りたたみ中に時計が戻っても、広げると本体の
   expect(result.current).toBe(1_921_000);
 });
 
-it("[REC-011][POP-014] 時計を進めても録音時間と残り時間は実際の経過で更新する", async () => {
+it("[REC-011][POP-021] 時計を進めても録音時間と残り時間は実際の経過で更新する", async () => {
   const backend = { getRecordingCheckRemaining: async () => 120_000 };
   const timer = renderHook(() => useRecordingElapsed(recording("a", 0, start)));
   const remaining = renderHook(() => useRemaining(backend, question));
@@ -238,7 +238,7 @@ it("[REC-011][POP-014] 時計を進めても録音時間と残り時間は実際
   expect(remaining.result.current).toBe(119_500);
 });
 
-it("[POP-014] 画面の時計が止まった後に本体から残り時間を取得する", async () => {
+it("[POP-022] 画面の時計が止まった後に本体から残り時間を取得する", async () => {
   const backend = { getRecordingCheckRemaining: vi.fn().mockResolvedValueOnce(120_000).mockResolvedValue(55_000) };
   const { result } = renderHook(() => useRemaining(backend, question));
   await act(async () => {});
@@ -356,7 +356,7 @@ it("[REC-011] 録音状態の取得が毎回5秒を超えても応答を反映�
   expect(result.current).toBe(76_000);
 });
 
-it("[POP-014] 再取得の応答が遅れても残り時間を増やさず、次の短縮を反映する", async () => {
+it("[POP-022] 再取得の応答が遅れても残り時間を増やさず、次の短縮を反映する", async () => {
   const response = delayed<number>();
   const getRecordingCheckRemaining = vi.fn().mockResolvedValueOnce(120_000)
     .mockReturnValueOnce(response.promise).mockResolvedValue(25_000);
@@ -370,7 +370,7 @@ it("[POP-014] 再取得の応答が遅れても残り時間を増やさず、次
   expect(result.current).toBe(25_000);
 });
 
-it("[POP-014] 残り時間の応答に毎回5秒を超えても重複して要求しない", async () => {
+it("残り時間の応答に毎回5秒を超えても重複して要求しない", async () => {
   const getRecordingCheckRemaining = vi.fn().mockResolvedValueOnce(120_000).mockImplementation(async () => {
     await new Promise((resolve) => setTimeout(resolve, 5_500));
     return 0;
@@ -382,7 +382,7 @@ it("[POP-014] 残り時間の応答に毎回5秒を超えても重複して要�
   expect(result.current).toBe(0);
 });
 
-it("[POP-014] 初回の取得に失敗しても5秒後に再取得する", async () => {
+it("初回の取得に失敗しても5秒後に再取得する", async () => {
   const getRecordingCheckRemaining = vi.fn().mockRejectedValueOnce(Error()).mockResolvedValue(115_000);
   const backend = { getRecordingCheckRemaining };
   const { result } = renderHook(() => useRemaining(backend, question));
@@ -392,7 +392,7 @@ it("[POP-014] 初回の取得に失敗しても5秒後に再取得する", async
   expect(result.current).toBe(115_000);
 });
 
-it("[POP-014] 初回の応答に1秒かかったら直ちに再取得する", async () => {
+it("初回の応答に1秒かかったら直ちに再取得する", async () => {
   const response = delayed<number>();
   const getRecordingCheckRemaining = vi.fn().mockReturnValueOnce(response.promise).mockResolvedValue(119_000);
   const backend = { getRecordingCheckRemaining };

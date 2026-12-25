@@ -272,7 +272,7 @@ test("[TRN-013] 文字起こしの API の一時的なエラー（429・500）�
   assert.equal(await session.exists(sel.toast), false, "再試行で直ったエラーは知らせない");
 });
 
-test("[REC-027][TRN-024][MIN-021] 議事録のあるノートで録音を再開すると、同じ会議の続きか新しいノートかを聞き、続きなら区切りを付けて録音する", async (ctx) => {
+test("[REC-027][REC-047][REC-048][TRN-024][MIN-021] 議事録のあるノートで録音を再開すると、同じ会議の続きか新しいノートかを聞き、続きなら区切りを付けて録音する", async (ctx) => {
   ctx.server.anthropic.reply = () => ({ chunks: ["# 再開のテスト\n\n", "## 決定事項\n", "- 一回目の内容\n"] });
   const session = await ctx.launch();
   await createNote(session, { title: "再開のテスト" });

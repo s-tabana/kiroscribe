@@ -86,7 +86,7 @@ impl Harness {
 
 /// 手動の録音でも、1 時間を超えて両方が話していなければ「会議は終わりましたか？」と聞く。
 /// 「続ける」なら 30 分は聞かず、「止める」なら止めて保存する。
-// [REC-023][REC-024][REC-025][POP-014]
+// [REC-023][REC-024][REC-045][REC-025][POP-014][POP-017]
 #[test]
 fn a_long_silent_recording_asks_whether_the_meeting_has_ended() {
     let h = Harness::new();
@@ -213,7 +213,7 @@ fn a_meeting_that_is_no_longer_detected_is_asked_about() {
 }
 
 /// 自動で始めた録音では、見出しに会議の名前を出す。「続ける」と答えたら、録音中の表示に戻す。
-// [POP-014][REC-025]
+// [POP-014][POP-017][REC-025]
 #[test]
 fn keeping_an_automatic_recording_returns_the_popup_to_recording() {
     let h = Harness::new();
@@ -236,7 +236,7 @@ fn keeping_an_automatic_recording_returns_the_popup_to_recording() {
 
 /// 確認を出している録音を、メインウィンドウやトレイで止めたら、停止の表示にする。
 /// 答える前に録音が止まっていたら、「続ける」を押しても停止の表示にする。
-// [POP-014][TRY-011]
+// [POP-018][POP-019][TRY-011]
 #[test]
 fn stopping_elsewhere_turns_the_question_to_stopped() {
     let h = Harness::new();
@@ -303,7 +303,7 @@ fn the_tray_stops_any_recording() {
 }
 
 /// 「続ける」と答えたあとは、答えを待つ時間が過ぎても止めない（答えと止める判断が入れ違わない）。
-// [REC-025][REC-026]
+// [REC-025][POP-019]
 #[test]
 fn keeping_on_cancels_the_pending_stop() {
     let h = Harness::new();
@@ -361,7 +361,7 @@ fn keeping_on_without_a_question_does_not_postpone_the_check() {
 }
 
 /// 確認のあとに同じノートで録音し直したら、前の確認への答えが届いても、新しい録音は止めない。
-// [REC-025][REC-026]
+// [REC-025][POP-019]
 #[test]
 fn a_new_recording_of_the_same_note_is_not_stopped_by_the_old_question() {
     let h = Harness::new();
@@ -396,7 +396,7 @@ fn a_new_recording_of_the_same_note_is_not_stopped_by_the_old_question() {
 
 /// 確認のあとに話し声が戻ったら、答えを待つ時間が過ぎたときに確認を取り下げる。
 /// 手動の録音ならポップアップを閉じ、自動で始めた録音なら録音中の表示に戻す。
-// [REC-026][POP-014]
+// [REC-026]
 #[test]
 fn speech_coming_back_withdraws_the_question() {
     let h = Harness::new();
@@ -427,8 +427,67 @@ fn speech_coming_back_withdraws_the_question() {
     assert_eq!(h.popup_kinds().last(), Some(&json!("recording")));
 }
 
+/// 利用者が × で閉じていた確認は、取り下げたときに出し直さない。
+// [POP-020]
+#[test]
+fn a_closed_question_stays_closed_when_it_is_withdrawn() {
+    let h = Harness::new();
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    let start = now_ms();
+    h.check_at(start + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    h.close_recording_popup();
+    let popup_label = crate::background::POPUP_LABEL;
+    assert!(h.app.get_webview_window(popup_label).is_none());
+    h.clear_events();
+
+    h.spoke_at(start + 62 * MIN);
+    h.check_at(start + 63 * MIN);
+    assert_eq!(h.recording_state(), "recording");
+    assert_eq!(h.popup()["kind"], "recording", "確認を取り下げていない");
+    assert!(h.app.get_webview_window(popup_label).is_none());
+    assert!(h.popup_kinds().is_empty());
+}
+
+/// 確認を × で閉じても、答えがなければ 2 分後に止める。
+// [POP-014]
+#[test]
+fn a_closed_question_still_stops_the_recording() {
+    let h = Harness::new();
+    let note = h.note("確認を閉じる", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let start = now_ms();
+    h.check_at(start + 61 * MIN);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    h.close_recording_popup();
+    assert_eq!(h.recording_state(), "recording");
+
+    h.check_at(start + 63 * MIN);
+    assert_eq!(h.recording_state(), "idle");
+    assert_eq!(h.notices().len(), 1);
+}
+
+/// マイクを開き直せずに止まったときは、その録音を知らせていたポップアップを停止の表示にする。
+// [REC-040]
+#[test]
+fn a_lost_microphone_turns_the_popup_to_stopped() {
+    let h = Harness::new();
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    let recording = h.popup();
+    assert_eq!(recording["kind"], "recording");
+
+    tauri::async_runtime::block_on(crate::recording::lose_microphone_for_test(h.app.handle()));
+    wait_until("マイクを失って停止", || {
+        (h.recording_state() == "idle").then_some(())
+    });
+    wait_until("停止の表示", || {
+        (h.popup()["kind"] == "stopped").then_some(())
+    });
+    assert_eq!(h.popup()["noteId"], recording["noteId"]);
+}
+
 /// 一時停止している間は確かめない。再開した時点は、話したものとして数える。
-// [REC-023][REC-024]
+// [REC-023][REC-044]
 #[test]
 fn pausing_and_resuming_are_taken_into_account() {
     let h = Harness::new();
@@ -480,7 +539,7 @@ fn the_tray_stop_item_follows_the_recording_state() {
 }
 
 /// 答えがなく止めるのと同時に、ほかで録音を止めても、仕上げ中の表示を残さない。
-// [REC-026][POP-015]
+// [POP-018]
 #[test]
 fn stopping_elsewhere_before_the_deadline_leaves_no_finishing_popup() {
     let h = Harness::new();
@@ -515,7 +574,7 @@ fn an_auth_error_turns_the_question_to_stopped() {
 
 /// 長い録音の確認による停止の仕上げ中に HTTP 401・403 が返ったときは、
 /// 自動で始めた録音ではエラーのポップアップを出し、手動の録音では停止の表示にする。
-// [TRN-014][POP-006][POP-014][POP-015]
+// [TRN-014][POP-006][POP-015][REC-025]
 #[test]
 fn auth_error_during_check_finishing_shows_error_for_auto_and_stopped_for_manual() {
     // 1. 自動で始めた録音が確認の無回答で止まる仕上げ中に HTTP 401 が返る
@@ -589,7 +648,7 @@ fn auth_error_during_check_finishing_shows_error_for_auto_and_stopped_for_manual
     );
 }
 
-// [REC-025][POP-014]
+// [REC-025]
 #[test]
 fn rollback_accepts_both_answers_to_the_original_question() {
     for keep in [true, false] {
@@ -607,7 +666,7 @@ fn rollback_accepts_both_answers_to_the_original_question() {
     }
 }
 
-// [REC-016]
+// [REC-034]
 #[test]
 fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     let h = Harness::new();
@@ -652,7 +711,7 @@ fn a_corrected_recording_start_is_announced_once_at_the_next_check() {
     assert!(h.events("recording-status").is_empty());
 }
 
-// [REC-016]
+// [REC-034]
 #[test]
 fn recording_start_corrections_accumulate_since_the_last_event() {
     let h = Harness::new();
@@ -695,7 +754,7 @@ fn recording_start_corrections_accumulate_since_the_last_event() {
     check(17, true);
 }
 
-// [REC-016]
+// [REC-033]
 #[test]
 fn status_updates_hold_the_recording_lock_until_delivery() {
     let h = Harness::new();

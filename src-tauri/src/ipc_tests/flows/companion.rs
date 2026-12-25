@@ -1046,7 +1046,7 @@ fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     );
 }
 
-// [CMP-046][CMP-052][LOG-012]
+// [CMP-046][CMP-052][LOG-012][REC-032]
 #[test]
 fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error(
 ) {

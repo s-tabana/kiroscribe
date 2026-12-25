@@ -138,7 +138,7 @@ fn expect_stop(h: &Harness, reason: &str, note: &str, auto: Option<&str>, seen: 
 }
 
 /// 入口ごとに `recording.stopping` の理由が違い、提出する zip にも残る。会話の本文は入れない。
-// [LOG-006][LOG-009][SEC-015][REC-028]
+// [LOG-006][LOG-009][SEC-015][REC-028][REC-040]
 #[test]
 fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     let h = Harness::new();

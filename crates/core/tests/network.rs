@@ -577,7 +577,7 @@ fn speechlike(seconds: f32) -> Vec<f32> {
         .collect()
 }
 
-// [REC-012]
+// [REC-012][REC-030]
 #[test]
 fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop() {
     let paused = Arc::new(AtomicBool::new(false));

@@ -88,7 +88,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("会議の相棒")).toBeInTheDocument();
   });
 
-  it("[REC-011][REC-016] 折りたたみ中の起点の補正を反映し、広げると録音時間が進む", async () => {
+  it("[REC-011][REC-034] 折りたたみ中の起点の補正を反映し、広げると録音時間が進む", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     const start = Date.now();

@@ -163,7 +163,6 @@ mod tests {
         assert_eq!(downmix(&[0.3, 0.1], 1), vec![0.3, 0.1]);
     }
 
-    // [REC-012]
     #[test]
     fn rms_of_sine_is_amplitude_over_sqrt2() {
         let s = sine(440.0, 16_000, 1.0, 0.5);

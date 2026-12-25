@@ -1128,7 +1128,7 @@ mod tests {
         }
     }
 
-    // [TRN-006][REC-012]
+    // [TRN-006]
     #[test]
     fn two_hours_without_frames_do_not_delay_the_next_frame() {
         let mut h = harness(Speaker::Them);
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(jobs[1].ended_at, T0 + 7_202_710);
     }
 
-    // [TRN-006][REC-012]
+    // [TRN-006][REC-030]
     #[test]
     fn idle_thread_observes_rollback_and_keeps_the_next_utterance() {
         let Harness {
@@ -1550,7 +1550,7 @@ mod tests {
         check.tick(&signals, now)
     }
 
-    // [REC-024][TRN-006]
+    // [REC-024][REC-044][REC-049][TRN-006]
     #[test]
     fn both_sources_measure_silence_from_the_monotonic_speech_end() {
         for speaker in [Speaker::Me, Speaker::Them] {

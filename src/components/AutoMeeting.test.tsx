@@ -118,7 +118,7 @@ describe("会議検出のポップアップ", () => {
     expect(screen.getByRole("timer")).toHaveTextContent("1:40");
   });
 
-  it.each([30_000, 600_000])("[POP-014] 開く前に %i ミリ秒戻ると、本体の残り時間から数える", async (back) => {
+  it.each([30_000, 600_000])("[POP-021] 開く前に %i ミリ秒戻ると、本体の残り時間から数える", async (back) => {
     vi.useFakeTimers();
     try {
       const backend = await meetingBackend();
@@ -219,7 +219,7 @@ describe("会議検出のポップアップ", () => {
     }
   });
 
-  it("[POP-014][REC-025] 「続ける」と答えたら、録音を止めない", async () => {
+  it("[POP-017][REC-025] 「続ける」と答えたら、録音を止めない", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("Zoom 11/20 10:00");
@@ -235,7 +235,7 @@ describe("会議検出のポップアップ", () => {
     expect(await backend.getPopupState()).toEqual({ kind: "recording", app: "Zoom", noteId: note.id, title: note.title });
   });
 
-  it("[POP-014] 確認を出している録音をほかで止めたら、停止の表示にする（確認の操作は残さない）", async () => {
+  it("[POP-018] 確認を出している録音をほかで止めたら、停止の表示にする（確認の操作は残さない）", async () => {
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("確認中に止める");
     await backend.startRecording(note.id);
@@ -254,7 +254,7 @@ describe("会議検出のポップアップ", () => {
     expect(within(popup).queryByRole("button", { name: "続ける" })).not.toBeInTheDocument();
   });
 
-  it("[POP-014] 確認に「止める」と答えても、保存が終わるまでは停止の表示にしない", async () => {
+  it("[REC-025] 確認に「止める」と答えても、保存が終わるまでは停止の表示にしない", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("保存を待つ");
@@ -280,7 +280,7 @@ describe("会議検出のポップアップ", () => {
     expect(await within(popup).findByText("録音を停止しました。「保存を待つ」に保存しています。")).toBeInTheDocument();
   });
 
-  it("[POP-015] 「止める」の答えが届く前に答えがなく止まったら、その知らせを遅れた答えで上書きしない", async () => {
+  it("[POP-015][POP-023] 「止める」の答えが届く前に答えがなく止まったら、その知らせを遅れた答えで上書きしない", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("入れ違い");
@@ -321,7 +321,7 @@ describe("会議検出のポップアップ", () => {
     ).toBeInTheDocument();
   });
 
-  it("[POP-014] もう出していない確認への答えは、録音に触れない", async () => {
+  it("[POP-019] もう出していない確認への答えは、録音に触れない", async () => {
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("古い確認");
     await backend.startRecording(note.id);
@@ -369,7 +369,7 @@ describe("会議検出のポップアップ", () => {
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
 
-  it("[POP-016][MTG-011] 録音前の確認を出し、「録音する」で録音を始めて録音中の表示に変える", async () => {
+  it("[POP-016][POP-025][MTG-011] 録音前の確認を出し、「録音する」で録音を始めて録音中の表示に変える", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
     backend.setPopup({ kind: "confirmStart", app: "Discord", requestId: 7 });
@@ -387,7 +387,7 @@ describe("会議検出のポップアップ", () => {
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
 
-  it("[POP-016] 録音前の確認で「録音しない」または × を選ぶと録音せず、画面側の 30 秒タイマーでは閉じない", async () => {
+  it("[POP-024][POP-027][POP-028] 録音前の確認で「録音しない」または × を選ぶと録音せず、画面側の 30 秒タイマーでは閉じない", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -708,7 +708,7 @@ describe("メイン画面との連携: ポップアップからの操作", () =>
 });
 
 it.each(["recording", "confirmEnd"] as const)(
-  "[POP-003][POP-014] 時計が戻っても %s の表示は経過時間を引き継ぐ",
+  "[POP-003][POP-021] 時計が戻っても %s の表示は経過時間を引き継ぐ",
   async (kind) => {
     vi.useFakeTimers();
     try {
@@ -738,7 +738,7 @@ it.each(["recording", "confirmEnd"] as const)(
   },
 );
 
-it("[POP-003][REC-016] ポップアップの点は対象の会議を録音している間だけ点滅する", async () => {
+it("[POP-003] ポップアップの点は対象の会議を録音している間だけ点滅する", async () => {
   const backend = await meetingBackend();
   const [note, other] = await backend.listNotes();
   await backend.startRecording(note.id);

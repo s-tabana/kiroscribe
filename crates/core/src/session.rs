@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(super::IDLE_INTERVAL, Duration::from_millis(250));
     }
 
-    // [TRN-006][TRN-016][REC-012]
+    // [TRN-006][TRN-016][REC-030]
     #[test]
     fn recording_source_uses_the_current_clock_while_waiting() {
         use super::{spawn_recording_source, AudioFrame, RecorderSink, SourceProcessor, Speaker};

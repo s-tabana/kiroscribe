@@ -46,7 +46,7 @@ pub const EVENT_NOTE_CREATED: &str = "note-created";
 pub const EVENT_NOTE_DELETED: &str = "note-deleted";
 pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// 録音前の確認（POP-016）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
+/// 録音前の確認（POP-024）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
 pub(crate) const CONFIRM_TIMEOUT_MS: i64 = 60_000;
 
 /// いま続いている会議（開始を確定してから、終了を確定するまで）。
@@ -2890,7 +2890,7 @@ mod tests {
     /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、
     /// 時計が戻っても確認を出した時点を基準にする。
     /// 60 秒の時間切れによる取り下げは、ポップアップの閉鎖と同じく同じ会議の再確認を抑止する対象に含める。
-    // [POP-016][MTG-011][MTG-019]
+    // [POP-024][POP-029][MTG-011][MTG-019]
     #[test]
     fn pending_start_expires_at_sixty_seconds_and_suppresses_reconfirm() {
         let pending = PendingStart {
