@@ -699,7 +699,7 @@ export class Context {
  *            skip?: 飛ばす理由（文字列）。その環境では確かめられないテストに付ける }
  * fn にはテスト 1 件ぶんの道具（Context）が渡る。失敗したら、スクリーンショットとログを e2e/artifacts/ に残す。
  *
- * 仕様の ID を付けるときは、テストの名前の先頭に角かっこで書く（例: 「[NOTE-001] 起動するとメイン画面が出て…」）。
+ * 仕様の ID を付けるときは、テストの名前の先頭に角かっこで書く（例: 「[AAA-001] 起動するとメイン画面が出て…」）。
  */
 export function test(name, options, fn) {
   if (typeof options === "function") [options, fn] = [{}, options];

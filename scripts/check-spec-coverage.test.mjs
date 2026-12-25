@@ -206,6 +206,151 @@ function makeRepo(files) {
   return root;
 }
 
+/** 番号 NOTE-001〜009 の項目のある仮のリポジトリを調べ、結び付かない番号の「ファイル:行 番号」を返す */
+function unboundIn(files) {
+  const root = makeRepo({
+    "docs/spec/note.md": `# NOTE: ノート\n\n${Array.from({ length: 9 }, (_, i) => `- **NOTE-00${i + 1}** ［単体］ 保存する。`).join("\n")}\n`,
+    ...files,
+  });
+  return checkRepository({ root }).problems.flatMap((problem) => {
+    const match = /^(\S+:\d+) 番号 \[([A-Z]+-\d+)\] が、どのテストにも結び付いていません/.exec(problem);
+    return match ? [`${match[1]} ${match[2]}`] : [];
+  });
+}
+
+test("JavaScript のテストのファイルの、どのテストにも結び付かない番号を、ファイルと行を示して失敗にする", () => {
+  const found = unboundIn({
+    "src/a.test.ts": [
+      "// [NOTE-001] ファイルの説明",
+      'describe("[NOTE-002] 組の名前", () => {',
+      "  // [NOTE-003] テストの上のコメント",
+      '  it("[NOTE-003] 名前にもある", () => {',
+      '    expect(render()).toBe("[NOTE-004] 本体の期待値"); // [NOTE-005] 本体のコメント',
+      "  });",
+      '  it.each([["[NOTE-006] 表の値"]])("%s", () => {});',
+      '  // it("[NOTE-007] コメントにしたテスト", () => {});',
+      '  it.skipIf(a).each(cases)("[NOTE-008] 読み取れない形", () => {});',
+      "});",
+      'const sample = "[NOTE-009] テストの外の文字列";',
+      'const other = "[SHA-256][AAA-001] は仕様の接頭辞ではない";',
+    ].join("\n"),
+  });
+  assert.deepEqual(found, [
+    "src/a.test.ts:1 NOTE-001",
+    "src/a.test.ts:2 NOTE-002",
+    "src/a.test.ts:3 NOTE-003",
+    "src/a.test.ts:7 NOTE-006",
+    "src/a.test.ts:8 NOTE-007",
+    "src/a.test.ts:9 NOTE-008",
+    "src/a.test.ts:11 NOTE-009",
+  ]);
+});
+
+test("結び付かない番号の失敗の文は、番号をテストの名前へ移すことを示す", () => {
+  const root = makeRepo({
+    "docs/spec/note.md": "# NOTE: ノート\n\n- **NOTE-001** ［単体］ 保存する。\n",
+    "src/a.test.ts": 'describe("[NOTE-001] 組", () => {\n  it("[NOTE-001] 保存する", () => {});\n});\n',
+  });
+  const { problems } = checkRepository({ root });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /^src\/a\.test\.ts:1 番号 \[NOTE-001\] が、どのテストにも結び付いていません。番号をテストの名前/);
+  assert.match(problems[0], /describe の名前/);
+  assert.match(problems[0], /角かっこを外してください/);
+});
+
+test("結び付かない番号の失敗の文は、読み取れない書き方のときに書き換える形を示す", () => {
+  const root = makeRepo({
+    "docs/spec/note.md": "# NOTE: ノート\n\n- **NOTE-001** ［単体］ 保存する。\n",
+    "src/a.test.ts": 'it("[NOTE-001] 保存する", () => {});\nit.skipIf(a).each(cases)("[NOTE-001] 読み取れない形", () => {});\n',
+  });
+  const { problems } = checkRepository({ root });
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /番号がすでにテストの名前か直前のコメントにあるときは、検査がテストの書き方を読み取れていません/);
+  assert.ok(problems[0].includes('JavaScript は it("名前", …) か it.each(表)("名前", …) の形に書き換えてください'), problems[0]);
+  assert.match(problems[0], /Rust は、#\[test\] の付いた関数にして、番号をその直前のコメントに書いてください/);
+});
+
+test("名前の文字列に続きがあるテストは、名前より後の番号を失敗にする", () => {
+  const found = unboundIn({
+    "src/a.test.ts": [
+      'it("[NOTE-001] 保存したノートは" + "[NOTE-002] 残る", () => {',
+      '  log("[NOTE-003]");',
+      "});",
+      'it.each(cases)("%s は" /* 続き */ + "[NOTE-004] 残る", () => {});',
+      'it("[NOTE-005] コメントを挟む" /* , */ // )',
+      "  , () => {",
+      '  log("[NOTE-006]");',
+      "});",
+      'test("[NOTE-007] 本体が無い" /* 後で書く */);',
+      'it("行のコメントに区切り" // a, b)',
+      '  + "[NOTE-008]", () => {});',
+    ].join("\n"),
+  });
+  assert.deepEqual(found, [
+    "src/a.test.ts:1 NOTE-002",
+    "src/a.test.ts:2 NOTE-003",
+    "src/a.test.ts:4 NOTE-004",
+    "src/a.test.ts:11 NOTE-008",
+  ]);
+});
+
+test("本体の終わりを読めないテストは、名前より後の番号を失敗にする", () => {
+  const found = unboundIn({
+    "src/a.test.ts": [
+      "if (!s) /'/.test(s);",
+      'it("[NOTE-001] 保存する", () => {',
+      "  // 1(",
+      '  log("[NOTE-002]");',
+      "});",
+      'it.each`a`("[NOTE-003] 読み取れない形", () => {});',
+      "// 2)",
+      'it.skip("[NOTE-004] 動かさない", () => {',
+      '  log("[NOTE-005]");',
+      "});",
+    ].join("\n"),
+  });
+  assert.deepEqual(found, ["src/a.test.ts:4 NOTE-002", "src/a.test.ts:6 NOTE-003", "src/a.test.ts:9 NOTE-005"]);
+});
+
+test("番号を直前のコメントに書く言語では、直前のコメントと本体のほかの番号を失敗にする", () => {
+  const found = unboundIn({
+    "crates/a/tests/a.rs": [
+      "// [NOTE-001] 離れたコメント",
+      "",
+      "// [NOTE-002]",
+      "#[test]",
+      "fn save() {",
+      '    assert_eq!(label(), "[NOTE-003]"); // [NOTE-004]',
+      "}",
+      "// [NOTE-005] 補助の関数のコメント",
+      "fn helper() {}",
+      "#[rstest]",
+      "// [NOTE-006] 読み取れない属性",
+      "fn table() {}",
+    ].join("\n"),
+  });
+  assert.deepEqual(found, ["crates/a/tests/a.rs:1 NOTE-001", "crates/a/tests/a.rs:8 NOTE-005", "crates/a/tests/a.rs:11 NOTE-006"]);
+});
+
+test("数えないと決めている宣言の番号は、結び付かない番号にしない。ほかにテストが無ければ、テストが無い失敗になる", () => {
+  const root = makeRepo({
+    "docs/spec/note.md": "# NOTE: ノート\n\n- **NOTE-001** ［単体］ 保存する。\n- **NOTE-002** ［単体］ 消す。\n",
+    "src/a.test.ts": [
+      'it.skip("[NOTE-001] 動かさない", () => {',
+      '  log("[NOTE-001]");',
+      "});",
+      'test.todo("[NOTE-001] これから書く");',
+      'test.fixme("[NOTE-001] 直すまで動かさない", async () => {});',
+      'it.skip.each<Row>(cases)("[NOTE-001] 表", () => {});',
+      'it("[NOTE-002] 消す", () => {});',
+    ].join("\n"),
+    "crates/a/tests/a.rs": '// [NOTE-001]\n#[test]\n#[ignore = "[NOTE-001] 手で動かす"]\nfn save() {}\n',
+  });
+  const { problems } = checkRepository({ root });
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /^NOTE-001［単体］を参照するテストがありません/);
+});
+
 test("テストの置き場所で層を分ける（e2e/・src-tauri/・それ以外）。テストでないファイルと node_modules は読まない", () => {
   const root = makeRepo({
     "crates/core/src/notes.rs": "// [NOTE-001]\n#[test]\nfn core_test() {}\n",

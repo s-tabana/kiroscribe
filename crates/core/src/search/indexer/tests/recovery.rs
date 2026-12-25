@@ -50,7 +50,7 @@ fn observe(dir: &Path, indexer: &Indexer) -> ResultSet {
             .unwrap()
             .into();
     }
-    // [IDX-014] 検索順位を保ち、同順位で隣り合う結果だけ順不同で比べる。
+    // 検索順位（IDX-014）を保ち、同順位で隣り合う結果だけ順不同で比べる。
     let rank = |hit: &Hit| (hit.matched_terms, hit.named, hit.modified);
     for tied in files.chunk_by_mut(|a, b| rank(a) == rank(b)) {
         tied.sort_by(|a, b| a.path.cmp(&b.path));
@@ -94,7 +94,7 @@ fn retry(
     for _ in 0..12 {
         let reader = indexer.clone();
         let step = move |worker: &mut Worker| {
-            // [IDX-057] 索引全体を消したときだけ、固定ノートの再登録を待つ。
+            // 索引全体を消したとき（IDX-057）だけ、固定ノートの再登録を待つ。
             let reset = Plan::failed_at("folders") || Plan::failed_at("unbind");
             if check_during
                 && !(reset && (worker.suspended || worker.note_queue.iter().any(|id| id == "keep")))

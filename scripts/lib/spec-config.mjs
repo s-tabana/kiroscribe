@@ -18,6 +18,7 @@ export const SPEC_CONFIG = {
    * - within: kinds の代わりに書く、もとの区分。もとの区分のテストはあるが areas の層のテストが無い項目を、未対応の一覧に載せるときに使う
    * - label・place: メッセージに出す、テストの名前と置き場所（place は省ける）
    * - declared: true なら、この区分のテストが、自動テストの種類の無い項目を参照しているときに失敗にする
+   * - everyRun: false なら、CI が毎回は動かさないテストの区分。件数の要約で、この区分の種類だけの項目を分けて出す
    */
   testGroups: {
     test: { kinds: ["単体", "結合"], areas: ["other", "tauri"], label: "テスト", declared: true },
