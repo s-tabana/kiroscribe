@@ -108,7 +108,6 @@ fn pages_are_applied_again_only_after_the_retry_interval() {
 }
 
 /// 検索を止めているときと、ほかの書き込みを止めているときは、反映しない。
-// [IDX-035]
 #[test]
 fn pages_are_not_applied_while_search_is_suspended_or_writes_are_paused() {
     let mut applying = Applying::new();

@@ -92,7 +92,6 @@ fn the_next_periodic_read_is_scheduled_in_the_future() {
 }
 
 /// 窓口を手放すと、スレッドは終わっている。
-// [IDX-012]
 #[test]
 fn dropping_the_sync_stops_the_thread() {
     let dir = tempfile::tempdir().unwrap();

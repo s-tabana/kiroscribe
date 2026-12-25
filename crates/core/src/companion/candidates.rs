@@ -543,7 +543,7 @@ mod tests {
     }
 
     /// 外したフォルダの資料は、索引から消える前に探しても候補にしない（「中身を送らない」だったかを確かめられない）。
-    // [CMP-012][IDX-010]
+    // [CMP-012]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
         let candidates = merge(

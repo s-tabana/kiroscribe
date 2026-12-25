@@ -177,7 +177,7 @@ fn nothing_is_read_without_a_selected_profile_or_the_companion() {
     assert!(!fixture.data().join(COPY_DIR).exists());
 }
 
-// [IDX-011][IDX-023]
+// [IDX-102][IDX-023]
 #[test]
 fn pages_are_read_again_when_recording_starts_while_recording_and_on_rebuild() {
     let fixture = Fixture::new();

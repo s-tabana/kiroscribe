@@ -25,7 +25,7 @@ const row = (folder) => `xpath:${SECTION}//li[.//span[normalize-space(.)="${fold
 const noContent = (folder) => `${row(folder)}//label[span[normalize-space(.)="中身を送らない"]]/input`;
 
 test(
-  "[CMP-036][CMP-077][IDX-001][IDX-037][IDX-034][IDX-011] 相棒は初期値でオン。フォルダを足すとその場で保存して索引に入れ、作り直せる。オフにして保存すると索引を空にする",
+  "[CMP-036][CMP-077][IDX-001][IDX-037][IDX-034][IDX-011][IDX-103] 相棒は初期値でオン。フォルダを足すとその場で保存して索引に入れ、作り直せる。オフにして保存すると索引を空にする",
   async (ctx) => {
     const folder = path.join(ctx.work.dir, "共有資料");
     fs.mkdirSync(path.join(folder, "経理"), { recursive: true });

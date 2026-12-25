@@ -490,7 +490,6 @@ mod tests {
         assert!(search(&index, &["新しい"], &[profile]).is_empty());
     }
 
-    // [IDX-012]
     #[test]
     fn version_five_index_gains_the_page_table_and_keeps_documents() {
         let dir = tempfile::tempdir().unwrap();
@@ -520,7 +519,6 @@ mod tests {
     }
 
     /// 前の版（版 5）は、版 6 の索引を開くと、ページの表を残したまま版を 5 に戻す。
-    // [IDX-012]
     #[test]
     fn version_five_index_with_a_leftover_page_table_is_migrated() {
         let dir = tempfile::tempdir().unwrap();

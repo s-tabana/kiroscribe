@@ -1487,7 +1487,7 @@ mod tests {
     }
 
     /// クラウドにだけあるかが変わったら、更新日時と大きさが同じでも、目印が変わる（読み直す）。
-    // [IDX-060][IDX-009]
+    // [IDX-060]
     #[test]
     fn stamp_includes_whether_the_file_is_online_only() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -1651,7 +1651,7 @@ mod tests {
             .unwrap()
     }
 
-    // [IDX-011][IDX-017]
+    // [IDX-101][IDX-017]
     #[test]
     fn substring_index_tracks_updates_and_removals_after_clearing() {
         for clear_all in [false, true] {
@@ -1923,7 +1923,7 @@ mod tests {
         );
     }
 
-    // [IDX-042][IDX-035]
+    // [IDX-042]
     #[test]
     fn folder_update_counts_only_bound_and_included_files() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -2016,7 +2016,7 @@ mod tests {
     }
 
     /// 過去のノートも、資料と同じく、消去待ちの索引と、ファイルを消す前に開いた検索用の接続からは探さない。
-    // [IDX-017][IDX-028]
+    // [IDX-017][IDX-118]
     #[test]
     fn notes_are_not_searched_from_a_suspended_or_removed_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -2070,7 +2070,7 @@ mod tests {
 
     /// 索引のファイルを消す前に開いた接続は、消したファイルの中身を読み続けられても、検索に使わない
     /// （同じパスで作り直した索引の中身は、開き直した接続で検索する）。
-    // [IDX-028]
+    // [IDX-118]
     #[test]
     fn connections_opened_before_the_files_were_removed_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
@@ -2127,7 +2127,7 @@ mod tests {
         );
     }
 
-    // [IDX-012][DAT-001]
+    // [IDX-108][DAT-001]
     #[test]
     fn broken_index_file_is_recreated() {
         let dir = tempfile::tempdir().unwrap();
@@ -2188,7 +2188,7 @@ mod tests {
         assert_eq!(busy, 0);
     }
 
-    // [IDX-011][IDX-028]
+    // [IDX-101][IDX-116]
     #[test]
     fn clearing_leaves_no_contents_in_the_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -2237,7 +2237,7 @@ mod tests {
         remove_index_files(&path).unwrap();
     }
 
-    // [IDX-010]
+    // [IDX-099]
     #[test]
     fn removing_or_rebinding_a_folder_leaves_no_contents_from_that_folder() {
         for (rebind, files, merge) in [
@@ -2305,7 +2305,7 @@ mod tests {
         }
     }
 
-    // [IDX-009][IDX-010]
+    // [IDX-100]
     #[test]
     fn removing_multiple_paths_leaves_no_contents_from_those_files() {
         for (body_size, merge) in [(20_000, false), (150_000, true)] {
@@ -2396,7 +2396,6 @@ mod tests {
         assert_docs_secure_delete(&index);
     }
 
-    // [IDX-009]
     #[test]
     fn failed_bulk_path_removal_restores_rows_and_secure_delete() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -2424,7 +2423,7 @@ mod tests {
         assert_docs_secure_delete(&index);
     }
 
-    // [IDX-009][IDX-017]
+    // [IDX-017]
     #[test]
     fn deleting_one_document_or_note_erases_its_terms() {
         let dir = tempfile::tempdir().unwrap();
@@ -2585,7 +2584,7 @@ mod tests {
     }
 
     /// 書き込めず移行できない場合は索引を残し、書けるようになったら資料を残したまま移行する。
-    // [IDX-009][IDX-010]
+    // [IDX-108]
     #[cfg(unix)]
     #[test]
     fn failed_migration_keeps_the_old_index() {
@@ -2618,7 +2617,7 @@ mod tests {
     }
 
     /// 版 5 の索引の移行が最後の手順で失敗したら、版 5 のまま表と資料の行を残し、原因を除いて開き直すと版 6 に移る。
-    // [IDX-009][IDX-012]
+    // [IDX-108]
     #[test]
     fn a_version_five_index_whose_last_migration_step_fails_is_kept_and_migrated_later() {
         let dir = tempfile::tempdir().unwrap();
@@ -2680,9 +2679,38 @@ mod tests {
         );
     }
 
+    /// 索引は、ノートのデータベースとは別の `search-index.db` に保存する。壊れた索引を作り直しても、ノートは残る。
+    // [IDX-012][IDX-108]
+    #[test]
+    fn a_broken_index_does_not_affect_the_notes_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("kiroscribe.db");
+        let note = crate::db::Database::open(&db_path)
+            .unwrap()
+            .create_note()
+            .unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        assert_eq!(path.file_name().unwrap(), "search-index.db");
+        SearchIndex::open(&path)
+            .unwrap()
+            .upsert(
+                Path::new("/a"),
+                &entry("/a/1.txt", 1),
+                &content(None, "経費"),
+            )
+            .unwrap();
+        assert!(path.exists());
+
+        remove_index_files(&path).unwrap();
+        std::fs::write(&path, vec![0x42u8; 8192]).unwrap();
+        assert_eq!(SearchIndex::open(&path).unwrap().count().unwrap(), 0);
+        let db = crate::db::Database::open(&db_path).unwrap();
+        assert_eq!(db.get_note(&note.id).unwrap().id, note.id);
+    }
+
     /// ほかの接続が書き込みのロックを持ち続けて開けない索引は、壊れているとみなさず、ファイルを残してエラーにする。
     /// ロックが外れたら、中身を残したまま開ける。
-    // [IDX-012]
+    // [IDX-108]
     #[test]
     fn a_locked_index_is_kept_and_opened_after_the_lock_is_released() {
         let dir = tempfile::tempdir().unwrap();
@@ -2715,7 +2743,7 @@ mod tests {
     }
 
     /// SQLite のファイルでない（壊れた）索引は、消して作り直す。
-    // [IDX-009]
+    // [IDX-108]
     #[test]
     fn corrupt_index_is_recreated() {
         let dir = tempfile::tempdir().unwrap();
@@ -2857,7 +2885,6 @@ mod tests {
     }
 
     /// 版 3（ノートの表がない）の索引は、資料とフォルダの記録を残したまま、ノートの表を足す。
-    // [IDX-009][IDX-010][IDX-012]
     #[test]
     fn version_three_index_keeps_documents_and_bindings() {
         let dir = tempfile::tempdir().unwrap();
@@ -2912,7 +2939,7 @@ mod tests {
         assert_eq!(SearchIndex::open(&path).unwrap().count().unwrap(), 0);
     }
 
-    // [IDX-009][IDX-010][IDX-016]
+    // [IDX-016]
     #[test]
     fn version_four_index_builds_substring_indexes_from_saved_rows() {
         let dir = tempfile::tempdir().unwrap();

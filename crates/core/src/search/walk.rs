@@ -1387,7 +1387,7 @@ mod tests {
         assert_eq!(names(&walked, root), ["見える.txt"]);
     }
 
-    // [IDX-009]
+    // [IDX-094]
     #[cfg(windows)]
     #[test]
     fn watched_path_checks_the_names_of_parent_directories() {
@@ -1554,7 +1554,7 @@ mod tests {
         ));
     }
 
-    // [IDX-010]
+    // [IDX-092]
     #[cfg(unix)]
     #[test]
     fn folders_that_cannot_be_read_are_reported() {
@@ -1764,7 +1764,7 @@ mod tests {
 
     /// 足したときの実体は、同じフォルダと、同じ場所で作り直したフォルダを認め、別の場所のフォルダは認めない。
     /// 設定に保存しても損なわない（大きな識別子も、実際の場所も）。
-    // [IDX-050][IDX-010]
+    // [IDX-050][IDX-097]
     #[test]
     fn the_registered_place_admits_only_the_same_folder_or_one_recreated_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -1827,7 +1827,7 @@ mod tests {
         touch(&other.join("a.txt"));
         assert!(!place.admits(&Root::open(&other).unwrap()));
 
-        // 同じ場所で作り直したフォルダは認める（IDX-010）
+        // 同じ場所で作り直したフォルダは認める（IDX-097）
         std::fs::rename(&root, dir.path().join("退避")).unwrap();
         touch(&root.join("a.txt"));
         let recreated = Root::open(&root).unwrap();
@@ -2033,7 +2033,6 @@ mod tests {
         );
     }
 
-    // [IDX-010]
     #[test]
     fn missing_folder_is_an_error() {
         let dir = tempfile::tempdir().unwrap();

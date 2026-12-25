@@ -159,7 +159,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).queryByRole("list")).not.toBeInTheDocument();
   });
 
-  it("[IDX-008][IDX-003][IDX-010][IDX-054] 索引の状態と、一部だけ入れたフォルダ・見つからないフォルダ・確認が必要なフォルダを表示する", async () => {
+  it("[IDX-088][IDX-003][IDX-095][IDX-054] 索引の状態と、一部だけ入れたフォルダ・見つからないフォルダ・確認が必要なフォルダを表示する", async () => {
     const { backend } = setup();
     const area = await section();
     const folder = { noContent: false, missing: false, truncated: false, unconfirmed: false };
@@ -188,7 +188,7 @@ describe("会議の相棒の設定", () => {
     expect(await within(area).findByText("索引に入っています: 5,000 件（11:20 に更新）")).toBeInTheDocument();
   });
 
-  it("[IDX-008] 開いた直後、待ち受けの登録が済むまでに届いた知らせも、登録が済んでから読み直して表示する", async () => {
+  it("[IDX-089] 開いた直後、待ち受けの登録が済むまでに届いた知らせも、登録が済んでから読み直して表示する", async () => {
     const backend = createMemoryBackend({ settings: { companion: true } });
     const subscribe = backend.onSearchIndexStatus.bind(backend);
     let ready = () => undefined as void;
@@ -216,7 +216,7 @@ describe("会議の相棒の設定", () => {
     expect(await within(area).findByText("索引に入っています: 3 件")).toBeInTheDocument();
   });
 
-  it("[IDX-008] 索引の状態の文", () => {
+  it("[IDX-088] 索引の状態の文", () => {
     const base = { done: 0, total: 0, files: 0, updatedAt: null, folders: [], browser: [], revision: 0 };
     expect(indexStatusText({ ...base, state: "building", done: 1234, total: 5000 })).toBe("索引を作っています（1,234 / 5,000 件）");
     expect(indexStatusText({ ...base, state: "ready", files: 5000, updatedAt: new Date(2026, 0, 1, 9, 5).getTime() })).toBe(
@@ -226,7 +226,7 @@ describe("会議の相棒の設定", () => {
     expect(indexStatusText({ ...base, state: "erasing" })).toBe("会議の相棒をオフにしたため、索引の中身を消しています");
   });
 
-  it("[IDX-011][IDX-028] 「索引を作り直す」は相棒がオンのときだけ押せる。オフにして保存すると、索引を空にする", async () => {
+  it("[IDX-011][IDX-103][IDX-028] 「索引を作り直す」は相棒がオンのときだけ押せる。オフにして保存すると、索引を空にする", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
@@ -245,7 +245,7 @@ describe("会議の相棒の設定", () => {
     await expect(backend.rebuildSearchIndex()).rejects.toBe("会議の相棒がオフのときは、索引を作り直せません");
   });
 
-  it("[IDX-008] 相棒をオンにした通知が完了の後に届いても、作成中の表示に戻らない", async () => {
+  it("[IDX-089] 相棒をオンにした通知が完了の後に届いても、作成中の表示に戻らない", async () => {
     const user = userEvent.setup();
     const { backend } = setup({ companion: false });
     const area = await section();
@@ -258,7 +258,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText("索引に入っています: 3 件")).toBeInTheDocument();
   });
 
-  it("[IDX-008] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {
+  it("[IDX-089] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {
     const { backend } = setup();
     const area = await section();
     // 作り直しの戻り値（作っている途中）が届く前に、作り終えた知らせが届く

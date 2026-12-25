@@ -435,7 +435,7 @@ fn hold_note_search(indexer: &Indexer, terms: &[String]) -> (mpsc::Sender<()>, J
     (release_search, search)
 }
 
-// [IDX-008]
+// [IDX-089]
 #[test]
 fn enabling_companion_notifies_the_index_status_at_acceptance() {
     let h = Harness::without_keys();
@@ -468,7 +468,7 @@ fn enabling_companion_notifies_the_index_status_at_acceptance() {
     }
 }
 
-// [CMP-078][IDX-008]
+// [CMP-078][IDX-087]
 #[test]
 fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_order() {
     const TEXT: &str = "索引の検索中に届いた発言です。";
@@ -1433,7 +1433,7 @@ fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_
 
 /// 「設定を保存」でプロファイルを選んだ時点・録音を始めた時点・「索引を作り直す」で読み直し、オフにすると探さない。
 /// ブックマークは、作業フォルダの中の架空のプロファイルから読む。
-// [IDX-023][IDX-080][IDX-030]
+// [IDX-023][IDX-080][IDX-030][IDX-102]
 #[test]
 fn saving_recording_and_rebuilding_read_the_selected_browser_profile() {
     let h = Harness::new();

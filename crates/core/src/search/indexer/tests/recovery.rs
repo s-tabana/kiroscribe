@@ -452,7 +452,7 @@ fn elapsed(name: &str, started: Instant) {
     .unwrap();
 }
 
-// [IDX-008][IDX-009][IDX-010][IDX-011][IDX-017][IDX-035]
+// [IDX-088][IDX-017][IDX-035]
 #[test]
 fn recovery_after_each_failure() {
     use Operation::*;
@@ -692,7 +692,7 @@ fn search_before_rescan_retry() {
     }
 }
 
-// [IDX-008] 取り外しで実際に行を削除したときだけ更新時刻が進む。
+// [IDX-088] 取り外しで実際に行を削除したときだけ更新時刻が進む。
 #[test]
 fn removal_time_tracks_deleted_rows() {
     for fault in [Fault::Locked, Fault::Full, Fault::ReadOnly] {
@@ -829,7 +829,7 @@ fn rescan_cancels_retry_for_a_deleted_addition() {
     assert_eq!(reader.status().files, 1);
 }
 
-// [IDX-003][IDX-035] 一覧の読み取りに失敗しても、削除済みの資料は上限に数えない。
+// [IDX-003] 一覧の読み取りに失敗しても、削除済みの資料は上限に数えない。
 #[test]
 fn file_limit_after_failed_listing() {
     for retry_write in [false, true] {
