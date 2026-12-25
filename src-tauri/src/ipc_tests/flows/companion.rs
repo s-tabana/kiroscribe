@@ -102,7 +102,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-075][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012][CMP-058]
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-075][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-012][LOG-069][LOG-074][LOG-079][CMP-058]
 #[test]
 fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let h = Harness::new();
@@ -228,7 +228,7 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     }
 }
 
-// [CMP-001][CMP-002][CMP-038][SET-005][CMP-076]
+// [CMP-001][CMP-002][CMP-038][SET-005][LOG-074][CMP-076]
 #[test]
 fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_change() {
     let h = Harness::without_keys();
@@ -526,7 +526,7 @@ fn companion_settings_keep_transcripts_flowing_and_update_the_index_in_save_orde
     );
 }
 
-// [TRY-022][SET-002]
+// [TRY-022]
 #[test]
 fn tray_click_during_search_wait_is_saved_before_quit() {
     use crate::background::{on_tray_menu, prepare_quit};
@@ -649,7 +649,7 @@ fn companion_ignores_candidate_utterances_that_arrive_while_finishing() {
     assert!(h.claude_requests().is_empty());
 }
 
-// [CMP-017][CMP-018][LOG-012]
+// [CMP-017][CMP-018][LOG-012][LOG-074][LOG-079]
 #[test]
 fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion() {
     let h = Harness::new();
@@ -717,6 +717,10 @@ fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion
             failure["fields"],
             json!({ "op": op, "kind": "api", "status": status })
         );
+        assert!(h
+            .debug_log_events("companion.stopped")
+            .iter()
+            .any(|line| line["fields"]["reason"] == "authError"));
         assert_eq!(selections(&h), usize::from(status == 403));
         assert!(!h.debug_log_text().contains("記録しない応答本文"));
     }
@@ -780,7 +784,7 @@ fn companion_bounds_concurrent_searches_and_counts_time_spent_waiting() {
     assert_eq!(view(&h, &note)["results"], json!([]));
 }
 
-// [CMP-008][CMP-010][CMP-060]
+// [CMP-008][CMP-010][LOG-074][CMP-060]
 #[test]
 fn companion_stops_new_calls_after_the_hundredth_judgement() {
     let h = Harness::new();
@@ -932,7 +936,7 @@ fn opening_the_main_window_from_the_companion_keeps_the_popup_and_the_companion_
     h.ok("stop_recording", json!({}));
 }
 
-// [CMP-046][CMP-094][CMP-095][CMP-052][CMP-098][CMP-053][LOG-009][LOG-012]
+// [CMP-046][CMP-094][CMP-095][CMP-052][CMP-098][CMP-053][LOG-075][LOG-076][LOG-079]
 #[test]
 fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_without_content() {
     let h = Harness::new();
@@ -1106,7 +1110,7 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     }
 }
 
-// [CMP-046][LOG-012]
+// [CMP-046][LOG-075]
 #[test]
 fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     let h = Harness::new();
@@ -1156,7 +1160,7 @@ fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     );
 }
 
-// [CMP-046][CMP-052][LOG-012][REC-032]
+// [CMP-046][CMP-052][LOG-075][REC-032]
 #[test]
 fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error(
 ) {
@@ -1305,7 +1309,7 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     );
 }
 
-// [CMP-010][CMP-060][CMP-083][CMP-092][LOG-012]
+// [CMP-010][CMP-060][CMP-083][CMP-092][LOG-075]
 #[test]
 fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_searches() {
     let h = Harness::new();
@@ -1698,6 +1702,37 @@ fn a_bookmarked_page_is_found_and_opened_only_while_it_is_indexed() {
     let opened = std::fs::read_to_string(h.fixture.file("opened-urls.log")).unwrap();
     assert_eq!(opened.trim(), URL, "索引にないページは開かない");
     assert_eq!(view(&h, &note)["results"][0]["location"], URL);
+}
+
+/// 一覧の取得を待っている間も、議事録・AI チャット・相棒の判定は進む。
+// [SET-065]
+#[test]
+fn ai_work_does_not_wait_for_a_pending_model_list() {
+    let h = Harness::new();
+    let note = h.note("一覧の取得中の AI", "- メモ");
+    h.record_until_transcribed(&note);
+    *h.fixture.api.models_delay.lock().unwrap() = Duration::from_secs(12);
+    let pending = h.spawn("refresh_model_list", json!({ "provider": "anthropic" }));
+    wait_until("一覧の要求", || {
+        (!h.requests("/anthropic/v1/models").is_empty()).then_some(())
+    });
+
+    let before = judgements(&h);
+    utter(&h, Speaker::Them, REQUEST);
+    wait_until("相棒の判定のリクエスト", || {
+        (judgements(&h) > before).then_some(())
+    });
+    h.ok("stop_recording", json!({}));
+    h.ok("enhance_note", json!({ "noteId": note }));
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": "決まったことは？" }),
+    );
+    assert!(
+        !pending.is_finished(),
+        "一覧の取得を待たずに AI の処理が終わる"
+    );
+    pending.join().unwrap().unwrap();
 }
 
 /// 一覧にあるモデルの項目に合わせて、相棒の要求を送る。

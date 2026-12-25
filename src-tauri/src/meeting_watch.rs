@@ -1958,7 +1958,7 @@ mod tests {
     /// マイクの使用状況の記録（開けたか、会議アプリに見える記録の Stop の値と経過秒、名前の分類、置き場所の区分）、
     /// 開始の確定を待ち始めてからのミリ秒。窓やタブの題は入れない。
     /// 利用者の名前を含むフルパスは入れない。
-    // [LOG-005][LOG-010]
+    // [LOG-025][LOG-027][LOG-028][LOG-029][LOG-030][LOG-031]
     #[test]
     fn check_fields_tell_why_without_window_titles() {
         let observation = observation();
@@ -2014,7 +2014,7 @@ mod tests {
     }
 
     /// 開始の確定を待っている間は、待ち始めてからのミリ秒を書く。
-    // [LOG-005]
+    // [LOG-028]
     #[test]
     fn confirming_time_is_logged() {
         let meeting = Observation {
@@ -2053,7 +2053,7 @@ mod tests {
 
     /// 判定の様子は、変わったときと、変わらなくても 60 秒（詳しい記録のときは 15 秒）ごとに書く。
     /// 調べるたびに変わる値（経過秒）だけが変わっても、書き直さない。
-    // [LOG-005][LOG-010]
+    // [LOG-005][LOG-032][LOG-042]
     #[test]
     fn check_log_writes_on_change_and_at_a_heartbeat() {
         let observation = observation();
@@ -2128,7 +2128,7 @@ mod tests {
 
     /// 会議アプリに見える記録が多くても、ログのファイルに書いた行には、判定・理由・段階と、
     /// 記録を開けたか・記録の件数と、記録の名前と時刻が残る。
-    // [LOG-005][LOG-009]
+    // [LOG-030]
     #[test]
     fn a_check_with_many_entries_keeps_the_verdict_in_the_log_file() {
         use kiroscribe_core::debug_log::DebugLog;
@@ -2229,7 +2229,7 @@ mod tests {
 
     /// 差し替えた ConsentStore と録音中のプロセスは、meeting.check に出る。
     /// 判定は変えない。許可とセッションが同じあいだは、行を足さない。
-    // [LOG-005]
+    // [LOG-036][LOG-037]
     #[test]
     fn substituted_mic_usage_is_logged_without_changing_the_verdict() {
         use kiroscribe_core::mic_store::{
@@ -2334,10 +2334,148 @@ mod tests {
         );
     }
 
+    /// 読めなかった回と読み残した回は、直前に読み切れた結果で判定し、
+    /// `captureSessions` にはその回に読んだ結果を書く。
+    // [LOG-039]
+    #[test]
+    fn a_held_verdict_still_logs_the_current_capture_read() {
+        use kiroscribe_core::meetings::{CaptureSignal, CaptureSnap};
+        use kiroscribe_core::mic_store::{capture_report, capture_unavailable, CaptureSample};
+
+        fn observed(signal: CaptureSignal) -> Observation {
+            Observation {
+                capture: Some(signal),
+                ..Observation::default()
+            }
+        }
+        fn check<'a>(
+            observation: &'a Observation,
+            tracker: &'a MeetingTracker,
+            capture: &'a CaptureReport,
+        ) -> Check<'a> {
+            Check {
+                observation,
+                store: None,
+                own_exe: None,
+                tracker,
+                verbose: false,
+                consent: None,
+                capture: Some(capture),
+                changed: &[],
+                changed_total: 0,
+            }
+        }
+
+        let complete = observed(CaptureSignal {
+            opened: true,
+            complete: true,
+            sessions: vec![CaptureSnap {
+                name: "discord.exe".into(),
+                state: "active".into(),
+            }],
+        });
+        let complete_report = capture_report(
+            &[CaptureSample {
+                process: "Discord.exe".into(),
+                pid: Some(9),
+                state: 1,
+            }],
+            false,
+            false,
+        );
+        let failed = (
+            observed(CaptureSignal::failed()),
+            capture_unavailable("com"),
+        );
+        let incomplete = (
+            observed(CaptureSignal {
+                opened: true,
+                complete: false,
+                sessions: Vec::new(),
+            }),
+            capture_report(&[], false, true),
+        );
+
+        for (observation, report) in [failed, incomplete] {
+            let mut tracker = MeetingTracker::default();
+            tracker.observe(&complete, None, 0);
+            tracker.observe(&complete, None, 4_000);
+            let mut log = CheckLog::default();
+            let first = log
+                .next_value(&check(&complete, &tracker, &complete_report), 4_000)
+                .expect("最初は書く");
+            assert_eq!(
+                (&first["verdict"], &first["app"]),
+                (&json!("captureSession"), &json!("discord"))
+            );
+
+            tracker.observe(&observation, None, 6_000);
+            let line = log
+                .next_value(&check(&observation, &tracker, &report), 6_000)
+                .expect("読んだ結果が変わったら書く");
+            assert_eq!(
+                (&line["verdict"], &line["app"]),
+                (&first["verdict"], &first["app"])
+            );
+            assert_eq!(
+                line["captureSessions"],
+                serde_json::to_value(&report).unwrap()
+            );
+            assert_ne!(line["captureSessions"], first["captureSessions"]);
+        }
+    }
+
+    /// マイクの許可の値が変わったときは、次の定期の行を待たずに書く。判定は変わらない。
+    // [LOG-036]
+    #[test]
+    fn a_changed_microphone_consent_is_logged_when_it_happens() {
+        use kiroscribe_core::mic_store::{ConsentToken, MicConsent};
+
+        let observation = observation();
+        let tracker = MeetingTracker::default();
+        let allowed = MicConsent {
+            hkcu: ConsentToken::Allow,
+            hkcu_non_packaged: ConsentToken::Allow,
+            hklm: ConsentToken::Allow,
+            hklm_non_packaged: ConsentToken::Allow,
+        };
+        let denied = MicConsent {
+            hkcu: ConsentToken::Deny,
+            hkcu_non_packaged: ConsentToken::Allow,
+            hklm: ConsentToken::Allow,
+            hklm_non_packaged: ConsentToken::Allow,
+        };
+        let check = Check {
+            observation: &observation,
+            store: None,
+            own_exe: None,
+            tracker: &tracker,
+            verbose: false,
+            consent: Some(&allowed),
+            capture: None,
+            changed: &[],
+            changed_total: 0,
+        };
+        let mut log = CheckLog::default();
+        let first = log.next_value(&check, 0).expect("最初は書く");
+        assert!(log.next_value(&check, 2_000).is_none());
+        let revoked = Check {
+            consent: Some(&denied),
+            ..check
+        };
+        let line = log
+            .next_value(&revoked, 4_000)
+            .expect("許可の値が変わったら書く");
+        assert_eq!(line["changed"], true);
+        assert_ne!(line["micConsent"], first["micConsent"]);
+        assert_eq!(line["verdict"], first["verdict"]);
+        assert!(log.next_value(&revoked, 6_000).is_none());
+    }
+
     /// 会議アプリに見えない記録の Start・Stop が、件数を変えずに再び変わったとき、
     /// その時点で行を書く。同じ値のあいだは、次の定期の行まで行を足さない。
     /// 会議の検出の判定は変えない。
-    // [LOG-005][LOG-009]
+    // [LOG-034][LOG-043]
     #[test]
     fn a_later_non_meeting_mic_change_is_logged_when_it_happens() {
         use kiroscribe_core::mic_store::{MicChanges, MicEntry};
@@ -2445,6 +2583,19 @@ mod tests {
             .is_none(),
             "同じ値のあいだは行を足さない"
         );
+
+        // Start だけ、Stop だけが変わったときも書く
+        for (at_ms, store) in [(13_000, voice_store(60, 0)), (15_000, voice_store(60, 70))] {
+            changes.observe(&store);
+            let (total, changed) = changes.changed_entries(&store);
+            let line = log
+                .next_value(
+                    &check(&observation, &tracker, &store, &changed, total),
+                    at_ms,
+                )
+                .expect("片方の値の変化も、その時点で書く");
+            assert_eq!(line["changed"], true);
+        }
     }
 
     fn local_millis(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
@@ -2457,7 +2608,7 @@ mod tests {
 
     /// 一覧は、起動の最初・日付の変わり目・詳しい記録の開始・中身の変化のときだけ書く。
     /// 経過秒だけが進んでも書かない。判定の欄は、一覧の有無で変わらない。
-    // [LOG-005][LOG-010]
+    // [LOG-031][LOG-032][LOG-033]
     #[test]
     fn the_mic_list_is_written_only_when_it_is_needed() {
         fn check<'a>(
@@ -2487,6 +2638,19 @@ mod tests {
             .next_value(&check(false, &store, &observation, &tracker), evening)
             .expect("起動の最初");
         assert!(first["micStore"]["entries"].is_array());
+        let entry = &first["micStore"]["entries"][0];
+        assert_eq!(
+            (&entry["name"], &entry["nameKind"], &entry["location"]),
+            (&json!("slack.exe"), &json!("exe"), &json!("AppDataLocal"))
+        );
+        assert_eq!(
+            (&entry["app"], &entry["inUse"]),
+            (&json!("slackHuddle"), &json!(false))
+        );
+        assert_eq!(
+            (&entry["start"], &entry["stop"]),
+            (&json!("134402000000000000"), &json!("134402100000000000"))
+        );
         assert_eq!(first["changed"], true);
         assert!(
             log.next_value(
@@ -2570,7 +2734,6 @@ mod tests {
     }
 
     /// 一覧を省いても、会議の判定とその記録は変わらない。
-    // [LOG-005]
     #[test]
     fn omitting_the_mic_list_does_not_change_the_meeting_verdict() {
         let observation = observation();
@@ -2610,7 +2773,7 @@ mod tests {
     }
 
     /// 一覧を除いた 1 行は、一覧を入れた行より小さく、2 KiB を超えない。
-    // [LOG-005]
+    // [LOG-030][LOG-032]
     #[test]
     fn a_line_without_the_mic_list_stays_small() {
         use kiroscribe_core::browser_signals::{
@@ -2750,7 +2913,7 @@ mod tests {
 
     /// ブラウザの会議のあいだ、拡張機能の通知の時刻だけが進んでも、変化の行は続かない。
     /// 通知の時刻は行には残る。ホストが変わったときは、その時点で書く。
-    // [LOG-005]
+    // [LOG-026][LOG-042]
     #[test]
     fn a_browser_notification_time_does_not_keep_writing_changed_lines() {
         use kiroscribe_core::browser_signals::{
@@ -3068,7 +3231,7 @@ mod tests {
         assert!(sup.suppressed_reason(app).is_some());
     }
 
-    // [LOG-005][LOG-010]
+    // [LOG-005]
     #[test]
     fn rollback_preserves_the_log_interval() {
         let observation = observation();

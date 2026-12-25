@@ -118,7 +118,7 @@ fn minutes_are_saved_without_the_title_line() {
 }
 
 /// 同じノートの議事録は同時に 1 つだけ。中止すると止まり、何も保存しない。
-// [MIN-005][MIN-022][MIN-008]
+// [MIN-005][MIN-022][MIN-008][LOG-057]
 #[test]
 fn minutes_run_one_at_a_time_and_can_be_cancelled() {
     let h = Harness::new();
@@ -165,6 +165,11 @@ fn minutes_run_one_at_a_time_and_can_be_cancelled() {
         h.ok("get_note", json!({ "id": note }))["enhancedNotes"],
         Value::Null
     );
+    let cancelled = h.debug_log_events("ai.cancelled");
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0]["fields"]["kind"], "enhance");
+    assert_eq!(cancelled[0]["fields"]["noteId"], note.as_str());
+    assert!(cancelled[0]["fields"]["ms"].is_number(), "{cancelled:?}");
     // ほかの作成は、中止されずに終わる
     assert_eq!(elsewhere.join().unwrap().unwrap()["enhancedNotes"], "本文");
     assert_eq!(chat.join().unwrap().unwrap()["role"], "assistant");

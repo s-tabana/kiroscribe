@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CUSTOM_URL_MAX_LEN, customBaseUrlOrigin, normalizeCustomBaseUrl } from "./transcription";
 
 describe("transcription URL の検証と正規化", () => {
-  it("[SET-021][SEC-005] 有効な接続先 URL を正規化し、オリジンを取り出せる", () => {
+  it("[SET-056][SEC-005] 有効な接続先 URL を正規化し、オリジンを取り出せる", () => {
     // Rust 側（crates/core/src/settings.rs の custom_base_url_validation_and_normalization）と同じ入力と期待値
     const validCases: ReadonlyArray<readonly [string, string, string]> = [
       ["https://api.example.com/v1", "https://api.example.com/v1", "https://api.example.com"],
@@ -34,7 +34,7 @@ describe("transcription URL の検証と正規化", () => {
     }
   });
 
-  it("[SET-021][SEC-005] 不正な接続先 URL を拒否する", () => {
+  it("[SET-056][SEC-005] 不正な接続先 URL を拒否する", () => {
     const tooLong = `https://api.example.com/${"a".repeat(CUSTOM_URL_MAX_LEN)}`;
     // Rust 側（crates/core/src/settings.rs の custom_base_url_validation_and_normalization）と同じ入力一覧
     const invalidCases = [

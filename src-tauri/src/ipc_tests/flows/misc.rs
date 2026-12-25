@@ -96,7 +96,7 @@ fn markdown_is_saved_as_utf8_only_to_markdown_or_text_files() {
 }
 
 /// 既定のブラウザで開くのは https:// の URL だけ。コマンドの失敗は、1 つの文字列で画面に渡る。
-// [SEC-008][IPC-006]
+// [SEC-008][KEY-013][IPC-006]
 #[test]
 fn only_https_links_are_opened_in_the_browser() {
     let h = Harness::new();
@@ -261,7 +261,7 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
 
 /// 自動録音の保存値が変わったときと、トレイで保存したときに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
 /// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
-// [IPC-002][IPC-005]
+// [IPC-012][IPC-013][IPC-002][IPC-005]
 #[test]
 fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
     let h = Harness::new();
@@ -326,6 +326,91 @@ fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() 
         json!({ "settings": h.settings(), "autoRecordChanged": true }),
     );
     assert_eq!(saved["autoRecordRevision"], 2);
+}
+
+/// 提供を終える文字起こしのモデルが保存されている設定。
+const RETIRED_MODEL: &str = r#"{"transcriptionModel":"whisper-1"}"#;
+
+/// 設定画面、録音の開始、議事録と AI チャットの開始は、対象の文字起こしのモデルを移して保存する同じ読み込みを使う。
+// [SET-032]
+#[test]
+fn every_entry_moves_a_retired_transcription_model() {
+    let h = Harness::new();
+    let note = h.note("モデルを移す入口", "- メモ");
+    let retire = || h.state().db().set_value("app", RETIRED_MODEL).unwrap();
+    let assert_moved = |entry: &str| {
+        let stored = h.settings_value("app").unwrap();
+        assert!(
+            stored.contains("gpt-transcribe") && !stored.contains("whisper-1"),
+            "{entry}: {stored}"
+        );
+    };
+
+    retire();
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionModel"],
+        "gpt-transcribe"
+    );
+    assert_moved("設定画面");
+
+    retire();
+    h.record_until_transcribed(&note);
+    assert_moved("録音の開始");
+    h.ok("stop_recording", json!({}));
+
+    retire();
+    h.ok("enhance_note", json!({ "noteId": note }));
+    assert_moved("議事録の開始");
+
+    retire();
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": "決まったことは？" }),
+    );
+    assert_moved("AI チャットの開始");
+}
+
+/// 移す書き込みに失敗しても、設定画面・録音・議事録の入口は止まらず、gpt-transcribe として続ける。
+// [SET-032][SET-028]
+#[test]
+fn a_failed_move_does_not_stop_the_entries() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retired-model.db");
+    let note = {
+        let writable = kiroscribe_core::Database::open(&path).unwrap();
+        let note = writable.create_note().unwrap();
+        let patch = kiroscribe_core::notes::NotePatch {
+            user_notes: Some("- メモ".into()),
+            ..Default::default()
+        };
+        writable.update_note(&note.id, &patch).unwrap();
+        writable.set_value("app", RETIRED_MODEL).unwrap();
+        note.id
+    };
+    // 書き込みだけが失敗するデータベースにする
+    *h.state().db() = kiroscribe_core::Database::open_read_only(&path).unwrap();
+
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionModel"],
+        "gpt-transcribe"
+    );
+    assert!(!h.debug_log_events("settings.migration_failed").is_empty());
+
+    assert_eq!(
+        h.ok("start_recording", json!({ "noteId": note }))["state"],
+        "recording"
+    );
+    let sent = wait_until("文字起こしのリクエスト", || {
+        h.transcriptions().into_iter().next()
+    });
+    assert!(String::from_utf8_lossy(&sent.body).contains("gpt-transcribe"));
+    h.ok("stop_recording", json!({}));
+
+    // 議事録は、作った後の保存だけが失敗する
+    let _ = h.call("enhance_note", json!({ "noteId": note }));
+    assert_eq!(h.claude_requests().len(), 1);
+    assert_eq!(h.settings_value("app").as_deref(), Some(RETIRED_MODEL));
 }
 
 /// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
@@ -712,7 +797,7 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     );
 }
 
-// [TRY-023][LOG-009]
+// [TRY-023][LOG-059]
 #[test]
 fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     let h = Harness::new();
@@ -773,7 +858,7 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     );
 }
 
-// [IPC-005]
+// [IPC-013][IPC-005]
 #[test]
 fn a_tray_save_of_the_stored_value_advances_the_revision() {
     let h = Harness::new();

@@ -286,7 +286,7 @@ fn a_recording_started_during_the_download_stops_the_install() {
 
 /// 自動インストールの設定: オフなら知らせるだけ。オンにすると、すぐダウンロードして署名を確かめておく。
 /// オフに戻すと、ダウンロード済みのファイルを捨てて、知らせるだけに戻る。
-// [UPD-020][UPD-021][UPD-022][UPD-051][UPD-026][UPD-055][IPC-008]
+// [UPD-020][UPD-021][UPD-022][UPD-051][UPD-026][UPD-055][IPC-008][LOG-019][LOG-023][LOG-024]
 #[test]
 fn automatic_download_follows_the_setting_without_a_restart() {
     let h = Harness::with_endpoint("/update-signed/latest.json");
@@ -302,6 +302,11 @@ fn automatic_download_follows_the_setting_without_a_restart() {
         line["fields"]["reason"] == "autoOff"
     });
     run_auto_update_step(&h);
+    assert_eq!(
+        h.debug_log_events("update.auto_decision").len(),
+        1,
+        "同じ版で同じ理由が続くあいだは、判断を繰り返して書かない"
+    );
     assert!(
         h.requests("/update-signed/package").is_empty(),
         "オフなのにダウンロードしている"
@@ -345,6 +350,10 @@ fn automatic_download_follows_the_setting_without_a_restart() {
         (&json!("idle"), &json!(true))
     );
     assert!(!phases(&h).contains(&json!("installing")));
+    assert!(
+        h.debug_log_events("update.installing").is_empty(),
+        "インストールを見送った回は update.installing を書かない"
+    );
     // 「更新を確認」をもう一度押しても、同じバージョンならダウンロードし直さない
     let checked = h.ok("check_for_update", json!({}));
     assert_eq!(
@@ -469,7 +478,7 @@ fn an_automatic_download_with_a_wrong_signature_is_dropped_silently() {
 }
 
 /// 自動で更新したあとの知らせは、メインウィンドウを表示しているときに 1 回だけ渡す。
-// [IPC-008]
+// [IPC-015][IPC-016]
 #[test]
 fn the_notice_after_an_automatic_update_is_handed_over_once() {
     let h = Harness::new();
@@ -532,7 +541,7 @@ fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
 }
 
 /// 追加の署名が合格しない更新は知らせず、手動の確認には理由を返す。記録には種類と版だけを書く。
-// [UPD-034][UPD-042][LOG-004][SEC-010]
+// [UPD-034][LOG-020][LOG-021][UPD-042][SEC-010]
 #[test]
 fn an_update_without_a_valid_additional_signature_is_not_offered() {
     let h = Harness::with_endpoint(CHANGING);
@@ -851,7 +860,7 @@ fn the_file_is_checked_again_just_before_installing() {
 }
 
 /// 更新の情報が今と同じバージョンなら、追加の署名を調べて記録だけに書く。古いバージョンは調べない。
-// [UPD-037][UPD-005][LOG-004]
+// [UPD-037][UPD-005][LOG-021]
 #[test]
 fn the_same_version_is_only_checked_and_logged() {
     let h = Harness::with_endpoint(CHANGING);
@@ -903,7 +912,7 @@ fn an_http_endpoint_is_refused_unless_the_setting_allows_it() {
 }
 
 /// 読めない `latest.json` と、取得できない配布物は、応答の本文を記録せずに失敗にする。
-// [UPD-042][UPD-015][UPD-033][LOG-004]
+// [UPD-042][UPD-015][UPD-033][LOG-020]
 #[test]
 fn an_unreadable_latest_json_or_package_fails_without_logging_the_response() {
     let h = Harness::with_endpoint(CHANGING);
