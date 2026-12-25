@@ -367,7 +367,7 @@ function assertStillRunningOldVersion(ctx, { pid, launches }) {
   assert.equal(ctx.work.launches().length, launches, "アプリが起動し直した");
 }
 
-test("[UPD-015] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
+test("[UPD-045] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
   publishNewVersion(ctx);
   // メインウィンドウを閉じるまで、ダウンロードの応答を止めておく
   const download = createGate();

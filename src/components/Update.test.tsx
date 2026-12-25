@@ -77,7 +77,7 @@ async function openAbout(user: ReturnType<typeof userEvent.setup>) {
 
 describe("設定画面の「このアプリについて」", () => {
   it.each(["最新のバージョンです", "更新を確認できませんでした"])(
-    "[UPD-006] 設定画面を開き直すと「%s」が消える",
+    "[UPD-006][UPD-042] 設定画面を開き直すと「%s」が消える",
     async (result) => {
       const user = userEvent.setup();
       const backend = updateBackend();
@@ -114,6 +114,27 @@ describe("設定画面の「このアプリについて」", () => {
     expect(within(section).getByRole("button", { name: "使い方" })).toBeInTheDocument();
     expect(within(section).getByRole("button", { name: "リリースノート" })).toBeInTheDocument();
     expect(within(section).queryByText(UPDATE_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("[UPD-006] 確認の間は、ボタンが「確認中…」になって押せない", async () => {
+    const user = userEvent.setup();
+    const backend = updateBackend();
+    const status = await backend.getUpdateStatus();
+    let finish!: (status: UpdateStatus) => void;
+    const check = vi
+      .spyOn(backend, "checkForUpdate")
+      .mockReturnValue(new Promise<UpdateStatus>((resolve) => { finish = resolve; }));
+    renderWith(backend, <SettingsDialogWithUpdater onClose={() => undefined} />);
+    const section = await about();
+
+    await user.click(within(section).getByRole("button", { name: "更新を確認" }));
+    const checking = within(section).getByRole("button", { name: "確認中…" });
+    expect(checking).toBeDisabled();
+    await user.click(checking);
+    expect(check).toHaveBeenCalledOnce();
+
+    await act(async () => finish(status));
+    expect(within(section).getByRole("button", { name: "更新を確認" })).toBeEnabled();
   });
 
   it("[UPD-006] 更新を確認して、最新ならそう伝える", async () => {
@@ -170,7 +191,7 @@ describe("設定画面の「このアプリについて」", () => {
     expect(within(section).queryByText(UPDATE_TEXT)).not.toBeInTheDocument();
   });
 
-  it("[UPD-006] 確認できなかったら理由を表示する", async () => {
+  it("[UPD-042] 確認できなかったら理由を表示する", async () => {
     const user = userEvent.setup();
     const backend = updateBackend();
     backend.setUpdateCheckError("更新を確認できませんでした。インターネット接続を確認して、もう一度お試しください");
@@ -332,7 +353,7 @@ describe("サイドバーの更新の知らせ（自動更新がオフ＝既定�
 });
 
 describe("自動更新がオンのとき", () => {
-  it.each(["サイドバー", "設定画面"])("[UPD-015][UPD-023] %sの［今すぐ更新］で失敗の応答が進み具合の通知より先に届いても理由を残す", async (source) => {
+  it.each(["サイドバー", "設定画面"])("[UPD-015][UPD-046][UPD-053] %sの［今すぐ更新］で失敗の応答が進み具合の通知より先に届いても理由を残す", async (source) => {
     const user = userEvent.setup();
     const download = vi.fn(immediateUpdateDownload);
     const backend = updateBackend({ updateDownload: download });
@@ -379,7 +400,7 @@ describe("自動更新がオンのとき", () => {
     expect(within(area).queryByText(reason)).not.toBeInTheDocument();
   });
 
-  it("[UPD-021][UPD-023] 見つけた更新をダウンロードしておき、ウィンドウを閉じると更新すると知らせる", async () => {
+  it("[UPD-021][UPD-023][UPD-053][UPD-054] 見つけた更新をダウンロードしておき、ウィンドウを閉じると更新すると知らせる", async () => {
     const user = userEvent.setup();
     const confirm = vi.fn(() => true);
     const backend = autoUpdateBackend(confirm);
@@ -550,7 +571,34 @@ describe("自動更新がオンのとき", () => {
     expect(await backend.getAppVersion()).toBe("0.3.0");
   });
 
-  it("[UPD-026] 設定でオフにすると、待っている自動の更新をやめて、知らせるだけに戻る", async () => {
+  it("[UPD-053] 準備ができた更新の［今すぐ更新］も、録音中と AI の作成中は断る", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.fn(() => true);
+    const backend = autoUpdateBackend(confirm);
+    await backend.setApiKey("openai", "sk-test");
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    act(() => backend.simulateUpdate("0.3.0", { announce: true }));
+    const banner = screen.getByRole("region", { name: "アプリの更新" });
+    await waitFor(() => expect(banner).toHaveTextContent(READY_TEXT));
+
+    await user.click(screen.getByRole("button", { name: "録音を開始" }));
+    await waitFor(async () => expect((await backend.getRecordingStatus()).state).toBe("recording"));
+    await user.click(within(banner).getByRole("button", { name: "今すぐ更新" }));
+    expect(await within(banner).findByRole("alert")).toHaveTextContent("録音を停止してから更新してください");
+    expect(confirm).not.toHaveBeenCalled();
+    expect((await backend.getRecordingStatus()).state).toBe("recording");
+    await act(async () => void (await backend.stopRecording()));
+
+    const busy = "AI が議事録や回答を作成しています。終わってから更新してください";
+    vi.spyOn(backend, "installUpdate").mockRejectedValueOnce(busy);
+    await user.click(within(banner).getByRole("button", { name: "今すぐ更新" }));
+    await waitFor(() => expect(within(banner).getByRole("alert")).toHaveTextContent(busy));
+    expect(await backend.getAppVersion()).toBe("0.2.0");
+    expect(banner).toHaveTextContent(READY_TEXT);
+  });
+
+  it("[UPD-026][UPD-055] 設定でオフにすると、待っている自動の更新をやめて、知らせるだけに戻る", async () => {
     const user = userEvent.setup();
     const backend = autoUpdateBackend();
     renderWith(backend, <App />);
@@ -580,7 +628,7 @@ describe("自動更新がオンのとき", () => {
 });
 
 describe("更新を始められないとき・失敗したとき", () => {
-  it("[UPD-008][UPD-015] 更新の失敗後に録音中に再試行するとサイドバーに録音停止の案内を優先して表示する", async () => {
+  it("[UPD-008][UPD-048] 更新の失敗後に録音中に再試行するとサイドバーに録音停止の案内を優先して表示する", async () => {
     const user = userEvent.setup();
     const backend = updateBackend();
     await backend.setApiKey("openai", "sk-test");
@@ -601,7 +649,7 @@ describe("更新を始められないとき・失敗したとき", () => {
     expect(install).toHaveBeenCalledOnce();
   });
 
-  it("[UPD-008][UPD-015] 設定画面から更新を始めるとサイドバーの録音停止の案内が消える", async () => {
+  it("[UPD-008][UPD-048] 設定画面から更新を始めるとサイドバーの録音停止の案内が消える", async () => {
     const user = userEvent.setup();
     const download = createUpdateDownloadController();
     const backend = updateBackend({ updateDownload: download.handler });
@@ -624,7 +672,7 @@ describe("更新を始められないとき・失敗したとき", () => {
     await act(async () => download.finish());
   });
 
-  it("[UPD-015] 確認ダイアログの表示中に版が変わっても失敗理由を両画面に残す", async () => {
+  it("[UPD-015][UPD-046] 確認ダイアログの表示中に版が変わっても失敗理由を両画面に残す", async () => {
     const user = userEvent.setup();
     const backend = updateBackend();
     backend.simulateUpdate("0.3.0", { announce: true });
@@ -740,7 +788,7 @@ describe("更新を始められないとき・失敗したとき", () => {
     await waitFor(async () => expect(await backend.getAppVersion()).toBe("0.3.0"), { timeout: 3000 });
   });
 
-  it("[UPD-015] 失敗の知らせは、次に更新を始めたとき（設定画面から始めたときも）に消える", async () => {
+  it("[UPD-046] 失敗の知らせは、次に更新を始めたとき（設定画面から始めたときも）に消える", async () => {
     const user = userEvent.setup();
     const download = createUpdateDownloadController();
     const backend = updateBackend({ updateDownload: download.handler });

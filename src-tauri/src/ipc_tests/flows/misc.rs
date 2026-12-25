@@ -923,7 +923,7 @@ fn tray_quit_resumes_when_the_save_completes() {
     assert_waits_for_tray_save(&h, crate::background::prepare_quit(h.app.handle()));
 }
 
-// [TRY-005][TRY-013][UPD-012][UPD-022]
+// [TRY-005][TRY-013][UPD-043][UPD-052]
 #[test]
 fn settings_wait_times_out_after_two_seconds() {
     use std::time::Duration;
