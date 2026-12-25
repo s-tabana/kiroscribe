@@ -46,7 +46,7 @@ pub const EVENT_NOTE_CREATED: &str = "note-created";
 pub const EVENT_NOTE_DELETED: &str = "note-deleted";
 pub const EVENT_MEETING_SIGNAL_STATUS: &str = "meeting-signal-status";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// 録音前の確認（POP-016）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
+/// 録音前の確認（POP-024）に答えが無いときに確認を取り下げるまでの時間（ミリ秒）。
 pub(crate) const CONFIRM_TIMEOUT_MS: i64 = 60_000;
 
 /// いま続いている会議（開始を確定してから、終了を確定するまで）。
@@ -1916,6 +1916,44 @@ mod tests {
         }
     }
 
+    /// マイクの許可の値は、ログに書くだけで、判定と理由には使わない。
+    // [SEC-018]
+    #[test]
+    fn mic_consent_is_recorded_without_changing_the_judgement() {
+        use kiroscribe_core::mic_store::ConsentToken;
+
+        let observation = observation();
+        let store = store();
+        let tracker = MeetingTracker::default();
+        let fields = |token: ConsentToken| {
+            let consent = MicConsent {
+                hkcu: token,
+                hkcu_non_packaged: token,
+                hklm: token,
+                hklm_non_packaged: token,
+            };
+            let check = Check {
+                observation: &observation,
+                store: Some(&store),
+                own_exe: None,
+                tracker: &tracker,
+                verbose: false,
+                consent: Some(&consent),
+                capture: None,
+                changed: &[],
+                changed_total: 0,
+            };
+            let mut fields = check_fields(&check, None);
+            let written = fields.as_object_mut().unwrap().remove("micConsent");
+            (fields, written.unwrap()["hkcu"].clone())
+        };
+        let (allowed, allow) = fields(ConsentToken::Allow);
+        let (denied, deny) = fields(ConsentToken::Deny);
+        assert_eq!((allow, deny), (json!("Allow"), json!("Deny")));
+        assert_eq!(allowed["verdict"], "noMeetingTab");
+        assert_eq!(allowed, denied);
+    }
+
     /// ログに書く判定の様子: マイクを使っているアプリの名前、拡張機能の通知、判定と理由、段階、
     /// マイクの使用状況の記録（開けたか、会議アプリに見える記録の Stop の値と経過秒、名前の分類、置き場所の区分）、
     /// 開始の確定を待ち始めてからのミリ秒。窓やタブの題は入れない。
@@ -2890,7 +2928,7 @@ mod tests {
     /// 録音前の確認は、確認を出してから 60 秒たった時点で期限切れになり、
     /// 時計が戻っても確認を出した時点を基準にする。
     /// 60 秒の時間切れによる取り下げは、ポップアップの閉鎖と同じく同じ会議の再確認を抑止する対象に含める。
-    // [POP-016][MTG-074][MTG-078]
+    // [POP-024][POP-029][MTG-074][MTG-078]
     #[test]
     fn pending_start_expires_at_sixty_seconds_and_suppresses_reconfirm() {
         let pending = PendingStart {

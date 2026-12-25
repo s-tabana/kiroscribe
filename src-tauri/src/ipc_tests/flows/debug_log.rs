@@ -112,6 +112,52 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     }
 }
 
+/// 提出する zip には、録音・メモ・文字起こし・議事録・AI チャットの内容と API キーを入れない。
+// [SEC-025]
+#[test]
+fn the_submitted_zip_has_no_recording_note_or_ai_content() {
+    let h = Harness::new();
+    let note = h.note("週次定例", USER_NOTES);
+    h.record_until_transcribed(&note);
+    h.ok("stop_recording", json!({}));
+    h.ok("enhance_note", json!({ "noteId": note }));
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": QUESTION }),
+    );
+    assert_eq!(h.debug_log_events("ai.finished").len(), 2);
+
+    h.ok("submit_debug_logs", json!({ "requestId": "contents" }));
+    let body = h.requests("/logs/v1/logs/kiroscribe").pop().unwrap().body;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let mut logs = String::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let name = file.name().unwrap().to_string();
+        // 音声は文字列として読めないので、録音が入っていればここで失敗する
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        for (label, content) in [
+            ("OpenAI の API キー", OPENAI_KEY),
+            ("Anthropic の API キー", ANTHROPIC_KEY),
+            ("文字起こし", TRANSCRIPT),
+            ("メモ", USER_NOTES),
+            ("AI チャットの質問", QUESTION),
+            ("議事録と AI チャットの答え", "リリースは 12/5"),
+        ] {
+            assert!(!text.contains(content), "{name} に{label}が入っている");
+        }
+        if name.starts_with("logs/") {
+            logs.push_str(&text);
+        }
+    }
+    // 録音と AI の処理の記録は入っている
+    for event in ["recording.stopped", "ai.finished"] {
+        assert!(logs.contains(event), "{event} の行がない");
+    }
+}
+
 const MIN: i64 = 60_000;
 
 fn check_at(h: &Harness, now: i64) {
@@ -138,7 +184,7 @@ fn expect_stop(h: &Harness, reason: &str, note: &str, auto: Option<&str>, seen: 
 }
 
 /// 入口ごとに `recording.stopping` の理由が違い、提出する zip にも残る。会話の本文は入れない。
-// [LOG-006][LOG-009][SEC-015][REC-028]
+// [LOG-006][LOG-009][REC-028][REC-040]
 #[test]
 fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     let h = Harness::new();
@@ -871,7 +917,7 @@ fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
 
 /// 保存と提出の ZIP 出力は、新旧混在・部分マスク済み・0.4.3 の題・不完全な JSON・未知欄・値上限付近の行を
 /// 原本を変えずに検証・抽出し、画面と ZIP の説明文が旧版の自由記述省略を一致して案内する。
-// [LOG-009][LOG-011][SEC-015]
+// [LOG-009][LOG-011][SEC-024]
 #[test]
 fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutating_originals() {
     let h = Harness::new();
@@ -1003,7 +1049,7 @@ fn known_ui_commands_matches_registered_tauri_commands() {
 
 /// 外部 API のエラー応答にローカルパスや API キー断片が含まれていても、
 /// ログにはサービス名・分類・HTTP ステータスだけを残し、応答本文を残さない。
-// [LOG-007][LOG-009][SEC-014]
+// [LOG-007][LOG-009][SEC-019]
 #[test]
 fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
     let h = Harness::new();

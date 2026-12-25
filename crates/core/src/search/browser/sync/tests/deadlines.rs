@@ -10,7 +10,7 @@ fn cleanup_is_scheduled_later(sync: &BrowserSync) -> bool {
     at.is_some_and(|at| at > Instant::now())
 }
 
-// [IDX-021]
+// [IDX-069]
 #[test]
 fn a_removal_that_failed_at_startup_is_scheduled_after_the_retry_interval() {
     let dir = tempfile::tempdir().unwrap();
@@ -22,7 +22,7 @@ fn a_removal_that_failed_at_startup_is_scheduled_after_the_retry_interval() {
     drop(held);
 }
 
-// [IDX-021]
+// [IDX-069]
 #[test]
 fn a_removal_that_failed_after_reading_is_scheduled_after_the_retry_interval() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,7 +59,7 @@ fn a_removal_that_failed_after_reading_is_scheduled_after_the_retry_interval() {
 }
 
 /// 消し直す時刻になったら消す（間隔が 0 なら、すぐに消し直す）。
-// [IDX-021]
+// [IDX-069]
 #[test]
 fn a_copy_is_removed_when_the_retry_time_has_come() {
     let dir = tempfile::tempdir().unwrap();
@@ -73,7 +73,6 @@ fn a_copy_is_removed_when_the_retry_time_has_come() {
 }
 
 /// 録音の開始と間隔の変更では、次の読み直しを、いまより後にする。
-// [IDX-023]
 #[test]
 fn the_next_periodic_read_is_scheduled_in_the_future() {
     let dir = tempfile::tempdir().unwrap();
@@ -93,7 +92,6 @@ fn the_next_periodic_read_is_scheduled_in_the_future() {
 }
 
 /// 窓口を手放すと、スレッドは終わっている。
-// [IDX-012]
 #[test]
 fn dropping_the_sync_stops_the_thread() {
     let dir = tempfile::tempdir().unwrap();

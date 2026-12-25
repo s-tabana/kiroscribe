@@ -1,4 +1,4 @@
-//! ブックマーク（IDX-021・IDX-022・IDX-025）。
+//! ブックマーク（IDX-071・IDX-022・IDX-085）。
 //!
 //! 端末の `Bookmarks` と、アカウントに保存した `AccountBookmarks` を読む。暗号化されたファイルは読まない。
 
@@ -154,7 +154,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    // [IDX-021][IDX-022]
+    // [IDX-071][IDX-022][IDX-072][IDX-075]
     #[test]
     fn local_and_account_bookmarks_are_read_with_their_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -188,7 +188,7 @@ pub(crate) mod tests {
         );
     }
 
-    // [IDX-021]
+    // [IDX-071][IDX-085]
     #[test]
     fn encrypted_files_are_not_read() {
         let dir = tempfile::tempdir().unwrap();

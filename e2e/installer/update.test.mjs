@@ -367,7 +367,7 @@ function assertStillRunningOldVersion(ctx, { pid, launches }) {
   assert.equal(ctx.work.launches().length, launches, "アプリが起動し直した");
 }
 
-test("[UPD-015] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
+test("[UPD-045] インストーラを起動できないときは、理由を表示してメインウィンドウを出し、タスクトレイから開き直せる", { timeout: UPDATE_TIMEOUT, config: updateConfig() }, async (ctx) => {
   publishNewVersion(ctx);
   // メインウィンドウを閉じるまで、ダウンロードの応答を止めておく
   const download = createGate();
@@ -531,7 +531,7 @@ test("[REL-009] 入っている版の上に新しいインストーラを実行�
   await session.waitForText(sel.settingsDialog, `Kiroscribe ${NEW}`);
 });
 
-test("[REL-011][MTG-191] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
+test("[REL-011][REL-026][MTG-191][TRY-019] アンインストールすると、アプリ・一覧の情報・ショートカット・自動起動の登録が消え、アプリのデータは残る", { config: { registerNativeHost: true }, timeout: 240_000 }, async (ctx) => {
   const info = installed() ?? (await install(build.old.installer));
   const session = await launchInstalled(ctx);
   await openSettings(session);

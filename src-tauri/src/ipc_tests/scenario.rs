@@ -159,7 +159,7 @@ fn check_contract_file(rendered: &str) {
     );
 }
 
-// [IPC-002][IPC-003][IPC-004][IPC-005][IPC-006][IPC-008]
+// [IPC-002][IPC-003][IPC-004][IPC-005][IPC-006][IPC-008][IDX-001][IDX-038][IDX-040][IDX-061]
 #[test]
 fn ipc_contract_matches_the_frontend() {
     let (fixture, _serial) = exclusive();

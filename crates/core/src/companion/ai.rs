@@ -131,7 +131,7 @@ pub fn context_utterances(previous: &[(Speaker, String)]) -> Vec<(Speaker, Strin
     picked
 }
 
-/// 判定の要求の本文。題名・発言の中の URL は、クエリとフラグメントを除いて送る（CMP-043）。
+/// 判定の要求の本文。題名・発言の中の URL は、クエリとフラグメントを除いて送る（CMP-079）。
 /// 組み立てたあとの本文全体も、同じ形に整える（どの欄から入った URL も送らないように）。
 pub fn judge_user_message(input: &JudgeInput) -> String {
     let title = strip_queries(input.note_title.trim());
@@ -189,7 +189,7 @@ pub fn select_schema() -> Value {
     })
 }
 
-/// 選択の要求の本文。発言・探すもの・候補の題名・場所・抜粋の中の URL は、クエリとフラグメントを除いて送る（CMP-043）。
+/// 選択の要求の本文。発言・探すもの・候補の題名・場所・抜粋の中の URL は、クエリとフラグメントを除いて送る（CMP-079）。
 /// 組み立てたあとの本文全体も、同じ形に整える。
 pub fn select_user_message(utterance: &str, target: &str, candidates: &[Candidate]) -> String {
     let mut out = format!(
@@ -322,7 +322,7 @@ pub fn parse_judgement(value: &Value) -> Result<Judgement> {
             terms.push(term);
         }
     }
-    // 検索語は 3〜8 個（CMP-006）。足りなければ、決まった形の応答ではないものとして扱う
+    // 検索語は 3〜8 個（CMP-059）。足りなければ、決まった形の応答ではないものとして扱う
     if target.is_empty() || terms.len() < MIN_TERMS {
         return Err(bad());
     }
@@ -479,7 +479,7 @@ mod tests {
         assert!(picked[1].1.starts_with('新'));
     }
 
-    // [CMP-006][CMP-007]
+    // [CMP-059][CMP-007]
     #[test]
     fn judgement_is_parsed_and_limited() {
         let value = json!({ "requested": true, "target": "経費精算のマニュアルの最新版と古い版の違い", "terms": ["経費精算", "経費精算", " 精算 ", "", "1","2","3","4","5","6","7"], "period": "前回" });
@@ -507,7 +507,7 @@ mod tests {
         .is_err());
     }
 
-    // [CMP-006]
+    // [CMP-059]
     #[test]
     fn judgement_needs_three_to_eight_terms_after_normalizing() {
         let judged = |terms: Value| {
@@ -537,7 +537,7 @@ mod tests {
         );
     }
 
-    // [CMP-013]
+    // [CMP-013][CMP-064]
     #[test]
     fn select_message_has_candidates_in_the_send_form() {
         let mut secret = candidate(
@@ -578,7 +578,7 @@ mod tests {
     }
 
     /// 判定と選択の要求は、題名・発言・直前の発言・探すものの中の URL も、クエリとフラグメントを除いて送る。
-    // [CMP-043][CMP-056]
+    // [CMP-079][CMP-056]
     #[test]
     fn every_request_field_drops_url_queries() {
         let judge = judge_user_message(&JudgeInput {
@@ -622,7 +622,7 @@ mod tests {
         );
     }
 
-    // [CMP-014]
+    // [CMP-014][CMP-066][CMP-067][CMP-065]
     #[test]
     fn selection_uses_the_candidate_and_checks_passage_and_clues() {
         let candidates = vec![
@@ -680,6 +680,27 @@ mod tests {
                 .choice,
             0
         );
+    }
+
+    /// 発言と資料の両方にある語でも、手がかりは 3 個までにする。
+    // [CMP-065]
+    #[test]
+    fn at_most_three_clues_are_kept() {
+        let candidates = [candidate(
+            "経費精算",
+            Some("申請と承認は月末まで。上限は 5 万円。"),
+        )];
+        let found = resolve(
+            &Selection {
+                choice: 1,
+                passage: String::new(),
+                clues: ["経費", "申請", "承認", "上限"].map(String::from).to_vec(),
+            },
+            &candidates,
+            "経費の申請と承認の上限を教えて",
+        )
+        .unwrap();
+        assert_eq!(found.clues, ["経費", "申請", "承認"]);
     }
 
     // [CMP-017]

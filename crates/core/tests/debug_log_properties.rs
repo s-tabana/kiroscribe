@@ -353,8 +353,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0202))]
 
-    // [LOG-005][LOG-009][MTG-155][MTG-157][MTG-160][MTG-172][SEC-015]
-    // 仕様: docs/spec/log.md LOG-005・LOG-009、docs/spec/mtg.md MTG-155・MTG-157・MTG-160・MTG-172、docs/spec/sec.md SEC-015
+    // [LOG-005][LOG-009][MTG-155][MTG-157][MTG-160][MTG-172][SEC-023][SEC-024]
+    // 仕様: docs/spec/log.md LOG-005・LOG-009、docs/spec/mtg.md MTG-155・MTG-157・MTG-160・MTG-172、docs/spec/sec.md SEC-023・SEC-024
     #[test]
     fn app_name_host_capture_and_url_scope_and_idempotency(
         username in arb_username(),
@@ -458,14 +458,14 @@ proptest! {
 }
 
 // =============================================================================
-// 3. MeetingRecord::redacted() の冪等性と機密除外（MTG-161・MTG-172・SEC-015）
+// 3. MeetingRecord::redacted() の冪等性と機密除外（MTG-161・MTG-172・SEC-023・SEC-024）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0203))]
 
-    // [MTG-161][MTG-172][SEC-015]
-    // 仕様: docs/spec/mtg.md MTG-161・MTG-172、docs/spec/sec.md SEC-015（会議検出記録の伏せ字の冪等性と機密除外）
+    // [MTG-161][MTG-172][SEC-023][SEC-024]
+    // 仕様: docs/spec/mtg.md MTG-161・MTG-172、docs/spec/sec.md SEC-023・SEC-024（会議検出記録の伏せ字の冪等性と機密除外）
     #[test]
     fn meeting_record_redacted_idempotency_and_leak_prevention(
         username in arb_username(),
@@ -593,14 +593,14 @@ proptest! {
 }
 
 // =============================================================================
-// 4. 保存・提出 ZIP の防御・欄順序・値上限非再適用・冪等性（LOG-009・LOG-011・LOG-013・SEC-002・SEC-015）
+// 4. 保存・提出 ZIP の防御・欄順序・値上限非再適用・冪等性（LOG-009・LOG-011・LOG-013・SEC-002・SEC-023〜SEC-025）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0204))]
 
-    // [LOG-001][LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
-    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
+    // [LOG-001][LOG-009][LOG-011][LOG-013][SEC-002][SEC-023][SEC-024][SEC-025]
+    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-023〜SEC-025
     #[test]
     fn debug_bundle_strips_legacy_unknown_corrupt_and_sensitive_data(
         username in arb_username(),

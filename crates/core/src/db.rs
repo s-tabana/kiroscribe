@@ -318,7 +318,6 @@ mod tests {
     }
 
     /// 読むためだけの接続では、書き込んだノートが読め、書き込めない。
-    // [IDX-008][IDX-017]
     #[test]
     fn read_only_connection_reads_without_writing() {
         let dir = tempfile::tempdir().unwrap();

@@ -156,7 +156,7 @@ struct PreviewCase {
 }
 
 /// 画面側（`src/lib/notes.test.ts`）と同じ入力例。片方の規則だけを変えると、どちらかのテストが落ちる。
-// [NOTE-007]
+// [NOTE-021][NOTE-022]
 #[test]
 fn preview_matches_the_examples_shared_with_the_frontend() {
     let cases: Vec<PreviewCase> =
@@ -174,7 +174,7 @@ fn preview_matches_the_examples_shared_with_the_frontend() {
 
 /// チェックボックスの記号が 2 つ続く行だけ、本体と画面で結果が違う（本体は続く分をすべて除き、画面は 1 つだけ除く）。
 /// いまの振る舞いを固定する。そろえるときは、共通の入力例（preview-cases.json）へ移す。
-// [NOTE-007]
+// [NOTE-022]
 #[test]
 fn preview_strips_repeated_checkbox_markers() {
     assert_eq!(make_preview("- [ ] [ ] 二重"), "二重");

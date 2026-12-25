@@ -62,6 +62,18 @@ describe("AI 議事録", () => {
     );
   });
 
+  it("[MIN-025] 議事録には、行の色分けの凡例を表示する", async () => {
+    const user = userEvent.setup();
+    await setup();
+    expect(screen.queryByText("濃い文字")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "議事録を作成" }));
+
+    const minutes = await waitForMinutes();
+    expect(within(minutes).getByText("濃い文字").parentElement).toHaveTextContent("濃い文字＝あなたのメモ由来");
+    expect(within(minutes).getByText("薄い文字").parentElement).toHaveTextContent("薄い文字＝AI が補足");
+  });
+
   it("[MIN-006] タイトルが空なら生成したタイトルを付ける", async () => {
     const user = userEvent.setup();
     await setup();
@@ -449,7 +461,7 @@ describe("AI チャット: 入力と中止", () => {
     return { user, backend, noteId, send, panel, input };
   }
 
-  it("[CHT-002] Shift+Enter は改行になり、変換を確定する Enter と空白だけの入力では送らない", async () => {
+  it("[CHT-002][CHT-015] Shift+Enter は改行になり、変換を確定する Enter と空白だけの入力では送らない", async () => {
     const { user, noteId, send, panel, input } = await openChat();
 
     // 空白だけのときは送れない

@@ -347,15 +347,29 @@ mod tests {
     }
 
     /// ほかのホストが書いている間は待ち、終わってから書く。
+    /// Windows では製品と同じ名前のミューテックスを取るため、アプリを動かしながら流すと、アプリのホストの書き込みが少し待つ。
     // [MTG-181]
     #[test]
     fn a_host_waits_until_another_host_finishes_writing() {
+        /// 値を捨てるときに、スレッドの終了を待つ。
+        struct Join(Option<std::thread::JoinHandle<()>>);
+        impl Drop for Join {
+            fn drop(&mut self) {
+                if let Some(thread) = self.0.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
         let root = crate::test_dir("lock");
+        let _cleanup = crate::RemoveDir(root.clone());
         let store = SignalStore::open(&root);
         let path = store.path();
+        // 失敗した場合も、ロックを解放してからスレッドの終了を待つように、ロックより先に宣言する。
+        let mut waiting = Join(None);
         let writing = SignalLock::acquire(path.parent().unwrap()).unwrap();
         let (done, finished) = std::sync::mpsc::channel();
-        let waiting = std::thread::spawn(move || {
+        waiting.0 = Some(std::thread::spawn(move || {
             store
                 .append(
                     &browser("zen.exe", 1),
@@ -364,7 +378,7 @@ mod tests {
                 )
                 .unwrap();
             done.send(()).unwrap();
-        });
+        }));
         assert!(
             finished
                 .recv_timeout(std::time::Duration::from_millis(300))
@@ -373,9 +387,8 @@ mod tests {
         );
         assert!(!path.exists());
         drop(writing);
-        waiting.join().unwrap();
+        waiting.0.take().unwrap().join().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
-        let _ = fs::remove_dir_all(root);
     }
 
     // [MTG-182]

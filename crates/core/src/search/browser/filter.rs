@@ -1,4 +1,4 @@
-//! 索引に入れる URL の条件（IDX-022）。
+//! 索引に入れる URL の条件（IDX-022・IDX-072〜IDX-075）。
 
 use reqwest::Url;
 
@@ -192,7 +192,7 @@ mod tests {
         }
     }
 
-    // [IDX-022]
+    // [IDX-075]
     #[test]
     fn urls_with_a_user_name_or_password_are_rejected() {
         for url in [
@@ -207,7 +207,7 @@ mod tests {
     }
 
     /// 認証の値の名前ごとに、クエリとフラグメントのどちらにあっても入れない。
-    // [IDX-022]
+    // [IDX-075]
     #[test]
     fn urls_with_each_secret_name_are_rejected() {
         let names = [
@@ -270,7 +270,7 @@ mod tests {
         }
     }
 
-    // [IDX-022]
+    // [IDX-072][IDX-073][IDX-074]
     #[test]
     fn search_result_pages_are_rejected() {
         for url in [

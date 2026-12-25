@@ -101,7 +101,7 @@ test("[REL-003] Cargo.toml は [workspace.package] の version だけを読む�
   assert.equal(cargoVersion('[dependencies]\nversion = "9"\n'), null);
 });
 
-test("[REL-003] コマンドとして実行すると、バージョンだけを標準出力に書く", () => {
+test("[REL-016] コマンドとして実行すると、バージョンだけを標準出力に書く", () => {
   const root = makeRepo();
   const ok = spawnSync(process.execPath, [SCRIPT, "--root", root, "--tag", "v0.2.0"], {
     encoding: "utf8",
