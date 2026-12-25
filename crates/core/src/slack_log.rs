@@ -12149,7 +12149,7 @@ mod tests {
         }
     }
 
-    // [MTG-271][MTG-285]
+    // [MTG-271][MTG-285][MTG-292]
     /// ログ消失中の再起動後に通常版の場所で退出したら、復帰した専用ログの古い参加で録音しない。
     #[test]
     fn restart_in_gap_ends_old_store_join_after_regular_exit() {
@@ -13528,7 +13528,7 @@ mod tests {
         }
     }
 
-    // [MTG-288]
+    // [MTG-288][MTG-292]
     /// 消失中に通常版の場所のログが切り替わって状態の行が残らないとき、専用ログの古い参加だけでは再開しない。
     #[test]
     fn a_store_join_older_than_the_rotated_shared_log_needs_audio_to_resume() {
@@ -14577,7 +14577,7 @@ mod tests {
             }
         }
 
-        // [MTG-236][MTG-237]
+        // [MTG-236][MTG-237][MTG-292]
         #[test]
         fn single_poll_audio_on_restore_reverts_provisional_join_and_keeps_confirmed_audio() {
             use std::io::Write;
@@ -14983,7 +14983,8 @@ mod tests {
         }
 
         // [MTG-292]
-        /// 専用のログが戻って参加中と分かった場合は 復帰の決まり（MTG-236・MTG-237）で開始し、空の復帰では開始しない。
+        /// 起動し直した後に専用のログが戻って参加中と分かった場合は、復帰の判定（MTG-217・MTG-218・MTG-220・MTG-236・MTG-237・
+        /// MTG-254・MTG-272・MTG-274・MTG-281〜MTG-288）で開始し、空の復帰では開始しない。
         #[test]
         fn startup_gap_restored_dedicated_log_follows_mt050_rules() {
             // 専用ログに参加が残っていて復帰した場合は、音声未使用でも 4 秒で開始する。
