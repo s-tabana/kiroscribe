@@ -4962,7 +4962,7 @@ mod tests {
     }
 
     /// 場所が一つのときは、最初に読んだ回、ログが回った回、見つけ直した回にも場所の変更を報告しない。
-    // [LOG-005]
+    // [MTG-093][LOG-005]
     #[test]
     fn one_slack_install_does_not_report_a_log_switch() {
         let root = dir();

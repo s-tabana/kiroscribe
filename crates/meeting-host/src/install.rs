@@ -524,6 +524,7 @@ mod tests {
     #[test]
     fn each_browser_key_points_to_its_manifest() {
         let root = crate::test_dir("keys");
+        let _cleanup = crate::RemoveDir(root.clone());
         let local = root.join("local");
         let mut registry = MemoryRegistry::default();
         register(&bundled(&root), "0.5.2", &local, &mut registry).unwrap();
@@ -542,7 +543,6 @@ mod tests {
                 "{key}"
             );
         }
-        let _ = fs::remove_dir_all(root);
     }
 
     // [MTG-187][MTG-191]
@@ -587,6 +587,7 @@ mod tests {
             names
         };
         let root = crate::test_dir("manifest-temp");
+        let _cleanup = crate::RemoveDir(root.clone());
         fs::create_dir_all(&root).unwrap();
         let path = root.join(CHROMIUM_MANIFEST);
         fs::write(&path, b"old").unwrap();
@@ -607,7 +608,6 @@ mod tests {
         let host = blocked.join("host.exe");
         copy_exe(&source, &host).unwrap();
         assert_eq!(names(&blocked), ["host.exe", "source.exe"]);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
