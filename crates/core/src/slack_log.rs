@@ -5588,7 +5588,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-094][MTG-095]
+    // [MTG-256][MTG-267][MTG-094][MTG-095]
     /// 共有のログが分かれても、どちらの Slack の参加も途切れず、退出の行で終わる。
     #[test]
     fn a_shared_huddle_ends_on_the_leave_line_after_the_logs_split() {
@@ -5633,7 +5633,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-096]
+    // [MTG-257][MTG-266][MTG-096]
     /// 分かれた後に Kiroscribe を再起動しても、終わったハドルは始まらない。
     #[test]
     fn restart_after_split_does_not_start_a_finished_huddle() {
@@ -5668,7 +5668,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-096][MTG-097]
+    // [MTG-256][MTG-096][MTG-097]
     /// 分かれた後の参加中に Kiroscribe を再起動しても、検出を続け、退出の行で終わる。
     #[test]
     fn restart_after_split_continues_the_huddle_until_the_leave_line() {
@@ -6066,7 +6066,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-264]
     /// 参加の後に起動した Slack が、状態の行を書いてもマイクを使っても、参加中の会議は終わらない。
     #[test]
     fn an_install_launched_during_the_huddle_does_not_end_it() {
@@ -6107,7 +6107,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (220, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-256]
     /// Store 版の起動時刻だけを読めなくても、ログが分かれたときに会議は途切れない。
     #[test]
     fn an_unreadable_participant_start_does_not_interrupt_the_huddle_after_split() {
@@ -6163,7 +6163,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-267]
     /// 使っていない Slack の古いログがあっても、参加中に起動した Kiroscribe は、その後の参加と退出の行を使う。
     #[test]
     fn rows_after_startup_are_used_next_to_an_unused_log() {
@@ -6435,7 +6435,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-256]
     /// ログが分かれた後に、参加している Slack 自身が `STARTED` を書いても、聞くだけの参加は終わらない。
     #[test]
     fn a_started_row_does_not_end_a_shared_huddle() {
@@ -6452,7 +6452,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-257][MTG-266]
     /// 終わりの行を読んだ後にもう一度参加しても、前の参加は残らない。
     #[test]
     fn a_later_started_row_does_not_hide_the_end_of_a_shared_huddle() {
@@ -6473,7 +6473,7 @@ mod tests {
         assert_eq!(s.events, [(166, true), (220, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-264]
     /// 参加の後に起動した Slack が、状態の行を書いて終了しても、参加中の会議は終わらない。
     #[test]
     fn an_install_that_came_and_went_during_the_huddle_does_not_end_it() {
@@ -6816,7 +6816,7 @@ mod tests {
         assert_eq!(s.slack.reason, Some(SlackFallbackReason::NotFound));
     }
 
-    // [MTG-050]
+    // [MTG-257]
     /// もう一方のログの行で終わった共有の参加は、片方の Slack の終了や再起動の後も、参加中に戻らない。
     #[test]
     fn a_finished_shared_huddle_stays_finished_after_an_install_stops() {
@@ -6963,7 +6963,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-255][MTG-224]
+    // [MTG-262][MTG-255][MTG-224]
     /// 2 種類の Slack が動いていても、再起動より前の `STARTED` は、その後の参加と退出の行を隠さない。
     #[test]
     fn an_old_started_row_does_not_hide_new_rows_while_both_installs_run() {
@@ -7266,7 +7266,7 @@ mod tests {
         assert!(!s.slack.switched_while_stopped);
     }
 
-    // [MTG-050]
+    // [MTG-267]
     /// 参加とログの分割が同じ回の読み取りに入っても、分割の後のほかの人の退出の行で、聞くだけの参加を終わらせない。
     #[test]
     fn a_join_and_a_split_in_the_same_read_keep_the_huddle() {
@@ -7288,7 +7288,7 @@ mod tests {
         assert_eq!(s.events, [(6, true), (120, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-262]
     /// 分割の後に起動し直した通常版の参加の行は、起動より前の参加の行が残っていても使う。
     #[test]
     fn a_join_of_a_relaunched_install_is_used_after_the_split() {
@@ -7363,7 +7363,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-259]
     /// もう一方のログの行で共有の参加が終わった後に通常版を起動し直しても、参加の行だけで次の参加を検出する。
     #[test]
     fn a_join_without_a_state_row_is_used_after_a_shared_huddle_ends() {
@@ -7388,7 +7388,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-257]
     /// 分割の後の参加の行があっても、もう一方のログの行で終わった共有の参加は、Slack の終了の後も参加中に戻らない。
     #[test]
     fn a_shared_huddle_joined_after_the_split_stays_finished() {
@@ -7421,7 +7421,7 @@ mod tests {
         assert_eq!(s.events, [(12, true), (220, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-259]
     /// 専用のログを見つける前に共有の参加が終わっても、起動し直した通常版は、参加の行だけで次の参加をすぐに検出する。
     #[test]
     fn a_join_without_a_state_row_is_used_after_a_huddle_ends_before_the_split_is_found() {
@@ -7450,7 +7450,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-267]
     /// 分かれた後に通常版で共有の参加を終えて起動し直すと、ハドルの外の短い録音では始まらない。
     #[test]
     fn a_recording_after_a_shared_huddle_ends_in_the_regular_log_does_not_start() {
@@ -7484,7 +7484,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-267]
     /// 参加していない通常版が状態の行を書いて終了しても、Store 版の共有の参加は途切れない。
     #[test]
     fn a_state_row_of_the_other_slack_before_it_exits_does_not_interrupt_the_shared_huddle() {
@@ -7507,7 +7507,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (220, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-267]
     /// 分かれた後にほかの人の退出の行が出ても、起動時刻を 1 回読めないだけでは、聞くだけの参加は途切れない。
     #[test]
     fn unreadable_starts_after_a_peer_leave_do_not_interrupt_the_huddle_after_split() {
@@ -7551,7 +7551,7 @@ mod tests {
         s.to(120);
         assert_eq!(s.events, [(8, true), (100, false)]);
     }
-    // [MTG-050]
+    // [MTG-267]
     /// 分かれた後のほかの人の退出の行の後に `STARTED` の行が出ても、共有の参加は途切れない。
     #[test]
     fn a_started_row_after_a_peer_leave_does_not_interrupt_the_shared_huddle() {
@@ -7832,7 +7832,7 @@ mod tests {
         assert_eq!(s.slack.mode, SlackMode::Log);
     }
 
-    // [MTG-050]
+    // [MTG-268]
     /// パスを読めないプロセスがあっても、起動時からある使っていない Store 版のログは、退出の行を使わない根拠にしない。
     #[test]
     fn an_unused_log_does_not_hide_a_leave_row_while_the_path_is_unreadable() {
@@ -7877,7 +7877,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-259]
     /// 専用のログを見つける前に共有の参加が終わっても、起動し直した Store 版は、参加の行だけで次の参加をすぐに検出する。
     #[test]
     fn a_relaunched_store_joins_without_a_state_row_after_a_huddle_ends_before_the_split_is_found()
@@ -8014,7 +8014,7 @@ mod tests {
         s
     }
 
-    // [MTG-243][MTG-050]
+    // [MTG-243][MTG-268]
     /// プロセスの情報を一部だけ読めない間に、ほかの人の退出の行が出ても、聞くだけの参加は途切れない。
     #[test]
     fn a_peer_leave_while_some_processes_are_unreadable_does_not_interrupt_the_huddle_after_split()
@@ -8394,7 +8394,7 @@ mod tests {
         (joined, s.events)
     }
 
-    // [MTG-050]
+    // [MTG-259]
     /// 分かれた直後に終わったハドルの後は、どちらの Slack を起動し直しても、次の参加をすぐに検出する。
     #[test]
     fn the_next_huddle_starts_without_delay_after_either_slack_relaunches() {
@@ -8517,7 +8517,7 @@ mod tests {
             }
         }
     }
-    // [MTG-050]
+    // [MTG-261]
     /// 共有の参加を終えた行より後の `STARTED` の行は、Slack の再起動より前なら、未取得のままにする。
     #[test]
     fn a_started_row_after_the_end_of_a_shared_huddle_is_not_used_after_a_relaunch() {
@@ -8685,7 +8685,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-259]
     /// 共有の参加を終えた行から、専用のログを見つけるまでの間に Slack を起動し直しても、
     /// 起動し直す前の状態の行は未取得とし、次の参加をすぐに検出する。
     /// もう一方の Slack が後で終了するか起動し直す場合と、起動時刻を一時的に読めない場合も同じとする。
@@ -8759,7 +8759,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-261]
     /// 共有の参加を終えた行より後の `STARTED` の行も、そのログの Slack の起動時刻だけと比べる。
     /// もう一方の Slack が動き続けていても、Slack の再起動より前の `STARTED` は使わない。
     #[test]
@@ -8859,7 +8859,7 @@ mod tests {
         s
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn a_regular_state_does_not_delay_the_next_join_after_the_store_restarts() {
         let mut s = split_with_state_rows(true, false, Some(STORE));
@@ -8876,7 +8876,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn a_regular_state_does_not_end_the_next_listen_only_huddle() {
         let mut s = split_with_state_rows(true, true, None);
@@ -8927,7 +8927,7 @@ mod tests {
         s
     }
 
-    // [MTG-050]
+    // [MTG-260]
     #[test]
     fn overlapping_periods_after_a_rollback_do_not_share_the_end_again() {
         let mut s = join_after_clock_rollback(28);
@@ -8955,7 +8955,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn a_shared_end_clears_the_restarted_state_on_the_same_poll() {
         let mut s = split_with_state_rows(true, true, Some(STORE));
@@ -8967,7 +8967,7 @@ mod tests {
         assert!(!s.slack.view().in_huddle_with_capture(false));
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn a_late_state_in_the_log_that_ended_the_huddle_is_not_shared() {
         let mut s = split_with_state_rows(false, false, Some(STORE));
@@ -8978,7 +8978,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (80, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn a_new_shared_period_allows_a_new_shared_state() {
         let mut s = split_with_state_rows(false, false, None);
@@ -9037,7 +9037,7 @@ mod tests {
         assert_eq!(s.events, [(16, true), (80, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-260]
     #[test]
     fn a_delayed_end_inside_a_second_period_stays_local() {
         let mut s = join_after_clock_rollback(19);
@@ -9045,7 +9045,7 @@ mod tests {
         assert_eq!(s.events[2..], [(106, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-256][MTG-261]
     #[test]
     fn a_shared_join_during_the_missing_grace_ends_in_the_store_log() {
         let mut s = split_with_state_rows(false, false, None);
@@ -9121,14 +9121,14 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-096]
+    // [MTG-256][MTG-096]
     #[test]
     fn a_join_after_a_move_ends_with_the_store_leave() {
         join_before_store_log_creation(true, false, false);
         join_before_store_log_creation(true, true, false);
     }
 
-    // [MTG-050]
+    // [MTG-256]
     #[test]
     fn a_store_only_join_after_a_move_continues_until_the_leave() {
         join_before_store_log_creation(false, false, false);
@@ -9141,7 +9141,7 @@ mod tests {
         join_before_store_log_creation(false, true, true);
     }
 
-    // [MTG-050]
+    // [MTG-260]
     #[test]
     fn rereading_the_store_log_preserves_the_end_of_the_shared_huddle() {
         for case in 1..=3 {
@@ -9258,7 +9258,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-265][MTG-261]
     #[test]
     fn a_shared_end_survives_a_busy_mic_or_temporarily_unknown_paths() {
         for mic in [true, false] {
@@ -9299,7 +9299,7 @@ mod tests {
             .unwrap()
     }
 
-    // [MTG-050]
+    // [MTG-263]
     #[test]
     fn either_audio_signal_defers_the_shared_end() {
         for (mic, capture) in [(false, true), (true, false)] {
@@ -9323,7 +9323,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-256][MTG-264]
     #[test]
     fn shared_end_requires_a_later_state_from_an_eligible_writer() {
         for (start, end, finished) in [
@@ -9355,7 +9355,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-267]
     #[test]
     fn an_unreadable_peer_start_does_not_make_a_leave_after_the_split_local() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9371,7 +9371,7 @@ mod tests {
         assert_eq!(s.events, [(8, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-257]
     #[test]
     fn ending_a_shared_huddle_discards_a_pending_leave() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9742,7 +9742,7 @@ mod tests {
         assert!(s.events.is_empty());
     }
 
-    // [MTG-050]
+    // [MTG-256]
     #[test]
     fn an_end_at_the_shared_start_is_not_later_than_the_start() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9771,7 +9771,7 @@ mod tests {
         assert_eq!(s.events, [(36, true)]);
     }
 
-    // [MTG-050]
+    // [MTG-267]
     #[test]
     fn a_leave_after_the_split_counts_when_neither_start_is_known() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -9854,7 +9854,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-094]
+    // [MTG-256][MTG-094]
     #[test]
     fn a_regular_rejoin_moved_to_the_store_ends_in_the_regular_log() {
         for delay in [0, 6] {
@@ -9998,7 +9998,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-265]
     #[test]
     fn a_second_end_after_a_restart_preserves_the_deferred_end() {
         let mut s = Installs::running(&[REGULAR, STORE]);
@@ -10018,7 +10018,7 @@ mod tests {
         assert_eq!(s.events, [(8, true), (90, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-264]
     #[test]
     fn a_later_regular_launch_does_not_hide_a_shared_leave() {
         let mut s = both_logs(&[STORE]);
@@ -10245,7 +10245,7 @@ mod tests {
         assert_eq!(regular_state(&s).used, Some(true));
     }
 
-    // [MTG-254][MTG-050]
+    // [MTG-254][MTG-264]
     #[test]
     fn an_older_period_does_not_hide_a_shared_leave_after_clock_rollback() {
         let mut s = both_logs(&[STORE]);
@@ -10263,7 +10263,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (64, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-256]
     #[test]
     fn a_peer_leave_in_the_new_file_does_not_replace_a_moved_join() {
         let mut s = Installs::shared_then_split(&[REGULAR, STORE], false, 60, STORE);
@@ -10297,7 +10297,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (180, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-264][MTG-266]
     #[test]
     fn initial_read_uses_the_last_state_after_the_other_slack_restarted() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10481,7 +10481,7 @@ mod tests {
         assert!(s.slack.in_huddle_since_ms.is_none());
     }
 
-    // [MTG-050]
+    // [MTG-265]
     #[test]
     fn a_pending_end_for_the_dedicated_log_survives_a_regular_restart() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -10691,7 +10691,7 @@ mod tests {
         assert_eq!(s.events, [(26, true), (120, false)]);
     }
 
-    // [MTG-050][MTG-133]
+    // [MTG-263][MTG-050][MTG-133]
     #[test]
     fn another_install_cannot_end_the_captured_huddle_after_a_gap() {
         let mut s = both_logs(&[REGULAR, STORE]);
@@ -11014,7 +11014,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-258]
     #[test]
     fn a_join_at_the_exact_time_of_the_exit_is_discarded_in_the_same_poll() {
         let mut s = both_logs(&[STORE]);
@@ -11033,7 +11033,7 @@ mod tests {
         assert!(store.room.is_none() && store.join_at_ms.is_none());
     }
 
-    // [MTG-050]
+    // [MTG-258]
     #[test]
     fn a_join_after_the_exit_survives_until_started_arrives() {
         let mut s = both_logs(&[STORE]);
@@ -11077,7 +11077,7 @@ mod tests {
         }
     }
 
-    // [MTG-050][MTG-230]
+    // [MTG-260][MTG-230]
     #[test]
     fn a_known_shared_join_protects_the_next_store_join_after_clock_rollback() {
         let mut s = Installs::running(&[STORE]);
@@ -11189,7 +11189,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-258]
     #[test]
     fn a_deferred_end_preserves_the_join_in_the_next_gap() {
         let mut s = Installs::running(&[STORE]);
@@ -11312,7 +11312,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-260]
     #[test]
     fn a_rejoin_in_the_same_read_survives_an_older_end_after_clock_rollback() {
         let mut s = both_logs(&[STORE]);
@@ -11411,7 +11411,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-260]
     #[test]
     fn a_shared_join_ended_before_the_split_still_identifies_a_rejoin_after_clock_rollback() {
         let mut s = Installs::running(&[STORE]);
@@ -11437,7 +11437,7 @@ mod tests {
         );
     }
 
-    // [MTG-050]
+    // [MTG-263]
     #[test]
     fn the_initial_shared_join_waits_for_capture_to_end_after_the_first_split() {
         let mut s = Installs::running(&[STORE]);
@@ -11711,7 +11711,7 @@ mod tests {
         assert!(log.huddle_state.is_none());
     }
 
-    // [MTG-050]
+    // [MTG-263]
     #[test]
     fn a_deferred_end_respects_current_mic_use_and_the_previous_capture() {
         for (both, lingering, mic) in [
@@ -11752,7 +11752,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-263][MTG-050]
     #[test]
     fn a_pending_store_exit_cannot_erase_a_join_while_capture_continues() {
         let mut s = both_logs(&[STORE]);
@@ -11830,7 +11830,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-259]
     #[test]
     fn the_confirmed_store_end_does_not_override_mic_use_or_a_later_store_launch() {
         for rejoin in [false, true] {
@@ -12050,7 +12050,7 @@ mod tests {
         assert_eq!(s.events, [(26, true)]);
     }
 
-    // [MTG-084][MTG-050]
+    // [MTG-084][MTG-260][MTG-263]
     /// 時計が戻る前に保留した終了は、時計が戻った後も戻る前の参加に反映される。
     #[test]
     fn deferred_exit_before_rollback_still_ends_prior_join() {
@@ -12410,7 +12410,7 @@ mod tests {
         assert_eq!(s.events, [(32, true), (52, false)]);
     }
 
-    // [MTG-050]
+    // [MTG-256]
     /// 起動前の時計の戻りで未来に写った専用ログの終了は、起動後の通常版の参加を終了しない。
     #[test]
     fn pre_startup_future_ended_state_does_not_end_live_join() {
@@ -13274,7 +13274,7 @@ mod tests {
         }
     }
 
-    // [MTG-050]
+    // [MTG-267]
     #[test]
     fn shared_state_and_join_must_both_follow_the_launch() {
         let mut w = SlackWatcher::system();
@@ -13348,7 +13348,7 @@ mod tests {
         assert!(w.gap_packages.is_empty());
     }
 
-    // [MTG-050]
+    // [MTG-261]
     #[test]
     fn reused_file_identity_does_not_move_a_new_exit_to_the_past() {
         let mut s = split_with_state_rows(false, false, None);
@@ -13453,6 +13453,25 @@ mod tests {
             s.to(240);
             let end = if rejoin { 86 } else { 220 };
             assert_eq!(s.events, [(26, true), (end, false)], "rejoin={rejoin}");
+        }
+    }
+
+    // [MTG-269]
+    /// 専用のログを初めて読んだ回の参加と退出の行は、参加の判定に使う。次の回からの行は使わない。
+    #[test]
+    fn join_and_leave_rows_in_the_first_read_of_the_store_log_are_used() {
+        for (at, first) in [(61, true), (63, false)] {
+            let mut s = Installs::shared_then_split(&[REGULAR, STORE], false, 60, STORE);
+            s.write(REGULAR, &[]);
+            s.write(STORE, &[]);
+            if !first {
+                s.to(62);
+            }
+            s.write(STORE, &[("sh_room_leave,", at)]);
+            s.to(64);
+            let store = s.slack.logs.iter().find(|l| l.package().is_some());
+            let in_huddle = store.unwrap().view().in_huddle_with_capture(false);
+            assert_eq!(in_huddle, !first, "first={first}");
         }
     }
 
