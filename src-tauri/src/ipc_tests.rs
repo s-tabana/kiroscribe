@@ -630,7 +630,7 @@ fn every_frontend_command_reaches_a_handler() {
     assert!(unknown.to_string().contains("not found"), "{unknown}");
 }
 
-// [IDX-001]
+// [IDX-038][IDX-052]
 #[cfg(all(windows, feature = "e2e"))]
 #[test]
 fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
@@ -776,7 +776,7 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
 
 /// 過去のノートの索引は、相棒と「Kiroscribe の過去のノート」の両方がオンで保存したときに作り、
 /// ノートを保存するたびに更新し、ノートを削除したら消す。
-// [IDX-017][NOTE-015]
+// [IDX-017][IDX-122][IDX-123][NOTE-015][IDX-121][IDX-102]
 #[test]
 fn past_notes_are_indexed_while_both_settings_are_on() {
     #[cfg(feature = "e2e")]
@@ -832,8 +832,18 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
     settings["companionNotes"] = json!(false);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
     assert!(search("交通費").is_empty());
+    // オフのあいだは、「索引を作り直す」でもノートを入れ直さない
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
+    assert!(!app
+        .state::<crate::companion::CompanionState>()
+        .indexer
+        .notes_enabled());
     settings["companionNotes"] = json!(true);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    wait_for("交通費", vec![id.clone()]);
+
+    // 両方がオンなら、「索引を作り直す」でノートを入れ直す
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
     wait_for("交通費", vec![id.clone()]);
 
     // ノートを削除したら消す
@@ -844,7 +854,7 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
 /// 録音を始めたノートは、すぐに検索から外す（索引にある前の中身も出さない）。止め終えたら、止めたノートを入れ直す。
 /// 止めた直後に別のノートの録音が始まり、A を止める処理の知らせ（録音なし）が B の開始のあとに届いても、
 /// B を検索に戻さない（索引の状態は、録音の開始と、止めたノートを指定した完了の処理だけで変える）。
-// [IDX-016][IDX-017]
+// [IDX-016][IDX-123]
 #[test]
 fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     #[cfg(feature = "e2e")]

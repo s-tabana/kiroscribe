@@ -43,21 +43,21 @@ const IO_CASES: u32 = 64;
 /// CI 既定の実行件数（Slack ログの回転・再起動条件を広く検証するため 256 件とする）。
 const SLACK_IO_CASES: u32 = 256;
 
-/// 仕様（MTG-007・MTG-064）の開始確定時間（4 秒）。
+/// 仕様（MTG-007・MTG-148）の開始確定時間（4 秒）。
 const SPEC_START_CONFIRM_MS: i64 = 4_000;
 /// 仕様（MTG-008）の通常の終了猶予（20 秒）。
 const SPEC_DEFAULT_END_GRACE_MS: i64 = 20_000;
-/// 仕様（MTG-008・MTG-064）の録音セッション単独かつ録音中の終了猶予（5 分）。
+/// 仕様（MTG-008・MTG-137）の録音セッション単独かつ録音中の終了猶予（5 分）。
 const SPEC_CAPTURE_ONLY_END_GRACE_MS: i64 = 5 * 60 * 1_000;
-/// 仕様（MTG-064）の録音セッション読み取り失敗・読み残し時の保持時間（60 秒）。
+/// 仕様（MTG-143）の録音セッション読み取り失敗・読み残し時の保持時間（60 秒）。
 const SPEC_CAPTURE_HOLD_MS: i64 = 60_000;
-/// 仕様（MTG-052）の非参加中マイク継続によるマイク判定への切り替え時間（60 秒）。
+/// 仕様（MTG-117）の非参加中マイク継続によるマイク判定への切り替え時間（60 秒）。
 const SPEC_MIC_FALLBACK_MS: i64 = 60_000;
-/// 仕様（MTG-046・MTG-047）のブラウザ拡張機能通知の有効期限（75 秒）。
+/// 仕様（MTG-194・MTG-200）のブラウザ拡張機能通知の有効期限（75 秒）。
 const SPEC_STALE_MS: i64 = 75_000;
-/// 仕様（MTG-007・MTG-058）の会議検出および記録再生の調査間隔（2 秒）。
+/// 仕様（MTG-007・MTG-162）の会議検出および記録再生の調査間隔（2 秒）。
 const SPEC_POLL_MS: i64 = 2_000;
-/// 仕様（MTG-058）のメモリーに保持する会議検出記録の上限件数（300 件）。
+/// 仕様（MTG-153）のメモリーに保持する会議検出記録の上限件数（300 件）。
 const SPEC_RECORD_CAPACITY: usize = 300;
 
 /// 乱数の種と件数を固定した設定を返す。環境変数での上書きを許す。
@@ -468,7 +468,7 @@ fn spec_chosen(candidates: &[MeetingCandidate]) -> Option<MeetingCandidate> {
         })
 }
 
-/// MTG-006・MTG-064: 候補から、いま検出している会議を決める。
+/// MTG-006・MTG-136: 候補から、いま検出している会議を決める。
 /// 同じサービスに録音セッション以外の候補が無いときだけ、録音セッションだけを根拠にした会議とする。
 fn spec_detection(candidates: &[MeetingCandidate]) -> Option<Detection> {
     let chosen = spec_chosen(candidates)?;
@@ -488,7 +488,7 @@ fn spec_detection(candidates: &[MeetingCandidate]) -> Option<Detection> {
     })
 }
 
-/// MTG-041: 始まった会議自身の候補。
+/// MTG-041・MTG-085・MTG-087: 始まった会議自身の候補。
 /// ブラウザの会議はそのタブの候補、デスクトップの会議はそのアプリの候補とする。
 /// 識別が同じでも、サービスが違う候補は含めない。
 fn spec_is_own_candidate(meeting: &Detection, candidate: &MeetingCandidate) -> bool {
@@ -502,8 +502,8 @@ fn spec_is_own_candidate(meeting: &Detection, candidate: &MeetingCandidate) -> b
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0101))]
 
-    // [MTG-007][MTG-008][MTG-010][MTG-041][MTG-064]
-    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-010・MTG-041・MTG-064（開始・終了の対、無根拠開始禁止、継続中終了禁止、決定性）
+    // [MTG-007][MTG-008][MTG-010][MTG-041][MTG-068][MTG-069][MTG-085][MTG-086][MTG-142]
+    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-068・MTG-010・MTG-069・MTG-041・MTG-085・MTG-086・MTG-142（開始・終了の対、無根拠開始禁止、継続中終了禁止、決定性）
     #[test]
     fn meeting_tracker_lifecycle_and_determinism(steps in arb_step_sequence()) {
         let mut tracker = MeetingTracker::default();
@@ -511,7 +511,7 @@ proptest! {
         let own = Some(OWN_EXE_PATH);
         let mut now_ms = 0i64;
 
-        // MTG-007・MTG-008・MTG-064: 製品の定数と既定値が仕様の数値と一致することを確かめる。
+        // MTG-007・MTG-008・MTG-137: 製品の定数と既定値が仕様の数値と一致することを確かめる。
         prop_assert_eq!(tracker.start_confirm_ms, SPEC_START_CONFIRM_MS);
         prop_assert_eq!(DEFAULT_END_GRACE_MS, SPEC_DEFAULT_END_GRACE_MS);
         prop_assert_eq!(tracker.end_grace_ms, SPEC_DEFAULT_END_GRACE_MS);
@@ -548,7 +548,7 @@ proptest! {
             let detected = spec_detection(&candidates);
             prop_assert_eq!(detect(judged.as_ref(), own), detected);
 
-            // MTG-041: 進行中の会議は、自身の候補がある間と、
+            // MTG-041・MTG-085・MTG-086: 進行中の会議は、自身の候補がある間と、
             // MTG-006 で選んだ候補が同じサービスである間、続いているとみなす。
             let continuing = prev_active.is_some_and(|prev| {
                 let own_candidate = candidates.iter().any(|c| spec_is_own_candidate(&prev, c));
@@ -612,7 +612,7 @@ proptest! {
 
                     if continuing {
                         // 継続根拠がある間に終了してよいのは、未録音の capture_only 会議が
-                        // 別アプリの非 capture 根拠に 4 秒以上上書きされたときだけ（MTG-010・MTG-064）。
+                        // 別アプリの非 capture 根拠に 4 秒以上上書きされたときだけ（MTG-010・MTG-142）。
                         prop_assert!(
                             prev.capture_only && prev_rec != Some(prev.app),
                             "継続根拠があるのに終了した: prev={prev:?}, rec={prev_rec:?}"
@@ -659,7 +659,7 @@ proptest! {
                 None => {
                     prop_assert_eq!(tracker.active(), prev_active);
                     if let Some(prev) = prev_active {
-                        // MTG-008・MTG-041: 続いている回は進行中、続きでない回は終了の猶予の間になる。
+                        // MTG-008・MTG-041・MTG-085・MTG-086: 続いている回は進行中、続きでない回は終了の猶予の間になる。
                         let expected_phase = if continuing {
                             Phase::Active(prev.app)
                         } else {
@@ -690,7 +690,7 @@ proptest! {
                                 },
                                 _ => preempt_candidate_since = None,
                             }
-                            // MTG-008・MTG-010: 猶予か切替の条件に達した回は、終了していなければならない。
+                            // MTG-008・MTG-069: 猶予か切替の条件に達した回は、終了していなければならない。
                             let (_, co, last_seen) = active_state.expect("進行中状態がある");
                             let grace = if co && prev_rec == Some(prev.app) {
                                 SPEC_CAPTURE_ONLY_END_GRACE_MS
@@ -742,8 +742,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0102))]
 
-    // [MTG-005][MTG-006][MTG-040][MTG-055][MTG-056][MTG-057][MTG-064][LOG-005]
-    // 仕様: docs/spec/mtg.md MTG-005・MTG-006・MTG-055・MTG-056・MTG-064、docs/spec/log.md LOG-005
+    // [MTG-005][MTG-006][MTG-040][MTG-055][MTG-056][MTG-132][MTG-133][MTG-135][LOG-005]
+    // 仕様: docs/spec/mtg.md MTG-005・MTG-006・MTG-055・MTG-056・MTG-064・MTG-132〜MTG-135、docs/spec/log.md LOG-005
     #[test]
     fn meeting_detection_priority_and_exclusions(
         step in arb_step_blueprint(),
@@ -831,7 +831,7 @@ proptest! {
                     prop_assert!(has_capture);
                     prop_assert!(!d.via_browser && d.capture_only);
                 }
-                // capture_only は同じサービスに録音セッション以外の候補が無いときだけ真（MTG-064）。
+                // capture_only は同じサービスに録音セッション以外の候補が無いときだけ真（MTG-136）。
                 let has_non_capture_for_app = base_candidates
                     .iter()
                     .any(|c| c.service == d.app && c.source != SignalSource::Capture);
@@ -843,7 +843,7 @@ proptest! {
             }
         }
 
-        // Slack の録音セッションが Active であることだけでは、Slack ハドルの候補を作らない（MTG-050・MTG-064）。
+        // Slack の録音セッションが Active であることだけでは、Slack ハドルの候補を作らない（MTG-050・MTG-133）。
         let slack_capture_only_obs = Observation {
             capture: Some(CaptureSignal {
                 opened: true,
@@ -955,8 +955,8 @@ fn confirmed_obs(app: MeetingApp, at_ms: i64) -> Observation {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0103))]
 
-    // [MTG-007][MTG-008][MTG-010][MTG-064]
-    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-010・MTG-064（4 秒の開始確定、capture_only の 5 分/20 秒猶予、通常会議への昇格、未録音時の別アプリ切替）
+    // [MTG-007][MTG-008][MTG-010][MTG-067][MTG-068][MTG-137][MTG-138][MTG-140][MTG-142]
+    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-067・MTG-068・MTG-010・MTG-137・MTG-138・MTG-140・MTG-142（4 秒の開始確定、capture_only の 5 分/20 秒猶予、通常会議への昇格、未録音時の別アプリ切替）
     #[test]
     fn capture_only_grace_upgrade_and_preemption(
         app in arb_desktop_only_app(),
@@ -974,7 +974,7 @@ proptest! {
         ],
     ) {
         let mut tracker = MeetingTracker::default();
-        // MTG-007・MTG-008・MTG-064: 開始確定 4 秒と終了猶予 20 秒・5 分が仕様値と一致することを確かめる。
+        // MTG-007・MTG-008・MTG-137: 開始確定 4 秒と終了猶予 20 秒・5 分が仕様値と一致することを確かめる。
         prop_assert_eq!(tracker.start_confirm_ms, SPEC_START_CONFIRM_MS);
         prop_assert_eq!(DEFAULT_END_GRACE_MS, SPEC_DEFAULT_END_GRACE_MS);
         prop_assert_eq!(CAPTURE_ONLY_END_GRACE_MS, SPEC_CAPTURE_ONLY_END_GRACE_MS);
@@ -1074,8 +1074,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0104))]
 
-    // [MTG-007][MTG-008][MTG-064][LOG-005]
-    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-064、docs/spec/log.md LOG-005（失敗・読み残しの 60 秒保持と期限切れ、サンプル集約）
+    // [MTG-007][MTG-008][MTG-143][MTG-144][MTG-145][MTG-146][MTG-147][LOG-005]
+    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-143〜MTG-147、docs/spec/log.md LOG-005（失敗・読み残しの 60 秒保持と期限切れ、サンプル集約）
     #[test]
     fn capture_signal_hold_expiry_and_sample_aggregation(
         app in arb_desktop_only_app(),
@@ -1090,7 +1090,7 @@ proptest! {
     ) {
         // 1. 初めて読み切る前の失敗では候補を作らない。
         let mut tracker = MeetingTracker::default();
-        // MTG-007・MTG-008・MTG-064: 開始確定・保持・終了猶予の各定数が仕様値と一致する。
+        // MTG-007・MTG-008・MTG-143: 開始確定・保持・終了猶予の各定数が仕様値と一致する。
         prop_assert_eq!(tracker.start_confirm_ms, SPEC_START_CONFIRM_MS);
         prop_assert_eq!(CAPTURE_HOLD_MS, SPEC_CAPTURE_HOLD_MS);
         prop_assert_eq!(DEFAULT_END_GRACE_MS, SPEC_DEFAULT_END_GRACE_MS);
@@ -1450,8 +1450,8 @@ fn regular_slack_processes(started_ms: Option<i64>) -> Vec<SlackProcess> {
 proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0105))]
 
-    // [MTG-050][MTG-051][MTG-052][MTG-053]
-    // 仕様: docs/spec/mtg.md MTG-050・MTG-051・MTG-052・MTG-053（Slack ログの判定・ローテーション再起動・マイク切替・機密除去）
+    // [MTG-050][MTG-053][MTG-095][MTG-096][MTG-117][MTG-120]
+    // 仕様: docs/spec/mtg.md MTG-050・MTG-095・MTG-096・MTG-117・MTG-120・MTG-053（Slack ログの判定・ローテーション再起動・マイク切替・機密除去）
     #[test]
     fn slack_watcher_huddle_rotation_fallback_and_privacy(
         actions in arb_slack_actions(),
@@ -1460,7 +1460,7 @@ proptest! {
             SPEC_MIC_FALLBACK_MS..=(SPEC_MIC_FALLBACK_MS + 30_000),
         ],
     ) {
-        // MTG-052: マイク判定へ切り替える継続時間（60 秒）が仕様値と一致することを確かめる。
+        // MTG-117: マイク判定へ切り替える継続時間（60 秒）が仕様値と一致することを確かめる。
         prop_assert_eq!(MIC_FALLBACK_MS, SPEC_MIC_FALLBACK_MS);
 
         let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
@@ -1556,7 +1556,7 @@ proptest! {
                     if rotations == 0 {
                         let _ = fs::remove_file(&rotated_path);
                         fs::rename(&log_path, &rotated_path).unwrap();
-                        // MTG-051: ファイルが無い間が 20 秒未満なら、直前の参加状態を保ち、
+                        // MTG-095: ファイルが無い間が 20 秒未満なら、直前の参加状態を保ち、
                         // マイクの使用での判定へ切り替えない。
                         let first_missing_ms = now_ms + SPEC_POLL_MS;
                         let elapsed_ms = [0, later_ms[0], later_ms[1]];
@@ -1683,7 +1683,7 @@ proptest! {
             }
         }
 
-        // 最終状態を同期してから、再起動（新しい SlackWatcher）した場合と比べる（MTG-050・MTG-051）。
+        // 最終状態を同期してから、再起動（新しい SlackWatcher）した場合と比べる（MTG-050・MTG-096）。
         let processes = both_installs(last_poll_started, other_started_ms);
         let final_update = watcher.poll_with_processes(now_ms, false, &processes, last_poll_capture);
         let mut restarted = SlackWatcher::with_roots(local, roaming);
@@ -1722,7 +1722,7 @@ proptest! {
             final_update.view
         );
 
-        // MTG-052: 非参加中に 60 秒続けてマイクを使うとマイク判定へ切り替わり、次の参加行でログ判定へ戻る。
+        // MTG-117・MTG-120: 非参加中に 60 秒続けてマイクを使うとマイク判定へ切り替わり、次の参加行でログ判定へ戻る。
         let fb_dir = tempfile::tempdir().expect("フォールバック用一時ディレクトリ");
         let fb_roaming = fb_dir.path().join("roaming");
         let fb_log_dir = roaming_slack_log_dir(&fb_roaming);
@@ -1757,7 +1757,7 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(SLACK_IO_CASES, 0x4B49_524F_0108))]
 
-    // [MTG-050][MTG-051][MTG-052]
+    // [MTG-050][MTG-052][MTG-094][MTG-095][MTG-096][MTG-105][MTG-111]
     #[test]
     fn slack_rotation_preserves_unread_lines_until_missing_timeout(
         gap_ms in prop_oneof![0i64..40_000, Just(19_999), Just(20_000)],
@@ -1921,7 +1921,7 @@ fn format_signal_line(
     .to_string()
 }
 
-/// MTG-046 の文から候補があるタブを決めるための、テスト側の通知の記録。
+/// MTG-046・MTG-193・MTG-194 の文から候補があるタブを決めるための、テスト側の通知の記録。
 #[derive(Default)]
 struct SpecBrowserTabs {
     /// (実行ファイル名, プロセス ID, 起動時刻, タブ番号) ごとの、サイトとフレームごとの最後の通知。
@@ -1945,7 +1945,7 @@ impl SpecBrowserTabs {
             frames: BTreeMap::new(),
         };
         match op {
-            // MTG-043・MTG-046: ページが始まったフレームのマイクの数は 0。
+            // MTG-177・MTG-193: ページが始まったフレームのマイクの数は 0。
             // 最上位のフレーム（番号 0）で始まり直したら、そのタブの候補を消す。
             BrowserEventOp::PageStart {
                 tab_id,
@@ -1973,7 +1973,7 @@ impl SpecBrowserTabs {
                     .or_insert_with(|| new_tab(host));
                 tab.frames.insert(*frame_id, (*mic_count, at_ms));
             }
-            // MTG-046: 対象のサイトから移ったタブと、閉じたタブの候補を消す。
+            // MTG-193: 対象のサイトから移ったタブと、閉じたタブの候補を消す。
             BrowserEventOp::TabLeft { tab_id, .. } | BrowserEventOp::TabClosed { tab_id, .. } => {
                 self.tabs.remove(&key(*tab_id));
             }
@@ -2023,8 +2023,8 @@ fn tab_rows(view: &BrowserView, at_ms: i64) -> Vec<TabRow> {
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0106))]
 
-    // [MTG-046][MTG-047][MTG-048]
-    // 仕様: docs/spec/mtg.md MTG-046・MTG-047・MTG-048（拡張機能の鮮度 75 秒・プロセス終了・起動復元・未接続通知 1 回制限）
+    // [MTG-046][MTG-047][MTG-193][MTG-194][MTG-199][MTG-201][MTG-202][MTG-203]
+    // 仕様: docs/spec/mtg.md MTG-046・MTG-193・MTG-194・MTG-047・MTG-199・MTG-201・MTG-202・MTG-203（拡張機能の鮮度 75 秒・プロセス終了・起動復元・未接続通知 1 回制限）
     #[test]
     fn browser_signals_staleness_restart_and_notice_budget(
         ops in proptest::collection::vec(
@@ -2040,7 +2040,7 @@ proptest! {
         rotate_index in proptest::option::of(1usize..10),
         notice_allows in proptest::collection::vec(any::<bool>(), 1..8),
     ) {
-        // MTG-046・MTG-047: ブラウザ拡張機能通知の有効期限（75 秒）が仕様値と一致することを確かめる。
+        // MTG-194・MTG-199: ブラウザ拡張機能通知の有効期限（75 秒）が仕様値と一致することを確かめる。
         prop_assert_eq!(STALE_MS, SPEC_STALE_MS);
 
         let dir = tempfile::tempdir().expect("一時ディレクトリ作成");
@@ -2087,7 +2087,7 @@ proptest! {
             prop_assert_eq!(tab_rows(&view, now_ms), spec_tabs.active(now_ms, &both_running));
         }
 
-        // プロセス終了の反映と起動時復元（MTG-046・MTG-047）。
+        // プロセス終了の反映と起動時復元（MTG-193・MTG-199）。
         let mut final_running = Vec::new();
         if zen_alive_at_end {
             final_running.push(both_running[0].clone());
@@ -2099,7 +2099,7 @@ proptest! {
         let mut restarted_watcher = BrowserSignalWatcher::with_dir(dir.path());
         let restarted_final = restarted_watcher.poll(now_ms, &final_running);
 
-        // MTG-046: 終わったプロセスのタブは、候補から消える。
+        // MTG-193: 終わったプロセスのタブは、候補から消える。
         let expected_final = spec_tabs.active(now_ms, &final_running);
         prop_assert_eq!(tab_rows(&live_final, now_ms), expected_final);
 
@@ -2132,10 +2132,10 @@ proptest! {
             prop_assert!(!extension_connected(&live_final, "brave.exe"));
         }
 
-        // 75 秒より長く通知が途絶えたら、すべてのアクティブタブが消える（MTG-046）。
+        // 75 秒より長く通知が途絶えたら、すべてのアクティブタブが消える（MTG-194）。
         prop_assert!(active_tabs(&live_final, now_ms + SPEC_STALE_MS + 1).is_empty());
 
-        // 拡張機能未接続の通知は 1 ブラウザ 1 回までで、不許可（allow=false）時は 1 回に数えない（MTG-048）。
+        // 拡張機能未接続の通知は 1 ブラウザ 1 回までで、不許可（allow=false）時は 1 回に数えない（MTG-203）。
         let mut notices = ExtensionNotices::default();
         let mut notified_exes = BTreeSet::new();
         let mic_browsers = ["zen.exe", "brave.exe", "chrome.exe"];
@@ -2160,10 +2160,10 @@ proptest! {
 }
 
 // =============================================================================
-// 7. 元の判定と記録の再生の一致、伏せ字と形式の検証（MTG-046・MTG-058・MTG-059）
+// 7. 元の判定と記録の再生の一致、伏せ字と形式の検証（MTG-194・MTG-162〜MTG-171・MTG-174）
 // =============================================================================
 
-// MTG-058: 最上位のホストで判定できず、異なる通知元がマスクで同名になると、
+// MTG-167: 最上位のホストで判定できず、異なる通知元がマスクで同名になると、
 // 記録からは製品がホストを一意に決められなかったことを復元できない。
 fn has_masked_host_collision(tab: &BrowserBlueprint) -> bool {
     let top = tab.frames.iter().find(|f| f.frame_id == 0);
@@ -2219,7 +2219,7 @@ fn without_notification_times(mut signals: RecordedSignals) -> RecordedSignals {
     signals
 }
 
-/// MTG-058: 記録が、実行中に調べた様子を表すことを確かめる。
+/// MTG-058・MTG-151・MTG-152: 記録が、実行中に調べた様子を表すことを確かめる。
 ///
 /// - 各行の時刻は、調査した時刻である。
 /// - 各調査の時刻で有効な行（その時刻以前の最後の行）は、その調査の様子（通知の時刻を除く）と
@@ -2264,14 +2264,14 @@ fn check_record_follows_polls(
     Ok(())
 }
 
-/// MTG-058 の文から作る、記録の再生の期待値。
+/// MTG-162〜MTG-164 の文から作る、記録の再生の期待値。
 ///
 /// - 各行の様子が次の行まで続くものとして、前の行から 2 秒ごとに補って調べる。
 /// - 次の行に直前の調査時刻（`previousAt`）があれば、その時刻まで調べる。
 /// - 次の実測時刻まで 2 秒を確保できない調査は補わない。次の行の時刻では、その行の様子だけを調べる。
 /// - 最後の行の後は、会議の終了猶予を超えるまで調べる。
 ///
-/// MTG-058 は 20 分を超える区間の中間を飛ばすが、様子が同じ区間では出来事が変わらないため、全区間を調べる。
+/// MTG-162 は 20 分を超える区間の中間を飛ばすが、様子が同じ区間では出来事が変わらないため、全区間を調べる。
 fn spec_replay(record: &MeetingRecord) -> Vec<String> {
     let mut tracker = MeetingTracker::default();
     let mut events = Vec::new();
@@ -2375,7 +2375,7 @@ fn run_recorded(steps: &[RecordStep], with_delay: bool) -> RecordedRun {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0107))]
 
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-153][MTG-162][MTG-167][MTG-168][MTG-174]
     #[test]
     fn meeting_record_redacted_replay_invariance_and_validation(
         steps in proptest::collection::vec(
@@ -2389,7 +2389,7 @@ proptest! {
             1..12,
         ),
     ) {
-        // MTG-007・MTG-058: 調査間隔（2 秒）と記録の上限件数（300 件）が仕様値と一致することを確かめる。
+        // MTG-007・MTG-153・MTG-162: 調査間隔（2 秒）と記録の上限件数（300 件）が仕様値と一致することを確かめる。
         prop_assert_eq!(POLL_MS, SPEC_POLL_MS);
         prop_assert_eq!(CAPACITY, SPEC_RECORD_CAPACITY);
 
@@ -2401,7 +2401,7 @@ proptest! {
         let record = run.record;
         let redacted = record.redacted();
 
-        // JSON 往復でも形式が保たれ、不正な形式や未知の源は拒否される（MTG-058）。
+        // JSON 往復でも形式が保たれ、不正な形式や未知の源は拒否される（MTG-168）。
         let json_text = serde_json::to_string(&redacted).expect("JSON 化");
         let reloaded = load_record(&json_text).expect("保存済み記録の再読込");
         prop_assert_eq!(&reloaded, &redacted);
@@ -2409,7 +2409,7 @@ proptest! {
         let replayed = replay(&record).expect("元の記録の再生");
         let replayed_redacted = replay(&redacted).expect("伏せ字後の記録の再生");
 
-        // MTG-058: 再生は、記録の行の間の調査を 2 秒ごとに補う。
+        // MTG-162: 再生は、記録の行の間の調査を 2 秒ごとに補う。
         // 再生の出来事は、テスト側で同じ規則のとおりに補って判定した出来事と一致する。
         prop_assert_eq!(&replayed, &spec_replay(&record));
         // ホスト名の重複が無ければ、記録の行が各調査の様子と出来事を表すことを確かめる。
@@ -2428,10 +2428,10 @@ proptest! {
             prop_assert_eq!(&replay(&undelayed.record).expect("遅れの無い記録の再生"), &undelayed.events);
         }
 
-        // MTG-059: ZIP 用に伏せ字化した記録を再生しても結果が変わらない。
+        // MTG-174: ZIP 用に伏せ字化した記録を再生しても結果が変わらない。
         prop_assert_eq!(&replayed_redacted, &replayed);
 
-        // 未知の format・未知の源フィールドはエラーになる（MTG-058）。
+        // 未知の format・未知の源フィールドはエラーになる（MTG-168）。
         prop_assert_eq!(
             load_record(r#"{"format":"kiroscribe-meeting-signals/999","appVersion":"0.5.11","entries":[]}"#),
             Err(ReplayError::Format)
@@ -2469,7 +2469,7 @@ fn notified_meet_tab(notified_at_ms: i64) -> BrowserView {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0109))]
 
-    // [MTG-046][MTG-058][MTG-059]
+    // [MTG-152][MTG-167][MTG-174]
     #[test]
     fn meeting_record_replays_notification_refreshes_and_gaps(
         intervals in proptest::collection::vec(

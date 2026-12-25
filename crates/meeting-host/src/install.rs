@@ -478,7 +478,7 @@ mod tests {
         path
     }
 
-    // [MTG-045]
+    // [MTG-045][MTG-184][MTG-185]
     #[test]
     fn registers_two_manifests_and_four_keys_without_rewriting_the_same_values() {
         let root = crate::test_dir("register");
@@ -519,7 +519,33 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    /// Chrome・Edge・Chromium のキーには chromium.json、Mozilla のキーには firefox.json のフルパスを書く。
+    // [MTG-184]
+    #[test]
+    fn each_browser_key_points_to_its_manifest() {
+        let root = crate::test_dir("keys");
+        let _cleanup = crate::RemoveDir(root.clone());
+        let local = root.join("local");
+        let mut registry = MemoryRegistry::default();
+        register(&bundled(&root), "0.5.2", &local, &mut registry).unwrap();
+        let host = local.join(DATA_DIR).join(HOST_DIR);
+        for (vendor, manifest) in [
+            (r"Google\Chrome", CHROMIUM_MANIFEST),
+            (r"Microsoft\Edge", CHROMIUM_MANIFEST),
+            ("Chromium", CHROMIUM_MANIFEST),
+            ("Mozilla", FIREFOX_MANIFEST),
+        ] {
+            let key =
+                format!(r"Software\{vendor}\NativeMessagingHosts\dev.kiroscribe.meeting_signals");
+            assert_eq!(
+                registry.read_default(&key).unwrap(),
+                Some(host.join(manifest).display().to_string()),
+                "{key}"
+            );
+        }
+    }
+
+    // [MTG-187][MTG-191]
     #[test]
     fn removes_old_versions_and_temps_and_keeps_the_signal_file_on_uninstall() {
         let root = crate::test_dir("uninstall");
@@ -548,7 +574,42 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    /// マニフェストは一時ファイルから置き換える。マニフェストもホストも、成功しても失敗しても一時ファイルを残さない。
+    // [MTG-186]
+    #[test]
+    fn registration_leaves_no_temporary_files() {
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let root = crate::test_dir("manifest-temp");
+        let _cleanup = crate::RemoveDir(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(CHROMIUM_MANIFEST);
+        fs::write(&path, b"old").unwrap();
+        write_if_changed(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(&root), [CHROMIUM_MANIFEST]);
+
+        // 一時ファイルを書いた後の置き換えだけを失敗させる
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let parent = blocked.join("..");
+        assert!(write_if_changed(&parent, b"new").is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let source = blocked.join("source.exe");
+        fs::write(&source, b"host").unwrap();
+        assert!(copy_exe(&source, &parent).is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let host = blocked.join("host.exe");
+        copy_exe(&source, &host).unwrap();
+        assert_eq!(names(&blocked), ["host.exe", "source.exe"]);
+    }
+
     #[test]
     fn deletes_the_temp_file_when_replacing_the_host_fails() {
         let root = crate::test_dir("temp");
@@ -564,7 +625,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187][MTG-189]
     #[test]
     fn a_busy_old_host_is_left_and_removed_on_the_next_cleanup() {
         let root = crate::test_dir("busy-host");
@@ -633,7 +694,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187]
     #[test]
     fn cleanup_does_not_ask_to_delete_the_current_version() {
         let root = crate::test_dir("keep-current");

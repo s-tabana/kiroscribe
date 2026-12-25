@@ -701,6 +701,7 @@ mod tests {
         assert!(!fallbacks(Some(&other_models), "claude-opus-5-6"));
     }
 
+    // [CMP-068]
     #[tokio::test]
     async fn a_single_message_drops_effort_and_keeps_the_output_format() {
         let server = MockServer::start().await;

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { BackendContext, type Backend } from "../lib/backend";
@@ -70,7 +70,7 @@ describe("CompanionWindow", () => {
     vi.useRealTimers();
   });
 
-  it("[CMP-049] 登録後の取得だけで窓を表示し、遅れて届いた初回の空の応答を無視する", async () => {
+  it("登録後の取得だけで窓を表示し、遅れて届いた初回の空の応答を無視する", async () => {
     const backend = createMemoryBackend();
     let finish!: (state: CompanionWindowPayload | null) => void;
     let ready!: () => void;
@@ -112,7 +112,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByRole("timer")).toHaveTextContent("32:01");
   });
 
-  it.each([null, payload({ noteId: "old" })])("[CMP-049] 通知の後に届く古い窓の状態を使わない（%#）", async (old) => {
+  it.each([null, payload({ noteId: "old" })])("通知の後に届く古い窓の状態を使わない（%#）", async (old) => {
     const backend = createMemoryBackend();
     let finish!: (state: CompanionWindowPayload | null) => void;
     vi.spyOn(backend, "getCompanionWindowState").mockReturnValue(new Promise((resolve) => { finish = resolve; }));
@@ -122,7 +122,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("会議の相棒")).toBeInTheDocument();
   });
 
-  it("[CMP-048] 場面1・2: 録音中は帯で聞き取り中と件数を出し、検索中は帯の文を切り替える", async () => {
+  it("[CMP-048][CMP-088][CMP-090] 場面1・2: 録音中は帯で聞き取り中と件数を出し、検索中は帯の文を切り替える", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(payload({ revision: 1, mode: "pill" }));
     renderWindow(backend);
@@ -147,7 +147,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("1 件")).toBeInTheDocument();
   });
 
-  it("[CMP-049][CMP-045] 場面3・4: 資料が見つかると大きく表示し、2件目では前を1行に畳み押すと切り替えられる", async () => {
+  it("[CMP-049][CMP-091][CMP-092][CMP-045] 場面3・4: 資料が見つかると大きく表示し、2件目では前を1行に畳み押すと切り替えられる", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
       payload({
@@ -190,7 +190,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByRole("button", { name: new RegExp(R2.title) })).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("[CMP-050] 場面5: コピー・開く・詳細の操作と失敗時の表示を扱う", async () => {
+  it("[CMP-050][CMP-094][CMP-095] 場面5: コピー・開く・詳細の操作と失敗時の表示を扱う", async () => {
     vi.useFakeTimers();
     const openFile = vi.fn().mockResolvedValue(undefined);
     const openNote = vi.fn().mockResolvedValue(undefined);
@@ -293,7 +293,27 @@ describe("CompanionWindow", () => {
     expect(screen.getByRole("button", { name: new RegExp(R1.title) })).toBeInTheDocument();
   });
 
-  it("[CMP-052] 場面7: 畳む・閉じる操作と、新着の帯を押して広げる動きを確認する", async () => {
+  it("[CMP-051] 見つからなかった通知は、見つかった資料より前に並べる", async () => {
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        mode: "expanded",
+        freshSegmentId: R2.segmentId,
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+        found: [R2, R1],
+      }),
+    );
+    const { container } = renderWindow(backend);
+
+    await screen.findByText("見つかりませんでした：出張の日当の規程");
+    const rows = Array.from(container.querySelector(".cw-list-inner")!.children) as HTMLElement[];
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("見つかりませんでした：出張の日当の規程10 秒で消えます");
+    expect(rows[1]).toHaveAccessibleName(R2.title);
+    expect(rows[2]).toHaveTextContent(R1.title);
+  });
+
+  it("[CMP-052][CMP-098][CMP-099] 場面7: 畳む・閉じる操作と、新着の帯を押して広げる動きを確認する", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
       payload({
@@ -324,7 +344,7 @@ describe("CompanionWindow", () => {
     await waitFor(() => expect(backend.companionWindowClosed).toBe(true));
   });
 
-  it("[CMP-048][CMP-051] 帯の「見つかりませんでした」は 10 秒表示して消し、聞き取り中または回数上限の停止中へ戻す", async () => {
+  it("[CMP-089][CMP-090][CMP-096] 帯の「見つかりませんでした」は 10 秒表示して消し、聞き取り中または回数上限の停止中へ戻す", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
@@ -376,7 +396,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("相棒 停止中（回数の上限）")).toBeInTheDocument();
   });
 
-  it("[CMP-048][CMP-052] 帯で新着と調べているが重なるときは新着を優先し、広げるまで残す", async () => {
+  it("[CMP-087][CMP-088][CMP-098][CMP-099] 帯で新着と調べているが重なるときは新着を優先し、広げるまで残す", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
       payload({
@@ -423,7 +443,7 @@ describe("CompanionWindow", () => {
     expect(container.querySelector(".cw-pill")).not.toHaveClass("is-hasnew");
   });
 
-  it("[CMP-048][CMP-051] 帯で調べていると見つからなかったが重なるときは調べていますを優先する", async () => {
+  it("[CMP-087][CMP-088][CMP-096] 帯で調べていると見つからなかったが重なるときは調べていますを優先する", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
@@ -468,7 +488,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("相棒 聞き取り中")).toBeInTheDocument();
   });
 
-  it("[CMP-048][CMP-051][CMP-052] 帯に見つからなかったが出ている間に新着が届くと新着へ切り替える", async () => {
+  it("[CMP-087][CMP-096][CMP-098] 帯に見つからなかったが出ている間に新着が届くと新着へ切り替える", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
@@ -506,7 +526,7 @@ describe("CompanionWindow", () => {
     expect(screen.queryByText("見つかりませんでした：出張の日当の規程")).not.toBeInTheDocument();
   });
 
-  it("[CMP-048][CMP-051] 帯の「見つかりませんでした」の 10 秒がたつ前に次の検索が始まると「調べています」へ切り替える", async () => {
+  it("[CMP-087][CMP-088][CMP-096] 帯の「見つかりませんでした」の 10 秒がたつ前に次の検索が始まると「調べています」へ切り替える", async () => {
     vi.useFakeTimers();
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
@@ -562,7 +582,7 @@ describe("CompanionWindow", () => {
     expect(screen.getByText("相棒 聞き取り中")).toBeInTheDocument();
   });
 
-  it("[CMP-045][CMP-049][SEC-009] HTML タグを含む資料名や抜粋を文字として表示し、抜粋が空なら抜粋欄を出さない", async () => {
+  it("[CMP-045][CMP-093][SEC-009] HTML タグを含む資料名や抜粋を文字として表示し、抜粋が空なら抜粋欄を出さない", async () => {
     const dangerous: CompanionResult = {
       segmentId: 40,
       title: '<img src=x onerror="alert(1)">手順書',
@@ -591,7 +611,100 @@ describe("CompanionWindow", () => {
     expect(container.querySelector(".cw-excerpt")).toBeNull();
   });
 
-  it("[CMP-050] メインウィンドウは open-companion-detail を受けると該当ノートの資料詳細を開く", async () => {
+  it("[CMP-045][CMP-093] HTML タグを含む場所・抜粋・該当する箇所・発言を、文字として表示する", async () => {
+    const tagged: CompanionResult = {
+      ...R1,
+      location: "D:\\共有資料\\<b>manual</b>.txt",
+      excerpt: '手順は <img src=x onerror="alert(1)">次のとおり。<i>申請は月末まで</i>に出す。',
+      passage: "<i>申請は月末まで</i>",
+      utterance: "<script>alert(2)</script>はどこですか",
+    };
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: tagged.segmentId, found: [tagged] }));
+    const { container } = renderWindow(backend);
+
+    const card = await screen.findByRole("article", { name: tagged.title });
+    expect(card.querySelector(".cw-card-meta")).toHaveTextContent(tagged.location);
+    expect(card.querySelector(".cw-excerpt")).toHaveTextContent(tagged.excerpt!);
+    expect(card.querySelector("mark")).toHaveTextContent(tagged.passage!);
+    expect(card).toHaveTextContent(`きっかけ：「${tagged.utterance}」`);
+    expect(container.querySelector("img, script, b, i")).toBeNull();
+  });
+
+  it("[CMP-048][CMP-088][CMP-099] 帯には広げるボタンと閉じるボタンがあり、調べている間は回る印を付ける", async () => {
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(payload());
+    const { container } = renderWindow(backend);
+
+    expect(await screen.findByText("相棒 聞き取り中")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "広げる" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "閉じる" })).toBeInTheDocument();
+    expect(container.querySelector(".spinner")).toBeNull();
+
+    act(() => backend.setCompanionWindow(payload({ revision: 2, searching: "経費精算の手順" })));
+    expect(screen.getByText(/調べています：/).previousElementSibling).toHaveClass("spinner");
+
+    fireEvent.click(screen.getByRole("button", { name: "広げる" }));
+    expect(await screen.findByText("会議の相棒")).toBeInTheDocument();
+  });
+
+  it("[CMP-091][CMP-092] 広げた上部と、新しい順の一覧の内容を表示する", async () => {
+    const backend = createMemoryBackend();
+    vi.spyOn(backend, "getRecordingStatus").mockResolvedValue({
+      noteId: "note-1", state: "recording", elapsedMs: 0, runningSince: Date.now() - 1_800_000, sources: ["me"],
+    });
+    backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: R3.segmentId, found: [R3, R2, R1] }));
+    const { container } = renderWindow(backend);
+
+    const head = within((await screen.findByText("会議の相棒")).closest("header") as HTMLElement);
+    expect(head.getByText("3 件")).toBeInTheDocument();
+    expect(await head.findByRole("timer")).toHaveTextContent(/^30:0\d$/);
+    expect(head.getByRole("button", { name: "折りたたむ" })).toBeInTheDocument();
+    expect(head.getByRole("button", { name: "閉じる" })).toBeInTheDocument();
+
+    const [first, ...rest] = Array.from(container.querySelector(".cw-list-inner")!.children) as HTMLElement[];
+    const card = within(first);
+    expect(first).toHaveAccessibleName(R3.title);
+    expect(card.getByText("新着")).toBeInTheDocument();
+    expect(first.querySelector(".cw-card-meta")).toHaveTextContent(`ローカルのフォルダ · ${R3.location}`);
+    expect(first.querySelector(".cw-excerpt")).toHaveTextContent(R3.excerpt!);
+    expect(card.getByText(R3.passage!).tagName).toBe("MARK");
+    expect(card.getByText(`きっかけ：「${R3.utterance}」`)).toBeInTheDocument();
+    expect(card.getAllByRole("button").map((button) => button.textContent)).toEqual(["パスをコピー", "ファイルを開く", "詳細"]);
+
+    // それまでの資料は、資料名と探し先だけの 1 行にする
+    expect(rest.map((row) => row.textContent)).toEqual([
+      `${R2.title}Kiroscribe の過去のノート`,
+      `${R1.title}ローカルのフォルダ`,
+    ]);
+  });
+
+  it("[CMP-066] 該当する箇所が抜粋の中にないときは、強調せずに抜粋を表示する", async () => {
+    for (const passage of [null, "AI が作った文"]) {
+      const backend = createMemoryBackend();
+      backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: R1.segmentId, found: [{ ...R1, passage }] }));
+      const { container, unmount } = renderWindow(backend);
+      expect(await screen.findByText(R1.excerpt!)).toBeInTheDocument();
+      expect(container.querySelector("mark")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("[CMP-050] クリップボードに書き込めないときは、きっかけの行を 3 秒変える", async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+    vi.spyOn(backend, "copyText").mockRejectedValue(new Error("clipboard"));
+    backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: R1.segmentId, found: [R1] }));
+    await act(async () => { renderWindow(backend); });
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "パスをコピー" })); });
+    expect(screen.getByRole("status")).toHaveTextContent("コピーできませんでした");
+    act(() => { vi.advanceTimersByTime(3_000); });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByText(`きっかけ：「${R1.utterance}」`)).toBeInTheDocument();
+  });
+
+  it("[CMP-095] メインウィンドウは open-companion-detail を受けると該当ノートの資料詳細を開く", async () => {
     const base = createMemoryBackend();
     const note = await base.createNote();
     await base.updateNote(note.id, { title: "経理の定例" });
@@ -628,7 +741,7 @@ describe("CompanionWindow", () => {
     utterance: "経費の申請のページ、どこでしたっけ",
   };
 
-  it("[CMP-022][CMP-050][IDX-026][IDX-033] ブラウザの資料は、ホスト名を添えて表示し、URL をコピーしてブラウザで開く", async () => {
+  it("[CMP-022][CMP-050][CMP-094][IDX-026][IDX-033] ブラウザの資料は、ホスト名を添えて表示し、URL をコピーしてブラウザで開く", async () => {
     const openPage = vi.fn().mockResolvedValue(undefined);
     const base = createMemoryBackend();
     base.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: PAGE.segmentId, found: [PAGE] }));

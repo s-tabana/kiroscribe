@@ -16,7 +16,7 @@
   Slack の判定方法の切り替えは `meeting.slack.switched` に記録する。
   マイクでの判定を続ける間は、理由が変わったときだけ記録する。
   ログでの判定に戻った回は、切り替えの理由を付けない。
-  判定の様子に出すログの場所が変わった回に `meeting.slack.log_switched` を書く（MTG-049）。
+  判定の様子に出すログの場所が変わった回に `meeting.slack.log_switched` を書く（MTG-093）。
   この出来事の欄は、新しい場所の種類（`location`）だけとする。
   種類は、読んだログの保存場所で決める。
   Microsoft Store 版は `store`、MSIX 版は `msix`、通常版は `regular` とする。

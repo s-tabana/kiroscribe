@@ -8,7 +8,7 @@ import { closeSettings, openSettings, sel } from "../lib/ui.mjs";
 
 const BROWSERS = ["Chrome", "Edge", "Brave", "Vivaldi", "Opera", "Arc", "Firefox", "Zen"];
 
-test("[MTG-062] 設定の会議の自動検出に、信号の源ごとの状態を表示する", async (ctx) => {
+test("[MTG-062][MTG-205][MTG-207][MTG-208][MTG-209] 設定の会議の自動検出に、信号の源ごとの状態を表示する", async (ctx) => {
   fs.writeFileSync(ctx.work.file("meeting.txt"), "");
   const session = await ctx.launch();
   await openSettings(session);

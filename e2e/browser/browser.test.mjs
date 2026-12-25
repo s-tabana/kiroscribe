@@ -86,7 +86,7 @@ async function runCase(name, start) {
 }
 
 test(
-  "[MTG-043] Firefox に署名した xpi を常設で入れると、hello と page-start と mics の 1 と 0 と tab-closed が届く",
+  "[MTG-043][MTG-177][MTG-178][MTG-179] Firefox に署名した xpi を常設で入れると、hello と page-start と mics の 1 と 0 と tab-closed が届く",
   { ...linuxOnly, timeout: 180_000 },
   async () => {
     await runCase("firefox-signed", () => startFirefox({ mode: "signed", binary: firefox, driver }));
@@ -94,7 +94,7 @@ test(
 );
 
 test(
-  "[MTG-043] ソースを Firefox に一時で入れると、hello と page-start と mics の 1 と 0 と tab-closed が届く",
+  "[MTG-043][MTG-177][MTG-178][MTG-179] ソースを Firefox に一時で入れると、hello と page-start と mics の 1 と 0 と tab-closed が届く",
   { ...linuxOnly, timeout: 180_000 },
   async () => {
     await runCase("firefox-source", () => startFirefox({ mode: "source", binary: firefox, driver }));
@@ -102,7 +102,7 @@ test(
 );
 
 test(
-  "[MTG-043] 配布と同じフォルダを Chromium に読むと、hello と page-start と mics の 1 と 0 と tab-closed が届く",
+  "[MTG-043][MTG-177][MTG-178][MTG-179] 配布と同じフォルダを Chromium に読むと、hello と page-start と mics の 1 と 0 と tab-closed が届く",
   { ...linuxOnly, timeout: 180_000 },
   async () => {
     await runCase("chromium", () => startChromium(chromium));

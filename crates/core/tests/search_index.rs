@@ -277,7 +277,7 @@ fn watches_the_folder_and_reflects_changes() {
 }
 
 /// 更新日時と大きさが変わっていないファイルは読み直さない（作り直すときだけ、すべて読み直す）。
-// [IDX-009][IDX-011]
+// [IDX-093][IDX-011]
 #[test]
 fn unchanged_files_are_not_reread_until_rebuild() {
     let f = fixture();
@@ -314,7 +314,7 @@ fn unchanged_files_are_not_reread_until_rebuild() {
     assert!(search(&f, "a案").is_empty());
 }
 
-// [IDX-010]
+// [IDX-010][IDX-095]
 #[test]
 fn removing_a_folder_drops_its_files_but_a_missing_folder_keeps_them() {
     let f = fixture();
@@ -368,7 +368,7 @@ fn partly_indexed_folder_is_marked() {
     );
 }
 
-// [IDX-028][IDX-011]
+// [IDX-028][IDX-103]
 #[test]
 fn turning_off_clears_the_index_and_keeps_the_folders() {
     let f = fixture();
@@ -397,7 +397,7 @@ fn turning_off_clears_the_index_and_keeps_the_folders() {
 }
 
 /// オフにしたら、索引のファイルを消し終えてから「オフ」を知らせる。資料の中身は、本体にも -wal にも残らない。
-// [IDX-028]
+// [IDX-116][IDX-119]
 #[test]
 fn turning_off_erases_the_files_before_reporting_off() {
     let f = fixture_with_disk_check(Intervals::default(), true);
@@ -437,7 +437,7 @@ fn turning_off_erases_the_files_before_reporting_off() {
 }
 
 /// 索引のファイルを消せないとき（ほかのプログラムが開いているなど）も、中身は空にする。
-// [IDX-028]
+// [IDX-116]
 #[cfg(unix)]
 #[test]
 fn turning_off_empties_the_index_even_when_the_files_cannot_be_removed() {
@@ -461,7 +461,7 @@ fn turning_off_empties_the_index_even_when_the_files_cannot_be_removed() {
 }
 
 /// 「中身を送らない」を切り替えても、調べ直さず、作っている途中の処理を止めず、状態と更新した時刻も変えない。
-// [IDX-034]
+// [IDX-061]
 #[test]
 fn no_content_option_does_not_rescan() {
     let f = fixture();
@@ -507,7 +507,7 @@ fn no_content_option_does_not_rescan() {
 
 /// 命令の戻り値は、命令を出した時点の状態（作業用のスレッドの進み方によらない）。
 /// 空のフォルダはすぐ作り終えるので、命令のあとに状態を読み直すと「できている」が返ることがある。
-// [IDX-008]
+// [IDX-089]
 #[test]
 fn commands_return_the_status_at_the_time_of_the_command() {
     let f = fixture();
@@ -546,7 +546,6 @@ fn commands_return_the_status_at_the_time_of_the_command() {
 }
 
 /// 状態の番号は、知らせるたびに増える（画面は、古い戻り値で新しい知らせを上書きしない）。
-// [IDX-008]
 #[test]
 fn revisions_increase_with_every_status() {
     let f = fixture();
@@ -600,7 +599,7 @@ fn changes_are_reflected_while_other_files_keep_changing() {
 
 /// 見張っているフォルダが見つからなくなっても（ドライブが外れたなど）、索引は消さずに「見つかりません」にする。
 /// 戻ったら、見つからないあいだの変更を索引に反映し、また見張る。
-// [IDX-010]
+// [IDX-095]
 #[test]
 fn a_watched_folder_that_disappears_keeps_its_index() {
     // 見張れないフォルダの見直し（30 分）を待たずに、フォルダそのものを確かめる間隔で、戻ったことに気づく
@@ -650,7 +649,7 @@ fn a_watched_folder_that_disappears_keeps_its_index() {
 
 /// 見張っているフォルダを移して、すぐに同じ名前のフォルダを作っても、新しいフォルダを調べ直して見張る。
 /// 移した先のフォルダの変更は、索引に入れない。
-// [IDX-010]
+// [IDX-097]
 #[test]
 fn a_watched_folder_replaced_by_one_of_the_same_name_is_watched_again() {
     let f = fixture_with(Intervals {
@@ -686,7 +685,7 @@ fn a_watched_folder_replaced_by_one_of_the_same_name_is_watched_again() {
 }
 
 /// 見直しても索引が変わらなければ、更新した時刻は変えない。
-// [IDX-008]
+// [IDX-088]
 #[test]
 fn updated_at_moves_only_when_the_index_changes() {
     let f = fixture_with(Intervals {
@@ -729,7 +728,6 @@ fn updated_at_moves_only_when_the_index_changes() {
 }
 
 /// アプリを終えるときは、窓口が残っていても作業用のスレッドを止めて、終わるのを待てる。
-// [IDX-012]
 #[test]
 fn shutdown_and_wait_stops_the_worker_while_handles_remain() {
     let f = fixture();
@@ -748,7 +746,6 @@ fn shutdown_and_wait_stops_the_worker_while_handles_remain() {
 }
 
 /// 作業用のスレッドは、最後の窓口がなくなったら止まり、一時フォルダを作り直さない。
-// [IDX-012]
 #[test]
 fn dropping_the_indexer_stops_the_worker() {
     let dir = tempfile::tempdir().unwrap();
@@ -771,7 +768,7 @@ fn dropping_the_indexer_stops_the_worker() {
 
 /// 足したあとで、フォルダそのものがリンクに替わっても、リンクの先（範囲の外）のファイルを索引に入れない。
 /// 見張りの知らせで 1 つずつ反映する経路・すべてを調べ直す経路・作り直しのどれでも入れず、それまでの索引は残す。
-// [IDX-027][IDX-010]
+// [IDX-027][IDX-095]
 #[cfg(unix)]
 #[test]
 fn a_folder_replaced_by_a_link_does_not_bring_in_files_outside_it() {
@@ -818,7 +815,7 @@ fn a_folder_replaced_by_a_link_does_not_bring_in_files_outside_it() {
 /// 足したあとで、探すフォルダより上のフォルダがリンクに替わり、別の場所の同じ名前のフォルダを指すようになっても、
 /// その中身を索引に入れない。見張りの知らせ・すべてを調べ直す経路・作り直しのどれでも入れず、それまでの索引は残す。
 /// 上のフォルダが戻ったら、もとのフォルダとして調べ直す。
-// [IDX-027][IDX-010]
+// [IDX-050][IDX-051][IDX-095]
 #[cfg(unix)]
 #[test]
 fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
@@ -902,7 +899,7 @@ fn a_parent_folder_replaced_by_a_link_does_not_bring_in_files_elsewhere() {
 
 /// 前回の索引が残ったまま、相棒がオフで起動し、索引のファイルを消すことも、中身を空にすることもできないとき:
 /// 「消している」のままにして、消し直す。消し直せたら、消し終えてから「オフ」を知らせる。
-// [IDX-028]
+// [IDX-119]
 #[cfg(unix)]
 #[test]
 fn erasing_is_reported_until_a_retry_erases_the_index() {
@@ -1032,7 +1029,7 @@ fn erasing_is_reported_until_a_retry_erases_the_index() {
 }
 
 /// 中を読めないフォルダ（読み取りの権限を外したなど）のファイルは、消えたとみなさず、索引に残す。
-// [IDX-010]
+// [IDX-092]
 #[cfg(unix)]
 #[test]
 fn files_in_a_folder_that_cannot_be_read_are_kept() {
@@ -1085,7 +1082,7 @@ fn search_at(index_path: &Path, term: &str) -> Vec<String> {
 
 /// オフのあいだに足したフォルダは、足したときの実体を基準にする。オンにする前に上のフォルダが替わり、
 /// 別の場所の同じ名前のフォルダを指すようになっても、その中身を索引に入れない。戻ったら、足したフォルダを読む。
-// [IDX-027][IDX-008]
+// [IDX-051][IDX-008]
 #[cfg(unix)]
 #[test]
 fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
@@ -1136,7 +1133,7 @@ fn a_folder_added_while_off_is_bound_to_the_folder_that_was_chosen() {
 
 /// アプリを起動し直したあとも、設定に保存した、足したときの実体を基準にする。起動していないあいだに上のフォルダが替わり、
 /// 別の場所の同じ名前のフォルダを指すようになっても、その中身を索引に入れず、それまでの索引は残す。
-// [IDX-027][IDX-010]
+// [IDX-051][IDX-095][IDX-097]
 #[cfg(unix)]
 #[test]
 fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
@@ -1188,7 +1185,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
     );
     stop(second, &index_path);
 
-    // 足したフォルダが戻れば、また読む。同じ場所で作り直したフォルダも読む（IDX-010）
+    // 足したフォルダが戻れば、また読む。同じ場所で作り直したフォルダも読む（IDX-097）
     std::fs::remove_file(&parent).unwrap();
     std::fs::rename(&moved, &parent).unwrap();
     std::fs::rename(&root, parent.join("古い")).unwrap();
@@ -1206,7 +1203,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
 
 /// 足したときの実体を記録する前の設定のフォルダは、どこを読んだか確かめられないので、それまでの索引を消し、
 /// 中身を読まずに「確認が必要」にする。選び直したら（足したときの実体を記録したら）、索引に入れる。
-// [IDX-027][IDX-001]
+// [IDX-054][IDX-038][IDX-039]
 #[test]
 fn a_folder_saved_without_its_place_is_not_read_until_chosen_again() {
     let f = fixture();
@@ -1288,7 +1285,7 @@ fn stop(indexer: Indexer, index_path: &Path) {
 
 /// 出どころを確かめられない行（実体を記録していない設定のときの行）は、消せないあいだも検索に出さない。
 /// 消す前に選び直しても、アプリを起動し直しても、その行を使い回さず、消し直す。消せたら、いまの中身を読み直す。
-// [IDX-027][IDX-001]
+// [IDX-056]
 #[test]
 fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
     let dir = tempfile::tempdir().unwrap();
@@ -1355,7 +1352,7 @@ fn rows_that_could_not_be_erased_stay_out_of_search_until_erased() {
 }
 
 /// 出どころを確かめられない行を、検索から外すこともできないときは、索引のファイルを消して作り直す。
-// [IDX-027]
+// [IDX-057]
 #[test]
 fn when_rows_cannot_even_be_hidden_the_index_is_recreated() {
     let f = fixture();
@@ -1437,7 +1434,7 @@ fn lock_data_folder(data: &Path) -> Option<LockedFolder<'_>> {
 /// 出どころを確かめられない行を検索から外せず、索引を空にも消しもできず、消去待ちも記録できないときは、
 /// 検索を止める（選び直しても再開しない）。書き込めるようになったら、消去待ちを記録してから索引を消し、
 /// 消し終えてから検索を再開して、いまの中身を読み直す。
-// [IDX-027]
+// [IDX-058]
 #[cfg(unix)]
 #[test]
 fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
@@ -1510,7 +1507,7 @@ fn an_index_that_cannot_be_invalidated_is_not_searched_until_it_is_erased() {
 
 /// 前回の起動で消し終えられなかった索引（消去待ちの記録が残っている）は、起動し直したあとも、消し終えるまで検索しない。
 /// 消せるようになったら消し直し、消去待ちを解いてから、いまの中身を読み直す。
-// [IDX-027]
+// [IDX-058]
 #[cfg(unix)]
 #[test]
 fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
@@ -1580,7 +1577,7 @@ fn an_index_waiting_to_be_erased_stays_out_of_search_after_a_restart() {
 
 /// 索引の行を消せずにファイルを消して作り直したときは、作り直す前から開いていた接続（消したファイルを読み続ける）からは、
 /// 前の中身を検索に出さない。作り直した中身は、開き直した接続で検索する。
-// [IDX-027][IDX-028]
+// [IDX-118]
 #[cfg(unix)]
 #[test]
 fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_contents() {
@@ -1638,7 +1635,7 @@ fn a_connection_opened_before_the_index_was_recreated_does_not_return_old_conten
 
 /// 相棒をオフにしたときに索引を空にも消しもできなければ、すぐに検索を止める（開いていた接続からも検索しない）。
 /// 消し終える前にオンに戻しても検索を止めたままにし、書き込めるようになったら索引を消してから、いまの中身を読み直す。
-// [IDX-028]
+// [IDX-117]
 #[cfg(unix)]
 #[test]
 fn an_index_that_could_not_be_erased_when_turned_off_is_not_searched_until_it_is_erased() {
