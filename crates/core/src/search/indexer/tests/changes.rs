@@ -5,7 +5,6 @@ use crate::search::fault::{Fault, Plan};
 use std::cell::Cell;
 use std::rc::Rc;
 
-// [IDX-095]
 #[test]
 fn folder_lost_during_a_scan_is_unwatched_on_the_next_change() {
     let dir = tempfile::tempdir().unwrap();

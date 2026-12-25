@@ -2345,6 +2345,47 @@ mod tests {
         }
     }
 
+    /// 削除する資料が 256 KiB 以上でも、索引の全体の 1% 未満ならセグメントを統合しない。
+    /// 大きさは、正規化したあとのバイト数で数える。
+    // [IDX-099][IDX-100]
+    #[test]
+    fn segments_are_merged_by_the_share_and_the_normalized_size_of_removed_documents() {
+        for (body, kept, merge) in [
+            ("x".repeat(140_000), 1, true),   // 280 KB は、1 MB の 1% 以上
+            ("x".repeat(140_000), 30, false), // 280 KB は、30 MB の 1% 未満
+            ("Ａ".repeat(50_000), 1, false),  // 全角の 300 KB は、正規化すると 100 KB
+        ] {
+            let index = SearchIndex::open_in_memory().unwrap();
+            let [folder, watched] = ["/removed", "/r"].map(Path::new);
+            for root in ["/removed", "/r"] {
+                bound(&index, root);
+            }
+            let large = content(None, &"y".repeat(1_000_000));
+            for i in 0..kept {
+                index
+                    .upsert(watched, &entry(&format!("/r/kept-{i}.txt"), 1), &large)
+                    .unwrap();
+            }
+            let body = content(None, &body);
+            let paths = [watched.join("1.txt"), watched.join("2.txt")];
+            for name in ["1.txt", "2.txt"] {
+                for root in [folder, watched] {
+                    let path = root.join(name);
+                    index
+                        .upsert(root, &entry(path.to_str().unwrap(), 1), &body)
+                        .unwrap();
+                }
+            }
+
+            require_docs_delete_mode(&index, merge);
+            index.remove_folder(folder).unwrap();
+            index.remove_paths(&paths).unwrap();
+            assert_eq!(index.stored_rows(folder).unwrap(), 0);
+            assert_eq!(index.stored_rows(watched).unwrap(), kept);
+            assert_docs_secure_delete(&index);
+        }
+    }
+
     fn require_docs_delete_mode(index: &SearchIndex, merge: bool) {
         let secure_delete = i64::from(!merge);
         index
@@ -2521,7 +2562,7 @@ mod tests {
     }
 
     /// 検索の範囲を、いま登録しているフォルダと実体の組に絞る。絞るのは件数の上限より前。
-    // [IDX-056][CMP-012]
+    // [IDX-056]
     #[test]
     fn scoped_search_matches_the_registered_place_before_the_limit() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -2939,7 +2980,6 @@ mod tests {
         assert_eq!(SearchIndex::open(&path).unwrap().count().unwrap(), 0);
     }
 
-    // [IDX-016]
     #[test]
     fn version_four_index_builds_substring_indexes_from_saved_rows() {
         let dir = tempfile::tempdir().unwrap();

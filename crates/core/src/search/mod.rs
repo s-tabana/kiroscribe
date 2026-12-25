@@ -133,7 +133,7 @@ mod tests {
 
     /// 足したときのフォルダの実体を保存し、読み直しても同じ。実体を記録する前の設定や、読めない値は、
     /// 記録していないもの（選び直すまで中身を読まない）として読む。
-    // [IDX-049][IDX-054]
+    // [IDX-049]
     #[test]
     fn the_registered_place_is_saved_with_the_folder() {
         let dir = tempfile::tempdir().unwrap();

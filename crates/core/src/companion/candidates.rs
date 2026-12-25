@@ -543,7 +543,6 @@ mod tests {
     }
 
     /// 外したフォルダの資料は、索引から消える前に探しても候補にしない（「中身を送らない」だったかを確かめられない）。
-    // [CMP-012]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
         let candidates = merge(
@@ -881,7 +880,7 @@ mod tests {
     }
 
     /// ブラウザは、題名のないページの題名を、スキームや `www.` を省いた URL にする。
-    // [IDX-077][IDX-078][CMP-079][CMP-082]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_shaped_like_the_url_are_not_sent() {
         for (url, title) in [

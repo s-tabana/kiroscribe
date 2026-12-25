@@ -228,7 +228,7 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     }
 }
 
-// [CMP-001][CMP-002][CMP-038][SET-005]
+// [CMP-001][CMP-002][CMP-038][SET-005][CMP-076]
 #[test]
 fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_change() {
     let h = Harness::without_keys();
@@ -574,7 +574,7 @@ fn tray_click_during_search_wait_is_saved_before_quit() {
     search.join().unwrap();
 }
 
-// [CMP-078][SET-005][IDX-008]
+// [CMP-078][SET-005]
 #[test]
 fn companion_settings_waiting_for_search_allow_recording_controls_on_one_worker() {
     let h = Harness::new();
@@ -884,6 +884,51 @@ fn companion_window_opens_for_automatic_recording_and_stays_after_the_popup_is_c
         .app
         .get_webview_window(crate::companion::COMPANION_LABEL)
         .is_some());
+    h.ok("stop_recording", json!({}));
+}
+
+/// 相棒のウィンドウの「ノートを開く」と「詳細」は、メインウィンドウを表示し、会議のポップアップと相棒のウィンドウを閉じない。
+// [CMP-094][CMP-095]
+#[test]
+fn opening_the_main_window_from_the_companion_keeps_the_popup_and_the_companion_window() {
+    let h = Harness::new();
+    h.save_settings(|settings| settings.companion = false);
+    h.save_settings(|settings| settings.companion = true);
+    h.note("交通費の規程", "交通費の上限は 5000 円。");
+    let index = &h.app.state::<CompanionState>().indexer;
+    wait_until("過去ノートの索引", || {
+        (!index.search(&["交通費".into()], None, 1).1.is_empty()).then_some(())
+    });
+    h.fixture.api.companion_reply(|body| {
+        if body["max_tokens"] == JUDGE_MAX_TOKENS {
+            companion_response(json!({
+                "requested": true, "target": "交通費の上限", "terms": ["交通費", "上限", "規程"], "period": "なし"
+            }))
+        } else {
+            companion_response(json!({ "choice": 1, "passage": "交通費の上限は 5000 円。", "clues": ["交通費"] }))
+        }
+    });
+    h.meeting(MeetingEvent::started(MeetingApp::Zoom));
+    let status = h.ok("get_recording_status", json!({}));
+    let note = status["noteId"].as_str().unwrap();
+    utter(&h, Speaker::Me, "交通費の上限の資料はどこですか？");
+    let segment = wait_badge(&h, note, "found")["result"]["segmentId"].clone();
+
+    for (command, event) in [
+        ("open_companion_note_in_main", "open-note"),
+        ("open_companion_detail", "open-companion-detail"),
+    ] {
+        h.clear_events();
+        h.ok(command, json!({ "noteId": note, "segmentId": segment }));
+        assert_eq!(h.events("main-shown"), [Value::Null], "{command}");
+        assert_eq!(h.events(event).len(), 1, "{command}");
+        for label in [
+            crate::background::POPUP_LABEL,
+            crate::companion::COMPANION_LABEL,
+        ] {
+            assert!(h.app.get_webview_window(label).is_some(), "{label}");
+        }
+    }
     h.ok("stop_recording", json!({}));
 }
 

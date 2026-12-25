@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use super::bookmarks::tests::write_bookmarks;
 use super::history::tests::write_history;
 use super::history::COPY_DIR;
-use super::{BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
+use super::{selected_profiles, BrowserKind, BrowserRoots, ProfileRef, ReadFailure};
 use crate::debug_log::DebugLog;
 use crate::search::{BrowserFailure, IndexState, Indexer, Intervals, PageKind, INDEX_FILE};
+use crate::settings::Settings;
 use crate::time::now_ms;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -175,6 +176,52 @@ fn nothing_is_read_without_a_selected_profile_or_the_companion() {
     assert!(found(&indexer).is_empty());
     assert!(!fixture.data().join(INDEX_FILE).exists());
     assert!(!fixture.data().join(COPY_DIR).exists());
+}
+
+/// 相棒がオフの設定では、プロファイルを選んでいても、起動・設定の変更・録音の開始と録音中・作り直しのどの時点でも読まない。
+// [IDX-079]
+#[test]
+fn nothing_is_read_at_any_time_while_the_companion_is_off() {
+    let fixture = Fixture::new();
+    fixture.history(&chrome(), &[("https://a.example/", "ページ A")]);
+    fixture.history(&edge(), &[("https://b.example/", "ページ B")]);
+    let mut settings = Settings {
+        companion: false,
+        companion_browser: true,
+        browser_profiles: vec![chrome()],
+        ..Settings::default()
+    };
+    let indexer = fixture.spawn(Intervals::default());
+    let apply = |settings: &Settings| indexer.set_browser_profiles(selected_profiles(settings));
+    let unread = |when: &str| {
+        settle();
+        assert!(indexer.is_browser_idle(), "{when}");
+        assert!(found(&indexer).is_empty(), "{when}");
+        assert!(!fixture.data().join(COPY_DIR).exists(), "{when}");
+        assert!(!fixture.data().join(INDEX_FILE).exists(), "{when}");
+    };
+    apply(&settings);
+    unread("起動");
+    settings.browser_profiles.push(edge());
+    apply(&settings);
+    settings.companion_browser = false;
+    apply(&settings);
+    settings.companion_browser = true;
+    apply(&settings);
+    unread("設定の変更");
+    indexer.set_recording_note(Some("note"));
+    unread("録音の開始");
+    indexer.set_browser_period(Duration::from_millis(20));
+    unread("録音中の間隔");
+    indexer.set_recording_note(None);
+    let _ = indexer.rebuild();
+    unread("作り直し");
+
+    // 相棒をオンにすると、同じ設定のプロファイルを読む
+    settings.companion = true;
+    indexer.enable(Vec::new());
+    apply(&settings);
+    wait_found(&indexer, &["https://a.example/", "https://b.example/"]);
 }
 
 // [IDX-102][IDX-023]

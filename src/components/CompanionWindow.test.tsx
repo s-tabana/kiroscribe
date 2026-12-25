@@ -293,6 +293,26 @@ describe("CompanionWindow", () => {
     expect(screen.getByRole("button", { name: new RegExp(R1.title) })).toBeInTheDocument();
   });
 
+  it("[CMP-051] 見つからなかった通知は、見つかった資料より前に並べる", async () => {
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(
+      payload({
+        mode: "expanded",
+        freshSegmentId: R2.segmentId,
+        notFound: [{ segmentId: 25, target: "出張の日当の規程", remainingMs: 10_000 }],
+        found: [R2, R1],
+      }),
+    );
+    const { container } = renderWindow(backend);
+
+    await screen.findByText("見つかりませんでした：出張の日当の規程");
+    const rows = Array.from(container.querySelector(".cw-list-inner")!.children) as HTMLElement[];
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("見つかりませんでした：出張の日当の規程10 秒で消えます");
+    expect(rows[1]).toHaveAccessibleName(R2.title);
+    expect(rows[2]).toHaveTextContent(R1.title);
+  });
+
   it("[CMP-052][CMP-098][CMP-099] 場面7: 畳む・閉じる操作と、新着の帯を押して広げる動きを確認する", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(
@@ -591,6 +611,26 @@ describe("CompanionWindow", () => {
     expect(container.querySelector(".cw-excerpt")).toBeNull();
   });
 
+  it("[CMP-045][CMP-093] HTML タグを含む場所・抜粋・該当する箇所・発言を、文字として表示する", async () => {
+    const tagged: CompanionResult = {
+      ...R1,
+      location: "D:\\共有資料\\<b>manual</b>.txt",
+      excerpt: '手順は <img src=x onerror="alert(1)">次のとおり。<i>申請は月末まで</i>に出す。',
+      passage: "<i>申請は月末まで</i>",
+      utterance: "<script>alert(2)</script>はどこですか",
+    };
+    const backend = createMemoryBackend();
+    backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: tagged.segmentId, found: [tagged] }));
+    const { container } = renderWindow(backend);
+
+    const card = await screen.findByRole("article", { name: tagged.title });
+    expect(card.querySelector(".cw-card-meta")).toHaveTextContent(tagged.location);
+    expect(card.querySelector(".cw-excerpt")).toHaveTextContent(tagged.excerpt!);
+    expect(card.querySelector("mark")).toHaveTextContent(tagged.passage!);
+    expect(card).toHaveTextContent(`きっかけ：「${tagged.utterance}」`);
+    expect(container.querySelector("img, script, b, i")).toBeNull();
+  });
+
   it("[CMP-048][CMP-088][CMP-099] 帯には広げるボタンと閉じるボタンがあり、調べている間は回る印を付ける", async () => {
     const backend = createMemoryBackend();
     backend.setCompanionWindow(payload());
@@ -627,7 +667,7 @@ describe("CompanionWindow", () => {
     expect(first).toHaveAccessibleName(R3.title);
     expect(card.getByText("新着")).toBeInTheDocument();
     expect(first.querySelector(".cw-card-meta")).toHaveTextContent(`ローカルのフォルダ · ${R3.location}`);
-    expect(first.querySelector(".cw-excerpt")).toHaveTextContent(R3.excerpt);
+    expect(first.querySelector(".cw-excerpt")).toHaveTextContent(R3.excerpt!);
     expect(card.getByText(R3.passage!).tagName).toBe("MARK");
     expect(card.getByText(`きっかけ：「${R3.utterance}」`)).toBeInTheDocument();
     expect(card.getAllByRole("button").map((button) => button.textContent)).toEqual(["パスをコピー", "ファイルを開く", "詳細"]);
@@ -644,7 +684,7 @@ describe("CompanionWindow", () => {
       const backend = createMemoryBackend();
       backend.setCompanionWindow(payload({ mode: "expanded", freshSegmentId: R1.segmentId, found: [{ ...R1, passage }] }));
       const { container, unmount } = renderWindow(backend);
-      expect(await screen.findByText(R1.excerpt)).toBeInTheDocument();
+      expect(await screen.findByText(R1.excerpt!)).toBeInTheDocument();
       expect(container.querySelector("mark")).toBeNull();
       unmount();
     }

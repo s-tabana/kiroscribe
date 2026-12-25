@@ -189,7 +189,7 @@ fn merge_by_url(entries: Vec<PageEntry>) -> Vec<PageEntry> {
 mod unit_tests {
     use super::*;
 
-    // [IDX-023]
+    // [IDX-023][IDX-079]
     #[test]
     fn profiles_are_read_only_when_companion_and_browser_are_on_and_a_profile_is_selected() {
         let profile = ProfileRef {

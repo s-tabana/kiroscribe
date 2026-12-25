@@ -1387,7 +1387,6 @@ mod tests {
         assert_eq!(names(&walked, root), ["見える.txt"]);
     }
 
-    // [IDX-094]
     #[cfg(windows)]
     #[test]
     fn watched_path_checks_the_names_of_parent_directories() {
@@ -1554,7 +1553,6 @@ mod tests {
         ));
     }
 
-    // [IDX-092]
     #[cfg(unix)]
     #[test]
     fn folders_that_cannot_be_read_are_reported() {

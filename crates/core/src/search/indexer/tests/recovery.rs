@@ -94,7 +94,7 @@ fn retry(
     for _ in 0..12 {
         let reader = indexer.clone();
         let step = move |worker: &mut Worker| {
-            // [IDX-027] 索引全体を消したときだけ、固定ノートの再登録を待つ。
+            // [IDX-057] 索引全体を消したときだけ、固定ノートの再登録を待つ。
             let reset = Plan::failed_at("folders") || Plan::failed_at("unbind");
             if check_during
                 && !(reset && (worker.suspended || worker.note_queue.iter().any(|id| id == "keep")))
@@ -452,7 +452,7 @@ fn elapsed(name: &str, started: Instant) {
     .unwrap();
 }
 
-// [IDX-088][IDX-126][IDX-035]
+// [IDX-088][IDX-125][IDX-035]
 #[test]
 fn recovery_after_each_failure() {
     use Operation::*;

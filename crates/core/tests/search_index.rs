@@ -1203,7 +1203,7 @@ fn the_folder_chosen_when_added_is_checked_again_after_a_restart() {
 
 /// 足したときの実体を記録する前の設定のフォルダは、どこを読んだか確かめられないので、それまでの索引を消し、
 /// 中身を読まずに「確認が必要」にする。選び直したら（足したときの実体を記録したら）、索引に入れる。
-// [IDX-054][IDX-039]
+// [IDX-054][IDX-038][IDX-039]
 #[test]
 fn a_folder_saved_without_its_place_is_not_read_until_chosen_again() {
     let f = fixture();

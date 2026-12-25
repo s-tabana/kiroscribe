@@ -1162,6 +1162,17 @@ mod tests {
         assert_eq!(right_layout.position.x, 1860 - 380 - 16);
     }
 
+    /// 作業領域の下端が、主モニターの下端から 202px の位置より上なら、作業領域の下端にそろえる。
+    // [CMP-084]
+    #[test]
+    fn companion_window_layout_uses_the_work_area_bottom_when_it_is_higher() {
+        let monitor = sample_monitor((0, 0), (1920, 1080), (0, 0), (1920, 780), 1.0);
+        for height in [40, 300] {
+            let layout = companion_window_layout(&monitor, f64::from(height));
+            assert_eq!(layout.position.y + height, 780);
+        }
+    }
+
     /// 録音開始→検索→発見（自動展開）→畳む→新着（帯のまま）→閉じる→新着（帯で再表示）→停止→次の録音で初期化。
     // [CMP-046][CMP-097][CMP-052][CMP-098][CMP-100][LOG-012][CMP-088][CMP-049]
     #[test]

@@ -150,7 +150,7 @@ describe("会議の相棒の設定", () => {
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
-  it("[IDX-001] フォルダを選ぶダイアログを取り消したら、何も足さない", async () => {
+  it("フォルダを選ぶダイアログを取り消したら、何も足さない", async () => {
     const user = userEvent.setup();
     const { backend } = setup({}, () => null);
     const area = await section();
@@ -188,7 +188,7 @@ describe("会議の相棒の設定", () => {
     expect(await within(area).findByText("索引に入っています: 5,000 件（11:20 に更新）")).toBeInTheDocument();
   });
 
-  it("[IDX-089] 開いた直後、待ち受けの登録が済むまでに届いた知らせも、登録が済んでから読み直して表示する", async () => {
+  it("[IDX-088] 開いた直後、待ち受けの登録が済むまでに届いた知らせも、登録が済んでから読み直して表示する", async () => {
     const backend = createMemoryBackend({ settings: { companion: true } });
     const subscribe = backend.onSearchIndexStatus.bind(backend);
     let ready = () => undefined as void;
@@ -245,7 +245,7 @@ describe("会議の相棒の設定", () => {
     await expect(backend.rebuildSearchIndex()).rejects.toBe("会議の相棒がオフのときは、索引を作り直せません");
   });
 
-  it("[IDX-089] 相棒をオンにした通知が完了の後に届いても、作成中の表示に戻らない", async () => {
+  it("[IDX-088] 相棒をオンにした通知が完了の後に届いても、作成中の表示に戻らない", async () => {
     const user = userEvent.setup();
     const { backend } = setup({ companion: false });
     const area = await section();
@@ -258,7 +258,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText("索引に入っています: 3 件")).toBeInTheDocument();
   });
 
-  it("[IDX-089] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {
+  it("[IDX-088] 戻り値より先に届いた新しい知らせを、古い戻り値で上書きしない", async () => {
     const { backend } = setup();
     const area = await section();
     // 作り直しの戻り値（作っている途中）が届く前に、作り終えた知らせが届く
@@ -282,7 +282,7 @@ describe("会議の相棒の設定", () => {
     expect(within(area).getByText("索引に入っています: 7 件（9:00 に更新）")).toBeInTheDocument();
   });
 
-  it("[IDX-061] 「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
+  it("「中身を送らない」を切り替えても、索引の状態と更新した時刻は変わらない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const area = await section();
@@ -309,6 +309,31 @@ describe("会議の相棒の設定", () => {
   });
 });
 
+describe("会議の相棒の欄の説明と、オフにしたときの探し先", () => {
+  it("[IDX-036] 欄に、送る場所はフォルダの名前と、そこからの相対のパスであることを表示する", async () => {
+    setup();
+    const area = await section();
+    expect(within(area).getByLabelText("会議の相棒が PC の外に送るもの")).toHaveTextContent(
+      "探すフォルダで見つかった資料の題名・場所（フォルダの名前と、そこからの相対のパス）・抜粋",
+    );
+  });
+
+  it("[IDX-028] 相棒をオフにして保存しても、探し先ごとのオンとオフを変えない", async () => {
+    const user = userEvent.setup();
+    const sources = {
+      companionNotes: false,
+      companionBrowser: true,
+      browserProfiles: [{ browser: "chrome" as const, dir: "Default" }],
+    };
+    const { backend } = setup({ companion: true, ...sources });
+    await section();
+    await user.click(companionCheck());
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(async () => expect((await backend.getSettings()).companion).toBe(false));
+    expect(await backend.getSettings()).toMatchObject(sources);
+  });
+});
+
 describe("ブラウザの履歴とブックマークの設定", () => {
   const browserCheck = () => screen.getByLabelText(/^ブラウザの履歴とブックマーク（Chrome・Edge）/);
   const sends = () => screen.getByLabelText("会議の相棒が PC の外に送るもの");
@@ -331,7 +356,7 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     return { ...rendered, list };
   }
 
-  it("[IDX-020][IDX-064][IDX-065][IDX-029][IDX-067][IDX-080][IDX-025] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
+  it("[IDX-020][IDX-064][IDX-065][IDX-029][IDX-067][IDX-025] 初期値はオフで、オンにするまでプロファイルを読まない。オンにして選び、「設定を保存」で保存する", async () => {
     const user = userEvent.setup();
     const { backend, list } = setupBrowser();
     await section();
@@ -360,6 +385,20 @@ describe("ブラウザの履歴とブックマークの設定", () => {
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(async () => expect((await backend.getSettings()).companionBrowser).toBe(true));
     expect((await backend.getSettings()).browserProfiles).toEqual([{ browser: "chrome", dir: "Default" }]);
+  });
+
+  it("[IDX-065] ブラウザをオンにしてプロファイルを選んでも、保存せずに閉じるとオフのままにする", async () => {
+    const user = userEvent.setup();
+    const { backend, saveSettings } = setupBrowser();
+    await section();
+    await user.click(browserCheck());
+    await user.click(await screen.findByRole("checkbox", { name: "Chrome: 仕事用" }));
+    await user.click(screen.getAllByRole("button", { name: "閉じる" })[1]);
+
+    expect(saveSettings).not.toHaveBeenCalled();
+    const saved = await backend.getSettings();
+    expect(saved.companionBrowser).toBe(false);
+    expect(saved.browserProfiles).toEqual([]);
   });
 
   it("[IDX-068] オフにすると一覧を閉じ、もう一度オンにすると同じ選択で表示する", async () => {
