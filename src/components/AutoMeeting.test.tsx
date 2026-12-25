@@ -388,7 +388,7 @@ describe("会議検出のポップアップ", () => {
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
 
-  it("[POP-016][POP-025][MTG-011] 録音前の確認を出し、「録音する」で録音を始めて録音中の表示に変える", async () => {
+  it("[POP-016][POP-025][MTG-011][MTG-072] 録音前の確認を出し、「録音する」で録音を始めて録音中の表示に変える", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
     backend.setPopup({ kind: "confirmStart", app: "Discord", requestId: 7 });

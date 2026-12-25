@@ -217,7 +217,6 @@ mod tests {
         assert!(select_browser(4, "cmd.exe", None).is_err());
     }
 
-    // [MTG-044]
     #[test]
     fn filetime_epoch_is_utc() {
         assert_eq!(

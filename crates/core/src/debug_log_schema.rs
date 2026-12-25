@@ -3917,7 +3917,7 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
-    // [LOG-005][MTG-052]
+    // [LOG-005]
     #[test]
     fn slack_check_accepts_only_known_reasons() {
         for reason in [
@@ -3934,6 +3934,50 @@ mod tests {
             } else {
                 assert_eq!(fields["reason"], reason);
             }
+        }
+    }
+
+    /// 古い版のホストの後始末は、版の番号と理由の種類だけをログに書く。版の形でない名前（パスなど）は書かない。
+    // [MTG-189]
+    #[test]
+    fn host_cleanup_logs_only_versions_and_reasons() {
+        let path = r"C:\Users\sample-user\browser-host\0.5.0";
+        for (event, expected) in [
+            (
+                LogEvent::MeetingHostCleanupRemoved {
+                    versions: vec!["0.5.0".into(), path.into()],
+                },
+                json!({"versions": ["0.5.0"]}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupDeferred {
+                    versions: ["0.5.0", path]
+                        .map(|version| DeferredHostEntry {
+                            version: version.into(),
+                            kind: HostFailureKind::Busy,
+                        })
+                        .into(),
+                },
+                json!({"versions": [{"version": "0.5.0", "kind": "busy"}]}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupFailed {
+                    version: Some("0.5.0".into()),
+                    op: None,
+                    kind: HostFailureKind::IoError,
+                },
+                json!({"version": "0.5.0", "kind": "ioError"}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupFailed {
+                    version: Some(path.into()),
+                    op: None,
+                    kind: HostFailureKind::IoError,
+                },
+                json!({"kind": "ioError"}),
+            ),
+        ] {
+            assert_eq!(Value::Object(event.into_fields()), expected);
         }
     }
 

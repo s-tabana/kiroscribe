@@ -1500,7 +1500,7 @@ mod tests {
     /// 録音セッションの名前・状態・件数・時刻は、ログのファイルと提出の zip の両方に残る。
     /// 会議の検出の記録に書いた Start と Stop も、zip に残る。
     /// 利用者の名前を含むパスや未知のアプリ名は残らない。
-    // [LOG-005][LOG-009][LOG-011][MTG-059]
+    // [LOG-005][LOG-009][LOG-011][MTG-172]
     #[test]
     fn mic_diagnostics_survive_the_log_file_and_the_bundle() {
         use std::io::{Cursor, Read};

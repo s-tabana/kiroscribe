@@ -365,7 +365,7 @@ fn the_empty_note_is_removed_when_recording_cannot_start() {
 }
 
 /// 自動検出をオンにした時点で会議中なら、その会議の録音を始める。利用者が録音を止めたあとは、勝手に始め直さない。
-// [MTG-019]
+// [MTG-019][MTG-076]
 #[test]
 fn turning_automatic_recording_on_during_a_meeting_starts_recording() {
     let h = Harness::new();
@@ -431,7 +431,7 @@ fn turning_automatic_recording_on_during_a_meeting_starts_recording() {
 
 /// 会議が終わってすぐ別のアプリの会議が始まったら、前の録音を止めて、新しいノートで録音を始める。
 /// 前の録音の仕上げ（残りの文字起こし）に時間がかかっていても、次の会議の録音を取りこぼさない。
-// [MTG-010]
+// [MTG-069]
 #[test]
 fn a_meeting_in_another_app_is_recorded_into_a_new_note() {
     let h = Harness::new();
@@ -556,7 +556,7 @@ fn observe_meeting(
 
 /// 録音セッションだけを根拠にした Discord の一連の流れ:
 /// 参加 → 確認 → 録音開始、5 分未満のミュート → 録音が続く、退出 → 5 分後に録音停止。
-// [MTG-008][MTG-011][MTG-016][MTG-064][POP-025][POP-028]
+// [MTG-008][MTG-011][MTG-072][MTG-136][MTG-137][MTG-016][POP-025][POP-028]
 #[test]
 fn capture_only_discord_confirms_continues_through_short_mute_and_stops_after_five_minutes() {
     let h = Harness::new();
@@ -789,7 +789,7 @@ fn microphone_evidence_does_not_reopen_a_closed_recording_popup() {
 /// 通話の外の入力の確認（マイクテスト）で 4 秒以上 Active になっても、確認が出るだけで答えなければ録音しない。
 /// 録音していないあいだの猶予は 20 秒であり、終了時に確認を取り下げてログに書く。
 /// その後に遅れて答えが届いても録音せず、5 分以内に再び Active になれば新しい会議として確認を出す。
-// [MTG-008][MTG-011][MTG-064][POP-024][POP-028][LOG-005]
+// [MTG-008][MTG-011][MTG-072][MTG-074][MTG-075][MTG-136][MTG-138][MTG-149][POP-024][POP-028][LOG-005]
 #[test]
 fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
     let h = Harness::new();
@@ -875,7 +875,7 @@ fn unanswered_capture_only_confirmation_never_records_and_withdraws_on_end() {
 /// 録音していない capture_only の会議は、拒否・×・OS によるウィンドウ閉鎖・取り下げ（自動検出オフ・手動録音・開始失敗）・
 /// 手動停止のいずれの経路でも 20 秒で終わり、5 分以内に始まった次の通話を取り込まずに確認を出す。
 /// 断ったあとに 20 秒たってから ConsentStore の根拠がある会議が始まれば自動で録音する。
-// [MTG-008][MTG-011][MTG-019][MTG-064][POP-027][POP-028][LOG-005]
+// [MTG-008][MTG-011][MTG-072][MTG-074][MTG-075][MTG-076][MTG-077][MTG-138][POP-027][POP-028][LOG-005]
 #[test]
 fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_call() {
     let h = Harness::new();
@@ -1059,7 +1059,7 @@ fn unrecorded_capture_only_meeting_ends_after_twenty_seconds_and_confirms_next_c
 
 /// 録音前の確認で「録音しない」や × を選んだとき、設定をオフにしたときは、
 /// 録音せず確認を片づける。自動検出をオフからオンにしたときも、録音セッションだけの会議なら確認を出す。
-// [MTG-011][MTG-019][POP-027][POP-028][LOG-005]
+// [MTG-011][MTG-019][MTG-072][MTG-074][MTG-075][MTG-076][POP-027][POP-028][LOG-005]
 #[test]
 fn capture_only_confirmation_handles_decline_close_and_toggle() {
     let h = Harness::new();
@@ -1162,7 +1162,7 @@ fn capture_only_confirmation_handles_decline_close_and_toggle() {
 }
 
 /// 会議がないときに自動検出をオンにし、次の会議で出た確認を手動録音の開始で取り下げる。
-// [MTG-011][MTG-019][POP-024][POP-028][LOG-005]
+// [MTG-011][MTG-074][MTG-075][POP-024][POP-028][LOG-005]
 #[test]
 fn manual_recording_withdraws_confirmation_after_enabling_automatic_recording() {
     let h = Harness::new();
@@ -1254,8 +1254,39 @@ fn capture_only_confirmation_cleans_up_on_start_failure_and_missing_key() {
     h.meeting(MeetingEvent::Ended(MeetingApp::Discord));
 }
 
+/// 拡張機能が無いブラウザの知らせは、自動検出がオフのときと、録音中と、会議が終わったかの確認を
+/// 出している間は出さず、1 回にも数えない。
+// [MTG-203]
+#[test]
+fn extension_notice_waits_while_disabled_recording_or_confirming_the_end() {
+    use crate::meeting_watch::extension_notice_allowed;
+    use kiroscribe_core::browser_signals::{BrowserView, ExtensionNotices};
+
+    let h = Harness::new();
+    let mut notices = ExtensionNotices::default();
+    let mut next = || {
+        notices.next(&["chrome.exe"], &BrowserView::default(), || {
+            extension_notice_allowed(h.app.handle())
+        })
+    };
+
+    h.save_settings(|settings| settings.auto_record_meetings = false);
+    assert!(next().is_none(), "自動検出がオフのときに知らせている");
+    h.save_settings(|settings| settings.auto_record_meetings = true);
+
+    let note = h.note("手動の録音", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    assert!(next().is_none(), "録音中に知らせている");
+    h.check_at(kiroscribe_core::time::now_ms() + 61 * 60_000);
+    assert_eq!(h.popup()["kind"], "confirmEnd");
+    assert!(next().is_none(), "会議が終わったかの確認中に知らせている");
+    h.ok("stop_recording", json!({}));
+
+    let notice = next().expect("録音が終わったら知らせる");
+    assert_eq!(notice.label, "Chrome");
+}
+
 /// 録音前の確認を出しているあいだは、拡張機能が無いブラウザの知らせを抑える。
-// [MTG-048]
 #[test]
 fn confirming_meeting_start_suppresses_extension_notice() {
     let h = Harness::new();
@@ -1269,7 +1300,7 @@ fn confirming_meeting_start_suppresses_extension_notice() {
 
 /// 会議の検出の記録は自動検出で録音中の会議アプリ（`recording`）を残し、
 /// 確認を断った会議（20 秒で終了）と「録音する」で録音中の会議（5 分の猶予）を製品と同じ判定で再生できる。
-// [MTG-058][MTG-059][MTG-064]
+// [MTG-137][MTG-138][MTG-167][MTG-171][MTG-174]
 #[test]
 fn recorded_capture_only_replays_match_declined_and_accepted_behavior() {
     let h = Harness::new();
@@ -1349,7 +1380,7 @@ fn recorded_capture_only_replays_match_declined_and_accepted_behavior() {
 
 /// 録音セッションだけを根拠に始まった会議へ後から別の根拠が加わったときは、本体の会議の状態にも反映される。
 /// 自動検出をオフからオンにしたときは確認を出さずに自動録音し、確認を断った・閉じたあとでは自動で録音を始め直さない。
-// [MTG-019][MTG-064][LOG-005]
+// [MTG-079][MTG-140][MTG-141][LOG-005]
 #[test]
 fn adding_non_capture_evidence_updates_current_meeting_and_respects_decline() {
     let h = Harness::new();
@@ -1516,7 +1547,7 @@ fn adding_non_capture_evidence_updates_current_meeting_and_respects_decline() {
 
 /// 録音していない録音セッションだけの Discord の会議が続いているあいだに Slack ハドルが始まると、
 /// 確認を取り下げて Slack ハドルの自動録音を始める。Discord を録音中なら切り替えない。
-// [MTG-010][MTG-011][MTG-064][POP-025]
+// [MTG-010][MTG-074][MTG-142][POP-025]
 #[test]
 fn slack_huddle_preempts_unrecorded_capture_only_discord_but_not_recorded_one() {
     let h = Harness::new();
@@ -1609,7 +1640,7 @@ fn slack_huddle_preempts_unrecorded_capture_only_discord_but_not_recorded_one() 
 /// 録音前の確認で回答を待っているあいだに、同じ会議へ録音セッション以外の根拠が加わったときは、
 /// 確認を取り下げて自動で録音を始め、通話の終了から 20 秒で止める。
 /// 遅れた確認への答えは録音に触れず、API キー未設定や録音開始失敗では通常の自動録音と同じくエラーを知らせる。
-// [MTG-008][MTG-011][MTG-014][MTG-015][MTG-064][POP-026][POP-028][LOG-005]
+// [MTG-067][MTG-073][MTG-075][MTG-140][MTG-014][MTG-015][POP-026][POP-028][LOG-005]
 #[test]
 fn pending_confirmation_upgrades_to_auto_recording_when_non_capture_evidence_arrives() {
     let h = Harness::new();
@@ -1735,7 +1766,7 @@ fn pending_confirmation_upgrades_to_auto_recording_when_non_capture_evidence_arr
 
 /// 録音していない録音セッションだけの Discord の会議が続いているあいだにブラウザの Google Meet が始まると、
 /// 確認を取り下げて Google Meet を自動で録音する。Discord を録音中なら切り替えない。
-// [MTG-006][MTG-010][MTG-011][MTG-064][POP-025]
+// [MTG-006][MTG-010][MTG-074][MTG-142][POP-025]
 #[test]
 fn browser_meeting_preempts_unrecorded_capture_only_discord_but_not_recorded_one() {
     let h = Harness::new();
@@ -1852,7 +1883,7 @@ fn slack_with_discord_capture(
 /// 録音セッションだけの Discord で確認を断った・閉じた・録音を止めたあと、
 /// Slack ハドルへ切り替わって Slack が終わっても Discord が Active のままなら、確認を出し直さない。
 /// 切り替え前の確認が未回答だった場合と、Discord が 20 秒以上 Active でなくなったあとの新しい通話では確認を出す。
-// [MTG-010][MTG-019][MTG-064][POP-027][LOG-005]
+// [MTG-010][MTG-070][MTG-078][MTG-142][POP-027][LOG-005]
 #[test]
 fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption() {
     use kiroscribe_core::slack_log::SlackLineKind;
@@ -2054,7 +2085,7 @@ fn declined_closed_or_stopped_capture_only_is_not_reconfirmed_after_preemption()
 
 /// 終了の猶予中の切り替え、別アプリの会議中の 20 秒以上の不在と読み取り失敗の 60 秒維持、
 /// 自動検出のオフ→オン、別アプリへの非干渉、終了処理での片づけを確かめる。
-// [MTG-010][MTG-019][MTG-064]
+// [MTG-070][MTG-078][MTG-143][MTG-144]
 #[test]
 fn capture_only_suppression_handles_grace_switch_session_end_toggle_and_quit() {
     use kiroscribe_core::slack_log::SlackLineKind;
@@ -2302,7 +2333,7 @@ fn capture_only_suppression_handles_grace_switch_session_end_toggle_and_quit() {
 
 /// 前の録音の仕上げ中に Discord が非 Active になって 20 秒経過しても、
 /// 先に積まれた Discord 再開で一瞬だけ確認が出ることなく、順序どおりに抑止を片づける。
-// [MTG-010][MTG-019]
+// [MTG-070][MTG-078]
 #[test]
 fn queued_capture_expiry_after_slow_stop_does_not_flash_suppressed_confirm() {
     use kiroscribe_core::slack_log::SlackLineKind;
@@ -2424,7 +2455,7 @@ fn flush_meeting_queue(h: &Harness) {
 /// 自動録音を止めた直後の文字起こしの仕上げ中に別のアプリの会議が始まると、
 /// 仕上げが終わってからその会議の録音を始める。
 /// 止めた録音セッションだけの会議が続いていても、切り替え後に確認は出し直さない。
-// [MTG-010][MTG-013][MTG-019][MTG-064][POP-025]
+// [MTG-010][MTG-069][MTG-078][MTG-142][MTG-013][POP-025]
 #[test]
 fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
     use kiroscribe_core::slack_log::SlackLineKind;
@@ -2565,7 +2596,7 @@ fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
         "Slack ハドルの発話が Discord のノートに入っている"
     );
 
-    // 6. Slack ハドルが終わっても、手動停止した Discord の確認は出し直さない（MTG-019）
+    // 6. Slack ハドルが終わっても、手動停止した Discord の確認は出し直さない（MTG-078）
     assert_eq!(
         step_queued(&mut tracker, &slack_join_discord_active, 30_000),
         None
@@ -2589,9 +2620,9 @@ fn manual_stop_during_finishing_records_next_meeting_in_another_app() {
 }
 
 /// 仕上げ中に保留した会議の開始判定は、capture_only の確認・別根拠での自動録音昇格・
-/// 会議終了や自動検出オフやアプリ終了や API キー誤りでの取り消し・MTG-019 の非再開を正しく扱い、
+/// 会議終了や自動検出オフやアプリ終了や API キー誤りでの取り消し・MTG-076・MTG-077 の非再開を正しく扱い、
 /// 保留と取り消しの理由をデバッグ用のログに書く。
-// [MTG-013][MTG-019][LOG-005][TRY-016]
+// [MTG-013][MTG-076][LOG-005][TRY-016]
 #[test]
 fn deferred_start_during_finishing_handles_capture_only_cancellations_and_mtg_019() {
     let h = Harness::new();
@@ -2609,7 +2640,7 @@ fn deferred_start_during_finishing_handles_capture_only_cancellations_and_mtg_01
         stopping
     };
 
-    // 1. MTG-019: 自動録音を止めたあと、同じ会議が続いていても仕上げ後に録音を始め直さない
+    // 1. MTG-076: 自動録音を止めたあと、同じ会議が続いていても仕上げ後に録音を始め直さない
     h.meeting(MeetingEvent::started(MeetingApp::Zoom));
     let zoom_note = h.popup()["noteId"].as_str().unwrap().to_string();
     let stopping = enter_finishing(&h);
@@ -2620,7 +2651,7 @@ fn deferred_start_during_finishing_handles_capture_only_cancellations_and_mtg_01
     *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
     h.meeting(MeetingEvent::Ended(MeetingApp::Zoom));
 
-    // 2. MTG-019: 手動録音中（録音中）に始まった会議は、その後の停止・仕上げ完了後にも録音しない
+    // 2. MTG-076: 手動録音中（録音中）に始まった会議は、その後の停止・仕上げ完了後にも録音しない
     let manual = h.note("手動ノート", "");
     h.ok("start_recording", json!({ "noteId": manual }));
     h.clear_events();
@@ -2688,7 +2719,7 @@ fn deferred_start_during_finishing_handles_capture_only_cancellations_and_mtg_01
     *h.fixture.api.transcription_delay.lock().unwrap() = Duration::ZERO;
     h.meeting(MeetingEvent::Ended(MeetingApp::Discord));
 
-    // 5. MTG-019: 確認を断った capture_only の会議が仕上げ中に再開しても（さらに別根拠が加わっても）録音・確認しない
+    // 5. MTG-077: 確認を断った capture_only の会議が仕上げ中に再開しても（さらに別根拠が加わっても）録音・確認しない
     h.meeting(MeetingEvent::started_capture_only(MeetingApp::Discord));
     let declined_id = h.popup()["requestId"].as_u64().unwrap();
     h.ok(
@@ -3225,7 +3256,7 @@ fn auth_error_during_finishing_keeps_manual_recording_without_error_popup() {
 /// 取り下げたあとは「録音しない」や × と同じく同じ会議で確認を出し直さず、
 /// 同じ会議へ別根拠が加わっても自動録音せず、別アプリの会議を挟んでも録音セッションが続いていれば再確認しない。
 /// 20 秒以上 Active でなくなったあとの新しい通話や、自動検出のオフ→オンでは確認を出し直す。
-// [POP-024][POP-028][MTG-010][MTG-011][MTG-019][MTG-064][LOG-005]
+// [POP-024][POP-028][MTG-011][MTG-019][MTG-070][MTG-072][MTG-074][MTG-075][MTG-077][MTG-078][MTG-079][MTG-138][MTG-140][MTG-149][LOG-005]
 #[test]
 fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfirm_same_meeting() {
     use crate::meeting_watch::{
@@ -3313,7 +3344,7 @@ fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfir
     assert_eq!(h.popup(), Value::Null);
     assert_eq!(h.recording_state(), "idle");
 
-    // 3. 60 秒の取り下げの後に同じ会議へ別根拠が加わっても、自動録音は始めない（MTG-064・MTG-019）
+    // 3. 60 秒の取り下げの後に同じ会議へ別根拠が加わっても、自動録音は始めない（MTG-140・MTG-079）
     t += 2_000;
     let cleared = observe_meeting(&h, &mut tracker, &with_mic, t).expect("CaptureOnlyCleared");
     assert_eq!(
@@ -3461,7 +3492,7 @@ fn assert_confirm_timed_out(h: &Harness, request_id: u64) {
 }
 
 /// 確認を出して 60 秒の時点で処理キューに積む取り下げが、ポップアップを閉じる。
-// [POP-024][MTG-011][MTG-064][LOG-005]
+// [POP-024][MTG-074][MTG-149][LOG-005]
 #[test]
 fn queued_expiry_withdraws_the_confirmation_after_sixty_seconds() {
     use crate::meeting_watch::{expire_pending_confirm_queued, CONFIRM_TIMEOUT_MS};
@@ -3487,7 +3518,7 @@ fn queued_expiry_withdraws_the_confirmation_after_sixty_seconds() {
 }
 
 /// 検出の繰り返しの 1 回分が、60 秒答えの無い確認を取り下げる。
-// [POP-024][MTG-011][MTG-064][LOG-005]
+// [POP-024][MTG-074][MTG-149][LOG-005]
 #[test]
 fn a_detection_poll_withdraws_the_confirmation_after_sixty_seconds() {
     use crate::meeting_watch::{poll_once, Detector, CONFIRM_TIMEOUT_MS};
@@ -3514,7 +3545,7 @@ fn a_detection_poll_withdraws_the_confirmation_after_sixty_seconds() {
 }
 
 /// ちょうど 60 秒の回に会議の終了が確定したときは、終了を時間切れより先に処理する。
-// [POP-024][MTG-011][MTG-064][LOG-005]
+// [POP-024][MTG-074][LOG-005]
 #[test]
 fn a_detection_poll_processes_the_meeting_end_before_the_confirmation_timeout() {
     use crate::meeting_watch::{poll_once, Detector, CONFIRM_TIMEOUT_MS};
@@ -3561,7 +3592,7 @@ fn a_detection_poll_processes_the_meeting_end_before_the_confirmation_timeout() 
 
 /// 60 秒より前に答えたとき・既存の取り下げ条件が先に起きたとき・仕上げ中に保留して後から確認を出したときは、
 /// 60 秒の取り下げより元の動きが先に効き、確認を出した時点から 60 秒を数える。
-// [POP-024][POP-025][POP-026][MTG-011][MTG-013][MTG-064][LOG-005]
+// [POP-024][POP-025][POP-026][MTG-013][MTG-073][MTG-074][LOG-005]
 #[test]
 fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_before_timeout() {
     use crate::meeting_watch::{
@@ -3737,8 +3768,8 @@ fn capture_only_confirmation_respects_earlier_answers_and_existing_withdrawals_b
 }
 
 /// 60 秒で録音前の確認を取り下げてポップアップが閉じると、
-/// 止まっていた拡張機能が無いブラウザの知らせ（MTG-048）と、アプリの自動更新の条件（UPD-022）が再開する。
-// [POP-024][MTG-048][UPD-022]
+/// 止まっていた拡張機能が無いブラウザの知らせ（MTG-203）と、アプリの自動更新の条件（UPD-022）が再開する。
+// [POP-024][MTG-203][UPD-022]
 #[test]
 fn confirm_timeout_resumes_browser_extension_notice_and_auto_update() {
     use crate::meeting_watch::{

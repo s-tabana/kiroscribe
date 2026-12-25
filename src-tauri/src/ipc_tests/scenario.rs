@@ -759,7 +759,7 @@ fn ipc_contract_matches_the_frontend() {
     ));
     assert_eq!(s.ok("close_popup", json!({})), Value::Null);
 
-    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][POP-016] ----
+    // ---- 録音セッションだけを根拠にした会議の録音前の確認 [MTG-011][MTG-072][POP-016] ----
     meeting_event(
         kiroscribe_core::meetings::MeetingEvent::started_capture_only(
             kiroscribe_core::meetings::MeetingApp::Discord,

@@ -1183,7 +1183,7 @@ describe("SettingsDialog: API キーの欄", () => {
 });
 
 describe("SettingsDialog: デバッグ用のログ", () => {
-  it("[LOG-011][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
+  it("[LOG-011] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");
@@ -1662,7 +1662,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     }
   });
 
-  it("[MTG-062] 信号の源ごとの状態を表示し、古い知らせでは上書きしない", async () => {
+  it("[MTG-062][MTG-205][MTG-207][MTG-208][MTG-209][MTG-211] 信号の源ごとの状態を表示し、古い知らせでは上書きしない", async () => {
     const { backend } = setup();
     expect(await screen.findByText("ログで検出中")).toBeInTheDocument();
     expect(screen.getByText("会議の窓は無い")).toBeInTheDocument();
@@ -1692,7 +1692,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(screen.queryByText("ログの形が変わったため、マイクの使用で検出中")).not.toBeInTheDocument();
   });
 
-  it("[MTG-063] 拡張機能を入れるとフォルダを開き、入れ方を表示する。開けなくても入れ方は残る", async () => {
+  it("[MTG-063][MTG-213] 拡張機能を入れるとフォルダを開き、入れ方を表示する。開けなくても入れ方は残る", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const button = await screen.findByRole("button", { name: "拡張機能を入れる" });
