@@ -596,7 +596,7 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
 
 /// トレイの終了（prepare_quit）後に RunEvent::Exit が来ても、二重停止や終了理由の上書きが起きない。
 /// また、起動失敗で録音状態が未登録のときも RunEvent::Exit でパニックせず終了を記録する。
-// [TRY-005][TRY-012][LOG-003]
+// [TRY-005][LOG-003]
 #[test]
 fn exit_after_tray_quit_or_startup_failure_is_consistent() {
     use kiroscribe_core::debug_log::DebugLog;

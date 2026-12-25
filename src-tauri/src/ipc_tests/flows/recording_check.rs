@@ -394,6 +394,46 @@ fn a_new_recording_of_the_same_note_is_not_stopped_by_the_old_question() {
     assert_eq!(h.popup()["kind"], "confirmEnd");
 }
 
+/// 確認を取り下げたあとと、答えがなく止めたあとに届いた答えは、録音に触れない。
+// [POP-019]
+#[test]
+fn answers_after_a_withdrawal_or_an_unanswered_stop_do_not_touch_the_recording() {
+    let h = Harness::new();
+    let note = h.note("取り下げ", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let start = now_ms();
+    h.check_at(start + 61 * MIN);
+    let withdrawn = h.deadline();
+    h.spoke_at(start + 62 * MIN);
+    h.check_at(start + 63 * MIN);
+    assert_eq!(h.popup(), Value::Null);
+    for keep in [true, false] {
+        h.answer_to(&note, withdrawn, keep);
+        assert_eq!(h.recording_state(), "recording");
+        assert_eq!(h.popup(), Value::Null);
+    }
+    h.ok("stop_recording", json!({}));
+    drop(h);
+
+    let h = Harness::new();
+    let note = h.note("答えがない", "");
+    h.ok("start_recording", json!({ "noteId": note }));
+    let start = now_ms();
+    h.check_at(start + 61 * MIN);
+    let expired = h.deadline();
+    h.check_at(start + 63 * MIN);
+    assert_eq!(h.recording_state(), "idle");
+    let stopped = h.popup();
+    assert_eq!(stopped["kind"], "stoppedUnanswered");
+    let next = h.note("次の録音", "");
+    h.ok("start_recording", json!({ "noteId": next }));
+    for keep in [true, false] {
+        h.answer_to(&note, expired, keep);
+        assert_eq!(h.recording_state(), "recording");
+        assert_eq!(h.popup(), stopped);
+    }
+}
+
 /// 確認のあとに話し声が戻ったら、答えを待つ時間が過ぎたときに確認を取り下げる。
 /// 手動の録音ならポップアップを閉じ、自動で始めた録音なら録音中の表示に戻す。
 // [REC-026]

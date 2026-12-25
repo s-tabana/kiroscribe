@@ -449,6 +449,32 @@ describe("設定画面の自動録音: 古い通知のあとの編集と、最�
   );
 });
 
+describe("設定画面の自動録音: トレイでの保存の失敗", () => {
+  it.each([true, false])(
+    "[TRY-023] 失敗した後の通知では保存値を表示し、画面で変えて保存していない値は残す（初期値 %s）",
+    async (initial) => {
+      const backend = createMemoryBackend({ settings: { autoRecordMeetings: !initial } });
+      const notices = holdNotices(backend);
+      open(backend);
+      await screen.findByLabelText("議事録での自分の呼び名");
+      await toggle(backend);
+      await notices.send(notices.queue[0]);
+      expect(auto().checked).toBe(initial);
+      // 保存に失敗したときの通知は、保存値と、変わっていない番号を持つ。
+      const failed = await backend.getSettings();
+      await notices.send(failed);
+      expect(auto().checked).toBe(initial);
+
+      click();
+      await notices.send(failed);
+      expect(auto().checked).toBe(!initial);
+      expect(await stored(backend)).toBe(initial);
+      await act(async () => { save(); });
+      expect(await stored(backend)).toBe(!initial);
+    },
+  );
+});
+
 describe("設定画面の自動録音: 保存の失敗が続くとき", () => {
   it.each([true, false])(
     "[TRY-021] 保存の後の処理が失敗し、次の保存も失敗しても、画面で変えた自動録音は残り、保存し直すとその値が保存される（初期値 %s）",

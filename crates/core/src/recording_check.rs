@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(time.elapsed_ms(sample(T0, T0 + 15 * MIN)), 9 * MIN);
     }
 
-    // [REC-049]
+    // [REC-044][REC-049]
     #[test]
     fn rollback_preserves_silence_until_the_next_speech() {
         let mut silence = Silence::new(at(T0));

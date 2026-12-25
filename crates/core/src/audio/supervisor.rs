@@ -486,7 +486,6 @@ mod tests {
         );
     }
 
-    // [REC-021][REC-035]
     #[test]
     fn audclnt_hresults_name_the_rebuild_and_ignore_com_apartment_mismatch() {
         // AUDCLNT_E_DEVICE_INVALIDATED
@@ -905,6 +904,57 @@ mod tests {
         fn lock_default_out(&self, id: &str) {
             self.shared.state.lock().unwrap().default_out = id.into();
         }
+    }
+
+    // [REC-035]
+    #[test]
+    fn a_rebuild_opens_the_endpoint_that_is_current_at_that_time() {
+        // 既定のマイクが変わった。
+        let running = Running::start(Fake::new(), false, None);
+        let sources = running.ready();
+        assert_eq!(running.opens()[0].endpoint, "mic-default");
+        running.shared.state.lock().unwrap().default_mic = "mic-next".into();
+        expect_reopened_mic(running, &sources, "defaultDeviceChanged");
+
+        // 選んだマイクのストリームが無効になるか、マイクが使えなくなり、そのマイクはもう無い。
+        for (reason, name) in [
+            (RebuildReason::StreamInvalidated, "streamInvalidated"),
+            (RebuildReason::DeviceUnavailable, "deviceUnavailable"),
+        ] {
+            let running = Running::start(Fake::new(), false, Some("mic-chosen"));
+            let sources = running.ready();
+            assert_eq!(running.opens()[0].endpoint, "mic-chosen");
+            {
+                let mut state = running.shared.state.lock().unwrap();
+                state.mics = vec!["mic-next".into()];
+                state.default_mic = "mic-next".into();
+                let (_, fault) = state.faults.last().unwrap();
+                fault.send(StreamFault::reason_only(reason)).unwrap();
+            }
+            expect_reopened_mic(running, &sources, name);
+        }
+    }
+
+    /// 同じ録音のまま、いまの既定のマイク `mic-next` で開き直したことを確かめる。
+    fn expect_reopened_mic(running: Running, sources: &[OpenedSource], reason: &str) {
+        let sink = Arc::clone(&running.sink);
+        running.wait_until("作り直しの知らせ", || {
+            !sink.rebuilt.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            sink.rebuilt.lock().unwrap().as_slice(),
+            &[(Speaker::Me, reason.into(), true, None, None)]
+        );
+        let opens = running.opens();
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert!(opens[1].ok);
+        assert_eq!(opens[1].endpoint, "mic-next");
+        assert!(matches!(
+            sources[0].frames.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(sink.failed.lock().unwrap().is_empty());
+        running.stop();
     }
 
     #[test]

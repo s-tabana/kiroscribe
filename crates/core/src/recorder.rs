@@ -1550,7 +1550,7 @@ mod tests {
         check.tick(&signals, now)
     }
 
-    // [REC-024][REC-044][REC-049][TRN-006]
+    // [REC-024][REC-049][TRN-006]
     #[test]
     fn both_sources_measure_silence_from_the_monotonic_speech_end() {
         for speaker in [Speaker::Me, Speaker::Them] {

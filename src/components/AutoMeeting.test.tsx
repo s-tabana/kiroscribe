@@ -254,6 +254,25 @@ describe("会議検出のポップアップ", () => {
     expect(within(popup).queryByRole("button", { name: "続ける" })).not.toBeInTheDocument();
   });
 
+  it("[POP-018] 確認を出している録音をほかで止めたら、保存が終わるまでは仕上げ中の表示にする", async () => {
+    const backend = await meetingBackend();
+    const note = backend.simulateMeetingNote("仕上げを待つ");
+    await backend.startRecording(note.id);
+    backend.setPopup({ kind: "confirmEnd", app: "Kiroscribe", noteId: note.id, title: note.title, deadline: Date.now() + 60_000 });
+    renderWith(backend, <MeetingPopup />);
+    const popup = await screen.findByRole("alertdialog", { name: "会議の自動録音" });
+    expect(await within(popup).findByText("会議は終わりましたか？")).toBeInTheDocument();
+
+    let stopping!: Promise<unknown>;
+    act(() => { stopping = backend.stopRecording(); });
+    expect(within(popup).getByText("録音を停止しました。文字起こしを仕上げています…")).toBeInTheDocument();
+    expect(within(popup).queryByText(/に保存しています/)).not.toBeInTheDocument();
+    expect(within(popup).queryByRole("button", { name: "続ける" })).not.toBeInTheDocument();
+
+    await act(async () => { await stopping; });
+    expect(within(popup).getByText("録音を停止しました。「仕上げを待つ」に保存しています。")).toBeInTheDocument();
+  });
+
   it("[REC-025] 確認に「止める」と答えても、保存が終わるまでは停止の表示にしない", async () => {
     const user = userEvent.setup();
     const backend = await meetingBackend();
@@ -321,7 +340,7 @@ describe("会議検出のポップアップ", () => {
     ).toBeInTheDocument();
   });
 
-  it("[POP-019] もう出していない確認への答えは、録音に触れない", async () => {
+  it("もう出していない確認への答えは、録音に触れない", async () => {
     const backend = await meetingBackend();
     const note = backend.simulateMeetingNote("古い確認");
     await backend.startRecording(note.id);
@@ -387,7 +406,7 @@ describe("会議検出のポップアップ", () => {
     expect((await backend.getRecordingStatus()).state).toBe("recording");
   });
 
-  it("[POP-024][POP-027][POP-028] 録音前の確認で「録音しない」または × を選ぶと録音せず、画面側の 30 秒タイマーでは閉じない", async () => {
+  it("[POP-024][POP-027] 録音前の確認で「録音しない」または × を選ぶと録音せず、画面側の 30 秒タイマーでは閉じない", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });

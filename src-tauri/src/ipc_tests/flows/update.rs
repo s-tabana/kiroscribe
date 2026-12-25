@@ -532,7 +532,7 @@ fn automatic_install_waits_for_the_tray_save_before_checking_visibility() {
 }
 
 /// 追加の署名が合格しない更新は知らせず、手動の確認には理由を返す。記録には種類と版だけを書く。
-// [UPD-034][LOG-004][SEC-010]
+// [UPD-034][UPD-042][LOG-004][SEC-010]
 #[test]
 fn an_update_without_a_valid_additional_signature_is_not_offered() {
     let h = Harness::with_endpoint(CHANGING);

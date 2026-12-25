@@ -268,7 +268,7 @@ describe("録音: 文字起こしのパネル", () => {
     expect((await backend.listTranscriptBreaks(noteId)).map((b) => b.round)).toEqual([2]);
   });
 
-  it("[REC-018][REC-041] 相手の声を取り込んでいないときは、文字起こしのパネルにその旨を表示する", async () => {
+  it("[REC-018] 相手の声を取り込んでいないときは、文字起こしのパネルにその旨を表示する", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({ seed: true, settings: { captureSystemAudio: false } });
     await backend.setApiKey("openai", "sk-test");

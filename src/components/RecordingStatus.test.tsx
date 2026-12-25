@@ -96,6 +96,37 @@ it.each([
   expect(await screen.findByDisplayValue(other.title)).toBeInTheDocument();
 });
 
+it("[REC-031] 別のノートの録音は、一時停止中は経過時間の更新を止め、仕上げ中は録音の点と経過時間を出さない", async () => {
+  vi.useFakeTimers();
+  const backend = createMemoryBackend({ seed: true });
+  await backend.setApiKey("openai", "sk-test");
+  const [, other] = await backend.listNotes();
+  await backend.startRecording(other.id);
+  let container!: HTMLElement;
+  await act(async () => {
+    ({ container } = render(<BackendContext.Provider value={backend}><App /></BackendContext.Provider>));
+  });
+  const bar = container.querySelector(".recording-bar")!;
+  act(() => { vi.advanceTimersByTime(5_000); });
+  expect(bar).toHaveTextContent("別のノートで録音中 0:05");
+  expect(bar.querySelector(".rec-dot")).toHaveClass("is-live");
+
+  await act(async () => { await backend.pauseRecording(); });
+  act(() => { vi.advanceTimersByTime(60_000); });
+  expect(bar).toHaveTextContent("別のノートで一時停止中 0:05");
+  expect(bar.querySelector(".rec-dot")).not.toHaveClass("is-live");
+
+  let stopping!: Promise<RecordingStatus>;
+  act(() => { stopping = backend.stopRecording(); });
+  expect(bar).toHaveTextContent("別のノートの文字起こしを仕上げています…");
+  expect(bar).not.toHaveTextContent(/\d:\d\d/);
+  expect(bar.querySelector(".rec-dot")).toBeNull();
+  await act(async () => {
+    vi.advanceTimersByTime(0);
+    await stopping;
+  });
+});
+
 it.each([
   ["録音を開始", "一時停止"],
   ["一時停止", "再開"],

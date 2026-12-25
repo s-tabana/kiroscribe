@@ -400,7 +400,7 @@ describe("自動更新がオンのとき", () => {
     expect(within(area).queryByText(reason)).not.toBeInTheDocument();
   });
 
-  it("[UPD-021][UPD-023][UPD-053][UPD-054] 見つけた更新をダウンロードしておき、ウィンドウを閉じると更新すると知らせる", async () => {
+  it("[UPD-021][UPD-023][UPD-053] 見つけた更新をダウンロードしておき、ウィンドウを閉じると更新すると知らせる", async () => {
     const user = userEvent.setup();
     const confirm = vi.fn(() => true);
     const backend = autoUpdateBackend(confirm);
@@ -667,6 +667,28 @@ describe("更新を始められないとき・失敗したとき", () => {
     const section = await openAbout(user);
     expect(banner.getByText(reason)).toBeInTheDocument();
     await user.click(within(section).getByRole("button", { name: "更新して再起動" }));
+    expect(await banner.findByRole("progressbar")).toBeInTheDocument();
+    expect(banner.queryByText(reason)).not.toBeInTheDocument();
+    await act(async () => download.finish());
+  });
+
+  it("[UPD-048] サイドバーから更新を始めると、サイドバーの録音停止の案内が消える", async () => {
+    const user = userEvent.setup();
+    const download = createUpdateDownloadController();
+    const backend = updateBackend({ updateDownload: download.handler });
+    await backend.setApiKey("openai", "sk-test");
+    backend.simulateUpdate("0.3.0", { announce: true });
+    renderWith(backend, <App />);
+    await screen.findByDisplayValue("プロダクト定例");
+    await user.click(screen.getByRole("button", { name: "録音を開始" }));
+    const banner = within(await screen.findByRole("region", { name: "アプリの更新" }));
+    await user.click(banner.getByRole("button", { name: "更新" }));
+    const reason = "録音を停止してから更新してください";
+    expect(await banner.findByRole("alert")).toHaveTextContent(reason);
+    await act(async () => void (await backend.stopRecording()));
+    expect(banner.getByText(reason)).toBeInTheDocument();
+
+    await user.click(banner.getByRole("button", { name: "更新" }));
     expect(await banner.findByRole("progressbar")).toBeInTheDocument();
     expect(banner.queryByText(reason)).not.toBeInTheDocument();
     await act(async () => download.finish());

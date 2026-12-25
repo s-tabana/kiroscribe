@@ -1970,6 +1970,11 @@ mod tests {
         assert!(!tracker.fail_auto().ready);
         assert_eq!(tracker.begin_background_download(), None);
         assert_eq!(tracker.begin_auto_install(), None);
+        assert_eq!(
+            tracker.begin_install(),
+            Ok(("更新の本体", None)),
+            "利用者の操作では試せる"
+        );
     }
 
     // [UPD-021]
@@ -2578,7 +2583,7 @@ mod tests {
             .starts_with("更新をインストールできませんでした: "));
     }
 
-    // [UPD-013]
+    // [UPD-013][UPD-054]
     #[test]
     fn manual_restart_marker_is_used_once_and_expires() {
         let db = Database::open_in_memory().unwrap();
