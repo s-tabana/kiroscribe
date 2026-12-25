@@ -205,6 +205,80 @@ test("置き場所が重なっていても、同じテストは 1 回だけ数�
   );
 });
 
+// ---- 読み取り方の要素ごとの層 ----
+
+/** app/mixed に、手元のテストと回答の確認を並べて置く設定。回答の確認は、名前が .answer.kt のファイル */
+const MIXED = {
+  ...CONFIG,
+  testRoots: [
+    { dir: "app/mixed", area: "unit", readers: [[/\.answer\.kt$/, "kotlin", "answer"], [/\.kt$/, "kotlin"]] },
+    { dir: "app/device", area: "device", readers: [[/\.kt$/, "kotlin", undefined]] },
+  ],
+};
+const kotlin = (...ids) => lines("class A {", ...ids.flatMap((id, index) => [`    // [${id}]`, `    @Test fun t${index}() {}`]), "}");
+const MIXED_FILES = {
+  "app/spec/cart.md": FILES["app/spec/cart.md"],
+  "app/device.md": FILES["app/device.md"],
+  "app/mixed/CartTest.kt": kotlin("CART-001", "CART-002"),
+  "app/mixed/Cart.answer.kt": kotlin("CART-003"),
+  "app/device/OpenTest.kt": kotlin("CART-002"),
+};
+
+test("同じ置き場所のテストは、読み取り方の要素に書いた層で数え、求める層のテストが無い番号は失敗にする", () => {
+  const mixed = completeConfig(MIXED);
+  const root = makeDir(MIXED_FILES);
+  assert.deepEqual(checkRepository({ root, config: mixed }).problems, []);
+  assert.deepEqual(
+    scanTests(root, mixed).map(({ file, area }) => `${area} ${file}`),
+    ["answer app/mixed/Cart.answer.kt", "unit app/mixed/CartTest.kt", "unit app/mixed/CartTest.kt", "device app/device/OpenTest.kt"],
+  );
+  const html = renderHtml(readReport(root, mixed), { repoUrl: "https://github.example/o/r", sha: "0".repeat(40) });
+  assert.match(html, /<span class="kind">回答<\/span> <a [^>]*Cart\.answer\.kt/);
+
+  // 回答の確認を求める番号に手元のテストだけがあり、手元のテストを求める番号に回答の確認だけがある
+  const swapped = makeDir({ ...MIXED_FILES, "app/mixed/CartTest.kt": kotlin("CART-003", "CART-002"), "app/mixed/Cart.answer.kt": kotlin("CART-001") });
+  assert.deepEqual(checkRepository({ root: swapped, config: mixed }).problems, [
+    "CART-001［部品］を参照するテストがありません（app/spec/cart.md:3）",
+    "CART-003［回答］を参照する AI の回答の確認（app/answer/ の下）がありません（app/spec/cart.md:5）",
+  ]);
+  assert.deepEqual(
+    readReport(swapped, mixed).unchecked.map(({ id, lacks }) => [id, lacks]),
+    [["CART-001", ["テストがない"]], ["CART-003", ["AI の回答の確認がない"]]],
+  );
+});
+
+test("1 つのファイルに 2 つ以上の要素が合うときは、先に書いた要素の層だけで、テストを 1 回数える", () => {
+  const root = makeDir(MIXED_FILES);
+  const scan = (...readers) => {
+    const overlapping = completeConfig({
+      ...CONFIG,
+      testRoots: [
+        { dir: "app/mixed", area: "device", readers },
+        { dir: "app", area: "device", readers: [[/\.kt$/, "kotlin", "unit"]] },
+      ],
+    });
+    const { summary } = checkRepository({ root, config: overlapping });
+    assert.equal(summary.tests, 4);
+    return scanTests(root, overlapping)
+      .filter(({ file }) => file === "app/mixed/Cart.answer.kt")
+      .map(({ area }) => area);
+  };
+  const answer = [/\.answer\.kt$/, "kotlin", "answer"];
+  assert.deepEqual(scan(answer, [/\.kt$/, "kotlin", "unit"]), ["answer"]);
+  assert.deepEqual(scan([/\.kt$/, "kotlin", "unit"], answer), ["unit"]);
+  // 層を省いた要素が先に合うときは、置き場所の層にする
+  assert.deepEqual(scan([/\.kt$/, "kotlin"], answer), ["device"]);
+});
+
+test("読み取り方の要素の層が areas に無いときは、置き場所と要素の順番を添えて、設定の誤りにする", () => {
+  const withArea = (area) => () =>
+    completeConfig({ ...CONFIG, testRoots: [{ dir: "app/unit", area: "unit", readers: [[/\.kt$/, "kotlin"], [/\.sh$/, "bash", area]] }] });
+  assert.throws(withArea("web"), /（1 件）\n- testRoots の app\/unit の readers の 2 番目の層 web は、areas にありません$/);
+  assert.throws(withArea(""), /の readers の 2 番目の層 "" は、areas にありません/);
+  assert.throws(withArea(null), /の readers の 2 番目の層 null は、areas にありません/);
+  assert.throws(withArea(["unit"]), /の readers の 2 番目の層 \["unit"\] は、areas にありません/);
+});
+
 // ---- 設定の誤り ----
 
 test("設定の誤りは、項目の名前を添えてまとめて知らせる", () => {

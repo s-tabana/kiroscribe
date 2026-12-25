@@ -261,14 +261,16 @@ function walk(dir, skipDirs, visit) {
 export function testReader(file, config = loadConfig()) {
   const root = config.testRoots.find(({ dir }) => file.startsWith(`${dir}/`));
   if (!root || file.split("/").some((part) => config.skipDirs.has(part)) || config.sampleTestFiles.includes(file)) return null;
-  const reader = root.readers.find(([pattern]) => pattern.test(file));
-  return reader ? { ...readerOf(reader[1]), area: root.area } : null;
+  const entry = root.readers.find(([pattern]) => pattern.test(file));
+  if (!entry) return null;
+  const [, reader, area = root.area] = entry;
+  return { ...readerOf(reader), area };
 }
 
 /**
  * ファイルの一覧から、テストをすべて拾う。read はパスから中身を返す関数。
  * 返すのは [{ file, line, name, ids, comment, area }]。comment は、直前のコメントに番号を書く言語だけにある。
- * bodies を指定したときは、本体（body。読めなければ null）も付ける。area は、置き場所ごとに設定で決めた層。
+ * bodies を指定したときは、本体（body。読めなければ null）も付ける。area は、置き場所か読み取り方の要素に、設定で決めた層。
  */
 export function scanTestFiles(files, read, { bodies = false, config = loadConfig() } = {}) {
   const tests = [];

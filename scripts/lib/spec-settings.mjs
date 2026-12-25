@@ -117,10 +117,16 @@ function configProblems(config) {
     checkPath(`${where} の dir`, dir);
     if (!isArea(area)) problems.push(`${where} の層 ${area} は、areas にありません`);
     if (!isList((entry) => Array.isArray(entry) && isPattern(entry[0]))(readers)) {
-      problems.push(`${where} の readers は、[パスの正規表現, 読み取り方] の配列にしてください`);
+      problems.push(`${where} の readers は、[パスの正規表現, 読み取り方, 層（省ける）] の配列にしてください`);
       continue;
     }
-    for (const [, reader] of readers) if (!readerOf(reader)) problems.push(`${where} の読み取り方 ${reader} はありません`);
+    readers.forEach(([, reader, ownArea], index) => {
+      if (!readerOf(reader)) problems.push(`${where} の読み取り方 ${reader} はありません`);
+      if (ownArea !== undefined && !(isText(ownArea) && isArea(ownArea))) {
+        const shown = isText(ownArea) ? ownArea : JSON.stringify(ownArea);
+        problems.push(`${where} の readers の ${index + 1} 番目の層 ${shown} は、areas にありません`);
+      }
+    });
   }
   return problems;
 }
