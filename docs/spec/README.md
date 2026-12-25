@@ -19,7 +19,7 @@ Kiroscribe の振る舞いを、確かめられる単位で 1 項目ずつ書き
 | 場所 | 内容 | 根拠 |
 | --- | --- | --- |
 | 利用者の端末 | Windows 10・11 の 64 ビットの PC。管理者の権限なしで、ユーザーごとの場所に入れる。自宅の PC と職場の PC の両方で使う | REL-001、[実機チェックリスト](../release-checklist.md)の準備 |
-| 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-050・MTG-052・MTG-055・MTG-046 |
+| 会議アプリ | Slack のハドルが中心。Google Meet・Discord・Zoom・Teams も対象。ほかのソフトの起動までは拾わない | MTG-050・MTG-214〜MTG-310・MTG-052・MTG-055・MTG-046 |
 | 会議の検出の基準 | 開発者が用意する Windows の PC（ブラウザは Zen と Brave、Slack は Microsoft Store 版）を基準の PC とする。ほかの PC での確認は、基準の PC で動いてから行う | [会議の検出の設計](../meeting-detection.md) |
 | ブラウザ | Kiroscribe の拡張機能を入れた Chromium 系（Brave・Chrome・Edge）と Firefox 系（Zen・Firefox）の会議だけを検出する。拡張機能の無いブラウザの会議は検出しない | [mtg.md](mtg.md)の MTG-042・MTG-048 |
 | CI | GitHub の標準の runner（`windows-latest`・`ubuntu-latest`・`ubuntu-26.04`）。Linux は開発、テスト、リリースの署名と公開に使い、Linux 向けには配布しない | `.github/workflows/` |

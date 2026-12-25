@@ -4248,7 +4248,7 @@ mod tests {
 
     /// 退出の行だけで、huddleState が STARTED かつ slack.exe が Active のハドルを終えない。
     /// そのあと参加の行が戻っても、同じ会議のままにする。
-    // [MTG-050][MTG-068][MTG-130]
+    // [MTG-220][MTG-068][MTG-130]
     #[test]
     fn a_slack_leave_while_started_and_capturing_does_not_end_the_meeting() {
         use crate::slack_log::SlackLineKind;
@@ -4301,7 +4301,7 @@ mod tests {
 
     /// 本当の終了（huddleState が STARTED 以外で、録音セッションが Active でない）は猶予のあとで終える。
     /// STARTED だけ、または Active だけでは、退出の行を残さない。
-    // [MTG-050][MTG-008][MTG-130][MTG-133]
+    // [MTG-214][MTG-217][MTG-222][MTG-223][MTG-008][MTG-130][MTG-133]
     #[test]
     fn a_real_slack_huddle_end_still_ends_the_meeting() {
         use crate::slack_log::SlackLineKind;
@@ -4399,7 +4399,7 @@ mod tests {
     /// 他人の参加の行（NOT_STARTED・PENDING・ENDING・SURVEY、または huddleState 未取得で非 Active・一覧取得不可）では
     /// 会議を開始せず、本人が参加（STARTED、または huddleState 未取得かつ Active）したときだけ開始する。
     /// 本人退出後に他人の参加の行が出ても再開しない。
-    // [MTG-050][MTG-007][MTG-008][MTG-130][MTG-133][MTG-143][MTG-144][MTG-145]
+    // [MTG-217][MTG-218][MTG-219][MTG-221][MTG-222][MTG-007][MTG-008][MTG-130][MTG-133][MTG-143][MTG-144][MTG-145]
     #[test]
     fn other_participant_join_does_not_start_and_missing_state_uses_active_capture() {
         use crate::slack_log::SlackLineKind;
@@ -4648,7 +4648,7 @@ mod tests {
 
     /// 読み残しと、60 秒以内の読み取り失敗では、退出を保留したハドルを終えない。
     /// 60 秒を過ぎて信号が無ければ、退出の行で終える。
-    // [MTG-050][MTG-008][MTG-143][MTG-144][MTG-145]
+    // [MTG-221][MTG-008][MTG-143][MTG-144][MTG-145]
     #[test]
     fn a_failed_capture_read_does_not_end_a_held_slack_leave_until_the_hold_expires() {
         use crate::slack_log::SlackLineKind;
