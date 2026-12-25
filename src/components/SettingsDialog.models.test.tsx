@@ -355,6 +355,25 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
   });
 
+  it("[SET-072] Claude のモデルと相棒のモデルには、一覧の取得中も取得した後も絞り込みの欄を出さない", async () => {
+    let finish: (value: ModelListView) => void = () => {};
+    const { backend } = await prepare(
+      { fetched: { anthropic: new Promise((resolve) => (finish = resolve)) } },
+      ["anthropic"],
+      { companion: true },
+    );
+    open(backend);
+
+    const claude = await claudeSelect();
+    const companion = screen.getByLabelText("相棒のモデル");
+    await waitFor(() => expect(screen.getAllByText("モデルの一覧を取得しています。")).toHaveLength(2));
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+    await act(async () => finish(view([choice("claude-next-6")])));
+    await waitFor(() => expect(ids(claude)).toContain("claude-next-6"));
+    expect(ids(companion)).toContain("claude-next-6");
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+  });
+
   it("[SET-061] 「その他」の URL を変えて保存すると、キーがあるときは取り直す", async () => {
     const user = userEvent.setup();
     const { backend, refresh } = await prepare({ fetched: { custom: view([choice("one")]) } }, [], {

@@ -755,6 +755,22 @@ mod tests {
         );
     }
 
+    /// 一覧の行の名前は、記録に残す範囲の外なら `other` にする。
+    // [LOG-031]
+    #[test]
+    fn report_hides_names_outside_the_allowed_range() {
+        let store = MicStore {
+            opened: true,
+            entries: vec![entry(r"C:\Users\x\Apps\my-zoom-tool.exe", 1, Some(0))],
+        };
+        let names: Vec<_> = report(&store, None)
+            .entries
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["other"]);
+    }
+
     #[test]
     fn locations_and_name_kinds() {
         let location = |id: &str| super::location(id).as_str();
