@@ -834,7 +834,7 @@ mod tests {
         assert!(jobs[0].ended_at >= T0 + 6_000);
     }
 
-    // [REC-007][TRN-016]
+    // [REC-007]
     #[test]
     fn idle_before_pause_preserves_the_noise_estimate_on_resume() {
         let record = |timeout| {
@@ -1802,7 +1802,7 @@ mod tests {
             .collect()
     }
 
-    // [TRN-012][LOG-010]
+    // [TRN-028][LOG-010]
     #[tokio::test]
     async fn worker_drops_short_repeats_and_records_the_reason_without_text() {
         let sentence = "見積もりは来週です。";
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(observations[1].log_fields()["speaker"], "me");
     }
 
-    // [TRN-012]
+    // [TRN-027]
     #[tokio::test]
     async fn worker_drops_unexpected_script_only_for_japanese() {
         let arabic = "مرحبا";

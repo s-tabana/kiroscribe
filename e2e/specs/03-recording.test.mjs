@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const timer = `${sel.recordingBar} [role="timer"]`;
 const transcriptList = ".transcript-list";
 
-test("[REC-001][REC-009][REC-015][TRN-016][TRN-024][NOTE-019][SEC-011] 録音を開始すると文字起こしが「自分」「相手」で表示され、停止・再開でき、再起動後も残る。録音中のノートは削除できない", async (ctx) => {
+test("[REC-001][REC-009][REC-015][TRN-029][TRN-024][NOTE-019][SEC-011] 録音を開始すると文字起こしが「自分」「相手」で表示され、停止・再開でき、再起動後も残る。録音中のノートは削除できない", async (ctx) => {
   let session = await ctx.launch();
   await createNote(session, { title: "録音のテスト" });
 

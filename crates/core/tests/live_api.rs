@@ -513,7 +513,7 @@ async fn every_selectable_companion_model_judges_and_selects_material() {
 }
 
 /// 週次の live-api が必ず試す文字起こしのモデルは、アプリに入っている一覧と同じである。
-// [SET-008][TRN-022]
+// [SET-008][TRN-030]
 #[test]
 fn selectable_transcription_models_follow_the_settings_screen() {
     assert_eq!(
@@ -524,7 +524,7 @@ fn selectable_transcription_models_follow_the_settings_screen() {
 
 /// アプリに入っている一覧と、接続先の一覧から選べるすべての文字起こしのモデルが、
 /// アプリと同じ送り方（16 ビットの WAV）を受け付ける
-// [TRN-022][SET-008]
+// [TRN-030][SET-008]
 #[tokio::test]
 #[ignore = "live-api.yml で流す"]
 async fn every_selectable_transcription_model_accepts_the_app_audio() {

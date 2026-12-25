@@ -63,7 +63,7 @@ describe("録音", () => {
     }
   });
 
-  it("[REC-001][REC-009][REC-014][TRN-016][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
+  it("[REC-001][REC-009][REC-014][TRN-029][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
     const user = userEvent.setup();
     const backend = await setup();
     const noteId = await currentNoteId(backend);
@@ -309,7 +309,7 @@ describe("録音: 文字起こしのパネル", () => {
     expect(screen.queryByText("相手の声は取り込んでいません（マイクのみ）")).not.toBeInTheDocument();
   });
 
-  it("[TRN-016] 同じ発話が二重に届いても、1 回だけ表示する", async () => {
+  it("[TRN-029] 同じ発話が二重に届いても、1 回だけ表示する", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
