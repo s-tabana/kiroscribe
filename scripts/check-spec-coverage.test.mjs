@@ -11,12 +11,16 @@ import {
   checklistIds,
   collectSpec,
   formatSummary,
+  itemSentences,
+  parseLongItems,
   parsePending,
+  parseProcedures,
   parseRetired,
   parseSpecFile,
-  scanRust,
-  scanScript,
+  parseUntested,
+  scanTestFiles,
   scanTests,
+  splitSentences,
 } from "./check-spec-coverage.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./check-spec-coverage.mjs", import.meta.url));
@@ -32,6 +36,11 @@ function spec(lines, file = "docs/spec/note.md") {
   assert.deepEqual(problems, []);
   return items;
 }
+
+/** 1 つのファイルの中身から、テストを本体と一緒に読む */
+const readTests = (file, text) => scanTestFiles([file], () => text, { bodies: true });
+const scanRust = (text) => readTests("crates/a/src/lib.rs", text);
+const scanScript = (text) => readTests("src/a.test.ts", text);
 
 const ref = (ids, area = "other") => ({ file: `${area}/x.test.ts`, line: 1, name: "テスト", ids, area });
 const pend = (id, kind, section = "理由") => ({ id, kind, section, line: 1 });
@@ -222,6 +231,18 @@ test("テストの置き場所で層を分ける（e2e/・src-tauri/・それ以
   );
 });
 
+test("この検査自身のテストの見本は数えない。項目の本物のテストが無ければ不合格", () => {
+  const sample = 'it("[NOTE-002] B", () => {});\n';
+  const root = coveredRepo({ "src/App.test.tsx": "", "scripts/check-spec-coverage.test.mjs": sample });
+  assert.deepEqual(
+    scanTests(root).map(({ file }) => file),
+    ["crates/core/src/notes.rs"],
+  );
+  assert.deepEqual(checkRepository({ root }).problems, [
+    "NOTE-002［単体・E2E］を参照するテストがありません（docs/spec/note.md:4）",
+  ]);
+});
+
 test("実 API テストは専用のワークフローで実行する属性のものを数える", () => {
   const liveApiTest = '// [CMP-020]\n#[tokio::test]\n#[ignore = "live-api.yml で流す"]\nasync fn live_api() {}\n';
   const ignoredTest = "// [NOTE-001]\n#[test]\n#[ignore]\nfn ignored() {}\n";
@@ -277,6 +298,64 @@ test("欠番の一覧とチェックリストから ID を読む", () => {
 
   const ids = checklistIds("対応: REL-001、REL-002\n| A-1 | 5 分 | [KEY-004] |\nA-12 や UTF-8、XREL-0011 は ID の形ではない。SHA-256 は形だけ同じ\n");
   assert.deepEqual([...ids], ["REL-001", "REL-002", "KEY-004", "SHA-256"]);
+});
+
+const CHECKLIST = [
+  "# チェックリスト",
+  "",
+  "## 準備（10 分）",
+  "",
+  "PC を用意する。",
+  "",
+  "### A-1. 起動（操作 3 分、待ち時間 約 65 分）",
+  "",
+  "1. 起動する（NOTE-009）。",
+  "",
+  "対応: NOTE-001、NOTE-002",
+  "対応: NOTE-002・NOTE-003",
+  "",
+  "#### 後片付け",
+  "",
+  "消す。",
+  "",
+  "#### 索引の作り直し",
+  "",
+  "```text",
+  "## 見出しではない",
+  "対応: NOTE-008",
+  "```",
+  "",
+  "対応: NOTE-004",
+  "",
+  "#### 控え",
+  "",
+  "残す。",
+  "",
+  "## 公開の直後",
+  "",
+  "見る。",
+  "",
+];
+
+test("チェックリストを、「対応」の行がある節ごとに、名前・番号・文に分ける", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const procedures = parseProcedures(CHECKLIST.join(newline));
+    assert.deepEqual(
+      procedures.map(({ name, title, line, ids }) => ({ name, title, line, ids })),
+      [
+        { name: "起動", title: "A-1. 起動（操作 3 分、待ち時間 約 65 分）", line: 7, ids: ["NOTE-001", "NOTE-002", "NOTE-003"] },
+        { name: "索引の作り直し", title: "索引の作り直し", line: 18, ids: ["NOTE-004"] },
+      ],
+    );
+    // 「対応」の行の無い小見出しの節は、それを含む手順の文にする。「対応」の行のある小見出しの節は、別の手順にする
+    assert.deepEqual(
+      procedures.map(({ body }) => body.filter(Boolean)),
+      [
+        ["1. 起動する（NOTE-009）。", "後片付け", "消す。", "控え", "残す。"],
+        ["```text", "## 見出しではない", "対応: NOTE-008", "```"],
+      ],
+    );
+  }
 });
 
 // ---- 検査 ----
@@ -522,6 +601,22 @@ test("リポジトリを調べる: 仕様一覧・テスト・未対応の一覧
   assert.equal(checkRepository({ root: bare }).problems.length, 2);
 });
 
+test("種類「手動」の番号が、チェックリストにあっても、どの手順の「対応」の行にも無ければ不合格", () => {
+  const missing = "REL-001［手動］が、実機チェックリスト（docs/release-checklist.md）のどの手順の「対応」の行にもありません。確かめる手順の「対応」の行に足してください";
+  const problemsOf = (...checklist) => checkRepository({ root: coveredRepo({ "docs/release-checklist.md": checklist.join("\n") }) }).problems;
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "起動する（REL-001）。"), [missing]);
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "```", "対応: REL-001", "```"), [missing]);
+  assert.deepEqual(problemsOf("対応: REL-001", "", "## 起動"), [missing]);
+  assert.deepEqual(problemsOf("# 一覧", "", "## 起動", "", "起動する。", "", "対応: REL-001"), []);
+});
+
+test("チェックリストの手順の名前が重複していれば不合格", () => {
+  const checklist = ["## A-1. 起動（5 分）", "", "対応: REL-001", "", "## A-2. 起動", "", "対応: REL-001"].join("\n");
+  assert.deepEqual(checkRepository({ root: coveredRepo({ "docs/release-checklist.md": checklist }) }).problems, [
+    "docs/release-checklist.md:5 手順「起動」が重複しています（1 行目にもあります）。どちらかの見出しの文を変えてください",
+  ]);
+});
+
 test("コマンドとして実行すると、要約を標準出力に書き、未対応の一覧は減らすだけにするよう伝える", () => {
   const root = coveredRepo();
   const summaryFile = join(root, "summary.md");
@@ -630,4 +725,312 @@ test("仕様一覧のフォルダがない・項目がないときは、分か�
     () => checkRepository({ root: makeRepo({ "docs/spec/note.md": "# NOTE\n" }) }),
     /docs[\\/]spec に仕様の項目がありません/,
   );
+});
+
+// ---- 番号の外の行 ----
+
+/** 仕様のファイルの番号の外の行を「行番号: 文」にする */
+const outsideOf = (lines) => parseSpecFile("docs/spec/note.md", lines.join("\n")).outside.map(({ line, text }) => `${line}: ${text}`);
+
+test("番号の外の行: 紹介の段落の後の段落、節の地の文と表、項目の直後の字下げのない行はどれにも入らない", () => {
+  assert.deepEqual(
+    outsideOf([
+      "# NOTE: ノート",
+      "",
+      "紹介の 1 行目。",
+      "紹介の 2 行目。",
+      "",
+      "2 つ目の段落。",
+      "",
+      "## 節",
+      "",
+      "節の地の文。",
+      "",
+      "| 表 |",
+      "| --- |",
+      "- 番号のない箇条書き",
+      "- **NOTE-001** ［単体］ A。",
+      "字下げのない行。",
+      "### 詳しい説明",
+      "見出しが「説明」でない節の行。",
+    ]),
+    [
+      "6: 2 つ目の段落。",
+      "10: 節の地の文。",
+      "12: | 表 |",
+      "13: | --- |",
+      "14: - 番号のない箇条書き",
+      "16: 字下げのない行。",
+      "18: 見出しが「説明」でない節の行。",
+    ],
+  );
+  // 題の直後の箇条書きと表は、紹介の段落にしない
+  assert.deepEqual(outsideOf(["# NOTE", "", "- 箇条書き"]), ["3: - 箇条書き"]);
+  assert.deepEqual(outsideOf(["# NOTE", "", "| 表 |"]), ["3: | 表 |"]);
+  // 題のないファイルには、紹介の段落がない
+  assert.deepEqual(outsideOf(["地の文。"]), ["1: 地の文。"]);
+});
+
+test("番号の外の行: 「説明」の節は、表・箇条書き・小見出し・コードブロックを含み、同じ深さの見出しで終わる", () => {
+  const parsed = parseSpecFile(
+    "docs/spec/note.md",
+    [
+      "# NOTE",
+      "",
+      "紹介。",
+      "",
+      "## 節",
+      "",
+      "- **NOTE-001** ［単体］ A。",
+      "",
+      "  項目の続きの行。",
+      "",
+      "### 説明",
+      "",
+      "理由の文。",
+      "| 表 |",
+      "- 箇条書き",
+      "#### 小見出し",
+      "```text",
+      "# コードの中の行は見出しにしない",
+      "```",
+      "### 次の節",
+      "外の行。",
+      "## 説明",
+      "節の説明。",
+    ].join("\r\n"),
+  );
+  assert.deepEqual(parsed.outside.map(({ line }) => line), [21]);
+  assert.deepEqual(parsed.prose.map(({ line }) => line), [3, 13, 14, 15, 17, 18, 19, 23]);
+  assert.deepEqual(parsed.items[0].body, [{ text: "  項目の続きの行。", line: 9 }]);
+});
+
+test("番号の外の行は、続いている行を 1 件にまとめて失敗にする", () => {
+  const root = coveredRepo({
+    "docs/spec/note.md": "# NOTE\n\n紹介。\n\n## 節\n\n地の文。\n続きの地の文。\n\n- **NOTE-001** ［単体］ A。\n- **NOTE-002** ［単体・E2E］ B。\n",
+  });
+  assert.deepEqual(checkRepository({ root }).problems, [
+    "docs/spec/note.md:7 番号の付いていない行があります（8 行目まで）: 地の文。。動きを書いた文は番号の付いた項目にし、理由や背景の説明は見出し「説明」の節に移してください",
+  ]);
+});
+
+// ---- 文の数 ----
+
+const countOf = (lines) => itemSentences([...spec(lines).values()][0]).count;
+
+test("文の数は「。」で数える。かっこ・かぎかっこ・コードの中の「。」は数えない", () => {
+  assert.equal(countOf(["- **NOTE-001** ［単体］ A。B。C。"]), 3);
+  assert.equal(countOf(["- **NOTE-001** ［単体］ A（B。C。（D。）E。）と「F。「G。」H。」と `I。J` を K。"]), 1);
+  assert.deepEqual(splitSentences("A。B"), { sentences: ["A。", "B"], closed: 1 });
+});
+
+test("続きの行は、地の文は「。」で数え、箇条書きと表の行は 1 行を 1 文にする。表の見出しと区切りの行は数えない", () => {
+  const lines = [
+    "- **NOTE-001** ［単体］ A。",
+    "  地の文の 1 つ目。地の文の 2 つ目。",
+    "  - 箇条書き。2 つの文。",
+    "  1. 番号の箇条書き",
+    "",
+    "  | 見出し | 列 |",
+    "  | --- | --- |",
+    "  | 行。行。 | a |",
+    "  | 行 | b |",
+  ];
+  assert.equal(countOf(lines), 7);
+});
+
+test("4 文以上の番号は、一覧に無ければ失敗にする。3 文までは成功する", () => {
+  assert.deepEqual(checkCoverage({ items: spec(["- **NOTE-001** ［単体］ A。B。C。"]), tests: [ref(["NOTE-001"])] }).problems, []);
+  assert.deepEqual(checkCoverage({ items: spec(["- **NOTE-001** ［単体］ A。B。C。D。"]), tests: [ref(["NOTE-001"])] }).problems, [
+    "docs/spec/note.md:1 NOTE-001 の文が 4 文あります。1 つの番号は 3 文までです。項目を分けて、新しい番号を付けてください",
+  ]);
+});
+
+test("文の多い項目の一覧: 数が合う間は成功し、増えた・減った・3 文以下・仕様に無い番号は失敗にする", () => {
+  const items = spec(["- **NOTE-001** ［単体］ A。B。C。D。E。"]);
+  const problems = (entries, target = items) =>
+    checkCoverage({ items: target, tests: [ref(["NOTE-001"])], longItems: entries }).problems;
+  const listed = (count, id = "NOTE-001") => ({ id, count, line: 9 });
+  assert.deepEqual(problems([listed(5)]), []);
+  assert.deepEqual(problems([listed(4)]), [
+    "docs/spec/long-items.txt:9 NOTE-001（docs/spec/note.md:1）の文の数が、一覧の 4 文より多い 5 文です。足した文は、新しい番号の項目にしてください",
+  ]);
+  assert.deepEqual(problems([listed(6)]), [
+    "docs/spec/long-items.txt:9 NOTE-001（docs/spec/note.md:1）の文の数は 5 文に減りました。一覧の数を 5 に直してください",
+  ]);
+  assert.deepEqual(problems([listed(5)], spec(["- **NOTE-001** ［単体］ A。B。C。"])), [
+    "docs/spec/long-items.txt:9 NOTE-001（docs/spec/note.md:1）の文の数は 3 文になりました。一覧から行を消してください",
+  ]);
+  assert.deepEqual(problems([listed(5), listed(4, "NOTE-009")]), [
+    "docs/spec/long-items.txt:9 NOTE-009 は仕様一覧にありません。一覧から行を消してください",
+  ]);
+});
+
+test("文の多い項目の一覧と、テストの無い文の一覧の行の形を確かめる", () => {
+  const long = parseLongItems("# 説明\nNOTE-001 4\nNOTE-002\nNOTE-003 多い\nNOTE-001 5\n");
+  assert.deepEqual(long.entries, [{ id: "NOTE-001", count: 4, line: 2 }]);
+  assert.equal(long.problems.length, 3);
+  assert.match(long.problems[0], /long-items\.txt:3 行の形が違います。「ID 文の数」/);
+
+  const untested = parseUntested("NOTE-001 単体 # 理由\nNOTE-001 E2E\nNOTE-001 単体\nNOTE-002\nNOTE-003 手動\n");
+  assert.deepEqual(untested.entries, [
+    { id: "NOTE-001", kind: "単体", line: 1 },
+    { id: "NOTE-001", kind: "E2E", line: 2 },
+  ]);
+  assert.equal(untested.problems.length, 3);
+  assert.match(untested.problems[1], /untested\.txt:4 行の形が違います。「ID 種類」（種類は 単体・結合・E2E のどれか）/);
+});
+
+// ---- テストの無い文の一覧 ----
+
+const untestedEntry = (id, kind) => ({ id, kind, line: 3 });
+
+test("テストの無い文の一覧に載っている番号と種類は、--strict でもテストを求めない。載っていない種類は求める", () => {
+  const items = spec(["- **NOTE-001** ［単体］ A。", "- **NOTE-002** ［単体・E2E］ B。", "- **NOTE-003** ［結合・E2E］ C。"]);
+  const input = {
+    items,
+    tests: [ref(["NOTE-002"])],
+    untested: [untestedEntry("NOTE-001", "単体"), untestedEntry("NOTE-002", "E2E"), untestedEntry("NOTE-003", "E2E")],
+  };
+  for (const strict of [false, true]) {
+    const { problems, summary } = checkCoverage({ ...input, strict });
+    assert.deepEqual(problems, ["NOTE-003［結合・E2E］を参照するテストがありません（docs/spec/note.md:3）"]);
+    assert.equal(summary.covered, 0);
+    assert.equal(summary.untested, 3);
+    assert.match(formatSummary(summary), /\| テストの無い文の一覧に載っている項目 \| 3 \|\n$/);
+  }
+});
+
+test("テストの無い文の一覧: テストができた種類・仕様に無い番号・無い種類・未対応の一覧との重複は失敗にする", () => {
+  const items = spec(["- **NOTE-001** ［単体・E2E］ A。", "- **NOTE-002** ［手動］ B。", "- **NOTE-003** ［単体］ C。"]);
+  const { problems } = checkCoverage({
+    items,
+    tests: [ref(["NOTE-001"]), ref(["NOTE-001"], "e2e")],
+    pending: [pend("NOTE-003", "test")],
+    checklist: new Set(),
+    untested: [
+      untestedEntry("NOTE-001", "結合"),
+      untestedEntry("NOTE-001", "単体"),
+      untestedEntry("NOTE-001", "E2E"),
+      untestedEntry("NOTE-002", "単体"),
+      untestedEntry("NOTE-009", "単体"),
+      untestedEntry("NOTE-003", "単体"),
+    ],
+  });
+  assert.deepEqual(problems, [
+    "docs/spec/untested.txt:3 NOTE-001 の種類に「結合」がありません（docs/spec/note.md:1）。一覧の行を直すか、消してください",
+    "docs/spec/untested.txt:3 NOTE-001 単体 のテストがあります。一覧から行を消してください",
+    "docs/spec/untested.txt:3 NOTE-001 E2E のテストがあります。一覧から行を消してください",
+    "docs/spec/untested.txt:3 NOTE-002 の種類に「単体」がありません（docs/spec/note.md:2）。一覧の行を直すか、消してください",
+    "docs/spec/untested.txt:3 NOTE-009 は仕様一覧にありません。一覧から行を消してください",
+    "docs/spec/untested.txt:3 NOTE-003 が、未対応の一覧（docs/spec/pending.txt）にも載っています。どちらか一方にしてください",
+    "NOTE-002［手動］が、実機チェックリスト（docs/release-checklist.md）に載っていません",
+  ]);
+});
+
+test("リポジトリを調べるときは、2 つの一覧のファイルも読む", () => {
+  const root = coveredRepo({
+    "docs/spec/note.md": "# NOTE\n\n- **NOTE-001** ［単体］ A。B。C。D。\n- **NOTE-002** ［単体・E2E］ B。\n- **NOTE-003** ［単体］ C。\n",
+    "docs/spec/long-items.txt": "NOTE-001 4\n",
+    "docs/spec/untested.txt": "NOTE-003 単体\n",
+  });
+  assert.deepEqual(checkRepository({ root }).problems, []);
+});
+
+// ---- テストの本体 ----
+
+const bodiesOf = (file, lines, newline = "\n") => readTests(file, lines.join(newline)).map((found) => found.body);
+
+test("テストの本体: 文字列・テンプレート・正規表現・コメントの中のかっこは数えず、コメント・空白・テストの名前は除く", () => {
+  const [first, second] = bodiesOf("src/a.test.ts", [
+    'it("[NOTE-001] 名前 )", async () => {',
+    '  const a = ") } ]"; // ) }',
+    "  const b = `) ${\"(\" + `}${1}`} }`;",
+    "  const c = /\\)[)/]\\}/g.test(a) ? 1 / 2 : (a) / 3; /* ) } */",
+    "  const d = value! / 2;",
+    "});",
+    'it("次のテスト", () => {});',
+  ]);
+  assert.equal(
+    first,
+    'it(,async()=>{consta=")}]";constb=`)${"("+`}${1}`}}`;constc=/\\)[)/]\\}/g.test(a)?1/2:(a)/3;constd=value!/2;})',
+  );
+  assert.equal(second, "it(,()=>{})");
+});
+
+test("テストの本体: JSX の文字の中の引用符とかっこは数えない。it.each は表を含める", () => {
+  const [jsx, each] = bodiesOf("src/a.test.tsx", [
+    'it("[NOTE-001] 画面", () => {',
+    "  render(<Dialog title=\"a)\" onClose={() => close(\")\")}>it's :) {count > 0 && <b>(</b>} <br /></Dialog>);",
+    "  const list = items.map((item) => <><li key={item}>{item}</li></>);",
+    "  const pick = <T,>(value: T) => value;",
+    "});",
+    'it.each([["a)", 1]])("[NOTE-002] 表 %s", (name) => {});',
+  ]);
+  assert.match(jsx, /^it\(,.*constpick=<T,>\(value:T\)=>value;\}\)$/);
+  assert.equal(each, 'it.each([["a)",1]])(,(name)=>{})');
+});
+
+test("テストの本体: Rust の raw 文字列・文字・ライフタイム・入れ子のコメントの中のかっこは数えない", () => {
+  const [first, second] = bodiesOf("crates/a/src/lib.rs", [
+    "// [NOTE-001]",
+    "#[test]",
+    '#[should_panic(expected = "}")]',
+    "fn a<'a>() -> Result<(), Box<dyn Error>> {",
+    "    /* } /* } */ } */",
+    "    let x: &'a str = r#\"}\"}\"#; // }",
+    "    let y = ['}', '\\'', '\\u{7d}', b'{'];",
+    '    let z = br"}" ;',
+    "}",
+    "",
+    "prop_state_machine! {",
+    "    #[test]",
+    "    fn machine(sequential 1..25 => Desktop);",
+    "}",
+  ]);
+  assert.equal(
+    first,
+    "#[test]#[should_panic(expected=\"}\")]fn<'a>()->Result<(),Box<dynError>>{letx:&'astr=r#\"}\"}\"#;lety=['}','\\'','\\u{7d}',b'{'];letz=br\"}\";}",
+  );
+  assert.equal(second, "#[test]fn(sequential1..25=>Desktop);");
+});
+
+test("テストの本体: 改行が CRLF でも同じ本体になる", () => {
+  const lines = ['it("[NOTE-001] 続き", () => {', '  const a = "前 \\', '後)";', "});"];
+  const lf = bodiesOf("src/a.test.ts", lines);
+  const crlf = bodiesOf("src/a.test.ts", lines, "\r\n");
+  assert.notEqual(lf[0], null);
+  assert.deepEqual(crlf, lf);
+});
+
+test("テストの本体: 読めないときは null にする", () => {
+  assert.deepEqual(bodiesOf("src/a.test.ts", ['it("[NOTE-001] 閉じていない", () => {', '  const a = "x;', "});"]), [null]);
+  assert.deepEqual(bodiesOf("src/a.test.ts", ["const sample = `", '  it("[NOTE-001] 文字列の中", () => {});', "`;"]), [null]);
+  assert.deepEqual(bodiesOf("crates/a/src/lib.rs", ["#[test]", "fn a() {", '    let x = "', "}"]), [null]);
+});
+
+test("かっこかコードが行の中で閉じていない項目は、その行を示して失敗にする", () => {
+  const problemsOf = (...content) =>
+    checkCoverage({ items: spec(content), tests: [ref(["NOTE-001"])] }).problems.filter((problem) => problem.includes("閉じていません"));
+  const head = "- **NOTE-001** ［単体］ ";
+  for (const text of ["A（注。B。C。D。E。", "A「注。B。C。D。E。", "`a を出す。B。C。D。E。"]) {
+    const problems = problemsOf(`${head}${text}`);
+    assert.equal(problems.length, 1, text);
+    assert.match(problems[0], /^docs\/spec\/note\.md:1 NOTE-001 の行で、/);
+  }
+  assert.match(problemsOf(`${head}A。`, "  B（C。", "  D）。")[0], /^docs\/spec\/note\.md:2 /);
+  assert.deepEqual(problemsOf(`${head}A（B。）「C。」\`（\`。`, "  ```", "  f( \"（\"", "  ```", "  | （注） |"), []);
+});
+
+test("リポジトリを調べるときは、2 つの一覧の行の形の誤りを知らせる", () => {
+  for (const [file, content] of [
+    ["docs/spec/long-items.txt", "NOTE-001 四\n"],
+    ["docs/spec/untested.txt", "NOTE-001 手動\n"],
+  ]) {
+    const { problems } = checkRepository({ root: coveredRepo({ [file]: content }) });
+    assert.ok(
+      problems.some((problem) => problem.startsWith(`${file}:1 行の形が違います`)),
+      problems.join("\n"),
+    );
+  }
 });

@@ -1,9 +1,12 @@
 {
   "name": "kiroscribe",
   "private": true,
-  "version": "0.5.19",
+  "version": "0.5.20",
   "license": "GPL-3.0-only",
   "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

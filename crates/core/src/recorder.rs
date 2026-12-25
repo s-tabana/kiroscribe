@@ -834,7 +834,7 @@ mod tests {
         assert!(jobs[0].ended_at >= T0 + 6_000);
     }
 
-    // [REC-007][TRN-016]
+    // [REC-007]
     #[test]
     fn idle_before_pause_preserves_the_noise_estimate_on_resume() {
         let record = |timeout| {
@@ -1128,7 +1128,7 @@ mod tests {
         }
     }
 
-    // [TRN-006][REC-012]
+    // [TRN-006]
     #[test]
     fn two_hours_without_frames_do_not_delay_the_next_frame() {
         let mut h = harness(Speaker::Them);
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(jobs[1].ended_at, T0 + 7_202_710);
     }
 
-    // [TRN-006][REC-012]
+    // [TRN-006][REC-030]
     #[test]
     fn idle_thread_observes_rollback_and_keeps_the_next_utterance() {
         let Harness {
@@ -1550,7 +1550,7 @@ mod tests {
         check.tick(&signals, now)
     }
 
-    // [REC-024][TRN-006]
+    // [REC-024][REC-049][TRN-006]
     #[test]
     fn both_sources_measure_silence_from_the_monotonic_speech_end() {
         for speaker in [Speaker::Me, Speaker::Them] {
@@ -1802,7 +1802,7 @@ mod tests {
             .collect()
     }
 
-    // [TRN-012][LOG-010]
+    // [TRN-028][LOG-010]
     #[tokio::test]
     async fn worker_drops_short_repeats_and_records_the_reason_without_text() {
         let sentence = "見積もりは来週です。";
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(observations[1].log_fields()["speaker"], "me");
     }
 
-    // [TRN-012]
+    // [TRN-027]
     #[tokio::test]
     async fn worker_drops_unexpected_script_only_for_japanese() {
         let arabic = "مرحبا";
@@ -1947,7 +1947,7 @@ mod tests {
         })
     }
 
-    // [TRN-013][TRN-014][LOG-007]
+    // [TRN-013][TRN-014][LOG-056]
     #[tokio::test]
     async fn worker_reports_attempt_metadata_for_retry_recovery_exhaustion_and_auth_error() {
         let policy = RetryPolicy {

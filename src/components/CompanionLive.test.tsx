@@ -127,7 +127,7 @@ it("[IDX-032] 過去のノートは要点と場所をコピーし、該当箇所
   expect(onOpenNote).toHaveBeenCalledWith("source-note");
 });
 
-it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の表示へ戻る", async () => {
+it("[CMP-029][CMP-069][CMP-070][CMP-071][CMP-033] 詳細を切り替え、下書きを残したまま元の表示へ戻る", async () => {
   const user = userEvent.setup();
   const backend = createMemoryBackend();
   const other = await backend.createNote();
@@ -163,11 +163,14 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
   fireEvent.keyDown(window, { key: "Escape", isComposing: true });
   expect(detail()).toBeInTheDocument();
   for (const [button, dialog] of [["設定", "設定"], ["ヘルプ", "ヘルプ"]]) {
-    await user.click(screen.getByRole("button", { name: button }));
-    expect(await screen.findByRole("dialog", { name: dialog })).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog", { name: dialog })).not.toBeInTheDocument();
-    expect(detail()).toBeInTheDocument();
+    // 1 回の Esc と、押し続けた Esc のどちらでも、閉じるのはダイアログだけ
+    for (const keys of ["{Escape}", "{Escape>4/}"]) {
+      await user.click(screen.getByRole("button", { name: button }));
+      expect(await screen.findByRole("dialog", { name: dialog })).toBeInTheDocument();
+      await user.keyboard(keys);
+      expect(screen.queryByRole("dialog", { name: dialog })).not.toBeInTheDocument();
+      expect(detail()).toBeInTheDocument();
+    }
   }
   await user.keyboard("{Escape}");
   expect(screen.getByRole("tab", { name: "議事録" })).toHaveAttribute("aria-selected", "true");
@@ -184,7 +187,7 @@ it("[CMP-029][CMP-033] 詳細を切り替え、下書きを残したまま元の
   await waitFor(() => expect(screen.queryByRole("article", { name: "相棒が見つけた情報" })).not.toBeInTheDocument());
 });
 
-it("[CMP-034][CMP-035] 録音バーに相棒の状態と件数を表示し、API キーで止まった場合に設定を開く", async () => {
+it("[CMP-034][CMP-035][CMP-076] 録音バーに相棒の状態と件数を表示し、API キーで止まった場合に設定を開く", async () => {
   const user = userEvent.setup();
   const backend = createMemoryBackend();
   const note = await backend.createNote();

@@ -114,7 +114,7 @@ fn judged() -> Value {
     json!({ "requested": true, "target": "経費精算のマニュアル", "terms": ["経費精算", "マニュアル", "精算"], "period": "なし" })
 }
 
-// [CMP-015][CMP-006]
+// [CMP-015][CMP-006][CMP-059][CMP-056]
 #[tokio::test]
 async fn judge_is_sent_without_streaming_in_a_fixed_form() {
     let (server, requests) = mock(vec![reply(judged())]).await;
@@ -146,7 +146,7 @@ async fn judge_is_sent_without_streaming_in_a_fixed_form() {
     assert!(user.contains("判定する発言: 相手: 経費精算のマニュアルってどこにありますか"));
 }
 
-// [CMP-015][CMP-013]
+// [CMP-015][CMP-013][CMP-065][CMP-056]
 #[tokio::test]
 async fn select_is_sent_with_candidates_in_the_send_form() {
     let answer = json!({ "choice": 1, "passage": "申請は月末まで。", "clues": ["経費精算"] });
@@ -239,7 +239,7 @@ async fn refused_selection_is_none() {
     );
 }
 
-// [CMP-012][IDX-017]
+// [CMP-012]
 #[test]
 fn folders_and_past_notes_are_searched_together() {
     let dir = tempfile::tempdir().unwrap();
@@ -309,7 +309,7 @@ fn folders_and_past_notes_are_searched_together() {
 
 /// 削除したノートと録音中のノートは、すぐに検索から外す。索引に書けずに消せなかったノートは、消し直す。
 /// 消す前に読んだ古い中身が、あとから届いても入れない。
-// [NOTE-015][IDX-016][IDX-017]
+// [NOTE-015][IDX-016]
 #[test]
 fn deleted_and_recording_notes_leave_search_at_once() {
     let dir = tempfile::tempdir().unwrap();

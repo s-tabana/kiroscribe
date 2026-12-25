@@ -33,7 +33,7 @@ use crate::meeting_watch::MeetingState;
 use crate::recording::RecorderState;
 use crate::runtime::Runtime;
 use crate::state::AppState;
-use crate::update::UpdateState;
+use crate::update::{UpdateState, UpdateTrust};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -130,6 +130,11 @@ pub fn run() {
                 settings.auto_update,
                 update::auto_skip_version(&db),
             ));
+            let trust = UpdateTrust::product();
+            // E2E テスト用のビルドでだけ、追加の署名の公開鍵を試験用のものに替えられる（src/e2e.rs）
+            #[cfg(feature = "e2e")]
+            let trust = e2e::update_trust_override().unwrap_or(trust);
+            app.manage(trust);
             app.manage(AppState::new(db, secrets));
             app.manage(RecorderState::default());
             app.manage(AiState::default());
@@ -381,7 +386,7 @@ mod tests {
 
     /// 待ち時間の本来の値。E2E テスト用のビルド（feature `e2e`）では設定で縮められるので、
     /// 製品の値はここで確かめておく（会議の開始・終了の確定は meetings、API の再試行は retry のテストにある）。
-    // [UPD-001][MTG-007][MTG-008][ERR-006][TRY-012]
+    // [UPD-001][MTG-007][MTG-008][ERR-014][MTG-137][TRY-014][POP-024]
     #[cfg(not(feature = "e2e"))]
     #[test]
     fn waits_have_their_product_values() {

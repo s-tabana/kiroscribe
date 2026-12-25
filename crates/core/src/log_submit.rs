@@ -376,7 +376,7 @@ mod tests {
     use super::*;
 
     /// 名前解決の失敗は `dns` にする。名前の問い合わせはしない。
-    // [LOG-007]
+    // [LOG-058]
     #[tokio::test]
     async fn dns_failure_is_dns() {
         struct FailDns;
@@ -412,7 +412,104 @@ mod tests {
         );
     }
 
-    // [SET-018]
+    /// 応答がないときと、そのほかの通信の失敗は、要約と原因を 1 文で知らせる。応答は 300 秒待つ。
+    // [SET-054]
+    #[tokio::test]
+    async fn send_failures_show_a_summary_and_the_cause() {
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(SUBMIT_TIMEOUT.as_secs(), 300);
+        for (closes, summary) in [
+            (false, "応答がなく時間切れになりました"),
+            (true, "通信に失敗しました"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 1024]).await;
+                if !closes {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let err = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_millis(if closes {
+                    10_000
+                } else {
+                    200
+                }))
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap_err();
+            server.abort();
+            let shown = send_error(err).to_string();
+            let expected = format!("ログを送れませんでした。{summary}（");
+            assert!(
+                shown.starts_with(&expected) && shown.ends_with('）'),
+                "{shown}"
+            );
+        }
+    }
+
+    /// 提出の失敗は、送れなかった理由ごとの種類に分ける。種類の名前は固定する。
+    // [LOG-058]
+    #[tokio::test]
+    async fn submit_failures_are_classified_for_the_debug_log() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let logged = |kind: SubmitFailureKind| serde_json::to_value(kind).unwrap();
+        for (kind, name) in [
+            (ErrorKind::Timeout, "timeout"),
+            (ErrorKind::Dns, "dns"),
+            (ErrorKind::Tls, "tls"),
+            (ErrorKind::Connect, "connect"),
+            (ErrorKind::Network, "network"),
+        ] {
+            assert_eq!(logged(submit_failure_kind(kind)), name);
+        }
+
+        for (size, response, name, status) in [
+            (
+                MAX_LOG_BYTES + 1,
+                ResponseTemplate::new(201),
+                "tooLarge",
+                None,
+            ),
+            (4, ResponseTemplate::new(429), "httpRejected", Some(429)),
+            (
+                4,
+                ResponseTemplate::new(201).set_body_string("<html>"),
+                "invalidResponse",
+                Some(201),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/logs/kiroscribe"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let failed = submit_logs_detailed(
+                &client().unwrap(),
+                &Intake::local(&server.uri(), "t").unwrap(),
+                "0.5.0",
+                "client",
+                vec![0; size],
+                Arc::new(|_, _| {}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(logged(failed.kind), name);
+            assert_eq!(failed.status, status, "{name}");
+        }
+    }
+
+    // [SET-053]
     #[test]
     fn rejection_messages_prefer_the_intake_explanation() {
         assert_eq!(
@@ -453,7 +550,7 @@ mod tests {
         assert!(!is_submission_id(&"A".repeat(65)));
     }
 
-    // [SET-019][SEC-015]
+    // [SET-019][SEC-020]
     #[test]
     fn production_intake_is_the_embedded_https_host() {
         #[cfg(feature = "e2e")]
@@ -473,7 +570,7 @@ mod tests {
         );
     }
 
-    // [SEC-015]
+    // [SEC-021]
     #[test]
     fn production_intake_refuses_other_destinations() {
         let host = "log-intake.seita-tabana.workers.dev";
@@ -508,7 +605,6 @@ mod tests {
         }
     }
 
-    // [SEC-015]
     #[test]
     fn local_intake_is_loopback_only() {
         assert_eq!(
@@ -563,6 +659,10 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("ログが大きすぎるため送れません（21 MB。上限は 20 MB）"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("「デバッグ用のログを保存…」"),
             "{err}"
         );
     }

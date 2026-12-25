@@ -9,7 +9,7 @@ import { after, before } from "node:test";
 import { ROOT, test } from "../lib/app.mjs";
 import { closeSettings, openSettings, saveSettings, sel, settingsCheck } from "../lib/ui.mjs";
 import { createGate } from "../lib/mock-server.mjs";
-import { createSigningKey, publishUpdate } from "../lib/update-fixture.mjs";
+import { createSigningKey, publishUpdate, testMldsa65Key } from "../lib/update-fixture.mjs";
 import { byText } from "../lib/webdriver.mjs";
 
 const NEW_VERSION = "99.0.0";
@@ -31,7 +31,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** アプリが信頼する公開鍵を、アプリの設定（config.json）に足す */
 function trustKey(ctx, key) {
-  ctx.work.configure({ ...JSON.parse(fs.readFileSync(ctx.work.file("config.json"), "utf8")), updatePubkey: key.pubkey });
+  ctx.work.configure({
+    ...JSON.parse(fs.readFileSync(ctx.work.file("config.json"), "utf8")),
+    updatePubkey: key.pubkey,
+    updateMldsa65Pubkey: testMldsa65Key().publicKey,
+  });
 }
 
 /** 設定画面で「新しいバージョンを自動でインストールする」を切り替えて保存する */
@@ -44,6 +48,18 @@ async function setAutoUpdate(session, enabled) {
 }
 
 const downloads = (ctx) => ctx.server.requestsTo("/update/files/").length;
+
+/** デバッグ用のログの出来事（古い順） */
+function debugEvents(ctx) {
+  const logDir = path.join(ctx.work.dataDir, "logs");
+  return fs
+    .readdirSync(logDir)
+    .filter((name) => /^kiroscribe-\d{8}\.log$/.test(name))
+    .sort()
+    // 改行で終わっていない最後の行は、アプリが書いている途中のことがあるので読まない
+    .flatMap((name) => fs.readFileSync(path.join(logDir, name), "utf8").split("\n").slice(0, -1))
+    .map((line) => JSON.parse(line));
+}
 
 /** サイドバーの知らせから更新を始める（確認には「はい」と答える） */
 async function startUpdate(ctx, session) {
@@ -107,7 +123,7 @@ test("[UPD-010][SEC-010] 信頼していない鍵で署名された更新は、�
   await session.$(sel.title);
 });
 
-test("[UPD-006][SET-011] 更新を手動で確認できる: 最新なら「最新のバージョンです」、配布元に届かなければ理由が出る", async (ctx) => {
+test("[UPD-006][UPD-042][SET-011] 更新を手動で確認できる: 最新なら「最新のバージョンです」、配布元に届かなければ理由が出る", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   publishUpdate(ctx.server, ctx.work.dir, { version: current, signedBy: trusted });
   trustKey(ctx, trusted);
@@ -125,7 +141,7 @@ test("[UPD-006][SET-011] 更新を手動で確認できる: 最新なら「最�
   await session.waitForText(`${sel.settingsDialog} .about-status`, "更新の情報を取得できませんでした");
 });
 
-test("[UPD-006][SET-022] モデルの一覧の取得の前後で［更新を確認］の位置が変わらず、取得が終わる前後のどちらに押しても確かめられる", async (ctx) => {
+test("[UPD-006][SET-074] モデルの一覧の取得の前後で［更新を確認］の位置が変わらず、取得が終わる前後のどちらに押しても確かめられる", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   publishUpdate(ctx.server, ctx.work.dir, { version: current, signedBy: trusted });
   trustKey(ctx, trusted);
@@ -174,7 +190,7 @@ test("[UPD-006][SET-022] モデルの一覧の取得の前後で［更新を確�
   await pressAndConfirm(3);
 });
 
-test("[UPD-021][UPD-022][UPD-023][UPD-026] 自動インストールをオンにすると、ダウンロードして署名を確かめておき、ウィンドウを表示している間は待つ。［今すぐ更新］で進み、オフにすると待つのをやめる", async (ctx) => {
+test("[UPD-021][UPD-022][UPD-023][UPD-053][UPD-026][UPD-055] 自動インストールをオンにすると、ダウンロードして署名を確かめておき、ウィンドウを表示している間は待つ。［今すぐ更新］で進み、オフにすると待つのをやめる", async (ctx) => {
   publishUpdate(ctx.server, ctx.work.dir, { version: NEW_VERSION, signedBy: trusted });
   trustKey(ctx, trusted);
   const session = await ctx.launch();
@@ -231,7 +247,7 @@ async function enableAutoUpdateAndStop(ctx) {
   await ctx.stop();
 }
 
-test("[UPD-021][UPD-022] 自動インストールがオンで、ウィンドウを閉じているあいだは、ダウンロードと署名の確認のあと、インストールへ進む", async (ctx) => {
+test("[UPD-021][UPD-022][LOG-019] 自動インストールがオンで、ウィンドウを閉じているあいだは、ダウンロードと署名の確認のあと、インストールへ進む", async (ctx) => {
   trustKey(ctx, trusted);
   await enableAutoUpdateAndStop(ctx);
   publishUpdate(ctx.server, ctx.work.dir, { version: NEW_VERSION, signedBy: trusted });
@@ -248,6 +264,20 @@ test("[UPD-021][UPD-022] 自動インストールがオンで、ウィンドウ�
   });
   assert.equal(ctx.app.isRunning(), true);
   assert.equal(await ctx.app.isMainVisible(), false, "自動の更新のために、ウィンドウを出している");
+  // update.installing は、ダウンロードと開始条件の確認のあと、インストーラを起動する直前に 1 回だけ書く
+  await session.waitUntil(() => debugEvents(ctx).some((line) => line.event === "update.install_failed"), {
+    message: "インストールの失敗がデバッグ用のログに出る",
+  });
+  const events = debugEvents(ctx);
+  const installing = events.filter((line) => line.event === "update.installing");
+  assert.equal(installing.length, 1, JSON.stringify(installing));
+  assert.equal(installing[0].fields.auto, true);
+  const at = events.indexOf(installing[0]);
+  const ready = events.findIndex((line) => line.event === "update.auto_decision" && line.fields.reason === "ready");
+  assert.ok(ready >= 0 && ready < at, "開始条件の確認のあとに書く");
+  // このあとに続く更新の出来事は、インストーラの起動（Windows では app.exit を書く）と、その失敗だけ
+  const next = events.slice(at + 1).find((line) => line.event === "app.exit" || line.event.startsWith("update."));
+  assert.ok(["app.exit", "update.install_failed"].includes(next.event), `インストーラを起動する直前に書く: ${next.event}`);
 
   // ウィンドウを開くと、新しいバージョンの知らせ（「更新」ボタン）は残っていて、失敗の知らせは出ていない
   await ctx.launchSecondInstance();
@@ -279,7 +309,7 @@ test("[UPD-027][SEC-010] 自動インストールがオンでも、信頼して�
   assert.equal(await session.exists(bannerError), false, "署名が合わなかったことを、画面に知らせている");
 });
 
-test("[UPD-024][UPD-025] 自動で更新したあとは、ウィンドウを出さずに起動し、次にウィンドウを開いたときに 1 回だけ知らせる", async (ctx) => {
+test("[UPD-024][UPD-025][IPC-015] 自動で更新したあとは、ウィンドウを出さずに起動し、次にウィンドウを開いたときに 1 回だけ知らせる", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   /** 「前のバージョンから自動で更新して、起動し直すところ」の状態にする（アプリを止めているあいだに） */
   const markAutoUpdated = () =>

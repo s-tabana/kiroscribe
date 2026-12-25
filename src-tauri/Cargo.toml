@@ -29,6 +29,11 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-single-instance = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tauri-plugin-updater = "2"
+# 更新の追加の署名（ML-DSA-65）の検証と、上限つきの取得（update.rs）
+update-trust = { path = "../crates/update-trust" }
+# 更新のプラグインが使う版と同じ版にする。TLS の機能は指定しない（接続の方式を変えないため）
+reqwest = { version = "0.13.5", default-features = false }
+semver = "1"
 # feature `e2e` 以外のビルドで外部リンク・資料ファイル・拡張機能フォルダを開く（help.rs・companion.rs・meeting_signals.rs）
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
@@ -45,5 +50,8 @@ tauri = { version = "2", features = ["test"] }
 wiremock = "0.6"
 # 模擬のアプリごとの、デバッグ用のログのフォルダ（src/ipc_tests.rs）
 tempfile = "3"
+# 更新の結合テストで、使い捨ての鍵の署名を作る（src/ipc_tests/）
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = "0.23.1"
 # 書き出した zip を読んで確かめる（src/ipc_tests/flows/debug_log.rs）
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

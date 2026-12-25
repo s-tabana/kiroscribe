@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "../lib/app.mjs";
 import { barButton, closeSettings, createNote, noteTitles, openNote, openSettings, pressBarButton, sel, utterances, waitSaved } from "../lib/ui.mjs";
-import { Key } from "../lib/webdriver.mjs";
+import { byText, Key } from "../lib/webdriver.mjs";
 
 const noteList = 'nav[aria-label="ノート一覧"]';
 
@@ -272,4 +272,36 @@ test("[TRY-007] 最小の大きさ（860x560）でも、画面の部品がはみ
   await session.click('button[aria-label="ヘルプ"]');
   await session.$(sel.helpDialog);
   assert.deepEqual(await layoutProblems(session, [sel.helpDialog, `${sel.helpDialog} button[aria-label="閉じる"]`]), []);
+});
+
+test("[SET-014] ウィンドウが最小の大きさでも、ログの提出の確認の 2 つのボタンが見え、説明の部分だけがスクロールする", async (ctx) => {
+  const session = await ctx.launch();
+  await ctx.work.resizeWindow("main", 860, 560);
+  await session.waitUntil(async () => (await session.execute("return [window.innerWidth, window.innerHeight]")).join("x") === "860x560", {
+    message: "画面の大きさが 860x560 になる",
+  });
+  await openSettings(session);
+  await session.click(byText("button", "デバッグ用のログを提出…"));
+  const dialog = ".log-submit-modal";
+  await session.click(`${dialog} .log-toggle`);
+  await session.waitForText(dialog, "ZIP に入らないもの");
+
+  const buttons = [`${dialog} .modal-footer button:first-child`, `${dialog} .modal-footer button:last-child`];
+  assert.deepEqual(await layoutProblems(session, buttons), []);
+  const scroll = () => session.execute(`
+    const body = document.querySelector("${dialog} .modal-body");
+    const top = (selector) => document.querySelector(selector).getBoundingClientRect().top;
+    const before = ${JSON.stringify(buttons)}.map(top);
+    body.scrollTop = body.scrollHeight;
+    return {
+      scrolled: body.scrollTop,
+      moved: ${JSON.stringify(buttons)}.some((selector, i) => top(selector) !== before[i]),
+      page: document.scrollingElement.scrollTop,
+    };
+  `);
+  const result = await scroll();
+  assert.ok(result.scrolled > 0, "説明の部分がスクロールする");
+  assert.equal(result.moved, false, "ボタンは動かない");
+  assert.equal(result.page, 0, "画面の全体はスクロールしない");
+  assert.deepEqual(await layoutProblems(session, buttons), []);
 });

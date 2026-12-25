@@ -136,9 +136,9 @@ fn readme(environment: &Environment) -> String {
          \n\
          不具合の原因を調べるための記録です。中身は次のとおりです。\n\
          \n\
-         - {ENVIRONMENT}: アプリと OS のバージョン、設定（API キー・呼び名・マイクは設定済みかどうかだけ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n\
-         - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
-         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、終了理由・Windows のセッション終了通知・前回終了記録の欠落・パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分）\n\
+         - {ENVIRONMENT}: アプリと OS のバージョン、Windows のビルド番号、CPU の種類、ZIP を作った時刻、「詳しい記録を残す」の期限、設定（API キー・呼び名・マイクは設定済みかどうかだけ、会議の相棒・相手の声の取り込み・会議の自動検出・Windows の起動時の起動・自動更新はオン・オフ、接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない）\n\
+         - {MEETING_RECORD}: 会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか、会議のサイトのホスト名、ブラウザのプロセス ID と起動時刻、および下の範囲のアプリ名。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）\n\
+         - {LOG_DIR}/: アプリの動き（起動と終了、更新の確認、会議の検出の判断〔下の範囲のアプリ名を含む〕、録音、文字起こしと AI の処理の成否・時間・エラー分類コード、終了理由・Windows のセッション終了通知・前回終了記録の欠落・パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分、会議の相棒の判定・選択の成否と停止の理由、ノートごとの乱数の ID）。更新のインストール、録音と文字起こしの件数・時間・データの量、モデルの一覧の取得の成否と件数、画面のエラーと失敗した操作の分類、拡張機能との接続の準備の失敗、ログの提出の結果と提出の番号も入ります。相棒のウィンドウの状態と、相棒が読んだブラウザの履歴とブックマークの件数も入ります。会議の検出の判断には、会議のサイトのホスト名、ブラウザのプロセス ID と起動時刻、マイクの許可の状態も入ります。「詳しい記録を残す」をオンにした間は、文字起こしの 1 件ごとの話者・時刻・文字数・捨てた理由も入ります\n\
          \n\
          ログと {MEETING_RECORD} に残すアプリ名の範囲は次のとおりです（それ以外は other）。\n\
          - 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）\n\
@@ -146,7 +146,7 @@ fn readme(environment: &Environment) -> String {
          - ストアアプリのパッケージ名のうち、ASCII の英数字と . _ - だけの名前（既知の発行元 ID 以外は固定の語 publisher に置換）\n\
          \n\
          API キー、録音した音声、文字起こし・メモ・議事録・AI チャットの本文は含まれません。\n\
-         窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。\n\
+         窓やタブの題、URL のパスとクエリ、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ、文字起こしの「その他（OpenAI 互換）」で入力した URL・ホスト名・自由入力のモデル名は記録しません。\n\
          旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。\n",
         created = environment.created_at,
         version = environment.app_version,
@@ -339,7 +339,7 @@ mod tests {
     use crate::meeting_record::MeetingRecorder;
     use crate::meetings::{MicUser, Observation};
 
-    // [LOG-005][LOG-011]
+    // [LOG-026][LOG-073]
     #[test]
     fn extension_versions_survive_bundle_validation() {
         fn bundled_process(version: &str) -> Value {
@@ -386,7 +386,7 @@ mod tests {
     }
 
     /// SafeSettings は既知外の言語・モデル名を "other" に置き換え、秘密・個人情報を入れない。
-    // [LOG-009][LOG-011][SET-014]
+    // [LOG-069][SET-043]
     #[test]
     fn safe_settings_normalizes_unknown_language_and_models_to_other() {
         let raw = Settings {
@@ -417,7 +417,7 @@ mod tests {
     }
 
     /// SafeSettings は、保存した一覧にあるモデル名を残し、手で入力した名前は "other" にする。
-    // [LOG-009]
+    // [LOG-014][LOG-069]
     #[test]
     fn safe_settings_keeps_names_that_are_in_the_saved_lists() {
         let db = Database::open_in_memory().unwrap();
@@ -444,9 +444,46 @@ mod tests {
         assert_eq!(safe.companion_model, "other");
     }
 
+    /// README は、ZIP に入るものと入らないものを、確認の画面と同じ種類まで書く。
+    // [LOG-071][SET-043]
+    #[test]
+    fn the_readme_names_every_kind_of_information() {
+        let text = readme(&Environment {
+            app_version: "0.5.19".into(),
+            os: "Windows 11".into(),
+            os_build: None,
+            arch: "x86_64".into(),
+            created_at: "2026-12-24T12:00:00+09:00".into(),
+            verbose_until: None,
+            settings: None,
+        });
+        for part in [
+            "Windows のビルド番号、CPU の種類、ZIP を作った時刻、「詳しい記録を残す」の期限",
+            "会議の相棒・相手の声の取り込み・会議の自動検出・Windows の起動時の起動・自動更新はオン・オフ",
+            "会議のサイトのホスト名",
+            "ノートごとの乱数の ID",
+            "会議の相棒の判定・選択の成否と停止の理由",
+            "更新のインストール",
+            "録音と文字起こしの件数・時間・データの量",
+            "モデルの一覧の取得の成否と件数",
+            "画面のエラーと失敗した操作の分類",
+            "拡張機能との接続の準備の失敗",
+            "ログの提出の結果と提出の番号",
+            "相棒のウィンドウの状態",
+            "相棒が読んだブラウザの履歴とブックマークの件数",
+            "ブラウザのプロセス ID と起動時刻",
+            "マイクの許可の状態",
+            "文字起こしの 1 件ごとの話者・時刻・文字数・捨てた理由",
+            "URL のパスとクエリ",
+            "文字起こしの「その他（OpenAI 互換）」で入力した URL・ホスト名・自由入力のモデル名",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
     /// ZIP には、説明・環境の情報・会議の検出の記録・ログのファイルを入れる。
     /// 設定は秘密でないものだけで、API キーは設定済みかどうか、呼び名とマイクは決めてあるかどうかだけ。
-    // [LOG-011][MTG-059]
+    // [LOG-011][LOG-069][LOG-071][MTG-059][MTG-173]
     #[test]
     fn the_bundle_holds_logs_record_and_environment() {
         let dir = tempfile::tempdir().unwrap();
@@ -567,7 +604,7 @@ mod tests {
 
     /// 0.4.3 の meeting.check に残った窓やタブの題・未知イベント・未知欄・読めない行は ZIP に入れない。
     /// 新形式（v: 2）と旧形式（版なし）が混在したログも 1 行ごとに処理し、原本は変えない。
-    // [LOG-011][SEC-015]
+    // [LOG-073][SET-043][SEC-022][SEC-024]
     #[test]
     fn old_log_titles_and_unknown_events_stay_out_of_the_saved_and_submitted_bundle() {
         let dir = tempfile::tempdir().unwrap();
@@ -659,7 +696,7 @@ mod tests {
     }
 
     /// 停止の理由は、ZIP の検証・旧形式抽出のあとも残る。
-    // [LOG-006]
+    // [LOG-073]
     #[test]
     fn a_stopping_reason_stays_in_the_bundle_when_titles_are_removed() {
         let note_id = "11111111-1111-4111-8111-111111111111";
@@ -681,7 +718,7 @@ mod tests {
 
     /// 旧版のログに残ったローカルパスや部分マスク済みの断片は
     /// 自由記述の欄ごと除外し、検証できた欄だけを取り出す。2 回通しても結果は変わらない。
-    // [LOG-009][LOG-011][SEC-015]
+    // [LOG-059][LOG-060][LOG-073][SEC-024]
     #[test]
     fn old_log_lines_with_raw_or_partial_masked_paths_omit_free_text_and_stay_idempotent() {
         let lines = [
@@ -742,7 +779,7 @@ mod tests {
     }
 
     /// 新形式（v: 2）の行は、書いたときの欄の順（v・at・level・source・event・fields）のまま ZIP に入る。
-    // [LOG-011]
+    // [LOG-073]
     #[test]
     fn a_current_log_line_keeps_its_field_order_in_the_bundle() {
         let line = r#"{"v":2,"at":"2026-11-28T10:00:00.000+09:00","level":"info","source":"app","event":"meeting.check","fields":{"verdict":"noMicUse"}}"#;
@@ -750,7 +787,7 @@ mod tests {
     }
 
     /// 値の数が上限に近い新形式（v: 2）の行を ZIP に通しても、配列の要素の数は変わらない。
-    // [LOG-009][LOG-011]
+    // [LOG-073]
     #[test]
     fn a_line_near_the_value_cap_keeps_its_array_length_in_the_bundle() {
         for field_count in [1020usize, 1024] {
@@ -782,7 +819,7 @@ mod tests {
 
     /// 録音前の確認と capture_only 会議・仕上げ中の保留に関する新形式（v: 2）のログ行は、
     /// 定義済みの欄だけを残して ZIP の検証を通り、未知の欄や不正な理由は除外される。
-    // [LOG-005][LOG-009][LOG-011]
+    // [LOG-044][LOG-045][LOG-046][LOG-047][LOG-073]
     #[test]
     fn capture_only_and_confirm_v2_events_survive_bundle_validation() {
         use crate::debug_log::{
@@ -954,7 +991,7 @@ mod tests {
         );
     }
 
-    // [LOG-005][LOG-009][MTG-052]
+    // [LOG-048][LOG-049][LOG-073]
     #[test]
     fn slack_fallback_reasons_survive_bundle_validation_and_replay() {
         use crate::meeting_record::{load_record, replay};
@@ -999,7 +1036,7 @@ mod tests {
     }
 
     /// 切り替え先の種類だけを記録し、ZIP にも同じ値を残す。
-    // [LOG-005][LOG-009][LOG-011][MTG-049]
+    // [LOG-050][LOG-051][LOG-060][LOG-073][MTG-049][MTG-093]
     #[test]
     fn slack_log_switches_survive_zip_without_paths_or_user_names() {
         use crate::debug_log::{DebugLog, LogEvent};
@@ -1116,7 +1153,7 @@ mod tests {
     /// インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名は、デバッグ用ログ（v: 2）と
     /// ZIP（logs/*.log・meeting-detection.json）の両方に残り、フルパス・利用者名・対象外のアプリ名は残らない。
     /// v: 2 の micStore で利用者フォルダに書かれた未知アプリ名や、旧版の未知アプリ名は ZIP で `other` になる。
-    // [LOG-005][LOG-009][LOG-011][MTG-058][MTG-059]
+    // [LOG-025][LOG-029][LOG-034][LOG-037][LOG-060][LOG-073][MTG-155][MTG-160][MTG-172]
     #[test]
     fn installed_app_names_survive_v2_log_and_bundle_without_leaking_user_paths() {
         use crate::debug_log::{DebugLog, LogEvent, MeetingCheckFields};
@@ -1417,7 +1454,7 @@ mod tests {
     }
 
     /// 録音の操作欄にパスが入った行は、その欄を捨て、番号は残す。正しい操作名はそのまま残す。
-    // [LOG-009][LOG-006]
+    // [LOG-053][LOG-060][LOG-073]
     #[test]
     fn an_audio_op_that_is_a_path_is_dropped() {
         let tampered = concat!(
@@ -1440,7 +1477,7 @@ mod tests {
     }
 
     /// cpal の種類欄にパスや自由な文が入った行は、その欄を捨てる。固定の種類はそのまま残す。
-    // [LOG-009][LOG-006]
+    // [LOG-053][LOG-060][LOG-073]
     #[test]
     fn an_audio_error_kind_that_is_not_an_enum_is_dropped() {
         let tampered = concat!(
@@ -1466,7 +1503,7 @@ mod tests {
     }
 
     /// ストリーム作り直しの種類欄にパスが入った行は、その欄を捨てる。固定の種類と番号は残す。
-    // [LOG-009][LOG-006]
+    // [LOG-052][LOG-060][LOG-073]
     #[test]
     fn a_stream_rebuild_kind_that_is_not_an_enum_is_dropped() {
         let tampered = concat!(
@@ -1493,7 +1530,7 @@ mod tests {
     }
 
     /// ライフサイクル関連イベント（終了理由・セッション終了・パニック・前回終了欠落）の ZIP 検証と README の説明を確かめる。
-    // [LOG-003][LOG-009][LOG-011][LOG-013]
+    // [LOG-072][LOG-073][LOG-081][LOG-083]
     #[test]
     fn bundle_validates_lifecycle_events_and_documents_panic_exclusion() {
         let dir = tempfile::tempdir().unwrap();
@@ -1538,6 +1575,8 @@ mod tests {
             .unwrap();
         assert!(
             readme_text.contains("パニックのメッセージ")
+                && readme_text.contains("終了理由")
+                && readme_text.contains("Windows のセッション終了通知")
                 && readme_text.contains("前回終了記録の欠落")
                 && readme_text
                     .contains("パニック時のアプリ内ソース位置・スレッド区分・進行中の処理区分"),
@@ -1576,7 +1615,7 @@ mod tests {
 
     /// `transcription.result` の `dropped` は、保存した場合（`null`）と `TranscriptDrop` の全種別について
     /// 記録から ZIP 出力まで同じ値で保持され、許可外の値や未定義の欄は除外される。
-    // [LOG-009][LOG-010][LOG-011]
+    // [LOG-010][LOG-073]
     #[test]
     fn transcription_result_dropped_survives_bundle_and_rejects_disallowed_values() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId, LINE_VERSION, VERBOSE_MS};
@@ -1820,7 +1859,7 @@ mod tests {
     }
 
     /// 文字起こしの再試行・回復・停止時統計の行は ZIP の検証を通過し、未知欄や本文は除外される。
-    // [LOG-007][LOG-009][LOG-011]
+    // [LOG-007][LOG-009][LOG-056][LOG-073]
     #[test]
     fn transcription_retry_and_recovery_events_survive_bundle_validation() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId, LINE_VERSION};
@@ -1909,7 +1948,7 @@ mod tests {
 
     /// 接続先の区分（openai・openrouter・custom）だけを残し、
     /// 「その他」の URL・ホスト名・モデルの自由入力は環境情報にもログにも残さない。
-    // [LOG-006][LOG-009][LOG-011][SET-014]
+    // [LOG-006][LOG-061][LOG-069][LOG-073][SET-043]
     #[test]
     fn transcription_endpoint_logs_keep_only_provider_category_without_custom_url_or_free_model() {
         use crate::debug_log::{DebugLog, LogEvent, SafeNoteId};

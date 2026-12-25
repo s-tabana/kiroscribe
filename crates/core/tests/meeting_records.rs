@@ -5,7 +5,7 @@ use std::path::Path;
 
 use kiroscribe_core::meeting_record::{load_record, replay, RecordedSignals, FORMAT};
 
-// [MTG-058]
+// [MTG-167]
 #[test]
 fn every_recorded_meeting_replays_as_expected() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings");

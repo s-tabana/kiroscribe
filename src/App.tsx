@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage, useBackend } from "./lib/backend";
 import { useNoteList } from "./hooks/useNoteList";
 import type { HelpTab } from "./lib/types";
+import { isModalDialogOpen } from "./hooks/useModalDialog";
 import { useRecordingController } from "./hooks/useRecordingStatus";
 import { useUpdateNotice, useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
@@ -117,7 +118,8 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        void createNote();
+        // モーダルダイアログを開いている間は、下の画面にノートを作らず、フォーカスも移さない
+        if (!isModalDialogOpen()) void createNote();
       }
     };
     window.addEventListener("keydown", onKey);

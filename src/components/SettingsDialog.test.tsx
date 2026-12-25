@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
-  DEBUG_LOG_SUBMIT_CONFIRM,
   DEBUG_LOG_SUBMIT_OFFLINE,
   debugBundleFileName,
 } from "./SettingsDialog";
@@ -108,7 +107,7 @@ describe("SettingsDialog", () => {
     await waitFor(async () => expect((await backend.getSettings()).transcriptionModel).toBe("gpt-transcribe"));
   });
 
-  it("[SET-008][SET-009] 一覧にない Claude のモデルは残し、終了の予定日がある文字起こしの名前は gpt-transcribe にする", async () => {
+  it("[SET-027][SET-009] 一覧にない Claude のモデルは残し、終了の予定日がある文字起こしの名前は gpt-transcribe にする", async () => {
     const user = userEvent.setup();
     const { backend, saveSettings } = setup({ claudeModel: "claude-opus-4-8", transcriptionModel: "whisper-1" });
 
@@ -151,6 +150,19 @@ describe("SettingsDialog", () => {
       "https://platform.claude.com/settings/keys",
     ]);
     expect(screen.getAllByRole("button", { name: /のキーを発行する$/ })).toHaveLength(2);
+  });
+
+  it("[KEY-014] 発行のページを開けなかったら、設定画面の下部に理由を表示する", async () => {
+    const user = userEvent.setup();
+    const { backend } = setup();
+    vi.spyOn(backend, "openExternal").mockRejectedValue("ブラウザを開けませんでした");
+
+    await user.click(await screen.findByRole("button", { name: "OpenAI のキーを発行する" }));
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("ブラウザを開けませんでした");
+    expect(status).toHaveClass("error-text");
+    expect(status.closest(".modal-footer")).not.toBeNull();
   });
 
   it("[UPD-019] 自動更新は既定でオフで、オンにして保存できる", async () => {
@@ -205,7 +217,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     return { register, unsubscribe };
   }
 
-  it("[TRY-004] 通知の登録前に切り替えた値を読み込んで保存する", async () => {
+  it("[TRY-021] 通知の登録前に切り替えた値を読み込んで保存する", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     const read = vi.spyOn(backend, "getSettings");
@@ -220,7 +232,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
-  it("[TRY-004] 読み込み開始前の古い通知より、読み込んだ値を優先する", async () => {
+  it("[TRY-021][IPC-014] 読み込み開始前の古い通知より、読み込んだ値を優先する", async () => {
     const backend = createMemoryBackend();
     await backend.toggleAutoRecordFromTray();
     await backend.toggleAutoRecordFromTray();
@@ -233,7 +245,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(screen.getByLabelText(/会議を検出したら自動で録音/)).toBeChecked();
   });
 
-  it("[TRY-004] 登録中に閉じたときは登録後に通知を解除し、読み込みを開始しない", async () => {
+  it("登録中に閉じたときは登録後に通知を解除し、読み込みを開始しない", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     const read = vi.spyOn(backend, "getSettings");
@@ -243,7 +255,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("[TRY-004][SET-013] 読み込みに失敗したら通知を解除し、設定を保存できない状態を保つ", async () => {
+  it("[SET-013] 読み込みに失敗したら通知を解除し、設定を保存できない状態を保つ", async () => {
     const backend = createMemoryBackend();
     const { register, unsubscribe } = delaySubscription(backend);
     vi.spyOn(backend, "getApiKeyStatus").mockRejectedValue("キーの状態を取得できませんでした");
@@ -260,7 +272,7 @@ describe("SettingsDialog: 初期読み込み中のトレイ操作", () => {
   it.each([
     { count: 1, expected: false },
     { count: 2, expected: true },
-  ])("[TRY-004] 応答前に $count 回切り替えると、最後の値を表示して保存する", async ({ count, expected }) => {
+  ])("[TRY-021] 応答前に $count 回切り替えると、最後の値を表示して保存する", async ({ count, expected }) => {
     const backend = createMemoryBackend();
     const save = vi.spyOn(backend, "saveSettings");
     let respond!: (settings: RevisedSettings) => void;
@@ -335,7 +347,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   }
 
 
-  it("[TRY-004] 開き直した後に前の書き込みより先にトレイでオフにすると再保存でもオフを保つ", async () => {
+  it("[TRY-022] 開き直した後に前の書き込みより先にトレイでオフにすると再保存でもオフを保つ", async () => {
     const { backend, finish, unmount, request } = await startSave();
     unmount();
     await act(async () => { openSettingsDialog(backend); });
@@ -351,7 +363,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   });
 
   it.each(["保存", "開き直した後の読み直し", "保存失敗後の読み直し"])(
-    "[TRY-004] %sの応答よりトレイの通知が遅れても再保存で自動録音を戻さない",
+    "[TRY-021][TRY-022] %sの応答よりトレイの通知が遅れても再保存で自動録音を戻さない",
     async (step) => {
       const backend = createMemoryBackend({ settings: { autoRecordMeetings: true } });
       const listen = backend.onSettingsChanged;
@@ -394,7 +406,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     },
   );
 
-  it("[TRY-004] 開き直す前のトレイの変更を読み直し失敗後も画面と次の保存に反映する", async () => {
+  it("[TRY-022] 開き直す前のトレイの変更を読み直し失敗後も画面と次の保存に反映する", async () => {
     const { backend, finish, unmount, request } = await startSave();
     expect(request).toHaveBeenCalledWith(expect.objectContaining({ autoRecordMeetings: true }), false);
     unmount();
@@ -412,7 +424,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   });
 
   it.each(["設定", "API キー"])(
-    "[SET-002][KEY-001] 画面を閉じた後に%sの保存が失敗しても設定とキーの状態を読み直さない",
+    "[KEY-001] 画面を閉じた後に%sの保存が失敗しても設定とキーの状態を読み直さない",
     async (target) => {
       const backend = createMemoryBackend();
       const { unmount } = openSettingsDialog(backend);
@@ -440,7 +452,7 @@ describe("SettingsDialog: 保存中の操作", () => {
   );
 
   it.each(["キー削除"])(
-    "[TRY-004] 書き込み後に%sが失敗しても古い通知で保存開始後の編集を失わない",
+    "[TRY-021] 書き込み後に%sが失敗しても古い通知で保存開始後の編集を失わない",
     async (failure) => {
       const backend = createMemoryBackend({
         settings: {
@@ -477,7 +489,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     },
   );
 
-  it("[TRY-004] 確認済みの通知を次の保存で読み直さない", async () => {
+  it("確認済みの通知を次の保存で読み直さない", async () => {
     const backend = createMemoryBackend();
     await act(async () => { openSettingsDialog(backend); });
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
@@ -487,7 +499,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("[SET-002] 同じ接続先でモデル名だけを保存中に開き直すと未編集の欄に保存値を表示する", async () => {
+  it("[SET-024][SET-025] 同じ接続先でモデル名だけを保存中に開き直すと未編集の欄に保存値を表示する", async () => {
     const { backend, finish, unmount } = await startSave(() => change("モデル", "saved"));
     unmount();
     await act(async () => { openSettingsDialog(backend); });
@@ -498,7 +510,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("saved");
   });
 
-  it("[TRY-004] 保存中に届いたトレイの通知は、保存の応答の後も表示し、読み直しを待たずに次の保存ができる", async () => {
+  it("[TRY-022] 保存中に届いたトレイの通知は、保存の応答の後も表示し、読み直しを待たずに次の保存ができる", async () => {
     const { backend, finish } = await startSave();
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
     const read = vi.spyOn(backend, "getSettings");
@@ -508,7 +520,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("[SET-002] 保存で補った既定のモデル名は接続先を往復しても表示する", async () => {
+  it("[SET-024] 保存で補った既定のモデル名は接続先を往復しても表示する", async () => {
     const { finish } = await startSave(() => change("モデル", ""));
     await act(async () => finish());
     change("接続先", "openai");
@@ -516,7 +528,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.getByLabelText("モデル")).toHaveValue("openai/gpt-transcribe");
   });
 
-  it("[SET-002] 保存が終わってから開き直すと読み込みは1回で済む", async () => {
+  it("保存が終わってから開き直すと読み込みは1回で済む", async () => {
     const { backend, finish, unmount } = await startSave();
     await act(async () => finish());
     unmount();
@@ -526,7 +538,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.getByRole("button", { name: "設定を保存" })).toBeEnabled();
   });
 
-  it("[TRY-004] 開き直して保存結果を読み直した後に古い通知が届いても、保存値を表示する", async () => {
+  it("[TRY-021] 開き直して保存結果を読み直した後に古い通知が届いても、保存値を表示する", async () => {
     const { backend, finish, unmount } = await startSave(() => fireEvent.click(auto()));
     unmount();
     const notify = captureNotice(backend);
@@ -538,7 +550,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(auto()).not.toBeChecked();
   });
 
-  it.each([false, true])("[TRY-004] 新しい番号の通知は、画面で変えた値より後なら通知の値を表示する（通知 %s）", async (value) => {
+  it.each([false, true])("[TRY-021] 新しい番号の通知は、画面で変えた値より後なら通知の値を表示する（通知 %s）", async (value) => {
     const backend = createMemoryBackend();
     const notify = captureNotice(backend);
     await act(async () => { openSettingsDialog(backend); });
@@ -547,7 +559,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(auto()).toHaveProperty("checked", value);
   });
 
-  it.each([true])("[TRY-004] 開き直して編集した後は前の保存とトレイの変更を区別する（トレイ操作 %s）", async (tray) => {
+  it.each([true])("[TRY-022] 開き直して編集した後は前の保存とトレイの変更を区別する（トレイ操作 %s）", async (tray) => {
     const backend = createMemoryBackend();
     const write = backend.saveSettings;
     let finish!: () => void;
@@ -575,7 +587,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 通知の直後に再描画を待たず保存しても、トレイのオフを保つ", async () => {
+  it("[TRY-020] 通知の直後に再描画を待たず保存しても、トレイのオフを保つ", async () => {
     const { backend, saveSettings } = setup();
     await screen.findByLabelText("議事録での自分の呼び名");
     await act(async () => {
@@ -587,7 +599,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it.each([false, true])("[TRY-004] 保存中の古い通知の後は読み直した値か、その後の編集を表示する（編集 %s）", async (edit) => {
+  it.each([false, true])("[TRY-021] 保存中の古い通知の後は読み直した値か、その後の編集を表示する（編集 %s）", async (edit) => {
     const backend = createMemoryBackend();
     let notify!: (settings: RevisedSettings) => void;
     vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
@@ -614,7 +626,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(edit);
   });
 
-  it("[TRY-004] 保存完了の応答より後に古い通知が届いても保存値を表示する", async () => {
+  it("[TRY-021][IPC-014] 保存完了の応答より後に古い通知が届いても保存値を表示する", async () => {
     const backend = createMemoryBackend();
     let notify!: (settings: RevisedSettings) => void;
     vi.spyOn(backend, "onSettingsChanged").mockImplementation(async (cb) => {
@@ -630,7 +642,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 書き込みの前にトレイでオフにすると、保存後もオフになる", async () => {
+  it("[TRY-022] 書き込みの前にトレイでオフにすると、保存後もオフになる", async () => {
     const { backend, finish } = await startSave();
     await act(async () => { await backend.toggleAutoRecordFromTray(); });
     await act(async () => finish());
@@ -638,7 +650,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(false);
   });
 
-  it("[TRY-004] 画面でオフにした場合は変更を指定し、保存中にオンに戻した編集も残す", async () => {
+  it("[TRY-021] 画面でオフにした場合は変更を指定し、保存中にオンに戻した編集も残す", async () => {
     const { backend, finish, request } = await startSave(() => fireEvent.click(auto()));
     fireEvent.click(auto());
     await act(async () => finish());
@@ -649,7 +661,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(true);
   });
 
-  it("[SET-002] 保存中に変えた呼び名と接続先ごとのモデル名を次の保存まで残す", async () => {
+  it("[SET-024] 保存中に変えた呼び名と接続先ごとのモデル名を次の保存まで残す", async () => {
     const { backend, finish } = await startSave();
     fireEvent.change(name(), { target: { value: "試験用" } });
     fireEvent.change(screen.getByLabelText("モデル"), { target: { value: "second" } });
@@ -663,7 +675,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(await backend.getSettings()).toMatchObject({ myName: "試験用", transcriptionModel: "second" });
   });
 
-  it.each([{ toggle: false }, { toggle: true }])("[SET-002][TRY-004] 保存中に開き直してから設定とキーの状態を読む（トレイ操作 $toggle）", async ({ toggle }) => {
+  it.each([{ toggle: false }, { toggle: true }])("[SET-024][SET-025][TRY-022] 保存中に開き直してから設定とキーの状態を読む（トレイ操作 $toggle）", async ({ toggle }) => {
     const { backend, finish, unmount } = await startSave(() =>
       fireEvent.change(name(), { target: { value: "試験用" } }),
     );
@@ -698,7 +710,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(status).toHaveBeenCalled();
   });
 
-  it("[SET-002] 保存中の操作で接続先を往復してもモデルの下書きと保存後の値を保つ", async () => {
+  it("[SET-024] 保存中の操作で接続先を往復してもモデルの下書きと保存後の値を保つ", async () => {
     const { backend, finish, unmount } = await startSave(() => {
       fireEvent.change(screen.getByLabelText("モデル"), { target: { value: "saved" } });
     });
@@ -722,7 +734,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     ["openai", "openrouter", "saved"],
     ["openrouter", "custom", "whisper-1"],
     ["custom", "openrouter", "openai/gpt-transcribe"],
-  ] as const)("[SET-002] 開き直した後も %s から %s に変更した保存のモデル名を保つ", async (from, to, model) => {
+  ] as const)("[SET-024] 開き直した後も %s から %s に変更した保存のモデル名を保つ", async (from, to, model) => {
     const { backend, finish, unmount } = await startSave(() => {
       change("接続先", to);
       if (to === "custom") change("接続先 URL", "https://example.com/v1");
@@ -750,7 +762,7 @@ describe("SettingsDialog: 保存中の操作", () => {
 
   it.each([
     { initial: true, late: false },
-  ])("[TRY-004] 開き直した後の読み直し中にトレイの通知が届く（初期値 $initial、保存前の通知 $late）", async ({ initial, late }) => {
+  ])("[TRY-021] 開き直した後の読み直し中にトレイの通知が届く（初期値 $initial、保存前の通知 $late）", async ({ initial, late }) => {
     const backend = createMemoryBackend({ settings: { autoRecordMeetings: initial } });
     const events: RevisedSettings[] = [];
     // トレイのチェックは切り替えと画面の保存に合わせて更新し、画面への通知だけを遅らせる。
@@ -797,7 +809,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(auto()).toHaveProperty("checked", checked);
   });
 
-  it("[SET-002] 開き直した後に保存先で入力したモデル名は接続先を往復しても残る", async () => {
+  it("[SET-024] 開き直した後に保存先で入力したモデル名は接続先を往復しても残る", async () => {
     const { backend, finish, unmount } = await startSave(() => {
       change("接続先", "openrouter");
       change("モデル", "saved");
@@ -815,7 +827,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("draft");
   });
 
-  it("[SET-002][TRY-004] 開き直した後に自動録音を元に戻した編集を次の保存に反映する", async () => {
+  it("[SET-024][TRY-021] 開き直した後に自動録音を元に戻した編集を次の保存に反映する", async () => {
     const { backend, finish, unmount } = await startSave(() => fireEvent.click(auto()));
     unmount();
     await act(async () => { openSettingsDialog(backend); });
@@ -828,7 +840,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect((await backend.getSettings()).autoRecordMeetings).toBe(true);
   });
 
-  it.each(["設定", "API キー"])("[SET-002][KEY-001] %sの保存失敗を表示し、開き直した後は再表示しない", async (target) => {
+  it.each(["設定", "API キー"])("[SET-026][KEY-001] %sの保存失敗を表示し、開き直した後は再表示しない", async (target) => {
     const backend = createMemoryBackend();
     const { unmount } = openSettingsDialog(backend);
     await screen.findByLabelText("議事録での自分の呼び名");
@@ -850,7 +862,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 
-  it("[SET-002] 保存中の操作で開き直した直後の読み込みが最後に終わっても古い値に戻らない", async () => {
+  it("[SET-024] 保存中の操作で開き直した直後の読み込みが最後に終わっても古い値に戻らない", async () => {
     const { backend, finish, unmount } = await startSave(() => {
       fireEvent.change(name(), { target: { value: "保存後" } });
     });
@@ -867,7 +879,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(name()).toHaveValue("保存後");
   });
 
-  it("[SET-002] 保存の応答がなくても開き直した画面に設定とキーの状態を表示して閉じられる", async () => {
+  it("[SET-024][SET-025] 保存の応答がなくても開き直した画面に設定とキーの状態を表示して閉じられる", async () => {
     const backend = createMemoryBackend({ settings: { myName: "現在" } });
     await backend.setApiKey("openai", "test-key");
     await backend.setApiKey("anthropic", "test-key");
@@ -908,7 +920,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     else expect(screen.getByRole("status")).toHaveTextContent("キーの保存失敗");
   });
 
-  it("[SET-002] 閉じた後の保存失敗は次に開いたときだけ表示する", async () => {
+  it("[SET-025] 閉じた後の保存失敗は次に開いたときだけ表示する", async () => {
     const backend = createMemoryBackend();
     let fail!: () => void;
     vi.spyOn(backend, "saveSettings").mockReturnValueOnce(new Promise((_, reject) => {
@@ -927,7 +939,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.queryByText("書き込み失敗")).not.toBeInTheDocument();
   });
 
-  it("[SET-002] 前の画面の保存に失敗しても、開き直した画面で保存できる", async () => {
+  it("[SET-024][SET-025] 前の画面の保存に失敗しても、開き直した画面で保存できる", async () => {
     const backend = createMemoryBackend();
     let fail!: () => void;
     vi.spyOn(backend, "saveSettings").mockReturnValueOnce(new Promise((_, reject) => {
@@ -947,7 +959,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.queryByText("保存失敗")).not.toBeInTheDocument();
   });
 
-  it("[TRY-004] 書き込み後のトレイの変更を古い保存応答で戻さない", async () => {
+  it("[TRY-022] 書き込み後のトレイの変更を古い保存応答で戻さない", async () => {
     const backend = createMemoryBackend();
     const write = backend.saveSettings;
     let respond!: () => void;
@@ -1132,7 +1144,7 @@ describe("SettingsDialog: API キーの欄", () => {
     expect(screen.getByRole("status")).toHaveTextContent("OpenAI のキーを保存しました");
   });
 
-  it("[KEY-007] キーを保存できなかったら、下部に理由を表示し、状態は変えない", async () => {
+  it("[KEY-011] キーを保存できなかったら、下部に理由を表示し、状態は変えない", async () => {
     const user = userEvent.setup();
     const { setApiKey } = setup();
     setApiKey.mockRejectedValue("資格情報ストアのエラー: アクセスが拒否されました");
@@ -1148,7 +1160,7 @@ describe("SettingsDialog: API キーの欄", () => {
     expect(within(field).getByText("未設定")).toBeInTheDocument();
   });
 
-  it.each(["保存", "削除"])("[KEY-007][KEY-008] キーの%s後にエラーが返ったら、入力を残してキーの有無を読み直す", async (action) => {
+  it.each(["保存", "削除"])("[KEY-011][KEY-008] キーの%s後にエラーが返ったら、入力を残してキーの有無を読み直す", async (action) => {
     const user = userEvent.setup();
     const deleting = action === "削除";
     const backend = createMemoryBackend({ settings: { transcriptionProvider: "openrouter" } });
@@ -1184,27 +1196,44 @@ describe("SettingsDialog: API キーの欄", () => {
 });
 
 describe("SettingsDialog: デバッグ用のログ", () => {
-  it("[LOG-011][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
+  it("[LOG-011][LOG-071][LOG-072] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");
 
-    await user.click(await screen.findByRole("button", { name: "デバッグ用のログを保存…" }));
+    // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
+    await user.click(await screen.findByRole("button", { name: "詳しい内容" }));
+    const contents = screen.getByRole("group", { name: "詳しい内容" });
+    for (const text of [
+      "会議の検出の記録（",
+      "終了理由、Windows のセッション終了通知、前回の終了記録の欠落",
+      "パニック時は、スレッド区分と進行中の処理区分を記録します。",
+      "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。",
+      "ログと会議の検出の記録に残すアプリ名は、次の範囲です。",
+      "既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）",
+      "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名",
+      "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）",
+      "それ以外は other",
+      "録音・ノート・文字起こし・議事録・AI チャットの内容",
+      "API キー",
+      "窓やタブの題",
+      "ローカルのパス",
+      "利用者名",
+      "外部由来の自由記述エラー本文",
+      "パニックのメッセージ",
+      "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。",
+    ]) {
+      expect(contents).toHaveTextContent(text);
+    }
+    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "デバッグ用のログを保存…" }));
 
     expect(saveBundle).toHaveBeenCalledWith(expect.stringMatching(/^kiroscribe-debug-\d{8}-\d{4}\.zip$/));
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
-    // 何が入るか（会議の検出の記録を含む）と、何が入らないかを、押す前に読める
-    const logContents = screen.getByText(/不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。/);
-    expect(logContents).toHaveTextContent("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
-    expect(logContents).toHaveTextContent("パニック時は、スレッド区分と進行中の処理区分を記録します。");
-    expect(logContents).toHaveTextContent("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
-    expect(screen.getByText(/ログと会議の検出の記録に残すアプリ名は、既知の会議アプリ・ブラウザ・診断用の既知プロセス（update\.exe・msedgewebview2\.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、Windows の既定の Program Files・Program Files \(x86\)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と \. _ - だけで構成され、\.exe で終わる実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と \. _ - だけの名前。既知の発行元 ID 以外は publisher に置換）で、それ以外は other にまとめます。/)).toBeInTheDocument();
-    expect(screen.getByText(/録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージは記録しません。/)).toBeInTheDocument();
-    expect(screen.getByText(/旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。/)).toBeInTheDocument();
-    expect(screen.queryByText(/タブの名前/)).not.toBeInTheDocument();
   });
 
-  it("[LOG-011] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
+  it("[LOG-070] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue(null);
@@ -1223,7 +1252,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(debugBundleFileName(new Date(2026, 10, 23, 9, 4))).toBe("kiroscribe-debug-20261123-0904.zip");
   });
 
-  it("[LOG-010] 「詳しい記録を残す（24 時間）」をオンにすると期限を表示し、オフに戻せる", async () => {
+  it("[LOG-010][LOG-066] 「詳しい記録を残す（24 時間）」をオンにすると期限を表示し、オフに戻せる", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const setVerbose = vi.spyOn(backend, "setDebugVerbose");
@@ -1241,7 +1270,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(check).not.toBeChecked();
   });
 
-  it("[LOG-010] 期限が過ぎて本体がオフに戻していたら、開いたときにオフで表示する", async () => {
+  it("[LOG-068] 期限が過ぎて本体がオフに戻していたら、開いたときにオフで表示する", async () => {
     let now = new Date(2026, 10, 27, 10, 0).getTime();
     const backend = createMemoryBackend({ now: () => now });
     expect((await backend.setDebugVerbose(true)).verboseUntil).toBe(now + 24 * 60 * 60 * 1000);
@@ -1254,7 +1283,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(await screen.findByRole("checkbox", { name: /詳しい記録を残す（24 時間）/ })).not.toBeChecked();
   });
 
-  it("[LOG-010] 設定を開いたままでも補正した期限と自動終了を表示する", async () => {
+  it("[LOG-066][LOG-067] 設定を開いたままでも補正した期限と自動終了を表示する", async () => {
     const backend = createMemoryBackend();
     const until = new Date(2026, 10, 27, 10, 0).getTime();
     vi.spyOn(backend, "getDebugLogStatus")
@@ -1276,7 +1305,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     }
   });
 
-  describe("[LOG-010] 詳しい記録の期限の再読み込み", () => {
+  describe("詳しい記録の期限の再読み込み", () => {
     const until = new Date(2026, 10, 27, 10, 0).getTime();
     const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
 
@@ -1357,7 +1386,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
       expect(check).toBeEnabled();
     });
 
-    it("失敗したら前の期限を残し、次に成功したときに更新する", async () => {
+    it("[LOG-066][LOG-067] 失敗したら前の期限を残し、次に成功したときに更新する", async () => {
       const { read } = await open();
       read.mockRejectedValueOnce(new Error("読み込み失敗"));
       await advance(2000);
@@ -1368,7 +1397,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     });
   });
 
-  it("[LOG-010] 切り替えの途中は、次の切り替えを受け付けない", async () => {
+  it("切り替えの途中は、次の切り替えを受け付けない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     let finish: () => void = () => undefined;
@@ -1395,8 +1424,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
   function setupSubmit(
     submitLogs?: (progress: (value: { sent: number; total: number }) => void) => Promise<LogSubmission>,
   ) {
-    const confirm = vi.fn(() => true);
-    const backend = createMemoryBackend({ confirm, submitLogs });
+    const backend = createMemoryBackend({ submitLogs });
     const submit = vi.spyOn(backend, "submitDebugLogs");
     const dialog = (open: boolean) => (
       <BackendContext.Provider value={backend}>
@@ -1404,58 +1432,142 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
       </BackendContext.Provider>
     );
     const { rerender } = render(dialog(true));
-    return { backend, confirm, submit, setOpen: (open: boolean) => rerender(dialog(open)) };
+    return { backend, submit, setOpen: (open: boolean) => rerender(dialog(open)) };
   }
 
-  it("[SET-014][SEC-015] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
+  const confirmDialog = () => screen.getByRole("dialog", { name: "デバッグ用のログを開発者に送ります" });
+  const send = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(within(confirmDialog()).getByRole("button", { name: "送る" }));
+
+  /** 見出しのすぐ下の箇条書きの項目 */
+  function itemsUnder(area: HTMLElement, heading: string): string[] {
+    const list = within(area).getByRole("list", { name: heading });
+    return within(list).getAllByRole("listitem").map((item) => item.textContent ?? "");
+  }
+
+  it("[SET-014][SET-041][SET-043][SET-044][SET-045][SET-046][SET-047][SEC-015][SEC-017] 押すと、送るもの・送らないもの・置く期間・送信元の IP の記録を確認し、取り消したら送らない", async () => {
     const user = userEvent.setup();
-    const { confirm, submit } = setupSubmit();
-    confirm.mockReturnValue(false);
+    const { submit } = setupSubmit();
 
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
+    const dialog = confirmDialog();
 
-    expect(confirm).toHaveBeenCalledWith(DEBUG_LOG_SUBMIT_CONFIRM);
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送るもの: アプリの動きの記録（会議の検出の判断、処理の成否・時間・エラー分類コード）、会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）、");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("終了理由、Windows のセッション終了通知、前回の終了記録の欠落");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("パニック時は、スレッド区分と進行中の処理区分を記録します。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("ログと会議の検出の記録に残すアプリ名: 既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）、Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名、ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）。それ以外は other");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("送らないもの: 録音・ノート・文字起こし・議事録・AI チャットの内容、API キー、窓やタブの題、ローカルのパス、利用者名、外部由来の自由記述エラー本文、パニックのメッセージ");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("タブの名前");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("導入ごとに作る乱数の ID");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain("30 日で消します");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).toContain(
-      "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。",
+    expect(itemsUnder(dialog, "送るもの")).toEqual([
+      "アプリの動きの記録",
+      "会議の検出の記録（使ったアプリの名前と、会議のサイトのホスト名を含むことがあります）",
+      "アプリと Windows のバージョン、CPU の種類などの環境の情報",
+      "設定のオン・オフと、選んだサービスの区分",
+    ]);
+    expect(itemsUnder(dialog, "送らないもの")).toEqual([
+      "録音・ノート・文字起こし・議事録・AI チャットの内容と、API キー",
+    ]);
+    expect(dialog).toHaveTextContent(
+      "送ったログは開発者だけが見られる場所に置き、30 日で消します。受付先が記録する送信元の IP アドレスも、同じ扱いです。",
     );
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("アプリの作者");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("受け取り側");
-    expect(DEBUG_LOG_SUBMIT_CONFIRM).not.toContain("IP アドレスを送");
+
+    await user.click(within(dialog).getByRole("button", { name: "詳しい内容" }));
+    const details = within(dialog).getByRole("group", { name: "詳しい内容" });
+
+    expect(itemsUnder(details, "ZIP に入るもの")).toEqual([
+      "アプリの動きの記録（会議の検出の判断、文字起こしと AI の処理（議事録の作成、AI チャット）の成否・時間・エラー分類コード、ノートごとの乱数の ID）",
+      "起動と終了、更新の確認とインストール、録音と文字起こしの件数・時間・データの量、モデルの一覧の取得の成否と件数、画面のエラーと失敗した操作の分類、拡張機能との接続の準備の失敗、ログの提出の結果と提出の番号",
+      "会議の相棒の判定・選択の成否と停止の理由、相棒のウィンドウの状態、相棒が読んだブラウザの履歴とブックマークの件数",
+      "ログには、終了理由、Windows のセッション終了通知、前回の終了記録の欠落も含まれます。",
+      "パニック時は、スレッド区分と進行中の処理区分を記録します。",
+      "ソース位置（ファイル・行・列）は、アプリ内の位置を確認できた場合に記録します。",
+      "「詳しい記録を残す」をオンにした間は、文字起こしの 1 件ごとの話者・時刻・文字数・捨てた理由も記録します。",
+      "会議の検出の記録（マイク使用の開始・終了の時刻、録音セッションの状態、拡張機能の通知、Slack のログの状態、Zoom の会議の窓があるか。未知のブラウザ名は other、Zoom サブドメインは *.zoom.us）",
+      "会議の検出の判断と記録には、会議のサイトのホスト名、ブラウザのプロセス ID と起動時刻、マイクの許可の状態も含まれます。",
+    ]);
+    expect(itemsUnder(details, "送るときに添えるもの")).toEqual([
+      "提出には、このアプリの導入ごとに作る乱数の ID を添えます。利用者名や端末名は ID に含めません。",
+    ]);
+    expect(itemsUnder(details, "環境の情報と設定")).toEqual([
+      "アプリと OS のバージョン",
+      "Windows のビルド番号",
+      "CPU の種類",
+      "ZIP を作った時刻",
+      "「詳しい記録を残す」の期限",
+      "設定の API キー・呼び名・マイクは、設定済みかどうかだけ",
+      "会議の相棒・相手の声の取り込み・会議の自動検出・Windows の起動時の起動・自動更新のオン・オフ",
+      "接続先・言語・モデルは既知の区分。「その他」の URL とホスト名は含めない",
+    ]);
+    expect(itemsUnder(details, "記録するアプリ名の範囲")).toEqual([
+      "既知の会議アプリ・ブラウザ・診断用の既知プロセス（update.exe・msedgewebview2.exe など）・Kiroscribe 自身の名前（置き場所を問わない。既知ストアアプリは正規化名）",
+      "Windows の既定の Program Files・Program Files (x86)（通常は C: ドライブ）と、その中の WindowsApps 配下のアプリのうち ASCII の英数字と . _ - だけで構成され、.exe で終わる実行ファイル名",
+      "ストアアプリのパッケージ名（ASCII の英数字と . _ - だけの名前。既知の発行元 ID 以外は publisher に置換）",
+      "それ以外は other",
+    ]);
+    expect(details).toHaveTextContent("ログと会議の検出の記録に残すアプリ名は、次の範囲です。");
+    expect(itemsUnder(details, "ZIP に入らないもの")).toEqual([
+      "録音・ノート・文字起こし・議事録・AI チャットの内容",
+      "API キー",
+      "窓やタブの題",
+      "URL のパスとクエリ",
+      "ローカルのパス",
+      "利用者名",
+      "外部由来の自由記述エラー本文",
+      "パニックのメッセージ",
+      "文字起こしの「その他（OpenAI 互換）」で入力した URL・ホスト名・自由入力のモデル名",
+      "旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。",
+    ]);
+    expect(itemsUnder(details, "保管と削除")).toEqual([
+      "送ったログは開発者だけが見られる場所に置き、30 日で消します。",
+      "送ると、受付先が送信元の IP アドレスを、開発者だけが見られる場所に記録し、ログと同じく 30 日で消します。",
+    ]);
+    expect(dialog).not.toHaveTextContent("タブの名前");
+    expect(dialog).not.toHaveTextContent("アプリの作者");
+    expect(dialog).not.toHaveTextContent("受け取り側");
+    expect(dialog).not.toHaveTextContent("IP アドレスを送");
+
+    await user.click(within(dialog).getByRole("button", { name: "やめる" }));
     expect(submit).not.toHaveBeenCalled();
     expect(screen.queryByText(/ログを提出しました/)).not.toBeInTheDocument();
   });
 
-  it("[SET-015] 確認中や送信中に設定を開き直しても提出を重ねない", async () => {
+  it("[LOG-071][SET-043] 保存の説明は 1 文と「詳しい内容」にし、提出の確認と同じ内容を出す", async () => {
     const user = userEvent.setup();
-    let answer: (value: boolean) => void = () => undefined;
+    setupSubmit();
+    expect(
+      await screen.findByText("不具合の原因を調べるための記録を、1 つの ZIP にまとめて保存します。"),
+    ).toBeVisible();
+    const toggle = screen.getByRole("button", { name: "詳しい内容" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("group", { name: "詳しい内容" })).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    const saved = screen.getByRole("group", { name: "詳しい内容" });
+    const headings = within(saved).getAllByRole("heading").map((heading) => heading.textContent ?? "");
+    expect(headings).toEqual(["ZIP に入るもの", "環境の情報と設定", "記録するアプリ名の範囲", "ZIP に入らないもの"]);
+    const savedItems = headings.map((heading) => itemsUnder(saved, heading));
+    await user.click(toggle);
+
+    await user.click(screen.getByRole("button", { name: "デバッグ用のログを提出…" }));
+    await user.click(within(confirmDialog()).getByRole("button", { name: "詳しい内容" }));
+    const submitted = within(confirmDialog()).getByRole("group", { name: "詳しい内容" });
+    expect(headings.map((heading) => itemsUnder(submitted, heading))).toEqual(savedItems);
+  });
+
+  it("[SET-041][SET-049][SET-051][SEC-015] 確認中に閉じると取りやめ、送信中に設定を開き直しても提出を重ねない", async () => {
+    const user = userEvent.setup();
     let finish: (submission: LogSubmission) => void = () => undefined;
-    const { backend, submit, setOpen } = setupSubmit(() => new Promise((resolve) => { finish = resolve; }));
-    const confirm = vi.spyOn(backend, "confirm").mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const { submit, setOpen } = setupSubmit(() => new Promise((resolve) => { finish = resolve; }));
     const findButton = () => screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.dblClick(await findButton());
+    expect(screen.getAllByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).toHaveLength(1);
+    setOpen(false);
+    setOpen(true);
+    expect(await findButton()).toBeEnabled();
+    expect(submit).not.toHaveBeenCalled();
+
+    await user.click(await findButton());
+    await send(user);
     setOpen(false);
     setOpen(true);
     expect(await findButton()).toBeDisabled();
     await user.click(await findButton());
-    expect(confirm).toHaveBeenCalledOnce();
-    expect(submit).not.toHaveBeenCalled();
-
-    await act(async () => answer(true));
-    setOpen(false);
-    setOpen(true);
-    expect(await findButton()).toBeDisabled();
+    expect(screen.queryByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).not.toBeInTheDocument();
     expect(screen.getByText("ログをまとめています…")).toBeInTheDocument();
     expect(submit).toHaveBeenCalledOnce();
 
@@ -1464,7 +1576,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(screen.getByText(/ログを提出しました/)).toBeInTheDocument();
   });
 
-  it("[SET-015][IPC-005] 購読の登録後に提出し、提出の失敗時に解除する", async () => {
+  it("[SET-050][IPC-005] 購読の登録後に提出し、提出の失敗時に解除する", async () => {
     const user = userEvent.setup();
     const { backend, submit } = setupSubmit();
     const unsubscribe = vi.fn();
@@ -1483,6 +1595,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     );
 
     await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
+    await send(user);
     expect(submit).not.toHaveBeenCalled();
     await act(async () => registered());
     expect(await screen.findByRole("progressbar")).toHaveAttribute("value", "25");
@@ -1494,7 +1607,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
-  it("[SET-015] 送っている間は進み具合を出してボタンを押せなくし、終わったら提出の番号を出す", async () => {
+  it("[SET-049][SET-051] 送っている間は進み具合を出してボタンを押せなくし、終わったら提出の番号を出す", async () => {
     const user = userEvent.setup();
     let report: (value: { sent: number; total: number }) => void = () => undefined;
     let finish: (submission: LogSubmission) => void = () => undefined;
@@ -1509,6 +1622,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     const button = await screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.click(button);
+    await send(user);
     expect(submit).toHaveBeenCalledOnce();
     expect(await screen.findByText("ログをまとめています…")).toBeInTheDocument();
     expect(button).toBeDisabled();
@@ -1536,30 +1650,32 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     const button = await screen.findByRole("button", { name: "デバッグ用のログを提出…" });
 
     await user.click(button);
+    await send(user);
     expect(await screen.findByText(/ログを送れませんでした。送り先につながりませんでした/)).toBeInTheDocument();
     expect(button).toBeEnabled();
 
     submit.mockResolvedValueOnce({ id: "KS-20261127-AAAA", receivedAt: "2026-11-27T12:50:30.217Z" });
     await user.click(button);
+    await send(user);
     expect(await screen.findByText(/ログを提出しました。提出の番号:/)).toHaveTextContent("KS-20261127-AAAA");
     expect(screen.queryByText(/ログを送れませんでした/)).not.toBeInTheDocument();
   });
 
   it("[SET-016] オフラインのときは送らずに、つながっていないことを出す", async () => {
     const user = userEvent.setup();
-    const { confirm, submit } = setupSubmit();
+    const { submit } = setupSubmit();
     const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
     try {
       await user.click(await screen.findByRole("button", { name: "デバッグ用のログを提出…" }));
       expect(await screen.findByText(DEBUG_LOG_SUBMIT_OFFLINE)).toBeInTheDocument();
-      expect(confirm).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: "デバッグ用のログを開発者に送ります" })).not.toBeInTheDocument();
       expect(submit).not.toHaveBeenCalled();
     } finally {
       online.mockRestore();
     }
   });
 
-  it("[MTG-062] 信号の源ごとの状態を表示し、古い知らせでは上書きしない", async () => {
+  it("[MTG-062][MTG-205][MTG-207][MTG-208][MTG-209][MTG-211] 信号の源ごとの状態を表示し、古い知らせでは上書きしない", async () => {
     const { backend } = setup();
     expect(await screen.findByText("ログで検出中")).toBeInTheDocument();
     expect(screen.getByText("会議の窓は無い")).toBeInTheDocument();
@@ -1589,7 +1705,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(screen.queryByText("ログの形が変わったため、マイクの使用で検出中")).not.toBeInTheDocument();
   });
 
-  it("[MTG-063] 拡張機能を入れるとフォルダを開き、入れ方を表示する。開けなくても入れ方は残る", async () => {
+  it("[MTG-063][MTG-213] 拡張機能を入れるとフォルダを開き、入れ方を表示する。開けなくても入れ方は残る", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const button = await screen.findByRole("button", { name: "拡張機能を入れる" });
@@ -1638,7 +1754,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     return { backend, urlInput, keyInput, field };
   }
 
-  it("[SET-021][KEY-008][KEY-009] OpenRouter を選ぶと固定 URL の説明・モデル入力・発行リンクを表示し、キーを分けて保存できる", async () => {
+  it("[SET-021][SET-055][KEY-008][KEY-009] OpenRouter を選ぶと固定 URL の説明・モデル入力・発行リンクを表示し、キーを分けて保存できる", async () => {
     const user = userEvent.setup();
     const { backend, setApiKey } = setup();
     const openExternal = vi.spyOn(backend, "openExternal");
@@ -1691,7 +1807,34 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(within(openaiField).getByText("未設定")).toBeInTheDocument();
   });
 
-  it("[SET-021][KEY-009][KEY-010] その他（OpenAI 互換）では発行リンクを出さず、URL 検証とホスト変更時のキー削除を行う", async () => {
+  it("[SET-058][SET-059] 接続先を切り替えて保存すると、前の接続先で入力したモデル名は残らず、開き直して戻すと最初の値になる", async () => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({
+      settings: { transcriptionProvider: "openrouter", transcriptionModel: "openai/typed-model" },
+    });
+    const first = openSettingsDialog(backend);
+    const provider = await screen.findByLabelText("接続先");
+    expect(screen.getByLabelText("モデル")).toHaveValue("openai/typed-model");
+
+    await user.selectOptions(provider, "openai");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    expect(await screen.findByText("設定を保存しました")).toBeInTheDocument();
+    const saved = await backend.getSettings();
+    expect(saved).toMatchObject({ transcriptionProvider: "openai", transcriptionModel: "gpt-transcribe" });
+    expect(JSON.stringify(saved)).not.toContain("openai/typed-model");
+    first.unmount();
+
+    openSettingsDialog(backend);
+    const reopened = await screen.findByLabelText("接続先");
+    await user.selectOptions(reopened, "openrouter");
+    expect(screen.getByLabelText("モデル")).toHaveValue("openai/gpt-transcribe");
+    await user.selectOptions(reopened, "custom");
+    expect(screen.getByLabelText("モデル")).toHaveValue("");
+    await user.selectOptions(reopened, "openai");
+    expect(screen.getByLabelText("モデル")).toHaveValue("gpt-transcribe");
+  });
+
+  it("[SET-021][SET-055][SET-056][KEY-012][KEY-010][KEY-015] その他（OpenAI 互換）では発行リンクを出さず、URL 検証とホスト変更時のキー削除を行う", async () => {
     const user = userEvent.setup();
     const { backend, setApiKey } = setup();
 
@@ -1753,7 +1896,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(keyInput).toBeEnabled();
   });
 
-  it("[KEY-010] 前のホスト用のキーの削除に失敗しても誤って削除済みと出さず、次の保存で成功したときだけ知らせる", async () => {
+  it("[KEY-015][KEY-016] 前のホスト用のキーの削除に失敗しても誤って削除済みと出さず、次の保存で成功したときだけ知らせる", async () => {
     const user = userEvent.setup();
     let failDelete = false;
     const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => failDelete);
@@ -1812,7 +1955,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(/^設定を保存しました$/);
   });
 
-  it("[KEY-010] 削除に失敗したキーを新しいホスト用のキーで上書きできる", async () => {
+  it("[KEY-016] 削除に失敗したキーを新しいホスト用のキーで上書きできる", async () => {
     const user = userEvent.setup();
     const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
     const saveKey = vi.spyOn(backend, "setApiKey");
@@ -1832,7 +1975,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(within(field).getByText("設定済み")).toBeInTheDocument();
   });
 
-  it.each(["getSettings", "getApiKeyStatus"] as const)("[SET-002] %s で読み直せないときは元の保存エラーと現在の表示を保つ", async (read) => {
+  it.each(["getSettings", "getApiKeyStatus"] as const)("[SET-026] %s で読み直せないときは元の保存エラーと現在の表示を保つ", async (read) => {
     const user = userEvent.setup();
     const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
     const reload = vi.spyOn(backend, read).mockRejectedValueOnce("状態を読み直せませんでした");
@@ -1846,7 +1989,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(within(field).getByText("設定済み")).toBeInTheDocument();
   });
 
-  it("[SET-002] 保存エラー後の読み直し中にトレイから設定を変えても、編集中の接続先を保つ", async () => {
+  it("[SET-026] 保存エラー後の読み直し中にトレイから設定を変えても、編集中の接続先を保つ", async () => {
     const user = userEvent.setup();
     const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => true);
     let finishRead!: () => void;
@@ -1881,7 +2024,7 @@ describe("SettingsDialog: 文字起こしの接続先", () => {
     expect(keyInput).toBeEnabled();
   });
 
-  it("[KEY-010] 削除後にキーの有無を読み直せなくても、削除結果を反映する", async () => {
+  it("[KEY-015] 削除後にキーの有無を読み直せなくても、削除結果を反映する", async () => {
     const user = userEvent.setup();
     const { backend, urlInput, keyInput, field } = await openWithCustomKey(() => false);
     vi.spyOn(backend, "getApiKeyStatus").mockRejectedValueOnce("キーの有無を取得できませんでした");

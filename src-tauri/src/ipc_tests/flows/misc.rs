@@ -96,7 +96,7 @@ fn markdown_is_saved_as_utf8_only_to_markdown_or_text_files() {
 }
 
 /// 既定のブラウザで開くのは https:// の URL だけ。コマンドの失敗は、1 つの文字列で画面に渡る。
-// [SEC-008][IPC-006]
+// [SEC-008][KEY-013][IPC-006]
 #[test]
 fn only_https_links_are_opened_in_the_browser() {
     let h = Harness::new();
@@ -261,7 +261,7 @@ fn the_tray_toggle_saves_the_setting_and_tells_the_windows() {
 
 /// 自動録音の保存値が変わったときと、トレイで保存したときに通し番号を 1 つ進め、設定の読み取り・保存の応答・`settings-changed` の通知に、
 /// 値と番号を組で付ける。画面は、持っている番号より新しい値だけを使う。
-// [TRY-004][IPC-002][IPC-005]
+// [IPC-012][IPC-013][IPC-002][IPC-005]
 #[test]
 fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() {
     let h = Harness::new();
@@ -328,9 +328,94 @@ fn settings_replies_and_notices_carry_the_auto_record_value_with_its_revision() 
     assert_eq!(saved["autoRecordRevision"], 2);
 }
 
+/// 提供を終える文字起こしのモデルが保存されている設定。
+const RETIRED_MODEL: &str = r#"{"transcriptionModel":"whisper-1"}"#;
+
+/// 設定画面、録音の開始、議事録と AI チャットの開始は、対象の文字起こしのモデルを移して保存する同じ読み込みを使う。
+// [SET-032]
+#[test]
+fn every_entry_moves_a_retired_transcription_model() {
+    let h = Harness::new();
+    let note = h.note("モデルを移す入口", "- メモ");
+    let retire = || h.state().db().set_value("app", RETIRED_MODEL).unwrap();
+    let assert_moved = |entry: &str| {
+        let stored = h.settings_value("app").unwrap();
+        assert!(
+            stored.contains("gpt-transcribe") && !stored.contains("whisper-1"),
+            "{entry}: {stored}"
+        );
+    };
+
+    retire();
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionModel"],
+        "gpt-transcribe"
+    );
+    assert_moved("設定画面");
+
+    retire();
+    h.record_until_transcribed(&note);
+    assert_moved("録音の開始");
+    h.ok("stop_recording", json!({}));
+
+    retire();
+    h.ok("enhance_note", json!({ "noteId": note }));
+    assert_moved("議事録の開始");
+
+    retire();
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": "決まったことは？" }),
+    );
+    assert_moved("AI チャットの開始");
+}
+
+/// 移す書き込みに失敗しても、設定画面・録音・議事録の入口は止まらず、gpt-transcribe として続ける。
+// [SET-032][SET-028]
+#[test]
+fn a_failed_move_does_not_stop_the_entries() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retired-model.db");
+    let note = {
+        let writable = kiroscribe_core::Database::open(&path).unwrap();
+        let note = writable.create_note().unwrap();
+        let patch = kiroscribe_core::notes::NotePatch {
+            user_notes: Some("- メモ".into()),
+            ..Default::default()
+        };
+        writable.update_note(&note.id, &patch).unwrap();
+        writable.set_value("app", RETIRED_MODEL).unwrap();
+        note.id
+    };
+    // 書き込みだけが失敗するデータベースにする
+    *h.state().db() = kiroscribe_core::Database::open_read_only(&path).unwrap();
+
+    assert_eq!(
+        h.ok("get_settings", json!({}))["transcriptionModel"],
+        "gpt-transcribe"
+    );
+    assert!(!h.debug_log_events("settings.migration_failed").is_empty());
+
+    assert_eq!(
+        h.ok("start_recording", json!({ "noteId": note }))["state"],
+        "recording"
+    );
+    let sent = wait_until("文字起こしのリクエスト", || {
+        h.transcriptions().into_iter().next()
+    });
+    assert!(String::from_utf8_lossy(&sent.body).contains("gpt-transcribe"));
+    h.ok("stop_recording", json!({}));
+
+    // 議事録は、作った後の保存だけが失敗する
+    let _ = h.call("enhance_note", json!({ "noteId": note }));
+    assert_eq!(h.claude_requests().len(), 1);
+    assert_eq!(h.settings_value("app").as_deref(), Some(RETIRED_MODEL));
+}
+
 /// シャットダウン・サインアウト等で RunEvent::Exit が直接発火しても、
 /// 録音中なら録音を止め、話している途中の発話まで文字起こし・保存してから終了を記録する。
-// [TRY-012][LOG-003][LOG-006]
+// [TRY-012][TRY-014][TRY-016][LOG-003][LOG-006]
 #[test]
 fn session_ending_stops_recording_and_saves_last_transcript() {
     use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
@@ -410,7 +495,7 @@ fn session_ending_stops_recording_and_saves_last_transcript() {
 
 /// すでに停止して仕上げ中の状態で RunEvent::Exit が直接発火しても、
 /// 残りの文字起こしが保存されるまで待ってから終了する。
-// [TRY-012]
+// [TRY-014]
 #[test]
 fn session_ending_during_finishing_waits_for_last_transcript() {
     use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
@@ -479,7 +564,7 @@ fn session_ending_while_paused_stops_recording_cleanly() {
 
 /// 終了時の待機上限を超えたときは、保存できた文字起こしを残したまま待機を打ち切って終了する
 /// （録音中・仕上げ中の両方）。
-// [TRY-012][LOG-006]
+// [TRY-014][LOG-006]
 #[test]
 fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
     use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
@@ -596,7 +681,7 @@ fn session_ending_cuts_off_at_wait_limit_and_keeps_saved_transcripts() {
 
 /// トレイの終了（prepare_quit）後に RunEvent::Exit が来ても、二重停止や終了理由の上書きが起きない。
 /// また、起動失敗で録音状態が未登録のときも RunEvent::Exit でパニックせず終了を記録する。
-// [TRY-005][TRY-012][LOG-003]
+// [TRY-005][LOG-003]
 #[test]
 fn exit_after_tray_quit_or_startup_failure_is_consistent() {
     use kiroscribe_core::debug_log::DebugLog;
@@ -659,7 +744,7 @@ fn tray_checked(h: &Harness) -> bool {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
-// [TRY-004][IPC-002]
+// [TRY-020][IPC-002]
 #[test]
 fn saving_other_fields_preserves_the_tray_choice() {
     let h = Harness::new();
@@ -680,7 +765,7 @@ fn saving_other_fields_preserves_the_tray_choice() {
     );
 }
 
-// [TRY-004]
+// [TRY-022]
 #[test]
 fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     use crate::background::{apply_settings, save_tray_choice};
@@ -712,7 +797,7 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     );
 }
 
-// [TRY-004][LOG-009]
+// [TRY-023][LOG-059]
 #[test]
 fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     let h = Harness::new();
@@ -739,7 +824,7 @@ fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     assert_eq!(events[0]["fields"]["kind"], "readOnly");
 }
 
-// [TRY-004]
+// [TRY-022]
 #[test]
 fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in_reverse() {
     use crate::background::save_tray_choice;
@@ -773,7 +858,7 @@ fn two_clicks_after_save_was_accepted_override_the_dialog_even_if_tasks_start_in
     );
 }
 
-// [TRY-004][IPC-005]
+// [IPC-013][IPC-005]
 #[test]
 fn a_tray_save_of_the_stored_value_advances_the_revision() {
     let h = Harness::new();
@@ -815,7 +900,7 @@ pub(super) fn register_auto_item(
     item
 }
 
-// [TRY-004]
+// [TRY-023]
 #[test]
 fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
     use crate::background::on_tray_menu;
@@ -842,7 +927,7 @@ fn an_unhandled_click_survives_refresh_and_a_failed_write_restores_the_check() {
     );
 }
 
-// [TRY-004]
+// [TRY-023]
 #[test]
 fn two_clicks_then_a_read_error_restore_the_last_saved_check() {
     use crate::background::on_tray_menu;
@@ -916,14 +1001,14 @@ pub(super) fn assert_waits_for_tray_save<T>(
     })
 }
 
-// [TRY-004][TRY-005]
+// [TRY-005]
 #[test]
 fn tray_quit_resumes_when_the_save_completes() {
     let h = Harness::new();
     assert_waits_for_tray_save(&h, crate::background::prepare_quit(h.app.handle()));
 }
 
-// [TRY-005][TRY-012][UPD-012][UPD-022]
+// [TRY-005][TRY-013][UPD-043][UPD-052]
 #[test]
 fn settings_wait_times_out_after_two_seconds() {
     use std::time::Duration;
@@ -951,7 +1036,7 @@ fn settings_wait_times_out_after_two_seconds() {
         });
 }
 
-// [TRY-004][TRY-012]
+// [TRY-013]
 #[test]
 fn windows_exit_waits_for_the_pending_tray_save() {
     use crate::background::{on_tray_menu, BackgroundState};
@@ -989,7 +1074,7 @@ fn windows_exit_waits_for_the_pending_tray_save() {
     assert!(!background.is_exit_waiting());
 }
 
-// [TRY-004]
+// [TRY-004][TRY-023]
 #[test]
 fn read_failure_restores_the_check_saved_after_startup() {
     let h = Harness::new();

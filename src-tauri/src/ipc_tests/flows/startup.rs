@@ -134,7 +134,7 @@ fn startup_continues_when_the_legacy_keys_cannot_be_read() {
 }
 
 /// 引き継ぎに失敗したら、空のデータベースでは始めずに起動を止める。直れば、次の起動で引き継げる。
-// [DAT-007]
+// [DAT-007][LOG-017]
 #[test]
 fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
     let root = root("failed-takeover");
@@ -201,7 +201,7 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
 
 /// 起動時の失敗は、理由と、データを変えていないことを、利用者に知らせる文にする。
 /// 同じ失敗のログ出力には、パスや SQLite の自由記述エラー本文を入れず、操作・対象・固定ファイル名・コードだけを書く。
-// [DAT-007][LOG-003][LOG-009]
+// [DAT-011][LOG-016]
 #[test]
 fn a_startup_failure_is_explained_to_the_user() {
     let root = root("explained-山田太郎");
@@ -210,7 +210,7 @@ fn a_startup_failure_is_explained_to_the_user() {
     std::fs::write(data_dir.join(DB_FILE), "データベースではない内容").unwrap();
     let failure = open_data(&data_dir).err().expect("起動を止める");
 
-    // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-007）
+    // 画面（ダイアログ）には対処に必要なフルパスと理由を含める（DAT-011）
     let message = crate::startup::failure_message(&failure.user_message);
     assert!(
         message.starts_with("Kiroscribe を起動できませんでした。"),
@@ -227,7 +227,7 @@ fn a_startup_failure_is_explained_to_the_user() {
     assert!(message.contains("データは変更していません"), "{message}");
     assert_eq!(crate::startup::FAILURE_TITLE, "Kiroscribe");
 
-    // 同じ失敗をデバッグログへ書くと、パスや利用者名を含まず構造化されたコードだけが残る（LOG-003・LOG-009）
+    // 同じ失敗をデバッグログへ書くと、パスや利用者名を含まず構造化されたコードだけが残る（LOG-016）
     let log_dir = root.join("logs");
     let log = kiroscribe_core::debug_log::DebugLog::open(&log_dir).unwrap();
     log.record(failure.to_log_event());
@@ -250,7 +250,7 @@ fn a_startup_failure_is_explained_to_the_user() {
 }
 
 /// 旧ファイルを読めない引き継ぎは、読む側のファイル名で記録する。画面の文の形は変えない。
-// [LOG-003][DAT-007][LOG-009]
+// [LOG-016][LOG-017][DAT-007]
 #[cfg(unix)]
 #[test]
 fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {
@@ -300,4 +300,22 @@ fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {
     assert_eq!(line["fields"]["file"], "kiroku.db");
     assert!(!written.contains("山田太郎"), "{written}");
     assert!(!written.contains("kiroscribe.db"), "{written}");
+}
+
+/// 起動時の読み込みも、対象の文字起こしのモデルを移して保存する。
+// [SET-032]
+#[test]
+fn opening_the_data_moves_a_retired_transcription_model() {
+    let dir = root("retired-model").join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    Database::open(&dir.join(DB_FILE))
+        .unwrap()
+        .set_value("app", r#"{"transcriptionModel":"whisper-1"}"#)
+        .unwrap();
+
+    let opened = open_data(&dir).expect("起動できる");
+    assert_eq!(opened.settings.transcription_model, "gpt-transcribe");
+    assert!(opened.settings_migration_error.is_none());
+    let stored = opened.db.get_value("app").unwrap().unwrap();
+    assert!(!stored.contains("whisper-1"), "{stored}");
 }

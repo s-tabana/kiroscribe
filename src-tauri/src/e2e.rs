@@ -3,7 +3,7 @@
 //!
 //! ここで差し替えるもの:
 //! - データの場所と、アプリの識別子（多重起動の判定に使われる）
-//! - アプリ内更新の配布元と公開鍵
+//! - アプリ内更新の配布元と公開鍵（追加の署名の公開鍵を含む）
 //! - OS の画面や機能に出ていくもの（確認・保存のダイアログ、クリップボード、外部ブラウザ）
 //! - 会議の検出と、待ち時間
 
@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::utils::config::AppDirectoriesOverride;
 use tauri::{Context, Manager, Runtime};
+
+use crate::update::UpdateTrust;
 
 const DIALOG_ANSWERS_FILE: &str = "dialogs.json";
 const DIALOG_LOG_FILE: &str = "dialogs.log";
@@ -65,6 +67,15 @@ pub fn prepare<R: Runtime>(context: &mut Context<R>) {
         }
     }
     log_environment(dir);
+}
+
+/// 追加の署名の試験用の公開鍵（`config.json` の `updateMldsa65Pubkey`）。書かなければ製品の公開鍵のまま。
+/// 読めない値なら鍵が空になり、すべての更新を断る。
+pub fn update_trust_override() -> Option<UpdateTrust> {
+    let key = core::config().update_mldsa65_pubkey.as_deref()?;
+    Some(UpdateTrust::with_public_keys(
+        update_trust::public_key(key).into_iter().collect(),
+    ))
 }
 
 /// ウェブビュー（WebView2）に追加の引数を渡すための環境変数。Windows のドライバー（msedgedriver）は、

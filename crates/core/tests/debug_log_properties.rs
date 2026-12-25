@@ -23,12 +23,12 @@ use kiroscribe_core::debug_log::{
     AutoRecordSkipReason, AutoStopSkipReason, CompanionOutcome, CompanionStopReason,
     CompanionWindowFailureKind, CompanionWindowStateKind, CompanionWindowTrigger,
     ConfirmIgnoreReason, ConfirmWithdrawReason, ContentProtectionStatus, DebugLog,
-    DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp, Level,
-    LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind, RecordingCheckAction,
-    RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind, SessionEndPhase, SlackLogFields,
-    StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason, UiCommandErrorKind, UiErrorKind,
-    UiView, UpdateFailureCause, UpdateFailureKind, UpdatePostponeReason, KNOWN_UI_COMMANDS,
-    LINE_VERSION, MAX_TEXT_CHARS,
+    DeferCancelReason, DeferredHostEntry, ExitReason, HostFailureKind, HostOp, IndexFileOp,
+    IndexSource, Level, LogEvent, MeetingCheckFields, PanicOrigin, PanicThreadKind,
+    RecordingCheckAction, RecordingStartOp, RestartKind, SafeNoteId, SessionEndKind,
+    SessionEndPhase, SlackLogFields, StartupOp, StartupTarget, StopReasonKind, StreamRebuildReason,
+    UiCommandErrorKind, UiErrorKind, UiView, UpdateFailureCause, UpdateFailureKind,
+    UpdatePostponeReason, KNOWN_UI_COMMANDS, LINE_VERSION, MAX_TEXT_CHARS,
 };
 use kiroscribe_core::error::{
     api_error_message, redact_api_keys, AudioErrorKind, AudioOp, CoreError, ErrorDiagnostic,
@@ -62,9 +62,9 @@ use zip::ZipArchive;
 const PURE_CASES: u32 = 256;
 /// CI 既定の実行件数（ZIP / 一時ファイル I/O を伴う性質）。
 const IO_CASES: u32 = 64;
-/// `LOG-009` が定める 1 イベントあたりの値数上限。
+/// `LOG-063` が定める 1 イベントあたりの値数上限。
 const VALUE_BUDGET: usize = 1024;
-/// `LOG-009` が定める文字列の長さ上限（300 文字）。
+/// `LOG-062` が定める文字列の長さ上限（300 文字）。
 const SPEC_MAX_TEXT_CHARS: usize = 300;
 /// `LOG-001` が定める現行ログ行の書式の版（2）。
 const SPEC_LINE_VERSION: u8 = 2;
@@ -249,14 +249,14 @@ fn arb_unknown_pub_id() -> impl Strategy<Value = String> {
 }
 
 // =============================================================================
-// 1. API キーのマスク処理の完全性・冪等性・長さ制限前の適用（SEC-014・LOG-009）
+// 1. API キーのマスク処理の完全性・冪等性・長さ制限前の適用（SEC-014・LOG-062）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0201))]
 
-    // [SEC-014][LOG-009]
-    // 仕様: docs/spec/sec.md SEC-014、docs/spec/log.md LOG-009（API キーの除去・redact_api_keys の冪等性・長さ制限前の適用）
+    // [SEC-014][LOG-062]
+    // 仕様: docs/spec/sec.md SEC-014、docs/spec/log.md LOG-062（API キーの除去・redact_api_keys の冪等性・長さ制限前の適用）
     #[test]
     fn redact_api_keys_and_sanitize_text_key_removal(
         prefix in arb_non_alnum_prefix(),
@@ -271,7 +271,7 @@ proptest! {
         ],
         status in prop_oneof![Just(401u16), Just(403u16), Just(429u16), Just(500u16)],
     ) {
-        // LOG-009: 文字列の長さ上限（300 文字）が仕様値と一致することを確かめる。
+        // LOG-062: 文字列の長さ上限（300 文字）が仕様値と一致することを確かめる。
         prop_assert_eq!(MAX_TEXT_CHARS, SPEC_MAX_TEXT_CHARS);
 
         let combined = format!("{prefix}{key}{suffix}");
@@ -299,7 +299,7 @@ proptest! {
         let raw_os = sanitize_os_description(&raw_text);
         prop_assert_eq!(sanitize_os_description(&raw_os), raw_os);
 
-        // 3. sanitize_text: 長さ制限の前にマスク処理し、上限を守る（SEC-014・LOG-009）。
+        // 3. sanitize_text: 長さ制限の前にマスク処理し、上限を守る（SEC-014・LOG-062）。
         let sanitized = sanitize_text(&combined);
         prop_assert_eq!(sanitize_text(&sanitized), sanitized.as_str());
         prop_assert!(
@@ -353,8 +353,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0202))]
 
-    // [LOG-005][LOG-009][MTG-058][MTG-059][SEC-015]
-    // 仕様: docs/spec/log.md LOG-005・LOG-009、docs/spec/mtg.md MTG-058・MTG-059、docs/spec/sec.md SEC-015
+    // [LOG-025][LOG-026][LOG-029][LOG-060][LOG-061][MTG-155][MTG-157][MTG-160][MTG-172][SEC-023][SEC-024]
+    // 仕様: docs/spec/log.md LOG-025・LOG-026・LOG-029・LOG-060・LOG-061、docs/spec/mtg.md MTG-155・MTG-157・MTG-160・MTG-172、docs/spec/sec.md SEC-023・SEC-024
     #[test]
     fn app_name_host_capture_and_url_scope_and_idempotency(
         username in arb_username(),
@@ -458,14 +458,14 @@ proptest! {
 }
 
 // =============================================================================
-// 3. MeetingRecord::redacted() の冪等性と機密除外（MTG-058・MTG-059・SEC-015）
+// 3. MeetingRecord::redacted() の冪等性と機密除外（MTG-161・MTG-172・SEC-023・SEC-024）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0203))]
 
-    // [MTG-058][MTG-059][SEC-015]
-    // 仕様: docs/spec/mtg.md MTG-058・MTG-059、docs/spec/sec.md SEC-015（会議検出記録の伏せ字の冪等性と機密除外）
+    // [MTG-161][MTG-172][SEC-023][SEC-024]
+    // 仕様: docs/spec/mtg.md MTG-161・MTG-172、docs/spec/sec.md SEC-023・SEC-024（会議検出記録の伏せ字の冪等性と機密除外）
     #[test]
     fn meeting_record_redacted_idempotency_and_leak_prevention(
         username in arb_username(),
@@ -593,14 +593,14 @@ proptest! {
 }
 
 // =============================================================================
-// 4. 保存・提出 ZIP の防御・欄順序・値上限非再適用・冪等性（LOG-009・LOG-011・LOG-013・SEC-002・SEC-015）
+// 4. 保存・提出 ZIP の防御・欄順序・値上限非再適用・冪等性（LOG-009・LOG-060・LOG-069・LOG-073・LOG-081・LOG-083・SEC-002・SEC-023〜SEC-025）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0204))]
 
-    // [LOG-001][LOG-009][LOG-011][LOG-013][SEC-002][SEC-015]
-    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-011・LOG-013、docs/spec/sec.md SEC-002・SEC-015
+    // [LOG-001][LOG-009][LOG-060][LOG-069][LOG-073][LOG-081][LOG-083][SEC-002][SEC-023][SEC-024][SEC-025]
+    // 仕様: docs/spec/log.md LOG-001・LOG-009・LOG-060・LOG-069・LOG-073・LOG-081・LOG-083、docs/spec/sec.md SEC-002・SEC-023〜SEC-025
     #[test]
     fn debug_bundle_strips_legacy_unknown_corrupt_and_sensitive_data(
         username in arb_username(),
@@ -631,7 +631,7 @@ proptest! {
         let secret_model = "custom-canary-model-99";
         let secret_lang = "xx-canary-lang";
 
-        // 1,024 値を超える v:2 の meeting.check 行を用意し、ZIP 出力で値数上限を再適用しないことも確かめる（LOG-011）。
+        // 1,024 値を超える v:2 の meeting.check 行を用意し、ZIP 出力で値数上限を再適用しないことも確かめる（LOG-073）。
         let mut all_entries: Vec<Value> = vec![json!({
             "name": private_exe.clone(),
             "nameKind": "exe",
@@ -817,7 +817,7 @@ proptest! {
         })
         .expect("ZIP 生成");
 
-        // 原本は一切変更されない（LOG-011）。
+        // 原本は一切変更されない（LOG-073）。
         prop_assert_eq!(fs::read_to_string(&log_path).unwrap(), raw_content);
         prop_assert!(names.contains(&README.to_string()));
         prop_assert!(names.contains(&ENVIRONMENT.to_string()));
@@ -885,7 +885,7 @@ proptest! {
                 prop_assert!(line.pointer("/fields/file").is_none());
             }
             if line.get("event").and_then(Value::as_str) == Some("meeting.check") {
-                // LOG-011: ZIP 検証では 1,024 値の上限を再適用しない。
+                // LOG-073: ZIP 検証では 1,024 値の上限を再適用しない。
                 let kept_entries = line
                     .pointer("/fields/micStore/entries")
                     .and_then(Value::as_array)
@@ -914,14 +914,14 @@ proptest! {
 }
 
 // =============================================================================
-// 5. 値数上限（1,024）・保護配列・差分比較 stable_fields（LOG-005・LOG-009）
+// 5. 値数上限（1,024）・保護配列・差分比較 stable_fields（LOG-041・LOG-042・LOG-063・LOG-064）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0205))]
 
-    // [LOG-005][LOG-009]
-    // 仕様: docs/spec/log.md LOG-005・LOG-009（値数 1024 上限、保護配列、差分比較の揮発欄除外と micStore.changed 保持）
+    // [LOG-041][LOG-042][LOG-063][LOG-064]
+    // 仕様: docs/spec/log.md LOG-041・LOG-042・LOG-063・LOG-064（値数 1024 上限、保護配列、差分比較の揮発欄除外と micStore.changed 保持）
     #[test]
     fn meeting_check_value_budget_protected_arrays_and_stable_fields(
         entry_count in 1usize..140,
@@ -1004,7 +1004,7 @@ proptest! {
         let payload_a = fields_a.prepare();
         let val_a = payload_a.as_value();
 
-        // 1. 値数は常に 1,024 以下で、削った配列に null の空枠を残さない（LOG-009）。
+        // 1. 値数は常に 1,024 以下で、削った配列に null の空枠を残さない（LOG-063）。
         prop_assert!(
             count_json_values(&val_a) <= VALUE_BUDGET,
             "1024 上限を超えた: {}",
@@ -1037,7 +1037,7 @@ proptest! {
             }
         }
 
-        // 3. stable_fields は最上位 changed・経過秒・confirmingMs・notifiedAtMs の変化で変わらない（LOG-005）。
+        // 3. stable_fields は最上位 changed・経過秒・confirmingMs・notifiedAtMs の変化で変わらない（LOG-042）。
         let fields_b = MeetingCheckFields {
             mic_in_use: vec!["zoom.exe".into()],
             verdict: Verdict::DesktopApp,
@@ -1058,7 +1058,7 @@ proptest! {
         let val_b = fields_b.prepare().as_value();
         prop_assert_eq!(stable_fields(&val_a), stable_fields(&val_b));
 
-        // 4. 一方で入れ子の micStore.changed の中身が変わったときは stable_fields も変わる（LOG-005・LOG-009）。
+        // 4. 一方で入れ子の micStore.changed の中身が変わったときは stable_fields も変わる（LOG-042）。
         let mut changed_mics_diff = changed_mics.clone();
         changed_mics_diff[0].start = "999999".to_string();
         let fields_c = MeetingCheckFields {
@@ -1088,14 +1088,14 @@ proptest! {
 }
 
 // =============================================================================
-// 6. 画面 IPC 入力と app.panic ソース位置の許可リスト検証（LOG-008・LOG-009・LOG-013）
+// 6. 画面 IPC 入力と app.panic ソース位置の許可リスト検証（LOG-008・LOG-059・LOG-060・LOG-081）
 // =============================================================================
 
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0206))]
 
-    // [LOG-008][LOG-009][LOG-013]
-    // 仕様: docs/spec/log.md LOG-008・LOG-009・LOG-013（UI IPC 許可リスト検証と app.panic ソース位置の限定）
+    // [LOG-008][LOG-059][LOG-060][LOG-081]
+    // 仕様: docs/spec/log.md LOG-008・LOG-059・LOG-060・LOG-081（UI IPC 許可リスト検証と app.panic ソース位置の限定）
     #[test]
     fn ui_ipc_and_panic_source_allowlist_properties(
         level in prop_oneof!["info", "error", "detail", "debug", ""],
@@ -1168,7 +1168,7 @@ proptest! {
         let text = fs::read_to_string(&log.files()[0]).expect("ログ読込");
         let parsed: Value = serde_json::from_str(text.trim()).expect("JSON");
 
-        // 自由記述エラー・API キー・利用者名は UI IPC から一切ログへ入らない（LOG-008・LOG-009）。
+        // 自由記述エラー・API キー・利用者名は UI IPC から一切ログへ入らない（LOG-008・LOG-059・LOG-060）。
         prop_assert!(!text.contains(&api_key), "UI IPC ログに API キーが残った: {text}");
         prop_assert!(!text.contains(&username), "UI IPC ログに利用者名が残った: {text}");
 
@@ -1202,7 +1202,7 @@ proptest! {
             }
         }
 
-        // sanitize_app_source_file と app.panic の整合・冪等性（LOG-013）。
+        // sanitize_app_source_file と app.panic の整合・冪等性（LOG-081）。
         let sanitized_src = sanitize_app_source_file(&panic_path);
         if let Some(ref s) = sanitized_src {
             prop_assert!(
@@ -1243,7 +1243,7 @@ proptest! {
 }
 
 // =============================================================================
-// 7. 記録側が書いた v:2 ログ行の ZIP 検証往復一致（LOG-005・LOG-009・LOG-011・LOG-013）
+// 7. 記録側が書いた v:2 ログ行の ZIP 検証往復一致（LOG-073）
 // =============================================================================
 
 /// `LogEvent` の種類の名前の配列と、出来事から名前を返す関数を、同じ並びから作る。
@@ -1279,6 +1279,7 @@ log_event_names!(
     LogSubmitDone,
     LogSubmitFailed,
     UpdateChecked,
+    UpdateSelfChecked,
     UpdateAutoDecision,
     UpdateInstalling,
     UpdateInstallPostponed,
@@ -1311,6 +1312,7 @@ log_event_names!(
     CompanionFinished,
     CompanionFailed,
     IndexFileWriteFailed,
+    IndexOpenFailed,
     BrowserReadStarted,
     BrowserReadFinished,
     CompanionSuggested,
@@ -1348,8 +1350,8 @@ log_event_names!(
 proptest! {
     #![proptest_config(prop_config(IO_CASES, 0x4B49_524F_0207))]
 
-    // [LOG-005][LOG-009][LOG-011][LOG-013]
-    // 仕様: docs/spec/log.md LOG-005・LOG-009・LOG-011・LOG-013（記録側が書いた v:2 の正しい行は、ZIP の検証で欄が落ちず値も変わらない）
+    // [LOG-073]
+    // 仕様: docs/spec/log.md LOG-073（記録側が書いた v:2 の正しい行は、ZIP の検証で欄が落ちず値も変わらない）
     #[test]
     fn log_event_v2_bundle_roundtrip_preserves_all_fields(
         os_desc in prop_oneof![
@@ -1551,6 +1553,10 @@ proptest! {
                 version_skipped: false,
                 version: Some("0.5.12".to_string()),
             },
+            LogEvent::UpdateSelfChecked {
+                version: "0.5.11".to_string(),
+                refusal: None,
+            },
             LogEvent::UpdateInstalling {
                 auto: true,
                 from: "0.5.11".to_string(),
@@ -1562,6 +1568,7 @@ proptest! {
             },
             LogEvent::UpdateCheckFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 kind: UpdateFailureKind::Network,
                 cause: UpdateFailureCause::Timeout,
                 status: None,
@@ -1570,6 +1577,7 @@ proptest! {
             },
             LogEvent::UpdateDownloadFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 auto: true,
                 kind: UpdateFailureKind::Signature,
                 cause: UpdateFailureCause::SignedVersionMismatch,
@@ -1579,6 +1587,7 @@ proptest! {
             },
             LogEvent::UpdateInstallFailed {
                 current: "0.5.11".to_string(),
+                version: Some("0.5.12".to_string()),
                 auto: false,
                 kind: UpdateFailureKind::Other,
                 cause: UpdateFailureCause::Other,
@@ -1727,12 +1736,20 @@ proptest! {
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Upsert,
+                source: None,
                 diagnostic: diag.clone(),
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Remove,
+                source: None,
                 diagnostic: diag.clone(),
             },
+            LogEvent::IndexFileWriteFailed {
+                op: IndexFileOp::Upsert,
+                source: Some(IndexSource::Note),
+                diagnostic: diag.clone(),
+            },
+            LogEvent::IndexOpenFailed { diagnostic: diag },
             LogEvent::BrowserReadStarted { profiles: 2 },
             LogEvent::BrowserReadFinished {
                 history: 120,

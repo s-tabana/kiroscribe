@@ -369,9 +369,15 @@ mod tests {
 
     use crate::mic_store::{session_state_name, CaptureSample};
 
+    // [LOG-038]
+    #[test]
+    fn read_limits_have_their_product_values() {
+        assert_eq!((DEVICE_LIMIT, SESSION_LIMIT), (16, 64));
+    }
+
     /// デバイスかセッションの読み取りに失敗した一覧は、件数の上限で打ち切った一覧とは別である。
     /// 信号は読み切れていない。ログは incomplete が真、truncated が偽である。
-    // [MTG-064][LOG-005]
+    // [MTG-143][LOG-037][LOG-039]
     #[test]
     fn an_incomplete_read_is_not_marked_truncated() {
         let batch = SampleBatch {

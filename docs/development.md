@@ -1,6 +1,6 @@
-# 開発とリリース
+# 開発の手順
 
-Kiroscribe をビルドする人と、リリースを出す人のための説明です。アプリの使い方は [guide.md](guide.md) にあります。
+Kiroscribe をビルドする人と、拡張機能を署名する人のための説明です。リリースの出し方は [release.md](release.md) に、アプリの使い方は [guide.md](guide.md) にあります。
 
 ## 構成
 
@@ -14,13 +14,15 @@ browser-extension/  会議のページでマイクの数を数える拡張機能
 crates/meeting-host/  Native Messaging のホスト（本体とは別の実行ファイル）
 .github/       CI・リリース・依存関係の検査・網羅率の計測のワークフロー
 docs/          使い方（guide.md。アプリのヘルプにも表示される）とスクリーンショット
+docs/meeting-detection.md  会議の検出の設計（理由・採らなかった方法・実装の方法・出典）
 docs/spec/     仕様一覧（振る舞いを 1 項目ずつ書いたもの）と、未対応の一覧。まだ実装していない機能の仕様は planned/
+docs/release.md  リリースの出し方と、更新用の署名鍵
 docs/release-checklist.md  実機チェックリスト
 ```
 
 ## 必要なもの
 
-- Rust（stable）と Node.js 22 以上
+- Rust（stable）と Node.js（必要な版は、依存が求める版に合わせて `package.json` の `engines` に書いてある）
 - Windows: Visual Studio Build Tools（C++）と WebView2
 - Linux（開発用）: `libwebkit2gtk-4.1-dev`、`libasound2-dev`、`libssl-dev` など（[Tauri の前提条件](https://v2.tauri.app/start/prerequisites/)）
 
@@ -45,6 +47,24 @@ cargo run -p kiroscribe-core --example record_probe -- 15
 ```
 
 `--config scripts/tauri.ci.conf.json` は、更新用の署名を付けずにビルドするための指定です。付けないと、署名鍵（`TAURI_SIGNING_PRIVATE_KEY`）がないというエラーで止まります。
+
+## スクリプトの一覧
+
+ワークフローやビルドから実行するスクリプトのうち、このページのほかの節と [release.md](release.md) で説明していないものです。
+
+| スクリプト | 役割 | 流す場所 |
+| --- | --- | --- |
+| `scripts/apt-install.sh` | apt のパッケージを入れる。制限時間（初期値 5 分）を超えたときは、合計 3 回まで試す。`--webdriver` を付けると WebKitWebDriver も入れる | `coverage.yml`・`e2e.yml`・`live-api.yml`・`mutants.yml` |
+| `scripts/check-published-installer.mjs` | 同じ版のリリースが公開済みかを調べる。公開済みでインストーラが違うか無いときは失敗する | `release.yml`（署名と添付の前） |
+| `scripts/make-latest-json.mjs` | アプリ内の更新が読む `latest.json` を作る | `release.yml` |
+| `scripts/make_test_vectors.py` | 追加の署名（ML-DSA-65）の検証コードに渡すテストベクトルを作る。openssl 3.5 以上が要る | `coverage.yml` |
+| `scripts/mutants.mjs` | 変異テストの対象の集計と分割、分割ごとの実行と結果の集計、未完了の件数の合計を行う | `mutants.yml` |
+| `scripts/prepare-mutants.sh` | 変更行の差分を作り、変更があれば、版とハッシュを固定した cargo-mutants を取得する | `mutants.yml` |
+| `scripts/stage-meeting-bundle.mjs` | ビルドした Native Messaging のホストを、インストーラに入れるための `src-tauri/resources/meeting/` へ写す | `tauri build` の前処理（`tauri.conf.json` の `beforeBuildCommand`） |
+| `scripts/update_signature.py` | 更新のファイルに ML-DSA-65 の署名を付け、`latest.json` の署名を確かめる。openssl 3.5 以上が要る | `release.yml`、E2E の更新のテスト |
+| `scripts/verify-published-release.mjs` | 公開した直後のリリースを、アプリと同じ取得先からたどって確かめる | `release.yml`（公開の直後） |
+| `scripts/verify-update-signature.mjs` | 更新の署名（`.sig`）が、指定した 1 つの `tauri.conf.json` の公開鍵で検証できるかを確かめる | `release.yml`（公開の前。今の公開鍵と 1 つ前のリリースの公開鍵で、2 回呼ぶ） |
+| `e2e/check-release-binary.mjs` | 配布するビルドに、E2E テスト用の差し替えが入っていないことを確かめる | `ci.yml`・`release.yml` |
 
 ## Rust の変異テスト
 
@@ -95,7 +115,7 @@ CI の Summary に比較先のブランチ名とコミット、除外数、分�
 ## 拡張機能と Native Messaging のホスト
 
 会議のページのマイクの数を、この PC の Kiroscribe へ渡す部品です。
-判定には、まだ使いません。
+マイクの数が1以上のタブを、会議の候補にする（[mtg.md](spec/mtg.md) の MTG-046）。
 
 | 場所 | 内容 |
 | --- | --- |
@@ -202,7 +222,7 @@ https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent
 
 Kiroscribe の振る舞いは、[仕様一覧](spec/README.md)（`docs/spec/`。領域ごとに 1 ファイル）に、確かめられる単位で 1 項目ずつ書いてあります。
 項目の行の形と印の意味は、仕様一覧の「項目の読み方」にあります。
-すべての項目を自動テストか実機チェックに結び付け、結び付いていない項目があれば CI が失敗するようにしています（種類が「未検証」の項目を除く）。
+すべての項目を自動テストか実機チェックに結び付け、結び付いていない項目があれば CI が失敗するようにしています（種類が「未検証」の項目と、テストの無い文の一覧に載っている項目を除く）。
 
 ### 確かめ方の種類
 
@@ -211,7 +231,7 @@ Kiroscribe の振る舞いは、[仕様一覧](spec/README.md)（`docs/spec/`。
 | 単体 | Rust の部品のテスト、画面（React）の部品のテスト。外部とは通信しない | その ID を参照するテスト |
 | 結合 | 模擬のサーバー（文字起こしの接続先・Anthropic・GitHub の代わり）、ファイルのデータベース、実際の OS の機能を相手にするテストと、本体のコマンドの層を通すテスト | その ID を参照するテスト |
 | E2E | 実際のアプリを起動して、画面を操作するテスト | `e2e/` の下のテストからの参照 |
-| 手動 | 実機でしか確かめられないもの（実際のマイク、実際の会議アプリ、Windows へのインストール・自動起動、実際の API、実際の更新） | [実機チェックリスト](release-checklist.md)への記載 |
+| 手動 | 実機でしか確かめられないもの（実際のマイク、実際の会議アプリ、Windows へのインストール・自動起動、実際の API、実際の更新） | [実機チェックリスト](release-checklist.md)の、手順の「対応: 」の行への記載 |
 | 未検証 | 自動テストでも実機チェックでも確かめていないもの（ほかの種類と一緒には書かない） | なし |
 
 ### テストと項目の結び付け
@@ -219,7 +239,7 @@ Kiroscribe の振る舞いは、[仕様一覧](spec/README.md)（`docs/spec/`。
 **テストに仕様の ID を書いて、項目に結び付けます。** 書き方は 1 つだけで、角かっこに入れた ID です。1 つのテストが複数の項目を確かめるときは、続けて書きます。
 
 ```rust
-// [NOTE-004][NOTE-007]
+// [NOTE-004][NOTE-021]
 #[test]
 fn list_notes_newest_first_with_preview() { /* … */ }
 ```
@@ -230,24 +250,275 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 
 - Rust: `#[test]`・`#[tokio::test]` の付いた関数の直前に続くコメント（`//`・`///`）に書きます。関数の名前は変えません。
 - vitest・node:test・E2E: `it(…)`・`test(…)` の名前の文字列に書きます（`it.each(表)("[ID] …", …)` の形も拾います）。
-- `#[ignore]`、`.skip`、`.todo` のテストは、数えません。
+- `#[ignore]`、`.skip`、`.todo`、`.fixme` のテストと、テストの組や手順の宣言（`test.describe`・`test.step`）は、数えません。
   `crates/core/tests/live_api.rs` の `#[ignore = "live-api.yml で流す"]` は、専用の CI で実行するため数えます。
+- 検査自身のテスト（`scripts/lib/spec-config.mjs` の `sampleTestFiles`）は、中の ID が検査に渡す見本なので読みません。
 - 置き場所で層を分けます。`e2e/` の下は E2E、`src-tauri/` の下は本体のコマンドの層、それ以外（`crates/`、`src/`、`scripts/`）は単体・結合です。
 
 ### 検査
 
 **検査**は `node scripts/check-spec-coverage.mjs` です（CI とリリースのワークフローでも動きます）。
 項目の数と、テストとの対応の状況は、`node scripts/check-spec-coverage.mjs` が表示します（CI では、ジョブの Summary に出ます）。
-「確かめ方の種類」の表の「検査が求めるもの」がそろっていない項目があると、失敗します。
-仕様一覧にない ID を書いたテストも失敗になります。
+次の場合は、失敗します。
+
+- 「確かめ方の種類」の表の「検査が求めるもの」がそろっていない項目がある。
+- テストが、仕様一覧にない ID を参照している。
+- `docs/spec/<領域>.md` に、番号の付いた項目（続きの行を含む）、見出し、ファイルの先頭の紹介の段落、見出し「説明」の節のどれにも入らない行がある。
+- 1 つの番号に 4 文以上あり、[long-items.txt](spec/long-items.txt) に載っていない。
+- 項目の行か続きの行（コードブロックを除く）で、かっこ（）・かぎかっこ「」・コード（`…`）が行の中で閉じていない。
+- `long-items.txt` の番号の文の数が、一覧の数と違うか、3 文以下になった。
+- [untested.txt](spec/untested.txt) の番号と種類のテストができた。
+- 実機チェックリストに、同じ名前の手順（「対応: 」の行がある節）が 2 つある。
+
+文の数え方と、番号の要らない行の書き方は、仕様一覧の「項目の読み方」にあります。
+フォルダの場所、テストの置き場所、種類とテストの層の名前は、設定ファイルで決めます（「検査の設定」の節）。
+
+### 変更の前と後の比較
+
+`scripts/spec-diff.mjs` は、比べる先との merge-base と作業ツリーを比べます。
+手元では、次のコマンドで実行します（`--body` は省略できます）。
+
+```sh
+node scripts/spec-diff.mjs --base origin/next --body <PR の本文のファイル>
+```
+
+次の 5 つを一覧にします。一覧に出ても失敗にはしません。
+一覧の番号は、テストも直す必要があるかと、条件ごとにテストがあるかを確かめます。
+消した番号は、動きをなくしたのか、番号を付け替えたのかを確かめます。
+
+- 文が変わったのに、結び付いたテストの中身が 1 つも変わっていない番号
+- 結び付いたテストの数が減った番号
+- 仕様から消した番号（前の文と、前のテストの場所。同じ文がこの PR でほかの番号に増えたときは、その番号も添える）
+- 「説明」の節と紹介の段落に増えた文
+- 足した番号と文が変わった番号の、文とテストの場所
+
+「文が変わった」の判定では、空白、改行、番号の表記（角かっこ、区切りの記号）の違い、番号だけのかっこの追加と削除、項目の場所の移動、項目の中の文の順番の入れ替えを除きます。
+文の中の番号を別の番号にしたときと、別の番号へ文を移したときは、「文が変わった」に出ます。
+テストの中身の比較では、コメント、空白、改行、テストの名前の文字列（Rust は関数の名前）を除きます。
+テストの本体を読めなかったときは、変わったとみなさず、読めなかったテストを一覧に出します。
+
+次の場合は、失敗します。
+
+- PR の本文の節「## 変わった動き」が、下の書き方に合わない。
+- `untested.txt` に足した新しい番号の文が、変更前の仕様にない。
+- `untested.txt` に足した番号が変更前の仕様にあり、下の 3 つの条件のどれかを満たさない。
+- `long-items.txt` に番号を足したか、文の数を増やした。
+
+変更前の仕様にある番号を `untested.txt` に足せるのは、次の 3 つをすべて満たす場合です。
+
+- その番号の文が減っている。
+- その番号に残った文は、すべて変更前の同じ番号にあった。
+- 変更前にその番号に付いていたテストの中身が、すべて変更後のテストに残っている（中身が同じテストは、数も比べる）。
+
+テストの番号の付け替え、名前の変更、ファイルの移動はできます。
+テストを削除したとき、中身を変えたとき、中身を読めないときは、足せません。
+変更前の仕様にない新しい番号は、すべての文が変更前の仕様にある場合だけ足せるため、主語や条件を補った文を持つ新しい番号には、同じ PR でテストを足します。
+
+CI では `.github/workflows/spec-diff.yml` が、PR の作成、更新、本文の編集のたびに実行します。
+`main` への PR では、一覧を出すだけにします。
+Dependabot の PR では、本文の節を確かめません。
+このワークフローは、必須のチェックではありません。
+
+### PR の本文の「変わった動き」
+
+製品のコード（`src/`・`src-tauri/`・`crates/`・`browser-extension/` のうちテスト以外）か `docs/spec/` を変える PR は、本文に節「## 変わった動き」を書きます。
+足した番号、文が変わった番号、消した番号は、すべて表に書きます。1 つの欄に複数の番号を書けます。
+
+```markdown
+## 変わった動き
+
+| 変わった動き | 仕様の番号 |
+| --- | --- |
+| タイトルを 100 文字までにした | NOTE-032 |
+```
+
+足した番号、文が変わった番号、消した番号がどれもないときは、表の代わりに「なし（理由）」の 1 行を書きます。
+
+```markdown
+## 変わった動き
+
+なし（内部の整理で、動きは変わらない）
+```
+
+版の番号だけを上げる PR と、依存だけを変える PR も、製品のコードを変えるときは「なし」と理由を書きます。
+
+```markdown
+## 変わった動き
+
+なし（版の番号を上げるだけで、動きは変わらない）
+```
+
+```markdown
+## 変わった動き
+
+なし（依存の版を上げるだけで、動きは変えていない）
+```
+
+複数の PR をまとめた PR では、元の PR の表の行を合わせて、1 つの表に書きます。
+
+### 仕様と確かめ方の対応の一覧
+
+CIは、項目ごとの確かめ方と、確かめているテストや手順の一覧を毎回作る。
+全体の件数と領域ごとの表はジョブのSummaryに出て、HTMLは成果物の`spec-report.html`（14日間保存）をダウンロードしてブラウザで開く。
+HTMLの先頭から、実機だけで確かめる項目と確かめていない項目へ移れる。
+手元では、`node scripts/spec-report.mjs`が`target/spec-report.html`を作る。
+
+### 実機で試していない仕様の一覧
+
+`scripts/device-checks.mjs` は、[実機チェックリスト](release-checklist.md)の手順のうち、配布の前に試すかを決めるものを一覧にします。
+手順は、「対応: 」の行がある節です。
+「対応: 」の行の無い小見出しの節は、それを含む手順の一部として読みます。
+
+```sh
+git fetch --tags
+node scripts/device-checks.mjs
+```
+
+次の手順を、理由と対応する番号を添えて一覧にします。一覧に出ても失敗にはしません。
+
+| 理由 | 決め方 |
+| --- | --- |
+| 一度も試していない | [device-checks.csv](device-checks.csv) に、その手順の行が無い（見出しの文を変えた手順を含む） |
+| 試した後に手順が変わった | 最後に試した版のタグの時点の手順の文と、作業ツリーの手順の文が違う |
+| 試した後に、文が変わったか、対応に加わった番号がある | 最後に試した版のタグの時点の仕様と、作業ツリーの仕様を比べる（下の条件） |
+| 最後の結果が不合格 | 版の番号がいちばん新しい行の結果で決める |
+| 最後に試した版が 2 つ以上前 | `package.json` の版から数える。ほかの理由があるときは出さない |
+
+番号は、今の手順の「対応: 」の行にあるもののうち、次のどちらかに当てはまるものを出します。
+比べるのは番号の項目の文だけで、紹介の段落と「説明」の節の文は比べません。
+
+- 今の項目の文が、試した版の時点の、同じ手順の「対応: 」の行にある番号の文に無い。
+- 試した版の時点でも同じ手順の「対応: 」の行にあった番号で、前の項目の文が、今の仕様のどの項目にも無い。
+
+番号を分けたりまとめたりしたときは、元の番号がその手順の「対応: 」の行にあり、文が同じなら、変わっていないことにします。
+試した版の時点の文書に手順が無いときは、番号を出さず、手順が変わったことだけを出します。
+
+手順の文は、空白、改行、番号の表記、「対応: 」の行、見出しの番号と時間だけの違いを、変わったことにしません。
+番号の項目の文は、空白、改行、番号の表記、文の順番だけの違いを、変わったことにしません。
+「対応: 」の行の番号は、順番と表記が違っても同じです。
+
+記録の書き方に誤りがあれば、失敗します。
+書き方は、実機チェックリストの「[結果の記録](release-checklist.md#結果の記録)」にあります。
+
+CI では `.github/workflows/spec-diff.yml` が、すべての PR で記録の書き方を確かめ、版の番号が変わった PR で一覧を Summary に出します。
+
+### 検査の設定
+
+`check-spec-coverage.mjs`・`spec-diff.mjs`・`spec-report.mjs`・`device-checks.mjs` は、同じ設定ファイルを読みます。
+設定ファイルは `--config <ファイル>` で渡し、省くと `scripts/lib/spec-config.mjs`（このリポジトリの設定）を使います。
+設定ファイルは拡張子を `.mjs` にし（`package.json` の `type` によらず ES モジュールになります）、`SPEC_CONFIG` という名前のオブジェクトを export します。
+中のパスはリポジトリのルートから書き、区切りは「/」にします。
+先頭と末尾の「/」、「\」、空の要素、「.」と「..」の要素は書けません。
+項目の名前の間違い、足りない項目、形の違う値は、検査の前に失敗にします。
+`areas`・`testGroups`・`testRoots`・`liveApi`・`deviceCheck` の中の構造は、[`scripts/lib/spec-config.mjs`](../scripts/lib/spec-config.mjs) を例にします。
+
+| 項目 | 決めること | 省いたとき |
+| --- | --- | --- |
+| `specDir`・`pendingFile`・`retiredFile`・`longItemsFile`・`untestedFile` | 仕様一覧のフォルダと、4 つの一覧のファイル | 省けない |
+| `testRoots` | テストの置き場所と、その層、読み取り方 | 省けない |
+| `areas`・`testGroups` | テストの層の名前と、確かめ方の種類ごとに求める層 | 省けない |
+| `productDirs` | 製品のコードの置き場所 | 省けない |
+| `testOnlyPaths` | 製品のコードの置き場所の中の、テストだけのファイル | なし |
+| `checklistKind`・`checklistFile` | 実機で確かめる種類の名前と、手順の文書 | 実機で確かめる種類を使わない |
+| `deviceCheck` | 実機で試した記録のファイルと、手順の見出し・「対応」の行・版のタグ・今の版の番号の形 | 番号が手順の文書のどこかにあればよいとし、`device-checks.mjs` は使わない |
+| `unverifiedKind` | 何も求めない種類の名前 | 何も求めない種類を使わない |
+| `liveApi` | 専用のワークフローで実行するテスト | 調べない |
+| `skipDirs` | 読まないフォルダの名前（`node_modules` などの決まったものに足す） | 決まったものだけ |
+| `sampleTestFiles` | 中の ID が見本のため、読まないテストのファイル | なし |
+| `uncheckedBaseBranches`・`uncheckedAuthors`・`uncheckedHeadBranches` | PR の本文の節を確かめない PR の、取り込み先のブランチ、作成者、作業ブランチの名前の形 | なし |
+| `reportNote` | 対応の一覧に出す、種類と層の説明 | 出さない |
+
+`testRoots` の読み取り方は、次の 5 つから選びます。
+
+| 読み取り方 | テストとして読むもの | 仕様の ID を書く場所 |
+| --- | --- | --- |
+| `"rust"` | `#[test]`・`#[tokio::test]` の付いた関数 | 直前のコメント |
+| `"script"` | vitest・node:test・Playwright の `it(…)`・`test(…)` | テストの名前 |
+| `"kotlin"` | JUnit 4 の `@Test` の付いた関数（`@Ignore` の付いたものを除く） | 直前のコメント |
+| `"bash"` | `test_名前() {` か `function test_名前 {` の形の関数 | 直前のコメント |
+| 関数 | そのリポジトリだけの形のテスト | 関数が返す値（形は `scripts/lib/test-readers.mjs` の `readerOf`） |
+
+`readers` の要素は `[パスの正規表現, 読み取り方, 層]` の形です。
+層は省けます。省くと、その置き場所の `area` の層になります。
+同じフォルダに種類の違うテストがあるときは、要素ごとに層を書きます。
+
+```js
+{
+  dir: "tests",
+  area: "other",
+  readers: [
+    [/\.answer\.test\.ts$/, "script", "answer"],
+    [/\.test\.ts$/, "script"],
+  ],
+}
+```
+
+1 つのファイルに 2 つ以上の要素が合うときは、先に書いた要素だけを使います。
+そのファイルのテストは 1 回だけ数え、層も先に書いた要素の層になります。
+例のように、対象の狭い形の要素を先に書きます。
+`testRoots` の置き場所が重なるときは、先に書いた置き場所の `readers` だけを使います。
+要素に書いた層が `areas` に無いときは、置き場所と要素の順番を示して、検査の前に失敗にします。
+例の `answer` の層は、`areas` に足して使います。
+
+### ほかのリポジトリでの利用
+
+検査のスクリプトの正本は、このリポジトリに置きます。
+ほかのリポジトリでは、コミットを決めて写したファイルを使います。
+写しは直さず、このリポジトリで直してから写し直します。
+
+Node.js は、ES モジュールを `require` で読み込める版が要ります（設定ファイルを同期で読み込むため）。
+フラグなしで読み込めるのは、20 系の 20.19.0 以上と、22.12.0 以上です（[Node.js の文書](https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require)）。
+
+写し先に要るものは次の 3 つです。
+
+- [`scripts/spec-files.txt`](../scripts/spec-files.txt) に載っているファイル（Node.js の標準の部品だけを使うため、依存関係のインストールは要らない）
+- そのリポジトリの設定ファイル（「検査の設定」の節）
+- 仕様一覧のフォルダ（項目の行の形は、このリポジトリと同じ）
+
+写すときは、写し先のリポジトリのルートで、次のコマンドを実行します。
+`source` はこのリポジトリの clone の場所、`version` は写すコミット、`ci/spec` は写し先のフォルダです。
+
+```bash
+source=../kiroscribe version=<コミットの SHA>
+git -C "$source" show "$version:scripts/spec-files.txt" | grep -v '^#' | while read -r file; do
+  mkdir -p "ci/spec/$(dirname "$file")"
+  git -C "$source" show "$version:scripts/$file" > "ci/spec/$file"
+done
+node ci/spec/check-spec-coverage.mjs --config ci/spec.config.mjs
+```
+
+CI で `spec-diff.mjs` を動かすときは、PR の情報を環境変数で渡します。
+書き方の例は `.github/workflows/spec-diff.yml` にあります。
+
+`spec-diff.mjs` は `--base` との merge-base を使うため、CI の checkout は、そのコミットまでの git の履歴を取得します。
+例のワークフローは、PR のマージコミットを `fetch-depth: 2` で取得し、`--base HEAD^1` を渡しています。
+`device-checks.mjs` は版のタグの時点の文書を読むため、例のワークフローは `fetch-tags: true` でタグも取得しています。
+`fetch-depth` を指定したまますべてのタグを取得できるのは、`actions/checkout` の [v6.0.2](https://github.com/actions/checkout/releases/tag/v6.0.2) 以降です（確認日 2026-12-25）。
+`spec-report.mjs` はリンク先のリポジトリの URL を、GitHub Actions の外では git の `origin` から読みます。
+手元で動かすリポジトリには、`origin` を設定します。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `PR_BODY` | PR の本文 |
+| `PR_AUTHOR` | PR の作成者 |
+| `PR_BASE` | 取り込み先のブランチ |
+| `PR_HEAD` | 作業ブランチ（`uncheckedHeadBranches` を使うときだけ要る） |
+
+作業ブランチの名前は、PR を出す人が決められます。
+`uncheckedHeadBranches` に合う名前の PR は本文の節の確認を省くため、この設定は同じリポジトリのブランチからの PR にだけ使います。
+fork からの PR を受けるリポジトリでは、fork の PR のときに `PR_HEAD` を空にします。
+
+```yaml
+PR_HEAD: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || '' }}
+```
 
 ### 機能を足す・直すときの手順
 
 1. **仕様の項目を書く。** `docs/spec/<領域>.md` に、「〜のとき、〜する」の形で 1 項目ずつ足します（ID は、その領域の最後の番号の次）。
    **ID** は「領域の接頭辞 + ハイフン + 3 桁の番号」です（例: `NOTE-001`）。接頭辞は、ファイルの名前（`note.md` なら NOTE）と同じにします。一度付けた ID は、文を直しても変えません。
-   [予定の仕様](spec/planned/)（`docs/spec/planned/`）に項目があるときは、その項目を移します（ID は変えません）。振る舞いを変えるときは、項目の文を直します（ID は変えません）。なくすときは、ID を [`docs/spec/retired.txt`](spec/retired.txt)（欠番の一覧）に移し、番号は使い回しません。
-2. **テストを書く。** 足した・直した項目の ID を付けたテストを書き、失敗することを確かめます。種類に「手動」があるときは、実機チェックリストに手順を足します。
-3. **実装する。** テストと `node scripts/check-spec-coverage.mjs` が通るまで直します。利用者に見える変更は、プルリクエストの本文の `## 利用者向けの変更` に書きます。
+   [予定の仕様](spec/planned/)（`docs/spec/planned/`）に項目があるときは、その項目を移します（ID は変えません）。振る舞いを変えるときは、項目の文を直します（ID は変えません）。なくすときは、ID を [`docs/spec/retired.txt`](spec/retired.txt)（欠番の一覧）に移し、番号は使い回しません。消した番号は、PR の本文の「変わった動き」の表にも書きます（`retired.txt` に移しても、表は要ります）。
+2. **テストを書く。** 足した・直した項目の ID を付けたテストを書き、失敗することを確かめます。種類に「手動」があるときは、実機チェックリストに手順を足し、「対応: 」の行に番号を書きます。
+3. **実装する。** テストと `node scripts/check-spec-coverage.mjs` が通るまで直します。変わった動きは、プルリクエストの本文の `## 変わった動き`（[書き方](#pr-の本文の変わった動き)）に書きます。利用者に見える変更は、本文の `## 利用者向けの変更` に書きます。
    `docs/guide.md` も更新します。
 
 不具合を直すときは、再現するテストに、当てはまる項目の ID を付けます。当てはまる項目がなければ、仕様一覧の漏れなので、項目を足します。
@@ -276,6 +547,16 @@ it("[NOTE-014] 確認してからノートを削除し、次のノートを選�
 - `node scripts/check-spec-coverage.mjs --strict` は、一覧を見逃しに使わず、残っている行をすべて不足として数えます。リリースのワークフローは `--strict` で検査するので、一覧に行が残っているとリリースできません（いまは空です）。
 - 〔実装待ち〕の印の付いた項目は、この一覧に載せます。項目のすぐ下の「実装待ち」の行に、いまの状態を書きます。実装とテストがそろったら、項目の〔実装待ち〕の印、項目の下の「実装待ち」の行、この一覧の行の 3 つを消します。
 
+### テストの無い文の一覧と、文の多い項目の一覧
+
+| 一覧 | 1 行の形 | 行を足せる場合 |
+| --- | --- | --- |
+| [untested.txt](spec/untested.txt) | `ID 種類`（種類は、テストの無い 単体・結合・E2E） | 今ある番号を分けて、分けた後の番号（文が減った元の番号を含む）にテストが無い場合（条件は「変更の前と後の比較」の節） |
+| [long-items.txt](spec/long-items.txt) | `ID 文の数` | なし |
+
+どちらの一覧も、減らすだけにします。
+`untested.txt` に載っている番号と種類は、`--strict` でもテストを求めません。
+
 ## E2E テスト
 
 実際のアプリを起動し、画面を操作して確かめるテストです（`e2e/specs/`）。アプリは E2E テスト用のビルド（cargo の feature `e2e`）を使います。このビルドでだけ、外部の API・音声・会議の検出・OS のダイアログなどを模擬のものに差し替えられます（差し替えの一覧は `crates/core/src/e2e/mod.rs` の先頭）。リリース用のビルドには含まれません。
@@ -289,7 +570,7 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 
 ほかに、Linux では WebKitWebDriver（Ubuntu のパッケージは `webkitgtk-webdriver`。24.04 までは `webkit2gtk-driver`）と `xvfb`、Windows では WebView2 と同じバージョンの `msedgedriver.exe`（PATH に置くか、環境変数 `KIROSCRIBE_E2E_NATIVE_DRIVER` で場所を指定）が要ります。失敗したテストのスクリーンショットとログは `e2e/artifacts/` に残ります。`cargo build` や `cargo test` のあとは、`target/debug/` のアプリが E2E テスト用でなくなっていることがあるので、`npm run build:e2e` をやり直してください。
 
-`npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオがあるので、Node.js は組み込みの SQLite（`node:sqlite`）を使える 22.13 以上が要ります。
+`npm run test:e2e` は、最初にアプリを 1 回起動して、WebDriver で操作できることを確かめます。できなければ、シナリオは動かさずに、原因を調べるための情報（道具のバージョン、プロセスの様子、ドライバーとアプリのログ）を標準エラーに出して終わります。データベースを直接書き換えるシナリオは、Node.js に組み込みの SQLite（`node:sqlite`）を使う。必要な Node.js の版は `package.json` の `engines` にあり、どの版でも `node:sqlite` をオプションなしで使える。
 
 ### テスト用のビルドだけの動き
 
@@ -297,9 +578,9 @@ cargo test -p kiroscribe --features e2e   # コマンドの層の結合テスト
 
 - E2E テスト用のビルド（cargo の feature `e2e`）では、実際の会議の検出の代わりに、作業フォルダの `meeting.txt` に書いた会議アプリ（googleMeet・slackHuddle・zoom・teams・discord）の会議中として扱う（ファイルがない・空なら会議中ではない）。`config.json` の `realMeetingDetection` が `true` のときは、`meeting.txt` を使わず、実際の検出を使う。配布するビルドには、この差し替えは入らない（SEC-012）。
 - E2E テスト用のビルド（cargo の feature `e2e`）では、Slack のログの場所を作業フォルダに差し替えられる（配布するビルドには入らない。SEC-012）。差し替え先のログは、作業フォルダの `slack-logs/webapp-console.log`。このログを読むのは実際の会議の検出なので、`config.json` の `realMeetingDetection` を `true` にする。`slack-logs/slack-running.txt` があるときは、その内容を `slack.exe` の起動時刻（UNIX ミリ秒。空なら 0）として使う。作業フォルダのログに `huddleState` が `STARTED` の行と参加の行を足すと録音が始まり、退出の行を足すと猶予のあとで止まる。参加と退出の行は MTG-050、猶予は MTG-008 にある。
-- E2E テスト用のビルド（cargo の feature `e2e`）では、作業フォルダの `config.json` の `updateEndpoint`（latest.json の URL。`http://` でもよい）と `updatePubkey`（公開鍵）で、更新の取得元と公開鍵を差し替えられる。`updateEndpoint` を書かなければ、取得元はどこにもつながらないアドレスになる（本物の配布元には接続しない）。公開鍵を書かなければ、製品の公開鍵のまま。作業フォルダは、環境変数 `KIROSCRIBE_E2E_DIR` がなければ、起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` で指定できる（インストーラが更新のあとにアプリを起動し直すとき、環境変数は引き継がれないことがあるため。引数は引き継がれる）。配布するビルドには、この差し替えは入らない（SEC-012）。
-- E2E テスト用のビルドでは、デバッグ用のログを、作業フォルダの `config.json` の `logIntakeUrl` で指定した手元の模擬サーバー（`127.0.0.1`・`localhost`・`[::1]`）にだけ送る。作業フォルダや送り先の指定が使えなければ送らない（SEC-015 の送り先の例外。送らないときに表示する文は SET-019）。
-- E2E テスト用のビルドは、作業フォルダの `config.json` の `registerAutostart` で求めたときだけ、TRY-009 の Windows の自動起動の登録と解除を行う（TRY-009 の「登録するのはリリース用のビルドだけ」の例外）。
+- E2E テスト用のビルド（cargo の feature `e2e`）では、作業フォルダの `config.json` の `updateEndpoint`（latest.json の URL。`http://` でもよい）と `updatePubkey`（公開鍵）で、更新の取得元と公開鍵を差し替えられる。`updateEndpoint` を書かなければ、取得元はどこにもつながらないアドレスになる（本物の配布元には接続しない）。公開鍵を書かなければ、製品の公開鍵のまま。作業フォルダは、環境変数 `KIROSCRIBE_E2E_DIR` がなければ、起動の引数 `--kiroscribe-e2e-dir=<作業フォルダ>` で指定できる（インストーラが更新のあとにアプリを起動し直すとき、環境変数は引き継がれないことがあるため。引数は引き継がれる）。配布するビルドには、この差し替えは入らない（SEC-012）。追加の署名の公開鍵は、`updateMldsa65Pubkey`（base64 の 1 行）で差し替えられる。書かなければ製品の公開鍵のまま。
+- E2E テスト用のビルドでは、デバッグ用のログを、作業フォルダの `config.json` の `logIntakeUrl` で指定した手元の模擬サーバー（`127.0.0.1`・`localhost`・`[::1]`）にだけ送る。作業フォルダや送り先の指定が使えなければ送らない（SEC-020 の送り先の例外。送らないときに表示する文は SET-019）。
+- E2E テスト用のビルドは、作業フォルダの `config.json` の `registerAutostart` で求めたときだけ、TRY-009 の Windows の自動起動の登録と解除を行う（TRY-018 の「登録するのはリリース用のビルドだけ」の例外）。
 
 ### 本物のブラウザの拡張機能（Linux）
 
@@ -430,138 +711,3 @@ Anthropic が交換を拒んだ理由は、Console の Workload identity の「H
 ### 画面と本体の取り決め
 
 コマンドの引数・戻り値やイベントの内容を変えたときは、見本（`src/test/ipc-contract.generated.ts`）を `KIROSCRIBE_UPDATE_IPC_CONTRACT=1 cargo test -p kiroscribe --features e2e ipc_contract` で書き直し、`npm run typecheck` が通るよう画面側の型を合わせます。
-
-## リリースの出し方
-
-リリースは `.github/workflows/release.yml` が作ります。署名付きのインストーラをビルドし、GitHub の Release に添付します。利用者のアプリは、その Release を見て更新に気づきます。
-
-1. **バージョンを上げる。** `package.json` の `version` と、`Cargo.toml` の `[workspace.package]` の `version` を同じ値にします。`src-tauri/tauri.conf.json` は `package.json` を参照しているので、書き換えません。lock ファイルも合わせます。拡張機能の中身を変えたときだけ、`browser-extension/manifest.json` の `version` を上げます。
-
-   ```bash
-   npm install --package-lock-only   # package-lock.json
-   cargo update --workspace          # Cargo.lock
-   node scripts/check-version.mjs    # そろっていればバージョンが表示される
-   ```
-
-   拡張機能の中身も変えたときは、同じ変更で署名し直します。
-   鍵の用意と順は「Zen の署名」です。
-   署名は CI では行いません。
-
-   ```bash
-   node scripts/sign-browser-extension.mjs
-   node scripts/check-browser-extension.mjs
-   ```
-
-   できた xpi を、版を上げたコミットに含めます。
-   含めないと、ソースと署名した xpi の検査が失敗します。
-
-2. **配布用のプルリクエストにリリースノートを書く。**
-   前の版の配布後にマージしたプルリクエストの `## 利用者向けの変更` を集めます。
-   配布するコミットを main に入れる最後の PR に、利用者向けの全文を書きます。
-   版を変更した後に別の PR を入れる場合は、その PR に全文を書きます。
-   見出しは `## リリースノート` とし、本文に 1 か所だけ置きます。
-   下線形式で「リリースノート」と書くと検査に失敗します。
-
-   文書直下の次の第 1・第 2 レベルの見出しで公開範囲が終わります。
-   下線形式の見出しも区切りになります。
-   リスト、引用、コードの中の見出しは区切りになりません。
-   後続の見出しがない場合は末尾まで公開されます。
-   公開しない課題番号や署名の前には、空行を挟んで行頭に `## 確認結果` などを置きます。
-
-   リストや引用、脚注の定義の直後では、HTML タグの前後に空行を入れてください。
-   タグの後に字下げして項目を続ける場合も同様です。
-   節内の表は前に空行を入れ、見出し行と区切り行の列数を合わせてください。
-
-   「## リリースノート」の節内には HTML コメントを書かないでください。
-   閉じ忘れの場合も、コメントを消すか、節の外に書いてください。
-   コードや HTML 属性値の中のコメント記号はそのまま公開されます。
-
-   節の前の HTML コメントや、節の前と節内のコードブロックは閉じてください。
-   閉じずに文書末尾まで続くと検査に失敗します。
-   リストや引用の終了時に閉じるコードブロックは検査に通ります。
-   節の後で始めたコードブロックやコメントの閉じ忘れは検査しません。
-
-   公開する文は、版を変更する PR の「リリースノートの確認」の Summary で確認します。
-   手元では `npm install` で依存関係をインストールします。
-   PR 番号を指定し、次のコマンドで同じ文を確認できます。
-
-   ```sh
-   gh pr view 123 --json body --jq .body | node scripts/release-notes.mjs --preview
-   ```
-
-3. **main に入れる。**
-   main 向けに版を変更する PR では、節の欠落、重複、空欄で検査が失敗します。
-   検査の成功と公開する文を確認してマージします。
-   配布には main のマージコミットを指定します。
-   配布の開始時に確認した本文が、GitHub のリリースと `latest.json` に使われます。
-   アプリの「リリースノート」には GitHub のリリース本文が表示されます。
-
-4. **公開の前に実機で確認する（該当するリリースだけ）。**
-   [実機チェックリスト](release-checklist.md)に沿って確認します。
-   「作り替え後の初回確認」は、作り替えのあと最初のリリースで行います。
-   初回確認には、CI（main ブランチ）が保存したインストーラを使います。
-   NG があれば、リリースを始める前に修正します。
-
-5. **リリースを始める。**
-   タグの push か手動実行を選びます。
-
-   タグを使う場合は、配布用 PR のマージコミットを指定します。
-   次の例では、PR 番号と版を配布対象に合わせて変更します。
-
-   ```sh
-   git fetch origin &&
-   commit=$(gh pr view 123 --json mergeCommit --jq .mergeCommit.oid) &&
-   git merge-base --is-ancestor "$commit" origin/main &&
-   git tag v0.3.0 "$commit" &&
-   git push origin refs/tags/v0.3.0
-   ```
-
-   手動の場合は、GitHub の **Actions → release → Run workflow** で main を選びます。
-   main の先頭が配布対象であることを確認し、版（例 `0.3.0`）を入力します。
-
-   本文の検査で止まったら、エラーに表示された PR 番号を確認します。
-   その PR に `## リリースノート` の節を追加し、全文を記入します。
-   重複や空欄も修正し、手元で内容を確認してから配布を再実行します。
-
-   タグの位置を誤った場合は、公開済みの版を変更せず、新しい版を使います。
-   未公開で配布が停止した場合に限り、誤ったタグを付け直せます。
-   `git rev-parse refs/tags/v0.3.0` で復元用の値を控えます。
-   `git ls-remote origin refs/tags/v0.3.0` の値と一致することを確認します。
-   共有先は `git push origin --delete refs/tags/v0.3.0` で対象のタグだけを削除します。
-   手元は `git tag -d v0.3.0` で削除し、正しいコミットに付け直して push します。
-   元に戻すときは、手元で `git tag v0.3.0 <控えた値>` を実行します。
-   タグの push で配布が始まるので、復元した誤ったタグは push しません。
-
-   バージョンの食い違い、リリースノートの取得失敗や記入漏れ、署名鍵の未設定、仕様とテストの対応の不足、テストの失敗（インストールと更新の通しのテストを含む）があると、Release を作らずに失敗します。公開したあとで不具合が見つかったときは、同じバージョンを差し替えずに、次のバージョンを出します。`0.3.0-beta.1` のようにハイフンの付くバージョンはプレリリースになり、利用者のアプリには配られません。
-
-   ハイフンの付く版は、拡張機能の版にはできません。
-   addons.mozilla.org が受け付ける版は、ドット区切りの整数が 1 個から 4 個までのものだけです。
-   各整数は、0 か、先頭が 0 でない 9 桁までです（MDN の version。確認日 2026-11-29）。
-   https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/version
-   `browser-extension/manifest.json` に `0.3.0-beta.1` と書くと、署名を受けられません。
-   プレリリースのとき、拡張機能の版をどうするかは、ここでは決めません。
-
-6. **配布のあと、実機で確かめる。** 配布したインストーラで、[実機チェックリスト](release-checklist.md)の「A. 配布のあとの確認」を行います。
-   録音の停止処理や Windows の終了処理を変更した場合は、「Windows のセッション終了時の録音保存」も行います。
-   「Discord の通話の途中のミュート」を行うかは、同じチェックリストのその節に従います。
-   NG があったときは、次の版で直し、自動更新で配ります。配った版の配布は続けます。インストール・アプリ内の更新・アンインストールは、CI のインストールと更新のテスト（installer-e2e）が確かめます。公開の直後の確認は、リリースのワークフローが行います。この 2 つは、チェックリストにはありません。
-
-7. **配布のあと、main を next へ戻す。** `git fetch origin` のあと、next から作業ブランチを作り、`origin/main` をマージしてプルリクエストを出します（例: `git switch --no-track -c main-into-next-<版> origin/next` のあと `git merge --no-ff origin/main`、`git push -u origin main-into-next-<版>`、`gh pr create --base next`）。手元の main は、この手順では更新しないため使いません。next へのプルリクエストは、マージコミットで入れます。GitHub では「Create a merge commit」を選びます。squash と rebase は使いません。main のコミットを next の祖先として残すためです。祖先でないと、次に next を main へ取り込むとき、`Cargo.toml` と `package.json` が衝突します。
-
-細かい動作は、ワークフローのファイルの中のコメントに書いてあります。
-
-## 更新用の署名鍵
-
-アプリ内の更新のファイルは、Tauri の updater の鍵で署名します。インストール済みのアプリは、自分に埋め込まれた公開鍵で確かめられた更新だけを受け付けます。Windows のコード署名とは別のものです。
-
-| もの | 置き場所 |
-| --- | --- |
-| 公開鍵 | `src-tauri/tauri.conf.json` の `plugins.updater.pubkey` |
-| 秘密鍵 | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY` |
-| 秘密鍵のパスワード（付けた場合だけ） | GitHub の Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
-
-**秘密鍵は、Secret とは別の安全な場所にも保管してください。** GitHub の Secret は、登録したあとで中身を読み出せません。秘密鍵をなくすと、既存の利用者にアプリ内の更新を届けられなくなります。秘密鍵はリポジトリにコミットしないでください。
-
-## リリースを承認制にする
-
-release.yml のジョブは、Environment「`release`」で動きます。**Settings → Environments → release** の **Required reviewers** に自分を入れると、Actions の画面で承認するまでビルドも公開も始まりません。

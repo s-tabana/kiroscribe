@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(db.list_breaks(&note.id).unwrap(), vec![second, third]);
     }
 
-    // [TRN-023]
+    // [TRN-031]
     #[test]
     fn a_break_without_any_utterance_after_it_is_removed() {
         let db = Database::open_in_memory().unwrap();
@@ -340,7 +340,7 @@ mod tests {
         );
     }
 
-    // [TRN-023][NOTE-015]
+    // [TRN-032][NOTE-015]
     #[test]
     fn breaks_are_deleted_with_note() {
         let db = Database::open_in_memory().unwrap();

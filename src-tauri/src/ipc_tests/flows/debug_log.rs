@@ -19,7 +19,7 @@ const QUESTION: &str = "決まったことを教えてください（質問の�
 
 /// 録音の開始・一時停止・再開・停止、文字起こしと AI の処理の成否と時間を書く。
 /// API キー、メモ・文字起こし・議事録・チャットの本文は書かない。
-// [LOG-006][LOG-007][LOG-009][SEC-002]
+// [LOG-006][LOG-007][LOG-009][LOG-057][SEC-002]
 #[test]
 fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     let h = Harness::new();
@@ -112,6 +112,52 @@ fn recording_transcription_and_ai_are_logged_without_secrets_or_text() {
     }
 }
 
+/// 提出する zip には、録音・メモ・文字起こし・議事録・AI チャットの内容と API キーを入れない。
+// [SEC-025]
+#[test]
+fn the_submitted_zip_has_no_recording_note_or_ai_content() {
+    let h = Harness::new();
+    let note = h.note("週次定例", USER_NOTES);
+    h.record_until_transcribed(&note);
+    h.ok("stop_recording", json!({}));
+    h.ok("enhance_note", json!({ "noteId": note }));
+    h.ok(
+        "send_chat_message",
+        json!({ "noteId": note, "content": QUESTION }),
+    );
+    assert_eq!(h.debug_log_events("ai.finished").len(), 2);
+
+    h.ok("submit_debug_logs", json!({ "requestId": "contents" }));
+    let body = h.requests("/logs/v1/logs/kiroscribe").pop().unwrap().body;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+    let mut logs = String::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let name = file.name().unwrap().to_string();
+        // 音声は文字列として読めないので、録音が入っていればここで失敗する
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        for (label, content) in [
+            ("OpenAI の API キー", OPENAI_KEY),
+            ("Anthropic の API キー", ANTHROPIC_KEY),
+            ("文字起こし", TRANSCRIPT),
+            ("メモ", USER_NOTES),
+            ("AI チャットの質問", QUESTION),
+            ("議事録と AI チャットの答え", "リリースは 12/5"),
+        ] {
+            assert!(!text.contains(content), "{name} に{label}が入っている");
+        }
+        if name.starts_with("logs/") {
+            logs.push_str(&text);
+        }
+    }
+    // 録音と AI の処理の記録は入っている
+    for event in ["recording.stopped", "ai.finished"] {
+        assert!(logs.contains(event), "{event} の行がない");
+    }
+}
+
 const MIN: i64 = 60_000;
 
 fn check_at(h: &Harness, now: i64) {
@@ -138,7 +184,7 @@ fn expect_stop(h: &Harness, reason: &str, note: &str, auto: Option<&str>, seen: 
 }
 
 /// 入口ごとに `recording.stopping` の理由が違い、提出する zip にも残る。会話の本文は入れない。
-// [LOG-006][LOG-009][SEC-015]
+// [LOG-006][LOG-009][LOG-047][LOG-055][LOG-073][REC-028][REC-040]
 #[test]
 fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     let h = Harness::new();
@@ -207,6 +253,22 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
     check_at(&h, start + 63 * MIN);
     expect_stop(&h, "checkUnanswered", &unanswered, None, &mut seen);
 
+    // 確かめた結果と、確認への答えも書く
+    let actions: Vec<String> = h
+        .debug_log_events("recording.check")
+        .iter()
+        .map(|line| line["fields"]["action"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        actions.iter().any(|action| action.starts_with("ask"))
+            && actions.iter().any(|action| action.starts_with("stop")),
+        "{actions:?}"
+    );
+    let answers = h.debug_log_events("recording.check.answered");
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["fields"]["noteId"], answered.as_str());
+    assert_eq!(answers[0]["fields"]["keep"], false);
+
     *h.fixture.api.transcription_status.lock().unwrap() = Some(401);
     let rejected = h.note("キーの誤り", "");
     h.ok("start_recording", json!({ "noteId": rejected }));
@@ -269,7 +331,7 @@ fn recording_stopping_records_why_it_stopped_and_the_submitted_zip_keeps_it() {
 }
 
 /// 「詳しい記録」がオンの間は、文字起こしの 1 回ごとの成否と時間も書く（文字起こしの本文は書かない）。
-// [LOG-010][LOG-007][LOG-009]
+// [LOG-010][LOG-009]
 #[test]
 fn verbose_logging_adds_each_transcription() {
     let h = Harness::new();
@@ -308,7 +370,7 @@ fn verbose_logging_adds_each_transcription() {
 }
 
 /// 文字起こしに失敗したら、理由と時間を書く（キーは書かない）。
-// [LOG-007][LOG-009]
+// [LOG-009][LOG-056][LOG-085]
 #[test]
 fn a_failed_transcription_is_logged_with_the_reason() {
     let h = Harness::new();
@@ -334,7 +396,7 @@ fn a_failed_transcription_is_logged_with_the_reason() {
 }
 
 /// 会議の開始・終了と、自動で録音を始めなかった理由を書く。
-// [LOG-005]
+// [LOG-044][LOG-047]
 #[test]
 fn meeting_events_and_why_recording_did_not_start_are_logged() {
     let h = Harness::without_keys();
@@ -372,7 +434,7 @@ fn meeting_events_and_why_recording_did_not_start_are_logged() {
 }
 
 /// 更新の確認の結果（見つけた版、または失敗の理由）を書く。
-// [LOG-004]
+// [LOG-004][LOG-020]
 #[test]
 fn update_checks_are_logged() {
     let h = Harness::new();
@@ -380,7 +442,10 @@ fn update_checks_are_logged() {
     let checked = h.debug_log_events("update.checked");
     assert_eq!(checked.len(), 1);
     assert_eq!(checked[0]["fields"]["available"], "99.0.0");
-    assert!(checked[0]["fields"]["current"].as_str().is_some());
+    assert_eq!(
+        checked[0]["fields"]["current"],
+        h.app.package_info().version.to_string().as_str()
+    );
     drop(h);
 
     let h = Harness::with_endpoint("/update-none/latest.json");
@@ -403,7 +468,7 @@ fn update_checks_are_logged() {
 }
 
 /// 画面の出来事は、許可リストで検証した定義済みの出来事と欄だけを書く。自由記述の文や未知の欄は除外する。
-// [LOG-008][LOG-009]
+// [LOG-008][LOG-009][LOG-059][LOG-060]
 #[test]
 fn ui_events_are_logged_with_their_source() {
     let h = Harness::new();
@@ -462,7 +527,7 @@ fn ui_events_are_logged_with_their_source() {
 }
 
 /// 書き出した zip には、ログ・会議の検出の記録・環境の情報が入り、API キーと本文は入らない。
-// [LOG-011][MTG-059][SEC-002][LOG-009]
+// [LOG-011][LOG-069][MTG-059][SEC-002][LOG-009]
 #[test]
 fn the_saved_bundle_has_logs_record_and_environment_but_no_secrets() {
     let h = Harness::new();
@@ -575,7 +640,7 @@ fn assert_ended_today(line: &Value, until: i64) {
 
 /// 期限内に起動し直したら「詳しい記録」を続け、動いている間に期限が過ぎたら、オフに戻したことを 1 回だけ書き、
 /// 保存した期限を消す。そのあと起動し直しても、もう一度は書かない。
-// [LOG-010]
+// [LOG-068]
 #[test]
 fn verbose_logging_that_expires_while_running_is_ended_once() {
     let h = Harness::new();
@@ -621,7 +686,7 @@ fn verbose_logging_that_expires_while_running_is_ended_once() {
 
 /// アプリを止めている間に期限が過ぎたら、起動したときにオフに戻したことをその日のログに 1 回だけ書き、
 /// 保存した期限を消す。もう一度起動し直しても、書き直さない。
-// [LOG-010]
+// [LOG-068]
 #[test]
 fn verbose_logging_that_expired_while_stopped_is_ended_once_at_the_next_start() {
     let h = Harness::new();
@@ -682,7 +747,7 @@ fn an_invalid_ui_event_name_keeps_the_ui_prefix() {
 
 /// 手動の更新の失敗は、段階（ダウンロード・インストール）ごとに、構造化された分類と原因を書く。
 /// 録音中で見送ったときは、固定の理由を書く。
-// [LOG-004][LOG-009]
+// [LOG-019][LOG-020][LOG-022]
 #[test]
 fn manual_update_failures_are_logged_by_stage() {
     let h = Harness::new();
@@ -760,7 +825,7 @@ fn manual_update_failures_are_logged_by_stage() {
 
 /// 更新プラグインの `Error::Io`（`tempfile::PathError` の `{:?}` パスを含む場合）と `PreviousAppNotRestored` は、
 /// ログにパスを一切出さず、分類・IO 種類・OS エラー番号だけを書く。
-// [LOG-004][LOG-009]
+// [LOG-020][LOG-060]
 #[test]
 fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
     let h = Harness::new();
@@ -781,7 +846,7 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
         h.app.handle(),
         crate::update::UpdateFailureStage::Install,
         Some(true),
-        &updater_io,
+        &updater_io.into(),
     );
 
     let restore_err = tauri_plugin_updater::Error::PreviousAppNotRestored(
@@ -791,7 +856,7 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
         h.app.handle(),
         crate::update::UpdateFailureStage::Install,
         Some(false),
-        &restore_err,
+        &restore_err.into(),
     );
 
     let failed = h.debug_log_events("update.install_failed");
@@ -815,7 +880,7 @@ fn updater_io_and_path_errors_never_leak_local_paths_into_logs() {
 }
 
 /// ノート ID にパスや利用者名を渡してコマンドを呼んでも、ログには `"invalid"` と構造化分類だけが残る。
-// [LOG-006][LOG-008][LOG-009]
+// [LOG-006][LOG-053][LOG-055][LOG-059][LOG-060][LOG-008]
 #[test]
 fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
     let h = Harness::new();
@@ -871,7 +936,7 @@ fn note_id_and_ipc_inputs_with_paths_never_leak_into_logs() {
 
 /// 保存と提出の ZIP 出力は、新旧混在・部分マスク済み・0.4.3 の題・不完全な JSON・未知欄・値上限付近の行を
 /// 原本を変えずに検証・抽出し、画面と ZIP の説明文が旧版の自由記述省略を一致して案内する。
-// [LOG-009][LOG-011][SEC-015]
+// [LOG-060][LOG-071][LOG-073][SEC-024]
 #[test]
 fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutating_originals() {
     let h = Harness::new();
@@ -956,17 +1021,17 @@ fn saved_and_submitted_bundles_sanitize_mixed_legacy_and_v2_logs_without_mutatin
         );
     }
 
-    // 画面（SettingsDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
+    // 画面（LogSubmitDialog.tsx）と ZIP の README.txt が同じ旧版説明文を持つこと
     let settings_tsx = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("src/components/SettingsDialog.tsx"),
+            .join("src/components/LogSubmitDialog.tsx"),
     )
     .unwrap();
     assert!(
         settings_tsx.contains("旧版で記録されたログの行については、検証できた項目だけを取り出し、自由記述のエラー本文や題の欄は ZIP に含めません。"),
-        "SettingsDialog.tsx と README.txt の旧版ログ説明が食い違っています"
+        "LogSubmitDialog.tsx と README.txt の旧版ログ説明が食い違っています"
     );
 }
 
@@ -1003,7 +1068,7 @@ fn known_ui_commands_matches_registered_tauri_commands() {
 
 /// 外部 API のエラー応答にローカルパスや API キー断片が含まれていても、
 /// ログにはサービス名・分類・HTTP ステータスだけを残し、応答本文を残さない。
-// [LOG-007][LOG-009][SEC-014]
+// [LOG-009][LOG-057][LOG-060][LOG-085][SEC-019]
 #[test]
 fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
     let h = Harness::new();
@@ -1044,7 +1109,7 @@ fn api_error_responses_with_paths_and_secrets_never_enter_debug_logs() {
 }
 
 /// Windows のセッション終了通知を記録し、取り消し時はフラグを戻し、終了時は reason="sessionEnding" で終了を記録する。
-// [LOG-003][LOG-013]
+// [LOG-003][LOG-013][LOG-080]
 #[test]
 fn session_ending_events_and_exit_reason_are_logged() {
     use kiroscribe_core::debug_log::{ExitReason, SessionEndFlags, SessionEndPhase};
@@ -1094,7 +1159,7 @@ fn session_ending_events_and_exit_reason_are_logged() {
 
 /// 隠しウィンドウとメインウィンドウのどちらへ先に WM_ENDSESSION が届いても、
 /// app.exit より前に app.session_ending(ending) を重複なく 1 回記録し、終了理由が sessionEnding になることを確かめる。
-// [LOG-003][LOG-013]
+// [LOG-003][LOG-080]
 #[test]
 fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
     use kiroscribe_core::debug_log::{SessionEndFlags, SessionEndPhase};
@@ -1207,7 +1272,7 @@ fn session_ending_records_ending_once_before_exit_for_both_window_orders() {
 
 /// 前回起動が終了記録なしで途絶えていた場合、次回起動で app.previous_exit_missing を書き、
 /// 正常終了や更新失敗からの復元とも矛盾しないことを確かめる。
-// [LOG-013]
+// [LOG-013][LOG-082][LOG-084]
 #[test]
 fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
     use kiroscribe_core::debug_log::{AiTaskKind, ExitReason, LogEvent, SafeNoteId};
@@ -1276,6 +1341,19 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
     assert_eq!(missing[0]["fields"]["hadSessionEnding"], false);
     assert_eq!(missing[0]["fields"]["versionChanged"], true);
 
+    // 起動・終了の状態はデータベースに持ち、ZIP には入れない
+    let stored = h.settings_value(crate::lifecycle::RUN_STATE_KEY).unwrap();
+    assert!(stored.contains("startedAtMs"), "{stored}");
+    let out = h.fixture.dir.join("run-state-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    for i in 0..zip.len() {
+        let mut bytes = Vec::new();
+        zip.by_index(i).unwrap().read_to_end(&mut bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("startedAtMs"));
+    }
+
     // 更新インストール前の正常終了マーク後、失敗したら実行中状態へ戻す
     crate::lifecycle::mark_clean_exit_for_app(h.app.handle(), ExitReason::Update);
     assert!(
@@ -1308,7 +1386,7 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
 }
 
 /// パニックフックが、パニックメッセージやパスを含めず、アプリ内ソース位置・スレッド区分・進行中処理だけをログに書く。
-// [LOG-009][LOG-013]
+// [LOG-013][LOG-081]
 #[test]
 fn panic_hook_records_app_location_and_active_work_without_message() {
     use kiroscribe_core::debug_log::ActiveWorkKind;
@@ -1358,7 +1436,7 @@ fn panic_hook_records_app_location_and_active_work_without_message() {
 
 /// 文字起こしの再試行（503 後の回復）・上限到達による最終失敗・401（再試行なし）が、
 /// デバッグ用のログと終了時の統計・ZIP 出力で区別でき、秘密や本文を含めないことを確かめる。
-// [LOG-007][LOG-009][LOG-011][TRN-013][TRN-014]
+// [LOG-007][LOG-009][LOG-056][LOG-073][TRN-013][TRN-014]
 #[test]
 fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_logs() {
     // 1. 503 を 1 回返した後に成功する（「詳しい記録」がオフでも回復を追える）
@@ -1539,7 +1617,7 @@ fn transcription_retry_recovery_exhaustion_and_auth_error_are_distinguished_in_l
 
 /// OpenAI の文字起こしモデルの移行書き込みに失敗したとき、読み込みを続けつつ
 /// エラー分類だけをデバッグ用のログ（settings.migration_failed）に記録し、保存値の中身は書かない。
-// [SET-008][LOG-003][LOG-009]
+// [SET-028][LOG-018]
 #[test]
 fn settings_migration_write_failure_is_logged_without_stored_values() {
     let h = Harness::new();
@@ -1591,7 +1669,7 @@ fn settings_migration_write_failure_is_logged_without_stored_values() {
 }
 
 /// マイクの一覧の取得に失敗したとき、cpal のエラーの種類・操作・OS の番号を recording.devices_failed に記録し、自由記述は残さない。
-// [LOG-006][LOG-009]
+// [LOG-053][LOG-059]
 #[test]
 fn list_audio_devices_failure_records_audio_diagnostic_fields() {
     use kiroscribe_core::error::{AudioErrorKind, AudioOp, CoreError};
@@ -1621,7 +1699,7 @@ fn list_audio_devices_failure_records_audio_diagnostic_fields() {
     assert!(!text.contains("sample"), "{text}");
 }
 
-// [LOG-010]
+// [LOG-068]
 #[test]
 fn normal_exit_refreshes_the_active_verbose_deadline() {
     let h = Harness::new();

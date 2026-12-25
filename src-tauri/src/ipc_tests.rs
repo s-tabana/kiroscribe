@@ -10,6 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
 
 use kiroscribe_core::secrets::MemorySecretStore;
 use kiroscribe_core::transcript::Speaker;
@@ -26,7 +29,7 @@ use crate::ai::AiState;
 use crate::background::{BackgroundState, MAIN_LABEL};
 use crate::recording::RecorderState;
 use crate::state::AppState;
-use crate::update::UpdateState;
+use crate::update::{UpdateState, UpdateTrust};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -432,27 +435,37 @@ fn mock_app(update_endpoint: &str) -> (tauri::App<MockRuntime>, WebviewWindow<Mo
     mock_app_with_index_dir(update_endpoint, &index_root().join(uuid_like()))
 }
 
+/// 追加の署名の試験用の鍵。テストのプロセスごとに作り、残さない。
+fn mldsa65_key() -> &'static PqdsaKeyPair {
+    static KEY: OnceLock<PqdsaKeyPair> = OnceLock::new();
+    KEY.get_or_init(|| PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).expect("試験用の鍵を作れません"))
+}
+
 fn mock_app_with_index_dir(
     update_endpoint: &str,
     index_dir: &Path,
 ) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    // 模擬サーバーは http なので、https でない配布元も許す
+    let updater = json!({
+        "pubkey": TEST_UPDATE_PUBKEY,
+        "endpoints": [update_endpoint],
+        "dangerousInsecureTransportProtocol": true,
+    });
+    mock_app_with_updater_config(updater, index_dir)
+}
+
+/// 更新のプラグインの設定を指定して作る。
+fn mock_app_with_updater_config(
+    updater_config: Value,
+    index_dir: &Path,
+) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
     let mut context = mock_context(noop_assets());
-    context.config_mut().plugins.0.insert(
-        "updater".into(),
-        json!({
-            "pubkey": TEST_UPDATE_PUBKEY,
-            "endpoints": [update_endpoint],
-            "dangerousInsecureTransportProtocol": true,
-        }),
-    );
-    // 模擬サーバーで、更新の確認とダウンロードもアプリの要求として数える。
-    let updater = tauri_plugin_updater::Builder::new()
-        .header(
-            "user-agent",
-            concat!("Kiroscribe/", env!("CARGO_PKG_VERSION")),
-        )
-        .expect("更新テスト用の User-Agent が不正です");
-    let builder = mock_builder().plugin(updater.build());
+    context
+        .config_mut()
+        .plugins
+        .0
+        .insert("updater".into(), updater_config);
+    let builder = mock_builder().plugin(tauri_plugin_updater::Builder::new().build());
     let app = crate::register_commands(builder)
         .build(context)
         .expect("模擬のアプリを作れません");
@@ -462,6 +475,10 @@ fn mock_app_with_index_dir(
     app.manage(crate::lifecycle::LifecycleState::default());
     app.manage(crate::meeting_watch::MeetingState::default());
     app.manage(UpdateState::new(false, None));
+    app.manage(UpdateTrust::with_public_keys(vec![mldsa65_key()
+        .public_key()
+        .as_ref()
+        .to_vec()]));
     app.manage(
         kiroscribe_core::debug_log::DebugLog::open_with_clock(debug_log_dir(), log_time)
             .expect("デバッグ用のログを用意できません"),
@@ -613,7 +630,7 @@ fn every_frontend_command_reaches_a_handler() {
     assert!(unknown.to_string().contains("not found"), "{unknown}");
 }
 
-// [IDX-001]
+// [IDX-038][IDX-052]
 #[cfg(all(windows, feature = "e2e"))]
 #[test]
 fn reselecting_a_case_renamed_search_folder_keeps_the_index() {
@@ -759,7 +776,7 @@ fn search_notes_command_covers_body_minutes_and_transcript() {
 
 /// 過去のノートの索引は、相棒と「Kiroscribe の過去のノート」の両方がオンで保存したときに作り、
 /// ノートを保存するたびに更新し、ノートを削除したら消す。
-// [IDX-017][NOTE-015]
+// [IDX-017][IDX-122][IDX-123][NOTE-015][IDX-121][IDX-102]
 #[test]
 fn past_notes_are_indexed_while_both_settings_are_on() {
     #[cfg(feature = "e2e")]
@@ -815,8 +832,18 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
     settings["companionNotes"] = json!(false);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
     assert!(search("交通費").is_empty());
+    // オフのあいだは、「索引を作り直す」でもノートを入れ直さない
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
+    assert!(!app
+        .state::<crate::companion::CompanionState>()
+        .indexer
+        .notes_enabled());
     settings["companionNotes"] = json!(true);
     invoke(&window, "save_settings", json!({ "settings": settings })).unwrap();
+    wait_for("交通費", vec![id.clone()]);
+
+    // 両方がオンなら、「索引を作り直す」でノートを入れ直す
+    invoke(&window, "rebuild_search_index", json!({})).unwrap();
     wait_for("交通費", vec![id.clone()]);
 
     // ノートを削除したら消す
@@ -827,7 +854,7 @@ fn past_notes_are_indexed_while_both_settings_are_on() {
 /// 録音を始めたノートは、すぐに検索から外す（索引にある前の中身も出さない）。止め終えたら、止めたノートを入れ直す。
 /// 止めた直後に別のノートの録音が始まり、A を止める処理の知らせ（録音なし）が B の開始のあとに届いても、
 /// B を検索に戻さない（索引の状態は、録音の開始と、止めたノートを指定した完了の処理だけで変える）。
-// [IDX-016][IDX-017]
+// [IDX-016][IDX-123]
 #[test]
 fn recording_notes_are_hidden_and_reindexed_when_stopped() {
     #[cfg(feature = "e2e")]

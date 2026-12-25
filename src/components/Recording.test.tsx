@@ -26,7 +26,7 @@ function currentNoteId(backend: MemoryBackend) {
 }
 
 describe("録音", () => {
-  it.each([true, false])("[REC-016] 初回取得より先に一時停止の通知が届いた場合だけ通知を優先する（%s）", async (pause) => {
+  it.each([true, false])("[REC-033] 初回取得より先に一時停止の通知が届いた場合だけ通知を優先する（%s）", async (pause) => {
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
     const recording = await backend.startRecording(await currentNoteId(backend));
@@ -40,7 +40,7 @@ describe("録音", () => {
     expect(screen.getByRole("timer")).toHaveTextContent(pause ? "一時停止中" : "録音中");
   });
 
-  it("[REC-013] 録音の起点を補正した通知の後に別のノートを開いても録音時間を保つ", async () => {
+  it("[REC-031] 録音の起点を補正した通知の後に別のノートを開いても録音時間を保つ", async () => {
     const backend = createMemoryBackend({ seed: true });
     const [note, other] = await backend.listNotes();
     let notify!: Parameters<typeof backend.onRecordingStatus>[0];
@@ -63,7 +63,7 @@ describe("録音", () => {
     }
   });
 
-  it("[REC-001][REC-009][REC-014][TRN-016][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
+  it("[REC-001][REC-009][REC-014][TRN-029][TRN-021][NOTE-006] 録音を開始すると文字起こしが表示され、停止できる", async () => {
     const user = userEvent.setup();
     const backend = await setup();
     const noteId = await currentNoteId(backend);
@@ -110,7 +110,7 @@ describe("録音", () => {
     expect(await screen.findByRole("dialog", { name: "設定" })).toBeInTheDocument();
   });
 
-  it("[ERR-010][REC-021] 録音中に起きたエラーを知らせる", async () => {
+  it("[ERR-010] 録音中に起きたエラーを知らせる", async () => {
     const user = userEvent.setup();
     const backend = await setup();
     const noteId = await currentNoteId(backend);
@@ -129,7 +129,7 @@ describe("録音", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("録音中のノートは削除できません");
   });
 
-  it("[REC-013] 別のノートを開くと、録音中のノートへ戻る案内が出る", async () => {
+  it("[REC-013][REC-031] 別のノートを開くと、録音中のノートへ戻る案内が出る", async () => {
     const user = userEvent.setup();
     await setup();
     await user.click(screen.getByRole("button", { name: "録音を開始" }));
@@ -169,7 +169,38 @@ describe("表示用の補助関数", () => {
     expect(groups.map((g) => g.map((s) => s.id))).toEqual([[1, 2], [3], [4]]);
   });
 
-  it("[REC-012] 入力レベルを 0〜5 本に変換する", () => {
+  it("[REC-012] 録音中は、音源ごとに入力の大きさを 5 段階のバーで表示する", async () => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({ seed: true });
+    await backend.setApiKey("openai", "sk-test");
+    const levels: ((event: { speaker: "me" | "them"; level: number }) => void)[] = [];
+    vi.spyOn(backend, "onLevel").mockImplementation((listener) => {
+      levels.push(listener);
+      return () => undefined;
+    });
+    render(
+      <BackendContext.Provider value={backend}>
+        <App />
+      </BackendContext.Provider>,
+    );
+    await screen.findByDisplayValue("プロダクト定例");
+    expect(screen.queryByTitle("自分の入力レベル")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "録音を開始" }));
+    await screen.findByRole("timer");
+    const bars = (title: string) => {
+      const all = Array.from(screen.getByTitle(title).querySelectorAll(".level-bars i"));
+      return `${all.filter((bar) => bar.classList.contains("on")).length}/${all.length}`;
+    };
+    expect([bars("自分の入力レベル"), bars("相手の入力レベル")]).toEqual(["0/5", "0/5"]);
+
+    act(() => levels.forEach((listener) => listener({ speaker: "me", level: 0.05 })));
+    expect([bars("自分の入力レベル"), bars("相手の入力レベル")]).toEqual(["3/5", "0/5"]);
+    act(() => levels.forEach((listener) => listener({ speaker: "them", level: 0.3 })));
+    expect([bars("自分の入力レベル"), bars("相手の入力レベル")]).toEqual(["3/5", "5/5"]);
+  });
+
+  it("[REC-029] 入力レベルを 0〜5 本に変換する", () => {
     expect(levelToBars(0)).toBe(0);
     expect(levelToBars(0.001)).toBe(0);
     expect(levelToBars(0.01)).toBe(1); // -40dB
@@ -278,7 +309,7 @@ describe("録音: 文字起こしのパネル", () => {
     expect(screen.queryByText("相手の声は取り込んでいません（マイクのみ）")).not.toBeInTheDocument();
   });
 
-  it("[TRN-016] 同じ発話が二重に届いても、1 回だけ表示する", async () => {
+  it("[TRN-029] 同じ発話が二重に届いても、1 回だけ表示する", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
@@ -368,7 +399,7 @@ describe("録音: 議事録のあるノートでの再開", () => {
     expect((await backend.listTranscriptBreaks(noteId)).map((b) => b.round)).toEqual([2]);
   });
 
-  it("[REC-027] 「新しいノートで録音」を選ぶと、新しいノートを作って開き、そこで録音する", async () => {
+  it("[REC-047] 「新しいノートで録音」を選ぶと、新しいノートを作って開き、そこで録音する", async () => {
     const user = userEvent.setup();
     const { backend, noteId } = await setupWithMinutes();
     const before = (await backend.listNotes()).length;
@@ -387,7 +418,7 @@ describe("録音: 議事録のあるノートでの再開", () => {
     expect(await backend.listSegments(noteId)).toHaveLength(1);
   });
 
-  it("[REC-027] 取り消す・閉じると、録音を始めない", async () => {
+  it("[REC-048] 取り消す・閉じると、録音を始めない", async () => {
     const user = userEvent.setup();
     const { backend, noteId } = await setupWithMinutes();
 
@@ -403,6 +434,22 @@ describe("録音: 議事録のあるノートでの再開", () => {
     expect(await backend.listTranscriptBreaks(noteId)).toEqual([]);
     expect((await backend.listNotes()).length).toBe(3);
     expect(screen.getByRole("button", { name: "録音を再開" })).toBeEnabled();
+  });
+
+  it("[REC-048] 確認のダイアログの外を押すと閉じ、録音を始めない", async () => {
+    const user = userEvent.setup();
+    const { backend, noteId } = await setupWithMinutes();
+
+    await user.click(screen.getByRole("button", { name: "録音を再開" }));
+    const dialog = screen.getByRole("dialog", { name: "録音の再開" });
+    await user.click(within(dialog).getByText(/同じ会議の続きとして録音しますか/));
+    expect(dialog).toBeInTheDocument();
+    await user.click(dialog.parentElement!);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    expect((await backend.getRecordingStatus()).state).toBe("idle");
+    expect(await backend.listTranscriptBreaks(noteId)).toEqual([]);
+    expect((await backend.listNotes()).length).toBe(3);
   });
 });
 

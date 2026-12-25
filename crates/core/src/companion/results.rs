@@ -296,7 +296,7 @@ mod tests {
         );
     }
 
-    // [CMP-033][CMP-043]
+    // [CMP-033][CMP-079]
     #[test]
     fn a_page_title_in_the_memo_has_the_form_sent_to_the_ai() {
         let dir = tempfile::tempdir().unwrap();

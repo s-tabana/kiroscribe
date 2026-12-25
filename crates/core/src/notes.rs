@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(db.list_notes().unwrap()[0].updated_at, minutes.updated_at);
     }
 
-    // [NOTE-004][NOTE-007]
+    // [NOTE-004][NOTE-021]
     #[test]
     fn list_notes_newest_first_with_preview() {
         let db = db();
@@ -404,7 +404,7 @@ mod tests {
         ));
     }
 
-    // [NOTE-007]
+    // [NOTE-021]
     #[test]
     fn preview_truncates_long_lines() {
         let long = "あ".repeat(100);

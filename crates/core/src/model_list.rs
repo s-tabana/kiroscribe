@@ -674,6 +674,7 @@ mod tests {
         models.iter().map(|m| m.id.as_str()).collect()
     }
 
+    // [SET-060]
     #[tokio::test]
     async fn anthropic_list_follows_after_id_until_has_more_is_false() {
         let server = MockServer::start().await;
@@ -734,6 +735,7 @@ mod tests {
         assert_eq!(models[1].line.as_deref(), Some("newline"));
     }
 
+    // [SET-069][SET-070]
     #[tokio::test]
     async fn anthropic_list_keeps_null_fields_and_drops_retired_models() {
         let server = MockServer::start().await;
@@ -758,6 +760,17 @@ mod tests {
         assert_eq!(models[1].retires_on.as_deref(), Some("2026-01-05"));
     }
 
+    // [SET-063][SET-064]
+    #[test]
+    fn list_limits_have_their_product_values() {
+        assert_eq!(LIST_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(MAX_PAGES, 20);
+        assert_eq!(MAX_MODELS, 2_000);
+        assert_eq!(MAX_RESPONSE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_ID_CHARS, 200);
+    }
+
+    // [SET-063]
     #[tokio::test]
     async fn an_endless_list_stops_at_the_page_limit() {
         let server = MockServer::start().await;
@@ -783,6 +796,7 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), MAX_PAGES);
     }
 
+    // [SET-060]
     #[tokio::test]
     async fn the_list_ends_when_has_more_is_false_even_with_a_last_id() {
         let server = MockServer::start().await;
@@ -800,6 +814,7 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
+    // [SET-060][SET-069]
     #[tokio::test]
     async fn openai_compatible_list_is_sorted_by_created_and_follows_after() {
         let server = MockServer::start().await;
@@ -837,6 +852,7 @@ mod tests {
         assert_eq!(models[1].retires_on.as_deref(), Some("2027-02-26"));
     }
 
+    // [SET-060]
     #[tokio::test]
     async fn openrouter_list_asks_for_transcription_models_and_reads_expiration_date() {
         let server = MockServer::start().await;
@@ -860,6 +876,7 @@ mod tests {
         assert_eq!(models[1].retires_on.as_deref(), Some("2027-01-31"));
     }
 
+    // [SET-063][SET-064]
     #[tokio::test]
     async fn unusable_ids_and_oversized_lists_are_cut() {
         let server = MockServer::start().await;
@@ -881,6 +898,7 @@ mod tests {
         assert!(!serde_json::to_string(&models).unwrap().contains(KEY));
     }
 
+    // [SET-063]
     #[tokio::test]
     async fn an_oversized_response_is_rejected() {
         let server = MockServer::start().await;
@@ -895,6 +913,7 @@ mod tests {
         assert!(err.to_string().contains("大きすぎ"), "{err}");
     }
 
+    // [SET-068]
     #[tokio::test]
     async fn errors_explain_the_failure_without_the_key() {
         for (status, body, expected) in [
@@ -953,6 +972,7 @@ mod tests {
         }
     }
 
+    // [SET-063]
     #[tokio::test]
     async fn a_slow_list_times_out() {
         let server = MockServer::start().await;
@@ -972,7 +992,7 @@ mod tests {
         assert!(err.to_string().contains("タイムアウト"), "{err}");
     }
 
-    // [SEC-004]
+    // [SEC-004][SET-062]
     #[tokio::test]
     async fn a_redirect_is_not_followed_and_the_key_stays_at_the_saved_url() {
         let other = MockServer::start().await;
@@ -992,6 +1012,7 @@ mod tests {
         assert!(other.received_requests().await.unwrap().is_empty());
     }
 
+    // [SET-060]
     #[test]
     fn targets_use_the_transcription_base_urls() {
         assert_eq!(
@@ -1013,6 +1034,7 @@ mod tests {
         assert!(ListTarget::custom("").is_err());
     }
 
+    // [SET-071]
     #[test]
     fn openai_transcription_models_are_picked_by_id() {
         for id in [
@@ -1041,7 +1063,7 @@ mod tests {
     }
 
     /// 系統ごとの最新は公開日で決め、系統の分からないモデルは含めない。
-    // [SET-022][CHT-013]
+    // [CHT-013]
     #[test]
     fn newest_by_line_picks_one_model_for_each_known_line() {
         let model = |id: &str, line: Option<&str>, released_at| ModelEntry {
@@ -1086,6 +1108,7 @@ mod tests {
             .collect()
     }
 
+    // [SET-071][SET-072]
     #[test]
     fn choices_hide_models_that_cannot_be_used() {
         let retiring = ModelEntry {
@@ -1144,6 +1167,7 @@ mod tests {
         assert_eq!(flags, [true, false, false]);
     }
 
+    // [SET-078]
     #[test]
     fn companion_choices_need_structured_outputs() {
         let without = ModelEntry {
@@ -1166,6 +1190,7 @@ mod tests {
             .map(|list| list.models.into_iter().map(|m| m.id).collect())
     }
 
+    // [SET-067]
     #[test]
     fn a_response_for_a_previous_key_is_not_saved() {
         let db = Database::open_in_memory().unwrap();
@@ -1207,6 +1232,7 @@ mod tests {
         assert_eq!(saved(&db, Provider::OpenAi).unwrap(), ["newer"]);
     }
 
+    // [SET-062]
     #[test]
     fn a_custom_list_is_only_read_for_the_url_it_came_from() {
         let db = Database::open_in_memory().unwrap();
@@ -1285,6 +1311,7 @@ mod tests {
             .map(|models| models.iter().map(|m| m.id.as_str()).collect())
     }
 
+    // [SET-061]
     #[tokio::test]
     async fn refresh_without_a_key_does_not_connect() {
         let server = MockServer::start().await;
@@ -1304,7 +1331,7 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    // [SEC-004]
+    // [SEC-004][SET-066][SET-068]
     #[tokio::test]
     async fn refresh_keeps_the_saved_list_and_reports_the_reason_on_failure() {
         let server = MockServer::start().await;
@@ -1342,6 +1369,54 @@ mod tests {
         assert!(!stored.contains(KEY));
     }
 
+    /// 端末に保存する欄は決めたものだけで、応答のほかの欄と API キーは残らない。
+    // [SET-066]
+    #[tokio::test]
+    async fn only_the_listed_fields_are_stored() {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new();
+        fixture.secrets.set(Provider::Anthropic, KEY).unwrap();
+        secrets::set_custom_api_key(&fixture.secrets, "https://example.test", KEY).unwrap();
+        let mut model = claude("claude-stored", "opus", "2026-12-01T00:00:00Z");
+        model["description"] = json!("保存しない説明");
+        serve(&server, page(vec![model], false)).await;
+        fixture.refresh(Provider::Anthropic, &server).await;
+        fixture.refresh(Provider::Custom, &server).await;
+
+        let keys = |value: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        for (key, provider, base_url) in [
+            ("model_list.anthropic", "anthropic", Value::Null),
+            ("model_list.custom", "custom", json!(CUSTOM_URL)),
+        ] {
+            let stored = fixture.db.lock().unwrap().get_value(key).unwrap().unwrap();
+            assert!(!stored.contains("保存しない説明"), "{stored}");
+            assert!(!stored.contains(KEY), "{stored}");
+            let stored: Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(keys(&stored), ["baseUrl", "models", "provider"]);
+            assert_eq!(stored["provider"], provider);
+            assert_eq!(stored["baseUrl"], base_url);
+            assert_eq!(
+                keys(&stored["models"][0]),
+                [
+                    "displayName",
+                    "effort",
+                    "id",
+                    "lifecycle",
+                    "line",
+                    "maxTokens",
+                    "releasedAt",
+                    "retiresOn",
+                    "structuredOutputs",
+                ]
+            );
+        }
+    }
+
+    // [SET-067]
     #[tokio::test]
     async fn refresh_does_not_save_a_response_for_a_key_that_was_replaced() {
         let server = MockServer::start().await;

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiroscribe_core::claude::{ClaudeClient, Effort, MessageRequest, Role, Turn};
+use kiroscribe_core::error::ErrorKind;
 use kiroscribe_core::help::HelpClient;
 use kiroscribe_core::recorder::{
     run_transcription_worker, AudioFrame, RecorderSink, SourceProcessor, TranscribeJob,
@@ -23,6 +24,7 @@ use kiroscribe_core::transcribe::{BoxFuture, OpenAiTranscriber, Transcribe};
 use kiroscribe_core::transcript::Speaker;
 use kiroscribe_core::{CoreError, Result};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -73,7 +75,7 @@ async fn stream(client: &ClaudeClient) -> Result<String> {
 
 // ---- 打ち切りと、通信に失敗したときの文 ----
 
-// [TRN-015][MIN-014][HLP-003]
+// [TRN-015][MIN-027][HLP-003]
 #[test]
 fn request_timeouts_are_the_documented_values() {
     assert_eq!(
@@ -188,6 +190,111 @@ async fn broken_response_is_reported_as_a_communication_failure() {
 
     assert!(matches!(err, CoreError::Http(_)), "{err:?}");
     assert!(err.to_string().starts_with("通信に失敗しました（"), "{err}");
+}
+
+// ---- ログに残す通信の失敗の分類 ----
+
+/// 応答が制限時間内に届かないときは、文字起こしと AI の処理のどちらも時間切れに分類する。
+// [LOG-085]
+#[tokio::test]
+async fn timeouts_are_classified_for_transcription_and_ai() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(requests::is_app)
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let limit = Duration::from_millis(150);
+
+    let err = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
+        .with_base_url(&server.uri())
+        .with_timeout(limit)
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Timeout, "{err}");
+
+    let err = ClaudeClient::new("sk-ant-test", "claude-opus-5-5")
+        .with_base_url(&server.uri())
+        .create_message(json!({}), limit)
+        .await
+        .unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Timeout, "{err}");
+}
+
+/// 本文の途中で接続を閉じるサーバー。受けた要求ごとに、宣言した長さより短い本文を返す。
+async fn truncating_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if stream.read(&mut buf).await.is_err() {
+                    return;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                    .await;
+                let _ = stream.shutdown().await;
+                // 要求の残りを読み切ってから閉じる（未読のまま閉じると、応答が届く前に切れることがある）
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    (base, server)
+}
+
+/// 応答の途中で接続が切れた失敗は、その他の通信の失敗に分類する。
+// [LOG-085]
+#[tokio::test]
+async fn truncated_responses_are_classified_as_other_network_failures() {
+    let (base, server) = truncating_server().await;
+
+    let err = OpenAiTranscriber::new("sk-test", "gpt-transcribe", "ja")
+        .with_base_url(&base)
+        .transcribe(vec![0; 4], None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Network, "{err}");
+
+    let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&base);
+    let err = stream(&client).await.unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Network, "{err}");
+    server.abort();
+}
+
+/// AI の処理の接続拒否と TLS の失敗も、文字起こしと同じ分類にする。
+// [LOG-085]
+#[tokio::test]
+async fn ai_connect_and_tls_failures_are_classified() {
+    // 待ち受けずにポートだけを確保し、接続を拒否させる
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&base);
+    let err = stream(&client).await.unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Connect, "{err}");
+
+    // TLS の接続開始に、TLS ではないバイト列を返す
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                if stream.read(&mut buf).await.is_ok() {
+                    let _ = stream.write_all(b"not-tls").await;
+                }
+            });
+        }
+    });
+    let client = ClaudeClient::new("sk-ant-test", "claude-opus-5-5").with_base_url(&base);
+    let err = stream(&client).await.unwrap_err();
+    assert_eq!(err.diagnostic().kind, ErrorKind::Tls, "{err}");
+    server.abort();
 }
 
 // ---- Claude の応答の途中で届くエラー ----
@@ -425,7 +532,7 @@ fn assert_no_key(text: &str) {
     assert!(!text.contains("TESTabcd"), "キーの断片が出ています: {text}");
 }
 
-// [SEC-014]
+// [SEC-019]
 #[tokio::test]
 async fn key_fragments_in_api_errors_do_not_reach_messages_or_logs() {
     let server = MockServer::start().await;
@@ -547,7 +654,7 @@ async fn prompt_is_sent_only_for_a_time_split_continuation() {
     assert_eq!(sink.transcripts.lock().unwrap().len(), 3);
 }
 
-// [TRN-013][ERR-006][MIN-016]
+// [TRN-013][ERR-014][MIN-016]
 #[test]
 fn default_retry_policy_is_four_attempts_starting_at_one_second() {
     let policy = RetryPolicy::default();
@@ -577,7 +684,7 @@ fn speechlike(seconds: f32) -> Vec<f32> {
         .collect()
 }
 
-// [REC-012]
+// [REC-012][REC-030]
 #[test]
 fn input_level_is_reported_about_every_100ms_and_drops_to_zero_on_pause_and_stop() {
     let paused = Arc::new(AtomicBool::new(false));
@@ -737,7 +844,7 @@ async fn a_wrong_api_key_is_shown_like_other_problems_unless_the_receiver_handle
 
 /// 模擬サーバーが 503 を 1 回返した後に成功する場合、上限まで 503 を返す場合、
 /// 401 で再試行しない場合を、OpenAiTranscriber とワーカーの組み合わせで確かめる。
-// [TRN-013][TRN-014][LOG-007]
+// [TRN-013][TRN-014][LOG-056]
 #[tokio::test]
 async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_401() {
     use std::collections::VecDeque;

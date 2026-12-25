@@ -65,7 +65,7 @@ const claudeSelect = () => screen.findByLabelText("Claude のモデル") as Prom
 const calls = (spy: { mock: { calls: [Provider][] } }) => spy.mock.calls.map(([provider]) => provider);
 
 describe("SettingsDialog: モデルの一覧", () => {
-  it("[SET-022][SET-009] 保存してある一覧を出してから、取り直した一覧に置き換える", async () => {
+  it("[SET-022][SET-070][SET-077][SET-079][SET-009] 保存してある一覧を出してから、取り直した一覧に置き換える", async () => {
     let finish: (value: ModelListView) => void = () => {};
     const { backend, refresh } = await prepare({
       saved: { anthropic: view([choice("claude-opus-5-6", { displayName: "Claude Opus 5.6" })]) },
@@ -96,7 +96,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(refresh).toHaveBeenCalledWith("anthropic");
   });
 
-  it("[SET-022] キーを登録していない接続先の一覧は取りに行かず、アプリの一覧を出す", async () => {
+  it("[SET-061][SET-068] キーを登録していない接続先の一覧は取りに行かず、アプリの一覧を出す", async () => {
     const { backend, get, refresh } = await prepare({}, []);
     open(backend);
 
@@ -107,7 +107,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it("[SET-022] 取得に失敗したら理由を表示し、保存してある一覧を使う", async () => {
+  it("[SET-068] 取得に失敗したら理由を表示し、保存してある一覧を使う", async () => {
     const { backend } = await prepare({
       fetched: {
         anthropic: view([choice("claude-opus-5-6")], "接続できませんでした（Anthropic）"),
@@ -124,7 +124,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(ids(select)).toEqual(["claude-opus-5-6"]);
   });
 
-  it("[SET-022] 保存してある一覧がなく取得に失敗したら、アプリの一覧を使う", async () => {
+  it("[SET-068] 保存してある一覧がなく取得に失敗したら、アプリの一覧を使う", async () => {
     const { backend } = await prepare({ fetched: { anthropic: view(null, "応答がありません") } });
     open(backend);
 
@@ -137,7 +137,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(ids(select)).toEqual(BUILTIN);
   });
 
-  it("[SET-022][SET-008] 一覧にないモデルと終了予定のモデルは、選んだまま知らせる", async () => {
+  it("[SET-079] 一覧にないモデルと終了予定のモデルは、選んだまま知らせる", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare(
       {
@@ -170,7 +170,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(saved.companionModel).toBe("claude-old-4");
   });
 
-  it("[SET-022][CMP-037] 会議の相棒には、応答の形式を指定できないモデルを出さない", async () => {
+  it("[SET-078][CMP-037] 会議の相棒には、応答の形式を指定できないモデルを出さない", async () => {
     const { backend } = await prepare(
       {
         fetched: {
@@ -191,7 +191,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(ids(companion)).toEqual(["claude-haiku-5-5"]);
   });
 
-  it("[SET-022][CMP-037] 保存してある相棒のモデルが応答の形式を指定できないときは、選んだまま知らせる", async () => {
+  it("[SET-079][CMP-037] 保存してある相棒のモデルが応答の形式を指定できないときは、選んだまま知らせる", async () => {
     const { backend } = await prepare(
       { fetched: { anthropic: view([choice("claude-plain-1", { companion: false })]) } },
       ["anthropic"],
@@ -207,7 +207,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(screen.getByLabelText("相棒のモデル")).toHaveValue("claude-plain-1");
   });
 
-  it("[SET-022][SET-008] OpenAI の文字起こしは、一覧のうち文字起こしに使えるモデルから選ぶ", async () => {
+  it("[SET-022][SET-071][SET-077][SET-008] OpenAI の文字起こしは、一覧のうち文字起こしに使えるモデルから選ぶ", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare(
       {
@@ -232,7 +232,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("gpt-next-transcribe");
   });
 
-  it("[SET-008][SET-022] 一覧にない OpenAI の文字起こしのモデル名は書き換えず、選んだまま保存できる", async () => {
+  it("[SET-029] 一覧にない OpenAI の文字起こしのモデル名は書き換えず、選んだまま保存できる", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare({}, [], { transcriptionModel: "my-transcriber" });
     open(backend);
@@ -245,7 +245,20 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect((await backend.getSettings()).transcriptionModel).toBe("my-transcriber");
   });
 
-  it("[SET-022] 接続先を往復しても取り直さず、キーを保存すると取り直し、削除すると一覧を使わない", async () => {
+  it("[SET-029] 取得した一覧に OpenAI の文字起こしのモデル名がないときは、書き換えずに知らせる", async () => {
+    const { backend } = await prepare({ fetched: { openai: view([choice("gpt-transcribe")]) } }, ["openai"], {
+      transcriptionModel: "my-transcriber",
+    });
+    open(backend);
+
+    expect(
+      await screen.findByText("選んでいるモデル「my-transcriber」は、接続先の一覧にありません。"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("モデル")).toHaveValue("my-transcriber");
+    expect((await backend.getSettings()).transcriptionModel).toBe("my-transcriber");
+  });
+
+  it("[SET-061][SET-067] 接続先を往復しても取り直さず、キーを保存すると取り直し、削除すると一覧を使わない", async () => {
     const user = userEvent.setup();
     const { backend, refresh } = await prepare(
       {
@@ -280,7 +293,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(calls(refresh)).toHaveLength(4);
   });
 
-  it("[SET-022] 前のキーで始めた取得が後から届いても、一覧を上書きしない", async () => {
+  it("[SET-067] 前のキーで始めた取得が後から届いても、一覧を上書きしない", async () => {
     const user = userEvent.setup();
     let finishOld: (value: ModelListView) => void = () => {};
     const { backend, refresh } = await prepare({});
@@ -300,7 +313,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(ids(select)).not.toContain("claude-old-key");
   });
 
-  it("[SET-022] 「その他」は保存した URL と画面の URL が同じときだけ一覧を出し、名前で絞り込んで選べる", async () => {
+  it("[SET-055][SET-062][SET-072] 「その他」は保存した URL と画面の URL が同じときだけ一覧を出し、名前で絞り込んで選べる", async () => {
     const user = userEvent.setup();
     const models = [choice("alpha-speech"), choice("beta-speech"), choice("beta-chat")];
     const { backend, refresh } = await prepare({ fetched: { custom: view(models) } }, [], {
@@ -329,7 +342,39 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(calls(refresh).filter((p) => p === "custom")).toHaveLength(1);
   });
 
-  it("[SET-022] 「その他」の URL を変えて保存すると、キーがあるときは取り直す", async () => {
+  it("[SET-072] OpenAI の文字起こしの一覧には、取得中も取得した後も絞り込みの欄を出さない", async () => {
+    let finish: (value: ModelListView) => void = () => {};
+    const { backend } = await prepare({ fetched: { openai: new Promise((resolve) => (finish = resolve)) } }, ["openai"]);
+    open(backend);
+
+    const select = await screen.findByLabelText("モデル", { selector: "select" });
+    expect(await screen.findByText("モデルの一覧を取得しています。")).toBeInTheDocument();
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+    await act(async () => finish(view([choice("gpt-transcribe"), choice("gpt-next-transcribe")])));
+    await waitFor(() => expect(ids(select)).toEqual(["gpt-transcribe", "gpt-next-transcribe"]));
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+  });
+
+  it("[SET-072] Claude のモデルと相棒のモデルには、一覧の取得中も取得した後も絞り込みの欄を出さない", async () => {
+    let finish: (value: ModelListView) => void = () => {};
+    const { backend } = await prepare(
+      { fetched: { anthropic: new Promise((resolve) => (finish = resolve)) } },
+      ["anthropic"],
+      { companion: true },
+    );
+    open(backend);
+
+    const claude = await claudeSelect();
+    const companion = screen.getByLabelText("相棒のモデル");
+    await waitFor(() => expect(screen.getAllByText("モデルの一覧を取得しています。")).toHaveLength(2));
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+    await act(async () => finish(view([choice("claude-next-6")])));
+    await waitFor(() => expect(ids(claude)).toContain("claude-next-6"));
+    expect(ids(companion)).toContain("claude-next-6");
+    expect(screen.queryByLabelText("一覧を名前で絞り込む")).not.toBeInTheDocument();
+  });
+
+  it("[SET-061] 「その他」の URL を変えて保存すると、キーがあるときは取り直す", async () => {
     const user = userEvent.setup();
     const { backend, refresh } = await prepare({ fetched: { custom: view([choice("one")]) } }, [], {
       transcriptionProvider: "custom",
@@ -349,7 +394,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     await waitFor(() => expect(calls(refresh).filter((p) => p === "custom")).toHaveLength(2));
   });
 
-  it("[SET-022] 「その他」の一覧を取得できないときは理由を表示し、モデル名を入力して保存できる", async () => {
+  it("[SET-068] 「その他」の一覧を取得できないときは理由を表示し、モデル名を入力して保存できる", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare({ fetched: { custom: view(null, "404 が返りました") } }, [], {
       transcriptionProvider: "custom",
@@ -400,7 +445,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     await waitFor(() => expect(ids(select)).toEqual(["claude-opus-5-6", "claude-saved-1"]));
   });
 
-  it("[SET-022] 前の画面のキーの保存が終わるまで、開き直した画面は一覧を取り直さない", async () => {
+  it("[SET-061] 前の画面のキーの保存が終わるまで、開き直した画面は一覧を取り直さない", async () => {
     const user = userEvent.setup();
     const { backend, get, refresh } = await prepare({});
     const setApiKey = backend.setApiKey.bind(backend);
@@ -428,7 +473,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   });
 
-  it("[SET-022] 一覧の取得が終わるまで各モデルの欄の項目名と同じ行の右端に知らせ、失敗の理由と同時には出さない", async () => {
+  it("[SET-074][SET-075] 一覧の取得が終わるまで各モデルの欄の項目名と同じ行の右端に知らせ、失敗の理由と同時には出さない", async () => {
     const LOADING = "モデルの一覧を取得しています。";
     let finishClaude: (value: ModelListView) => void = () => {};
     let finishOpenAi: (value: ModelListView) => void = () => {};
@@ -464,7 +509,7 @@ describe("SettingsDialog: モデルの一覧", () => {
   });
 
   it.each(["openrouter", "custom"] as const)(
-    "[SET-022] 一覧を 1 度も読めていない %s は、取得中から絞り込みと「一覧から選ぶ」の欄を出し、操作できない",
+    "[SET-076] 一覧を 1 度も読めていない %s は、取得中から絞り込みと「一覧から選ぶ」の欄を出し、操作できない",
     async (provider) => {
       const user = userEvent.setup();
       let finish: (value: ModelListView) => void = () => {};
@@ -494,7 +539,7 @@ describe("SettingsDialog: モデルの一覧", () => {
   );
 
   it.each(["openrouter", "custom"] as const)(
-    "[SET-022] 保存してある一覧がある %s は、取り直しの間も絞り込みと選択ができる",
+    "[SET-072][SET-076] 保存してある一覧がある %s は、取り直しの間も絞り込みと選択ができる",
     async (provider) => {
       const user = userEvent.setup();
       const { backend } = await prepare(
@@ -517,7 +562,7 @@ describe("SettingsDialog: モデルの一覧", () => {
   );
 
   it.each(["openrouter", "custom"] as const)(
-    "[SET-022] %s の取得が成功して 0 件のときは、件数を 0 件と表示する",
+    "[SET-076] %s の取得が成功して 0 件のときは、件数を 0 件と表示する",
     async (provider) => {
       const { backend } = await prepare({ fetched: { [provider]: view([]) } }, [], {
         transcriptionProvider: provider,
@@ -534,7 +579,7 @@ describe("SettingsDialog: モデルの一覧", () => {
   );
 
   it.each(["openai", "openrouter", "custom"] as const)(
-    "[SET-022] キーを登録していない %s には、取得中の知らせと「一覧から選ぶ」の欄を出さない",
+    "[SET-061] キーを登録していない %s には、取得中の知らせと「一覧から選ぶ」の欄を出さない",
     async (provider) => {
       const { backend } = await prepare({}, [], {
         transcriptionProvider: provider,
@@ -550,7 +595,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     },
   );
 
-  it("[SET-010][SET-022] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
+  it("[SET-034] 絞り込みの欄の Esc は、文字があれば消去だけを行い、無ければ画面を閉じる", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     const { backend } = await prepare({ fetched: { custom: view([choice("beta-speech")]) } }, [], {
@@ -579,7 +624,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("[SET-022][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（アプリの一覧）", async () => {
+  it("[SET-077][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（アプリの一覧）", async () => {
     const { backend } = await prepare({}, [], { companion: true });
     open(backend);
 
@@ -591,7 +636,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(labels(claude)).toContain("Claude Haiku 5.5（最も速くて安い）");
   });
 
-  it("[SET-022][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（接続先の一覧）", async () => {
+  it("[SET-077][CMP-037] 相棒の選択では、相棒の初期値のモデルに「（標準）」を付ける（接続先の一覧）", async () => {
     const { backend } = await prepare(
       { fetched: { anthropic: view([choice("claude-opus-5-6"), choice("claude-haiku-5-5")]) } },
       ["anthropic"],
@@ -605,7 +650,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(labels(claude)).toEqual(["claude-opus-5-6（標準）", "claude-haiku-5-5"]);
   });
 
-  it("[SET-021][SET-022] 「その他」のモデル名の欄に、仮の名前で保存して選び直せることを説明する", async () => {
+  it("「その他」のモデル名の欄に、仮の名前で保存して選び直せることを説明する", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare({}, [], { transcriptionProvider: "custom" });
     open(backend);

@@ -217,7 +217,7 @@ fn plain(text: &str) -> Vec<char> {
         .collect()
 }
 
-/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-012）と同じ。
+/// 2 文字ずつの重なり（Dice 係数）。議事録の色分け（MIN-023）と同じ。
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let grams = |chars: &[char]| -> std::collections::HashSet<(char, char)> {
         let mut set: std::collections::HashSet<(char, char)> =
@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    // [CMP-043]
+    // [CMP-043][CMP-082]
     #[test]
     fn send_forms_drop_full_paths_and_url_queries() {
         let folder = Path::new("/home/tabana/共有資料");
@@ -525,7 +525,7 @@ mod tests {
         }]
     }
 
-    // [CMP-013][IDX-034]
+    // [CMP-064][CMP-056]
     #[test]
     fn no_content_folders_send_no_excerpt() {
         let candidates = merge(
@@ -543,7 +543,6 @@ mod tests {
     }
 
     /// 外したフォルダの資料は、索引から消える前に探しても候補にしない（「中身を送らない」だったかを確かめられない）。
-    // [CMP-012][IDX-010][IDX-034]
     #[test]
     fn folders_no_longer_listed_are_not_candidates() {
         let candidates = merge(
@@ -574,7 +573,7 @@ mod tests {
     }
 
     /// 送るのは、抜粋の元の本文で URL を見つけて整えたもの。題名と場所の中の URL も整える。
-    // [CMP-043]
+    // [CMP-079]
     #[test]
     fn every_field_to_send_drops_url_queries() {
         let mut hit = note_hit("n", "https://Docs.example.com/d?usp=sharing の確認", 1, 1);
@@ -597,7 +596,7 @@ mod tests {
         );
     }
 
-    // [CMP-012]
+    // [CMP-012][CMP-063]
     #[test]
     fn merges_sources_into_the_top_eight() {
         let hits: Vec<Hit> = (0..6)
@@ -740,7 +739,55 @@ mod tests {
         }
     }
 
-    // [IDX-024][CMP-012][CMP-043]
+    /// 判定と選択の要求の本文は、「PC の外に送るもの」の表の項目だけでできている。
+    /// 過去のノートは題名・作成日時と、一致した部分の種類を添えた抜粋、ブラウザのページは題名と URL を送る。
+    // [CMP-056][CMP-057]
+    #[test]
+    fn requests_carry_only_the_listed_fields() {
+        use crate::transcript::Speaker;
+        let judge = crate::companion::ai::judge_user_message(&crate::companion::ai::JudgeInput {
+            note_title: "週次定例".into(),
+            speaker: Speaker::Them,
+            text: "経費の上限はどこ？".into(),
+            previous: vec![(Speaker::Me, "次の議題です".into())],
+        });
+        assert_eq!(
+            judge,
+            "ノートの題名: 週次定例\n直前の発言（古い順）:\n- 自分: 次の議題です\n判定する発言: 相手: 経費の上限はどこ？"
+        );
+
+        let candidates = merge(
+            vec![],
+            vec![note_hit("note-id", "定例", ms(2026, 11, 20, 15), 2)],
+            vec![page_hit(
+                "https://wiki.example.com/expense?id=EXAMPLE#top",
+                "経費の申請",
+                "経理",
+                1,
+                1,
+            )],
+            &[],
+            None,
+            None,
+            0,
+        );
+        let select = crate::companion::ai::select_user_message(
+            "経費の上限はどこ？",
+            "経費の上限",
+            &candidates,
+        );
+        assert_eq!(
+            select,
+            "発言: 経費の上限はどこ？\n探すもの: 経費の上限\n候補:\n\
+             [1] 題名: 定例\n探し先: Kiroscribe の過去のノート\n\
+             場所: ノート「定例」 2026年11月20日（金） 15:00\n抜粋（議事録）: 定例の議事録\n\
+             [2] 題名: 経費の申請\n探し先: ブラウザ（wiki.example.com）\n\
+             場所: https://wiki.example.com/expense\n\
+             抜粋: 経費の申請\nhttps://wiki.example.com/expense\n"
+        );
+    }
+
+    // [IDX-024][IDX-076][CMP-079][CMP-082][CMP-056][CMP-057]
     #[test]
     fn browser_pages_send_only_the_title_and_the_url_without_query_and_fragment() {
         let url = "http://wiki.example.com/docs(1)/expense?id=EXAMPLE";
@@ -810,7 +857,7 @@ mod tests {
         assert!(!message.contains("経理 / 申請"), "{message}");
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-012][CMP-063]
     #[test]
     fn browser_pages_rank_with_the_other_sources_and_keep_excerpts_short() {
         let long = "長".repeat(700);
@@ -833,7 +880,7 @@ mod tests {
     }
 
     /// ブラウザは、題名のないページの題名を、スキームや `www.` を省いた URL にする。
-    // [IDX-024][CMP-043]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_shaped_like_the_url_are_not_sent() {
         for (url, title) in [
@@ -932,7 +979,7 @@ mod tests {
         }
     }
 
-    // [IDX-024][CMP-043]
+    // [IDX-077][IDX-078][CMP-079]
     #[test]
     fn page_titles_keep_their_words_and_drop_queries_of_the_same_host() {
         let sent = |url: &str, title: &str| {
@@ -1017,7 +1064,7 @@ mod tests {
         }
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-062]
     #[test]
     fn pages_sent_alike_are_merged_into_the_newest_one() {
         let mut pages: Vec<PageHit> = (0..8)
@@ -1066,7 +1113,7 @@ mod tests {
         );
     }
 
-    // [CMP-012][IDX-024]
+    // [CMP-062]
     #[test]
     fn merged_pages_are_ranked_by_their_best_match() {
         // フォルダ「経費精算」のブックマーク（?view=1）は 2 語に一致し、同じページの履歴（?view=2）は 1 語に一致する

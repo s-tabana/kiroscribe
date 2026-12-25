@@ -4,7 +4,7 @@ import { createMemoryBackend } from "../lib/memoryBackend";
 import { IDLE_STATUS, type RecordingStatus } from "../lib/types";
 import { useRecordingStatus } from "./useRecordingStatus";
 
-it("[REC-016] 録音中に補正した起点の通知が届いたら、古い起点の応答を使わない", async () => {
+it("[REC-033] 録音中に補正した起点の通知が届いたら、古い起点の応答を使わない", async () => {
   const backend = createMemoryBackend();
   const status: RecordingStatus = {
     ...IDLE_STATUS, state: "recording", noteId: "a", runningSince: 1_700_000_000_000,
@@ -23,7 +23,7 @@ it("[REC-016] 録音中に補正した起点の通知が届いたら、古い起
   expect(result.current).toEqual(corrected);
 });
 
-it("[REC-016] 登録後の取得を優先し、初回の応答が遅れても一時停止中のままにする", async () => {
+it("[REC-016][REC-033] 登録後の取得を優先し、初回の応答が遅れても一時停止中のままにする", async () => {
   const backend = createMemoryBackend();
   const paused: RecordingStatus = { ...IDLE_STATUS, state: "paused", noteId: "a", elapsedMs: 5_000 };
   let finish!: (value: RecordingStatus) => void;

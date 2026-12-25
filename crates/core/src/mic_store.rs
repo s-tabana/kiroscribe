@@ -627,7 +627,7 @@ mod tests {
 
     /// 会議アプリに見える記録ごとに、名前の分類・置き場所の区分・Stop の値と経過秒を書く。
     /// 利用者の名前を含むフルパスと、会議アプリに見えない記録は書かない。
-    // [LOG-005]
+    // [LOG-029][LOG-030][LOG-031]
     #[test]
     fn report_shows_meeting_like_entries_without_user_names() {
         let store = MicStore {
@@ -721,6 +721,56 @@ mod tests {
         );
     }
 
+    /// 一覧の行には、会議アプリとして当たるかと、ブラウザとして当たるかを、別の欄に書く。
+    // [LOG-031]
+    #[test]
+    fn report_tells_browsers_from_meeting_apps() {
+        let store = MicStore {
+            opened: true,
+            entries: vec![
+                entry(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    1,
+                    Some(0),
+                ),
+                entry(
+                    r"C:\Users\x\AppData\Local\slack\app-4.53.292\slack.exe",
+                    1,
+                    Some(0),
+                ),
+            ],
+        };
+        let report = report(&store, None);
+        let rows: Vec<_> = report
+            .entries
+            .iter()
+            .map(|row| (row.name.as_str(), row.browser, row.app))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("chrome.exe", true, None),
+                ("slack.exe", false, Some(MeetingApp::SlackHuddle)),
+            ]
+        );
+    }
+
+    /// 一覧の行の名前は、記録に残す範囲の外なら `other` にする。
+    // [LOG-031]
+    #[test]
+    fn report_hides_names_outside_the_allowed_range() {
+        let store = MicStore {
+            opened: true,
+            entries: vec![entry(r"C:\Users\x\Apps\my-zoom-tool.exe", 1, Some(0))],
+        };
+        let names: Vec<_> = report(&store, None)
+            .entries
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["other"]);
+    }
+
     #[test]
     fn locations_and_name_kinds() {
         let location = |id: &str| super::location(id).as_str();
@@ -750,7 +800,7 @@ mod tests {
     }
 
     /// ログに書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
-    // [LOG-005]
+    // [LOG-031]
     #[test]
     fn name_kind_and_location_strings_are_fixed() {
         for (kind, text) in [
@@ -799,7 +849,7 @@ mod tests {
     /// 差し替えた ConsentStore と録音中のプロセスから、ログの項目が出る。
     /// 会議アプリに見えない名前は、この起動で Start か Stop が変わったときだけ書く。
     /// フルパスと、許可の値のそれ以外の文字列は書かない。最初に読んだ値は、変化にしない。
-    // [LOG-005]
+    // [LOG-030][LOG-034][LOG-035][LOG-036][LOG-037][LOG-039]
     #[test]
     fn usage_fields_show_changed_entries_consent_and_capture_sessions() {
         let slack = r"C:\Users\山田 太郎\AppData\Local\slack\app-4.53.292\slack.exe";
@@ -951,7 +1001,7 @@ mod tests {
             entries: vec![],
         });
         assert_eq!(total, 9);
-        assert_eq!(listed.len(), CHANGED_LOG_LIMIT);
+        assert_eq!((listed.len(), CHANGED_LOG_LIMIT), (8, 8));
 
         let failed = capture_unavailable("com");
         assert_eq!((failed.opened, failed.error), (false, Some("com")));
@@ -964,7 +1014,7 @@ mod tests {
 
     /// 録音セッションと ConsentStore の変化・一覧で、インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名を残し、
     /// 利用者のフォルダ配下や空白・日本語を含む名前は `other` にまとめる。
-    // [LOG-005][LOG-009]
+    // [LOG-031][LOG-034][LOG-037][LOG-038][LOG-060]
     #[test]
     fn installed_apps_and_store_packages_are_kept_in_mic_store_and_capture_sessions() {
         let capture = capture_report(
@@ -1142,7 +1192,7 @@ mod tests {
     }
 
     /// 8 組の上限を超えるとき、active の次に既知の会議アプリの行を優先して残す。
-    // [LOG-005]
+    // [LOG-037]
     #[test]
     fn capture_report_keeps_known_meeting_apps_within_group_limit() {
         let mut samples: Vec<CaptureSample> = (b'a'..=b'h')
@@ -1170,7 +1220,7 @@ mod tests {
         });
 
         let reported = capture_report(&samples, false, false);
-        assert_eq!(reported.sessions.len(), CAPTURE_GROUP_LIMIT);
+        assert_eq!((reported.sessions.len(), CAPTURE_GROUP_LIMIT), (8, 8));
         let names: Vec<(&str, &str)> = reported
             .sessions
             .iter()

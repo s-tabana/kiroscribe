@@ -81,7 +81,7 @@ fn browser_in(app: MeetingApp, _exe: &str) -> Option<Detection> {
     Some(Detection::in_browser(app, tab_key(1)))
 }
 
-// [MTG-055][MTG-056][MTG-052]
+// [MTG-055][MTG-056][MTG-052][MTG-092]
 #[test]
 fn every_listed_desktop_app_is_a_meeting_while_it_uses_the_mic() {
     let slack_ids = [
@@ -218,7 +218,7 @@ fn every_listed_desktop_app_is_a_meeting_while_it_uses_the_mic() {
 }
 
 /// 対象のサイトのタブは、マイクの数が 1 以上ならそのサービスの候補。マイクだけでは会議にしない。
-// [MTG-046][MTG-048][MTG-040]
+// [MTG-046][MTG-048][MTG-081][MTG-066]
 #[test]
 fn extension_tabs_are_meeting_candidates_and_bare_mic_use_is_not() {
     let hosts = [
@@ -291,7 +291,7 @@ fn another_meeting_detected_while_one_continues_does_not_start_a_new_one() {
 }
 
 /// 会議が終わって 20 秒たたないうちに別のアプリの会議が始まったら、前の会議を終わらせて、新しい会議を始める。
-// [MTG-010]
+// [MTG-069]
 #[test]
 fn a_meeting_in_another_app_right_after_one_ends_is_a_new_meeting() {
     let meet = browser(MeetingApp::GoogleMeet);
@@ -333,7 +333,7 @@ fn a_meeting_in_another_app_right_after_one_ends_is_a_new_meeting() {
 }
 
 /// 別のアプリの会議が見えても、前の会議が戻ってくれば続き。別の会議が途切れたら数え直す。
-// [MTG-010]
+// [MTG-068][MTG-069]
 #[test]
 fn the_previous_meeting_continues_if_it_comes_back_before_the_switch_is_confirmed() {
     let slack = desktop(MeetingApp::SlackHuddle);
@@ -382,7 +382,7 @@ fn the_previous_meeting_continues_if_it_comes_back_before_the_switch_is_confirme
 }
 
 /// 同じアプリの会議がまた見えたときは、続きとして扱う（終了にしない）。
-// [MTG-008][MTG-010]
+// [MTG-068][MTG-071]
 #[test]
 fn the_same_app_seen_again_within_the_grace_period_is_the_same_meeting() {
     let meet = browser(MeetingApp::GoogleMeet);
@@ -441,7 +441,7 @@ fn candidate(
 }
 
 /// 信号の源ごとに候補を作り、優先で選んだサービスに開始の確定を当てる。
-// [MTG-040][MTG-050]
+// [MTG-040][MTG-081][MTG-082][MTG-214]
 #[test]
 fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
     let both = on_site(
@@ -566,7 +566,7 @@ fn each_signal_makes_a_candidate_and_the_rules_apply_to_the_chosen_one() {
 }
 
 /// 同じサービスの候補がある間は続き、ほかのサービスだけなら続きにしない。
-// [MTG-041]
+// [MTG-041][MTG-086]
 #[test]
 fn the_same_service_candidate_continues_and_another_service_does_not() {
     let zoom_mic = observation(vec![mic(ZOOM)], vec![]);
@@ -670,7 +670,7 @@ fn the_same_service_candidate_continues_and_another_service_does_not() {
 }
 
 /// 識別が同じでもサービスが違う候補は続きにしない。ブラウザのマイクだけでは続けない。
-// [MTG-041][MTG-046]
+// [MTG-085][MTG-087]
 #[test]
 fn a_different_service_on_the_same_tab_does_not_continue_the_meeting_by_itself() {
     let meet = on_site(observation(vec![mic(CHROME)], vec![]), "meet.google.com", 1);

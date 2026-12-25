@@ -78,6 +78,8 @@ pub struct Config {
     pub log_intake_url: Option<String>,
     /// アプリ内更新の署名を確かめる公開鍵（`tauri.conf.json` の `plugins.updater.pubkey` と同じ形式）
     pub update_pubkey: Option<String>,
+    /// アプリ内更新の追加の署名（ML-DSA-65）を確かめる公開鍵（`mldsa65.pub` と同じ形式の base64）
+    pub update_mldsa65_pubkey: Option<String>,
     /// メインウィンドウを、起動時の処理を待たずに最初から表示する（製品では、起動時の処理が済んでから表示する）。
     /// WebDriver でつながらないときの切り分け用
     pub main_visible_at_start: bool,
@@ -394,6 +396,7 @@ mod tests {
             r#"{
                 "openaiBaseUrl": "http://127.0.0.1:4010/openai/v1/",
                 "updatePubkey": "KEY",
+                "updateMldsa65Pubkey": "MLDSA65",
                 "audio": { "mic": "speech" },
                 "timing": { "meetingEndGraceMs": 3000, "retryBaseDelayMs": 20 }
             }"#,
@@ -405,6 +408,7 @@ mod tests {
         );
         assert_eq!(config.anthropic_base_url, None);
         assert_eq!(config.update_pubkey.as_deref(), Some("KEY"));
+        assert_eq!(config.update_mldsa65_pubkey.as_deref(), Some("MLDSA65"));
         assert_eq!(config.audio.mic.as_deref(), Some("speech"));
         assert_eq!(config.audio.system, None);
         assert_eq!(config.timing.meeting_end_grace_ms, Some(3000));
@@ -445,7 +449,7 @@ mod tests {
     }
 
     /// 作業フォルダを使っているあいだは、入口を書き忘れてもログを送らない。書いた入口も手元の模擬サーバーに限る。
-    // [SEC-012][SEC-015]
+    // [SEC-012]
     #[test]
     fn log_intake_is_local_and_explicit_inside_a_work_directory() {
         assert_eq!(

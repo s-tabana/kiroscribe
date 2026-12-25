@@ -93,7 +93,7 @@ mod tests {
         ));
     }
 
-    // [CMP-010]
+    // [CMP-010][CMP-060]
     #[test]
     fn reaching_either_limit_disallows_both_kinds_of_call() {
         for (op, max) in [

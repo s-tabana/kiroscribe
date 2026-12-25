@@ -142,6 +142,35 @@ describe("ノートの作成", () => {
     expect(await backend.listNotes()).toHaveLength(5);
   });
 
+  it.each([
+    ["設定", ["設定"]],
+    ["ヘルプ", [/使い方・リリースノート|ヘルプ/]],
+    ["ログの提出の確認", ["設定", "デバッグ用のログを提出…"]],
+    ["録音の再開", ["録音を再開"]],
+  ])("[NOTE-002] %s のダイアログを開いている間は、Ctrl+N と Cmd+N でノートを作らない", async (_, buttons) => {
+    const user = userEvent.setup();
+    const backend = createMemoryBackend({ seed: true });
+    // 文字起こしと議事録のあるノートは、録音の再開で確認のダイアログを出す
+    await backend.setApiKey("openai", "sk-test");
+    const [{ id }] = await backend.listNotes();
+    await backend.startRecording(id);
+    backend.emitSegment(id, "them", "一回目の会議の発話");
+    await backend.stopRecording();
+    await backend.updateNote(id, { enhancedNotes: "## 決定事項" });
+    const create = vi.spyOn(backend, "createNote");
+    renderApp(backend);
+    for (const name of buttons) await user.click(await screen.findByRole("button", { name }));
+    expect(screen.getAllByRole("dialog").length).toBeGreaterThan(0);
+    const focused = document.activeElement;
+
+    // false は、ブラウザの新しいウィンドウを開く既定の動きが取り消されたことを示す
+    expect(fireEvent.keyDown(window, { key: "n", ctrlKey: true })).toBe(false);
+    expect(fireEvent.keyDown(window, { key: "n", metaKey: true })).toBe(false);
+
+    expect(create).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(focused);
+  });
+
   it("[NOTE-003] ノートがないときは一覧にもそう表示し、案内のボタンから作れる", async () => {
     const user = userEvent.setup();
     renderApp();
@@ -283,7 +312,7 @@ describe("ノートの編集と自動保存", () => {
 });
 
 describe("失敗の知らせ", () => {
-  it("[NOTE-020] 一覧を読み込めなかったら、理由を知らせる", async () => {
+  it("[NOTE-026] 一覧を読み込めなかったら、理由を知らせる", async () => {
     const backend = createMemoryBackend();
     vi.spyOn(backend, "listNotes").mockRejectedValue("データベースエラー: unable to open database file");
     renderApp(backend);
@@ -379,7 +408,24 @@ describe("検索", () => {
     expect(await backend.searchNotes("予算")).not.toContain(untitled.id);
   });
 
-  it("[NOTE-008] 本文まで含めた検索ができないときも、タイトルとプレビューでは絞り込める", async () => {
+  it("[NOTE-023] タイトルとプレビューは問い合わせを待たずに絞り込み、問い合わせの結果が届いたら一覧に加える", async () => {
+    const user = userEvent.setup();
+    const { backend, titles, search, untitled } = await searchable();
+    let resolve: (ids: string[]) => void = () => undefined;
+    const searchNotes = vi
+      .spyOn(backend, "searchNotes")
+      .mockImplementation(() => new Promise((done) => { resolve = done; }));
+
+    await user.type(search, "採用");
+    expect(titles()).toEqual(["採用面談（バックエンド）"]);
+
+    await waitFor(() => expect(searchNotes).toHaveBeenCalledWith("採用"));
+    expect(titles()).toEqual(["採用面談（バックエンド）"]);
+    await act(async () => resolve([untitled.id]));
+    expect(titles().sort()).toEqual(["採用面談（バックエンド）", "無題のノート"]);
+  });
+
+  it("[NOTE-023] 本文まで含めた検索ができないときも、タイトルとプレビューでは絞り込める", async () => {
     const user = userEvent.setup();
     const backend = createMemoryBackend({ seed: true });
     vi.spyOn(backend, "searchNotes").mockRejectedValue("コマンドを呼び出せません");

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { errorMessage, useBackend } from "../lib/backend";
+import { isModalDialogOpen } from "../hooks/useModalDialog";
 import type { ExportOptions } from "../lib/types";
 import { CopyIcon, DownloadIcon, ShareIcon } from "./icons";
 
@@ -37,7 +38,10 @@ export function ShareMenu({ noteId, hasMinutes, hasNotes, hasTranscript, beforeE
     const onDown = (e: MouseEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      // モーダルダイアログを開いている間の Esc は、ダイアログに使う。閉じた後のくり返しの入力でも閉じない
+      if (e.key === "Escape" && !e.repeat && !isModalDialogOpen()) setOpen(false);
+    };
     document.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
     return () => {

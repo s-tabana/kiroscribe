@@ -5,11 +5,15 @@
 #      （main ブランチでだけ実行できる。タグ `v<バージョン>` は、公開のときにそのコミットへ自動で付く）
 # 利用者のアプリは、Release に添付した latest.json を見て更新に気づく。
 #
-# 承認制にするには:
-#   このワークフローのジョブは Environment「release」で動く（Environment は最初の実行で自動的に作られる）。
-#   Settings → Environments → release で「Required reviewers」に自分を入れると、タグを push しても
-#   Actions の画面で承認するまでビルドも公開も始まらない。「Deployment branches and tags」で `v*` のタグだけを
-#   許可し、署名鍵の Secret をリポジトリからこの Environment に移すと、その条件を通ったジョブだけが鍵を読める。
+# 更新の署名は 2 種類（Tauri の minisign の署名と、ML-DSA-65 の追加の署名）で、アプリは両方を検証してから更新する。
+# ビルドするジョブ（build）は署名の鍵を読まない。署名と公開のジョブ（release）は依存関係の取得もビルドも行わず、
+# build が作ったインストーラを、SHA-256 を照合してから署名する。
+#
+# 署名の鍵の場所と承認:
+#   release ジョブは Environment「update-signing」で動く。追加の署名の秘密鍵（UPDATE_MLDSA65_PRIVATE_KEY）は、
+#   この Environment の Secret に置く。Settings → Environments → update-signing の「Deployment branches and tags」で
+#   `main` と `v*` のタグだけを許可すると、その条件を通ったジョブだけが鍵を読める。「Required reviewers」に
+#   自分を入れると、Actions の画面で承認するまで署名と公開が始まらない。
 #
 # アクションは、タグではなくコミットのハッシュで固定している（タグは後から付け替えられるため）。
 # 行末のコメントがそのバージョンで、Dependabot がハッシュとコメントをまとめて更新する。
@@ -136,16 +140,16 @@ jobs:
     needs: preflight
     uses: ./.github/workflows/installer-e2e.yml
 
-  release:
-    name: Windows（署名付きインストーラ・リリース）
+  # テストと、署名なしのインストーラのビルド。署名の鍵は使わない
+  build:
+    name: リリースのビルド（Windows）
     needs: [preflight, installer-e2e]
     runs-on: windows-latest
-    # 署名鍵を使い、Release を公開するジョブ。Environment に承認者を設定すると、承認されるまで始まらない
-    environment: release
     permissions:
-      contents: write # Release の作成と、ファイルの添付
-      id-token: write # ビルドの来歴の証明（attestation）に署名するための、短時間だけ有効な証明書の取得
-      attestations: write # 証明をこのリポジトリに登録する
+      contents: read
+    outputs:
+      installer: installer-${{ github.run_attempt }}
+      sha256: ${{ steps.installer.outputs.sha256 }}
     steps:
       # persist-credentials: false … トークンを .git/config に残さない（後のステップで動く依存関係のコードから読めないようにする）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,30 +160,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-
-      # ---- 時間のかかるビルドの前に、すぐ分かる間違いを止める ----
-
-      - name: 確認済みのリリースノートを取得
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.preflight.outputs.notes }}
-          path: release-assets
-
-      - name: 署名鍵の Secret の確認
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            echo "::error title=署名鍵が未設定です::Secret「TAURI_SIGNING_PRIVATE_KEY」が設定されていません。リポジトリの Settings → Secrets and variables → Actions（または Settings → Environments → release）で、アプリ内更新の署名に使う秘密鍵を登録してから、このワークフローを再実行してください。"
-            exit 1
-          fi
-          # 中身が鍵の形をしているか（鍵ファイルの中身は base64 の 1 行で、復号すると決まった書き出しになる）。
-          # 貼り間違いを、時間のかかるビルドの前に見つける。鍵そのものは表示しない
-          if ! printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" | tr -d ' \r\n' | base64 -d 2> /dev/null | head -c 60 | grep -q '^untrusted comment: .*secret key'; then
-            echo "::error title=署名鍵の形が違います::Secret「TAURI_SIGNING_PRIVATE_KEY」の中身が、署名鍵の形になっていません。鍵ファイル（.key）をテキストエディタで開き、中身の 1 行をまるごと貼り付けて登録し直してください（ファイル名や Secret の名前ではなく、ファイルの中身です）。"
-            exit 1
-          fi
 
       # ---- テスト（ci.yml と同じ内容） ----
 
@@ -213,52 +193,187 @@ jobs:
       - name: Rust のテスト
         run: cargo test --workspace --locked
 
-      # ---- ビルドと公開 ----
+      # ---- ビルド ----
 
-      # tauri.conf.json の createUpdaterArtifacts により、インストーラの隣に署名（.exe.sig）ができる。
-      # 秘密鍵にパスワードがなければ、TAURI_SIGNING_PRIVATE_KEY_PASSWORD の Secret は未設定のままでよい
-      - name: インストーラのビルド（更新用の署名付き）
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri build
+      # 署名は release ジョブで行うので、ここでは署名の要る成果物を作らない設定を重ねる
+      - name: インストーラのビルド
+        shell: bash
+        run: npm run tauri build -- --config scripts/tauri.ci.conf.json
 
       # E2E テスト用の差し替え口（cargo の feature `e2e`）は、配布するビルドには入れない
       - name: 配布するビルドに E2E テスト用のコードがないことの確認
         run: node e2e/check-release-binary.mjs target/release/kiroscribe.exe
 
-      - name: 署名の確認と latest.json の作成
-        id: assets
+      - name: インストーラの SHA-256 の記録
+        id: installer
         shell: bash
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           # ファイル名は「<tauri.conf.json の productName>_<バージョン>_x64-setup.exe」
-          name="Kiroscribe_${VERSION}_x64-setup.exe"
-          installer="target/release/bundle/nsis/$name"
+          installer="target/release/bundle/nsis/Kiroscribe_${VERSION}_x64-setup.exe"
           if [ ! -f "$installer" ]; then
             echo "::error title=インストーラがありません::$installer ができていません。tauri.conf.json の productName と bundle.targets（nsis）を確かめてください。"
             exit 1
           fi
-          if [ ! -f "$installer.sig" ]; then
-            echo "::error title=署名がありません::$installer.sig ができていません。tauri.conf.json の bundle.createUpdaterArtifacts が true になっているか確かめてください。"
+          echo "sha256=$(sha256sum "$installer" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: インストーラを release ジョブに渡す
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ github.run_attempt }}
+          path: target/release/bundle/nsis/Kiroscribe_${{ needs.preflight.outputs.version }}_x64-setup.exe
+          if-no-files-found: error
+
+  release:
+    name: 署名・リリース
+    needs: [preflight, installer-e2e, build]
+    runs-on: ubuntu-26.04
+    # 署名の鍵を使い、Release を公開するジョブ。Environment に承認者を設定すると、承認されるまで始まらない
+    environment: update-signing
+    permissions:
+      contents: write # Release の作成と、ファイルの添付
+      id-token: write # ビルドの来歴の証明（attestation）に署名するための、短時間だけ有効な証明書の取得
+      attestations: write # 証明をこのリポジトリに登録する
+    steps:
+      # persist-credentials: false … トークンを .git/config に残さない
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: 確認済みのリリースノートを取得
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.preflight.outputs.notes }}
+          path: release-assets
+
+      - name: ビルドしたインストーラを取得
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.installer }}
+          path: release-assets/installer
+
+      - name: インストーラの確認
+        id: installer
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          installer="release-assets/installer/Kiroscribe_${VERSION}_x64-setup.exe"
+          echo "$SHA256  $installer" | sha256sum -c -
+          echo "path=$installer" >> "$GITHUB_OUTPUT"
+
+      # 同じ版が公開済みなら、署名と添付は変えない（違うインストーラなら、ここで止める）
+      - name: 公開済みのリリースの確認
+        id: published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+        run: |
+          node scripts/check-published-installer.mjs \
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG" --installer "$INSTALLER"
+
+      - name: 署名鍵の Secret の確認
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_MLDSA65_PRIVATE_KEY: ${{ secrets.UPDATE_MLDSA65_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error title=署名鍵が未設定です::Secret「TAURI_SIGNING_PRIVATE_KEY」が設定されていません。リポジトリの Settings → Secrets and variables → Actions（または Settings → Environments → update-signing）で、アプリ内更新の署名に使う秘密鍵を登録してから、このワークフローを再実行してください。"
             exit 1
+          fi
+          # 中身が鍵の形をしているか（鍵ファイルの中身は base64 の 1 行で、復号すると決まった書き出しになる）。
+          # 貼り間違いを、署名の前に見つける。鍵そのものは表示しない
+          if ! printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" | tr -d ' \r\n' | base64 -d 2> /dev/null | head -c 60 | grep -q '^untrusted comment: .*secret key'; then
+            echo "::error title=署名鍵の形が違います::Secret「TAURI_SIGNING_PRIVATE_KEY」の中身が、署名鍵の形になっていません。鍵ファイル（.key）をテキストエディタで開き、中身の 1 行をまるごと貼り付けて登録し直してください（ファイル名や Secret の名前ではなく、ファイルの中身です）。"
+            exit 1
+          fi
+          if [ -z "$UPDATE_MLDSA65_PRIVATE_KEY" ]; then
+            echo "::error title=署名鍵が未設定です::Secret「UPDATE_MLDSA65_PRIVATE_KEY」が設定されていません。Settings → Environments → update-signing で、追加の署名の秘密鍵を登録してから、このワークフローを再実行してください。"
+            exit 1
+          fi
+
+      # 鍵を読むジョブでは依存関係を取得しないので、Tauri CLI は配布物を SHA-256 で固定して使う
+      - name: 署名に使う Tauri CLI の取得
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/cargo-tauri.tgz" \
+            https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz
+          echo "b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a  $RUNNER_TEMP/cargo-tauri.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-tauri.tgz" -C "$RUNNER_TEMP" cargo-tauri
+
+      # インストーラの隣に署名（.exe.sig）ができる。
+      # 秘密鍵にパスワードがなければ、TAURI_SIGNING_PRIVATE_KEY_PASSWORD の Secret は未設定のままでよい
+      - name: 更新の署名（minisign）
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          PUBLISHED: ${{ steps.published.outputs.published }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+        run: |
+          if [ "$PUBLISHED" = true ]; then
+            echo "公開済みなので、署名しません"
+            exit 0
+          fi
+          "$RUNNER_TEMP/cargo-tauri" signer sign --app-version "$VERSION" "$INSTALLER"
+
+      - name: 更新の追加の署名（ML-DSA-65）
+        shell: bash
+        env:
+          UPDATE_MLDSA65_PRIVATE_KEY: ${{ secrets.UPDATE_MLDSA65_PRIVATE_KEY }}
+          PUBLISHED: ${{ steps.published.outputs.published }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+        run: |
+          if [ "$PUBLISHED" = true ]; then
+            echo "公開済みなので、署名しません"
+            exit 0
+          fi
+          printf '%s' "$UPDATE_MLDSA65_PRIVATE_KEY" | python3 scripts/update_signature.py sign \
+            --product kiroscribe --target windows-nsis --version "$VERSION" --allow-prerelease \
+            --artifact "$INSTALLER" --public-key crates/update-trust/keys/mldsa65.pub \
+            --output release-assets/mldsa65.json
+
+      - name: 署名の確認と latest.json の作成
+        shell: bash
+        env:
+          PUBLISHED: ${{ steps.published.outputs.published }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+        run: |
+          if [ "$PUBLISHED" = true ]; then
+            echo "公開済みなので、latest.json は作りません"
+            exit 0
           fi
 
           # 秘密鍵と、アプリに埋め込む公開鍵が対になっているか（違っていると、利用者は更新に失敗する）
           node scripts/verify-update-signature.mjs \
-            --file "$installer" --signature "$installer.sig" --config src-tauri/tauri.conf.json
+            --file "$INSTALLER" --signature "$INSTALLER.sig" --config src-tauri/tauri.conf.json
 
           node scripts/make-latest-json.mjs \
             --version "$VERSION" \
-            --installer "$name" \
-            --signature "$installer.sig" \
+            --installer "$(basename "$INSTALLER")" \
+            --signature "$INSTALLER.sig" \
+            --mldsa65 release-assets/mldsa65.json \
             --notes "$NOTES_FILE" \
             --repo "$GITHUB_REPOSITORY" \
             --output "$LATEST_JSON"
           cat "$LATEST_JSON"
 
-          echo "installer=$installer" >> "$GITHUB_OUTPUT"
+          python3 scripts/update_signature.py check \
+            --product kiroscribe --target windows-nsis --version "$VERSION" --allow-prerelease \
+            --artifact "$INSTALLER" --public-key crates/update-trust/keys/mldsa65.pub \
+            --manifest "$LATEST_JSON"
 
       # 利用者のアプリは、1 つ前のリリースに埋め込まれた公開鍵で更新の署名を確かめる。
       # 鍵を作り直してしまった・取り違えた場合に、利用者が更新できなくなるのを公開の前に止める。
@@ -270,7 +385,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.preflight.outputs.tag }}
-          INSTALLER: ${{ steps.assets.outputs.installer }}
+          PUBLISHED: ${{ steps.published.outputs.published }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
         run: |
           previous="$(gh release list --exclude-drafts --exclude-pre-releases --limit 50 --json tagName \
             --jq "[.[] | select(.tagName != \"$TAG\")][0].tagName // empty")"
@@ -281,7 +397,8 @@ jobs:
           config="release-assets/previous-tauri.conf.json"
           gh api -H "Accept: application/vnd.github.raw+json" \
             "repos/$GH_REPO/contents/src-tauri/tauri.conf.json?ref=$previous" > "$config"
-          if ! node scripts/verify-update-signature.mjs \
+          # 公開済みのときは署名していないので、公開したリリースの確認で、この公開鍵を使う
+          if [ "$PUBLISHED" != true ] && ! node scripts/verify-update-signature.mjs \
             --file "$INSTALLER" --signature "$INSTALLER.sig" --config "$config"; then
             echo "::error title=1 つ前のリリースの公開鍵で検証できません::$previous を使っている利用者は、この更新の署名を確かめられず、更新できません。署名鍵（Secret の TAURI_SIGNING_PRIVATE_KEY）が、$previous の tauri.conf.json の公開鍵と対になっているか確かめてください。"
             exit 1
@@ -295,7 +412,7 @@ jobs:
       - name: SHA256SUMS.txt の作成
         shell: bash
         env:
-          INSTALLER: ${{ steps.assets.outputs.installer }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
         run: |
           hash="$(sha256sum "$INSTALLER" | cut -d ' ' -f 1)"
           if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then
@@ -311,9 +428,10 @@ jobs:
       # GitHub に登録する（`gh attestation verify <ファイル> --repo <owner/name>` で確かめられる）。
       # 公開の前に行い、証明を付けられなかったときは Release を作らない
       - name: ビルドの来歴の証明（attestation）
+        if: steps.published.outputs.published != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ steps.assets.outputs.installer }}
+          subject-path: ${{ steps.installer.outputs.path }}
 
       # 同じタグで実行し直しても壊れないよう、Release が既にあれば添付ファイルと本文を上書きする
       - name: GitHub Release の作成
@@ -323,7 +441,8 @@ jobs:
           GH_REPO: ${{ github.repository }} # checkout でトークンを残していないので、対象のリポジトリを明示する
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
-          INSTALLER: ${{ steps.assets.outputs.installer }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+          PUBLISHED: ${{ steps.published.outputs.published }}
         run: |
           tag="$TAG"
           title="Kiroscribe $VERSION"
@@ -335,7 +454,9 @@ jobs:
             *-*) prerelease=true ;;
           esac
 
-          if gh release view "$tag" > /dev/null 2>&1; then
+          if [ "$PUBLISHED" = true ]; then
+            echo "Release $tag は同じインストーラで公開済みなので、添付ファイルと本文は変えません"
+          elif gh release view "$tag" > /dev/null 2>&1; then
             echo "Release $tag は既にあるので、添付ファイルと本文を上書きします"
             # latest.json は、指している先のインストーラを置き換えたあとで置き換える
             gh release upload "$tag" "$INSTALLER" "$INSTALLER.sig" "$SUMS_FILE" --clobber
@@ -376,11 +497,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
-          INSTALLER: ${{ steps.assets.outputs.installer }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
           PREVIOUS_CONFIG: ${{ steps.previous.outputs.config }}
         run: |
           args=(--repo "$GH_REPO" --version "$VERSION" --installer "$INSTALLER" --sums "$SUMS_FILE" \
-            --config src-tauri/tauri.conf.json)
+            --config src-tauri/tauri.conf.json --save-dir release-assets/published)
           if [ -n "$PREVIOUS_CONFIG" ]; then
             args+=(--previous-config "$PREVIOUS_CONFIG")
           fi
@@ -389,6 +510,14 @@ jobs:
           esac
           ok=true
           node scripts/verify-published-release.mjs "${args[@]}" || ok=false
+          # 取得し直した latest.json とインストーラについて、追加の署名を確かめる
+          if [ "$ok" = true ]; then
+            python3 scripts/update_signature.py check \
+              --product kiroscribe --target windows-nsis --version "$VERSION" --allow-prerelease \
+              --artifact "release-assets/published/$(basename "$INSTALLER")" \
+              --public-key crates/update-trust/keys/mldsa65.pub \
+              --manifest release-assets/published/latest.json || ok=false
+          fi
           # ビルドの来歴の証明（attestation）が、公開したインストーラに対して確かめられること
           # 一時的な通信のエラーでプレリリースに戻さないよう、間を空けて 3 回まで試す
           if [ "$ok" = true ]; then

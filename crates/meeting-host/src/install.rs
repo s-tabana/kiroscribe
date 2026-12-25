@@ -58,7 +58,7 @@ pub struct DeferredHost {
     pub kind: &'static str,
 }
 
-/// 権限や使用中以外の理由で消せなかった古い版。消し直しはしない。
+/// 権限や使用中以外の理由で消せなかった古い版。この版だけが残ったときは、起動したままの消し直しをしない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedHost {
     pub version: String,
@@ -478,7 +478,7 @@ mod tests {
         path
     }
 
-    // [MTG-045]
+    // [MTG-045][MTG-184][MTG-185]
     #[test]
     fn registers_two_manifests_and_four_keys_without_rewriting_the_same_values() {
         let root = crate::test_dir("register");
@@ -519,7 +519,33 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    /// Chrome・Edge・Chromium のキーには chromium.json、Mozilla のキーには firefox.json のフルパスを書く。
+    // [MTG-184]
+    #[test]
+    fn each_browser_key_points_to_its_manifest() {
+        let root = crate::test_dir("keys");
+        let _cleanup = crate::RemoveDir(root.clone());
+        let local = root.join("local");
+        let mut registry = MemoryRegistry::default();
+        register(&bundled(&root), "0.5.2", &local, &mut registry).unwrap();
+        let host = local.join(DATA_DIR).join(HOST_DIR);
+        for (vendor, manifest) in [
+            (r"Google\Chrome", CHROMIUM_MANIFEST),
+            (r"Microsoft\Edge", CHROMIUM_MANIFEST),
+            ("Chromium", CHROMIUM_MANIFEST),
+            ("Mozilla", FIREFOX_MANIFEST),
+        ] {
+            let key =
+                format!(r"Software\{vendor}\NativeMessagingHosts\dev.kiroscribe.meeting_signals");
+            assert_eq!(
+                registry.read_default(&key).unwrap(),
+                Some(host.join(manifest).display().to_string()),
+                "{key}"
+            );
+        }
+    }
+
+    // [MTG-187][MTG-191]
     #[test]
     fn removes_old_versions_and_temps_and_keeps_the_signal_file_on_uninstall() {
         let root = crate::test_dir("uninstall");
@@ -548,7 +574,42 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    /// マニフェストは一時ファイルから置き換える。マニフェストもホストも、成功しても失敗しても一時ファイルを残さない。
+    // [MTG-186]
+    #[test]
+    fn registration_leaves_no_temporary_files() {
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let root = crate::test_dir("manifest-temp");
+        let _cleanup = crate::RemoveDir(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(CHROMIUM_MANIFEST);
+        fs::write(&path, b"old").unwrap();
+        write_if_changed(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(&root), [CHROMIUM_MANIFEST]);
+
+        // 一時ファイルを書いた後の置き換えだけを失敗させる
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let parent = blocked.join("..");
+        assert!(write_if_changed(&parent, b"new").is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let source = blocked.join("source.exe");
+        fs::write(&source, b"host").unwrap();
+        assert!(copy_exe(&source, &parent).is_err());
+        assert_eq!(names(&root), ["blocked", CHROMIUM_MANIFEST]);
+        let host = blocked.join("host.exe");
+        copy_exe(&source, &host).unwrap();
+        assert_eq!(names(&blocked), ["host.exe", "source.exe"]);
+    }
+
     #[test]
     fn deletes_the_temp_file_when_replacing_the_host_fails() {
         let root = crate::test_dir("temp");
@@ -564,7 +625,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    // [MTG-187][MTG-189]
     #[test]
     fn a_busy_old_host_is_left_and_removed_on_the_next_cleanup() {
         let root = crate::test_dir("busy-host");
@@ -633,7 +694,71 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    // [MTG-045]
+    /// 使用中で残した版を消し直すときは、別の理由で失敗した版も消し直す。
+    // [MTG-190]
+    #[test]
+    fn a_version_that_failed_for_another_reason_is_tried_again_with_the_busy_one() {
+        let root = crate::test_dir("retry-failed");
+        let _cleanup = crate::RemoveDir(root.clone());
+        for version in ["0.4.9", "0.5.0", "0.5.1"] {
+            fs::create_dir_all(root.join(version)).unwrap();
+        }
+        let first = remove_old_versions_with(&root, "0.5.1", |path| {
+            let busy = path.ends_with("0.5.0");
+            Err(std::io::Error::from_raw_os_error(if busy {
+                32
+            } else {
+                1392
+            }))
+        })
+        .unwrap();
+        let versions = |cleanup: &HostCleanup| {
+            let deferred: Vec<_> = cleanup.deferred.iter().map(|v| v.version.clone()).collect();
+            let failed: Vec<_> = cleanup.failed.iter().map(|v| v.version.clone()).collect();
+            (deferred, failed)
+        };
+        assert_eq!(
+            versions(&first),
+            (vec!["0.5.0".to_string()], vec!["0.4.9".to_string()])
+        );
+
+        let second = remove_old_versions_with(&root, "0.5.1", |path| fs::remove_dir_all(path));
+        assert_eq!(second.unwrap().removed, ["0.4.9", "0.5.0"]);
+    }
+
+    /// 前の起動で残した版は、残した理由を問わず、次の起動の登録で消し直す。
+    // [MTG-188][MTG-190]
+    #[test]
+    fn the_next_startup_removes_every_version_left_behind() {
+        let root = crate::test_dir("next-startup");
+        let _cleanup = crate::RemoveDir(root.clone());
+        let local = root.join("local");
+        let host = local.join(DATA_DIR).join(HOST_DIR);
+        for version in ["0.4.9", "0.5.0"] {
+            fs::create_dir_all(host.join(version)).unwrap();
+            fs::write(host.join(version).join(HOST_EXE_NAME), b"old").unwrap();
+        }
+        let left = remove_old_versions_with(&host, "0.5.1", |path| {
+            let busy = path.ends_with("0.5.0");
+            Err(std::io::Error::from_raw_os_error(if busy {
+                32
+            } else {
+                1392
+            }))
+        })
+        .unwrap();
+        assert_eq!((left.deferred.len(), left.failed.len()), (1, 1));
+        assert!(host.join("0.4.9").is_dir() && host.join("0.5.0").is_dir());
+
+        let mut registry = MemoryRegistry::default();
+        let cleanup = register(&bundled(&root), "0.5.1", &local, &mut registry).unwrap();
+        assert_eq!(cleanup.removed, ["0.4.9", "0.5.0"]);
+        assert!(cleanup.deferred.is_empty() && cleanup.failed.is_empty());
+        assert!(!host.join("0.4.9").exists() && !host.join("0.5.0").exists());
+        assert!(host.join("0.5.1").join(HOST_EXE_NAME).is_file());
+    }
+
+    // [MTG-187]
     #[test]
     fn cleanup_does_not_ask_to_delete_the_current_version() {
         let root = crate::test_dir("keep-current");

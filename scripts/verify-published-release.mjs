@@ -7,7 +7,8 @@
 //     --installer target/release/bundle/nsis/Kiroscribe_0.4.0_x64-setup.exe \
 //     --sums release-assets/SHA256SUMS.txt \
 //     --config src-tauri/tauri.conf.json \
-//     [--previous-config <1 つ前のリリースの tauri.conf.json>] [--prerelease] [--timeout-seconds 600]
+//     [--previous-config <1 つ前のリリースの tauri.conf.json>] [--prerelease] [--timeout-seconds 600] \
+//     [--save-dir <確かめたファイルを残す場所>]
 //
 // 確かめること:
 // 1. このリリースに添付した latest.json・SHA256SUMS.txt・.sig が、ビルドしたものと同じ
@@ -23,14 +24,14 @@
 // 署名、署名の検証）も確かめ直す。
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { UsageError, isMain, readOptions, run } from "./lib/cli.mjs";
 import { formatKeyId, verifySignature } from "./lib/minisign.mjs";
 import { readPublicKey } from "./verify-update-signature.mjs";
 
 const USAGE =
-  "node scripts/verify-published-release.mjs --repo <owner/name> --version <バージョン> --installer <インストーラ> --sums <SHA256SUMS.txt> --config <tauri.conf.json> [--previous-config <tauri.conf.json>] [--prerelease] [--timeout-seconds 600]";
+  "node scripts/verify-published-release.mjs --repo <owner/name> --version <バージョン> --installer <インストーラ> --sums <SHA256SUMS.txt> --config <tauri.conf.json> [--previous-config <tauri.conf.json>] [--prerelease] [--timeout-seconds 600] [--save-dir <場所>]";
 
 // updater が Windows（64 ビット）で探すキー（make-latest-json.mjs と同じ）
 const WINDOWS_TARGET = "windows-x86_64";
@@ -78,11 +79,12 @@ function parseLatest(text, url) {
 /**
  * 公開したリリースを確かめる。問題がなければ、確かめた内容の要約（文字列の配列）を返す。
  * 問題が続けば UsageError を投げる。
- * options: { repo, version, installer, sums, pubkeys: [{ label, pubkey }], prerelease, baseUrl, timeoutMs, intervalMs }
+ * options: { repo, version, installer, sums, pubkeys: [{ label, pubkey }], prerelease, baseUrl, timeoutMs, intervalMs, saveDir }
+ * saveDir を指定すると、確かめたこのリリースの latest.json と、取得したインストーラをそこに書く
  * 2 つ目の引数: { fetch, sleep, log }（テストで差し替える。log は、確かめ直すときの知らせ）
  */
 export async function verifyPublishedRelease(options, { fetch: fetchImpl = globalThis.fetch, sleep, log = console.log } = {}) {
-  const { repo, version, prerelease = false, baseUrl = "https://github.com", timeoutMs = 600_000, intervalMs = 10_000 } =
+  const { repo, version, prerelease = false, baseUrl = "https://github.com", timeoutMs = 600_000, intervalMs = 10_000, saveDir } =
     options;
   const wait = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const name = basename(options.installer);
@@ -105,7 +107,8 @@ export async function verifyPublishedRelease(options, { fetch: fetchImpl = globa
   const attempt = async () => {
     const report = [];
     // 1. このリリースに添付したもの
-    const own = parseLatest(await get(fetchImpl, `${download}/latest.json`), `${download}/latest.json`);
+    const ownText = await get(fetchImpl, `${download}/latest.json`);
+    const own = parseLatest(ownText, `${download}/latest.json`);
     if (own.version !== version) {
       throw new UsageError(`このリリースの latest.json の version が「${own.version}」です（${version} のはず）`);
     }
@@ -159,6 +162,11 @@ export async function verifyPublishedRelease(options, { fetch: fetchImpl = globa
       }
       report.push(`署名を${label}で確認しました（鍵 ID ${formatKeyId(sig.keyId)}）`);
     }
+    if (saveDir) {
+      mkdirSync(saveDir, { recursive: true });
+      writeFileSync(join(saveDir, "latest.json"), ownText);
+      writeFileSync(join(saveDir, name), fetched);
+    }
     return report;
   };
 
@@ -190,6 +198,7 @@ async function main(argv) {
       prerelease: { flag: true },
       "timeout-seconds": {},
       "base-url": {},
+      "save-dir": {},
     },
     USAGE,
   );
@@ -210,6 +219,7 @@ async function main(argv) {
     prerelease: options.prerelease ?? false,
     baseUrl: options["base-url"] ?? "https://github.com",
     timeoutMs: timeoutSeconds * 1000,
+    saveDir: options["save-dir"],
   });
   console.log(`公開したリリース ${options.version} を確かめました:\n${report.map((line) => `- ${line}`).join("\n")}`);
 }

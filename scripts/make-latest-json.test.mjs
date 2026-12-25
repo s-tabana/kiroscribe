@@ -17,7 +17,10 @@ const SIGNATURE = signForTest(key, Buffer.from("installer"), {
   version: "0.2.0",
 });
 
+const MLDSA65 = { statement: "c3RhdGVtZW50", signatures: ["c2lnbmF0dXJl"] };
+
 const base = {
+  mldsa65: MLDSA65,
   version: "0.2.0",
   installer: INSTALLER,
   signature: `${SIGNATURE}\n`,
@@ -42,7 +45,14 @@ test("[REL-005] Tauri updater の静的な JSON の形で組み立てる", () =>
         url: "https://github.com/s-tabana/kiroscribe/releases/download/v0.2.0/Kiroscribe_0.2.0_x64-setup.exe",
       },
     },
+    mldsa65: MLDSA65,
   });
+});
+
+test("[REL-013] 追加の署名の記述と署名を持たない内容では作らない", () => {
+  for (const mldsa65 of [undefined, null, "x", {}, { statement: "x" }, { signatures: ["x"] }, { statement: "x", signatures: [] }]) {
+    assert.throws(() => buildLatestJson({ ...base, mldsa65 }), /mldsa65/, JSON.stringify(mldsa65));
+  }
 });
 
 test("[REL-005] signature は .sig の中身そのもの（前後の空白・改行だけを落とす）", () => {
@@ -132,6 +142,8 @@ test("[REL-005] コマンドとして実行すると、JSON をファイルか�
     const notesPath = join(dir, "notes.md");
     writeFileSync(sigPath, SIGNATURE);
     writeFileSync(notesPath, "- 更新の内容\n");
+    const mldsa65Path = join(dir, "mldsa65.json");
+    writeFileSync(mldsa65Path, JSON.stringify(MLDSA65));
     const args = [
       SCRIPT,
       "--version", "0.2.0",
@@ -139,12 +151,14 @@ test("[REL-005] コマンドとして実行すると、JSON をファイルか�
       "--signature", sigPath,
       "--notes", notesPath,
       "--repo", "s-tabana/kiroscribe",
+      "--mldsa65", mldsa65Path,
     ];
 
     const toStdout = spawnSync(process.execPath, args, { encoding: "utf8" });
     assert.equal(toStdout.status, 0, toStdout.stderr);
     const printed = JSON.parse(toStdout.stdout);
-    assert.deepEqual(Object.keys(printed), ["version", "notes", "pub_date", "platforms"]);
+    assert.deepEqual(Object.keys(printed), ["version", "notes", "pub_date", "platforms", "mldsa65"]);
+    assert.deepEqual(printed.mldsa65, MLDSA65);
     assert.equal(printed.notes, "- 更新の内容");
 
     const output = join(dir, "out", "latest.json");
@@ -177,12 +191,45 @@ test("[REL-005] コマンドとして実行し、署名ファイルがなけれ�
         "--signature", join(dir, "missing.sig"),
         "--notes", notesPath,
         "--repo", "s-tabana/kiroscribe",
+        "--mldsa65", notesPath,
       ],
       { encoding: "utf8", env: { ...process.env, GITHUB_ACTIONS: "" } },
     );
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
     assert.match(result.stderr, /エラー: 署名ファイル（.*missing\.sig）を読めません/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[REL-013] コマンドは --mldsa65 が無いか JSON でなければ、終了コード 1 にする", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kiroscribe-latest-"));
+  try {
+    const sigPath = join(dir, `${INSTALLER}.sig`);
+    const notesPath = join(dir, "notes.md");
+    writeFileSync(sigPath, SIGNATURE);
+    writeFileSync(notesPath, "- 更新の内容\n");
+    const args = [
+      SCRIPT,
+      "--version", "0.2.0",
+      "--installer", INSTALLER,
+      "--signature", sigPath,
+      "--notes", notesPath,
+      "--repo", "s-tabana/kiroscribe",
+    ];
+    for (const [extra, reason] of [
+      [[], /引数が足りません: --mldsa65/],
+      [["--mldsa65", notesPath], /mldsa65.*JSON/],
+    ]) {
+      const result = spawnSync(process.execPath, [...args, ...extra], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_ACTIONS: "" },
+      });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, reason);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

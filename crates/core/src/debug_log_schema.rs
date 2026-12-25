@@ -562,7 +562,7 @@ pub enum RestartKind {
     Auto,
 }
 
-/// 更新失敗の大分類（LOG-004 の 5 区分）。
+/// 更新失敗の大分類（LOG-020 の 5 区分）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpdateFailureKind {
@@ -610,6 +610,19 @@ pub enum UpdateFailureCause {
     ArchiveExtract,
     Tauri,
     Other,
+    /// ここから `Artifact` までは、追加の署名（ML-DSA-65）の検証で断った理由。
+    Envelope,
+    Signature,
+    Format,
+    Product,
+    Channel,
+    Target,
+    VersionMismatch,
+    NotNewer,
+    Size,
+    Artifact,
+    /// 更新の情報が大きさの上限を超えた。
+    ResponseTooLarge,
 }
 
 /// 手動更新を見送った理由。
@@ -620,7 +633,7 @@ pub enum UpdatePostponeReason {
     AiBusy,
 }
 
-/// 自動更新の判断理由（LOG-004）。
+/// 自動更新の判断理由（LOG-024）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AutoDecisionReason {
@@ -685,7 +698,7 @@ pub enum StopReasonKind {
     TestHarness,
 }
 
-/// ストリーム作り直しの理由（LOG-006）。
+/// ストリーム作り直しの理由（LOG-052）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StreamRebuildReason {
@@ -1244,6 +1257,12 @@ pub enum LogEvent {
         current: String,
         available: Option<String>,
     },
+    /// 今と同じ版の更新の情報で、追加の署名の検証が働くかを調べた結果。
+    UpdateSelfChecked {
+        version: String,
+        /// 合格なら `None`。
+        refusal: Option<UpdateFailureCause>,
+    },
     UpdateAutoDecision {
         install: bool,
         reason: AutoDecisionReason,
@@ -1269,6 +1288,8 @@ pub enum LogEvent {
     },
     UpdateCheckFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
         status: Option<u16>,
@@ -1277,6 +1298,8 @@ pub enum LogEvent {
     },
     UpdateDownloadFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         auto: bool,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
@@ -1286,6 +1309,8 @@ pub enum LogEvent {
     },
     UpdateInstallFailed {
         current: String,
+        /// 追加の署名の検証で断った更新の版。ほかの失敗では書かない。
+        version: Option<String>,
         auto: bool,
         kind: UpdateFailureKind,
         cause: UpdateFailureCause,
@@ -1434,6 +1459,11 @@ pub enum LogEvent {
     },
     IndexFileWriteFailed {
         op: IndexFileOp,
+        /// 過去のノートの失敗だけに付ける。
+        source: Option<IndexSource>,
+        diagnostic: ErrorDiagnostic,
+    },
+    IndexOpenFailed {
         diagnostic: ErrorDiagnostic,
     },
     BrowserReadStarted {
@@ -1630,6 +1660,13 @@ pub enum IndexFileOp {
     Remove,
 }
 
+/// 索引に書き込めなかった資料の種類（`companion.index.write_failed` の `source`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexSource {
+    Note,
+}
+
 /// 相棒のウィンドウを作成できなかった失敗の分類（`companion.window.failed` の `kind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1720,6 +1757,9 @@ impl LogEvent {
             | Self::UpdateCheckFailed { .. }
             | Self::UpdateDownloadFailed { .. }
             | Self::UpdateInstallFailed { .. }
+            | Self::UpdateSelfChecked {
+                refusal: Some(_), ..
+            }
             | Self::RecordingDevicesFailed { .. }
             | Self::RecordingStartFailed { .. }
             | Self::RecordingError { .. }
@@ -1728,6 +1768,7 @@ impl LogEvent {
             | Self::ModelsFetchFailed { .. }
             | Self::CompanionFailed { .. }
             | Self::IndexFileWriteFailed { .. }
+            | Self::IndexOpenFailed { .. }
             | Self::CompanionWindowFailed { .. }
             | Self::CompanionWindowProtection {
                 status: ContentProtectionStatus::Failed,
@@ -1777,6 +1818,7 @@ impl LogEvent {
             Self::LogSubmitDone { .. } => "log.submit.done",
             Self::LogSubmitFailed { .. } => "log.submit.failed",
             Self::UpdateChecked { .. } => "update.checked",
+            Self::UpdateSelfChecked { .. } => "update.self_checked",
             Self::UpdateAutoDecision { .. } => "update.auto_decision",
             Self::UpdateInstalling { .. } => "update.installing",
             Self::UpdateInstallPostponed { .. } => "update.install_postponed",
@@ -1809,6 +1851,7 @@ impl LogEvent {
             Self::CompanionFinished { .. } => "companion.finished",
             Self::CompanionFailed { .. } => "companion.failed",
             Self::IndexFileWriteFailed { .. } => "companion.index.write_failed",
+            Self::IndexOpenFailed { .. } => "companion.index.open_failed",
             Self::BrowserReadStarted { .. } => "companion.browser.started",
             Self::BrowserReadFinished { .. } => "companion.browser.finished",
             Self::CompanionSuggested => "companion.suggested",
@@ -2064,8 +2107,16 @@ impl LogEvent {
                 fields.insert("auto".into(), json!(auto));
                 fields.insert("reason".into(), json!(reason));
             }
+            Self::UpdateSelfChecked { version, refusal } => {
+                fields.insert("version".into(), json!(sanitize_version(&version)));
+                fields.insert("passed".into(), json!(refusal.is_none()));
+                if let Some(cause) = refusal {
+                    fields.insert("cause".into(), json!(cause));
+                }
+            }
             Self::UpdateCheckFailed {
                 current,
+                version,
                 kind,
                 cause,
                 status,
@@ -2073,6 +2124,9 @@ impl LogEvent {
                 os_error,
             } => {
                 fields.insert("current".into(), json!(sanitize_version(&current)));
+                if let Some(version) = version {
+                    fields.insert("version".into(), json!(sanitize_version(&version)));
+                }
                 fields.insert("kind".into(), json!(kind));
                 fields.insert("cause".into(), json!(cause));
                 if let Some(status) = status {
@@ -2087,6 +2141,7 @@ impl LogEvent {
             }
             Self::UpdateDownloadFailed {
                 current,
+                version,
                 auto,
                 kind,
                 cause,
@@ -2096,6 +2151,7 @@ impl LogEvent {
             }
             | Self::UpdateInstallFailed {
                 current,
+                version,
                 auto,
                 kind,
                 cause,
@@ -2104,6 +2160,9 @@ impl LogEvent {
                 os_error,
             } => {
                 fields.insert("current".into(), json!(sanitize_version(&current)));
+                if let Some(version) = version {
+                    fields.insert("version".into(), json!(sanitize_version(&version)));
+                }
                 fields.insert("auto".into(), json!(auto));
                 fields.insert("kind".into(), json!(kind));
                 fields.insert("cause".into(), json!(cause));
@@ -2372,11 +2431,27 @@ impl LogEvent {
                     fields.insert("osError".into(), json!(code));
                 }
             }
-            Self::IndexFileWriteFailed { op, diagnostic } => {
+            Self::IndexFileWriteFailed {
+                op,
+                source,
+                diagnostic,
+            } => {
                 fields.insert("op".into(), json!(op));
+                if let Some(source) = source {
+                    fields.insert("source".into(), json!(source));
+                }
                 fields.insert("kind".into(), json!(diagnostic.kind));
                 if let Some(code) = diagnostic.sqlite_code {
                     fields.insert("sqliteCode".into(), json!(code));
+                }
+            }
+            Self::IndexOpenFailed { diagnostic } => {
+                fields.insert("kind".into(), json!(diagnostic.kind));
+                if let Some(code) = diagnostic.sqlite_code {
+                    fields.insert("sqliteCode".into(), json!(code));
+                }
+                if let Some(code) = diagnostic.os_error {
+                    fields.insert("osError".into(), json!(code));
                 }
             }
             Self::BrowserReadStarted { profiles } => {
@@ -2696,6 +2771,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "log.submit.done"
             | "log.submit.failed"
             | "update.checked"
+            | "update.self_checked"
             | "update.auto_decision"
             | "update.installing"
             | "update.install_postponed"
@@ -2728,6 +2804,7 @@ pub(crate) fn is_known_event(event: &str) -> bool {
             | "companion.finished"
             | "companion.failed"
             | "companion.index.write_failed"
+            | "companion.index.open_failed"
             | "companion.browser.started"
             | "companion.browser.finished"
             | "companion.suggested"
@@ -2909,6 +2986,11 @@ fn validate_event_fields(
             copy_version(raw, &mut out, "current", false);
             copy_version(raw, &mut out, "available", true);
         }
+        "update.self_checked" => {
+            copy_version(raw, &mut out, "version", false);
+            copy_bool(raw, &mut out, "passed");
+            copy_typed::<UpdateFailureCause>(raw, &mut out, "cause");
+        }
         "update.auto_decision" => {
             copy_bool(raw, &mut out, "install");
             copy_typed::<AutoDecisionReason>(raw, &mut out, "reason");
@@ -2949,6 +3031,7 @@ fn validate_event_fields(
         }
         "update.check_failed" | "update.download_failed" | "update.install_failed" => {
             copy_version(raw, &mut out, "current", false);
+            copy_version(raw, &mut out, "version", false);
             if event != "update.check_failed" {
                 copy_bool(raw, &mut out, "auto");
             }
@@ -3158,8 +3241,14 @@ fn validate_event_fields(
         }
         "companion.index.write_failed" => {
             copy_typed::<IndexFileOp>(raw, &mut out, "op");
+            copy_typed::<IndexSource>(raw, &mut out, "source");
             copy_typed::<ErrorKind>(raw, &mut out, "kind");
             copy_i32(raw, &mut out, "sqliteCode");
+        }
+        "companion.index.open_failed" => {
+            copy_typed::<ErrorKind>(raw, &mut out, "kind");
+            copy_i32(raw, &mut out, "sqliteCode");
+            copy_i32(raw, &mut out, "osError");
         }
         "companion.stopped" => {
             copy_typed::<CompanionStopReason>(raw, &mut out, "reason");
@@ -3865,7 +3954,7 @@ fn copy_digits_str(
 mod tests {
     use super::*;
 
-    // [LOG-005][MTG-052]
+    // [LOG-048]
     #[test]
     fn slack_check_accepts_only_known_reasons() {
         for reason in [
@@ -3885,7 +3974,51 @@ mod tests {
         }
     }
 
-    // [LOG-009][LOG-012]
+    /// 古い版のホストの後始末は、版の番号と理由の種類だけをログに書く。版の形でない名前（パスなど）は書かない。
+    // [MTG-189]
+    #[test]
+    fn host_cleanup_logs_only_versions_and_reasons() {
+        let path = r"C:\Users\sample-user\browser-host\0.5.0";
+        for (event, expected) in [
+            (
+                LogEvent::MeetingHostCleanupRemoved {
+                    versions: vec!["0.5.0".into(), path.into()],
+                },
+                json!({"versions": ["0.5.0"]}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupDeferred {
+                    versions: ["0.5.0", path]
+                        .map(|version| DeferredHostEntry {
+                            version: version.into(),
+                            kind: HostFailureKind::Busy,
+                        })
+                        .into(),
+                },
+                json!({"versions": [{"version": "0.5.0", "kind": "busy"}]}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupFailed {
+                    version: Some("0.5.0".into()),
+                    op: None,
+                    kind: HostFailureKind::IoError,
+                },
+                json!({"version": "0.5.0", "kind": "ioError"}),
+            ),
+            (
+                LogEvent::MeetingHostCleanupFailed {
+                    version: Some(path.into()),
+                    op: None,
+                    kind: HostFailureKind::IoError,
+                },
+                json!({"kind": "ioError"}),
+            ),
+        ] {
+            assert_eq!(Value::Object(event.into_fields()), expected);
+        }
+    }
+
+    // [LOG-012][LOG-079]
     #[test]
     fn companion_zip_fields_accept_only_fixed_values_and_numbers() {
         let raw = json!({
@@ -3904,7 +4037,7 @@ mod tests {
         assert_eq!(Value::Object(fields), json!({ "outcome": "found" }));
     }
 
-    // [LOG-009][LOG-013]
+    // [LOG-081]
     #[test]
     fn sanitize_app_source_file_accepts_only_app_rust_sources() {
         assert_eq!(
@@ -3933,7 +4066,7 @@ mod tests {
         }
     }
 
-    // [LOG-009][LOG-013]
+    // [LOG-081]
     #[test]
     fn panic_thread_kind_classifies_known_threads_only() {
         assert_eq!(PanicThreadKind::classify(None, true), PanicThreadKind::Main);
@@ -3975,7 +4108,7 @@ mod tests {
         );
     }
 
-    // [LOG-003][LOG-009][LOG-013]
+    // [LOG-003][LOG-073][LOG-080][LOG-081][LOG-083]
     #[test]
     fn lifecycle_events_validate_strictly_for_zip_bundle() {
         let exit_ok = validate_event_fields(
@@ -4129,7 +4262,60 @@ mod tests {
         );
     }
 
-    // [LOG-009][LOG-012][IDX-035]
+    // [LOG-077][IDX-128]
+    #[test]
+    fn note_index_write_failure_adds_only_a_known_source() {
+        let event = LogEvent::IndexFileWriteFailed {
+            op: IndexFileOp::Upsert,
+            source: Some(IndexSource::Note),
+            diagnostic: ErrorDiagnostic {
+                sqlite_code: Some(13),
+                ..ErrorDiagnostic::new(ErrorKind::DiskFull)
+            },
+        };
+        let key = event.event_name();
+        let expected =
+            json!({ "op": "upsert", "source": "note", "kind": "diskFull", "sqliteCode": 13 });
+        let mut fields = event.into_fields();
+        assert_eq!(fields, *expected.as_object().unwrap());
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            expected
+        );
+        fields.insert("source".into(), json!("sample/file.txt"));
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            json!({ "op": "upsert", "kind": "diskFull", "sqliteCode": 13 })
+        );
+    }
+
+    // [LOG-086][IDX-130]
+    #[test]
+    fn index_open_failure_only_keeps_kind_and_numbers() {
+        let event = LogEvent::IndexOpenFailed {
+            diagnostic: ErrorDiagnostic {
+                sqlite_code: Some(14),
+                os_error: Some(5),
+                ..ErrorDiagnostic::new(ErrorKind::CannotOpen)
+            },
+        };
+        let key = event.event_name();
+        assert_eq!(key, "companion.index.open_failed");
+        assert!(is_known_event(key));
+        assert_eq!(event.level(), Level::Error);
+        let expected = json!({ "kind": "cannotOpen", "sqliteCode": 14, "osError": 5 });
+        let mut fields = event.into_fields();
+        assert_eq!(fields, *expected.as_object().unwrap());
+        fields.insert("path".into(), json!("sample/search-index.db"));
+        fields.insert("op".into(), json!("upsert"));
+        fields.insert("source".into(), json!("note"));
+        assert_eq!(
+            Value::Object(validate_event_fields(key, &fields, false)),
+            expected
+        );
+    }
+
+    // [LOG-077][IDX-115]
     #[test]
     fn index_write_failure_only_keeps_operation_kind_and_sqlite_code() {
         for (op, name) in [
@@ -4138,6 +4324,7 @@ mod tests {
         ] {
             let event = LogEvent::IndexFileWriteFailed {
                 op,
+                source: None,
                 diagnostic: ErrorDiagnostic {
                     sqlite_code: Some(13),
                     os_error: Some(5),
@@ -4163,7 +4350,7 @@ mod tests {
 
     /// 相棒のウィンドウのログは状態・きっかけ・件数・失敗分類・保護結果だけを通し、
     /// 資料名・パス・発言・探した言葉を含めない。
-    // [LOG-008][LOG-009][LOG-012][CMP-053]
+    // [LOG-008][LOG-075][LOG-076][LOG-079][CMP-053]
     #[test]
     fn companion_window_log_events_validate_strictly_and_drop_content() {
         assert_eq!(UiView::from_raw(Some("companion")), UiView::Companion);
@@ -4253,7 +4440,7 @@ mod tests {
 
     /// 文字起こしの再試行・回復・停止時統計のログは定義済み欄だけを検証して通し、
     /// 本文・エラー文・API キー断片を含めない。
-    // [LOG-007][LOG-009]
+    // [LOG-007][LOG-009][LOG-056]
     #[test]
     fn transcription_retry_and_recovery_log_events_validate_strictly() {
         let note_id = SafeNoteId::from_raw("11111111-1111-4111-8111-111111111111");
@@ -4393,7 +4580,7 @@ mod tests {
     }
 
     /// 置き場所を検証していない単体名を MeetingCheckFields に渡しても other になる。
-    // [LOG-005][LOG-009]
+    // [LOG-025]
     #[test]
     fn unverified_bare_app_name_becomes_other_in_meeting_check() {
         let fields = MeetingCheckFields {
@@ -4427,7 +4614,7 @@ mod tests {
 
     /// すべての `LogEvent` 種別の代表値と主要な列挙値が ZIP に残ることを確かめる。
     /// 新しい `LogEvent` 種別を追加したとき、網羅 match でコンパイルエラーになり追加漏れを防げる。
-    // [LOG-009][LOG-011]
+    // [LOG-059][LOG-073]
     #[test]
     fn every_log_event_variant_round_trips_through_v2_validation() {
         use std::io::{BufRead, BufReader, Cursor};
@@ -4652,6 +4839,10 @@ mod tests {
                 version_skipped: false,
                 version: Some("0.5.12".into()),
             },
+            LogEvent::UpdateSelfChecked {
+                version: "0.5.11".into(),
+                refusal: Some(UpdateFailureCause::Envelope),
+            },
             LogEvent::UpdateInstalling {
                 auto: false,
                 from: "0.5.11".into(),
@@ -4663,6 +4854,7 @@ mod tests {
             },
             LogEvent::UpdateCheckFailed {
                 current: "0.5.11".into(),
+                version: Some("0.5.12".into()),
                 kind: UpdateFailureKind::Network,
                 cause: UpdateFailureCause::Network,
                 status: Some(503),
@@ -4671,6 +4863,7 @@ mod tests {
             },
             LogEvent::UpdateDownloadFailed {
                 current: "0.5.11".into(),
+                version: Some("0.5.12".into()),
                 auto: false,
                 kind: UpdateFailureKind::Signature,
                 cause: UpdateFailureCause::Minisign,
@@ -4680,6 +4873,7 @@ mod tests {
             },
             LogEvent::UpdateInstallFailed {
                 current: "0.5.11".into(),
+                version: None,
                 auto: true,
                 kind: UpdateFailureKind::Other,
                 cause: UpdateFailureCause::Io,
@@ -4819,6 +5013,13 @@ mod tests {
             },
             LogEvent::IndexFileWriteFailed {
                 op: IndexFileOp::Upsert,
+                source: None,
+                diagnostic: ErrorDiagnostic {
+                    sqlite_code: Some(5),
+                    ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
+                },
+            },
+            LogEvent::IndexOpenFailed {
                 diagnostic: ErrorDiagnostic {
                     sqlite_code: Some(5),
                     ..ErrorDiagnostic::new(ErrorKind::DatabaseBusy)
@@ -4970,6 +5171,7 @@ mod tests {
                 LogEvent::LogSubmitDone { .. } => "LogSubmitDone",
                 LogEvent::LogSubmitFailed { .. } => "LogSubmitFailed",
                 LogEvent::UpdateChecked { .. } => "UpdateChecked",
+                LogEvent::UpdateSelfChecked { .. } => "UpdateSelfChecked",
                 LogEvent::UpdateAutoDecision { .. } => "UpdateAutoDecision",
                 LogEvent::UpdateInstalling { .. } => "UpdateInstalling",
                 LogEvent::UpdateInstallPostponed { .. } => "UpdateInstallPostponed",
@@ -5002,6 +5204,7 @@ mod tests {
                 LogEvent::CompanionFinished { .. } => "CompanionFinished",
                 LogEvent::CompanionFailed { .. } => "CompanionFailed",
                 LogEvent::IndexFileWriteFailed { .. } => "IndexFileWriteFailed",
+                LogEvent::IndexOpenFailed { .. } => "IndexOpenFailed",
                 LogEvent::BrowserReadStarted { .. } => "BrowserReadStarted",
                 LogEvent::BrowserReadFinished { .. } => "BrowserReadFinished",
                 LogEvent::CompanionSuggested => "CompanionSuggested",
@@ -5223,7 +5426,7 @@ mod tests {
         }
     }
 
-    // [LOG-009]
+    // [LOG-014][LOG-061]
     #[test]
     fn only_public_names_from_the_saved_list_are_logged() {
         use crate::secrets::Provider;
@@ -5323,7 +5526,7 @@ mod tests {
         );
     }
 
-    // [LOG-009]
+    // [LOG-014][LOG-073]
     #[test]
     fn exported_lines_check_the_shape_of_model_names() {
         let model = |raw: &str, legacy: bool| {
@@ -5354,6 +5557,358 @@ mod tests {
             let line =
                 validate_event_fields("recording.started", fields.as_object().unwrap(), false);
             assert_eq!(line["transcriptionModel"], expected, "{provider}: {raw}");
+        }
+    }
+
+    // [LOG-020]
+    #[test]
+    fn a_refused_update_is_logged_with_its_kind_and_version_only() {
+        for (cause, name) in [
+            (UpdateFailureCause::Envelope, "envelope"),
+            (UpdateFailureCause::Signature, "signature"),
+            (UpdateFailureCause::Format, "format"),
+            (UpdateFailureCause::Product, "product"),
+            (UpdateFailureCause::Channel, "channel"),
+            (UpdateFailureCause::Target, "target"),
+            (UpdateFailureCause::VersionMismatch, "versionMismatch"),
+            (UpdateFailureCause::NotNewer, "notNewer"),
+            (UpdateFailureCause::Size, "size"),
+            (UpdateFailureCause::Artifact, "artifact"),
+            (UpdateFailureCause::ResponseTooLarge, "responseTooLarge"),
+        ] {
+            // 版は配信元の文字列なので、版の形でないものは残さない
+            for (version, logged) in [("0.6.0", "0.6.0"), ("<script>alert(1)</script>", "unknown")]
+            {
+                let line = LogEvent::UpdateCheckFailed {
+                    current: "0.5.18".into(),
+                    version: Some(version.into()),
+                    kind: UpdateFailureKind::Signature,
+                    cause,
+                    status: None,
+                    io_kind: None,
+                    os_error: None,
+                }
+                .into_line("2026-12-24T09:00:00.000+09:00".into());
+                assert_eq!(
+                    Value::Object(line.fields.clone()),
+                    json!({
+                        "current": "0.5.18",
+                        "version": logged,
+                        "kind": "signature",
+                        "cause": name,
+                    })
+                );
+                assert_eq!(
+                    validate_event_fields("update.check_failed", &line.fields, false),
+                    line.fields
+                );
+            }
+        }
+    }
+
+    // [LOG-021][UPD-037]
+    #[test]
+    fn the_self_check_result_is_logged_with_the_version() {
+        for (refusal, expected) in [
+            (None, json!({ "version": "0.6.0", "passed": true })),
+            (
+                Some(UpdateFailureCause::Signature),
+                json!({ "version": "0.6.0", "passed": false, "cause": "signature" }),
+            ),
+        ] {
+            let line = LogEvent::UpdateSelfChecked {
+                version: "0.6.0".into(),
+                refusal,
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.self_checked");
+            assert_eq!(Value::Object(line.fields.clone()), expected);
+            assert!(is_known_event(&line.event));
+            assert_eq!(
+                validate_event_fields(&line.event, &line.fields, false),
+                line.fields
+            );
+        }
+    }
+
+    /// 自動更新の判断は、理由と、判断に使った値をすべて書く。理由の名前は固定する。
+    // [LOG-024]
+    #[test]
+    fn an_auto_update_decision_is_logged_with_its_reason_and_inputs() {
+        for (reason, name) in [
+            (AutoDecisionReason::AutoOff, "autoOff"),
+            (AutoDecisionReason::NotDownloaded, "notDownloaded"),
+            (AutoDecisionReason::Downloading, "downloading"),
+            (
+                AutoDecisionReason::WaitingAfterFailure,
+                "waitingAfterFailure",
+            ),
+            (AutoDecisionReason::VersionSkipped, "versionSkipped"),
+            (AutoDecisionReason::Recording, "recording"),
+            (AutoDecisionReason::AiBusy, "aiBusy"),
+            (AutoDecisionReason::WindowVisible, "windowVisible"),
+            (AutoDecisionReason::WindowUnknown, "windowUnknown"),
+            (AutoDecisionReason::PopupOpen, "popupOpen"),
+            (AutoDecisionReason::Ready, "ready"),
+        ] {
+            let line = LogEvent::UpdateAutoDecision {
+                install: false,
+                reason,
+                auto: true,
+                downloaded: true,
+                downloading: false,
+                recording: true,
+                ai_busy: false,
+                window_known: true,
+                window_visible: Some(false),
+                popup_open: false,
+                version_skipped: false,
+                version: Some("0.6.0".into()),
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.auto_decision");
+            assert_eq!(
+                Value::Object(line.fields),
+                json!({
+                    "install": false,
+                    "reason": name,
+                    "auto": true,
+                    "downloaded": true,
+                    "downloading": false,
+                    "recording": true,
+                    "aiBusy": false,
+                    "windowKnown": true,
+                    "windowVisible": false,
+                    "popupOpen": false,
+                    "versionSkipped": false,
+                    "version": "0.6.0",
+                })
+            );
+        }
+    }
+
+    // [LOG-022]
+    #[test]
+    fn a_postponed_update_is_logged_with_a_fixed_reason() {
+        for (reason, name) in [
+            (UpdatePostponeReason::Recording, "recording"),
+            (UpdatePostponeReason::AiBusy, "aiBusy"),
+        ] {
+            let line = LogEvent::UpdateInstallPostponed {
+                auto: false,
+                reason,
+            }
+            .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "update.install_postponed");
+            assert_eq!(
+                Value::Object(line.fields),
+                json!({ "auto": false, "reason": name })
+            );
+        }
+    }
+
+    /// 自動録音の保留の取り消し、確認の取り下げ、答えの破棄、見送りの理由は、固定の名前で書き、ZIP の検証でも残す。
+    // [LOG-045][LOG-046][LOG-047]
+    #[test]
+    fn auto_record_reasons_have_fixed_names() {
+        let app = MeetingApp::Discord;
+        let mut cases: Vec<(LogEvent, &str, &str)> = Vec::new();
+        for (reason, name) in [
+            (DeferCancelReason::AutoRecordOff, "autoRecordOff"),
+            (DeferCancelReason::AutoRecordEnabled, "autoRecordEnabled"),
+            (DeferCancelReason::MeetingStarted, "meetingStarted"),
+            (DeferCancelReason::MeetingEnded, "meetingEnded"),
+            (
+                DeferCancelReason::ManualRecordingStarted,
+                "manualRecordingStarted",
+            ),
+            (DeferCancelReason::AppQuit, "appQuit"),
+            (DeferCancelReason::AuthError, "authError"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordDeferCancelled { app, reason };
+            cases.push((event, "meeting.auto_record.defer_cancelled", name));
+        }
+        for (reason, name) in [
+            (ConfirmWithdrawReason::AutoRecordOff, "autoRecordOff"),
+            (
+                ConfirmWithdrawReason::AutoRecordEnabled,
+                "autoRecordEnabled",
+            ),
+            (ConfirmWithdrawReason::MeetingStarted, "meetingStarted"),
+            (ConfirmWithdrawReason::MeetingEnded, "meetingEnded"),
+            (
+                ConfirmWithdrawReason::CaptureOnlyCleared,
+                "captureOnlyCleared",
+            ),
+            (ConfirmWithdrawReason::PopupClosed, "popupClosed"),
+            (ConfirmWithdrawReason::WindowClosed, "windowClosed"),
+            (ConfirmWithdrawReason::WindowDestroyed, "windowDestroyed"),
+            (
+                ConfirmWithdrawReason::ManualRecordingStarted,
+                "manualRecordingStarted",
+            ),
+            (ConfirmWithdrawReason::Timeout, "timeout"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordConfirmWithdrawn {
+                request_id: 1,
+                reason,
+            };
+            cases.push((event, "meeting.auto_record.confirm_withdrawn", name));
+        }
+        for (reason, name) in [
+            (ConfirmIgnoreReason::StaleRequest, "staleRequest"),
+            (ConfirmIgnoreReason::MeetingChanged, "meetingChanged"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordConfirmIgnored {
+                request_id: 1,
+                reason,
+            };
+            cases.push((event, "meeting.auto_record.confirm_ignored", name));
+        }
+        for (reason, name) in [
+            (AutoRecordSkipReason::AutoRecordOff, "autoRecordOff"),
+            (AutoRecordSkipReason::AlreadyRecording, "alreadyRecording"),
+            (AutoRecordSkipReason::AppQuit, "appQuit"),
+            (AutoRecordSkipReason::NoApiKey, "noApiKey"),
+            (AutoRecordSkipReason::NoOpenAiKey, "noOpenAiKey"),
+            (
+                AutoRecordSkipReason::InvalidTranscriptionSettings,
+                "invalidTranscriptionSettings",
+            ),
+            (AutoRecordSkipReason::UserDeclined, "userDeclined"),
+            (AutoRecordSkipReason::ConfirmSuppressed, "confirmSuppressed"),
+            (AutoRecordSkipReason::ConfirmTimedOut, "confirmTimedOut"),
+            (AutoRecordSkipReason::NoteFailed, "noteFailed"),
+            (AutoRecordSkipReason::StartFailed, "startFailed"),
+        ] {
+            let event = LogEvent::MeetingAutoRecordSkipped {
+                app,
+                reason,
+                diagnostic: None,
+            };
+            cases.push((event, "meeting.auto_record.skipped", name));
+        }
+        for (reason, name) in [
+            (AutoStopSkipReason::NoAutoRecording, "noAutoRecording"),
+            (AutoStopSkipReason::OtherMeeting, "otherMeeting"),
+        ] {
+            let event = LogEvent::MeetingAutoStopSkipped {
+                app,
+                reason,
+                recording: None,
+            };
+            cases.push((event, "meeting.auto_stop.skipped", name));
+        }
+        for (event, event_name, reason) in cases {
+            let line = event.into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, event_name);
+            assert_eq!(line.fields["reason"], reason, "{event_name}");
+            let bundled = validate_event_fields(event_name, &line.fields, false);
+            assert_eq!(bundled["reason"], reason, "{event_name}");
+        }
+    }
+
+    /// Slack の判定方法の切り替えは専用の出来事に書き、ログでの判定に戻った回は理由を付けない。
+    // [LOG-049]
+    #[test]
+    fn a_slack_mode_switch_is_logged_as_its_own_event() {
+        for (mode, reason, expected) in [
+            (
+                SlackMode::Microphone,
+                Some(SlackFallbackReason::NotFound),
+                json!({ "mode": "microphone", "reason": "notFound" }),
+            ),
+            (SlackMode::Log, None, json!({ "mode": "log" })),
+        ] {
+            let line = LogEvent::MeetingSlackSwitched { mode, reason }
+                .into_line("2026-12-24T09:00:00.000+09:00".into());
+            assert_eq!(line.event, "meeting.slack.switched");
+            let mut fields = Value::Object(line.fields);
+            if reason.is_none() {
+                assert!(fields.get("reason").is_none_or(Value::is_null), "{fields}");
+                fields.as_object_mut().unwrap().remove("reason");
+            }
+            assert_eq!(fields, expected);
+        }
+    }
+
+    /// 判定の様子の Slack の欄には、判定の方法と理由、読んだ行の種類と時刻、状態の名前、
+    /// 参加の行より前から slack.exe が動いているかだけを書く。
+    // [LOG-048]
+    #[test]
+    fn slack_check_fields_have_only_the_listed_values() {
+        for before_join in [true, false] {
+            let fields = MeetingCheckFields {
+                mic_in_use: Vec::new(),
+                verdict: Verdict::NoMicUse,
+                app: None,
+                phase: PhaseName::Idle,
+                phase_app: None,
+                confirming_ms: None,
+                store: None,
+                now_ms: None,
+                changed_mics: &[],
+                changed_total: 0,
+                consent: None,
+                capture: None,
+                browser: None,
+                slack: Some(SlackLogFields {
+                    mode: "microphone",
+                    reason: Some("startUnavailable"),
+                    line_kind: Some("join"),
+                    line_at: Some("2026-12-16T09:00:00.000+09:00".into()),
+                    huddle_state: Some("STARTED".into()),
+                    room: Some("join"),
+                    slack_running_before_join: before_join,
+                }),
+                changed: true,
+            };
+            assert_eq!(
+                fields.prepare().as_value()["slack"],
+                json!({
+                    "mode": "microphone",
+                    "reason": "startUnavailable",
+                    "lineKind": "join",
+                    "lineAt": "2026-12-16T09:00:00.000+09:00",
+                    "huddleState": "STARTED",
+                    "room": "join",
+                    "slackRunningBeforeJoin": before_join,
+                })
+            );
+        }
+    }
+
+    /// 相棒のウィンドウの作成の失敗と、画面の取り込みからの除外の結果は、固定の名前で書く。
+    // [LOG-076]
+    #[test]
+    fn companion_window_results_have_fixed_names() {
+        let at = "2026-12-24T09:00:00.000+09:00";
+        for (kind, name) in [
+            (CompanionWindowFailureKind::AlreadyExists, "alreadyExists"),
+            (CompanionWindowFailureKind::Io, "io"),
+            (CompanionWindowFailureKind::Runtime, "runtime"),
+            (CompanionWindowFailureKind::Other, "other"),
+        ] {
+            let line = LogEvent::CompanionWindowFailed {
+                kind,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.failed");
+            assert_eq!(line.fields["kind"], name);
+        }
+        for (status, name) in [
+            (ContentProtectionStatus::Applied, "applied"),
+            (ContentProtectionStatus::Failed, "failed"),
+            (ContentProtectionStatus::Unsupported, "unsupported"),
+        ] {
+            let line = LogEvent::CompanionWindowProtection {
+                status,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.protection");
+            assert_eq!(line.fields["status"], name);
         }
     }
 }

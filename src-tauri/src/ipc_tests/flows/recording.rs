@@ -425,7 +425,7 @@ fn a_transcript_that_cannot_be_saved_is_reported() {
 }
 
 /// API キーが誤っている（401・403）ときは、文字起こしだけでなく録音も止め、知らせは 1 回だけ出す。
-// [TRN-014]
+// [TRN-014][LOG-007]
 #[test]
 fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
     for status in [401, 403] {
@@ -500,7 +500,7 @@ fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
 }
 
 /// 文字起こしのあるノートで録音を始めると、始めた位置に区切りを付ける。何も話さずに止めた回の区切りは残さない。
-// [TRN-023][REC-015]
+// [TRN-023][TRN-031][REC-015]
 #[test]
 fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
     let h = Harness::new();
@@ -548,9 +548,31 @@ fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
     assert_eq!(breaks(&h), json!([added]));
 }
 
+/// 文字起こしのあるノートで録音を始められなかったときも、区切りを残さない。
+// [TRN-031]
+#[test]
+fn a_failed_start_leaves_no_break() {
+    let h = Harness::new();
+    let note = h.note("定例", "");
+    h.record_until_transcribed(&note);
+    assert_eq!(h.ok("stop_recording", json!({}))["state"], "idle");
+
+    std::fs::write(h.fixture.file("mic-error.txt"), "マイクが見つかりません").unwrap();
+    let err = h
+        .call("start_recording", json!({ "noteId": note }))
+        .unwrap_err();
+    std::fs::remove_file(h.fixture.file("mic-error.txt")).unwrap();
+    assert!(err.contains("マイクが見つかりません"), "{err}");
+    assert_eq!(h.recording_state(), "idle");
+    assert_eq!(
+        h.ok("list_transcript_breaks", json!({ "noteId": note })),
+        json!([])
+    );
+}
+
 /// OpenRouter と「その他（OpenAI 互換）」で、接続先ごとのキー分離・URL の検証とホスト変更時の削除・
 /// 録音中の設定不変（SET-005）・手動と自動での同じ扱い・デバッグログへの URL 非出力を確かめる。
-// [SET-005][SET-021][KEY-010][TRN-008][TRN-009][REC-002][MTG-014][SEC-004][LOG-006][LOG-009]
+// [SET-005][SET-055][SET-056][KEY-010][KEY-015][TRN-008][TRN-009][REC-002][MTG-014][SEC-004][LOG-006][LOG-061]
 #[test]
 fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
     use kiroscribe_core::meetings::{MeetingApp, MeetingEvent};
@@ -696,7 +718,7 @@ fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
 
 /// 前のホスト用のキーの削除に失敗したときは設定は保存済みでエラーを返し、
 /// 残ったキーは新しいホストには送らず、次の保存で再試行して成功したときに削除される。
-// [KEY-010][IPC-003][SEC-004]
+// [KEY-015][KEY-016][IPC-011][SEC-004]
 #[test]
 fn custom_key_delete_failure_retries_on_next_save_without_leaking_to_new_host() {
     use kiroscribe_core::settings::TranscriptionProvider;

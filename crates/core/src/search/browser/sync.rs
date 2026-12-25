@@ -1,4 +1,4 @@
-//! 履歴とブックマークを読み直すスレッド（IDX-023・IDX-030）。
+//! 履歴とブックマークを読み直すスレッド（IDX-023・IDX-081・IDX-082・IDX-030・IDX-083）。
 //!
 //! 読み直しは 1 本のスレッドで行い、同時に 2 つ始めない。読んだ内容は、索引の作業用のスレッドが反映する。
 //! 反映し終えるまでを 1 回の読み直しとする。消せなかった履歴の写しは、このスレッドが時間をおいて消し直す。
@@ -553,7 +553,7 @@ mod tests {
     }
 
     /// 読み始めたあとに選択を外したプロファイルの結果は、入れ直した後でも入れない。
-    // [IDX-030]
+    // [IDX-083]
     #[test]
     fn results_read_before_a_profile_was_removed_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -572,7 +572,7 @@ mod tests {
     }
 
     /// 反映し終えるまでは、次の読み直しを始めない。録音の時点は見送り、設定の保存と作り直しは後で行う。
-    // [IDX-023]
+    // [IDX-081]
     #[test]
     fn a_new_read_does_not_start_until_the_previous_one_is_applied() {
         let dir = tempfile::tempdir().unwrap();
@@ -597,7 +597,6 @@ mod tests {
     }
 
     /// 書き戻した結果は先頭に残り、消すはずだった行は検索に出さない。
-    // [IDX-023]
     #[test]
     fn rows_that_could_not_be_removed_are_hidden_until_applied() {
         let dir = tempfile::tempdir().unwrap();
@@ -615,7 +614,7 @@ mod tests {
         assert!(sync.failures().is_empty());
     }
 
-    // [IDX-021]
+    // [IDX-069]
     #[test]
     fn a_leftover_copy_is_removed_before_the_next_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -683,7 +682,7 @@ mod tests {
     }
 
     /// 読み終えたときに消せなかった写しは、ブラウザをオフにした後も、消せるまで消し直す。
-    // [IDX-021]
+    // [IDX-069]
     #[test]
     fn a_copy_that_could_not_be_removed_is_removed_later() {
         let dir = tempfile::tempdir().unwrap();
@@ -715,7 +714,7 @@ mod tests {
     }
 
     /// 起動時に消せなかった写しも、消せるまで消し直す。
-    // [IDX-021]
+    // [IDX-069]
     #[test]
     fn a_copy_that_could_not_be_removed_at_startup_is_removed_later() {
         let dir = tempfile::tempdir().unwrap();
