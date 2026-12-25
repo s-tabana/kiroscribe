@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     /// 録音開始→検索→発見（自動展開）→畳む→新着（帯のまま）→閉じる→新着（帯で再表示）→停止→次の録音で初期化。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-046][CMP-051][CMP-052][LOG-075]
     #[test]
     fn companion_window_state_machine_transitions_and_resets_across_recordings() {
         let mut state = CompanionWindowState::default();
@@ -1628,7 +1628,7 @@ mod tests {
     }
 
     /// 回数上限に達しても実行中の検索が終わるまでは閉じず、0 件なら limit で閉じ、1 件以上なら残す。
-    // [CMP-010][CMP-046][CMP-048][LOG-012]
+    // [CMP-010][CMP-046][CMP-048][LOG-075]
     #[test]
     fn limit_delays_close_until_searches_finish_and_keeps_window_when_found_exists() {
         // 1. 0 件のまま上限に達し、実行中の検索も NotFound で終わると limit で閉じる
@@ -1801,7 +1801,7 @@ mod tests {
     /// 回数上限のあとに閉じるボタンで閉じた場合、実行中の検索で見つからなかっただけでは出ず、
     /// 新着の資料が見つかると CMP-052 に従い新着の帯として再び開く。
     /// 設定のオフや API キーの削除で閉じたあとは、回数上限のままでは再び開かない。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-046][CMP-051][CMP-052][LOG-075]
     #[test]
     fn limit_after_user_close_reopens_as_pill_on_new_found_but_not_after_inactive_close() {
         let mut state = CompanionWindowState::default();
@@ -2020,7 +2020,7 @@ mod tests {
 
     /// OS の閉じる操作で閉じたあとも、回数上限の前後を問わず、見つからなかっただけでは再表示せず、
     /// 新着の資料が見つかると自動展開せずに新着の帯として再び開く。
-    // [CMP-046][CMP-051][CMP-052][LOG-012]
+    // [CMP-046][CMP-051][CMP-052][LOG-075]
     #[test]
     fn external_close_reopens_as_pill_on_new_found_before_and_after_limit() {
         // 回数上限より前に OS の閉じる操作で閉じた場合

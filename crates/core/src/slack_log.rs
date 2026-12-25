@@ -3728,7 +3728,7 @@ mod tests {
     }
 
     /// 起動時刻が読めない間は参加の行で会議を分割せず、マイクの使用終了後に通常の猶予で終える。
-    // [MTG-052][MTG-008][LOG-005]
+    // [MTG-052][MTG-008][LOG-049]
     #[test]
     fn unreadable_start_keeps_one_microphone_meeting_until_mic_use_ends() {
         use crate::meetings::{MeetingApp, MeetingEvent, MeetingTracker, MicUser, Observation};
@@ -3784,7 +3784,7 @@ mod tests {
     }
 
     /// 起動時刻を再び読めても、次の参加の行まではマイクで判定する。
-    // [MTG-052][LOG-005]
+    // [MTG-052][LOG-049]
     #[test]
     fn readable_start_returns_to_log_only_on_the_next_join() {
         use std::io::Write;
@@ -4962,7 +4962,7 @@ mod tests {
     }
 
     /// 場所が一つのときは、最初に読んだ回、ログが回った回、見つけ直した回にも場所の変更を報告しない。
-    // [MTG-049][LOG-005]
+    // [MTG-049][LOG-050]
     #[test]
     fn one_slack_install_does_not_report_a_log_switch() {
         let root = dir();

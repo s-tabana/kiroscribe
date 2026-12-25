@@ -415,7 +415,7 @@ mod tests {
     use super::*;
     use crate::debug_log::SessionEndKind;
 
-    // [LOG-013]
+    // [LOG-080]
     #[test]
     fn session_end_messages_classify_phase_and_flags() {
         assert_eq!(classify_session_end_message(0x0010, 0, 0), None);
@@ -450,7 +450,7 @@ mod tests {
         assert!(flags.critical);
     }
 
-    // [LOG-013]
+    // [LOG-080]
     #[test]
     fn session_end_deduplicator_handles_both_orders_cancel_and_retry() {
         let shutdown = SessionEndFlags::from_lparam(0);
@@ -495,7 +495,7 @@ mod tests {
         assert!(dedup.should_record(main_hwnd, SessionEndPhase::Query, shutdown));
     }
 
-    // [LOG-013]
+    // [LOG-080]
     #[test]
     fn normalize_target_hwnds_removes_zero_and_duplicates() {
         assert_eq!(

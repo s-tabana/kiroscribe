@@ -1196,7 +1196,7 @@ describe("SettingsDialog: API キーの欄", () => {
 });
 
 describe("SettingsDialog: デバッグ用のログ", () => {
-  it("[LOG-011][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
+  it("[LOG-011][LOG-071][LOG-072][MTG-059] ［デバッグ用のログを保存…］で、保存ダイアログから zip を保存し、保存した場所を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue("C:\\Users\\me\\debug.zip");
@@ -1233,7 +1233,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(await screen.findByText("デバッグ用のログを保存しました: C:\\Users\\me\\debug.zip")).toBeInTheDocument();
   });
 
-  it("[LOG-011] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
+  it("[LOG-070] 保存ダイアログを取り消したら何も表示せず、保存できなかったら理由を表示する", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const saveBundle = vi.spyOn(backend, "saveDebugBundle").mockResolvedValue(null);
@@ -1252,7 +1252,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(debugBundleFileName(new Date(2026, 10, 23, 9, 4))).toBe("kiroscribe-debug-20261123-0904.zip");
   });
 
-  it("[LOG-010] 「詳しい記録を残す（24 時間）」をオンにすると期限を表示し、オフに戻せる", async () => {
+  it("[LOG-010][LOG-066] 「詳しい記録を残す（24 時間）」をオンにすると期限を表示し、オフに戻せる", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     const setVerbose = vi.spyOn(backend, "setDebugVerbose");
@@ -1270,7 +1270,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(check).not.toBeChecked();
   });
 
-  it("[LOG-010] 期限が過ぎて本体がオフに戻していたら、開いたときにオフで表示する", async () => {
+  it("[LOG-068] 期限が過ぎて本体がオフに戻していたら、開いたときにオフで表示する", async () => {
     let now = new Date(2026, 10, 27, 10, 0).getTime();
     const backend = createMemoryBackend({ now: () => now });
     expect((await backend.setDebugVerbose(true)).verboseUntil).toBe(now + 24 * 60 * 60 * 1000);
@@ -1283,7 +1283,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     expect(await screen.findByRole("checkbox", { name: /詳しい記録を残す（24 時間）/ })).not.toBeChecked();
   });
 
-  it("[LOG-010] 設定を開いたままでも補正した期限と自動終了を表示する", async () => {
+  it("[LOG-066][LOG-067] 設定を開いたままでも補正した期限と自動終了を表示する", async () => {
     const backend = createMemoryBackend();
     const until = new Date(2026, 10, 27, 10, 0).getTime();
     vi.spyOn(backend, "getDebugLogStatus")
@@ -1305,7 +1305,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     }
   });
 
-  describe("[LOG-010] 詳しい記録の期限の再読み込み", () => {
+  describe("詳しい記録の期限の再読み込み", () => {
     const until = new Date(2026, 10, 27, 10, 0).getTime();
     const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
 
@@ -1386,7 +1386,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
       expect(check).toBeEnabled();
     });
 
-    it("失敗したら前の期限を残し、次に成功したときに更新する", async () => {
+    it("[LOG-066][LOG-067] 失敗したら前の期限を残し、次に成功したときに更新する", async () => {
       const { read } = await open();
       read.mockRejectedValueOnce(new Error("読み込み失敗"));
       await advance(2000);
@@ -1397,7 +1397,7 @@ describe("SettingsDialog: デバッグ用のログ", () => {
     });
   });
 
-  it("[LOG-010] 切り替えの途中は、次の切り替えを受け付けない", async () => {
+  it("切り替えの途中は、次の切り替えを受け付けない", async () => {
     const user = userEvent.setup();
     const { backend } = setup();
     let finish: () => void = () => undefined;
@@ -1525,7 +1525,7 @@ describe("SettingsDialog: デバッグ用のログの提出", () => {
     expect(screen.queryByText(/ログを提出しました/)).not.toBeInTheDocument();
   });
 
-  it("[LOG-011][SET-043] 保存の説明は 1 文と「詳しい内容」にし、提出の確認と同じ内容を出す", async () => {
+  it("[LOG-071][SET-043] 保存の説明は 1 文と「詳しい内容」にし、提出の確認と同じ内容を出す", async () => {
     const user = userEvent.setup();
     setupSubmit();
     expect(

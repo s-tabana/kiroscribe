@@ -213,7 +213,7 @@ Slack の API（`users.profile.get` の `huddle_state`）は使いません。
 
 ### ログの場所
 
-動きの決まり: [MTG-049](spec/mtg.md)、[LOG-005](spec/log.md)（場所が変わった記録）
+動きの決まり: [MTG-049](spec/mtg.md)、[LOG-050](spec/log.md)（場所が変わった記録）
 
 | Slack の種類 | ログのフォルダ | MTG-049 のログのパスの確認 |
 | --- | --- | --- |

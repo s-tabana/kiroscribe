@@ -352,7 +352,7 @@ fn pages_are_stored_after_the_index_becomes_writable() {
 }
 
 /// ログには、読み直しの開始と結果の件数と理由の種類だけを書く。
-// [LOG-009][LOG-012]
+// [LOG-078]
 #[test]
 fn the_log_has_only_counts_and_failure_kinds() {
     let fixture = Fixture::new();

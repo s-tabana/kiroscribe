@@ -737,7 +737,7 @@ async fn a_wrong_api_key_is_shown_like_other_problems_unless_the_receiver_handle
 
 /// 模擬サーバーが 503 を 1 回返した後に成功する場合、上限まで 503 を返す場合、
 /// 401 で再試行しない場合を、OpenAiTranscriber とワーカーの組み合わせで確かめる。
-// [TRN-013][TRN-014][LOG-007]
+// [TRN-013][TRN-014][LOG-056]
 #[tokio::test]
 async fn openai_transcription_retries_503_until_recovery_or_limit_and_stops_on_401() {
     use std::collections::VecDeque;

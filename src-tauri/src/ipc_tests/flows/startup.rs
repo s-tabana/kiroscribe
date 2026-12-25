@@ -134,7 +134,7 @@ fn startup_continues_when_the_legacy_keys_cannot_be_read() {
 }
 
 /// 引き継ぎに失敗したら、空のデータベースでは始めずに起動を止める。直れば、次の起動で引き継げる。
-// [DAT-007]
+// [DAT-007][LOG-017]
 #[test]
 fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
     let root = root("failed-takeover");
@@ -201,7 +201,7 @@ fn a_failed_takeover_stops_the_startup_and_can_be_retried() {
 
 /// 起動時の失敗は、理由と、データを変えていないことを、利用者に知らせる文にする。
 /// 同じ失敗のログ出力には、パスや SQLite の自由記述エラー本文を入れず、操作・対象・固定ファイル名・コードだけを書く。
-// [DAT-007][LOG-003][LOG-009]
+// [DAT-007][LOG-016]
 #[test]
 fn a_startup_failure_is_explained_to_the_user() {
     let root = root("explained-山田太郎");
@@ -227,7 +227,7 @@ fn a_startup_failure_is_explained_to_the_user() {
     assert!(message.contains("データは変更していません"), "{message}");
     assert_eq!(crate::startup::FAILURE_TITLE, "Kiroscribe");
 
-    // 同じ失敗をデバッグログへ書くと、パスや利用者名を含まず構造化されたコードだけが残る（LOG-003・LOG-009）
+    // 同じ失敗をデバッグログへ書くと、パスや利用者名を含まず構造化されたコードだけが残る（LOG-016）
     let log_dir = root.join("logs");
     let log = kiroscribe_core::debug_log::DebugLog::open(&log_dir).unwrap();
     log.record(failure.to_log_event());
@@ -250,7 +250,7 @@ fn a_startup_failure_is_explained_to_the_user() {
 }
 
 /// 旧ファイルを読めない引き継ぎは、読む側のファイル名で記録する。画面の文の形は変えない。
-// [LOG-003][DAT-007][LOG-009]
+// [LOG-016][LOG-017][DAT-007]
 #[cfg(unix)]
 #[test]
 fn an_unreadable_legacy_database_is_logged_as_the_legacy_file() {

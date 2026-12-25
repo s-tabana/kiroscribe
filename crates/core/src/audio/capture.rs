@@ -584,7 +584,7 @@ mod tests {
 
     /// Windows のプライバシー設定でマイクが許可されていないときは、英語の技術的な文ではなく、直す場所を知らせる。
     /// ログには操作と OS の番号だけを残し、装置のパスは残さない。
-    // [REC-022][LOG-006][LOG-009]
+    // [REC-022][LOG-053][LOG-054][LOG-060]
     #[test]
     fn microphone_access_denied_is_explained() {
         let english = "Failed to initialize audio client: Access is denied. (os error -2147024891)";
@@ -669,7 +669,7 @@ mod tests {
 
     /// cpal が種類を分けたエラーは、種類を残す。文末の OS の番号があるときだけ番号も残す。
     /// 番号の無い種類と、文末でない番号は、種類だけを残す。
-    // [LOG-006][LOG-009]
+    // [LOG-053][LOG-054][LOG-060]
     #[test]
     fn classified_cpal_errors_keep_the_kind_and_a_trailing_os_error() {
         // AUDCLNT_E_DEVICE_IN_USE（0x8889000A）を、符号付きの番号で書いた文末。
@@ -725,7 +725,7 @@ mod tests {
 
     /// 作り直しの理由に畳む前に、cpal の種類と文末の OS の番号を残す。
     /// 文末が番号でないときと、`Error::new` のときは種類だけを残す。
-    // [LOG-006][LOG-009]
+    // [LOG-052][LOG-054][LOG-060]
     #[test]
     fn a_classified_stream_error_keeps_its_kind_and_a_trailing_os_error() {
         let busy = cpal::Error::with_message(

@@ -2156,7 +2156,7 @@ pub mod windows_observer {
         use super::*;
 
         /// 本物と同じ形のキーをテスト用の場所に作って読む。デバッグ用のログに書く生の値（Stop の値と、開けたか）も読める
-        // [MTG-020][LOG-005]
+        // [MTG-020][LOG-030][LOG-036]
         #[test]
         fn reads_consent_store_layout() {
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -2324,7 +2324,7 @@ mod tests {
     }
 
     /// ログの `phase` に書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
-    // [LOG-005]
+    // [LOG-028]
     #[test]
     fn phase_name_strings_are_fixed() {
         // `PhaseName` に値を足すと、この `match` が網羅でなくなり、テストのコンパイルが失敗する。
@@ -2350,7 +2350,7 @@ mod tests {
 
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
     /// フルパス（利用者の名前を含む）とウィンドウのタイトルは入れない。
-    // [LOG-005]
+    // [LOG-025][LOG-027][LOG-029][LOG-048]
     #[test]
     fn diagnosis_tells_why_a_meeting_was_or_was_not_detected() {
         let own = r"C:\Users\山田\AppData\Local\Kiroscribe\kiroscribe.exe";
@@ -2460,7 +2460,7 @@ mod tests {
     }
 
     /// 開始の確定待ち・続いている・猶予の間を、段階として読める。
-    // [LOG-005]
+    // [LOG-028]
     #[test]
     fn tracker_phase_follows_the_detection() {
         let mut tracker = MeetingTracker::default();
@@ -4622,7 +4622,7 @@ mod tests {
     /// システムドライブの Program Files・Program Files (x86)・Program Files\WindowsApps 配下の `.exe` で終わる ASCII 名と
     /// ストアアプリのパッケージ名（既知の発行元 ID 以外は `publisher` へ置換）だけを残し、
     /// 別ドライブ・ドライブ直下の WindowsApps・利用者のフォルダ配下・非 ASCII/空白/記号を含む名前・不正なパスは `other` にまとめる。
-    // [LOG-005][LOG-009][MTG-058]
+    // [LOG-025][LOG-060][MTG-058]
     #[test]
     fn safe_app_name_keeps_installed_ascii_and_store_packages_only() {
         let roots = InstallRoots::default_for_drive(b'c', Some(r"\Device\HarddiskVolume3"));

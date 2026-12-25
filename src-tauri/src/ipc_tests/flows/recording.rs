@@ -550,7 +550,7 @@ fn resuming_a_note_adds_a_break_and_drops_it_when_nothing_was_said() {
 
 /// OpenRouter と「その他（OpenAI 互換）」で、接続先ごとのキー分離・URL の検証とホスト変更時の削除・
 /// 録音中の設定不変（SET-005）・手動と自動での同じ扱い・デバッグログへの URL 非出力を確かめる。
-// [SET-005][SET-055][SET-056][KEY-010][KEY-015][TRN-008][TRN-009][REC-002][MTG-014][SEC-004][LOG-006][LOG-009]
+// [SET-005][SET-055][SET-056][KEY-010][KEY-015][TRN-008][TRN-009][REC-002][MTG-014][SEC-004][LOG-006][LOG-061]
 #[test]
 fn openrouter_and_custom_endpoints_work_across_manual_and_auto_recording() {
     use kiroscribe_core::meetings::{MeetingApp, MeetingEvent};

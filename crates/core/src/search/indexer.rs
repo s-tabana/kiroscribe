@@ -11153,7 +11153,7 @@ mod tests {
         );
     }
 
-    // [IDX-035][LOG-009]
+    // [IDX-035][LOG-060][LOG-077]
     #[test]
     fn file_write_failure_log_omits_path_and_contents() {
         let dir = tempfile::tempdir().unwrap();

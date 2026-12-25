@@ -797,7 +797,7 @@ fn a_tray_click_waits_until_the_settings_check_mark_is_applied() {
     );
 }
 
-// [TRY-004][LOG-009]
+// [TRY-004][LOG-059]
 #[test]
 fn failed_tray_write_restores_check_and_screen_and_logs_one_reason() {
     let h = Harness::new();

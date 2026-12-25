@@ -19,7 +19,7 @@ function breakDatabase(ctx) {
   return dbFile;
 }
 
-test("[DAT-007][LOG-003] データベースを開けないときは、理由を知らせるダイアログを出して終了し、空のデータベースで始めない", async (ctx) => {
+test("[DAT-007][LOG-003][LOG-016] データベースを開けないときは、理由を知らせるダイアログを出して終了し、空のデータベースで始めない", async (ctx) => {
   const dbFile = breakDatabase(ctx);
 
   const exited = await ctx.launchSecondInstance({ timeout: 60_000 });

@@ -101,7 +101,7 @@ fn folder(h: &Harness) -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-011][LOG-012][CMP-058]
+// [CMP-001][CMP-007][CMP-011][CMP-025][CMP-031][CMP-032][CMP-033][CMP-041][CMP-042][CMP-044][LOG-009][LOG-012][LOG-069][LOG-074][LOG-079][CMP-058]
 #[test]
 fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     let h = Harness::new();
@@ -227,7 +227,7 @@ fn companion_searches_saved_utterances_and_logs_only_typed_diagnostics() {
     }
 }
 
-// [CMP-001][CMP-002][CMP-038][SET-005]
+// [CMP-001][CMP-002][CMP-038][SET-005][LOG-074]
 #[test]
 fn companion_only_accepts_transcripts_while_recording_and_cancels_on_setting_change() {
     let h = Harness::without_keys();
@@ -648,7 +648,7 @@ fn companion_ignores_candidate_utterances_that_arrive_while_finishing() {
     assert!(h.claude_requests().is_empty());
 }
 
-// [CMP-017][CMP-018][LOG-012]
+// [CMP-017][CMP-018][LOG-012][LOG-079]
 #[test]
 fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion() {
     let h = Harness::new();
@@ -779,7 +779,7 @@ fn companion_bounds_concurrent_searches_and_counts_time_spent_waiting() {
     assert_eq!(view(&h, &note)["results"], json!([]));
 }
 
-// [CMP-008][CMP-010]
+// [CMP-008][CMP-010][LOG-074]
 #[test]
 fn companion_stops_new_calls_after_the_hundredth_judgement() {
     let h = Harness::new();
@@ -829,7 +829,7 @@ fn companion_stops_new_calls_after_the_hundredth_judgement() {
     );
 }
 
-// [CMP-046][CMP-050][CMP-052][CMP-053][LOG-009][LOG-012]
+// [CMP-046][CMP-050][CMP-052][CMP-053][LOG-075][LOG-076][LOG-079]
 #[test]
 fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_without_content() {
     let h = Harness::new();
@@ -996,7 +996,7 @@ fn companion_window_follows_manual_recording_collapse_close_actions_and_logs_wit
     }
 }
 
-// [CMP-046][LOG-012]
+// [CMP-046][LOG-075]
 #[test]
 fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     let h = Harness::new();
@@ -1046,7 +1046,7 @@ fn companion_window_closes_on_recording_failure_missing_key_and_app_quit() {
     );
 }
 
-// [CMP-046][CMP-052][LOG-012]
+// [CMP-046][CMP-052][LOG-075]
 #[test]
 fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_external_close_and_auth_error(
 ) {
@@ -1195,7 +1195,7 @@ fn companion_window_closes_and_logs_triggers_for_pause_disable_key_removal_exter
     );
 }
 
-// [CMP-010][CMP-046][CMP-048][CMP-049][LOG-012]
+// [CMP-010][CMP-046][CMP-048][CMP-049][LOG-075]
 #[test]
 fn companion_window_handles_limit_for_zero_found_fortieth_select_and_concurrent_searches() {
     let h = Harness::new();

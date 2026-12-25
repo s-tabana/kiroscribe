@@ -854,7 +854,7 @@ mod tests {
         }
     }
 
-    // [REC-021][LOG-006]
+    // [REC-021][LOG-052]
     #[test]
     fn default_output_change_reopens_loopback_on_the_same_recording() {
         let running = Running::start(Fake::new(), true, None);
@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     /// 作り直しの理由に畳む前の、cpal の種類と OS の番号を知らせまで残す。
-    // [REC-021][LOG-006]
+    // [REC-021][LOG-052]
     #[test]
     fn a_stream_fault_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), false, None);
@@ -1046,7 +1046,7 @@ mod tests {
         running.stop();
     }
 
-    // [REC-021][LOG-006]
+    // [REC-021][LOG-052]
     #[test]
     fn a_microphone_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), false, None);
@@ -1081,7 +1081,7 @@ mod tests {
         running.stop();
     }
 
-    // [REC-018][REC-021][LOG-006]
+    // [REC-018][REC-021][LOG-052]
     #[test]
     fn a_loopback_that_cannot_reopen_keeps_the_cpal_kind_and_the_os_error() {
         let running = Running::start(Fake::new(), true, None);

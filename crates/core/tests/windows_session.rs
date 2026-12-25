@@ -199,7 +199,7 @@ fn unique_class(prefix: &str) -> String {
 }
 
 /// Win32 サブクラスの登録・元のウィンドウプロシージャへの転送・戻り値の維持・再登録および破棄時の解放を確かめる。
-// [LOG-013]
+// [LOG-080]
 #[test]
 fn subclass_forwards_messages_preserves_return_values_and_cleans_up() {
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -285,7 +285,7 @@ fn subclass_forwards_messages_preserves_return_values_and_cleans_up() {
 
 /// 隠しイベントターゲットとメインウィンドウの両方を監視し、
 /// どちらへ先に WM_ENDSESSION が届いても終了処理の前に ending を 1 回だけ記録することを確かめる。
-// [LOG-013]
+// [LOG-080]
 #[test]
 fn watcher_records_ending_before_event_target_exits_regardless_of_order() {
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -451,7 +451,7 @@ fn watcher_records_ending_before_event_target_exits_regardless_of_order() {
 }
 
 /// `TAO_EVENT_TARGET_CLASS` の探索と、クラス名が見つからないときの実行モジュール単位のフォールバックを確かめる。
-// [LOG-013]
+// [LOG-080]
 #[test]
 fn watcher_finds_tao_class_and_falls_back_to_current_module_windows() {
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));

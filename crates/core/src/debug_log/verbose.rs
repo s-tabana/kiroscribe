@@ -173,7 +173,7 @@ mod tests {
 
     const START: i64 = 1_800_000_000_000;
 
-    // [LOG-010]
+    // [LOG-067][LOG-068]
     #[test]
     fn periodic_checkpoint_saves_remaining_time_after_rollback() {
         let dir = tempfile::tempdir().unwrap();
@@ -193,7 +193,7 @@ mod tests {
         );
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn verbose_restart_preserves_remaining_and_counts_time_while_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn verbose_legacy_deadline_is_capped_and_ignores_stale_remaining() {
         let db = Database::open_in_memory().unwrap();
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn verbose_cleanup_keeps_a_new_setting_and_failed_writes_roll_back() {
         let db = Database::open_in_memory().unwrap();
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
 
-    // [LOG-010]
+    // [LOG-067]
     #[test]
     fn restored_clock_keeps_verbose_for_one_day() {
         for back in [9 * 3_600_000, 600_000, VERBOSE_MS] {
@@ -304,7 +304,7 @@ mod tests {
         }
     }
 
-    // [LOG-010]
+    // [LOG-067]
     #[test]
     fn a_small_clock_change_updates_the_display_and_saved_deadline() {
         let dir = tempfile::tempdir().unwrap();
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(log.verbose_until(now.offset(10)), None);
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn public_checkpoint_restores_missing_remaining_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -343,7 +343,7 @@ mod tests {
         );
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn checkpoint_is_needed_only_while_on_or_expiry_is_unsaved() {
         let dir = tempfile::tempdir().unwrap();
@@ -359,7 +359,7 @@ mod tests {
         assert!(!log.needs_verbose_checkpoint());
     }
 
-    // [LOG-010]
+    // [LOG-068]
     #[test]
     fn periodic_checkpoint_deletes_the_saved_deadline_after_expiry() {
         let dir = tempfile::tempdir().unwrap();

@@ -376,7 +376,7 @@ mod tests {
     use super::*;
 
     /// 名前解決の失敗は `dns` にする。名前の問い合わせはしない。
-    // [LOG-007]
+    // [LOG-058]
     #[tokio::test]
     async fn dns_failure_is_dns() {
         struct FailDns;
@@ -410,6 +410,60 @@ mod tests {
             "{}",
             failed.error
         );
+    }
+
+    /// 提出の失敗は、送れなかった理由ごとの種類に分ける。種類の名前は固定する。
+    // [LOG-058]
+    #[tokio::test]
+    async fn submit_failures_are_classified_for_the_debug_log() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let logged = |kind: SubmitFailureKind| serde_json::to_value(kind).unwrap();
+        for (kind, name) in [
+            (ErrorKind::Timeout, "timeout"),
+            (ErrorKind::Dns, "dns"),
+            (ErrorKind::Tls, "tls"),
+            (ErrorKind::Connect, "connect"),
+            (ErrorKind::Network, "network"),
+        ] {
+            assert_eq!(logged(submit_failure_kind(kind)), name);
+        }
+
+        for (size, response, name, status) in [
+            (
+                MAX_LOG_BYTES + 1,
+                ResponseTemplate::new(201),
+                "tooLarge",
+                None,
+            ),
+            (4, ResponseTemplate::new(429), "httpRejected", Some(429)),
+            (
+                4,
+                ResponseTemplate::new(201).set_body_string("<html>"),
+                "invalidResponse",
+                Some(201),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/logs/kiroscribe"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let failed = submit_logs_detailed(
+                &client().unwrap(),
+                &Intake::local(&server.uri(), "t").unwrap(),
+                "0.5.0",
+                "client",
+                vec![0; size],
+                Arc::new(|_, _| {}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(logged(failed.kind), name);
+            assert_eq!(failed.status, status, "{name}");
+        }
     }
 
     // [SET-053]

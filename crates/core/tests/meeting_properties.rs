@@ -742,8 +742,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0102))]
 
-    // [MTG-005][MTG-006][MTG-040][MTG-055][MTG-056][MTG-057][MTG-064][LOG-005]
-    // 仕様: docs/spec/mtg.md MTG-005・MTG-006・MTG-055・MTG-056・MTG-064、docs/spec/log.md LOG-005
+    // [MTG-005][MTG-006][MTG-040][MTG-055][MTG-056][MTG-057][MTG-064][LOG-025]
+    // 仕様: docs/spec/mtg.md MTG-005・MTG-006・MTG-055・MTG-056・MTG-064、docs/spec/log.md LOG-025
     #[test]
     fn meeting_detection_priority_and_exclusions(
         step in arb_step_blueprint(),
@@ -1074,8 +1074,8 @@ proptest! {
 proptest! {
     #![proptest_config(prop_config(PURE_CASES, 0x4B49_524F_0104))]
 
-    // [MTG-007][MTG-008][MTG-064][LOG-005]
-    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-064、docs/spec/log.md LOG-005（失敗・読み残しの 60 秒保持と期限切れ、サンプル集約）
+    // [MTG-007][MTG-008][MTG-064][LOG-037][LOG-040]
+    // 仕様: docs/spec/mtg.md MTG-007・MTG-008・MTG-064、docs/spec/log.md LOG-037・LOG-040（失敗・読み残しの 60 秒保持と期限切れ、サンプル集約）
     #[test]
     fn capture_signal_hold_expiry_and_sample_aggregation(
         app in arb_desktop_only_app(),

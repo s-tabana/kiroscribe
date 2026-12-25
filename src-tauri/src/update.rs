@@ -2049,7 +2049,7 @@ mod tests {
         }
     }
 
-    // [UPD-034][UPD-035][LOG-004]
+    // [UPD-034][UPD-035][LOG-020]
     #[test]
     fn refusals_are_explained_and_classified() {
         for (refusal, message, cause) in [
@@ -2229,7 +2229,7 @@ mod tests {
         }
     }
 
-    // [UPD-022][LOG-004]
+    // [UPD-022][LOG-023][LOG-024]
     #[test]
     fn an_automatic_install_is_skipped_with_a_reason_that_the_log_can_show() {
         let ready = AutoInstallInput {
@@ -2636,7 +2636,7 @@ mod tests {
         assert_eq!(take_restart(&db, "0.4.0", 3_000), Some(Restart::Manual));
     }
 
-    // [UPD-015][UPD-030][LOG-003]
+    // [UPD-015][UPD-030][LOG-015]
     #[test]
     fn failed_installer_launch_preserves_resources_and_clears_restart_markers() {
         use crate::lifecycle::{self, LifecycleState};
@@ -2775,7 +2775,7 @@ mod tests {
     }
 
     /// ダウンロード失敗の固定の文からは、HTTP の状態コードだけを残す。
-    // [LOG-004]
+    // [LOG-020]
     #[test]
     fn download_network_error_keeps_the_http_status_only() {
         use kiroscribe_core::debug_log::{UpdateFailureCause, UpdateFailureKind};

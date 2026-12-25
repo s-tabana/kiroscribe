@@ -117,7 +117,7 @@ fn concurrent_submission_does_not_send_or_emit_progress() {
 }
 
 /// 入口が断ったら、画面向けには入口の説明を添えた文を返し、ログには分類と HTTP ステータスだけを書く。
-// [SET-053][IPC-006][LOG-009]
+// [SET-053][IPC-006][LOG-058][LOG-059]
 #[test]
 fn rejection_from_the_intake_becomes_the_message() {
     let h = Harness::new();

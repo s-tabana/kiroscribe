@@ -627,7 +627,7 @@ mod tests {
 
     /// 会議アプリに見える記録ごとに、名前の分類・置き場所の区分・Stop の値と経過秒を書く。
     /// 利用者の名前を含むフルパスと、会議アプリに見えない記録は書かない。
-    // [LOG-005]
+    // [LOG-029][LOG-030][LOG-031]
     #[test]
     fn report_shows_meeting_like_entries_without_user_names() {
         let store = MicStore {
@@ -750,7 +750,7 @@ mod tests {
     }
 
     /// ログに書く文字列は、値ごとに決まっている。読み取りでは、この一覧に無い文字列を受け付けない。
-    // [LOG-005]
+    // [LOG-031]
     #[test]
     fn name_kind_and_location_strings_are_fixed() {
         for (kind, text) in [
@@ -799,7 +799,7 @@ mod tests {
     /// 差し替えた ConsentStore と録音中のプロセスから、ログの項目が出る。
     /// 会議アプリに見えない名前は、この起動で Start か Stop が変わったときだけ書く。
     /// フルパスと、許可の値のそれ以外の文字列は書かない。最初に読んだ値は、変化にしない。
-    // [LOG-005]
+    // [LOG-030][LOG-034][LOG-035][LOG-036][LOG-037][LOG-039]
     #[test]
     fn usage_fields_show_changed_entries_consent_and_capture_sessions() {
         let slack = r"C:\Users\山田 太郎\AppData\Local\slack\app-4.53.292\slack.exe";
@@ -964,7 +964,7 @@ mod tests {
 
     /// 録音セッションと ConsentStore の変化・一覧で、インストール先の `.exe` で終わる ASCII 名とストアアプリのパッケージ名を残し、
     /// 利用者のフォルダ配下や空白・日本語を含む名前は `other` にまとめる。
-    // [LOG-005][LOG-009]
+    // [LOG-031][LOG-034][LOG-037][LOG-038][LOG-060]
     #[test]
     fn installed_apps_and_store_packages_are_kept_in_mic_store_and_capture_sessions() {
         let capture = capture_report(
@@ -1142,7 +1142,7 @@ mod tests {
     }
 
     /// 8 組の上限を超えるとき、active の次に既知の会議アプリの行を優先して残す。
-    // [LOG-005]
+    // [LOG-037]
     #[test]
     fn capture_report_keeps_known_meeting_apps_within_group_limit() {
         let mut samples: Vec<CaptureSample> = (b'a'..=b'h')
