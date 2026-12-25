@@ -951,7 +951,7 @@ mod tests {
             entries: vec![],
         });
         assert_eq!(total, 9);
-        assert_eq!(listed.len(), CHANGED_LOG_LIMIT);
+        assert_eq!((listed.len(), CHANGED_LOG_LIMIT), (8, 8));
 
         let failed = capture_unavailable("com");
         assert_eq!((failed.opened, failed.error), (false, Some("com")));
@@ -1170,7 +1170,7 @@ mod tests {
         });
 
         let reported = capture_report(&samples, false, false);
-        assert_eq!(reported.sessions.len(), CAPTURE_GROUP_LIMIT);
+        assert_eq!((reported.sessions.len(), CAPTURE_GROUP_LIMIT), (8, 8));
         let names: Vec<(&str, &str)> = reported
             .sessions
             .iter()

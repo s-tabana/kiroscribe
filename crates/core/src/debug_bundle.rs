@@ -604,7 +604,7 @@ mod tests {
 
     /// 0.4.3 の meeting.check に残った窓やタブの題・未知イベント・未知欄・読めない行は ZIP に入れない。
     /// 新形式（v: 2）と旧形式（版なし）が混在したログも 1 行ごとに処理し、原本は変えない。
-    // [LOG-073][SEC-015]
+    // [LOG-073][SET-043][SEC-015]
     #[test]
     fn old_log_titles_and_unknown_events_stay_out_of_the_saved_and_submitted_bundle() {
         let dir = tempfile::tempdir().unwrap();
@@ -696,7 +696,7 @@ mod tests {
     }
 
     /// 停止の理由は、ZIP の検証・旧形式抽出のあとも残る。
-    // [LOG-006][LOG-073]
+    // [LOG-073]
     #[test]
     fn a_stopping_reason_stays_in_the_bundle_when_titles_are_removed() {
         let note_id = "11111111-1111-4111-8111-111111111111";

@@ -93,7 +93,7 @@ describe("ログの提出の確認", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("[SET-034][SET-035] 変換中の Esc では、確認も設定画面も閉じない", async () => {
+  it("[SET-035] 変換中の Esc では、確認も設定画面も閉じない", async () => {
     const { user, onClose } = setup();
     await openConfirm(user);
 
@@ -310,7 +310,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     },
   );
 
-  it("[SET-014] 確認を開いたまま会議を検出して録音のノートが作られても、確認は残り、送らない", async () => {
+  it("確認を開いたまま会議を検出して録音のノートが作られても、確認は残り、送らない", async () => {
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
     const submit = vi.spyOn(backend, "submitDebugLogs");
@@ -344,7 +344,7 @@ describe("ログの提出の確認（アプリ全体）", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
-  it("[SET-014] 確認を開いたまま録音が始まって終わっても、確認は残る", async () => {
+  it("確認を開いたまま録音が始まって終わっても、確認は残る", async () => {
     const backend = createMemoryBackend({ seed: true });
     await backend.setApiKey("openai", "sk-test");
     const [note] = await backend.listNotes();

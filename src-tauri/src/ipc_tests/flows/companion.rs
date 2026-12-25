@@ -648,7 +648,7 @@ fn companion_ignores_candidate_utterances_that_arrive_while_finishing() {
     assert!(h.claude_requests().is_empty());
 }
 
-// [CMP-017][CMP-018][LOG-012][LOG-079]
+// [CMP-017][CMP-018][LOG-012][LOG-074][LOG-079]
 #[test]
 fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion() {
     let h = Harness::new();
@@ -716,6 +716,10 @@ fn companion_reports_three_failures_once_and_auth_errors_stop_only_the_companion
             failure["fields"],
             json!({ "op": op, "kind": "api", "status": status })
         );
+        assert!(h
+            .debug_log_events("companion.stopped")
+            .iter()
+            .any(|line| line["fields"]["reason"] == "authError"));
         assert_eq!(selections(&h), usize::from(status == 403));
         assert!(!h.debug_log_text().contains("記録しない応答本文"));
     }

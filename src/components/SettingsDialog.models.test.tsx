@@ -62,7 +62,7 @@ const labels = (select: HTMLElement) =>
     .getAllByRole("option")
     .map((option) => option.textContent);
 const claudeSelect = () => screen.findByLabelText("Claude のモデル") as Promise<HTMLSelectElement>;
-const calls = (spy: { mock: { calls: [Provider] } }) => spy.mock.calls.map(([provider]) => provider);
+const calls = (spy: { mock: { calls: [Provider][] } }) => spy.mock.calls.map(([provider]) => provider);
 
 describe("SettingsDialog: モデルの一覧", () => {
   it("[SET-022][SET-070][SET-077][SET-079][SET-009] 保存してある一覧を出してから、取り直した一覧に置き換える", async () => {
@@ -618,7 +618,7 @@ describe("SettingsDialog: モデルの一覧", () => {
     expect(labels(claude)).toEqual(["claude-opus-5-6（標準）", "claude-haiku-5-5"]);
   });
 
-  it("[SET-055] 「その他」のモデル名の欄に、仮の名前で保存して選び直せることを説明する", async () => {
+  it("「その他」のモデル名の欄に、仮の名前で保存して選び直せることを説明する", async () => {
     const user = userEvent.setup();
     const { backend } = await prepare({}, [], { transcriptionProvider: "custom" });
     open(backend);

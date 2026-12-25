@@ -3280,7 +3280,7 @@ fn auth_error_during_finishing_keeps_manual_recording_without_error_popup() {
 /// 取り下げたあとは「録音しない」や × と同じく同じ会議で確認を出し直さず、
 /// 同じ会議へ別根拠が加わっても自動録音せず、別アプリの会議を挟んでも録音セッションが続いていれば再確認しない。
 /// 20 秒以上 Active でなくなったあとの新しい通話や、自動検出のオフ→オンでは確認を出し直す。
-// [POP-016][MTG-010][MTG-011][MTG-019][MTG-064][LOG-046]
+// [POP-016][MTG-010][MTG-011][MTG-019][MTG-064][LOG-046][LOG-047]
 #[test]
 fn capture_only_confirmation_withdraws_after_sixty_seconds_and_does_not_reconfirm_same_meeting() {
     use crate::meeting_watch::{

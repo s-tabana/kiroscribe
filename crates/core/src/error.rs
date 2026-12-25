@@ -765,7 +765,7 @@ mod tests {
     }
 
     /// HTTP の状態コードは、画面の文を変えずに診断へ残す。
-    // [LOG-056]
+    // [LOG-059]
     #[test]
     fn http_status_stays_in_the_diagnostic() {
         let err = CoreError::http_with(

@@ -3427,7 +3427,7 @@ mod tests {
     }
 
     /// 参加と退出の行を見分け、ID は残さない。時刻は PC のローカル時刻として読む。
-    // [MTG-050][MTG-053]
+    // [MTG-050][MTG-053][LOG-048]
     #[test]
     fn join_and_leave_lines_keep_only_the_kind_and_the_time() {
         let folder = dir();

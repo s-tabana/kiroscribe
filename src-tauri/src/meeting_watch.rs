@@ -2090,7 +2090,7 @@ mod tests {
 
     /// 会議アプリに見える記録が多くても、ログのファイルに書いた行には、判定・理由・段階と、
     /// 記録を開けたか・記録の件数と、記録の名前と時刻が残る。
-    // [LOG-030][LOG-041]
+    // [LOG-030]
     #[test]
     fn a_check_with_many_entries_keeps_the_verdict_in_the_log_file() {
         use kiroscribe_core::debug_log::DebugLog;
@@ -2579,7 +2579,6 @@ mod tests {
     }
 
     /// 一覧を省いても、会議の判定とその記録は変わらない。
-    // [LOG-032]
     #[test]
     fn omitting_the_mic_list_does_not_change_the_meeting_verdict() {
         let observation = observation();

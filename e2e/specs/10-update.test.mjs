@@ -283,7 +283,7 @@ test("[UPD-027][SEC-010] 自動インストールがオンでも、信頼して�
   assert.equal(await session.exists(bannerError), false, "署名が合わなかったことを、画面に知らせている");
 });
 
-test("[UPD-024][UPD-025] 自動で更新したあとは、ウィンドウを出さずに起動し、次にウィンドウを開いたときに 1 回だけ知らせる", async (ctx) => {
+test("[UPD-024][UPD-025][IPC-015] 自動で更新したあとは、ウィンドウを出さずに起動し、次にウィンドウを開いたときに 1 回だけ知らせる", async (ctx) => {
   const current = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   /** 「前のバージョンから自動で更新して、起動し直すところ」の状態にする（アプリを止めているあいだに） */
   const markAutoUpdated = () =>

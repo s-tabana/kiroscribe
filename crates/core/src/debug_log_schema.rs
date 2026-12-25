@@ -5688,4 +5688,84 @@ mod tests {
             assert_eq!(fields, expected);
         }
     }
+
+    /// 判定の様子の Slack の欄には、判定の方法と理由、読んだ行の種類と時刻、状態の名前、
+    /// 参加の行より前から slack.exe が動いているかだけを書く。
+    // [LOG-048]
+    #[test]
+    fn slack_check_fields_have_only_the_listed_values() {
+        for before_join in [true, false] {
+            let fields = MeetingCheckFields {
+                mic_in_use: Vec::new(),
+                verdict: Verdict::NoMicUse,
+                app: None,
+                phase: PhaseName::Idle,
+                phase_app: None,
+                confirming_ms: None,
+                store: None,
+                now_ms: None,
+                changed_mics: &[],
+                changed_total: 0,
+                consent: None,
+                capture: None,
+                browser: None,
+                slack: Some(SlackLogFields {
+                    mode: "microphone",
+                    reason: Some("startUnavailable"),
+                    line_kind: Some("join"),
+                    line_at: Some("2026-12-16T09:00:00.000+09:00".into()),
+                    huddle_state: Some("STARTED".into()),
+                    room: Some("join"),
+                    slack_running_before_join: before_join,
+                }),
+                changed: true,
+            };
+            assert_eq!(
+                fields.prepare().as_value()["slack"],
+                json!({
+                    "mode": "microphone",
+                    "reason": "startUnavailable",
+                    "lineKind": "join",
+                    "lineAt": "2026-12-16T09:00:00.000+09:00",
+                    "huddleState": "STARTED",
+                    "room": "join",
+                    "slackRunningBeforeJoin": before_join,
+                })
+            );
+        }
+    }
+
+    /// 相棒のウィンドウの作成の失敗と、画面の取り込みからの除外の結果は、固定の名前で書く。
+    // [LOG-076]
+    #[test]
+    fn companion_window_results_have_fixed_names() {
+        let at = "2026-12-24T09:00:00.000+09:00";
+        for (kind, name) in [
+            (CompanionWindowFailureKind::AlreadyExists, "alreadyExists"),
+            (CompanionWindowFailureKind::Io, "io"),
+            (CompanionWindowFailureKind::Runtime, "runtime"),
+            (CompanionWindowFailureKind::Other, "other"),
+        ] {
+            let line = LogEvent::CompanionWindowFailed {
+                kind,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.failed");
+            assert_eq!(line.fields["kind"], name);
+        }
+        for (status, name) in [
+            (ContentProtectionStatus::Applied, "applied"),
+            (ContentProtectionStatus::Failed, "failed"),
+            (ContentProtectionStatus::Unsupported, "unsupported"),
+        ] {
+            let line = LogEvent::CompanionWindowProtection {
+                status,
+                os_error: None,
+            }
+            .into_line(at.into());
+            assert_eq!(line.event, "companion.window.protection");
+            assert_eq!(line.fields["status"], name);
+        }
+    }
 }

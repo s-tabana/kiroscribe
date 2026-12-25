@@ -1330,6 +1330,7 @@ mod tests {
             );
         }
 
+        assert_eq!(CUSTOM_URL_MAX_LEN, 2048);
         let too_long = format!("https://api.example.com/{}", "a".repeat(CUSTOM_URL_MAX_LEN));
         for invalid in [
             "",

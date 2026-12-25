@@ -1292,6 +1292,19 @@ fn previous_exit_missing_is_detected_on_startup_after_unclean_stop() {
     assert_eq!(missing[0]["fields"]["hadSessionEnding"], false);
     assert_eq!(missing[0]["fields"]["versionChanged"], true);
 
+    // 起動・終了の状態はデータベースに持ち、ZIP には入れない
+    let stored = h.settings_value(crate::lifecycle::RUN_STATE_KEY).unwrap();
+    assert!(stored.contains("startedAtMs"), "{stored}");
+    let out = h.fixture.dir.join("run-state-bundle.zip");
+    let _ = std::fs::remove_file(&out);
+    h.ok("save_debug_bundle", json!({ "path": out }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    for i in 0..zip.len() {
+        let mut bytes = Vec::new();
+        zip.by_index(i).unwrap().read_to_end(&mut bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("startedAtMs"));
+    }
+
     // 更新インストール前の正常終了マーク後、失敗したら実行中状態へ戻す
     crate::lifecycle::mark_clean_exit_for_app(h.app.handle(), ExitReason::Update);
     assert!(

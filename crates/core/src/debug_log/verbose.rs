@@ -253,7 +253,6 @@ mod tests {
         assert_eq!(db.get_value(REMAINING_KEY).unwrap(), None);
     }
 
-    // [LOG-068]
     #[test]
     fn verbose_cleanup_keeps_a_new_setting_and_failed_writes_roll_back() {
         let db = Database::open_in_memory().unwrap();
@@ -343,7 +342,6 @@ mod tests {
         );
     }
 
-    // [LOG-068]
     #[test]
     fn checkpoint_is_needed_only_while_on_or_expiry_is_unsaved() {
         let dir = tempfile::tempdir().unwrap();

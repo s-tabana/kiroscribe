@@ -425,7 +425,7 @@ fn a_transcript_that_cannot_be_saved_is_reported() {
 }
 
 /// API キーが誤っている（401・403）ときは、文字起こしだけでなく録音も止め、知らせは 1 回だけ出す。
-// [TRN-014]
+// [TRN-014][LOG-007]
 #[test]
 fn a_rejected_api_key_stops_the_recording_with_a_single_notice() {
     for status in [401, 403] {

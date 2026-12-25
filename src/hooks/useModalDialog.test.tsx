@@ -28,7 +28,7 @@ const inSettings = (name: string | RegExp) =>
   within(screen.getByRole("dialog", { name: "設定" })).getByRole("button", { name });
 const LOG_TITLE = "デバッグ用のログを開発者に送ります";
 
-const CASES: [string, DialogCase] = [
+const CASES: [string, DialogCase][] = [
   ["設定", { name: "設定", lower: null, opener: () => button("設定") }],
   ["ヘルプ", { name: "ヘルプ", lower: null, opener: () => button("ヘルプ") }],
   ["録音の再開", { name: "録音の再開", lower: null, opener: () => button("録音を再開") }],
@@ -333,7 +333,7 @@ describe("ダイアログのキーとクリック: 重なりと順番", () => {
     expect(body).toHaveFocus();
   });
 
-  it("[SET-023] Enter で閉じて離した後は、入力欄の Enter のくり返しを止めない", async () => {
+  it("Enter で閉じて離した後は、入力欄の Enter のくり返しを止めない", async () => {
     const stage = await start({ strict: false });
     await stage.user.click(button("ヘルプ"));
     within(dialog("ヘルプ")).getByRole("button", { name: "閉じる" }).focus();
@@ -457,7 +457,7 @@ describe("useModalDialog", () => {
     expect(input).toHaveFocus();
   });
 
-  it("[SET-023] 文字の入力欄では、Space のくり返しの入力を止めない", async () => {
+  it("文字の入力欄では、Space のくり返しの入力を止めない", async () => {
     const user = renderHarness();
     await user.click(button("開く"));
 
@@ -495,7 +495,7 @@ describe("useModalDialog", () => {
     expect(onMouseDown).toHaveBeenCalledTimes(2);
   });
 
-  it("[SET-038] 閉じたときに、ほかの欄へ移ったフォーカスは動かさない", async () => {
+  it("閉じたときに、ほかの欄へ移ったフォーカスは動かさない", async () => {
     const user = renderHarness();
     await user.click(button("重ねる"));
 

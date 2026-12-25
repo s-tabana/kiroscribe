@@ -528,7 +528,7 @@ describe("SettingsDialog: 保存中の操作", () => {
     expect(screen.getByLabelText("モデル")).toHaveValue("openai/gpt-transcribe");
   });
 
-  it("[SET-024] 保存が終わってから開き直すと読み込みは1回で済む", async () => {
+  it("保存が終わってから開き直すと読み込みは1回で済む", async () => {
     const { backend, finish, unmount } = await startSave();
     await act(async () => finish());
     unmount();

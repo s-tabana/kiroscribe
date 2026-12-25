@@ -2350,7 +2350,7 @@ mod tests {
 
     /// 判定の様子: なぜ会議とみなさなかったかを、理由の種類と、マイクを使っているアプリの名前で分かるようにする。
     /// フルパス（利用者の名前を含む）とウィンドウのタイトルは入れない。
-    // [LOG-025][LOG-027][LOG-029][LOG-048]
+    // [LOG-025][LOG-027][LOG-029]
     #[test]
     fn diagnosis_tells_why_a_meeting_was_or_was_not_detected() {
         let own = r"C:\Users\山田\AppData\Local\Kiroscribe\kiroscribe.exe";

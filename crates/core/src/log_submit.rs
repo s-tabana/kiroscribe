@@ -412,6 +412,49 @@ mod tests {
         );
     }
 
+    /// 応答がないときと、そのほかの通信の失敗は、要約と原因を 1 文で知らせる。応答は 300 秒待つ。
+    // [SET-054]
+    #[tokio::test]
+    async fn send_failures_show_a_summary_and_the_cause() {
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(SUBMIT_TIMEOUT.as_secs(), 300);
+        for (closes, summary) in [
+            (false, "応答がなく時間切れになりました"),
+            (true, "通信に失敗しました"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 1024]).await;
+                if !closes {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let err = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_millis(if closes {
+                    10_000
+                } else {
+                    200
+                }))
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap_err();
+            server.abort();
+            let shown = send_error(err).to_string();
+            let expected = format!("ログを送れませんでした。{summary}（");
+            assert!(
+                shown.starts_with(&expected) && shown.ends_with('）'),
+                "{shown}"
+            );
+        }
+    }
+
     /// 提出の失敗は、送れなかった理由ごとの種類に分ける。種類の名前は固定する。
     // [LOG-058]
     #[tokio::test]
@@ -617,6 +660,10 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("ログが大きすぎるため送れません（21 MB。上限は 20 MB）"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("「デバッグ用のログを保存…」"),
             "{err}"
         );
     }
