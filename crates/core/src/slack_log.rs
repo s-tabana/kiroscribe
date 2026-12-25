@@ -12965,7 +12965,7 @@ mod tests {
 
     /// Store 版だけが動き、録音セッションが続く間は、共有のログの退出の行だけでは、
     /// マイクでの判定をやめない。
-    // [MTG-107]
+    // [MTG-107][MTG-133]
     #[test]
     fn a_leave_row_alone_does_not_cancel_the_mic_judgement_while_capture_continues() {
         let mut s = both_logs(&[STORE]);
@@ -13743,6 +13743,126 @@ mod tests {
                 update.view.slack_running_before_join, carried,
                 "mic={mic} capture={capture} leave={leave}"
             );
+        }
+    }
+
+    // [MTG-243][MTG-133]
+    /// 直前の回まで参加中でなくても、直前の回のログと今回の録音セッションの使用で参加中となる回は、
+    /// 最後に読めた起動時刻を補う。
+    #[test]
+    fn the_start_is_carried_when_capture_makes_the_last_log_a_huddle() {
+        let join: &[(&str, i64)] = &[("sh_room_join,", 10)];
+        let leave: &[(&str, i64)] = &[
+            ("huddleState STARTED,", 10),
+            ("sh_room_join,", 11),
+            ("sh_room_leave,", 12),
+        ];
+        for (rows, capture) in [(join, true), (join, false), (leave, true), (leave, false)] {
+            let mut s = Installs::running(&[REGULAR]);
+            s.write(REGULAR, rows);
+            s.to(60);
+            assert_eq!(s.slack.last_in_huddle_ms, None);
+            let unknown = SlackProcess::from_image_path(Some(exe_of(REGULAR)), None);
+            let now = s.base_ms + 62_000;
+            let update = s.slack.poll_with_processes(now, false, &[unknown], capture);
+            assert_eq!(
+                update.view.slack_running_before_join, capture,
+                "{rows:?} capture={capture}"
+            );
+        }
+    }
+
+    // [MTG-243][MTG-133]
+    /// 通常版の場所で参加の終わりを反映した後は、参加の行が残り、マイクと録音セッションの両方を使っていれば、
+    /// 起動時刻を補う。反映のときに録音セッションを使っていなければ、状態が未取得の参加の行として補う。
+    /// その場所の次の `huddleState` の行を読んだ後は補わない。
+    #[test]
+    fn the_start_is_carried_after_a_shared_end_until_the_next_state_row() {
+        for (held, next_state, carried) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let mut s = both_logs(&[STORE]);
+            s.capture = true;
+            s.join(STORE, true);
+            s.to(96);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(98);
+            s.mic = false;
+            s.capture_only = held;
+            regular_rows(&s, 99_000, &["sh_room_join,", "huddleState NOT_STARTED,"]);
+            s.to(128);
+            if next_state {
+                regular_rows(&s, 128_500, &["huddleState SURVEY,"]);
+            }
+            s.to(130);
+            s.join(REGULAR, false);
+            let unknown = SlackProcess::from_image_path(Some(STORE_EXE), None);
+            let now = s.base_ms + 132_000;
+            let update = s.slack.poll_with_processes(now, true, &[unknown], true);
+            assert_eq!(
+                update.view.slack_running_before_join, carried,
+                "held={held} next_state={next_state}"
+            );
+        }
+    }
+
+    // [MTG-272][MTG-281][MTG-285]
+    /// 共有の行による参加が専用のログの終了で終わった後に参加し直していると、消失中の起動し直しの
+    /// 前に書かれた終了は、Store 版だけでも録音セッションの使用が終わるまで反映しない。
+    #[test]
+    fn a_store_rejoin_after_a_shared_join_waits_for_capture_after_a_restart() {
+        for (shared, exit_before_restart, waits) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let mut s = Installs::running(&[STORE]);
+            s.capture = true;
+            s.write(REGULAR, &[]);
+            s.to(2);
+            if shared {
+                s.join(REGULAR, true);
+                s.to(10);
+                s.write(STORE, &[]);
+            } else {
+                s.write(STORE, &[]);
+                s.to(10);
+                s.join(STORE, true);
+            }
+            s.to(30);
+            s.leave(STORE);
+            s.join(STORE, true);
+            s.to(60);
+            let path = s.path(STORE);
+            fs::rename(&path, path.with_extension("kept")).unwrap();
+            s.to(62);
+            s.mic = false;
+            s.capture_only = true;
+            if exit_before_restart {
+                s.leave(REGULAR);
+                s.to(64);
+                s.restart_app();
+            } else {
+                s.restart_app();
+                s.to(64);
+                s.leave(REGULAR);
+            }
+            s.to(68);
+            fs::rename(path.with_extension("kept"), path).unwrap();
+            s.to(100);
+            let held: &[(i64, bool)] = if waits { &[(74, true)] } else { &[] };
+            assert_eq!(s.events, held, "shared={shared} {exit_before_restart}");
+            s.capture_only = false;
+            s.to(200);
+            let all: &[(i64, bool)] = if waits {
+                &[(74, true), (120, false)]
+            } else {
+                &[]
+            };
+            assert_eq!(s.events, all, "shared={shared} {exit_before_restart}");
         }
     }
 
