@@ -3,8 +3,7 @@
 #
 # - ビルドやリリースを止めないよう、ci.yml・release.yml とは別のワークフローにしている。
 # - Secret は使わない（フォークからのプルリクエストでも同じ内容が動く）。
-# - 失敗にするのは「脆弱性」だけ（.cargo/audit.toml で対象外にした勧告は除く）。
-#   「メンテナンスされていない（unmaintained）」「不健全（unsound）」などの
+# - 失敗にするのは「脆弱性」だけ。「メンテナンスされていない（unmaintained）」「不健全（unsound）」などの
 #   警告は、結果に表示するが失敗にはしない（理由は下の cargo audit のステップに書いた）。
 # - アクションは、タグではなくコミットのハッシュで固定している（タグは後から付け替えられるため）。
 #   行末のコメントがそのバージョンで、Dependabot がハッシュとコメントをまとめて更新する。
@@ -20,13 +19,11 @@ on:
     paths:
       - Cargo.lock
       - package-lock.json
-      - .cargo/audit.toml
       - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.lock
       - package-lock.json
-      - .cargo/audit.toml
       - .github/workflows/audit.yml
   workflow_dispatch:
 
@@ -64,9 +61,7 @@ jobs:
       # Cargo.lock にある全クレート（Windows 用だけでなく、開発用の Linux でだけ使うものも含む）を、
       # RustSec の勧告データベースと照合する。
       #
-      # 脆弱性が 1 件でもあれば失敗する。ただし、.cargo/audit.toml で対象外にした勧告は除く
-      # （除外の理由と元に戻す条件は .cargo/audit.toml に書いた）。
-      # 警告（unmaintained・unsound・yanked）は表示するだけにしている。
+      # 脆弱性が 1 件でもあれば失敗する。警告（unmaintained・unsound・yanked）は表示するだけにしている。
       # 2026-12-22 の時点で警告は 5 件ある。どれも unmaintained で、勧告に修正版がなく、
       # 依存の版を上げても解消できない:
       #   - chrono: このリポジトリが直接使っている
@@ -90,10 +85,6 @@ jobs:
             cat "$RUNNER_TEMP/cargo-audit.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if grep -q '"RUSTSEC-2026-0724"' .cargo/audit.toml && \
-             ! awk '/^name = "zbus"$/{getline; if ($0 ~ /^version = "5\./) found=1} END{exit !found}' Cargo.lock; then
-            echo "::warning file=.cargo/audit.toml::Cargo.lock から zbus 5 系が無くなっています。RUSTSEC-2026-0724 の除外を見直してください。"
-          fi
           exit "$status"
 
   npm:
