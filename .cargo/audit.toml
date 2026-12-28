@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+  # Windows 版には組み込まれない。
+  # Tauri のプラグイン3つが修正版の無い zbus 5 を必要とする。
+  # 元に戻す条件: Cargo.lock から zbus 5 系が無くなったとき。
+  "RUSTSEC-2026-0724",
+]
